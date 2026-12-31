@@ -434,6 +434,9 @@ impl Release {
     }
 }
 
+/// The starter of the agents that messages wake, in the session of whoever logs in.
+const STARTER: &str = "/Library/LaunchAgents/org.ratatoskr.rtkd-starter.plist";
+
 struct Proof {
     directory: PathBuf,
     build: String,
@@ -806,6 +809,7 @@ fn nothing_is_there() {
         assert!(!Path::new(&format!("/Library/LaunchDaemons/{label}.plist")).exists());
         assert!(!launchd(&label).0, "launchd has {label}");
     }
+    assert!(!Path::new(STARTER).exists());
     for records in ["/Users", "/Groups"] {
         let accounts = tool("/usr/bin/dscl", &[".", "-list", records]);
         assert!(!accounts.contains("rtk-"), "{accounts}");
@@ -1235,6 +1239,10 @@ fn steps(proof: &mut Proof, created: &mut Vec<Person>) {
     proof.step(crate::installed_gateway::PROOF);
 
     // ---- Removal ----
+    // Without an image there is nothing to start machines from, so no launcher runs as root.
+    assert!(!launchd("org.ratatoskr.rtkd-launcher").0);
+    let starter = fs::read_to_string(STARTER).unwrap();
+    assert!(starter.contains("<string>agent-starter</string>"));
     refused(
         &proof.rtk(OPERATOR, &["install", "--system", "--uninstall"]),
         "policy-denied",

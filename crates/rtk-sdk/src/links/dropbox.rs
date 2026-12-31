@@ -1,7 +1,7 @@
 //! Drop boxes on the endpoint (PRD §13.5, §13.8): the receiver that screens deposits into its
 //! space as `external` messages, the hand-off for secret deposits, and the poster's side.
 //!
-//! The receiving endpoint is the link's creator. It asks the broker what waits on its boxes
+//! The receiving endpoint is the creator or a named member that signed a scoped offer. It asks the broker what waits on its boxes
 //! ([`rtk_links::deposits`]), opens a plain deposit with the receiver key it kept, applies the
 //! creator's own authority and consent, and accepts it. Once the broker answers that the link was
 //! redeemed (so a deposit never reaches the space without its receipt), the message is an
@@ -32,6 +32,180 @@ use rtk_types::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use zeroize::Zeroizing;
+
+const OFFER: &str = "link-drop-offer";
+const RECEIVING: &str = "link-drop-receiving";
+
+/// A member's offer to receive one box (§13.5). No private key leaves this device.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DropOffer {
+    pub link: LinkId,
+    pub space: SpaceId,
+    pub creator: PrincipalId,
+    pub device: DeviceId,
+    pub level: LinkLevel,
+    pub expiry: Timestamp,
+    pub uses: u32,
+    pub receiver: DropReceiver,
+}
+
+impl rtk_proto::Statement for DropOffer {
+    fn statement_class(&self) -> rtk_crypto::StatementClass {
+        rtk_crypto::StatementClass::new("ratatoskr.link.drop-offer/1", rtk_crypto::KeyClass::Device)
+    }
+}
+
+impl Endpoint {
+    /// Prepare a receiver on the agent before another member declares the box.
+    /// A secret intake supplies the age recipient produced by this agent's custodian.
+    pub async fn offer_drop_box(
+        &self,
+        space: SpaceId,
+        creator: PrincipalId,
+        level: LinkLevel,
+        expiry: Timestamp,
+        uses: u32,
+        custodian: Option<String>,
+    ) -> Result<Signed<DropOffer>> {
+        self.run_changed(move |ctx| {
+            let me = ctx.principal()?;
+            if creator == me
+                || expiry <= ctx.now
+                || !(1..=super::MAX_DROP_USES).contains(&uses)
+                || level == LinkLevel::L0
+                || (level == LinkLevel::L3 && custodian.is_some())
+                || !crate::space::roster(ctx, space)?
+                    .iter()
+                    .any(|m| m.principal == creator)
+            {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            let mut live = 0;
+            for (id, offer) in ctx.tx.scan::<DropOffer>(OFFER, &[])? {
+                if offer.expiry <= ctx.now {
+                    ctx.tx.delete(OFFER, &id)?;
+                    ctx.tx.delete(RECEIVER_KEY, &id)?;
+                    ctx.tx.delete(RECEIVING, &id)?;
+                } else {
+                    live += 1;
+                }
+            }
+            if live >= super::MAX_LINKS {
+                return Err(Outcome::Overloaded.into());
+            }
+            let link = LinkId::from_bytes(ctx.random());
+            let receiver = match custodian {
+                Some(age_recipient) => DropReceiver {
+                    principal: me,
+                    age_recipient,
+                    secret: true,
+                },
+                None => new_receiver(ctx, link)?,
+            };
+            let offer = DropOffer {
+                link,
+                space,
+                creator,
+                device: ctx.inner.device,
+                level,
+                expiry,
+                uses,
+                receiver,
+            };
+            ctx.tx.put(OFFER, link.as_bytes(), &offer)?;
+            rtk_env::log::note!(
+                Info,
+                rtk_env::log::Step::Disclosure,
+                "prepared a receiving key for another member to declare a drop box",
+                space,
+                level,
+                creator,
+                expiry
+            );
+            Ok(Signed::sign(offer, ctx.inner.keys().signing())?)
+        })
+        .await
+    }
+}
+
+pub(super) fn named_receiver(
+    ctx: &mut Ctx<'_>,
+    input: &super::LinkCreate,
+) -> Result<Option<(LinkId, DropReceiver)>> {
+    let Some(drop) = &input.drop else {
+        return Ok(None);
+    };
+    let Some(signed) = &drop.offer else {
+        return Ok(None);
+    };
+    let o = &signed.statement;
+    if drop.secret_receiver.is_some()
+        || o.space != input.space
+        || o.creator != ctx.principal()?
+        || o.expiry != input.expiry
+        || o.uses != drop.uses
+        || o.level != input.level
+        || o.receiver.principal == o.creator
+        || ctx.tx.exists(RECORD, o.link.as_bytes())?
+        || ctx.tx.exists(super::DECLARED, o.link.as_bytes())?
+        || !crate::space::roster(ctx, o.space)?
+            .iter()
+            .any(|m| m.device == o.device && m.principal == o.receiver.principal)
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    signed.verify(&crate::facts::device_key(
+        ctx.tx,
+        ctx.now,
+        &ctx.inner.trust,
+        o.receiver.principal,
+        o.device,
+    )?)?;
+    Ok(Some((o.link, o.receiver.clone())))
+}
+
+/// Only an authenticated MLS declaration can put a box on a receiving endpoint's poll list.
+pub(crate) fn declared(ctx: &Ctx<'_>, d: &Declaration) -> Result<()> {
+    if d.verb != LinkVerb::Post {
+        return Ok(());
+    }
+    let Some(o) = ctx.tx.get::<DropOffer>(OFFER, d.link.as_bytes())? else {
+        return Ok(());
+    };
+    if d.space == o.space
+        && d.creator == o.creator
+        && d.level == o.level
+        && d.expiry == o.expiry
+        && d.uses == Some(o.uses)
+        && d.receiver.as_ref() == Some(&o.receiver)
+        && o.device == ctx.inner.device
+        && !ctx.tx.exists(RECEIVING, d.link.as_bytes())?
+    {
+        ctx.tx
+            .put(RECEIVING, d.link.as_bytes(), &semantic_declaration(d))?;
+        rtk_env::log::note!(
+            Info,
+            rtk_env::log::Step::Disclosure,
+            "accepted a drop box matching the local offer and its named creator",
+            level = d.level,
+            creator = d.creator,
+            expiry = d.expiry,
+            space = d.space
+        );
+    }
+    Ok(())
+}
+
+pub(super) fn offer_ended(ctx: &Ctx<'_>, link: LinkId) -> Result<bool> {
+    let Some(offer) = ctx.tx.get::<DropOffer>(OFFER, link.as_bytes())? else {
+        return Ok(false);
+    };
+    Ok(offer.expiry <= ctx.now
+        || ctx
+            .tx
+            .get::<super::Declared>(super::DECLARED, link.as_bytes())?
+            .is_some_and(|d| d.ended_at.is_some()))
+}
 
 /// The private receiver key of a plain drop box (an `age` identity), kept sealed locally.
 const RECEIVER_KEY: &str = "link-receiver-key";
@@ -139,9 +313,19 @@ fn capability(level: LinkLevel) -> Result<CapabilityId> {
 /// The task is for a box this endpoint created and may still serve.
 fn creator_task(ctx: &Ctx<'_>, task: &DepositTask, secret: bool) -> Result<()> {
     let d = &task.declaration;
-    let state: Saved = saved(ctx, d.link)?;
     let me = ctx.principal()?;
-    if semantic_declaration(d) != state.draft
+    let expected = if d.creator == me {
+        saved(ctx, d.link)?.draft
+    } else {
+        if offer_ended(ctx, d.link)? {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        ctx.tx
+            .get::<Declaration>(RECEIVING, d.link.as_bytes())?
+            .ok_or(Outcome::PolicyDenied)?
+    };
+    if d.expiry <= ctx.now
+        || semantic_declaration(d) != expected
         || d.verb != LinkVerb::Post
         || d.receiver
             .as_ref()
@@ -368,7 +552,11 @@ fn stranded(ctx: &Ctx<'_>, taking: &Taking) -> Result<bool> {
 /// Whether the link serves no more, as far as this endpoint knows.
 fn link_over(ctx: &Ctx<'_>, link: LinkId) -> Result<bool> {
     let saved = ctx.tx.get::<Saved>(RECORD, link.as_bytes())?;
-    Ok(saved.is_none_or(|saved| saved.over(ctx.now)))
+    match saved {
+        Some(saved) => Ok(saved.over(ctx.now)),
+        None if ctx.tx.exists(OFFER, link.as_bytes())? => offer_ended(ctx, link),
+        None => Ok(true),
+    }
 }
 
 /// How long to wait before a message that the outbox gave up on for `outcome` is sent again, after
@@ -447,6 +635,38 @@ fn send(ctx: &mut Ctx<'_>, id: [u8; 32], taking: &Taking) -> Result<Option<crate
     Ok(Some(outbox))
 }
 
+/// A repeated acceptance returns the *original* link receipt. Redemption
+/// can precede sequencing across a transfer. Unlike the annotation, this
+/// receipt has no position. Require the named issuer, its time and link.
+fn check_redemption(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    link: LinkId,
+    signed: &deposits::SignedReceipt,
+) -> Result<()> {
+    use rtk_proto::{BrokerId, Issuer, ReceiptKind, ReceiptSubject};
+    let issuer = signed.statement.issuer();
+    let mut key = crate::sequencer::key(ctx, space)?;
+    if issuer != Issuer::Broker(BrokerId::from_key(&key)) {
+        let history = crate::succession::moves(ctx.tx, space)?;
+        key = history
+            .iter()
+            .find(|term| {
+                issuer == Issuer::Broker(BrokerId::from_key(&term.previous))
+                    && signed.statement.observed_at() <= term.installed.statement.1
+            })
+            .ok_or(Outcome::TargetMismatch)?
+            .previous;
+    }
+    let receipt = signed.verify(&key)?;
+    if receipt.kind() != ReceiptKind::LinkRedeemed
+        || !matches!(receipt.subject(), ReceiptSubject::Link { link: found, .. } if *found == link)
+    {
+        return Err(Outcome::TargetMismatch.into());
+    }
+    Ok(())
+}
+
 impl BrokerClient {
     /// One pass over the deposits waiting on this endpoint's plain drop boxes, and over those of
     /// either kind that it is taking. A fault in one deposit never stops the pass.
@@ -464,18 +684,30 @@ impl BrokerClient {
     /// after for a day beyond its expiry, because the broker deletes what lapsed when it is asked.
     /// What waits in a space that takes no message of this endpoint now goes on waiting.
     async fn waiting(&self, secret: bool) -> Result<Vec<(Declaration, DepositHead)>> {
+        let only = self.successor_space;
         let boxes: BTreeMap<LinkId, Declaration> = self
             .endpoint
             .run(move |ctx| {
+                let (route, _) = crate::succession::Route::load(ctx, only)?;
+                let me = ctx.principal()?;
                 Ok(ctx
                     .tx
                     .scan::<Saved>(RECORD, &[])?
                     .into_iter()
                     .filter(|(_, saved)| saved.committed && saved.ended.is_none())
                     .map(|(_, saved)| saved.draft)
+                    .chain(
+                        ctx.tx
+                            .scan::<Declaration>(RECEIVING, &[])?
+                            .into_iter()
+                            .map(|(_, d)| d),
+                    )
                     .filter(|d| {
-                        d.verb == LinkVerb::Post
-                            && d.receiver.as_ref().is_some_and(|r| r.secret == secret)
+                        route.serves(d.space)
+                            && d.verb == LinkVerb::Post
+                            && d.receiver
+                                .as_ref()
+                                .is_some_and(|r| r.principal == me && r.secret == secret)
                             && d.expiry.saturating_add(DurationMs::from_days(1)) > ctx.now
                     })
                     .map(|d| (d.link, d))
@@ -654,11 +886,14 @@ impl BrokerClient {
     }
 
     async fn taking(&self) -> Result<Vec<([u8; 32], Taking)>> {
+        let only = self.successor_space;
         self.endpoint
-            .run(|ctx| {
+            .run(move |ctx| {
+                let (route, _) = crate::succession::Route::load(ctx, only)?;
                 ctx.tx
                     .scan::<Taking>(TAKING, &[])?
                     .into_iter()
+                    .filter(|(_, taking)| route.serves(taking.space))
                     .map(|(key, taking)| {
                         let id = key
                             .as_slice()
@@ -735,6 +970,7 @@ impl BrokerClient {
                 .await?;
         }
         let frame = answer?;
+        rtk_env::failpoint!("dropbox.after_redemption")?;
         let result: DepositResult = rtk_codec::from_slice(&frame.body)?;
         rtk_env::failpoint!("endpoint.deposit.redeemed")?;
         self.endpoint
@@ -748,13 +984,7 @@ impl BrokerClient {
                 let DepositResult::Redeemed { receipt, .. } = result else {
                     return give_up(ctx, id, &taking).map(|()| None);
                 };
-                let receipt = receipt.verify(&ctx.inner.trust.broker)?;
-                if !matches!(
-                    receipt.subject(),
-                    rtk_proto::ReceiptSubject::Link { link, .. } if *link == taking.link
-                ) {
-                    return Err(Outcome::TargetMismatch.into());
-                }
+                check_redemption(ctx, taking.space, taking.link, &receipt)?;
                 send(ctx, id, &taking)
             })
             .await
@@ -800,6 +1030,7 @@ impl BrokerClient {
             Some(crate::outbox::EntryState::Accepted {
                 header, annotation, ..
             }) => {
+                rtk_env::failpoint!("dropbox.before_landing")?;
                 let reported = self
                     .domain_request(
                         capability(taking.level)?,
@@ -1180,14 +1411,9 @@ impl Endpoint {
         // The broker says that it is there. An answer that does not prove it is no refusal.
         self.run(move |ctx| {
             let committed: deposits::DepositCommitted = rtk_codec::from_slice(&answer.body)?;
-            let annotation = committed.annotation.verify(&ctx.inner.trust.broker)?;
-            let receipt = committed.receipt.verify(&ctx.inner.trust.broker)?;
-            if annotation.seq.0 == 0
-                || !matches!(
-                    receipt.subject(),
-                    rtk_proto::ReceiptSubject::Link { link: found, .. } if *found == link
-                )
-            {
+            let annotation = crate::sequencer::verify_item(ctx, &committed.annotation)?;
+            check_redemption(ctx, annotation.space, link, &committed.receipt)?;
+            if annotation.seq.0 == 0 {
                 return Err(Outcome::TargetMismatch.into());
             }
             Ok(committed.annotation)

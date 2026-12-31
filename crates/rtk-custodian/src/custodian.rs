@@ -50,6 +50,8 @@ pub struct CustodianConfig {
     pub rng: Box<dyn Rng + Send>,
     /// Lifetime of gate-minted expiring credentials (§3.9: 24 h default, at most 7 days).
     pub gate_minted_lifetime: DurationMs,
+    /// Operator-installed origin and issuer scope classifications (§25 F2).
+    pub designations: crate::Designations,
     /// Exact `adapter::review_identity` keys with a recorded independent review (§22.3, §22.4). Empty in this build: every
     /// adapter is `unreviewed`, so its uses are admitted only as signed MRA-4 and never labeled
     /// opaque.
@@ -95,14 +97,18 @@ pub(crate) struct Inner {
     #[cfg(feature = "test-support")]
     recipients_vouched: std::sync::atomic::AtomicBool,
     pub cells: CellBackend,
+    pub designations: crate::Designations,
     pub adapters: Registry,
     pub gate_minted_lifetime: DurationMs,
     // Runtime-owned, bounded uses finish durable writes even when their caller disconnects.
     pub generations: crate::model::Generations,
+    pub webhooks: crate::net::Waiting,
     pub use_tasks: Mutex<tokio::task::JoinSet<()>>,
     pub veiled: crate::cells::VeiledCore,
     pub cell_uses:
         Mutex<std::collections::BTreeMap<[u8; 32], std::sync::Weak<tokio::sync::Mutex<()>>>>,
+    #[cfg(feature = "remote-custodian")]
+    pub entries: crate::remote::Entries,
     pub in_flight: Mutex<std::collections::BTreeSet<[u8; 32]>>,
     /// The recipient key made to follow the one in force, until its device certifies it (§4.5).
     pub next_recipient:
@@ -161,6 +167,7 @@ impl Custodian {
             cells,
             mut rng,
             gate_minted_lifetime,
+            designations,
             reviewed_adapters,
         } = config;
         rtk_types::Param::GateMintedAuthorityLifetime
@@ -245,12 +252,16 @@ impl Custodian {
                     #[cfg(feature = "test-support")]
                     recipients_vouched: Default::default(),
                     cells,
+                    designations,
                     adapters: Registry::with_reviews(reviewed_adapters),
                     gate_minted_lifetime,
                     generations: Default::default(),
+                    webhooks: Default::default(),
                     use_tasks: Mutex::new(tokio::task::JoinSet::new()),
                     veiled: Default::default(),
                     cell_uses: Mutex::new(std::collections::BTreeMap::new()),
+                    #[cfg(feature = "remote-custodian")]
+                    entries: Default::default(),
                     in_flight: Mutex::new(std::collections::BTreeSet::new()),
                     next_recipient: Default::default(),
                     rng: Mutex::new(rng),
@@ -314,12 +325,16 @@ impl Custodian {
             #[cfg(feature = "test-support")]
             recipients_vouched: Default::default(),
             cells,
+            designations,
             adapters: Registry::with_reviews(reviewed_adapters),
             gate_minted_lifetime,
             generations: Default::default(),
+            webhooks: Default::default(),
             use_tasks: Mutex::new(tokio::task::JoinSet::new()),
             veiled: Default::default(),
             cell_uses: Mutex::new(std::collections::BTreeMap::new()),
+            #[cfg(feature = "remote-custodian")]
+            entries: Default::default(),
             in_flight: Mutex::new(std::collections::BTreeSet::new()),
             next_recipient: Default::default(),
             rng: Mutex::new(rng),
@@ -646,7 +661,25 @@ impl Custodian {
         &self,
         policy: &rtk_secrets::policy::UsePolicy,
     ) -> rtk_secrets::custody::CapabilityEvidence {
-        crate::adapter::observed_capabilities(policy)
+        let mut evidence = crate::adapter::observed_capabilities(policy);
+        self.inner
+            .designations
+            .classify(&policy.uses, &mut evidence);
+        evidence
+    }
+
+    /// Reclassify the issuer's observations for this exact generation after a policy change.
+    pub(crate) fn held_capabilities(
+        &self,
+        state: &State,
+        record: &crate::state::HandleRecord,
+    ) -> rtk_secrets::custody::CapabilityEvidence {
+        let mut evidence = self.observed_capabilities(&record.bundle.policy);
+        evidence.issuer_scope_mints |= self
+            .inner
+            .designations
+            .held_scope_mints(state, record.version);
+        evidence
     }
 
     /// Every adapter in this build and every §25 E1 queue entry, with its evidence status and

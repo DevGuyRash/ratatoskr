@@ -130,6 +130,16 @@ pub(crate) fn resync_held(tx: &Tx<'_>, space: SpaceId) -> Result<bool> {
     Ok(rejoin_state(tx)?.resync_pending || tx.exists(PARTNER_HELD, space.as_bytes())?)
 }
 
+/// A normal restart also marks device-wide work pending. Distinguish
+/// actual lost state for scoped recovery that starts no E2/E3 action.
+pub(crate) fn restore_unresolved(tx: &Tx<'_>, space: SpaceId) -> Result<bool> {
+    let state = rejoin_state(tx)?;
+    Ok(tx.exists(PARTNER_HELD, space.as_bytes())?
+        || (state.resync_pending
+            && state.detected_at.is_some()
+            && !tx.exists(kind::SINGLETON, LOGS_RESTORED)?))
+}
+
 /// The spaces that `partner` sequences which are held, or to which this device has to be admitted
 /// again.
 pub(crate) fn held_with(ctx: &crate::endpoint::Ctx<'_>, partner: &Partner) -> Result<Vec<SpaceId>> {
@@ -182,6 +192,7 @@ pub(crate) fn resynced(tx: &Tx<'_>) -> Result<Vec<SpaceId>> {
     let mut spaces = Vec::new();
     for record in space::all(tx)? {
         if record.state != SpaceState::Removed
+            && crate::succession::current(tx, record.space)?.is_none()
             && crate::sequencer::partner(tx, record.space)?.is_none()
             && !crate::native_broker::is_unpublished(tx, record.space)?
         {
@@ -338,6 +349,7 @@ fn discard_restored_state(tx: &Tx<'_>) -> Result<()> {
     tx.delete(kind::SINGLETON, LOGS_RESTORED)?;
     tx.discard_mls_state()?;
     views_unknown(tx, None)?;
+    crate::link_enroll::restored(tx, None)?;
     // A restored device has no high-water marks: it resynchronizes every feed (§4.6, §5.1).
     facts::put_marks(tx, &facts::Marks::default())?;
     for org in crate::partner::orgs(tx)? {
@@ -372,6 +384,7 @@ pub(crate) fn give_up_with(ctx: &mut crate::endpoint::Ctx<'_>, partner: &Partner
         crate::endpoint::with_mls(ctx, |p, _| Ok(rtk_mls::Group::from_space(space).retire(p)?))?;
         crate::evidence::resume_in(ctx.tx, space)?;
         views_unknown(ctx.tx, Some(space))?;
+        crate::link_enroll::restored(ctx.tx, Some(space))?;
         ctx.tx.delete(FLOW, space.as_bytes())?;
         ctx.tx.delete(READMITTERS, space.as_bytes())?;
         crate::permission::forget_in(ctx.tx, space)?;
@@ -431,6 +444,9 @@ fn rejoin_anew(tx: &Tx<'_>, mut record: space::SpaceRecord) -> Result<()> {
 /// A restored device's request to be admitted again with a fresh leaf.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct RejoinRequest {
+    /// Proof for a named certifier requirement (§4.11).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub certification: Option<String>,
     /// The space.
     pub space: SpaceId,
     /// The fresh KeyPackage.
@@ -453,6 +469,8 @@ impl<'de> Deserialize<'de> for RejoinRequest {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Fields {
+            #[serde(default)]
+            certification: compat::Newer<Option<String>>,
             space: SpaceId,
             #[serde(with = "serde_bytes")]
             key_package: Vec<u8>,
@@ -464,6 +482,7 @@ impl<'de> Deserialize<'de> for RejoinRequest {
         }
         let f: Fields = compat::fields(deserializer)?;
         Ok(Self {
+            certification: f.certification.0,
             space: f.space,
             key_package: f.key_package,
             consent: f.consent,
@@ -611,6 +630,7 @@ impl Endpoint {
                 ctx.inner.keys().signing(),
             )?;
             Ok(RejoinRequest {
+                certification: crate::identity_bindings::certification(ctx, &record.policy.policy)?,
                 permission: Some(permission),
                 space,
                 key_package,

@@ -226,10 +226,9 @@ async fn only_a_controller_issues_a_version_and_only_the_reviewed_rules() {
         .unwrap();
 }
 
-/// F3: the reference manifest nobody signed lets no stranger in by itself; what the person who
-/// controls the agent approved does.
+/// A review of ordinary contact rules never accepts a stranger's introduction.
 #[tokio::test(flavor = "multi_thread")]
-async fn introductions_wait_until_a_controller_approved_the_reference() {
+async fn introductions_wait_even_after_a_controller_approved_the_reference() {
     let agent = Agent::undecided().await;
     let stranger = Member::enroll(&agent.pki, 43, PrincipalKind::Agent).await;
     common::introduce(&stranger, &agent.member).await;
@@ -250,11 +249,50 @@ async fn introductions_wait_until_a_controller_approved_the_reference() {
     assert!(matches!(held, JoinDecision::Held { .. }), "{held:?}");
     assert_eq!(endpoint.airlock().await.unwrap().len(), 1);
 
-    // The approval decides what waited, and what comes after it.
     agent.review().await;
-    assert!(endpoint.airlock().await.unwrap().is_empty());
-    let admitted = introduce().await;
-    assert!(matches!(admitted, JoinDecision::Offer(_)), "{admitted:?}");
+    assert_eq!(endpoint.airlock().await.unwrap().len(), 1);
+    let next = introduce().await;
+    assert!(matches!(next, JoinDecision::Held { .. }), "{next:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_controller_can_accept_one_named_introducer_in_advance() {
+    let agent = Agent::undecided().await;
+    let endpoint = &agent.member.endpoint;
+    let mut manifest = endpoint.consent_to_issue().await.unwrap().unwrap();
+    let named = Member::enroll(&agent.pki, 45, PrincipalKind::Agent).await;
+    let other = Member::enroll(&agent.pki, 46, PrincipalKind::Agent).await;
+    manifest.rules.push(allow(
+        ConsentSubject::DirectIntroduction {
+            org: agent.pki.org,
+            principal: Some(named.principal),
+        },
+        ConsentAction::Contact,
+        endpoint.now().saturating_add(DurationMs::from_days(10)),
+    ));
+    endpoint
+        .issue_consent(agent.signed(manifest, &agent.controller))
+        .await
+        .unwrap();
+    for from in [&named, &other] {
+        common::introduce(from, &agent.member).await;
+        let direct = SpaceKind::Direct {
+            peer: agent.member.principal,
+        };
+        let answer = decision(
+            &agent.pki,
+            from,
+            &agent.member,
+            SpaceTemplate::Direct,
+            direct,
+        )
+        .await;
+        assert_eq!(
+            matches!(answer, JoinDecision::Offer(_)),
+            from.principal == named.principal
+        );
+    }
+    assert_eq!(endpoint.airlock().await.unwrap().len(), 1);
 }
 
 /// §12.9: blocking somebody never depends on what waits in the airlock. An invitation that the

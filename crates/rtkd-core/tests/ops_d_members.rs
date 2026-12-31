@@ -525,7 +525,8 @@ enum ServiceBroker {
         _broker: common::SqliteBroker,
     },
     Native {
-        broker: rtk_broker::Broker<rtk_store::SqlitePrimaryStore, rtk_store::SqliteJournalStore>,
+        broker:
+            Box<rtk_broker::Broker<rtk_store::SqlitePrimaryStore, rtk_store::SqliteJournalStore>>,
         _directory: tempfile::TempDir,
     },
 }
@@ -704,7 +705,7 @@ impl Team {
         Self {
             pki,
             _broker: ServiceBroker::Native {
-                broker,
+                broker: Box::new(broker),
                 _directory: directory,
             },
             alice,
@@ -763,7 +764,11 @@ async fn explain_keeps_a_report_gap_below_the_pre_restore_cursor() {
     close_broker_client(team.a).await;
     close_broker_client(team.b).await;
     for outcome in [Outcome::Overloaded, Outcome::PolicyDenied] {
-        broker.keep_denial(rtk_proto::Denial { message, outcome });
+        broker.keep_denial(rtk_proto::Denial {
+            message,
+            outcome,
+            sealed_rule: None,
+        });
     }
     let client = BrokerClient::start(ep.clone(), broker.connector());
     eventually(ep, || async { broker.kept_reads(team.space).contains(&2) }).await;
@@ -1507,6 +1512,20 @@ async fn preflight_is_read_only_and_unknown_consent_and_read_rights_are_preserve
         "unknown"
     );
     assert!(consent.detail.as_ref().unwrap()["consent"]["published"].is_null());
+    let duties = &consent.detail.as_ref().unwrap()["consent"]["non_waivable"];
+    let duties = duties.as_str().unwrap();
+    for duty in [
+        "andon",
+        "cancel",
+        "revocation",
+        "removal",
+        "space:admin",
+        "audit",
+        "envelope",
+        "rtk space leave",
+    ] {
+        assert!(duties.contains(duty), "{duties}");
+    }
     assert!(preview.advisory && preview.cached_only);
     assert_ne!(preview.snapshot.0, [0; 32]);
     assert_eq!(preview.recipients.len(), 2);
@@ -1984,7 +2003,6 @@ async fn a_destination_reader_can_finish_only_the_precommitted_source_burn() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs fix/timed-attachments"]
 async fn a_held_projection_file_survives_an_owner_delete() {
     transparent_copy(true, true, true).await;
 }
@@ -2202,7 +2220,7 @@ async fn transparent_copy(moderator: bool, reader: bool, direct: bool) {
     let file = body.attachments.first().map(|a| a.ciphertext_hash);
     if reader {
         use rtk_sdk::BlobTransport;
-        assert!(team.b.get(forum, file.unwrap(), 0).await.is_ok());
+        assert!(team.b.get_for(copy, file.unwrap(), 0).await.is_ok());
     }
     let shown = rtk_codec::to_vec(public).unwrap();
     let names = |id: &str| shown.windows(id.len()).any(|part| part == id.as_bytes());
@@ -2327,13 +2345,19 @@ async fn transparent_copy(moderator: bool, reader: bool, direct: bool) {
             use rtk_sdk::BlobTransport;
             assert_eq!(
                 team.a
-                    .delete(forum, file.unwrap(), copy)
+                    .request::<_, rtk_broker::wire::Accepted>(
+                        &rtk_broker::blob::BlobDelete {
+                            space: forum,
+                            blob: file.unwrap(),
+                        },
+                        WAIT,
+                    )
                     .await
                     .unwrap_err()
                     .outcome(),
                 Outcome::BurnConflictsRetentionFloor
             );
-            assert!(team.b.get(forum, file.unwrap(), 0).await.is_ok());
+            assert!(team.b.get_for(copy, file.unwrap(), 0).await.is_ok());
         }
         // The destination reader has no subscription at the source when it burns.
         let owner = &team.alice.endpoint;
@@ -2437,7 +2461,7 @@ async fn transparent_copy(moderator: bool, reader: bool, direct: bool) {
             team.bob.endpoint.erasure(copy).await.unwrap(),
             rtk_sdk::Erasure::Held
         );
-        assert!(team.b.get(forum, file.unwrap(), 0).await.is_ok());
+        assert!(team.b.get_for(copy, file.unwrap(), 0).await.is_ok());
         clock.advance(DurationMs::from_secs(620));
         eventually(&team.bob.endpoint, || async {
             relay.burn_copies().await.unwrap() == 1
@@ -2511,10 +2535,10 @@ async fn transparent_copy(moderator: bool, reader: bool, direct: bool) {
     if reader {
         use rtk_sdk::BlobTransport;
         use rtk_types::HasOutcome;
-        team.b.burn_copies().await.unwrap();
+        // The burn itself ended the copy's use of its file. Nobody named the file to the server.
         assert_eq!(
             team.b
-                .get(forum, file.unwrap(), 0)
+                .get_for(copy, file.unwrap(), 0)
                 .await
                 .unwrap_err()
                 .outcome(),
@@ -2544,6 +2568,7 @@ async fn transparent_copy(moderator: bool, reader: bool, direct: bool) {
         let changed = rtk_proto::ProjectionProof {
             answer: changed,
             opening: end.opening,
+            handovers: Vec::new(),
         };
         assert!(changed.authorizes(&proof.signed_header).is_err());
         let mut other = proof.signed_header.clone();
@@ -4100,6 +4125,7 @@ async fn disclosure_explanation_requires_more_than_a_routed_header() {
     let ledger_id = rtk_proto::LedgerId::from_bytes([76; 16]);
     let signed = rtk_proto::Signed::sign(
         rtk_proto::DisclosureIntent {
+            webhook: None,
             ledger_id,
             attempt_id: rtk_types::AttemptId::from_bytes([77; 16]),
             space: team.space,
@@ -4163,6 +4189,121 @@ async fn disclosure_explanation_requires_more_than_a_routed_header() {
     );
     a.close().await;
     b.close().await;
+    close_broker_client(team.a).await;
+    close_broker_client(team.b).await;
+}
+
+/// Local API, §6.15. The directory supplies documents. Only the pinned keys
+/// can vouch for them, including when a document changes after preview.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn installed_organization_templates_are_shown_previewed_and_rechecked() {
+    use rtk_policy::{TemplateDocument, TemplatePublisher};
+    let mut pki = common::system_pki();
+    let peer = pki.peer_org(89);
+    let team = Team::with_pki(pki).await;
+    let socket = Socket::start(team.alice.endpoint.clone(), team.a.clone(), &team.pki).await;
+    let path = socket._directory.path().join("templates.rce");
+    let install = |documents: &[TemplateDocument]| {
+        std::fs::write(&path, rtk_codec::to_vec(documents).unwrap()).unwrap();
+    };
+    let mut document = TemplateDocument::builtin(SpaceTemplate::Team);
+    document.publisher = TemplatePublisher::Org(team.pki.org);
+    document.custom_id = Some("template.workgroup".into());
+    document.policy.webhooks_allowed = false;
+    let document = document.sign(&team.pki.root).unwrap();
+    install(std::slice::from_ref(&document));
+    let template = TemplateRequest {
+        template: "template.workgroup".parse().unwrap(),
+    };
+    let view = completed(socket.call::<ops::TemplateGet>(&template).await);
+    assert!(view.description.contains(&team.pki.org.to_string()));
+    assert_eq!(view.document.decode().unwrap(), document);
+    let listed = completed(
+        socket
+            .call::<ops::TemplateList>(&PageRequest {
+                space: None,
+                cursor: None,
+                limit: 20,
+            })
+            .await,
+    );
+    assert!(listed.items.contains(&view));
+    let create: SpaceCreateRequest = serde_json::from_value(serde_json::json!({
+        "name": "Working group", "template": "template.workgroup",
+        "confidentiality": "sealed", "discoverability": "private",
+        "required_capabilities": [], "history_policy": "none"
+    }))
+    .unwrap();
+    let preview = completed(
+        socket
+            .call::<ops::Preflight>(&PreflightRequest {
+                action: PreflightAction::Template(TemplateApplyRequest { create }),
+                cached_only: true,
+            })
+            .await,
+    );
+    assert!(!preview.template_policy.unwrap().webhooks_allowed);
+    let apply = TemplateApplyRequest {
+        create: preview.space_creation.unwrap(),
+    };
+    let mut changed = document.clone();
+    changed.policy.webhooks_allowed = true;
+    install(&[changed]);
+    refused(
+        socket.call::<ops::TemplateApply>(&apply).await,
+        Outcome::SignatureInvalid,
+    );
+    install(&[document.clone(), document.clone()]);
+    refused(
+        socket.call::<ops::TemplateGet>(&template).await,
+        Outcome::Malformed,
+    );
+    install(&[document]);
+    let created = completed(socket.call::<ops::TemplateApply>(&apply).await);
+    assert_eq!(created.label, preview.label);
+    assert!(!created.template_policy.unwrap().webhooks_allowed);
+    let read = completed(
+        socket
+            .call::<ops::SpaceGet>(&SpaceRequest {
+                space: created.space,
+            })
+            .await,
+    );
+    assert!(!read.template_policy.unwrap().webhooks_allowed);
+    // A known publisher can be inspected before it can be applied. The publisher
+    // cannot grant the user that right. Only the user's own organization can.
+    let mut foreign = TemplateDocument::builtin(SpaceTemplate::Team);
+    foreign.custom_id = Some(template.template.to_string());
+    foreign.publisher = TemplatePublisher::Org(peer.org);
+    let mut foreign = foreign.sign(&peer.root).unwrap();
+    install(std::slice::from_ref(&foreign));
+    let view = completed(socket.call::<ops::TemplateGet>(&template).await);
+    assert!(view.description.contains(&peer.org.to_string()));
+    refused(
+        socket.call::<ops::TemplateApply>(&apply).await,
+        Outcome::PolicyDenied,
+    );
+    let grant = rtk_policy::ScopedGrant::new(
+        &common::operations(),
+        team.alice.principal,
+        Right::new("template:apply").unwrap(),
+        rtk_policy::GrantTarget::TemplatePublisher {
+            issuer: team.pki.org,
+            publisher: peer.org,
+        },
+        team.pki.now(),
+        team.pki.now().saturating_add(DurationMs::from_mins(5)),
+        Generation(0),
+    )
+    .unwrap();
+    foreign.apply_grant = Some(rtk_proto::Signed::sign(grant, &team.pki.root).unwrap());
+    install(&[foreign]);
+    let mut partner = apply;
+    partner.create.policy = None;
+    partner.create.name = "Partner group".into();
+    let from_partner = completed(socket.call::<ops::TemplateApply>(&partner).await);
+    assert!(from_partner.template_policy.unwrap().webhooks_allowed);
+    socket.close().await;
     close_broker_client(team.a).await;
     close_broker_client(team.b).await;
 }

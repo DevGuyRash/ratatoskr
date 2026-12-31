@@ -34,9 +34,7 @@ pub fn live_retention(current: RetentionClass, sent: RetentionClass) -> Retentio
     let ceiling = earlier(current.ceiling(), held);
     let floor = current.floor().max(sent.floor());
     let floor = ceiling.map_or(floor, |end| floor.min(end));
-    RetentionClass::new(floor, ceiling)
-        .expect("floor capped at the effective ceiling")
-        .with_attachment_deadline(sent.attachment_deadline())
+    RetentionClass::new(floor, ceiling).expect("floor capped at the effective ceiling")
 }
 
 fn earlier(a: Option<DurationMs>, b: Option<DurationMs>) -> Option<DurationMs> {
@@ -54,8 +52,10 @@ pub struct Envelope {
 
 /// A configured default cannot shorten a mandatory retention floor (§8.3).
 /// Explicit finite ceilings are validated separately and never discarded.
-pub fn default_ceiling(floor: DurationMs, configured: DurationMs) -> Option<DurationMs> {
-    (configured >= floor).then_some(configured)
+pub fn default_ceiling(floor: DurationMs, configured: DurationMs) -> Result<DurationMs, Error> {
+    (configured >= floor)
+        .then_some(configured)
+        .ok_or(Error::DefaultCeilingBelowFloor)
 }
 
 impl Envelope {
@@ -66,7 +66,9 @@ impl Envelope {
         generation: Generation,
     ) -> Result<Self, Error> {
         let ceiling = match ceiling {
-            Ceiling::Default if burn_enabled => default_ceiling(floor, defaults::BURN_CEILING),
+            Ceiling::Default if burn_enabled => {
+                Some(default_ceiling(floor, defaults::BURN_CEILING)?)
+            }
             Ceiling::Default | Ceiling::Infinite => None,
             Ceiling::Finite(c) => Some(c),
         };
@@ -75,6 +77,15 @@ impl Envelope {
                 .ok_or(Error::Invalid("floor exceeds ceiling"))?,
             generation,
         })
+    }
+
+    /// A prospective auditor can be named before joining, but the evidence
+    /// floor must already be in force when the space is created (§8.9).
+    pub fn validate_audit_floor(&self, auditor: Option<PrincipalId>) -> Result<(), Error> {
+        if auditor.is_some() && self.retention.floor() == DurationMs::ZERO {
+            return Err(Error::Invalid("content audit needs a retention floor"));
+        }
+        Ok(())
     }
 
     /// Validate every trigger the policy permits, even when it is not the default.
@@ -148,10 +159,7 @@ impl RetentionDisclosure {
         {
             return Err(Error::Invalid("auditor is not a space member"));
         }
-        if self.auditor.is_some() && self.envelope.retention.floor() == DurationMs::ZERO {
-            return Err(Error::Invalid("content audit needs a retention floor"));
-        }
-        Ok(())
+        self.envelope.validate_audit_floor(self.auditor)
     }
 }
 
@@ -188,13 +196,165 @@ pub fn trigger_deadline(
     }
 }
 
-/// Check the signed attachment limit at the sequencer's timestamp (§8.3).
-/// A later read or retry uses the original stamp, never its local clock.
-pub fn check_attachment_floor(class: RetentionClass, sequenced_at: Timestamp) -> Result<(), Error> {
-    if let Some(at) = class.attachment_deadline()
-        && at < add(sequenced_at, class.floor())?
-    {
-        return Err(Error::Refused(Outcome::BurnConflictsRetentionFloor));
+type FileLimits = (DurationMs, Option<DurationMs>);
+
+/// Ordered changes to the space envelope for still-live files (§8.3).
+/// A change is effective at its sequencing time, even if the first read or
+/// physical sweep happens much later. Replaying a publication is idempotent.
+#[derive(Default, Serialize, Deserialize)]
+pub struct AttachmentFloors(std::collections::BTreeMap<Timestamp, Vec<FileLimits>>);
+
+impl AttachmentFloors {
+    /// Index of the last policy already in the primary backup (§19).
+    pub fn checkpoint(&self) -> usize {
+        self.0
+            .values()
+            .map(Vec::len)
+            .sum::<usize>()
+            .saturating_sub(1)
+    }
+
+    /// Count the policy in the backup and every intervening publication,
+    /// including a rise and fall at one timestamp with no ceiling.
+    pub fn peak_since(&self, checkpoint: usize) -> DurationMs {
+        self.0
+            .values()
+            .flatten()
+            .skip(checkpoint)
+            .map(|&(floor, _)| floor)
+            .max()
+            .unwrap_or_default()
+    }
+
+    pub fn record(&mut self, at: Timestamp, floor: DurationMs) {
+        let ceiling = self
+            .0
+            .range(..=at)
+            .next_back()
+            .and_then(|(_, changes)| changes.last())
+            .and_then(|(_, cap)| *cap);
+        self.append(at, (floor, ceiling.map(|cap| cap.max(floor))));
+    }
+
+    /// The published space envelope, including any change to the absolute ceiling.
+    pub fn publish(&mut self, at: Timestamp, policy: RetentionClass) {
+        self.append(at, (policy.floor(), policy.ceiling()));
+    }
+
+    fn append(&mut self, at: Timestamp, limits: FileLimits) {
+        // The sequencer can stamp successive publications identically.
+        // An intervening ceiling can end a file even within one tick.
+        let changes = self.0.entry(at).or_default();
+        if changes.last() != Some(&limits) {
+            changes.push(limits);
+        }
+    }
+
+    /// A file may carry a deadline or acquire one after acceptance. Apply every
+    /// intervening hold until that deadline or the message ceiling actually
+    /// ends the use. A later publication cannot revive it.
+    pub fn file_lifetime(
+        &self,
+        sent: Timestamp,
+        class: RetentionClass,
+        deadline: Option<Timestamp>,
+    ) -> (Timestamp, Timestamp) {
+        self.limits(sent, class.floor(), class.ceiling(), deadline, true)
+    }
+
+    /// A restore deferral has a fixed minimum independent of C. Later
+    /// holds only apply while preservation is still outstanding (§19).
+    pub fn recovery_end(&self, start: Timestamp, until: Timestamp) -> Timestamp {
+        let mut due = until;
+        for (&at, changes) in self.0.range(start..) {
+            if at >= due {
+                break;
+            }
+            for &(floor, _) in changes {
+                due = until.max(at).max(start.saturating_add(floor));
+            }
+        }
+        due
+    }
+
+    /// Introductions follow their own timer and live holds, independently
+    /// of the maximum age of messages.
+    pub fn introduction_lifetime(
+        &self,
+        uploaded: Timestamp,
+        until: Timestamp,
+    ) -> (Timestamp, Timestamp) {
+        let deadline = until.min(uploaded.saturating_add(DurationMs::from_days(28)));
+        self.limits(uploaded, DurationMs::ZERO, None, Some(deadline), false)
+    }
+
+    /// Return the effective end and the earliest permitted explicit deletion.
+    pub fn lifetime(
+        &self,
+        sent: Timestamp,
+        original: Timestamp,
+        minimum: DurationMs,
+    ) -> (Timestamp, Timestamp) {
+        self.limits(sent, minimum, None, Some(original), true)
+    }
+
+    fn limits(
+        &self,
+        sent: Timestamp,
+        signed_floor: DurationMs,
+        signed_ceiling: Option<DurationMs>,
+        deadline: Option<Timestamp>,
+        apply_ceiling: bool,
+    ) -> (Timestamp, Timestamp) {
+        let bounds = |minimum: DurationMs, limit: Option<DurationMs>| {
+            // A legal hold can raise the old signed ceiling (§8.3).
+            // A ceiling in the current space policy remains absolute.
+            let signed = signed_ceiling.map(|c| c.max(minimum));
+            let ceiling = limit
+                .filter(|_| apply_ceiling)
+                .into_iter()
+                .chain(signed)
+                .min()
+                .map_or(Timestamp::from_millis(u64::MAX), |c| sent.saturating_add(c));
+            let floor = sent.saturating_add(signed_floor.max(minimum)).min(ceiling);
+            (deadline.unwrap_or(ceiling).max(floor).min(ceiling), floor)
+        };
+        let mut lifetime = bounds(DurationMs::ZERO, None);
+        if let Some(&(minimum, limit)) = self
+            .0
+            .range(..sent)
+            .next_back()
+            .and_then(|(_, changes)| changes.last())
+        {
+            lifetime = bounds(minimum, limit);
+        }
+        for (&at, changes) in self.0.range(sent..) {
+            for &(minimum, limit) in changes {
+                if at >= lifetime.0 && at > sent {
+                    return lifetime;
+                }
+                lifetime = bounds(minimum, limit);
+                lifetime.0 = lifetime.0.max(at);
+            }
+        }
+        lifetime
+    }
+}
+
+/// Check a committed file end at the original sequencer timestamp (§8.3).
+pub fn check_attachment_floor(
+    class: RetentionClass,
+    sequenced_at: Timestamp,
+    end: Option<Timestamp>,
+    hide_until_floor: bool,
+) -> Result<(), Error> {
+    if let Some(at) = end {
+        if at <= sequenced_at {
+            return Err(Error::Refused(Outcome::PolicyDenied));
+        }
+        if !hide_until_floor && at < add(sequenced_at, class.floor())? {
+            return Err(Error::Refused(Outcome::BurnConflictsRetentionFloor));
+        }
     }
     Ok(())
 }
@@ -246,6 +406,57 @@ pub struct ResolvedPolicy {
     pub attachment: HeaderBurnClass,
 }
 
+/// A time limit confirmed for the messages already seen by the editor (§8.3).
+/// Its signed cut is a sequence number, independent of every device's clock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Tightening {
+    pub through: rtk_types::Seq,
+    pub trigger: BurnTrigger,
+}
+
+impl Tightening {
+    pub fn valid(&self) -> bool {
+        matches!(
+            self.trigger,
+            BurnTrigger::AtTime { .. } | BurnTrigger::AfterDuration { .. }
+        )
+    }
+}
+
+/// Preserve permanent control state and the read and request contracts as sent.
+/// Dispute evidence therefore still waits for its request to close.
+pub fn timed_class(
+    rules: &[Tightening],
+    seq: rtk_types::Seq,
+    header: &rtk_proto::PublicHeader,
+) -> HeaderBurnClass {
+    let original = &header.burn_class;
+    if rules.is_empty()
+        || matches!(
+            header.kind,
+            rtk_types::Kind::Control | rtk_types::Kind::Checkpoint
+        )
+        || original.triggers.triggers().iter().any(|t| {
+            !matches!(
+                t,
+                BurnTrigger::AtTime { .. } | BurnTrigger::AfterDuration { .. }
+            )
+        })
+    {
+        return original.clone();
+    }
+    let additional = HeaderBurnClass {
+        triggers: BurnClass::new(
+            rules
+                .iter()
+                .filter(|r| seq <= r.through && r.valid())
+                .map(|r| r.trigger),
+        ),
+        hide_until_floor: false,
+    };
+    tighten(original, &additional)
+}
+
 /// Retaining all old triggers ensures a later policy never loosens a sent message.
 /// Hide-until-floor is the sender's choice; a tightening cannot enable it silently.
 pub fn tighten(original: &HeaderBurnClass, additional: &HeaderBurnClass) -> HeaderBurnClass {
@@ -294,15 +505,23 @@ impl AcceptanceContract {
         class: &HeaderBurnClass,
         sequenced_at: Timestamp,
     ) -> Result<(), Error> {
+        self.check_evidence(envelope, class, sequenced_at, None)
+    }
+
+    /// Include the first sealed file end, resolved at acceptance (§8.4).
+    pub fn check_evidence(
+        &self,
+        envelope: &Envelope,
+        class: &HeaderBurnClass,
+        sequenced_at: Timestamp,
+        first_file_end: Option<Timestamp>,
+    ) -> Result<(), Error> {
         if !self.independently_reproducible {
             return Ok(());
         }
         let end = self.retain_until()?;
         let conflict = || Error::Refused(Outcome::BurnConflictsAcceptanceContract);
-        if envelope
-            .retention
-            .attachment_deadline()
-            .is_some_and(|at| at < end)
+        if first_file_end.is_some_and(|at| at < end)
             || envelope
                 .ceiling_at(sequenced_at)?
                 .is_some_and(|at| at < end)

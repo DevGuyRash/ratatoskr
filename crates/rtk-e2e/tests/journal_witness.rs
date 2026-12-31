@@ -234,6 +234,7 @@ async fn periodic_publication_uses_independent_tls_witnesses_and_restore_consume
     let unchanged = std::fs::read(&configuration.retained_heads).unwrap();
     primary_reads.take_reads();
     authority_reads.take_reads();
+    authority_reads.take_heads();
     for mode in 0..=2 {
         bad_mode.store(mode, std::sync::atomic::Ordering::SeqCst);
         broker
@@ -253,12 +254,19 @@ async fn periodic_publication_uses_independent_tls_witnesses_and_restore_consume
         );
         assert_eq!(
             authority_reads
-                .take_reads()
+                .take_heads()
                 .into_iter()
-                .filter(|(s, _)| *s == scope)
-                .collect::<Vec<_>>(),
-            vec![(scope, 2)],
-            "successive audit cycles start after the collected authority entry"
+                .filter(|s| *s == scope)
+                .count(),
+            1,
+            "the audit and witness share one fresh authority head"
+        );
+        assert!(
+            !authority_reads
+                .take_reads()
+                .iter()
+                .any(|(s, _)| *s == scope),
+            "an unchanged authority head has no suffix to fetch"
         );
         assert_eq!(
             primary_reads.take_reads(),
@@ -274,6 +282,7 @@ async fn periodic_publication_uses_independent_tls_witnesses_and_restore_consume
     assert_eq!(restarted.mode, rtk_broker::ServingMode::Serving);
     primary_reads.take_reads();
     authority_reads.take_reads();
+    authority_reads.take_heads();
     restarted.running.checkpoint_journals().await.unwrap();
     assert_eq!(
         leaves(),
@@ -283,17 +292,13 @@ async fn periodic_publication_uses_independent_tls_witnesses_and_restore_consume
     check_restart(&unchanged);
     restarted.running.checkpoint_journals().await.unwrap();
     assert_eq!(leaves(), before + 1);
-    let authority_reads = authority_reads.take_reads();
+    assert!(authority_reads.take_heads().contains(&scope));
     assert!(
-        authority_reads
+        !authority_reads
+            .take_reads()
             .iter()
-            .any(|(s, from)| *s == scope && *from == 2)
-    );
-    assert!(
-        authority_reads
-            .iter()
-            .all(|(s, from)| *s != scope || *from == 2),
-        "authority audit cursors survive restart"
+            .any(|(s, _)| *s == scope),
+        "the persisted audit cursor already covers the authority head after restart"
     );
     let reads = primary_reads.take_reads();
     assert!(

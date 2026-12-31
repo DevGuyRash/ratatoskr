@@ -12,9 +12,9 @@
 use super::{
     CONSTRUCTION, Service,
     windows::{
-        MAX_EXECUTABLE, MAX_FILE, Progress, Receipt, conformance, credential_file, data,
-        executable, hex, operator_file, optional, prefix, read_receipt, receipt, release, served,
-        service_account, service_directory, windows,
+        LAUNCHER, MAX_EXECUTABLE, MAX_FILE, Progress, Receipt, agent_image, conformance,
+        credential_file, data, executable, hex, operator_file, optional, prefix, read_receipt,
+        receipt, release, served, service_account, service_directory, windows,
     },
     windows_acl::{self as acl, Right},
 };
@@ -62,6 +62,8 @@ pub struct SystemInstaller {
     pub conformance: Option<PathBuf>,
     /// Refused: T-CELL is built on Linux only (§7.11).
     pub cell_init: Option<PathBuf>,
+    /// The saved image of the machines agents are confined in.
+    pub agent_image: Option<PathBuf>,
     /// The release trust (`ReleaseTrust`) to pin. Required first. Afterwards only the signers it
     /// names change it, by a rotation or a change of trust that a release record carries. One named
     /// then has to be what those changes lead to.
@@ -133,6 +135,16 @@ fn units(service: Service) -> [Unit; 2] {
     ]
 }
 
+/// The sandbox launcher ([`crate::sandbox::launcher`]). It keeps no key and answers for no person.
+fn launcher() -> Unit {
+    Unit {
+        name: LAUNCHER.into(),
+        description: "Ratatoskr sandbox launcher".into(),
+        arguments: vec!["sandbox-launcher".into()],
+        needs: None,
+    }
+}
+
 fn existing(manager: &ServiceManager, name: &str) -> Result<Option<Handle>> {
     const MISSING: i32 = 1060;
     match manager.open_service(name, ServiceAccess::ALL_ACCESS) {
@@ -196,7 +208,16 @@ fn register(manager: &ServiceManager, unit: &Unit) -> Result<()> {
     };
     let configured = || -> windows_service::Result<()> {
         service.set_description(&unit.description)?;
-        service.set_config_service_sid_info(ServiceSidType::Unrestricted)?;
+        // A restricted token (PRD §17.5): the service writes only where its own account, or
+        // everyone, may. What other groups of its account may write stays closed to it. See
+        // docs/notes/service-confinement.md.
+        // The launcher alone has the ordinary token of its account: `wslc` acts for it by that token,
+        // in directories that do not name the service.
+        service.set_config_service_sid_info(if unit.name == LAUNCHER {
+            ServiceSidType::Unrestricted
+        } else {
+            ServiceSidType::Restricted
+        })?;
         service.update_failure_actions(ServiceFailureActions {
             reset_period: ServiceFailureResetPeriod::After(Duration::from_secs(60)),
             reboot_msg: None,
@@ -221,6 +242,38 @@ fn register(manager: &ServiceManager, unit: &Unit) -> Result<()> {
     )
 }
 
+/// The task that runs the operator's starter ([`crate::agent::starter`]) while they are logged in.
+const STARTER_TASK: &str = r"\Ratatoskr\agent-starter";
+
+fn starter_task(action: &[&str]) -> Result<()> {
+    let mut arguments: Vec<&OsStr> = action.iter().map(OsStr::new).collect();
+    arguments.splice(1..1, ["/TN".as_ref(), STARTER_TASK.as_ref()]);
+    tool("schtasks.exe", &arguments, |code| code == 0)
+}
+
+/// Register it for the account whose SID is `operator`, without any right of an administrator. The
+/// scheduler looks every minute whether it still runs, since an upgrade ends it. `conhost` keeps a
+/// console window from opening.
+fn register_starter(operator: &str) -> Result<()> {
+    let host = windows().join("System32").join("conhost.exe");
+    let [host, program] = [host, executable()].map(|path| {
+        path.display()
+            .to_string()
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+    });
+    let task = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\"><RegistrationInfo><Description>Starts the agents that messages wake (Ratatoskr)</Description></RegistrationInfo><Triggers><LogonTrigger><Repetition><Interval>PT1M</Interval><StopAtDurationEnd>false</StopAtDurationEnd></Repetition><Enabled>true</Enabled><UserId>{operator}</UserId></LogonTrigger></Triggers><Principals><Principal id=\"Author\"><UserId>{operator}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals><Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><ExecutionTimeLimit>PT0S</ExecutionTimeLimit></Settings><Actions Context=\"Author\"><Exec><Command>{host}</Command><Arguments>--headless &quot;{program}&quot; agent-starter</Arguments></Exec></Actions></Task>"
+    );
+    let mut text = vec![0xff, 0xfe];
+    text.extend(task.encode_utf16().flat_map(u16::to_le_bytes));
+    let definition = installer().join("starter-task.xml");
+    replace(&definition, &text, &[])?;
+    let made = starter_task(&["/Create", "/F", "/XML", &definition.to_string_lossy()]);
+    remove(&definition)?;
+    made
+}
+
 /// Wait until `service` says that it serves; it is given up early once it stopped instead.
 fn wait_until_serving(service: &Handle) -> Result<()> {
     let since = Instant::now();
@@ -241,7 +294,12 @@ fn wait_until_serving(service: &Handle) -> Result<()> {
 
 /// Start every service, each after its custodian. A service reports that it runs once it serves.
 fn start(manager: &ServiceManager, services: &BTreeSet<Service>) -> Result<()> {
-    for unit in services.iter().flat_map(|service| units(*service)) {
+    let launcher = existing(manager, LAUNCHER)?.map(|_| launcher());
+    for unit in services
+        .iter()
+        .flat_map(|service| units(*service))
+        .chain(launcher)
+    {
         let service = existing(manager, &unit.name)?
             .ok_or_else(|| Error::absent("an installed service is not registered"))?;
         if service.query_status().map_err(managed)?.current_state == ServiceState::Stopped {
@@ -264,6 +322,7 @@ fn stop(manager: &ServiceManager, services: &BTreeSet<Service>) -> Result<()> {
     for unit in services
         .iter()
         .flat_map(|service| units(*service).into_iter().rev())
+        .chain([launcher()])
     {
         let Some(service) = existing(manager, &unit.name)? else {
             continue;
@@ -365,7 +424,7 @@ fn lock() -> Result<fs::File> {
 
 /// Put `bytes` at `path` whole, for the administrators and `readers`: a crash leaves the old file
 /// or the new one.
-fn replace(path: &Path, bytes: &[u8], readers: &[&str]) -> Result<()> {
+pub(super) fn replace(path: &Path, bytes: &[u8], readers: &[&str]) -> Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| Error::malformed("install file parent"))?;
@@ -389,14 +448,14 @@ fn replace(path: &Path, bytes: &[u8], readers: &[&str]) -> Result<()> {
     Ok(())
 }
 /// For everyone to read, as every file of the installation without a secret is.
-const PUBLIC: &[&str] = &[acl::EVERYONE];
+pub(super) const PUBLIC: &[&str] = &[acl::EVERYONE];
 
 /// The executable that was replaced last.
 fn retired() -> PathBuf {
     prefix().join("rtkd.replaced.exe")
 }
 
-fn remove(path: &Path) -> Result<()> {
+pub(super) fn remove(path: &Path) -> Result<()> {
     match fs::remove_file(path) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
         _ => Ok(()),
@@ -531,6 +590,7 @@ fn remove_service(manager: &ServiceManager, service: Service) -> Result<()> {
     for name in ["link", "api"] {
         remove(&credential_file(service, name))?;
     }
+    remove(&service.configured("import-device", "rce"))?;
     remove(&operator_file(service))
 }
 
@@ -793,6 +853,13 @@ impl SystemInstaller {
                 "rtkd: the keys do not count as separated from the operator's programs: no conformance record covers this build, so its services report SC-3 and refuse S2 uses until one is installed with --conformance"
             ),
         }
+        let image = match &self.agent_image {
+            Some(path) => Some(source(path, MAX_EXECUTABLE)?),
+            None => held(&agent_image())?,
+        };
+        if let Some(bytes) = image {
+            files.insert(agent_image(), bytes);
+        }
         for (platform, path) in &self.bridges {
             let bytes = source(path, MAX_FILE)?;
             #[cfg(feature = "notify")]
@@ -979,7 +1046,12 @@ impl SystemInstaller {
                 receipt.progress = Progress::Complete;
                 receipt.previous = BTreeMap::new();
                 write_receipt(&receipt)?;
-                start(&manager, &services)
+                start(&manager, &services)?;
+                // Only wakes wait for it, and the next login starts it too.
+                if starter_task(&["/Run"]).is_err() {
+                    eprintln!("rtkd: the operator's agent starter runs from their next login on");
+                }
+                Ok(())
             });
         let Err(error) = applied else {
             return give_up_undo();
@@ -1104,7 +1176,16 @@ fn put_in_place(
     for unit in services.iter().flat_map(|service| units(*service)) {
         register(manager, &unit)?;
     }
-    provision(services, &receipt.operator)
+    if plan.contains_key(&agent_image()) {
+        register(manager, &launcher())?;
+        let account = service_account(LAUNCHER)?;
+        directory(
+            &service_directory(LAUNCHER),
+            &[(account.as_str(), Right::Change)],
+        )?;
+    }
+    provision(services, &receipt.operator)?;
+    register_starter(&receipt.operator)
 }
 
 /// Remove the installation: its services, their state and keys, and every file it put in place.
@@ -1133,6 +1214,14 @@ pub fn uninstall(root: &Path) -> Result<()> {
     }
     removing.progress = Progress::Removing;
     write_receipt(&removing)?;
+    // An interrupted run may not have made them.
+    let _ = starter_task(&["/End"]);
+    let _ = starter_task(&["/Delete", "/F"]);
+    if let Some(registered) = existing(&manager, LAUNCHER)? {
+        stop(&manager, &BTreeSet::new())?;
+        registered.delete().map_err(managed)?;
+        remove_tree(&service_directory(LAUNCHER))?;
+    }
     for service in removing.services()? {
         remove_service(&manager, service)?;
     }

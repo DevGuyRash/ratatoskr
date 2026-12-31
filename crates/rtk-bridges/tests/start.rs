@@ -12,6 +12,8 @@ mod enrollment;
 mod platform;
 #[path = "../../rtk-sdk/tests/common/mod.rs"]
 mod sdk;
+#[path = "support/shown.rs"]
+mod shown;
 #[path = "support/world.rs"]
 mod world;
 use rtk_bridges::{
@@ -726,7 +728,7 @@ fn a_pair_cut_off_while_it_was_made_leaves_no_empty_space() {
         let j = Journey::new().await;
         let bridge = &j.s.member.endpoint;
         let before = bridge.spaces().await.unwrap().len();
-        let point = "bridge.pair.created";
+        let point = "bridge.pair.before_registration";
         rtk_env::failpoints::set(point, rtk_env::failpoints::Action::Error);
         j.talks("U-dan", BOB_HANDLE).await;
         rtk_env::failpoints::remove(point);
@@ -807,7 +809,7 @@ async fn whose_name_world() {
     pki.kt_named(carol, BOB_HANDLE, Active);
     later().await;
     {
-        let shown = world::Shown::default();
+        let shown = shown::Shown::default();
         let _guard = tracing::subscriber::set_default(shown.clone());
         assert_eq!(told(BOB_HANDLE).await, UNREACHABLE);
         assert_eq!(shown.0.load(std::sync::atomic::Ordering::SeqCst), 1);

@@ -98,6 +98,9 @@ pub mod classes {
     /// A source sequencer confirms a global burn for one projection (§8.8).
     pub const PROJECTION_END: StatementClass =
         StatementClass::new("ratatoskr.projection-end", KeyClass::Broker);
+    /// A sequencer names the key that goes on from it in one space (§18.4).
+    pub const SEQUENCER_HANDOVER: StatementClass =
+        StatementClass::new("ratatoskr.sequencer-handover", KeyClass::Broker);
     /// Sequencer signature on a tombstone.
     pub const TOMBSTONE: StatementClass =
         StatementClass::new("ratatoskr.tombstone", KeyClass::Broker);
@@ -189,6 +192,9 @@ pub mod classes {
         "ratatoskr.controller.derivative-loosen",
         KeyClass::Controller,
     );
+    /// A thread-specific release of a signed copy restriction.
+    pub const CONTROLLER_LIFT_THREAD: StatementClass =
+        StatementClass::new("ratatoskr.controller.lift-thread", KeyClass::Controller);
     /// The `consent:loosen` for one member's mentions.
     pub const CONTROLLER_MENTION_PULL: StatementClass =
         StatementClass::new("ratatoskr.controller.mention-pull", KeyClass::Controller);
@@ -201,6 +207,15 @@ pub mod classes {
     /// A secret `reveal` to a controller.
     pub const CONTROLLER_REVEAL: StatementClass =
         StatementClass::new("ratatoskr.controller.reveal", KeyClass::Controller);
+    /// A controller allows one exact reveal after the objection window (§12.9).
+    pub const CONTROLLER_REVEAL_ALLOW: StatementClass =
+        StatementClass::new("ratatoskr.controller.reveal-allow", KeyClass::Controller);
+    /// A controller allows one high-risk dispatch (§25 F1).
+    pub const CONTROLLER_DISPATCH_ALLOW: StatementClass =
+        StatementClass::new("ratatoskr.controller.dispatch-allow", KeyClass::Controller);
+    /// A controller's approval for an org-managed agent (§25 F1).
+    pub const CONTROLLER_APPROVAL: StatementClass =
+        StatementClass::new("ratatoskr.controller.approval", KeyClass::Controller);
     /// An external-key role binding (§4.11).
     pub const CONTROLLER_ROLE_BINDING: StatementClass =
         StatementClass::new("ratatoskr.controller.role-binding", KeyClass::Controller);
@@ -233,6 +248,7 @@ pub mod classes {
         BURN_REQUEST,
         TOMBSTONE,
         PROJECTION_END,
+        SEQUENCER_HANDOVER,
         CHECKPOINT,
         DEVICE_CERTIFICATE,
         DEVICE_CERTIFICATE_RECOVERY,
@@ -258,10 +274,14 @@ pub mod classes {
         CONTROLLER_VETO,
         CONTROLLER_DERIVATIVE_RELAX,
         CONTROLLER_DERIVATIVE_LOOSEN,
+        CONTROLLER_LIFT_THREAD,
         CONTROLLER_MENTION_PULL,
         CONTROLLER_BRIDGE_OPT_IN,
         CONTROLLER_ASK_ANSWER,
         CONTROLLER_REVEAL,
+        CONTROLLER_REVEAL_ALLOW,
+        CONTROLLER_DISPATCH_ALLOW,
+        CONTROLLER_APPROVAL,
         CONTROLLER_ROLE_BINDING,
         CEREMONY_CONFIRMATION,
         BUNDLE_MANIFEST,

@@ -558,6 +558,32 @@ impl Delivery {
             return Err(Outcome::TargetMismatch.into());
         }
         let target = registration.config.target.clone();
+        if registration.config.matrix_relay() {
+            if !crate::registration::relay_sealed_built(Platform::Matrix) {
+                return Err(Outcome::CapabilityAbsent.into());
+            }
+            match &self.body {
+                Body::Post { text, files, .. } => {
+                    return native_request(Request::MatrixRelay {
+                        registration: registration.config.id,
+                        room: target,
+                        action: rtk_custodian::adapter::platform::Relay::Post {
+                            text: text.clone(),
+                            files: files
+                                .iter()
+                                .map(|f| NativeFile {
+                                    name: f.name.clone(),
+                                    media_type: f.media_type.clone(),
+                                    bytes: f.bytes.clone(),
+                                })
+                                .collect(),
+                        },
+                    });
+                }
+                Body::Delete { .. } => {}
+                _ => return Err(Outcome::PolicyDenied.into()),
+            }
+        }
         let native = match &self.body {
             Body::Mms { text, urls } => Request::PostMedia {
                 target,
@@ -888,7 +914,7 @@ impl Delivery {
         if matches!(registration.config.mode, Mode::Notify { .. })
             || about.space != registration.config.space
             || text.is_empty()
-            || !fits_post(text, registration.config.platform)
+            || !fits_text(registration.config.platform, text)
         {
             return Err(Outcome::PolicyDenied.into());
         }
@@ -1187,7 +1213,7 @@ fn bounded_content(
     let mut text = text.to_owned();
     let kept_text = if omitted_file {
         mark_omission(&mut text, &locator_placeholder(locator), platform)
-    } else if !fits_post(&text, platform) {
+    } else if !fits_text(platform, &text) {
         text = locator_placeholder(locator);
         false
     } else {
@@ -1199,16 +1225,17 @@ fn bounded_content(
 
 /// Whether original text remains beside the omission marker.
 fn mark_omission(text: &mut String, marker: &str, platform: Platform) -> bool {
-    if fits_post(text, platform) && text.ends_with(marker) {
+    if text.ends_with(marker) && fits_text(platform, text) {
         return text.len() > marker.len();
     }
-    let marked = format!("{text}\n{marker}");
-    if text.is_empty() || !fits_post(&marked, platform) {
+    let had_text = !text.is_empty();
+    text.push('\n');
+    text.push_str(marker);
+    if !had_text || !fits_text(platform, text) {
         text.clear();
         text.push_str(marker);
         return false;
     }
-    *text = marked;
     true
 }
 
@@ -1237,24 +1264,26 @@ fn fit_mail<T>(
 fn locator_placeholder(locator: &Locator) -> String {
     format!("{WITHHELD_PLACEHOLDER} {}", locator.as_str())
 }
-/// Whether `text` is posted whole. In Telegram the custodian puts an invisible character behind the
-/// `@` of a name, so that nobody is mentioned, and that counts too.
-fn fits_post(text: &str, platform: Platform) -> bool {
-    let added = match platform {
-        Platform::Telegram => text.matches('@').count(),
-        _ => 0,
-    };
-    text.len() + added <= platform_text_limit(platform)
-}
-const fn platform_text_limit(platform: Platform) -> usize {
-    match platform {
-        Platform::Discord => 2_000,
-        Platform::Telegram => 4_096,
-        // Ten parts of a text message, which is as many as a carrier joins up again. Twilio
-        // refuses a longer one.
-        Platform::Sms => 1_530,
-        _ => 32 * 1024,
+fn fits_text(platform: Platform, text: &str) -> bool {
+    if text.len() > 32 * 1024 {
+        return false;
     }
+    #[cfg(feature = "custodian-http")]
+    if platform == Platform::Slack {
+        return rtk_custodian::adapter::platform::slack_text(text, []).is_some();
+    }
+    #[cfg(feature = "custodian-http")]
+    if platform == Platform::Telegram {
+        return rtk_custodian::adapter::platform::telegram_text(text).is_some();
+    }
+    text.len()
+        <= match platform {
+            Platform::Discord => 2_000,
+            // Ten parts of a text message, which is as many as a carrier joins up again. Twilio
+            // refuses a longer one.
+            Platform::Sms => 1_530,
+            _ => 32 * 1024,
+        }
 }
 struct System<'a, T, G> {
     delivery: &'a Delivery,
@@ -1333,8 +1362,22 @@ impl<T: PlatformTransport, G: BoundaryChecks> ExternalSystem for System<'_, T, G
         let _admitted = if kind == OutboundKind::PhoneEnd {
             None
         } else {
-            let Ok(admitted) = self.registration.admit(self.clock.now()).await else {
-                return failed(Outcome::PolicyDenied);
+            let admitted = if let Body::Delete { post } = &self.delivery.body {
+                // Only the exact platform object recorded for this registration.
+                let stored = self
+                    .registration
+                    .store
+                    .post_for(self.registration.config.id, self.delivery.message)
+                    .await;
+                if !matches!(stored, Ok(Some((ref id, _))) if id == post) {
+                    return failed(Outcome::PolicyDenied);
+                }
+                None
+            } else {
+                let Ok(admitted) = self.registration.admit(self.clock.now()).await else {
+                    return failed(Outcome::PolicyDenied);
+                };
+                Some(admitted)
             };
             if let Err(e) = self
                 .checks
@@ -1343,7 +1386,7 @@ impl<T: PlatformTransport, G: BoundaryChecks> ExternalSystem for System<'_, T, G
             {
                 return failed(e.0);
             }
-            Some(admitted)
+            admitted
         };
         let Ok(worker) = self.workers.acquire(
             self.registration.config.id,

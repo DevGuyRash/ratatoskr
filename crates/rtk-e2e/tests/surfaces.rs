@@ -1077,6 +1077,70 @@ async fn a_message_in_the_place_of_a_burn_notice_names_the_broker() {
     );
     let lost = status["broker_regressions"].as_array().unwrap();
     assert!(lost.iter().all(|of| of["scope"] == "device"), "{status}");
+    // Acknowledgment is neither a vote nor agreement to a fresh group.
+    // The last position before the conflict is a limit, never a checkpoint
+    // that everybody can be assumed to have seen.
+    let evidence = &status["contradiction"];
+    assert_eq!(evidence["fault"]["last_before"], last.0 - 1, "{status}");
+    let guidance = evidence["guidance"].as_str().unwrap();
+    for part in [
+        "does not prove agreement",
+        "quorum",
+        "fresh encrypted group",
+        "each remaining member",
+    ] {
+        assert!(guidance.contains(part), "{guidance}");
+    }
+    let recover = ["space", "recover"];
+    let acknowledge = json!({"step": "acknowledge-contradiction", "space": space});
+    let (outcome, proposal, _) = bob.told(&recover, acknowledge).await;
+    assert_eq!(outcome, Outcome::CeremonyRequired);
+    bob.confirm(&proposal).await;
+    for args in [
+        json!({"step":"propose","space":space}),
+        json!({"step":"propose","space":space,"members":[bob.principal]}),
+    ] {
+        let (outcome, proposal, reason) = bob.told(&recover, args).await;
+        assert_eq!(outcome, Outcome::Fenced, "{reason}");
+        assert!(proposal.is_null());
+        assert_eq!(reason, guidance);
+    }
+    let name = space.to_string();
+    // Stop before decoding the operator's inputs or asking for any vote.
+    let path = home.path().join("unread.json");
+    std::fs::write(&path, r#"{"offer":"unread","vote":"unread"}"#).unwrap();
+    let file = path.to_str().unwrap();
+    for command in [
+        vec!["space", "successors", &name],
+        vec!["space", "approve-successor", &name, "--offer", file],
+        vec![
+            "space",
+            "successors",
+            &name,
+            "--follow",
+            "--offer",
+            file,
+            "--vote",
+            file,
+        ],
+    ] {
+        let (_, reply) = bob.daemon.cli(&command, None).await;
+        assert_eq!(reply["reply"]["outcome"], "capability-absent", "{reply}");
+        assert_eq!(reply["reply"]["reason"], guidance, "{reply}");
+        assert!(reply["reply"]["proposal_id"].is_null());
+    }
+    assert_eq!(
+        bob.send(space, "still stopped").await["outcome"],
+        "policy-denied"
+    );
+    let after = bob
+        .done(&["space", "recovery"], json!({"space": space}))
+        .await;
+    assert!(!after["contradiction"]["acknowledged_at"].is_null());
+    assert_eq!(
+        after["contradiction"]["evidence_digest"],
+        evidence["evidence_digest"]
+    );
     bob.say(id(&solo), "my other space goes on").await;
     bob.hears(id(&solo), "my other space goes on").await;
     broker.stop().await;

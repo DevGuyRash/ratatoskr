@@ -69,7 +69,7 @@ where
         .into_iter()
         .map(|r| rtk_policy::Right::new(r).unwrap())
         .collect();
-    let plan = prepare(
+    let draft = resolve(
         spec,
         &CreationAuthority {
             rights,
@@ -80,14 +80,17 @@ where
             ceiling_at: None,
             locked: false,
             gateway_accepted: true,
-            approval_required: false,
             approved_scope: None,
             confirmed_scope: None,
         },
         now,
         &rtk_policy::OperationRegistry::core(),
+        &Default::default(),
     )
     .unwrap();
+    let confirmation = draft.declaration().confirmation_scope().unwrap();
+    let scope = draft.declaration().scope.digest().unwrap();
+    let plan = draft.authorize(Some(confirmation), Some(scope)).unwrap();
     let declaration = plan.declaration().clone();
     let key = rtk_crypto::EffectKey::generate(&mut rtk_crypto::OsRng);
     let attempt = rtk_proto::AttemptRecord {

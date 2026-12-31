@@ -111,7 +111,7 @@ impl Endpoint {
                         annotation: &held.annotation,
                     },
                     &roster,
-                    &crate::sequencer::key(ctx, space)?,
+                    &crate::sequencer::key_at(ctx, space, held.annotation.statement.seq)?,
                 )?;
             }
             let tombstones = ctx.tx.scan::<rtk_proto::Signed<rtk_proto::Tombstone>>(

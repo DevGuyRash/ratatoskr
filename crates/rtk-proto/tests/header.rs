@@ -399,3 +399,18 @@ fn secret_names_policies_and_uses_never_reach_broker_visible_records() {
     );
     assert_eq!(sent.deliver.header.statement.kind, Kind::Secret);
 }
+
+proptest::proptest! {
+    #[test]
+    fn presentation_proves_the_session_and_device(bytes in proptest::collection::vec(proptest::prelude::any::<u8>(), 1..256)) {
+        let key = rtk_crypto::SigningKey::generate(&mut rtk_crypto::OsRng, rtk_crypto::KeyClass::Session);
+        let device = rtk_types::DeviceId::from_bytes([1;16]);
+        let other = rtk_types::DeviceId::from_bytes([2;16]);
+        let token = CapabilityRef(bytes);
+        let mut proof = token.clone().present(device, &key).unwrap();
+        assert_eq!(proof.presentation(device).unwrap(), Some((key.verifying_key(), token)));
+        assert!(proof.presentation(other).is_err());
+        *proof.0.last_mut().unwrap() ^= 1;
+        assert!(proof.presentation(device).is_err());
+    }
+}

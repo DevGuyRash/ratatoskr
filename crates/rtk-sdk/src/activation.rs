@@ -193,6 +193,7 @@ pub(crate) fn open_request(
     };
     if held_off(ctx, &record)?
         || held.requester == me
+        || !held.dispatch_allowed(ctx, &record)?
         || held.result.is_some()
         || held.deadline <= ctx.now
         || crate::request_lifecycle::load(ctx, &held)?
@@ -338,14 +339,34 @@ fn reclaim(ctx: &Ctx<'_>) -> Result<()> {
     Ok(())
 }
 
+fn current_consent(ctx: &Ctx<'_>, message: MessageRef) -> Result<bool> {
+    let Some(held) = receive::message(ctx.tx, message.space, message.seq)? else {
+        return Ok(false);
+    };
+    if held.header.statement.kind != rtk_types::Kind::Request {
+        return Ok(true);
+    }
+    let Some(request) =
+        crate::request::load(ctx.tx, message.space, held.header.statement.request_id)?
+    else {
+        return Ok(false);
+    };
+    let record = space::load(ctx.tx, message.space)?;
+    request.dispatch_allowed(ctx, &record)
+}
+
 fn unread_at(
-    tx: &Tx<'_>,
+    ctx: &Ctx<'_>,
     key: &[u8],
     addressed_only: impl FnOnce(SpaceId) -> bool,
 ) -> Result<Option<Unread>> {
+    let tx = ctx.tx;
     let Some(entry) = tx.get::<InboxEntry>(kind::INBOX, key)? else {
         return Ok(None);
     };
+    if entry.kind == rtk_types::Kind::Request && !current_consent(ctx, entry.message)? {
+        return Ok(None);
+    }
     Ok(
         receive::message(tx, entry.message.space, entry.message.seq)?.map(|held| Unread {
             context_only: entry.context_only(addressed_only(entry.message.space)),
@@ -730,11 +751,29 @@ impl Endpoint {
     /// Authorize the launch with a briefing that shows `shown`: from here on the run may have
     /// reached the agent. Every wake it carries is reported `dispatch-attempted` through tier D.
     pub async fn start_activation(&self, id: ActivationId, shown: Vec<MessageRef>) -> Result<()> {
+        self.authorize_briefing(Some(id), shown, Vec::new()).await
+    }
+
+    /// Recheck the messages and request metadata supplying a briefing, at launch
+    /// or immediately before returning a hook. Metadata alone earns no receipt.
+    pub async fn authorize_briefing(
+        &self,
+        id: Option<ActivationId>,
+        shown: Vec<MessageRef>,
+        references: Vec<MessageRef>,
+    ) -> Result<()> {
         self.run(move |ctx| {
-            let mut run = require(ctx.tx, id)?;
-            if run.started {
+            let run = id.map(|id| require(ctx.tx, id)).transpose()?;
+            if run.as_ref().is_some_and(|run| run.started) {
                 return Err(Outcome::CasConflict.into());
             }
+            let wakes = run.iter().flat_map(|run| &run.messages);
+            for &message in wakes.chain(&shown).chain(&references) {
+                if !current_consent(ctx, message)? {
+                    return Err(Outcome::DeclinedByExecutor.into());
+                }
+            }
+            let Some(mut run) = run else { return Ok(()) };
             run.started = true;
             run.shown = shown;
             ctx.tx.put(kind::SINGLETON, RUN, &run)?;
@@ -945,7 +984,7 @@ impl Endpoint {
                         page.presented += 1;
                         continue;
                     }
-                    let Some(unread) = unread_at(ctx.tx, &key, |space| {
+                    let Some(unread) = unread_at(ctx, &key, |space| {
                         spaces.get(&space).copied().unwrap_or(false)
                     })?
                     else {
@@ -983,7 +1022,7 @@ impl Endpoint {
                     if unread.len() >= limit {
                         return Ok(unread);
                     }
-                    if let Some(message) = unread_at(ctx.tx, &key, |_| only)? {
+                    if let Some(message) = unread_at(ctx, &key, |_| only)? {
                         unread.push(message);
                     }
                 }

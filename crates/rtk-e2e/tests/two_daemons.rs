@@ -602,15 +602,17 @@ async fn a_new_administrator_ends_a_link_from_the_room_indicator() {
     let created = completed(
         pair.alice
             .call::<ops::LinkCreate>(&LinkCreateRequest {
+                receive_for: None,
+                drop_offer: None,
                 passphrase_transfer: None,
                 uses: Some(3),
                 shortener: None,
                 space,
                 level: rtk_types::LinkLevel::L1,
                 verb: rtk_policy::LinkVerb::Post,
-                mode: rtk_policy::RetrievalMode::Repeatable,
+                mode: Some(rtk_policy::RetrievalMode::Repeatable),
                 messages: vec![],
-                expiry,
+                expiry: Some(expiry),
                 rights: vec![],
                 gateway: None,
                 approval: None,
@@ -716,15 +718,17 @@ async fn secret_box(pair: &Pair, daemon: &Daemon, creator: PrincipalId) -> Strin
         "rate": {"uses": 10, "per": 60_000},
     }]);
     let request = LinkCreateRequest {
+        receive_for: None,
+        drop_offer: None,
         passphrase_transfer: None,
         uses: Some(2),
         shortener: None,
         space: pair.space,
         level: rtk_types::LinkLevel::L1,
         verb: rtk_policy::LinkVerb::Post,
-        mode: rtk_policy::RetrievalMode::Repeatable,
+        mode: Some(rtk_policy::RetrievalMode::Repeatable),
         messages: vec![],
-        expiry: now.saturating_add(DurationMs::from_hours(2)),
+        expiry: Some(now.saturating_add(DurationMs::from_hours(2))),
         rights: vec![],
         gateway: None,
         approval: None,
@@ -802,6 +806,7 @@ async fn custodian_ledger(
         cells: rtk_custodian::CellBackend::Unavailable,
         rng: Box::new(rand_core::OsRng),
         gate_minted_lifetime: rtk_custodian::CustodianConfig::DEFAULT_GATE_MINTED_LIFETIME,
+        designations: Default::default(),
         reviewed_adapters: Default::default(),
     })
     .await

@@ -155,6 +155,9 @@ pub mod ops {
     pub const OVERLOADED: &str = "overloaded";
 }
 
+/// Maximum total attachments on one message, checked before upload (§7.9).
+pub const MAX_ATTACHMENTS: usize = 64;
+
 /// Metadata reported with the authenticated send (§9.3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SendAudit {
@@ -177,6 +180,9 @@ pub struct ParentProof {
 /// state generation rides along, signed with the frame batch (§4.6).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SendMessage {
+    /// Submission only. Never copied into delivery or deduplication.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_instruction: Option<crate::Signed<crate::files::FileInstruction>>,
     /// The sender's account of the sealed decision, effective on acceptance.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audit: Option<SendAudit>,
@@ -253,6 +259,9 @@ pub struct Denial {
     pub message: MessageRef,
     /// Why.
     pub outcome: Outcome,
+    /// Only for a rule marked for disclosure. The broker cannot read it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sealed_rule: Option<rtk_crypto::HpkeEnvelope>,
 }
 
 /// Read a space from a cursor (§5); allowed even when the broker is fail-closed (§19).
@@ -300,6 +309,9 @@ pub struct AttemptAck {
     pub position: u64,
     /// Whether the append had already landed (a retry with the same dedup key).
     pub deduplicated: bool,
+    /// For an attempt, the broker's signature on its AttemptCommit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub commit: Option<rtk_crypto::Signature>,
     /// For a reconciliation, the broker's signature on its ReconciliationCommit.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reconciliation: Option<rtk_crypto::Signature>,
@@ -314,6 +326,8 @@ impl<'de> Deserialize<'de> for AttemptAck {
             position: u64,
             deduplicated: bool,
             #[serde(default)]
+            commit: crate::compat::Newer<Option<rtk_crypto::Signature>>,
+            #[serde(default)]
             reconciliation: crate::compat::Newer<Option<rtk_crypto::Signature>>,
         }
         let fields: Fields = crate::compat::fields(deserializer)?;
@@ -321,6 +335,7 @@ impl<'de> Deserialize<'de> for AttemptAck {
             attempt_id: fields.attempt_id,
             position: fields.position,
             deduplicated: fields.deduplicated,
+            commit: fields.commit.0,
             reconciliation: fields.reconciliation.0,
         })
     }

@@ -408,7 +408,14 @@ impl Coordinator {
             _ => {}
         }
         match rpc {
-            Rpc::Append(request) => Some(Answer::Appended(self.raft.append_entries(request).await)),
+            Rpc::Append(request) => {
+                if request.entries.len() > MAX_APPEND_ENTRIES / 2
+                    && rtk_env::failpoint!("raft.large_append").is_err()
+                {
+                    return None;
+                }
+                Some(Answer::Appended(self.raft.append_entries(request).await))
+            }
             Rpc::Vote(request) => Some(Answer::Voted(self.raft.vote(request).await)),
             Rpc::Snapshot(request) => {
                 let end = request.offset.checked_add(request.data.len() as u64)?;
@@ -482,7 +489,22 @@ impl RaftNetwork<TypeConfig> for Network {
         AppendEntriesResponse<NodeId>,
         RPCError<NodeId, openraft::EmptyNode, RaftError<NodeId>>,
     > {
-        match self.call(Rpc::Append(rpc), options).await {
+        // OpenRaft cancels the whole call after one heartbeat even during
+        // catch-up. Before then ask it to retry a smaller prefix of the
+        // same range. Only a positive reply can advance replication.
+        let count = rpc.entries.len();
+        let soft = options.soft_ttl();
+        let call = self.call(Rpc::Append(rpc), options);
+        let reply = if count > 1 {
+            tokio::time::timeout(soft, call).await.map_err(|_| {
+                RPCError::PayloadTooLarge(openraft::error::PayloadTooLarge::new_entries_hint(
+                    (count / 2) as u64,
+                ))
+            })?
+        } else {
+            call.await
+        };
+        match reply {
             Some(Answer::Appended(result)) => {
                 result.map_err(|error| RPCError::RemoteError(RemoteError::new(self.target, error)))
             }

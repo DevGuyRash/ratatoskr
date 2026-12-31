@@ -43,6 +43,16 @@ pub enum ValueSource {
     File,
 }
 
+/// The exact policy and byte count shown before local entry (§7.11).
+#[derive(PartialEq, Eq, Serialize, Deserialize)]
+pub struct EntryPreview {
+    pub space: rtk_types::SpaceId,
+    pub display_name: String,
+    pub expires: Timestamp,
+    pub policy: UsePolicy,
+    pub value_len: u64,
+}
+
 /// The local creator's authenticated context on the ingest socket.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreatorContext {
@@ -636,6 +646,30 @@ pub enum GateCall {
         generation: rtk_types::Generation,
         creator: rtk_types::PrincipalId,
     },
+    /// The authenticated daemon reserves local entry at its remote custodian (§7.11).
+    /// Only the custodian's own ingest listener accepts the value.
+    PlanEntry {
+        creator: CreatorContext,
+        request: IngestRequest,
+        expires: Timestamp,
+    },
+    /// The separate confirmation of that import, after local entry.
+    ActivateEntry {
+        creator: CreatorContext,
+        handle: SecretHandleId,
+        confirmation: Signed<CeremonyConfirmation>,
+        device_key: VerifyingKey,
+        grants: Vec<Signed<ControllerGrant>>,
+        evidence: crate::ingest::Delivery,
+    },
+    /// §17.3. Begin the bound use, pausing after TLS until the endpoint checks the source.
+    ConnectWebhook {
+        call: Box<UseCall>,
+        internal: bool,
+        source: Option<std::net::IpAddr>,
+    },
+    /// Release only the connected attempt that asked, once.
+    ReleaseWebhook { nonce: [u8; 32], allowed: bool },
     /// §7.11 Only a locally approved recovery key, and never a partitioned slice.
     BackupCustody {
         recovery: X25519Public,
@@ -835,6 +869,13 @@ pub enum GateCall {
     },
     /// The current §3.9 rollback anchor verdict, independent of any handle.
     VQuorum,
+    /// Classify every proposed use before the creator signs the policy (§25 F2).
+    Classify {
+        uses: Vec<rtk_secrets::policy::UseClause>,
+        evidence: rtk_secrets::custody::CapabilityEvidence,
+    },
+    /// A gate refused the request before journaling. No token, parameters or effect.
+    RecordDenial(Box<Signed<UseRequest>>),
 }
 impl GateCall {
     /// Whether this call puts a value into the custodian's care or uses one there, for which a
@@ -852,6 +893,7 @@ impl GateCall {
                 | Self::Ledger { .. }
                 | Self::Unposted { .. }
                 | Self::Queued { .. }
+                | Self::Classify { .. }
                 | Self::AdapterClasses { .. }
                 | Self::CancelGeneration { .. }
                 | Self::Conformance
@@ -873,6 +915,10 @@ impl GateCall {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum GateAnswer {
     Recovery(rtk_secrets::registry::RecoveryDisclosure, Vec<String>),
+    /// A single-use reference to the policy awaiting local entry.
+    Entry(rtk_types::RequestId),
+    /// Only the sealed payload and public metadata can return from activation.
+    Activated(Box<IngestAnswer>),
     CustodyBackup(Box<(rtk_proto::CustodyBackup, crate::backup::BackupCoverage)>),
     NextCustodianKey(X25519Public),
     /// The next authority page to carry, including for an empty feed.
@@ -930,6 +976,7 @@ pub enum GateAnswer {
     Attempted(AttemptReport),
     /// Whether the operator-independent rollback bound holds (§3.9).
     VQuorum(bool),
+    Classified(rtk_secrets::custody::CapabilityEvidence),
 }
 
 /// The custodian's public identity for KT and the endpoint.

@@ -460,7 +460,7 @@ pub fn back_up(layout: &Layout, target: &Path, last: bool) -> Result<()> {
                 true => &[],
                 false => &[WITNESSED],
             };
-            copy_server(&layout.root, &staging.path, without)?;
+            copy_server(&layout.root, &staging.path, without, !last)?;
             rtk_env::failpoint!("server.backup.copied").map_err(domain)?;
         }
     }
@@ -527,14 +527,17 @@ fn require_whole(layout: &Layout) -> Result<()> {
 }
 
 /// Copy a server or a backup, without what it says about its own making.
-fn copy_server(from: &Path, to: &Path, without: &[&str]) -> Result<()> {
-    copy(from, to, &|name| {
+fn copy_server(from: &Path, to: &Path, without: &[&str], backup: bool) -> Result<()> {
+    // The active rotation is needed across a final move. Keeping it in a
+    // routine backup would undo key retirement (§7.9).
+    let keys = backup.then(|| from.join("broker/blobs/keys"));
+    copy(from, to, keys.as_deref(), &|name| {
         matches!(name, FINAL | UNFINISHED) || name.starts_with(USED) || without.contains(&name)
     })
 }
 
 /// Copy what `from` holds, `without` some of its own entries.
-fn copy(from: &Path, to: &Path, without: &dyn Fn(&str) -> bool) -> Result<()> {
+fn copy(from: &Path, to: &Path, omit: Option<&Path>, without: &dyn Fn(&str) -> bool) -> Result<()> {
     rtk_ipc::ensure_secure_socket_dir(to)?;
     let mut entries = std::fs::read_dir(from)?.collect::<std::io::Result<Vec<_>>>()?;
     let rank = |name: &str| match name {
@@ -551,8 +554,9 @@ fn copy(from: &Path, to: &Path, without: &dyn Fn(&str) -> bool) -> Result<()> {
         let text = name.to_string_lossy();
         let kind = entry.file_type()?;
         let (source, target) = (entry.path(), to.join(&name));
-        // These describe a particular restore, never a later copy of the server.
-        if without(&text)
+        // The reports describe a particular restore, never a later copy of the server.
+        if omit == Some(source.as_path())
+            || without(&text)
             || (from.ends_with("broker")
                 && matches!(
                     &*text,
@@ -566,7 +570,7 @@ fn copy(from: &Path, to: &Path, without: &dyn Fn(&str) -> bool) -> Result<()> {
             continue;
         }
         if kind.is_dir() {
-            copy(&source, &target, &|_| false)?;
+            copy(&source, &target, omit, &|_| false)?;
         } else if !kind.is_file()
             || ["-wal", "-shm", "-journal", ".init-lock"]
                 .iter()
@@ -703,9 +707,9 @@ pub fn restore(backup: &Path, layout: &Layout, witnessed: Option<&Path>) -> Resu
 
 /// Copy a backup into `partial` and have its configuration name the directory it becomes.
 fn fill(source: &Layout, partial: &Path, layout: &Layout, witnessed: Option<&Path>) -> Result<()> {
-    copy_server(&source.root, partial, &[])?;
+    copy_server(&source.root, partial, &[], false)?;
     if let Some(witnessed) = witnessed {
-        copy(witnessed, &partial.join(WITNESSED), &|_| false)?;
+        copy(witnessed, &partial.join(WITNESSED), None, &|_| false)?;
     }
     let witnessing = partial.join("broker/witnessing.rce");
     if witnessing.try_exists()? {

@@ -319,6 +319,31 @@ async fn journey() {
     let after = custody.explain(handle).await.unwrap();
     assert_eq!(after.ledger, before.ledger);
     assert_eq!(after.remaining_bits, before.remaining_bits);
+    // A refusal belongs to the receiving space even when the gift names an alias.
+    let invalid = SecretUseRequest {
+        request: RequestId::from_bytes([3; 16]),
+        use_name: "not-granted".into(),
+        ..request.clone()
+    };
+    let refused = b.daemon.call::<ops::SecretUse>(&invalid).await.reply;
+    assert!(matches!(
+        refused,
+        Reply::Reported {
+            outcome: Outcome::SecretUseDenied { .. },
+            ..
+        }
+    ));
+    let recorded = custody.explain(handle).await.unwrap();
+    assert!(recorded.ledger.iter().any(|entry| {
+        let row = &entry.statement;
+        row.seq > after.ledger.last().map_or(0, |e| e.statement.seq)
+            && matches!(row.outcome, Some(Outcome::SecretUseDenied { .. }))
+            && row
+                .scope
+                .as_ref()
+                .is_some_and(|scope| scope.space == delivery)
+    }));
+    assert_eq!(b.remaining(handle).await, Some(1));
     let used = b.daemon.call::<ops::SecretUse>(&request).await.reply;
     assert!(matches!(used, Reply::Completed { .. }), "{used:?}");
     tokio::time::timeout(sdk::WAIT, server)

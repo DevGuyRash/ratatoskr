@@ -572,7 +572,11 @@ async fn consent_narrow_and_withdraw_sequence_only_derivative_rules() {
     .manifest
     .decode()
     .unwrap();
-    assert_eq!(projection.statement.rules.len(), 2); // The initial global derivative allowance and its space restriction.
+    assert_eq!(projection.statement.rules.len(), 1);
+    assert_eq!(
+        projection.statement.rules[0].decision(),
+        rtk_proto::ConsentDecision::Deny
+    );
     assert!(
         projection
             .statement
@@ -584,7 +588,7 @@ async fn consent_narrow_and_withdraw_sequence_only_derivative_rules() {
         a.call::<ops::ConsentNarrow>(&ConsentNarrowRequest {
             base_version: 2,
             changes: vec![ConsentNarrowChange::ChangeDecision {
-                rule: 9,
+                rule: 10,
                 decision: NarrowDecision::Ask,
             }],
         })
@@ -2232,6 +2236,7 @@ async fn changed_retry_leaves_a_stored_attachment_view_for_its_recipient() {
     });
     source.derivative_policy = Some(Default::default());
     source.attachments.push(AttachmentInput {
+        expires_after: None,
         name: "one.txt".into(),
         media_type: "text/plain".into(),
         expires_at: None,
@@ -2259,6 +2264,7 @@ async fn changed_retry_leaves_a_stored_attachment_view_for_its_recipient() {
     let mut retry = proposed_send(f.space, None);
     let first = api::completed(b.call::<ops::MessageSend>(&retry).await);
     retry.attachments.push(AttachmentInput {
+        expires_after: None,
         name: "copy.txt".into(),
         media_type: "text/plain".into(),
         expires_at: None,
@@ -2899,6 +2905,20 @@ async fn an_opted_in_consent_rule_is_enforced_at_the_broker_and_disclosed_to_hos
         .collect();
     assert_eq!(disclosed.len(), 1);
     assert_eq!(disclosed[0].action, rtk_proto::ConsentAction::Dispatch);
+    let disclosure = async || {
+        f.members[1]
+            .endpoint()
+            .space_inventories(f.space)
+            .await
+            .unwrap()
+            .combinations
+            .reductions
+            .into_iter()
+            .find(|r| r.id.to_string() == "LR-15")
+    };
+    let visible = disclosure().await.unwrap();
+    assert!(visible.description.contains("consent"));
+    assert!(!visible.description.contains("shortener"));
     reported(
         a.call::<ops::RequestSubmit>(&proposed).await,
         Outcome::DeclinedByRecipientPolicy,
@@ -2907,6 +2927,7 @@ async fn an_opted_in_consent_rule_is_enforced_at_the_broker_and_disclosed_to_hos
     let removed = api::completed(b.call::<ops::ConsentBrokerFilter>(&filter(vec![])).await);
     assert_eq!(removed.version, 2);
     assert!(removed.disclosed_to_host.is_empty());
+    assert!(disclosure().await.is_none());
     api::completed(a.call::<ops::RequestSubmit>(&request(173)).await);
     reported(
         b.call::<ops::ConsentBrokerFilter>(&filter(vec![99])).await,

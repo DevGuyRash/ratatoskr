@@ -36,7 +36,7 @@ impl PassThroughPlan {
             return Err(Error::denied("exact HTTPS origin required"));
         }
         check_variable(variable)?;
-        sandbox.validate()?;
+        sandbox.validate_content()?;
         Ok(Self {
             handle,
             origin,

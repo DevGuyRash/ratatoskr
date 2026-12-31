@@ -16,6 +16,9 @@ use crate::error::{BrokerError, BrokerResult};
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BrokerConfig {
+    /// Operator limits for the broker's outgoing webhooks.
+    #[serde(default)]
+    pub webhooks: WebhookConfig,
     /// Directory subjects suppressed by this operator (§13.3), including later revisions.
     #[serde(default)]
     pub suppressed_cards: Vec<rtk_proto::CardSubject>,
@@ -46,6 +49,10 @@ pub struct BrokerConfig {
     pub push: PushConfig,
     /// Peering with other brokers (§18), when this broker federates.
     pub federation: Option<FederationConfig>,
+    /// Servers that took single conversations over (§18.4). Readers of a copy ask them through
+    /// this server whether the original was deleted (§8.8).
+    #[serde(default)]
+    pub replacements: Vec<Replacement>,
     /// Automatic HTTP-01 certificate renewal (§4.9, §5); paths resolve under state.dir.
     #[cfg(feature = "acme")]
     pub acme: Option<rtk_net::renewal::AcmeConfig>,
@@ -177,6 +184,12 @@ impl BrokerConfig {
     }
 
     /// Resolve a path from the configuration against the state directory.
+    pub fn signing_directory(&self) -> PathBuf {
+        self.state.successor.map_or_else(
+            || self.state.dir.clone(),
+            |n| self.state.dir.join(format!("sequencer-{n}")),
+        )
+    }
     pub fn state_path(&self, path: &Path) -> PathBuf {
         if path.is_absolute() {
             path.to_owned()
@@ -214,6 +227,18 @@ pub struct DailyGatewaySeed {
     pub seed_file: PathBuf,
 }
 
+/// Destination policy for webhook challenges, ping and member delivery (§17.3).
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WebhookConfig {
+    /// Empty allows all otherwise eligible public HTTPS origins.
+    pub allowed_origins: Vec<String>,
+    /// Takes precedence over the allowed list.
+    pub denied_origins: Vec<String>,
+    /// Local bind address, with no fallback.
+    pub source_address: Option<std::net::IpAddr>,
+}
+
 /// The TLS listener.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -243,6 +268,14 @@ pub struct ServerConfig {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StateConfig {
+    /// A fresh signing-key directory below the same surviving server state.
+    /// The original server omits this. Each replacement takes a new number.
+    pub successor: Option<std::num::NonZeroU32>,
+    /// The directory holding the former server's `broker.seed` if that no longer lies in `dir`.
+    /// A replacement needs it once, while it is installed, to take over the attachments of
+    /// earlier messages (§18.4). Without it they are withheld and the rest goes on.
+    #[serde(default)]
+    pub former_seed: Option<PathBuf>,
     /// The directory holding `broker.seed` and relative database paths.
     pub dir: PathBuf,
     /// RCE-encoded principal KT entries installed by an operator before first service use.
@@ -493,6 +526,8 @@ pub struct Limits {
     pub retry_after_ms: u64,
     /// The largest request hop count accepted (§6.4).
     pub max_hops: u32,
+    /// How long a join request may wait for a decision (§13.9).
+    pub airlock_window_ms: u64,
     /// Maximum claim lease length (§14.2). Longer requests are refused, never silently shortened.
     pub claim_lease_ms: u64,
     /// A long-poll waits at most this long.
@@ -541,6 +576,7 @@ impl Default for Limits {
             catch_up_page: 128,
             retry_after_ms: 1_000,
             max_hops: crate::config::DEFAULT_MAX_HOPS,
+            airlock_window_ms: rtk_types::defaults::AIRLOCK_WINDOW.as_millis(),
             claim_lease_ms: rtk_proto::CLAIM_LEASE.as_millis(),
             long_poll_ms: 25_000,
             compute_threads: 0,
@@ -580,6 +616,7 @@ impl Limits {
             || self.write_timeout_ms == 0
             || self.session_ttl_ms == 0
             || self.replay_window_ms == 0
+            || self.airlock_window_ms == 0
             || self.claim_lease_ms == 0
             || self.wake_budget_window_ms == 0
             || self.max_blob_chunks == 0
@@ -641,6 +678,10 @@ pub struct RateLimits {
     pub secret_revocations: Rate,
     /// Handle and KT lookups, per caller.
     pub lookups: Rate,
+    /// Refused cursor reads, shared by all devices of a principal.
+    pub refused_cursors: Rate,
+    /// Refused cursor reads on one authenticated session.
+    pub refused_cursors_per_session: Rate,
     /// Directory searches, per caller.
     pub directory_searches: Rate,
     /// Searches of transparent spaces, per member and per org.
@@ -653,7 +694,7 @@ pub struct RateLimits {
     pub reactions: Rate,
     /// Push pings, per device.
     pub pings: Rate,
-    /// Link fetches, per address.
+    /// Link fetches, per address and independently per link across all readers.
     pub link_fetches: Rate,
     /// Link and paste creations, per identity and per org (§13.3).
     pub link_creations: Rate,
@@ -677,6 +718,10 @@ impl Default for RateLimits {
             readmissions: Rate::new(600, 3_600_000),
             secret_revocations: Rate::new(600, 3_600_000),
             lookups: Rate::new(60, 60_000),
+            // Even on probation a full session window of concurrent
+            // successful reads can reserve its places before any finish.
+            refused_cursors: Rate::new(2048, 60_000),
+            refused_cursors_per_session: Rate::new(512, 60_000),
             directory_searches: Rate::new(60, 60_000),
             space_searches: Rate::new(600, 60_000),
             feeds: Rate::new(600, 60_000),
@@ -789,6 +834,19 @@ pub struct PeerConfig {
     /// RCE map of org IDs to independently pinned [`crate::PeerKt`] evidence. Required for
     /// peering across orgs; cluster-only peers with no homed orgs need no such map.
     pub kt: Option<PathBuf>,
+}
+
+/// A server that took over a conversation, as this one reaches it.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Replacement {
+    /// `https://host:port`, without a trailing slash.
+    pub origin: String,
+    /// The CA certificate (PEM) of its listener. Without one: the public web roots.
+    pub ca: Option<PathBuf>,
+    /// The addresses of the host. Empty: the public ones its name resolves to.
+    #[serde(default)]
+    pub addresses: Vec<std::net::IpAddr>,
 }
 
 /// Push provider credentials. Without them, push registration answers `capability-absent`.

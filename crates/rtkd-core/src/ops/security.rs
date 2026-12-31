@@ -114,19 +114,26 @@ pub(super) async fn synchronize(
             "the evidence journal of {space} was not read ({why}): what other executors did there since it last was is not included"
         )
     };
-    let client = match runtime.sequencer().await {
-        Ok(client) => client,
-        Err(error) => {
-            return spaces
-                .iter()
-                .map(|space| missing(space, error.outcome()))
-                .collect();
-        }
-    };
     let mut unread = Vec::new();
     for space in spaces {
+        let client = match runtime.sequencer_for(*space).await {
+            Ok(client) => client,
+            Err(error) => {
+                unread.push(missing(space, error.outcome()));
+                continue;
+            }
+        };
         match tokio::time::timeout_at(deadline, client.synchronize_evidence(*space)).await {
-            Ok(Ok(())) => {}
+            Ok(Ok(())) => {
+                match tokio::time::timeout_at(deadline, client.refresh_disclosure_links(*space))
+                    .await
+                {
+                    Ok(Ok(())) => {}
+                    _ => unread.push(format!(
+                        "link observations for {space} could not be refreshed"
+                    )),
+                }
+            }
             Ok(Err(error)) => unread.push(missing(space, error.outcome())),
             Err(_) => unread.push(missing(space, Outcome::TimedOut)),
         }
@@ -318,7 +325,7 @@ async fn live_handles(
     let mut handles = Vec::new();
     let read = async {
         let live = runtime
-            .sequencer()
+            .sequencer_for(space)
             .await?
             .link_inventory(space)
             .await
@@ -537,6 +544,7 @@ async fn consent(runtime: &EndpointRuntime) -> Result<SecurityAnswer> {
                         format!("people through {bridge}")
                     }),
                 ConsentSubject::Unknown => "parties nobody vouches for".into(),
+                other => rtk_policy::format_consent_subject(other),
             },
             what: what.into(),
             decision: match rule.decision() {
@@ -769,6 +777,7 @@ pub(super) struct RevocationObservations {
     pub answer: ux::RevocationAnswer,
     pub unknown: Vec<String>,
     pub disclosures: Vec<rtk_proto::LedgerId>,
+    pub suspect_range_actions: Vec<String>,
     pub suspect: Vec<rtk_explain::explain::SuspectAction>,
     pub epochs: Vec<rtk_api::dto::EpochExposure>,
     pub held: BTreeSet<rtk_types::SecretHandleId>,
@@ -800,6 +809,7 @@ pub(super) async fn revocation_observations(
     let mut escaped = Vec::new();
     let mut rotate = BTreeSet::new();
     let mut suspect = Vec::new();
+    let mut suspect_range_actions = Vec::new();
     let mut epochs = Vec::new();
     let mut held = BTreeSet::new();
     let mut contained = BTreeSet::new();
@@ -844,7 +854,9 @@ pub(super) async fn revocation_observations(
             stopped.push("statements the key signs that are sequenced after this".into());
             if *principal == runtime.principal() {
                 suspect = endpoint.suspect_actions_of(*key).await.map_err(domain)?;
-                escaped.extend(crate::identity::suspect_range_actions(&suspect));
+                suspect_range_actions =
+                    crate::identity::suspect_range_actions(endpoint, record, key, &suspect).await?;
+                escaped.extend(suspect_range_actions.iter().cloned());
             }
         }
         RevocationTarget::Device { .. } | RevocationTarget::Principal(_) => {
@@ -990,6 +1002,7 @@ pub(super) async fn revocation_observations(
         },
         disclosures,
         suspect,
+        suspect_range_actions,
         epochs,
         held,
         contained,
@@ -1041,6 +1054,9 @@ async fn guarantees(
     let facts = endpoint.checked_conditions(space).await.map_err(domain)?;
 
     let entries = match &selected {
+        Some(id) if id == "burn-and-expiry" => catalog()
+            .filter(|entry| rtk_labels::guarantees::BURN_GUARANTEES.contains(&entry.id))
+            .collect(),
         Some(id) => vec![lookup(id).ok_or_else(|| Error::refused(Outcome::NotFound, "guarantee"))?],
         None => catalog().collect(),
     };

@@ -383,6 +383,9 @@ async fn incremental_edits(export: bool) {
     })
     .await;
     let seen = bob.endpoint.space_inventories(space).await.unwrap();
+    assert_eq!(seen.exported.live.get("notify registration"), Some(&2));
+    assert_eq!(seen.exported.live.get("bridge registration"), Some(&1));
+    assert!(!seen.exported.live.contains_key("egress webhook"));
     let (at, signed) = seen
         .declarations
         .iter()
@@ -930,6 +933,16 @@ async fn durable_detail_rewrap_precedes_key_destruction_and_restart_keeps_struct
         bob.keystore.agreement_key(&name).unwrap().is_none(),
         "durably rewrapped keys must lose their independent unwrap key"
     );
+    let explain = rtk_explain::explain::Target::Disclosure(id);
+    let detail = bob
+        .endpoint
+        .explain_metadata(explain.clone())
+        .await
+        .unwrap();
+    assert!(
+        matches!(detail.detail(), Some(rtk_explain::explain::Item::Disclosure(report))
+        if matches!(report.destination, rtk_labels::ledger::DetailView::Full(_)))
+    );
     let before = bob.endpoint.space_inventories(space).await.unwrap();
     assert_eq!(before.exported.host_readable_disclosures, 1);
     let cohort = start.saturating_add(DurationMs::from_secs(10)).as_millis()
@@ -954,6 +967,11 @@ async fn durable_detail_rewrap_precedes_key_destruction_and_restart_keeps_struct
         bob.endpoint.disclosure_detail(space, id).await.unwrap(),
         rtk_labels::ledger::DetailView::Reduced
     ));
+    let detail = bob.endpoint.explain_metadata(explain).await.unwrap();
+    assert!(
+        matches!(detail.detail(), Some(rtk_explain::explain::Item::Disclosure(report))
+        if report.destination == rtk_labels::ledger::DetailView::Reduced)
+    );
     assert!(bob.keystore.agreement_key(&cohort_name).unwrap().is_none());
     let after = bob.endpoint.space_inventories(space).await.unwrap();
     assert_eq!(after.history.exposures(), before.history.exposures());
@@ -1764,7 +1782,7 @@ async fn enabling_burns_uses_the_configured_ceiling() {
             BTreeSet::from([trigger])
         );
 
-        // A floor above the configured ceiling leaves only ViewOnce eligible without one.
+        // No allowed trigger can silently turn the default ceiling into infinity.
         let floor = DurationMs::from_days(13);
         let change = |ceiling| PolicyChange {
             retention: Some(rtk_types::RetentionClass::new(floor, ceiling).unwrap()),
@@ -1774,22 +1792,15 @@ async fn enabling_burns_uses_the_configured_ceiling() {
             .endpoint
             .change_space_policy(space, generation, change(None))
             .await;
-        let (id, expected) = if trigger == TriggerKind::ViewOnce {
-            (raised.unwrap().0, None)
-        } else {
-            assert_eq!(
-                raised.unwrap_err().outcome().to_string(),
-                "prohibited-combination:PC-11",
-                "{trigger:?}"
-            );
-            let explicit = Some(DurationMs::from_days(14));
-            let (id, _) = alice
-                .endpoint
-                .change_space_policy(space, generation, change(explicit))
-                .await
-                .unwrap();
-            (id, explicit)
-        };
+        let refused = raised.unwrap_err();
+        assert_eq!(refused.outcome(), Outcome::BurnConflictsRetentionFloor);
+        assert!(refused.explanation().unwrap().contains("ceiling"));
+        let expected = Some(DurationMs::from_days(14));
+        let (id, _) = alice
+            .endpoint
+            .change_space_policy(space, generation, change(expected))
+            .await
+            .unwrap();
         a.wait_accepted(id, WAIT).await.unwrap();
         let policy = alice.endpoint.managed_policy(space).await.unwrap();
         assert_eq!(policy.retention_floor, floor);
@@ -1926,6 +1937,145 @@ async fn agent_checks_a_peer_destination_against_current_operator_policy() {
         .await
         .unwrap();
     b.wait_accepted(id, WAIT).await.unwrap();
+    a.close().await;
+    b.close().await;
+}
+
+fn refuse_posture(subject: rtk_proto::ConsentSubject) -> rtk_proto::ConsentRule {
+    common::consent::rule(
+        subject,
+        rtk_proto::ConsentAction::SpacePosture,
+        rtk_proto::ConsentDecision::Deny,
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn personal_posture_distinguishes_notify_permission_from_a_peer_registration() {
+    let _serial = SERIAL.lock().await;
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let owner = Member::enroll(&pki, 10985, PrincipalKind::Human).await;
+    let peer = Member::enroll_with_rule(
+        &pki,
+        10986,
+        PrincipalKind::Human,
+        refuse_posture(serde_json::from_value("peer-notify".into()).unwrap()),
+    )
+    .await;
+    let strict = Member::enroll_with_rule(
+        &pki,
+        10987,
+        PrincipalKind::Human,
+        refuse_posture(serde_json::from_value("notify-allowed".into()).unwrap()),
+    )
+    .await;
+    introduce(&owner, &peer).await;
+    introduce(&owner, &strict).await;
+    let space = owner
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    let a = BrokerClient::start(owner.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(peer.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    let invitation = owner
+        .endpoint
+        .invite(space, strict.principal)
+        .await
+        .unwrap();
+    assert!(invitation.statement.policy.policy.notify_allowed);
+    assert!(matches!(
+        strict
+            .endpoint
+            .consider_invitation(invitation)
+            .await
+            .unwrap(),
+        rtk_sdk::JoinDecision::Declined
+    ));
+    common::join(&pki, &owner, &a, &peer, space).await;
+    let thread = peer.endpoint.space_info(space).await.unwrap().main_thread;
+    let first = peer
+        .endpoint
+        .send_text(space, thread, "before".into())
+        .await
+        .unwrap();
+    b.wait_accepted(first, WAIT).await.unwrap();
+    let mut notify = destination("alerts");
+    notify.kind = DestinationKind::Notify {
+        platform: "email".into(),
+        event_types: BTreeSet::from(["reply".into()]),
+    };
+    notify.id = notify.expected_id().unwrap();
+    let change = declaration(&owner, space, vec![notify]).await;
+    let id = owner
+        .endpoint
+        .publish_egress_declaration(change, None)
+        .await
+        .unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    eventually(&peer.endpoint, || async {
+        !peer.endpoint.egress_growth(space).await.unwrap().is_empty()
+    })
+    .await;
+    assert!(matches!(
+        peer.endpoint.send_text(space, thread, "after".into()).await,
+        Err(rtk_sdk::SdkError::Outcome(Outcome::PolicyDenied))
+    ));
+    a.close().await;
+    b.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn personal_posture_rechecks_an_existing_peer_without_any_growth() {
+    let _serial = SERIAL.lock().await;
+    for (seed, enforcement) in [(10988, false), (10990, true)] {
+        existing_peer(seed, enforcement).await;
+    }
+}
+
+async fn existing_peer(seed: u64, enforcement: bool) {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let owner = Member::enroll(&pki, seed, PrincipalKind::Human).await;
+    let peer = Member::enroll(&pki, seed + 1, PrincipalKind::Human).await;
+    introduce(&owner, &peer).await;
+    let space = owner
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    let a = BrokerClient::start(owner.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(peer.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    common::join(&pki, &owner, &a, &peer, space).await;
+    let thread = peer.endpoint.space_info(space).await.unwrap().main_thread;
+    let first = peer
+        .endpoint
+        .send_text(space, thread, "before".into())
+        .await
+        .unwrap();
+    b.wait_accepted(first, WAIT).await.unwrap();
+    let mut next = common::consent::manifest(&peer).await;
+    next.base_version = Some(next.version);
+    next.version += 1;
+    let condition = if enforcement {
+        rtk_proto::ConsentSubject::PeerBelow(rtk_types::EnforcementClass::X1)
+    } else {
+        rtk_proto::ConsentSubject::Principal(owner.principal)
+    };
+    next.rules.push(refuse_posture(condition));
+    peer.endpoint.narrow_consent(next).await.unwrap();
+    assert_eq!(
+        peer.endpoint
+            .send_text(space, thread, "after".into())
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
     a.close().await;
     b.close().await;
 }

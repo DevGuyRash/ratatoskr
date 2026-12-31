@@ -133,6 +133,11 @@ impl Destination {
                     escaped_text(platform),
                     escaped_text(&self.name)
                 ),
+                BridgeMode::RelaySealed if platform.eq_ignore_ascii_case("matrix") => format!(
+                    "Matrix \"{}\" via relay-sealed bridge. {}",
+                    escaped_text(&self.name),
+                    crate::guarantees::MATRIX_RELAY_LABEL
+                ),
                 // Whoever joins later has only the label to read this in (PRD §17.6).
                 BridgeMode::RelaySealed => format!(
                     "{} \"{}\" via relay-sealed bridge, whose mail providers see {UNPROTECTED_FIELDS}",

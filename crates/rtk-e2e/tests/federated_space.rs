@@ -2893,6 +2893,7 @@ async fn the_custodians_question_survives_the_home_relay_and_partner_restart() {
     let peer = world.a_pki.broker.verifying_key();
     let home = world.b_pki.broker.verifying_key();
     let mut query = FeedQuery {
+        control_after: None,
         nonce: [43; 32],
         device: bob.member.device,
         spaces: vec![space],
@@ -2949,6 +2950,7 @@ async fn an_incomplete_admission_receipt_is_replaced_before_the_custodian_needs_
     let principal = bob.member.principal;
     let feed = async |nonce| {
         let query = rtk_proto::endpoint_feeds::FeedQuery {
+            control_after: None,
             nonce: [nonce; 32],
             device: bob.member.device,
             spaces: vec![space],

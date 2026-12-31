@@ -56,6 +56,18 @@ pub struct Approval {
     pub expiry: Timestamp,
 }
 
+impl Approval {
+    /// What the controllers sign for this decision (§25 F1). The device signs the approval itself.
+    pub fn controller_body(
+        &self,
+        schema: &str,
+    ) -> Result<crate::ControllerStatementBody, ProtoError> {
+        Ok(crate::ControllerStatementBody::Approval {
+            digest: tagged_digest("ratatoskr.approval.controller-decision", &(schema, self))?,
+        })
+    }
+}
+
 impl Statement for Approval {
     fn statement_class(&self) -> StatementClass {
         classes::APPROVAL

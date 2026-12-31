@@ -162,6 +162,9 @@ struct UseAsked {
     status: Option<Signed<rtk_identity::PrincipalStatus>>,
     /// The broker said yes.
     taken: bool,
+    /// A restored decision is never enough to spend a use.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    check_only: bool,
 }
 
 /// A redeemer its creator decided on, for whoever holds the identity authority to enroll.
@@ -491,8 +494,13 @@ impl Endpoint {
                 let credential = std::str::from_utf8(&credential)
                     .map_err(|_| crate::store::corrupt("ticket credential"))?;
                 let credential = TicketCredential::parse(credential).map_err(mapped)?;
-                let submission =
-                    TicketSubmission::new(&credential, redeemed.redemption, redeemed.claim);
+                let submission = TicketSubmission::new(
+                    &credential,
+                    redeemed.redemption,
+                    redeemed.claim,
+                    ctx.rng,
+                )
+                .map_err(mapped)?;
                 Ok((
                     held.url,
                     submission.encode().map_err(mapped)?,
@@ -511,6 +519,7 @@ impl Endpoint {
         };
         match answer? {
             TicketAnswer::Reserved { .. } => Ok(None),
+            TicketAnswer::OutcomeUnknown => Err(SdkError::EnrollmentUnresolved),
             // The link is used up for this device, and its identity is being made.
             TicketAnswer::Consumed { reply: None } => Ok(None),
             TicketAnswer::Consumed { reply: Some(reply) } => match rtk_codec::from_slice(&reply)? {
@@ -574,6 +583,28 @@ impl Endpoint {
     }
 }
 
+/// Discard the authority of decisions in a restored snapshot (§4.6, §13.8).
+/// An already requested use might have made a principal. Keep its claim only
+/// to reconcile with the broker and the identity authority.
+pub(crate) fn restored(tx: &crate::store::Tx<'_>, only: Option<SpaceId>) -> Result<()> {
+    for (key, mut held) in tx.scan::<Waiting>(WAITING, &[])? {
+        if only.is_some_and(|space| held.declaration.space != space) {
+            continue;
+        }
+        if let Some(asked) = &mut held.use_asked {
+            asked.taken = false;
+            asked.check_only = true;
+        } else {
+            if let Some(proposal) = held.proposal.take() {
+                tx.delete(crate::store::kind::PROPOSAL, proposal.as_bytes())?;
+            }
+            held.decision = Some(Decision::Refuse);
+        }
+        tx.put(WAITING, &key, &held)?;
+    }
+    Ok(())
+}
+
 /// This device's enrollment link `link` ended: its ticket is void, and nobody who waited for it
 /// is enrolled any more (§13.8).
 pub(crate) fn ended(ctx: &Ctx<'_>, link: LinkId) -> Result<()> {
@@ -634,7 +665,7 @@ fn settle(ctx: &Ctx<'_>, mut held: Waiting, decision: Decision) -> Result<()> {
 
 /// This device's redemption of the link it opened, with what it tells the creator.
 fn redeem(
-    ctx: &Ctx<'_>,
+    ctx: &mut Ctx<'_>,
     link: LinkId,
     mut held: Opened,
     principal: PrincipalId,
@@ -644,8 +675,8 @@ fn redeem(
     let keys = ctx.inner.keys();
     let (device, signer) = (ctx.inner.device, keys.signing());
     // The device makes one redemption of a link, and sends the same one again.
-    let redemption =
-        Redemption::sign(link, principal, device, None, ctx.now, signer).map_err(mapped)?;
+    let redemption = Redemption::sign(link, principal, device, None, ctx.now, signer, ctx.rng)
+        .map_err(mapped)?;
     let seen = view(ctx, &held.declaration, &redemption.statement, None)?;
     held.redemption = Some(Redeemed { redemption, claim });
     ctx.tx.put(OPENED, link.as_bytes(), &held)?;
@@ -687,7 +718,9 @@ pub(crate) fn receive(
         // Whoever comes next is taken up after the earlier one was let go.
         return Ok(true);
     }
-    if crate::links::has_ended(ctx, link)? {
+    if crate::links::has_ended(ctx, link)?
+        || crate::space::load(ctx.tx, declaration.space)?.state != crate::SpaceState::Active
+    {
         return Ok(false);
     }
     let Ok(claim) = rtk_codec::from_slice::<Claim>(&task.claim) else {
@@ -914,6 +947,7 @@ fn ask_use(
         reply,
         status,
         taken: false,
+        check_only: false,
     });
     let link = held.declaration.link;
     ctx.tx.delete(PROBLEM, link.as_bytes())?;
@@ -1031,7 +1065,9 @@ impl BrokerClient {
         if !asked.taken {
             let exchange = consume.statement.redemption.exchange().map_err(mapped)?;
             let ask = async {
-                let answer = self.consume_ticket(consume, asked.reply).await;
+                let answer = self
+                    .consume_ticket(consume, asked.reply, asked.check_only)
+                    .await;
                 if answer.is_ok() {
                     rtk_env::failpoint!("link.after_use")?;
                 }

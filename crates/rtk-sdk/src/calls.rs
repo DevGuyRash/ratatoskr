@@ -1124,7 +1124,11 @@ fn queue_control(
         compose.wake = WakeLevel::None;
     }
     compose.audience = rtk_proto::Audience::Principals(everyone);
-    crate::outbox::queue(ctx, compose)
+    let id = crate::outbox::queue(ctx, compose)?;
+    if matches!(command, CallCommand::Start { .. }) {
+        ctx.tx.put(crate::outbox::CALL_START, &id.0, &false)?;
+    }
+    Ok(id)
 }
 
 /// `speaking_visible` feeds the label's LR-17 reduction while visible speaking is selected, and
@@ -1132,8 +1136,8 @@ fn queue_control(
 pub(crate) fn label_facts(
     ctx: &Ctx<'_>,
     space: SpaceId,
-    mut facts: rtk_labels::ConfigFacts,
-) -> Result<rtk_labels::ConfigFacts> {
+    facts: &mut rtk_labels::ConfigFacts,
+) -> Result<()> {
     let policy = speaking_policy(ctx.tx, space)?.mode;
     let state: Option<CallSession> = ctx.tx.get(STATE, space.as_bytes())?;
     facts.speaking_visible = state
@@ -1143,7 +1147,7 @@ pub(crate) fn label_facts(
         || (enabled(ctx, space).is_ok()
             && crate::newcomer::confirmation(ctx, space)?
                 != crate::newcomer::StateConfirmation::Confirmed);
-    Ok(facts)
+    Ok(())
 }
 
 const FORWARDING: &str = "call-forwarding-prepared";
@@ -1181,7 +1185,7 @@ impl Endpoint {
         id: CallId,
         operator: OperatingParty,
     ) -> Result<()> {
-        self.run_changed(move |ctx| {
+        self.change_disclosing(move |ctx| {
             ready(ctx, space)?;
             space::require_sendable(&space::load(ctx.tx, space)?)?;
             require_released(ctx, space)?;
@@ -1237,7 +1241,7 @@ impl Endpoint {
         command: CallCommand,
         wake: Wake,
     ) -> Result<OutboxId> {
-        self.run_changed(move |ctx| {
+        self.change_disclosing(move |ctx| {
             ready(ctx, space)?;
             space::require_sendable(&space::load(ctx.tx, space)?)?;
             if !command.without_content() {
@@ -1290,7 +1294,19 @@ impl Endpoint {
     /// Take back a start nobody waits for any more. `false` if the sequencer may have it: once it
     /// is accepted, the call has to be ended.
     pub async fn withdraw_call_start(&self, id: OutboxId) -> Result<bool> {
-        self.run_changed(move |ctx| crate::outbox::withdraw(ctx, id, Outcome::TimedOut))
+        self.run_changed(move |ctx| {
+            if !ctx.tx.exists(crate::outbox::CALL_START, &id.0)? {
+                return Ok(false);
+            }
+            crate::outbox::withdraw(ctx, id, Outcome::TimedOut)
+        })
+        .await
+    }
+
+    /// The forwarder owner gives up even if a copy may already have left.
+    /// Stop local retries, preserving an uncertain link for late acceptance.
+    pub async fn abandon_call_start(&self, id: OutboxId) -> Result<crate::OutboxStatus> {
+        self.run_changed(move |ctx| crate::outbox::abandon_start(ctx, id))
             .await
     }
 
@@ -1520,7 +1536,7 @@ fn content_hold(
     if let Some(outcome) = crate::verification::hold(ctx, &record)? {
         return Ok(Some((outcome, None)));
     }
-    let proposal = match crate::outbox::send_gate(ctx, space)? {
+    let proposal = match crate::outbox::send_gate(ctx, space, None)? {
         SendGate::Waiting(Some(text)) => return Err(SdkError::AudienceChanged(space, text)),
         SendGate::Waiting(None) | SendGate::Refused => {
             return Ok(Some((Outcome::PolicyDenied, None)));

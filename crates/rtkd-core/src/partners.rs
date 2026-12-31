@@ -207,7 +207,12 @@ pub fn install(state: &Path, file: &Path) -> Result<()> {
     crate::connection::replace(state, FILE, &bytes)
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    windows
+))]
 pub(crate) fn check_service(
     broker: Option<&[u8]>,
     bytes: &[u8],
@@ -262,7 +267,12 @@ pub(crate) fn readable(list: Result<Option<Signed<PartnerList>>>) -> Option<Sign
 /// What the administrator installed by now for the daemon whose state is `state`. A service has its
 /// own copy only from its start.
 fn installed_now(state: &Path) -> Option<Signed<PartnerList>> {
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        windows
+    ))]
     match crate::service::administered(state) {
         Ok(None) => {}
         Ok(Some(service)) => return readable(crate::service::partner_list(service)),

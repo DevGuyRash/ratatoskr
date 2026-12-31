@@ -159,6 +159,12 @@ pub struct DaemonStatus {
     /// written there waits on this device, and nobody can be let in. Absent while there are none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unpublished: Vec<UnpublishedSpace>,
+    /// Spaces that stopped because evidence in them conflicts (PRD §7.7): those of this
+    /// installation until a person acknowledges it or goes on in a new space, and, where this is
+    /// the organization's identity authority, those that members' devices reported within the last
+    /// 30 days. Absent while there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stopped: Vec<StoppedSpace>,
     /// Organizations whose root is another at the server than here (PRD §18.6). Absent while they
     /// agree.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -223,6 +229,25 @@ pub struct UnpublishedSpace {
     #[schemars(with = "Via<Outcome>")]
     pub outcome: Outcome,
     /// What happens next and what to do, in words for a person.
+    pub remedy: String,
+}
+
+/// A space that stopped because evidence in it conflicts.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct StoppedSpace {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    /// Its name; absent where another installation reported it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Whose device found it.
+    #[schemars(with = "Via<PrincipalId>")]
+    pub principal: PrincipalId,
+    /// The kind of evidence, as `space.recovery` names it.
+    pub evidence: String,
+    #[schemars(with = "Via<Timestamp>")]
+    pub found_at: Timestamp,
+    /// What it means and what to do, in words for a person.
     pub remedy: String,
 }
 
@@ -411,7 +436,7 @@ pub struct JoinRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<Via<SpaceId>>")]
     pub space: Option<SpaceId>,
-    /// Redeem a join link instead of asking (§13.5).
+    /// Supply an L0 handle to request admission or a guest ticket to redeem (§13.5).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link: Option<JoinLinkInput>,
     /// The caller agreed to what the refusal of a partner's link told it. Nothing is sent to anybody
@@ -1230,6 +1255,9 @@ pub struct IdentityVetoRequest {
 /// Public key material and its declared roles, never private material.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct KeyView {
+    /// Claimed OpenPGP issuers. Only the space's exact named key may satisfy admission.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub certification_statements: Vec<String>,
     pub forge_advisories: Vec<String>,
     pub signer_disclosure: Option<String>,
     pub fingerprint: Option<String>,
@@ -1766,6 +1794,11 @@ pub struct RunResult {
     /// The tool's stdout and stderr as one stream, with the value and its common encodings
     /// replaced by the handle, decoded as UTF-8 with replacement characters.
     pub output: String,
+    /// Why requests of the tool for the secret were refused before they became a use, each reason
+    /// once. The run completed because another request was admitted; empty when none was refused.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(with = "Vec<Via<Outcome>>")]
+    pub refusals: Vec<Outcome>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]

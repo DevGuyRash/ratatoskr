@@ -67,6 +67,18 @@ impl Custodian {
         }
         let now = self.now();
         let policy = PolicyBundle::decode(&call.payload.policy)?.policy;
+        let grants: Vec<_> = call
+            .grants
+            .iter()
+            .map(|facts| facts.grant.clone())
+            .collect();
+        let digest = reveal_digest(
+            &policy,
+            call.recipient,
+            call.device,
+            &call.reveal_key,
+            &grants,
+        );
         if !self.takes_named_keys() {
             // The authority and the current log must agree on the controller set.
             let named = self
@@ -75,6 +87,7 @@ impl Custodian {
                     call.device,
                     &call.device_key,
                     call.evidence.as_deref(),
+                    None,
                 )
                 .await?;
             let held = |facts: &crate::protocol::GrantFacts| {
@@ -102,6 +115,13 @@ impl Custodian {
                         call.grants.len(),
                     )
                 })
+                // Fewer keys count once the authority, which read the person's journal itself, says
+                // that nobody objected to exactly this reveal (§12.9). The endpoint's word is none.
+                && (call.grants.is_empty()
+                    || !named
+                        .settled
+                        .iter()
+                        .any(|settled| settled.decision == digest.0 && settled.at <= now))
             {
                 return Err(Error::new(
                     Outcome::CeremonyRequired,
@@ -125,11 +145,6 @@ impl Custodian {
         {
             return Err(Error::malformed("reveal grants"));
         }
-        let grants: Vec<_> = call
-            .grants
-            .iter()
-            .map(|facts| facts.grant.clone())
-            .collect();
         let statement = call
             .confirmation
             .verify(&call.device_key)
@@ -138,14 +153,7 @@ impl Custodian {
             || statement.decision != CeremonyDecision::Confirm
             || statement.channel != CeremonyChannel::SeparateDevice
             || statement.device != call.device
-            || statement.rendered
-                != reveal_digest(
-                    &policy,
-                    call.recipient,
-                    call.device,
-                    &call.reveal_key,
-                    &grants,
-                )
+            || statement.rendered != digest
         {
             return Err(Error::new(
                 Outcome::CeremonyRequired,
@@ -192,10 +200,9 @@ impl Custodian {
             .clone()
             .ok_or_else(|| Error::denied("secret burned here"))?;
         let custody = self.custody();
-        let observed = self.observed_capabilities(&record.bundle.policy);
         let keys = &self.inner.keys;
         let ledger = self
-            .transact(|txn, _| {
+            .transact(|txn, durable| {
                 let mut record = txn
                     .handle(&call.handle)
                     .cloned()
@@ -257,7 +264,7 @@ impl Custodian {
                         signed_same_host_ack: false,
                         require_attested: false,
                     },
-                    &observed,
+                    &self.held_capabilities(&durable.state, &record),
                     grant.as_ref(),
                     now,
                 )?;

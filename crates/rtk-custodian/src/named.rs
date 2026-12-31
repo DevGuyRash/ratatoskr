@@ -23,6 +23,15 @@ use rtk_proto::{CustodianRecipient, Signed};
 use rtk_types::{HasOutcome, Outcome, PrincipalId, defaults};
 use serde::{Deserialize, Serialize};
 
+/// Only the organization can attest the principal kind and current controller
+/// set needed for a reveal. A local admission establishes neither.
+pub(crate) struct DecidingDevice {
+    pub controllers: Vec<rtk_proto::KeyMaterial>,
+    pub kind: Option<rtk_proto::PrincipalKind>,
+    pub controller_set: Option<rtk_proto::ControllerSet>,
+    pub settled: Vec<rtk_identity::SettledReveal>,
+}
+
 /// What root pinned for this custodian.
 #[derive(Clone, Debug)]
 pub struct KeyPins {
@@ -252,7 +261,25 @@ impl Custodian {
         device: rtk_types::DeviceId,
         key: &rtk_crypto::VerifyingKey,
         evidence: Option<&KeyEvidence>,
-    ) -> Result<NamedDevice> {
+        admitted: Option<&crate::ingest::ImportDevice>,
+    ) -> Result<DecidingDevice> {
+        if let Some(pin) = admitted {
+            if pin.principal != principal
+                || pin.device != device
+                || pin.key != *key
+                || pin.controllers.is_empty()
+            {
+                return Err(Error::policy(
+                    "confirmation differs from the administrator's admitted device",
+                ));
+            }
+            return Ok(DecidingDevice {
+                controllers: pin.controllers.clone(),
+                kind: None,
+                controller_set: None,
+                settled: Vec::new(),
+            });
+        }
         self.can_check_named_keys()?;
         let evidence = evidence.ok_or_else(|| {
             Error::new(
@@ -296,7 +323,12 @@ impl Custodian {
                 "the confirming device holds no controller apart from the agents",
             ));
         }
-        Ok(named)
+        Ok(DecidingDevice {
+            controllers: named.controllers,
+            kind: named.kind,
+            controller_set: named.controller_set,
+            settled: named.settled,
+        })
     }
 
     pub(crate) async fn certified_recipient(
@@ -382,6 +414,7 @@ impl Custodian {
             )
             .await?;
         if recipient.principal != policy.creator {
+            self.check_named_floor(policy, &named)?;
             let missing = || {
                 Error::new(
                     Outcome::PolicyInputStale,
@@ -421,5 +454,29 @@ impl Custodian {
             }
         }
         Ok(current)
+    }
+}
+
+impl Custodian {
+    /// The certified class is an upper bound. The receiver checks its actual
+    /// path and execution class again before opening and using the envelope.
+    pub(crate) fn check_named_floor(
+        &self,
+        policy: &rtk_secrets::policy::UsePolicy,
+        named: &NamedDevice,
+    ) -> Result<()> {
+        use rtk_secrets::custody::{ClassBasis, Custody, check_s2};
+        let certificate = named.custodian.as_ref().ok_or(Outcome::PolicyInputStale)?;
+        check_s2(
+            policy,
+            &self.observed_capabilities(policy),
+            named.kind == Some(rtk_proto::PrincipalKind::Agent),
+            rtk_types::EnforcementClass::X1,
+            Custody {
+                class: certificate.statement.custodian_class,
+                basis: ClassBasis::Declared,
+            },
+        )?;
+        Ok(())
     }
 }

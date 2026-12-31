@@ -82,6 +82,7 @@ async fn production_blob_transport_seals_uploads_and_the_router_reads_authentica
         93,
         "copy",
         vec![AttachmentInput {
+            expires_after: None,
             expires_at: None,
             name: "copy.bin".into(),
             media_type: "application/octet-stream".into(),
@@ -255,6 +256,7 @@ async fn staged_uploads_and_same_space_stored_copies_are_sent_under_fresh_keys()
         1,
         "staged upload",
         vec![AttachmentInput {
+            expires_after: None,
             expires_at: None,
             name: "staged.bin".into(),
             media_type: "application/octet-stream".into(),
@@ -318,6 +320,7 @@ async fn staged_uploads_and_same_space_stored_copies_are_sent_under_fresh_keys()
             2,
             "stored copy",
             vec![AttachmentInput {
+                expires_after: None,
                 expires_at: None,
                 name: "copy.bin".into(),
                 media_type: "application/octet-stream".into(),
@@ -359,6 +362,7 @@ async fn staged_uploads_and_same_space_stored_copies_are_sent_under_fresh_keys()
             4,
             "copy of a burned file",
             vec![AttachmentInput {
+                expires_after: None,
                 expires_at: None,
                 name: "burned.bin".into(),
                 media_type: "application/octet-stream".into(),
@@ -388,6 +392,7 @@ async fn staged_uploads_and_same_space_stored_copies_are_sent_under_fresh_keys()
             3,
             "copy from another space",
             vec![AttachmentInput {
+                expires_after: None,
                 expires_at: None,
                 name: "other.bin".into(),
                 media_type: "application/octet-stream".into(),
@@ -419,61 +424,145 @@ async fn message_send_expires_one_attachment_at_the_broker_and_in_the_local_cach
     let (state, runtime, server, space, _) = support::broker_runtime().await;
     let api = Api::start(state.path(), runtime.clone()).await;
     let client = runtime.sequencer().await.unwrap();
-    let deadline = runtime
-        .endpoint()
-        .now()
-        .saturating_add(DurationMs::from_secs(10));
-    let text = "keep this message";
-    queued(
-        api.call::<ops::MessageSend>(&send(
-            space,
-            46,
-            text,
-            vec![AttachmentInput {
-                expires_at: Some(deadline),
-                name: "brief.txt".into(),
-                media_type: "text/plain".into(),
-                source: AttachmentSource::Inline {
-                    data: b"brief".to_vec(),
-                },
-            }],
-        ))
-        .await,
-    );
-    let before = delivered(&api, space, text).await;
-    assert_eq!(before.attachments[0].expires_at, Some(deadline));
-    assert!(!before.attachments[0].erased);
-    let message = before.message;
-    let hash = runtime.endpoint().body(message).await.unwrap().attachments[0].ciphertext_hash;
-    assert_eq!(read_all(&api, message, 5).await, b"brief");
-    let remaining = deadline
-        .as_millis()
-        .saturating_sub(runtime.endpoint().now().as_millis());
-    tokio::time::sleep(std::time::Duration::from_millis(remaining + 1)).await;
-    assert_eq!(
-        client.get(space, hash, 0).await.unwrap_err().outcome(),
-        Outcome::NotFound
-    );
-    let after = delivered(&api, space, text).await;
-    assert_eq!(after.message, message);
-    assert_eq!(after.attachments[0].name, "brief.txt");
-    assert!(after.attachments[0].erased);
-    assert!(matches!(
-        api.call::<ops::AttachmentRead>(&AttachmentReadRequest {
-            message,
-            index: 0,
-            offset: 0,
-            length: 5
-        })
-        .await
-        .reply,
-        Reply::Reported {
-            outcome: Outcome::TargetBurned,
-            ..
-        }
-    ));
+    for (key, text, relative) in [(46, "keep this message", false), (47, "and this one", true)] {
+        let life = DurationMs::from_secs(10);
+        let deadline = runtime.endpoint().now().saturating_add(life);
+        queued(
+            api.call::<ops::MessageSend>(&send(
+                space,
+                key,
+                text,
+                vec![AttachmentInput {
+                    expires_after: relative.then_some(life),
+                    expires_at: (!relative).then_some(deadline),
+                    name: "brief.txt".into(),
+                    media_type: "text/plain".into(),
+                    source: AttachmentSource::Inline {
+                        data: b"brief".to_vec(),
+                    },
+                }],
+            ))
+            .await,
+        );
+        let before = delivered(&api, space, text).await;
+        let ends = before.attachments[0].expires_at.unwrap();
+        // A duration counts from the moment the server accepted the message.
+        assert!(if relative {
+            ends >= deadline
+        } else {
+            ends == deadline
+        });
+        let deadline = ends;
+        assert!(!before.attachments[0].erased);
+        let message = before.message;
+        let hash = runtime.endpoint().body(message).await.unwrap().attachments[0].ciphertext_hash;
+        client.get_for(message, hash, 0).await.unwrap();
+        assert_eq!(read_all(&api, message, 5).await, b"brief");
+        let remaining = deadline
+            .as_millis()
+            .saturating_sub(runtime.endpoint().now().as_millis());
+        tokio::time::sleep(std::time::Duration::from_millis(remaining + 1)).await;
+        assert_eq!(
+            client
+                .get_for(message, hash, 0)
+                .await
+                .unwrap_err()
+                .outcome(),
+            Outcome::NotFound
+        );
+        let after = delivered(&api, space, text).await;
+        assert_eq!(after.message, message);
+        assert_eq!(after.attachments[0].name, "brief.txt");
+        assert!(after.attachments[0].erased);
+        assert!(matches!(
+            api.call::<ops::AttachmentRead>(&AttachmentReadRequest {
+                message,
+                index: 0,
+                offset: 0,
+                length: 5
+            })
+            .await
+            .reply,
+            Reply::Reported {
+                outcome: Outcome::TargetBurned,
+                ..
+            }
+        ));
+    }
     api.close().await;
     drop(client);
+    drop(runtime);
+    server.shutdown().await;
+}
+
+/// PRD §8.1, §9.2: the server never claims to have deleted bytes that it may still keep. Whoever burns
+/// a message with a file reads that in the answer, and later in the explanation of its receipt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_burn_says_that_the_bytes_of_files_may_remain() {
+    let (state, runtime, server, space, _) = support::broker_runtime().await;
+    let api = Api::start(state.path(), runtime.clone()).await;
+    let says = |lines: &[String]| {
+        lines
+            .iter()
+            .any(|line| line.contains("deletion claim leaves out their bytes"))
+    };
+    for (key, text, with_file) in [(61, "a map to burn", true), (62, "only words", false)] {
+        let file = AttachmentInput {
+            expires_after: None,
+            expires_at: None,
+            name: "map.txt".into(),
+            media_type: "text/plain".into(),
+            source: AttachmentSource::Inline {
+                data: b"map".to_vec(),
+            },
+        };
+        let files = if with_file { vec![file] } else { Vec::new() };
+        queued(
+            api.call::<ops::MessageSend>(&send(space, key, text, files))
+                .await,
+        );
+        let message = delivered(&api, space, text).await.message;
+        for question in [
+            SecurityQuestion::Burn { message },
+            SecurityQuestion::Disclosures { message },
+        ] {
+            let answer = completed(api.call::<ops::SecurityAnswer>(&question).await);
+            let answer = serde_json::to_string(&answer).unwrap();
+            assert_eq!(says(&[answer]), with_file, "{text}: {question:?}");
+        }
+        let burn = BurnRequest {
+            message,
+            preserve_for_report: Some(false),
+        };
+        let burned = completed(api.call::<ops::Burn>(&burn).await);
+        assert_eq!(says(&burned.disclosures.unwrap().limits), with_file);
+        for target in [
+            ExplainTarget::Message(message),
+            ExplainTarget::Wake(message),
+        ] {
+            let request = ExplainRequest {
+                target,
+                diagram: false,
+            };
+            let explained = async || {
+                let answer = completed(api.call::<ops::Explain>(&request).await);
+                answer.detail.unwrap().get("files_after_deletion").cloned()
+            };
+            if !with_file {
+                assert_eq!(explained().await, None);
+                continue;
+            }
+            // The server's signed claim follows the answer to the burn.
+            tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                while explained().await.is_none() {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .expect("the claim leaves out the file");
+        }
+    }
+    api.close().await;
     drop(runtime);
     server.shutdown().await;
 }

@@ -234,6 +234,7 @@ impl OperationSpec {
         use OperationId::*;
         match self.id {
             Join | RequestSubmit => result.push(F::TargetMismatch),
+            LinkCreate => result.push(F::DurablyQueued),
             ThreadCreate | SpaceCreate | TemplateApply => {
                 result.push(F::BurnConflictsRetentionFloor)
             }
@@ -389,8 +390,16 @@ impl OperationSpec {
         if self.id == IntroductionSend {
             result.push(F::NotVisible);
         }
+        if matches!(self.id, SpaceSuccession | SpaceRecover) {
+            result.extend([F::DependencyMissing, F::HeaderMismatch]);
+        }
+        if self.id == SpaceRecover {
+            // A recovered membership commit and its Welcome go through MLS.
+            result.extend([F::DecryptFailed, F::EpochStale]);
+        }
         if self.id == AttachmentRead {
-            result.push(F::HeaderMismatch);
+            // Its files stand still while a space goes to another server (§18.4).
+            result.extend([F::HeaderMismatch, F::Fenced]);
         }
         if matches!(
             self.id,
@@ -855,7 +864,7 @@ catalogue! {
     ConfigGet: "config.get", 1, Empty => ConfigResult, Read, false, "Read the persisted handle-only daemon configuration as canonical TOML.";
     ConfigSet: "config.set", 1, ConfigDocument => ConfigResult, Identity, false, "Validate and atomically replace handle-only daemon configuration; changed process settings require restart.";
     Evidence: "evidence", 5, Empty => EvidenceResult, Read, false, "Read the exact build and configuration evidence manifest, including uncovered combinations.";
-    SpacePolicySetEnvelope: "space.policy.set_envelope", 2, EnvelopeRequest => Committed, Identity, false, "Sequence the complete retention envelope and burn, reporting and auditor policy.";
+    SpacePolicySetEnvelope: "space.policy.set_envelope", 2, EnvelopeRequest => Committed, Identity, false, "Sequence retention, burn, reporting and auditor policy. Preview existing_messages before confirming an irreversible time limit on existing messages. Compaction leaves deleted headers in the authority journal.";
     SpacePolicySetPadding: "space.policy.set_padding", 1, PaddingRequest => Committed, Identity, false, "Choose the size buckets that messages and attachments of a space are padded to.";
     SpaceLegalHoldApply: "space.legal_hold.apply", 2, LegalHoldRequest => Committed, Identity, false, "Raise the retention floor and, when required, ceiling for messages not already deleted.";
     CallSetSpeakingMode: "call.set_speaking_mode", 2, SpeakingModeRequest => Committed, Write, false, "Sequence the space's visible or hidden speaking policy; never silently downgrade a call.";
@@ -921,7 +930,7 @@ catalogue! {
     Pair: "pair", 2, PairRequest => Empty, Gated, false, "Pairing is unproven in this build; returns capability-absent.";
     Join: "join", 7, JoinRequest => JoinView, Identity, false, "Ask for admission or redeem a link. A partner link is refused until accept_disclosure is true: the issuing server sees your network address and ticket redemption. Your home server sees your identity card and the ticket in cleartext. Save space and request for request_get. Keep the daemon running until status.accepted or a terminal outcome.";
     JoinApprove: "join.approve", 4, JoinDecisionRequest => Committed, Identity, false, "Decide a pending join request through the required ceremony.";
-    MessageSend: "message.send", 12, MessageSendRequest => MessageSendResult, Send, false, "Send prose. Save idempotency_key before sending and reuse it with identical arguments on retry. For reply_to supply the full message reference. Broker acceptance alone says nothing about receipt.";
+    MessageSend: "message.send", 13, MessageSendRequest => MessageSendResult, Send, false, "Send prose. Save idempotency_key before sending and reuse it with identical arguments on retry. For reply_to supply the full message reference. Broker acceptance alone says nothing about receipt.";
     JoinList: "join.list", 1, PageRequest => Page<JoinRequestView>, Read, false, "List the join requests waiting for the caller's decision, with their untrusted notes.";
     JoinGet: "join.get", 1, JoinGetRequest => JoinRequestView, Read, false, "Inspect a pending join and its comparison code. Follow it through completion with request_get using space and request.";
     SpaceAutoAdmit: "space.auto_admit", 4, AutoAdmitRequest => SpaceView, Identity, false, "Name a member as the space's admission agent with the rule it admits by, or end auto-admission; the label the rule produces is shown before it can be chosen.";
@@ -1007,11 +1016,11 @@ catalogue! {
     ControllerVeto: "controller.veto", 3, ControllerStatementRequest => Committed, Identity, false, "Veto a pending controller change with the canonical statement.";
     ControllerRevert: "controller.revert", 3, ControllerStatementRequest => Committed, Identity, false, "Revert a suspect controller range under recovery policy.";
     IdentityVeto: "identity.veto", 1, IdentityVetoRequest => Committed, Identity, false, "Veto a pending controller change or recovery event as a device of the principal, or with its recovery signer's veto signed on a native client.";
-    LinkCreate: "link.create", 10, LinkCreateRequest => LinkView, Link, false, "Create a declared link with an explicit level, verb and expiry.";
+    LinkCreate: "link.create", 10, LinkCreateRequest => LinkView, Link, false, "Create a declared link. Omitted retrieval mode and lifetime use the defaults for this level and verb.";
     LinkGet: "link.get", 9, LinkRequest => LinkView, Read, false, "Read public link metadata.";
     LinkList: "link.list", 9, PageRequest => Page<LinkView>, Read, false, "List links visible to the caller.";
-    LinkOpen: "link.open", 10, LinkOpenRequest => Page<MessageView>, Link, false, "Open a link using an existing scoped credential reference.";
-    LinkRedeem: "link.redeem", 10, LinkOpenRequest => Page<MessageView>, Link, false, "Explicitly redeem a once-mode link; GET never consumes it.";
+    LinkOpen: "link.open", 10, LinkOpenRequest => LinkSnapshotView, Link, false, "Open a link using an existing scoped credential reference.";
+    LinkRedeem: "link.redeem", 10, LinkOpenRequest => LinkSnapshotView, Link, false, "Explicitly redeem a once-mode link; GET never consumes it.";
     LinkPost: "link.post", 3, LinkPostRequest => Committed, Link, false, "Post ciphertext to a drop box under send idempotency.";
     LinkRevoke: "link.revoke", 3, LinkRevokeRequest => Committed, Link, false, "Revoke future link service without claiming recall, and optionally remove a join link's guests.";
     Paste: "paste", 12, PasteRequest => LinkView, Link, false, "Create an authenticated transient-space paste; anonymous pastes do not exist.";
@@ -1025,7 +1034,7 @@ catalogue! {
     StateWriters: "state.writers", 1, SpaceRequest => std::collections::BTreeMap<String, RegisterWriters>, Read, false, "Read which registers only some members may write, and who.";
     StateHistory: "state.history", 3, StateReadRequest => Page<StateValue>, Read, false, "Read retained register history.";
     StateWatch: "state.watch", 3, StateReadRequest => StateValue, Read, true, "Stream register updates over SSE.";
-    SecretPut: "secret.put", 10, SecretPutRequest => SecretPutResult, Secret, false, "Prepare metadata-only ingestion and stream the value directly to the custodian, or have the custodian generate it.";
+    SecretPut: "secret.put", 10, SecretPutRequest => SecretPutResult, Secret, false, "Prepare an import or have the custodian generate a secret. Use source custodian for local entry on the remote machine. Never send a value here.";
     SecretList: "secret.list", 4, PageRequest => Page<SecretView>, Read, false, "List canonical non-secret handles.";
     SecretGet: "secret.get", 4, SecretRequest => SecretView, Read, false, "Inspect a handle and its allowed uses, never its value.";
     SecretUse: "secret.use", 4, SecretUseRequest => SecretUseResult, Secret, false, "Use a handle through an authorized bound or contained adapter.";
@@ -1106,15 +1115,16 @@ catalogue! {
     OrgRootApply: "org-root.apply", 1, OrgRootApplyRequest => OrgRootView, Identity, false, "Follow a signed rotation or declared compromise of an org's root, and give it to the broker and this endpoint's spaces.";
     KeyRevoke: "key.revoke", 3, KeyRequest => Committed, Identity, false, "Revoke an external key's role binding in its exact authority scope.";
     Recover: "recover", 2, RecoverRequest => ProposalView, Identity, false, "Prepare recovery on the separated recovery channel.";
-    Report: "report", 5, ReportRequest => SendResult, Send, false, "Create a franked report for the named moderator.";
+    Report: "report", 5, ReportRequest => SendResult, Send, false, "Report to the named moderator. This reveals all file keys, even for expired files. Shared keys can open other copies.";
     ReportOffer: "report.offer", 1, ReportOfferRequest => Committed, Send, false, "Offer this device to a space's members as the recipient of their reports.";
     ReportDeclare: "report.declare", 1, ReportDeclareRequest => Committed, Write, false, "Declare a member who offered it the recipient of a space's reports, or turn reporting off.";
     ReportRecipients: "report.recipients", 1, SpaceRequest => ReportingView, Read, false, "Show who receives a space's reports and who offered to.";
-    ReportPreserve: "report.preserve", 1, MessageRequest => ReportPreserved, Send, false, "Keep a copy of a message that only the space's moderator can open, so that it can be reported after it burns.";
+    ReportPreserve: "report.preserve", 1, MessageRequest => ReportPreserved, Send, false, "Keep a copy of a message that only the space's moderator can open, so that it can be reported after it burns. Includes every file key, even for expired files.";
     ReportList: "report.list", 1, PageRequest => Page<ReportSummary>, Read, false, "List the reports this device received as a moderator.";
     ReportRead: "report.read", 6, MessageRequest => ReportView, Read, false, "Open a received report and verify every message in it.";
+    SpaceSuccession: "space.succession", 1, SuccessionRequest => SuccessionView, Write, false, "Name, check, approve or follow a replacement for a space on the surviving stores.";
     SpaceRecovery: "space.recovery", 2, SpaceRequest => SpaceRecoveryView, Read, false, "Show what stops work in a space, whose evidence says so, and how its members can go on.";
-    SpaceRecover: "space.recover", 1, SpaceRecoverRequest => SpaceRecoverResult, Identity, false, "Take one step of a recovery: acknowledge what happened, or go on in a new space without the member the evidence names.";
+    SpaceRecover: "space.recover", 2, SpaceRecoverRequest => SpaceRecoverResult, Identity, false, "Acknowledge a loss, agree on a fresh destination or recover without the member the evidence names.";
     IntroductionSend: "introduction.send", 4, IntroductionRequest => SendResult, Send, false, "Introduce known principals under recipient contact consent.";
     DirectorySearch: "directory.search", 4, DirectorySearchRequest => Page<CardResult>, Read, false, "Search listed spaces and principals. A verified signature authenticates the publisher, not the declared classes or disclosure.";
     DirectoryCard: "directory.card", 2, ListingRequest => ListingView, Read, false, "Read this principal or space's listing and card. The operator can suppress a listing.";

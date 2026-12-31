@@ -39,6 +39,7 @@ fn attempt() -> AttemptTrace {
 fn disclosure() -> DisclosureReport {
     DisclosureReport {
         intent: DisclosureIntent {
+            webhook: None,
             ledger_id: LedgerId::from_bytes([1; 16]),
             attempt_id: attempt().record.attempt_id,
             space: message().space,
@@ -700,6 +701,7 @@ fn key_reports_derive_status_freshness_from_verified_identity_bindings() {
     let owner = rtk_identity::Principal::from_verified(
         &Signed::sign(
             PrincipalCredential {
+                external_roles: Vec::new(),
                 enrollment_passkey: None,
                 reissued: false,
                 home_nonce: None,

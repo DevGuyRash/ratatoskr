@@ -589,14 +589,20 @@ where
     Ok(())
 }
 
+pub(crate) fn last_key() -> rtk_proto::DedupKey {
+    crate::wire::state_key("kt-latest", &[])
+}
+
 /// Bring the log and its journal together before the broker serves anything. Returns whether
-/// the log is whole; while it is not, no part of it is served, and the periodic journal work
-/// tries again.
+/// the log is whole. Retry independently of the witness and audit work.
 ///
 /// A log older than this rule holds publications its journal lacks, which are journaled now. A
 /// restored broker does not do that: there the difference is a publication the journal lost, or
 /// one it never had, and nothing tells which.
-pub(crate) async fn recover<P, J>(shared: &Arc<Shared<P, J>>) -> bool
+pub(crate) async fn recover<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    fenced: Option<rtk_proto::JournalHead>,
+) -> bool
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
@@ -608,10 +614,39 @@ where
         let scope = scope(&shared.keys)?;
         let lock = shared.scope_lock(scope);
         let _serial = lock.lock().await;
-        let journaled = shared.journals.authority.head(scope).await?.position;
+        let head = match fenced {
+            Some(head) if head.scope == scope => head,
+            _ => shared.journals.authority.head(scope).await?,
+        };
+        let journaled = head.position;
         let held = shared.kt.head().size;
         // A record names the log's root before it, so comparing the last position that both hold
         // compares them all.
+        // The journal was replayed and inspected before taking the fence.
+        // A local publication is evidence only at the exact hash now fenced.
+        // This also repairs a crash between applying it and updating kt.db.
+        let latest = if journaled > 0 && held.saturating_add(1) >= journaled {
+            shared
+                .journals
+                .primary
+                .state(rtk_store::JournalKind::Authority, scope, last_key())
+                .await?
+                .map(|bytes| decode::<JournalEntry>(&bytes))
+                .transpose()?
+                .filter(|entry| {
+                    entry.scope() == scope
+                        && entry.position() == journaled
+                        && entry.hash() == head.hash
+                })
+        } else {
+            None
+        };
+        if let Some(entry) = &latest
+            && held < journaled
+        {
+            append(shared, KtRecord::open(&shared.keys, entry)?, entry.head()).await?;
+        }
+        let held = shared.kt.head().size;
         let common = journaled.min(held);
         let kt = shared.kt.clone();
         let updates = run_compute(shared, move || {
@@ -620,13 +655,16 @@ where
         .await?;
         let mut updates = (common.max(1)..).zip(updates).peekable();
         if common > 0 {
-            let entry = shared
-                .journals
-                .authority
-                .read_from(scope, common, 1)
-                .await?
-                .pop()
-                .ok_or_else(|| BrokerError::refused(Outcome::JournalUnavailable))?;
+            let entry = match latest {
+                Some(entry) => entry,
+                None => shared
+                    .journals
+                    .authority
+                    .read_from(scope, common, 1)
+                    .await?
+                    .pop()
+                    .ok_or_else(|| BrokerError::refused(Outcome::JournalUnavailable))?,
+            };
             let record = KtRecord::open(&shared.keys, &entry)?;
             let (_, held) = updates
                 .next()
@@ -648,8 +686,15 @@ where
             let record = KtRecord::seal(&shared.keys, scope, position, before, update)?;
             shared.kt.remember(journal(shared, scope, &record).await?);
         }
-        shared.kt.behind.store(true, Ordering::Release);
-        catch_up(shared, scope).await?;
+        if held != journaled {
+            shared.kt.behind.store(true, Ordering::Release);
+            catch_up(shared, scope).await?;
+            if shared.kt.head().size < journaled {
+                return Err(BrokerError::refused(Outcome::JournalUnavailable));
+            }
+        } else {
+            shared.kt.behind.store(false, Ordering::Release);
+        }
         Ok(!shared.kt.restored
             || shared.journals.authority.qualification() != Qualification::LocalOnly)
     }

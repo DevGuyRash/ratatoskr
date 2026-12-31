@@ -3,6 +3,7 @@
 use crate::adapter::{AdapterManifest, CredentialPlacement, HttpPlan};
 use crate::custodian::Custodian;
 use crate::error::{Error, Result};
+use crate::protocol::{GateAnswer, UseCall};
 use crate::value::SecretValue;
 use rtk_env::Clock;
 use rtk_net::tls::{ClientTls, SpkiPin, SpkiPins, TrustRoots};
@@ -11,7 +12,142 @@ use rtk_secrets::policy::Destination;
 use rtk_types::HasOutcome;
 use rtk_types::Outcome;
 use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Mutex};
+use tokio::sync::oneshot;
 use zeroize::Zeroizing;
+
+// The use stays in the bounded custodian task set. The gate receives a ready
+// signal and answers on a new authenticated IPC call. A lost answer closes TLS.
+type Reply = oneshot::Sender<GateAnswer>;
+pub(crate) type Waiting = Mutex<BTreeMap<[u8; 32], oneshot::Sender<(bool, Reply)>>>;
+struct Pause {
+    nonce: [u8; 32],
+    source: Option<std::net::IpAddr>,
+    internal: bool,
+    reply: Mutex<Option<Reply>>,
+}
+tokio::task_local! {static WEBHOOK: Pause;}
+
+impl Custodian {
+    pub(crate) async fn connect_webhook(
+        &self,
+        call: UseCall,
+        internal: bool,
+        source: Option<std::net::IpAddr>,
+    ) -> GateAnswer {
+        let request = &call.passport.statement;
+        let nonce = request.nonce;
+        let rtk_proto::UseEffect::Journaled { .. } = request.effect else {
+            return GateAnswer::Refused(Outcome::PolicyDenied);
+        };
+        if !matches!(
+            request.use_name.as_str(),
+            "bound:webhook-v1:deliver_event" | "bound:webhook-v1:deliver_keyed_event"
+        ) {
+            return GateAnswer::Refused(Outcome::PolicyDenied);
+        }
+        let (reply, receive) = oneshot::channel();
+        let pause = Pause {
+            nonce,
+            internal,
+            source,
+            reply: Mutex::new(Some(reply)),
+        };
+        {
+            let mut tasks = self
+                .inner
+                .use_tasks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            while tasks.try_join_next().is_some() {}
+            if tasks.len() >= crate::serve::MAX_CONNECTIONS {
+                return GateAnswer::Refused(Outcome::Overloaded);
+            }
+            let custodian = self.clone();
+            tasks.spawn(WEBHOOK.scope(pause, async move {
+                let answer = custodian.use_owned(call, None).await;
+                if let Some(reply) = WEBHOOK.with(Pause::take) {
+                    let _ = reply.send(GateAnswer::Use(answer));
+                }
+            }));
+        }
+        receive
+            .await
+            .unwrap_or(GateAnswer::Refused(Outcome::TargetUnavailable))
+    }
+
+    pub(crate) async fn release_webhook(&self, nonce: [u8; 32], allowed: bool) -> GateAnswer {
+        let pending = self
+            .inner
+            .webhooks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&nonce);
+        let (reply, receive) = oneshot::channel();
+        let Some(pending) = pending else {
+            return GateAnswer::Refused(Outcome::TargetUnavailable);
+        };
+        if pending.send((allowed, reply)).is_err() {
+            return GateAnswer::Refused(Outcome::TargetUnavailable);
+        }
+        receive
+            .await
+            .unwrap_or(GateAnswer::Refused(Outcome::OutcomeUnknown {
+                reason: None,
+            }))
+    }
+
+    async fn before_webhook(&self, internal: bool) -> bool {
+        let Ok((nonce, expected, Some(ready))) =
+            WEBHOOK.try_with(|pause| (pause.nonce, pause.internal, pause.take()))
+        else {
+            return false;
+        };
+        if expected != internal {
+            let _ = ready.send(GateAnswer::Refused(Outcome::PolicyDenied));
+            return false;
+        }
+        let (send, receive) = oneshot::channel();
+        {
+            let mut waiting = self
+                .inner
+                .webhooks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let std::collections::btree_map::Entry::Vacant(slot) = waiting.entry(nonce) else {
+                return false;
+            };
+            slot.insert(send);
+        }
+        let allowed = if ready.send(GateAnswer::Done).is_ok()
+            && let Ok((allowed, reply)) = receive.await
+        {
+            WEBHOOK.with(|pause| {
+                *pause
+                    .reply
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(reply)
+            });
+            allowed
+        } else {
+            false
+        };
+        self.inner
+            .webhooks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&nonce);
+        allowed
+    }
+}
+impl Pause {
+    fn take(&self) -> Option<Reply> {
+        self.reply
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+}
 
 /// The diagnostic of a request that failed before its first byte was written: nothing reached
 /// the destination, so a retry under the same key cannot duplicate anything.
@@ -152,18 +288,61 @@ impl Custodian {
         if plan.credential {
             place(&mut request, manifest.placement, value)?;
         }
+        let webhook = manifest.id == "webhook-v1";
         let limits = Limits {
             response_bytes: manifest.max_response_bytes as usize,
-            ..Limits::default()
+            ..if webhook {
+                Limits::webhook()
+            } else {
+                Limits::default()
+            }
         };
         let progress = SendProgress::default();
         let earlier = received.sending();
-        let sent = network.send(request, limits, progress.clone()).await;
+        let sent = if webhook && let Ok(source) = WEBHOOK.try_with(|pause| pause.source) {
+            let network = match source {
+                Some(address) => network.with_source_address(address)?,
+                None => network,
+            };
+            let deadline = tokio::time::Instant::now()
+                + std::time::Duration::from_millis(limits.absolute.as_millis());
+            let connection = network
+                .connect_https(request.destination.clone(), limits, progress.clone())
+                .await;
+            match connection {
+                Ok(connection) => {
+                    let internal = connection.internal_exception().is_some();
+                    let allowed =
+                        tokio::time::timeout_at(deadline, self.before_webhook(internal)).await;
+                    if !matches!(allowed, Ok(true)) {
+                        if let Ok(nonce) = WEBHOOK.try_with(|pause| pause.nonce) {
+                            self.inner
+                                .webhooks
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .remove(&nonce);
+                        }
+                        received.untaken(earlier);
+                        return Err(Error::new(Outcome::TargetUnavailable, NOT_SENT));
+                    }
+                    connection.send_http(request, limits).await
+                }
+                Err(e) => Err(e),
+            }
+        } else {
+            network.send(request, limits, progress.clone()).await
+        };
         let status = match &sent {
             Ok(response) => Some(response.status.as_u16()),
             Err(e) => e.response_status,
         };
-        if status.is_some_and(rtk_delivery::definite_refusal) {
+        if status.is_some_and(|code| {
+            if webhook {
+                rtk_delivery::webhook_refusal(code)
+            } else {
+                rtk_delivery::definite_refusal(code)
+            }
+        }) {
             received.refusal(earlier);
         }
         match sent {

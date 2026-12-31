@@ -12,12 +12,22 @@ pub(super) async fn dispatch(
         (OperationId::ConfigSet, Request::ConfigSet(document)) => {
             use crate::config::DaemonConfig;
             let next = DaemonConfig::from_toml(&document.toml)?;
-            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "freebsd",
+                windows
+            ))]
             let installed = matches!(
                 context.custodian,
                 Some(crate::custody::CustodianPeer::Service(_))
             );
-            #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+            #[cfg(not(any(
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "freebsd",
+                windows
+            )))]
             let installed = false;
             if installed {
                 next.require_installed()?;

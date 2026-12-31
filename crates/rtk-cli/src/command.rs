@@ -1,3 +1,4 @@
+mod entry;
 pub use crate::computer::Computer;
 use crate::{
     DaemonLease, DriverTask, Invocation, NativeOpen, SurfaceClient, SurfaceError,
@@ -579,7 +580,7 @@ pub struct JoinLinkArgs {
     /// With --json such a link needs this. A link of your own server never does.
     #[arg(long)]
     pub accept_disclosure: bool,
-    /// The join link's whole URL, with its fragment; `@FILE` reads it.
+    /// An L0 handle or a join ticket including its fragment. `@FILE` reads it.
     #[arg(conflicts_with = "args")]
     pub url: Option<String>,
     /// Read the passphrase of an L2 link from this file.
@@ -901,6 +902,33 @@ pub struct DmArgs {
 
 #[derive(Subcommand, Debug)]
 pub enum SpaceCommand {
+    /// List eligible replacements or name them before loss. Add signed offers to check readiness.
+    Successors {
+        space: rtk_types::SpaceId,
+        /// Replace the entire list with these broker IDs. Repeat for each.
+        #[arg(long, conflicts_with_all=["clear","offer","vote"])]
+        name: Vec<String>,
+        /// Group votes required. Defaults to the smallest administrator majority.
+        #[arg(long, requires = "name")]
+        quorum: Option<u16>,
+        /// Follow a decision as a nonvoter. Supply the offer and the quorum's votes.
+        #[arg(long, requires_all=["offer","vote"])]
+        follow: bool,
+        #[arg(long, conflicts_with_all=["offer","vote"])]
+        clear: bool,
+        /// JSON file from rtk operator succession --space.
+        #[arg(long)]
+        offer: Vec<PathBuf>,
+        /// JSON file from a voter after confirmation.
+        #[arg(long)]
+        vote: Vec<PathBuf>,
+    },
+    /// Ask to appoint the replacement in this signed offer. Review with rtk confirm.
+    ApproveSuccessor {
+        space: rtk_types::SpaceId,
+        #[arg(long)]
+        offer: PathBuf,
+    },
     #[command(about = OperationId::SpaceCreate.spec().description)]
     Create(SpaceCreateArgs),
     /// Remove somebody from a space: what is written from then on is not encrypted for them.
@@ -1086,6 +1114,15 @@ pub struct RunArgs {
 
 #[derive(Args, Debug)]
 pub struct SecretPutArgs {
+    /// Prepare only the policy for entry on the remote custodian. Reads no value.
+    #[arg(long, conflicts_with_all = ["value_file", "webhook_secret", "entry"])]
+    pub at_custodian: bool,
+    /// Supply the value on the custodian machine for a prepared entry. Give its --state-dir.
+    #[arg(long, conflicts_with_all = ["metadata", "webhook_secret"])]
+    pub entry: Option<RequestId>,
+    /// Show the policy before supplying a value, leaving the entry available.
+    #[arg(long, requires = "entry", conflicts_with = "value_file")]
+    pub preview: bool,
     #[arg(long = "metadata", alias = "args")]
     pub metadata: Option<String>,
     #[arg(long = "value-file")]
@@ -1151,7 +1188,7 @@ pub enum ConsentCommand {
         #[arg(long)]
         code: Option<String>,
     },
-    /// Show what this agent accepts, and approve it for another 90 days with the printed code.
+    /// Review allowances. The code permits 30-day renewals for 90 days (up to 120 days of work).
     Review {
         #[arg(long)]
         code: Option<String>,
@@ -1160,6 +1197,14 @@ pub enum ConsentCommand {
     /// requests, secrets and wakes. Messages in a space you share still arrive. Your other agents
     /// (`--agent NAME`) and devices each need their own block.
     Block { principal: rtk_types::PrincipalId },
+    /// After removing a private copy ban, release its publication for this thread.
+    /// Repeat with the printed code. Other publications still apply.
+    LiftThread {
+        space: rtk_types::SpaceId,
+        thread: rtk_types::ThreadId,
+        #[arg(long)]
+        code: Option<String>,
+    },
     /// Let others do more again with what you send in a space, after `publish-derivatives` narrowed
     /// it. It shows what that means; repeat it with the printed code. `--agent NAME` does it for one
     /// of your agents.
@@ -1200,7 +1245,9 @@ impl ConsentCommand {
         match self {
             Self::Review { .. } | Self::Reset { .. } => OperationId::ConsentReplace,
             Self::Block { .. } => OperationId::ConsentNarrow,
-            Self::Widen { .. } | Self::AllowPull { .. } => OperationId::ConsentLoosen,
+            Self::LiftThread { .. } | Self::Widen { .. } | Self::AllowPull { .. } => {
+                OperationId::ConsentLoosen
+            }
             Self::Operation(command) => command.request().0,
         }
     }
@@ -1404,6 +1451,33 @@ simple_group!(ExtOperation { Authorize => ExtAuthorize, Install => ExtInstall, G
 
 #[derive(Subcommand, Debug)]
 pub enum OperatorCommand {
+    /// Print the replacement ID. With --space inspect an intact tip. With the quorum’s --vote files install it.
+    Succession {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long, conflicts_with = "vote")]
+        space: Option<rtk_types::SpaceId>,
+        /// Name each intended voter for an intact move. Omit for the first eligible majority in ID order.
+        #[arg(long, requires = "space")]
+        voter: Vec<rtk_types::PrincipalId>,
+        /// Use a different number to repeat an otherwise identical retired decision.
+        #[arg(long, requires = "space")]
+        attempt: Option<u64>,
+        #[arg(long)]
+        vote: Vec<PathBuf>,
+        /// Check a certified fresh appointment against the surviving stores.
+        #[arg(long, conflicts_with_all=["space","vote"])]
+        appointment: Option<PathBuf>,
+        /// Verify and save every member's agreement from the assemble step. No service starts.
+        #[arg(long, conflicts_with_all=["space","vote","appointment"])]
+        agreements: Option<PathBuf>,
+        /// Retire the source and open its certified destination with the organizer's opening.
+        #[arg(long, conflicts_with_all=["space","vote","appointment","agreements"])]
+        open: Option<PathBuf>,
+        /// Permanently refuse the exact decision named in a voter's signed request.
+        #[arg(long, conflicts_with_all=["space","vote","appointment","agreements","open"])]
+        retire: Option<PathBuf>,
+    },
     /// Print a file as JSON: its `value`, in which a byte string is `base64:…`, and the `digest`
     /// of the file it was read from.
     Show(OperatorFileArgs),
@@ -1430,6 +1504,8 @@ pub struct OperatorFileArgs {
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
 pub enum OperatorFileKind {
+    /// A dedicated server and the exact bridged conversation it may serve.
+    PairService,
     KtTrust,
     Monitoring,
     PublicFetch,
@@ -1441,8 +1517,44 @@ pub enum OperatorFileKind {
     JournalWitnessing,
 }
 
+fn carried_files(paths: &[PathBuf], field: &str) -> Result<Vec<String>, SurfaceError> {
+    if paths.len()
+        > if field == "vote" {
+            rtkd_core::succession::MAX_VOTES
+        } else {
+            8
+        }
+    {
+        return Err(SurfaceError::Malformed);
+    }
+    paths
+        .iter()
+        .map(|path| {
+            let mut bytes = Vec::new();
+            std::fs::File::open(path)
+                .and_then(|file| file.take(1024 * 1024 + 1).read_to_end(&mut bytes))
+                .map_err(|_| SurfaceError::Malformed)?;
+            if bytes.len() > 1024 * 1024 {
+                return Err(SurfaceError::Malformed);
+            }
+            let json: Value =
+                serde_json::from_slice(&bytes).map_err(|_| SurfaceError::Malformed)?;
+            let result = json.pointer("/reply/result").unwrap_or(&json);
+            let value = if field == "appointment" {
+                result.pointer("/handovers/0/text")
+            } else {
+                result.get(field)
+            };
+            value
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .ok_or(SurfaceError::Malformed)
+        })
+        .collect()
+}
+
 /// Why an act on this machine's own files was refused.
-struct LocalRefusal(Outcome, Option<&'static str>);
+struct LocalRefusal(Outcome, Option<String>);
 impl From<Outcome> for LocalRefusal {
     fn from(outcome: Outcome) -> Self {
         Self(outcome, None)
@@ -1450,15 +1562,18 @@ impl From<Outcome> for LocalRefusal {
 }
 impl From<rtkd_core::Error> for LocalRefusal {
     fn from(error: rtkd_core::Error) -> Self {
-        Self(error.outcome(), error.context())
+        Self(error.outcome(), error.reason().map(str::to_owned))
     }
 }
 
 /// `rtk operator`: an operator's act on this machine's own files, never an API operation.
 fn operator_file(command: &OperatorCommand, state: &Path) -> Result<Value, LocalRefusal> {
     use rtkd_core::operator_files::OperatorFile;
-    let (OperatorCommand::Show(target) | OperatorCommand::Write { target, .. }) = command;
+    let (OperatorCommand::Show(target) | OperatorCommand::Write { target, .. }) = command else {
+        return Err(Outcome::Malformed.into());
+    };
     let file = match target.kind {
+        OperatorFileKind::PairService => OperatorFile::PairService,
         OperatorFileKind::KtTrust => OperatorFile::KtTrust,
         OperatorFileKind::Monitoring => OperatorFile::Monitoring,
         OperatorFileKind::PublicFetch => OperatorFile::PublicFetch,
@@ -2162,7 +2277,7 @@ fn enroll_invocation(args: &EnrollArgs) -> Result<Invocation, SurfaceError> {
         // and the ceremony's confirmation and authentication.
         let mut step: serde_json::Map<String, Value> =
             serde_json::from_slice(&bytes).map_err(|_| SurfaceError::Malformed)?;
-        let (link, uploads) = redeemed_link(url, args.passphrase_file.as_deref())?;
+        let (link, uploads) = redeemed_link(url, args.passphrase_file.as_deref(), false)?;
         step.insert("step".into(), "redeem-link".into());
         step.insert(
             "link".into(),
@@ -2764,6 +2879,7 @@ fn link_create_invocation(args: &LinkCreateArgs) -> Result<Invocation, SurfaceEr
 fn redeemed_link(
     url: &str,
     passphrase_file: Option<&Path>,
+    allow_handle: bool,
 ) -> Result<(JoinLinkInput, Vec<crate::transfer::Upload>), SurfaceError> {
     let url = match url.strip_prefix('@') {
         Some(path) => {
@@ -2771,10 +2887,14 @@ fn redeemed_link(
         }
         None => Zeroizing::new(url.to_owned()),
     };
-    let parsed =
-        rtk_links::urls::OpenUrl::parse(url.trim()).map_err(|_| SurfaceError::Malformed)?;
-    let public = rtk_links::urls::PublicLinkUrl::parse(parsed.destination().url())
-        .map_err(|_| SurfaceError::Malformed)?;
+    let public = if allow_handle && !url.contains('#') && passphrase_file.is_none() {
+        rtk_links::urls::PublicLinkUrl::parse(url.trim())
+    } else {
+        let parsed =
+            rtk_links::urls::OpenUrl::parse(url.trim()).map_err(|_| SurfaceError::Malformed)?;
+        rtk_links::urls::PublicLinkUrl::parse(parsed.destination().url())
+    }
+    .map_err(|_| SurfaceError::Malformed)?;
     let mut uploads = Vec::new();
     let mut upload = |bytes: Zeroizing<Vec<u8>>| {
         let id = crate::transfer::transfer_id();
@@ -2830,7 +2950,7 @@ fn join_link_invocation(
     url: &str,
     passphrase_file: Option<&Path>,
 ) -> Result<Invocation, SurfaceError> {
-    let (link, uploads) = redeemed_link(url, passphrase_file)?;
+    let (link, uploads) = redeemed_link(url, passphrase_file, true)?;
     let request = JoinRequest {
         space: None,
         link: Some(link),
@@ -2959,6 +3079,7 @@ fn paste_invocation(args: &PasteArgs) -> Result<Invocation, SurfaceError> {
     let request = PasteRequest {
         passphrase_transfer,
         content: AttachmentInput {
+            expires_after: None,
             expires_at: None,
             name: args.name.clone(),
             media_type: media_type.to_owned(),
@@ -3033,7 +3154,7 @@ async fn seal_deposit(
         .transpose()
         .map_err(|_| malformed("link passphrase"))?
         .map(rtk_crypto::Passphrase::new);
-    let opened = native_open(
+    let (opened, resolved) = native_open(
         NativeOpen {
             url: rtk_links::urls::OpenUrl::parse(&deposit.url)
                 .map_err(|error| (error.outcome(), "link URL".to_owned()))?,
@@ -3063,7 +3184,7 @@ async fn seal_deposit(
     let mut key = [0; 16];
     rand_core::OsRng.fill_bytes(&mut key);
     let request = LinkPostRequest {
-        credential_transfer: Some(stage(Zeroizing::new(deposit.url.as_bytes().to_vec()))),
+        credential_transfer: Some(stage(Zeroizing::new(resolved.as_bytes().to_vec()))),
         passphrase_transfer: deposit.passphrase.map(stage),
         link: descriptor.provenance.statement.link,
         ciphertext,
@@ -3182,9 +3303,19 @@ fn refused_install(error: &rtkd_core::Error) -> Value {
 }
 
 /// How this account operates a service of the system install (§17.5).
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    windows
+))]
 use rtkd_core::service::Access;
-#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    windows
+)))]
 struct Access {
     socket: PathBuf,
     server_uid: u32,
@@ -3192,11 +3323,21 @@ struct Access {
     authorization: Zeroizing<String>,
 }
 fn installed_service(name: &str) -> rtkd_core::Result<Access> {
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        windows
+    ))]
     {
         Access::load(rtkd_core::service::Service::parse(name)?)
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        windows
+    )))]
     {
         let _ = name;
         Err(rtkd_core::Error::refused(
@@ -3208,7 +3349,12 @@ fn installed_service(name: &str) -> rtkd_core::Result<Access> {
 
 /// The first `rtk install --system` is the native installer in `rtkd`, run here by the same user
 /// with the same options: root installs, anyone else is refused before anything changes.
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    windows
+))]
 async fn install_system(options: &[std::ffi::OsString]) -> Value {
     // This file and the `rtkd` beside it are where the operator's agents may write. Once root has
     // an executable of its own, root runs that one.
@@ -3463,7 +3609,7 @@ impl From<(Outcome, String)> for NativeRefusal {
 async fn native_open(
     native: NativeOpen,
     state_dir: Option<&Path>,
-) -> Result<rtk_links::linkbox::OpenedBox, NativeRefusal> {
+) -> Result<(rtk_links::linkbox::OpenedBox, Zeroizing<String>), NativeRefusal> {
     let state = state_dir
         .map(Path::to_owned)
         .unwrap_or_else(crate::default_state_dir);
@@ -3508,6 +3654,11 @@ async fn native_open(
     let link = rtk_links::urls::PublicLinkUrl::parse(url.destination().url())
         .map_err(|error| (error.outcome(), "link public URL".to_owned()))?
         .id();
+    // Pass on the already resolved target. A short alias may allow only one visit.
+    let resolved = url
+        .fragment
+        .share(url.destination().url())
+        .map_err(|error| (error.outcome(), "pinned link URL".to_owned()))?;
     let fragment = url.fragment;
     let origin = fragment.origin().clone();
     let compute =
@@ -3545,7 +3696,7 @@ async fn native_open(
         .await
         .map_err(|error| (error.outcome(), "link provenance".to_owned()))?
         .map_err(|error| (error.outcome(), "link provenance".to_owned()))?;
-    Ok(opened)
+    Ok((opened, resolved))
 }
 
 fn emit_native_open(
@@ -3553,6 +3704,10 @@ fn emit_native_open(
     opened: rtk_links::linkbox::OpenedBox,
     json_mode: bool,
 ) -> i32 {
+    let snapshot = (opened.provenance.statement.view_kind
+        == Some(rtk_links::linkbox::ViewKind::Snapshot))
+    .then(|| rtk_links::snapshot::Snapshot::decode(&opened.content).ok())
+    .flatten();
     if json_mode {
         let value = serde_json::json!({
             "operation": operation,
@@ -3566,6 +3721,7 @@ fn emit_native_open(
                 "outcome": null,
                 "result": {
                     "content": opened.content.as_slice(),
+                    "skipped": snapshot.as_ref().map(|value| value.skipped.len()),
                     "provenance": opened.provenance,
                 },
                 "proposal_id": null,
@@ -3576,11 +3732,7 @@ fn emit_native_open(
         emit_line(render(&value, true));
     } else {
         let mut stdout = io::stdout().lock();
-        let rendered = (opened.provenance.statement.view_kind
-            == Some(rtk_links::linkbox::ViewKind::Snapshot))
-        .then(|| rtk_links::snapshot::Snapshot::decode(&opened.content).ok())
-        .flatten()
-        .map(|snapshot| render_snapshot(&snapshot));
+        let rendered = snapshot.as_ref().map(render_snapshot);
         let content = rendered.as_deref().unwrap_or(&opened.content);
         if let Err(error) = stdout.write_all(content).and_then(|()| stdout.flush()) {
             eprintln!("Cannot write opened content: {error}");
@@ -3677,6 +3829,16 @@ fn secret_put_invocation(args: &SecretPutArgs) -> Result<Invocation, SurfaceErro
         serde_json::from_value(serde_json::json!({ "metadata": raw }))
             .map_err(|_| SurfaceError::Malformed)?
     };
+    if args.at_custodian || request.source == SecretInputSource::Custodian {
+        if args.webhook_secret || args.value_file.is_some() {
+            return Err(SurfaceError::Malformed);
+        }
+        request.source = SecretInputSource::Custodian;
+        return Ok(Invocation::new(
+            OperationId::SecretPut,
+            serde_json::to_vec(&request).map_err(|_| SurfaceError::Malformed)?,
+        ));
+    }
     if args.webhook_secret {
         return webhook_secret_invocation(request);
     }
@@ -3867,6 +4029,39 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
         Command::Availability { command } => generic(operation, command.request().1).map(Some),
         Command::Directory { command } => generic(operation, command.request().1).map(Some),
         Command::Space { command } => match command {
+            SpaceCommand::Successors {
+                space,
+                name,
+                quorum,
+                follow,
+                clear,
+                offer,
+                vote,
+            } => {
+                let offers = carried_files(&offer, "offer").map_err(|e| (operation, e))?;
+                let votes = carried_files(&vote, "vote").map_err(|e| (operation, e))?;
+                plain::<ops::SpaceSuccession>(&SuccessionRequest {
+                    space,
+                    name: (clear || !name.is_empty()).then_some(name),
+                    quorum,
+                    follow,
+                    offers,
+                    votes,
+                    approve: false,
+                })
+            }
+            SpaceCommand::ApproveSuccessor { space, offer } => {
+                let offers = carried_files(&[offer], "offer").map_err(|e| (operation, e))?;
+                plain::<ops::SpaceSuccession>(&SuccessionRequest {
+                    space,
+                    name: None,
+                    quorum: None,
+                    follow: false,
+                    offers,
+                    votes: Vec::new(),
+                    approve: true,
+                })
+            }
             SpaceCommand::Create(args) => space_create_invocation(&args),
             SpaceCommand::Get(args) | SpaceCommand::Recovery(args) => {
                 space_invocation(operation, &args)
@@ -3909,6 +4104,18 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
             ConsentCommand::Block { principal } => Ok(Some(consent_step(
                 operation,
                 rtkd_core::consent::Step::Block { principal },
+            ))),
+            ConsentCommand::LiftThread {
+                space,
+                thread,
+                code,
+            } => Ok(Some(consent_step(
+                operation,
+                rtkd_core::consent::Step::LiftThread {
+                    space,
+                    thread,
+                    code,
+                },
             ))),
             ConsentCommand::Widen { space, to, code } => Ok(Some(consent_step(
                 operation,
@@ -4150,6 +4357,9 @@ fn operation_hint(command: &Command) -> OperationId {
         Command::Availability { command } => command.request().0,
         Command::Directory { command } => command.request().0,
         Command::Space { command } => match command {
+            SpaceCommand::Successors { .. } | SpaceCommand::ApproveSuccessor { .. } => {
+                OperationId::SpaceSuccession
+            }
             SpaceCommand::Create(args) if args.preview => OperationId::Preflight,
             SpaceCommand::Create(_) => OperationId::SpaceCreate,
             SpaceCommand::Remove(_) => OperationId::SpaceRemove,
@@ -4568,6 +4778,16 @@ async fn warn_expiring(client: &SurfaceClient) {
             waiting.name, waiting.space, waiting.outcome, waiting.remedy
         );
     }
+    for stopped in result.stopped {
+        let space = match stopped.name {
+            Some(name) => format!("{name} ({})", stopped.space),
+            None => stopped.space.to_string(),
+        };
+        eprintln!(
+            "The space {space} stopped for {}, because evidence in it conflicts ({}): {}.",
+            stopped.principal, stopped.evidence, stopped.remedy
+        );
+    }
     if let Some(refused) = result.partners_refused {
         eprintln!(
             "The installed list of partner organizations does not count ({}), so nobody of another organization is trusted: {}.",
@@ -4624,6 +4844,9 @@ fn malformed_arguments(operation: OperationId, bytes: &[u8]) -> String {
 
 /// What `--args` of an operation takes, for somebody whose arguments the daemon refused.
 fn expected_arguments(operation: OperationId) -> String {
+    if operation == OperationId::SpaceSuccession {
+        return "Give the conversation ID. For --offer ask the operator for a file from rtk operator succession --space. For --vote ask each person for their JSON from rtk space successors.".into();
+    }
     let schema = operation.spec().request_schema();
     let required: Vec<&str> = schema["required"]
         .as_array()
@@ -4716,6 +4939,52 @@ fn operation_hint_from_args(args: &[std::ffi::OsString]) -> OperationId {
         _ => command_path.join("."),
     };
     rtk_api::operation(&operation).map_or(OperationId::Up, |spec| spec.id)
+}
+
+/// Hand `secret` to the custodian that the daemon's completed answer to `secret.put` or
+/// `secret.restore` names, and answer with what the custodian did. The value goes to the ingest
+/// API alone (PRD §17.5); any other answer is returned as it is.
+pub async fn ingest_secret(
+    operation: OperationId,
+    mut value: Value,
+    secret: Zeroizing<Vec<u8>>,
+    installed_custodian: Option<u32>,
+) -> Value {
+    let route = match operation {
+        OperationId::SecretRestore => "restores",
+        OperationId::SecretPut => "imports",
+        _ => return value,
+    };
+    if value["reply"]["status"] != "completed" {
+        return value;
+    }
+    let Ok(plan) = serde_json::from_value::<SecretIngestPlan>(value["reply"]["result"].clone())
+    else {
+        return value;
+    };
+    let answer = match stream_secret_plan(secret, &plan, route, installed_custodian).await {
+        Ok(answer) => answer,
+        Err(error) => return reported(operation, error.outcome(), Some("custodian ingestion")),
+    };
+    if let Err(error) = apply_ingest_answer(operation, &mut value, answer) {
+        return reported(operation, error.outcome(), Some("custodian ingestion"));
+    }
+    if value["reply"]["outcome"] == serde_json::json!(Outcome::ImportedPendingActivation) {
+        match serde_json::to_value(&plan) {
+            Ok(result) => {
+                value["reply"]["proposal_id"] = serde_json::json!(plan.proposal);
+                value["reply"]["result"] = result;
+            }
+            Err(_) => {
+                return reported(
+                    operation,
+                    Outcome::Failed,
+                    Some("custodian handoff encoding"),
+                );
+            }
+        }
+    }
+    value
 }
 
 async fn stream_secret_plan(
@@ -5109,6 +5378,19 @@ where
         let _ = write!(stdout, "{}", completion(args.shell));
         return 0;
     }
+    if let Command::Secret {
+        command: SecretCommand::Put(args),
+    } = &cli.command
+        && let Some(id) = args.entry
+    {
+        let value = entry::run(&cli, args, id).await;
+        emit_line(render(&value, cli.json));
+        return if value.get("reply").is_some() {
+            response_exit_code(&value)
+        } else {
+            0
+        };
+    }
     let local = match &cli.command {
         Command::Ext {
             command: ExtCommand::Provision(args),
@@ -5116,6 +5398,109 @@ where
             let state = cli.state_dir.clone();
             let state = state.unwrap_or_else(crate::default_state_dir);
             Some((provision_extension(args, &state), "extension provisioning"))
+        }
+        Command::Operator {
+            command:
+                OperatorCommand::Succession {
+                    config,
+                    retire: Some(file),
+                    ..
+                },
+        } => {
+            let result = match carried_files(std::slice::from_ref(file), "appointment") {
+                Ok(files) => rtkd_core::succession::retire(config, &files[0])
+                    .await
+                    .map_err(LocalRefusal::from),
+                Err(_) => Err(LocalRefusal(
+                    Outcome::Malformed,
+                    Some("Give the JSON result of retire-vote.".into()),
+                )),
+            };
+            Some((result, "succession"))
+        }
+        Command::Operator {
+            command:
+                OperatorCommand::Succession {
+                    config,
+                    open: Some(file),
+                    ..
+                },
+        } => {
+            let result = match carried_files(std::slice::from_ref(file), "appointment") {
+                Ok(files) => rtkd_core::succession::open(config, &files[0])
+                    .await
+                    .map_err(LocalRefusal::from),
+                Err(_) => Err(LocalRefusal(
+                    Outcome::Malformed,
+                    Some("Give the JSON result of the opening step of rtk space recover.".into()),
+                )),
+            };
+            Some((result, "succession"))
+        }
+        Command::Operator {
+            command:
+                OperatorCommand::Succession {
+                    config,
+                    agreements: Some(file),
+                    ..
+                },
+        } => {
+            let result = match carried_files(std::slice::from_ref(file), "appointment") {
+                Ok(files) => rtkd_core::succession::appointment(config, &files[0], true)
+                    .await
+                    .map_err(LocalRefusal::from),
+                Err(_) => Err(LocalRefusal(
+                    Outcome::Malformed,
+                    Some("Give the JSON result of the assemble step of rtk space recover.".into()),
+                )),
+            };
+            Some((result, "succession"))
+        }
+        Command::Operator {
+            command:
+                OperatorCommand::Succession {
+                    config,
+                    appointment: Some(file),
+                    ..
+                },
+        } => {
+            let result = match carried_files(std::slice::from_ref(file), "appointment") {
+                Ok(files) => rtkd_core::succession::appointment(config, &files[0], false)
+                    .await
+                    .map_err(LocalRefusal::from),
+                Err(_) => Err(LocalRefusal(
+                    Outcome::Malformed,
+                    Some("Give the JSON result of the certify step of rtk space recover.".into()),
+                )),
+            };
+            Some((result, "succession"))
+        }
+        Command::Operator {
+            command:
+                OperatorCommand::Succession {
+                    config,
+                    space,
+                    vote,
+                    voter,
+                    attempt,
+                    appointment: None,
+                    agreements: None,
+                    open: None,
+                    retire: None,
+                },
+        } => {
+            let result = match carried_files(vote, "vote") {
+                Ok(votes) => rtkd_core::succession::operator(config, *space, &votes, voter, attempt.unwrap_or_default())
+                    .await
+                    .map_err(LocalRefusal::from),
+                Err(_) => Err(LocalRefusal(
+                    Outcome::Malformed,
+                    Some(
+                        "Ask each person for their JSON file from rtk space successors after confirming.".into(),
+                    ),
+                )),
+            };
+            Some((result, "succession"))
         }
         Command::Operator { command } => {
             let state = cli.state_dir.clone();
@@ -5131,7 +5516,7 @@ where
                 0
             }
             Err(LocalRefusal(outcome, why)) => {
-                let reason = Some(why.unwrap_or(reason));
+                let reason = Some(why.as_deref().unwrap_or(reason));
                 let value = reported(operation_hint(&cli.command), outcome, reason);
                 emit_line(render(&value, cli.json));
                 response_exit_code(&value)
@@ -5184,6 +5569,7 @@ where
             Command::Secret {
                 command: SecretCommand::Put(SecretPutArgs {
                     value_file: None,
+                    at_custodian: false,
                     webhook_secret: false,
                     ..
                 })
@@ -5198,7 +5584,12 @@ where
         emit_line(render(&value, cli.json));
         return response_exit_code(&value);
     }
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        windows
+    ))]
     if let Command::Install(args) = &cli.command
         && args.system
         && args.args.is_none()
@@ -5504,7 +5895,7 @@ where
     }
     if let Some(native) = invocation.native_open.take() {
         return match native_open(native, trusting.as_deref()).await {
-            Ok(opened) => emit_native_open(operation, opened, cli.json),
+            Ok((opened, _)) => emit_native_open(operation, opened, cli.json),
             Err(refusal) => refusal.emit(operation, cli.json),
         };
     }
@@ -5935,49 +6326,13 @@ where
                 Err(()) => return 130,
             };
         }
-        if matches!(
-            operation,
-            OperationId::SecretPut | OperationId::SecretRestore
-        ) && value["reply"]["status"] == "completed"
-            && let Some(secret_value) = invocation.secret_value.take()
-            && let Ok(plan) =
-                serde_json::from_value::<SecretIngestPlan>(value["reply"]["result"].clone())
-        {
-            let route = if operation == OperationId::SecretRestore {
-                "restores"
-            } else {
-                "imports"
-            };
+        if let Some(secret_value) = invocation.secret_value.take() {
             let custodian = installed.as_ref().map(|installed| installed.custodian_uid);
-            match stream_secret_plan(secret_value, &plan, route, custodian).await {
-                Ok(answer) => {
-                    if let Err(error) = apply_ingest_answer(operation, &mut value, answer) {
-                        value = reported(operation, error.outcome(), Some("custodian ingestion"));
-                    } else if value["reply"]["outcome"]
-                        == serde_json::json!(Outcome::ImportedPendingActivation)
-                    {
-                        match serde_json::to_value(&plan) {
-                            Ok(result) => {
-                                value["reply"]["proposal_id"] = serde_json::json!(plan.proposal);
-                                value["reply"]["result"] = result;
-                                if let Some(secret) = invocation.shown_once.take() {
-                                    value["reply"]["result"]["webhook_secret"] =
-                                        Value::String(secret.to_string());
-                                }
-                            }
-                            Err(_) => {
-                                value = reported(
-                                    operation,
-                                    Outcome::Failed,
-                                    Some("custodian handoff encoding"),
-                                );
-                            }
-                        }
-                    }
-                }
-                Err(error) => {
-                    value = reported(operation, error.outcome(), Some("custodian ingestion"))
-                }
+            value = ingest_secret(operation, value, secret_value, custodian).await;
+            if value["reply"]["outcome"] == serde_json::json!(Outcome::ImportedPendingActivation)
+                && let Some(secret) = invocation.shown_once.take()
+            {
+                value["reply"]["result"]["webhook_secret"] = Value::String(secret.to_string());
             }
         }
         if let Some(path) = invocation.replace_backup.as_deref()
@@ -6051,6 +6406,11 @@ where
         if matches!(operation, OperationId::Paste | OperationId::LinkCreate)
             && value["reply"]["status"] == "completed"
         {
+            if !cli.json
+                && let Some(notice) = value["reply"]["result"]["sharing_notice"].as_str()
+            {
+                eprintln!("{notice}");
+            }
             match crate::link::deliver(&client, &mut value, call_timeout).await {
                 Ok(Some(url)) => {
                     let passphrase = invocation.passphrase.take();

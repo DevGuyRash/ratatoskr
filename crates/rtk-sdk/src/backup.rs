@@ -76,6 +76,8 @@ pub enum BackupOmission {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpaceContents {
     pub space: SpaceId,
+    /// The author's sequenced copy generation here, separate from the private manifest version.
+    pub copy_generation: u64,
     pub name: String,
     pub messages: u64,
     pub omitted: Vec<(BackupOmission, u64)>,
@@ -379,10 +381,20 @@ fn counted(
     }))
 }
 /// Why no backup may carry this message, whatever was asked for (§7.9).
-fn never(held: &crate::receive::MessageRecord) -> Option<BackupOmission> {
+fn never(
+    held: &crate::receive::MessageRecord,
+    record: &crate::space::SpaceRecord,
+) -> Option<BackupOmission> {
     if held.header.statement.kind == Kind::Secret {
         Some(BackupOmission::Secret)
-    } else if !held.header.statement.burn_class.triggers.is_none() {
+    } else if !rtk_retention::policy::timed_class(
+        &record.policy.tightenings,
+        held.reference().seq,
+        &held.header.statement,
+    )
+    .triggers
+    .is_none()
+    {
         Some(BackupOmission::BurnClass)
     } else if !held.has_content() {
         Some(BackupOmission::Gone)
@@ -413,7 +425,9 @@ impl Endpoint {
         prf: Option<AeadKey>,
         at_authority: bool,
     ) -> Result<CreatedBackup> {
-        self.run_changed(move |ctx| {
+        let wrapping = std::sync::Arc::new((passphrase, prf));
+        self.change_disclosing(move |ctx| {
+            let (passphrase, prf) = wrapping.as_ref();
             check(&plan, ctx.now)?;
             if (at_authority || (plan.recovery.is_none() && prf.is_none())) && passphrase.is_none()
             {
@@ -613,6 +627,7 @@ impl Endpoint {
             let messages = came.values().sum::<u64>() as usize;
             let mut spaces = metadata.contents;
             for space in &mut spaces {
+                crate::derivation::restored(ctx, space.space, space.copy_generation)?;
                 let got = came.get(&space.space).copied().unwrap_or(0);
                 if got < space.messages {
                     let lost = space.messages - got;
@@ -697,7 +712,7 @@ impl Endpoint {
                     && before.0 > 0
                 {
                     if let Some(held) = counted(ctx.tx, record.space, before)?
-                        && never(&held).is_none()
+                        && never(&held, &record).is_none()
                     {
                         history.push(held.reference());
                         taken += 1;
@@ -729,8 +744,27 @@ const EXPIRY: &str = "backup-expiry";
 /// Messages held only from a restored backup, by position.
 const HISTORY: &str = "backup-history";
 
-/// A burn reaches a restored copy as it does any other this endpoint holds; the backup itself
-/// keeps its own until it expires (§8.10).
+/// Restored copies can exist without a chat row on this device (§7.9).
+pub(crate) fn tighten(
+    tx: &crate::store::Tx<'_>,
+    space: SpaceId,
+    rules: &[rtk_retention::policy::Tightening],
+) -> Result<()> {
+    for (key, (_, header, annotation)) in
+        tx.scan::<(Timestamp, SignedHeader, SignedAnnotation)>(HISTORY, space.as_bytes())?
+    {
+        let seq = annotation.statement.seq;
+        if !rtk_retention::policy::timed_class(rules, seq, &header.statement)
+            .triggers
+            .is_none()
+        {
+            tx.delete(HISTORY, &key)?;
+        }
+    }
+    Ok(())
+}
+
+/// A burn reaches restored copies. The original backup keeps its own expiry (§8.10).
 pub(crate) fn burn(tx: &crate::store::Tx<'_>, message: MessageRef) -> Result<()> {
     tx.delete(HISTORY, &seq_key(message.space, message.seq))
 }
@@ -784,7 +818,7 @@ fn restore_consent(
     let kind = ctx.identity()?.credential.statement.kind;
     let restored = rtk_policy::restrictions_of(held.as_ref(), &manifest, kind, seen, ctx.now)?;
     if let Some(restored) = &restored {
-        crate::governance::publish_narrowing(ctx, held.as_ref(), restored)?;
+        crate::consent::changing(ctx)?;
         crate::consent_review::denied_here(ctx, held.as_ref(), restored)?;
         ctx.tx
             .put(crate::store::kind::SINGLETON, b"consent-manifest", restored)?;
@@ -852,6 +886,15 @@ fn restore_history(
         .unwrap_or(expires);
         if until <= ctx.now
             || !statement.burn_class.triggers.is_none()
+            || crate::space::find(ctx.tx, source.space)?.is_some_and(|space| {
+                !rtk_retention::policy::timed_class(
+                    &space.policy.tightenings,
+                    source.seq,
+                    statement,
+                )
+                .triggers
+                .is_none()
+            })
             || crate::facts::withdrawn(ctx, source.space, source.seq)?
         {
             continue;
@@ -983,13 +1026,14 @@ fn build(
     let mut timed = BTreeSet::new();
     for reference in &plan.history {
         let held = counted(ctx.tx, reference.space, reference.seq)?
-            .filter(|m| m.reference() == *reference && never(m).is_none());
+            .filter(|m| m.reference() == *reference);
         let record = records
             .get(&reference.space)
             .filter(|record| may_back_up(record, me, ctx.now));
         let kept = match (held, record) {
             (Some(held), Some(record))
-                if crate::dispatch::retention_gate(ctx, *reference)?.is_ok() =>
+                if never(&held, record).is_none()
+                    && crate::dispatch::retention_gate(ctx, *reference)?.is_ok() =>
             {
                 // A body this endpoint kept and cannot return fails the backup; it is not left
                 // out of it, as if the message had been excluded.
@@ -1060,7 +1104,7 @@ fn build(
                 messages += 1;
                 continue;
             }
-            let why = never(&held).unwrap_or(if !allowed {
+            let why = never(&held, record).unwrap_or(if !allowed {
                 BackupOmission::NotMember
             } else if timed.contains(&reference) {
                 BackupOmission::BurnClass
@@ -1075,7 +1119,10 @@ fn build(
             });
             *omitted.entry(why).or_default() += 1;
         }
+        let copy_generation =
+            crate::derivation::last_published(ctx, record.space, me)?.map_or(0, |held| held.cg);
         metadata.contents.push(SpaceContents {
+            copy_generation,
             space: record.space,
             name: if record.policy.name.is_empty() {
                 record.policy.template.id().to_owned()

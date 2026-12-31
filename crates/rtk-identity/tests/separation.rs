@@ -306,6 +306,7 @@ fn a_name_counts_while_its_authority_does_and_for_a_week() {
             key: device.verifying_key(),
             controllers: vec![],
             custodian: None,
+            settled: vec![],
             at: day(at),
             expires: day(expires),
         };

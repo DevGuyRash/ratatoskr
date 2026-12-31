@@ -258,11 +258,15 @@ fn notification_consent(
     action: rtk_proto::ConsentAction,
 ) -> Result<rtk_policy::ConsentResult> {
     let thread = Some(message.header().statement.thread);
-    let direct = crate::consent::decide(ctx, action, record, sender, thread)?;
+    let at = &message.annotation().statement;
+    let decide = |world: &rtk_policy::ConsentWorld| {
+        let current = crate::consent::evaluate(ctx, action, world)?;
+        crate::consent::at_event(ctx, at.message_ref(), action, world, current)
+    };
+    let direct = decide(&crate::consent::world(ctx, record, sender, thread)?)?;
     let Payload::External(payload) = &message.body().payload else {
         return Ok(direct);
     };
-    let at = &message.annotation().statement;
     use crate::external::Voucher;
     let linked =
         match crate::external::read(ctx, at.message_ref(), sender, at.delivered_at, payload)?
@@ -276,7 +280,7 @@ fn notification_consent(
     let mut world = crate::consent::world(ctx, record, linked, thread)?;
     world.via_bridge = true;
     use rtk_policy::ConsentResult::Allow;
-    let via = crate::consent::evaluate(ctx, action, &world)?;
+    let via = decide(&world)?;
     Ok(match (direct, via) {
         (Allow { ceiling: a }, Allow { ceiling: b }) => Allow {
             ceiling: a.into_iter().chain(b).min(),
@@ -364,7 +368,9 @@ pub(crate) fn enqueue(
     } else {
         InboxState::Pending
     };
-    if header.burn_class.is_per_principal() && other_own_devices(ctx, record.space, me)? {
+    if header.burn_class.is_per_principal()
+        && (header.file_commitment.is_some() || other_own_devices(ctx, record.space, me)?)
+    {
         ctx.tx.put(
             kind::CO_DEVICES,
             &seq_key(message.space, message.seq),
@@ -433,7 +439,7 @@ fn other_own_devices(ctx: &mut Ctx<'_>, space: SpaceId, me: PrincipalId) -> Resu
     // The group that just decrypted the message: a roster that cannot be read is a fault of this
     // endpoint, and must not read as "no other device" (a per-principal view would then not be
     // coordinated across this principal's devices).
-    crate::endpoint::with_mls(ctx, |p, v| {
+    crate::endpoint::with_space_mls(ctx, space, |p, v| {
         Ok(rtk_mls::Group::from_space(space)
             .info(p, v)?
             .members
@@ -881,17 +887,12 @@ fn revalidate_at(
     // Where the message it quotes burned, this endpoint took the excerpt out of its own copy.
     let open = if crate::burn::redacted(ctx.tx, message)? {
         UnvalidatedMessage::open_redacted
-    } else if ctx.tx.exists(
-        crate::attachment::ERASED,
-        &crate::store::seq_key(message.space, message.seq),
-    )? {
-        UnvalidatedMessage::open_after_attachment_erasure
     } else {
         UnvalidatedMessage::open
     };
     let opened = open(
         unopened,
-        &crate::sequencer::key(ctx, message.space)?,
+        &crate::sequencer::key_at(ctx, message.space, message.seq)?,
         &sender.device_key,
         &aad,
         &plaintext,
@@ -1069,6 +1070,41 @@ pub(crate) fn retire_local(ctx: &Ctx<'_>, message: MessageRef, cause: LocalBurn)
     Ok(())
 }
 
+/// Recheck affected copies through the normal burn gate, including when
+/// disconnected. A hold can move the deletion time while the copy waits.
+pub(crate) fn schedule_tightening(
+    tx: &Tx<'_>,
+    space: SpaceId,
+    rule: rtk_retention::policy::Tightening,
+) -> Result<()> {
+    let mut after = None;
+    loop {
+        let page = tx.scan_after::<receive::MessageRecord>(
+            kind::MESSAGE,
+            space.as_bytes(),
+            after.as_deref(),
+            64,
+        )?;
+        if page.is_empty() {
+            return Ok(());
+        }
+        for (key, held) in page {
+            let source = held.reference();
+            if source.seq > rule.through {
+                return Ok(());
+            }
+            let header = &held.header.statement;
+            if held.has_content()
+                && rtk_retention::policy::timed_class(&[rule], source.seq, header)
+                    != header.burn_class
+            {
+                tx.put(PENDING_LOCAL, &key, &source)?;
+            }
+            after = Some(key);
+        }
+    }
+}
+
 /// A raised floor can change again before deletion. Recheck the current envelope
 /// even when the owner never opens the hidden message again.
 pub(crate) fn settle_local(ctx: &Ctx<'_>) -> Result<()> {
@@ -1132,17 +1168,6 @@ fn check_retention(
     }
     match held.status {
         MessageStatus::Burned => return Ok(Err(burned(ctx, &held)?)),
-        _ if reporting
-            && held.has_content()
-            && held
-                .header
-                .statement
-                .retention_class
-                .attachment_deadline()
-                .is_some() =>
-        {
-            return Ok(Err(Outcome::PolicyDenied));
-        }
         MessageStatus::Denied(_)
             if reporting
                 && held.refused_at == Some(3)
@@ -1172,7 +1197,11 @@ fn check_retention(
         .tx
         .get(kind::COPY, &key)?
         .unwrap_or_else(|| RecipientCopy::new(message, me, held.annotation.statement.delivered_at));
-    let mut effective_burn = held.header.statement.burn_class.clone();
+    let mut effective_burn = rtk_retention::policy::timed_class(
+        &record.policy.tightenings,
+        message.seq,
+        &held.header.statement,
+    );
     if let Some(at) = crate::ops::replacement_deadline(ctx, &key)? {
         let mut triggers = effective_burn.triggers.triggers().to_vec();
         triggers.push(rtk_types::BurnTrigger::AtTime { at });
@@ -1614,7 +1643,7 @@ fn evaluate_gate(
         &header,
         &mut copy,
         &envelope,
-        &header.burn_class,
+        &rtk_retention::policy::timed_class(&record.policy.tightenings, message.seq, &header),
         true,
     )?;
     if let rtk_retention::policy::BurnDecision::Hide { .. } = decision.burn {
@@ -1863,17 +1892,11 @@ fn evaluate_gate(
     }
     // The per-principal view claim (§8.4): the one permitted attempt is recorded durably, with
     // its signed `dispatch-attempted` receipt, in this transaction, before anything is returned.
-    // Ask the retention machine to verify this device owns an unacknowledged attempt.
-    // The clone is discarded: reading a component does not actually acknowledge it.
-    let active = if let Some(mut claims) = ctx.tx.get::<ReadClaims>(kind::CLAIM, &key)? {
-        let receipt = acknowledgment(ctx, message)?;
-        matches!(entry.state, InboxState::Dispatched(_))
-            && claims
-                .acknowledge(&receipt, &roster(ctx.tx, ctx.now, &ctx.inner.trust)?)
-                .is_ok()
-    } else {
-        false
-    };
+    let active = matches!(entry.state, InboxState::Dispatched(_))
+        && ctx
+            .tx
+            .get::<ReadClaims>(kind::CLAIM, &key)?
+            .is_some_and(|claims| claims.open_for(ctx.inner.device));
     let mut parts: std::collections::BTreeSet<u64> = if active {
         ctx.tx.get(VIEW_PARTS, &key)?.unwrap_or_default()
     } else {
@@ -2454,13 +2477,32 @@ impl Endpoint {
     /// The agent acknowledged a dispatched message. For a per-principal trigger this closes the
     /// recorded attempt; once the read limit is reached the local copy burns (§8.4).
     pub async fn acknowledge(&self, message: MessageRef) -> Result<()> {
+        self.acknowledge_read(message).await.map(|_| ())
+    }
+
+    /// A local-only acknowledgment returns the generation of the message. Otherwise
+    /// the signed acknowledgment has been queued for the sender.
+    pub async fn acknowledge_read(
+        &self,
+        message: MessageRef,
+    ) -> Result<Option<rtk_types::Generation>> {
         self.run_changed(move |ctx| {
-            let receipt = acknowledgment(ctx, message)?;
+            let held = crate::diagnostics::readable_message(ctx, message)?;
+            if !crate::acknowledgment::report_read(ctx, &held)? {
+                crate::activation::clear_unread(ctx.tx, message.space, message.seq)?;
+                return Ok(Some(held.annotation.statement.generation));
+            }
+            let mut receipt = acknowledgment(ctx, message)?;
             let key = seq_key(message.space, message.seq);
             if let Some(mut claims) = ctx.tx.get::<ReadClaims>(kind::CLAIM, &key)? {
+                receipt = rtk_proto::Signed::sign(
+                    receipt.statement.acknowledging_view(claims.attempts())?,
+                    ctx.inner.keys().signing(),
+                )?;
                 let roster = roster(ctx.tx, ctx.now, &ctx.inner.trust)?;
                 let exhausted = claims.acknowledge(&receipt, &roster)?;
                 ctx.tx.delete(VIEW_PARTS, &key)?;
+                crate::attachment::clear_cache(ctx.tx, message)?;
                 ctx.tx.put(kind::CLAIM, &key, &claims)?;
                 if exhausted {
                     retire_local(ctx, message, LocalBurn::Consumed)?;
@@ -2471,7 +2513,8 @@ impl Endpoint {
                 }
             }
             crate::activation::clear_unread(ctx.tx, message.space, message.seq)?;
-            queue_receipt(ctx, receipt)
+            queue_receipt(ctx, receipt)?;
+            Ok(None)
         })
         .await
     }
@@ -2576,6 +2619,18 @@ pub(crate) fn sealed_view(
     }
     if view.shared.is_none() {
         crate::mention::resolve_mentions(ctx, message, &mut view.mentions)?;
+    }
+    if !view.attachments.is_empty() {
+        let accepted = receive::held(ctx.tx, message)?
+            .annotation
+            .statement
+            .delivered_at;
+        for (file, source) in view.attachments.iter_mut().zip(&body.attachments) {
+            file.expires_at = source.deadline(accepted);
+        }
+    }
+    for file in &mut view.attachments {
+        file.erased = file.expires_at.is_some_and(|end| end <= ctx.clock);
     }
     if let Payload::Result(result) = &mut view.payload {
         result.status = crate::request::told(ctx, message.space, result)?;
@@ -2711,7 +2766,11 @@ fn unconfirmed(ctx: &Ctx<'_>, key: &[u8], mut claim: ReadClaims) -> Result<bool>
     tx.put(
         kind::DENIAL_OUT,
         key,
-        &rtk_proto::Denial { message, outcome },
+        &rtk_proto::Denial {
+            message,
+            outcome,
+            sealed_rule: None,
+        },
     )?;
     Ok(true)
 }
@@ -2731,18 +2790,18 @@ pub(crate) fn receipt_space(receipt: &Signed<rtk_proto::Receipt>) -> Option<Spac
 }
 
 /// Up to `limit` receipts and as many typed denials waiting to be reported to the broker, none of them
-/// about a `busy` space.
+/// from a space excluded by this session.
 pub(crate) fn pending_reports(
     tx: &Tx<'_>,
     limit: usize,
-    busy: &std::collections::BTreeSet<Option<SpaceId>>,
+    wanted: impl Fn(Option<SpaceId>) -> bool,
 ) -> Result<PendingReports> {
     Ok((
         queued(tx, kind::RECEIPT_OUT, limit, |receipt| {
-            !busy.contains(&receipt_space(receipt))
+            wanted(receipt_space(receipt))
         })?,
         queued(tx, kind::DENIAL_OUT, limit, |denial: &rtk_proto::Denial| {
-            !busy.contains(&Some(denial.message.space))
+            wanted(Some(denial.message.space))
         })?,
     ))
 }

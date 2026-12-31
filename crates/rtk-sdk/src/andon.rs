@@ -20,7 +20,6 @@
 
 use rtk_proto::{AndonControl, ControlPayload, Payload};
 use rtk_types::{MessageRef, Outcome, PrincipalId, SpaceId};
-use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 use crate::endpoint::{Ctx, Endpoint};
@@ -29,35 +28,8 @@ use crate::outbox::{self, Compose, OutboxId};
 use crate::space;
 use crate::store::{Tx, kind};
 
-/// What an andon covers.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub enum AndonScope {
-    /// Every principal's work in the space.
-    Space,
-    /// One principal's work in the space.
-    Principal(PrincipalId),
-}
-
-/// An andon's two controls; both off releases it.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Andon {
-    /// No new work starts.
-    pub pause_dispatch: bool,
-    /// Work already running is interrupted at its next boundary.
-    pub stop_execution: bool,
-}
-
-impl Andon {
-    /// Whether anything is held.
-    pub fn engaged(self) -> bool {
-        self.pause_dispatch || self.stop_execution
-    }
-}
-
-/// The control that raises or clears one andon control: `(scope, control, raised)`.
-pub(crate) const ANDON_CONTROL: &str = "rtk-sdk.andon/2";
-/// The first version of the control: `(scope, andon)`, the sender's whole record for the scope.
-pub(crate) const LEGACY_ANDON_CONTROL: &str = "rtk-sdk.andon";
+pub(crate) use rtk_proto::custody::{ANDON_CONTROL, LEGACY_ANDON_CONTROL};
+pub use rtk_proto::custody::{Andon, AndonScope};
 
 fn key(space: SpaceId, scope: AndonScope) -> Vec<u8> {
     let mut key = space.as_bytes().to_vec();
@@ -120,33 +92,16 @@ pub(crate) fn apply(
         return Ok(());
     }
     let mut kept = kept(tx, record.space)?;
-    let (scope, andon) = if name == LEGACY_ANDON_CONTROL {
-        let (scope, andon) = rtk_codec::from_slice::<(AndonScope, Andon)>(body)?;
+    let (scope, control, state) = rtk_proto::custody::change(name, body)?;
+    let mut andon: Andon = tx
+        .get(kind::ANDON, &key(record.space, scope))?
+        .unwrap_or_default();
+    andon.update(control, state);
+    let known = kept.entry(scope).or_default();
+    known.update(control, Andon::default());
+    if !known.engaged() {
         kept.remove(&scope);
-        (scope, andon)
-    } else {
-        let (scope, control, raised): (AndonScope, AndonControl, bool) =
-            rtk_codec::from_slice(body)?;
-        let mut andon: Andon = tx
-            .get(kind::ANDON, &key(record.space, scope))?
-            .unwrap_or_default();
-        // A change to one control says nothing about the other (§14.5).
-        let known = kept.entry(scope).or_default();
-        match control {
-            AndonControl::PauseDispatch => {
-                andon.pause_dispatch = raised;
-                known.pause_dispatch = false;
-            }
-            AndonControl::StopExecution => {
-                andon.stop_execution = raised;
-                known.stop_execution = false;
-            }
-        }
-        if !known.engaged() {
-            kept.remove(&scope);
-        }
-        (scope, andon)
-    };
+    }
     // Read in the log, a stop or its end is no longer one member's word.
     keep(tx, record.space, &kept)?;
     let key = key(record.space, scope);
@@ -217,10 +172,10 @@ pub(crate) fn in_doubt(ctx: &Ctx<'_>, space: SpaceId) -> Result<bool> {
         || crate::newcomer::doubted(ctx, space)?)
 }
 /// The andon on what this device itself starts or carries out in `space`: the one in force for its
-/// principal with the stops it keeps to, and both controls while the device may be behind. It says
-/// nothing about anybody else's work, and no shared event is judged by it.
+/// principal with the stops it keeps to, and both controls while the device may be behind, or knows of a
+/// later message than it came to. It says nothing about anybody else's work, and no shared event is judged by it.
 pub(crate) fn on_own_work(ctx: &Ctx<'_>, space: SpaceId) -> Result<Andon> {
-    if in_doubt(ctx, space)? {
+    if in_doubt(ctx, space)? || crate::receive::behind(ctx, space)? {
         return Ok(Andon {
             pause_dispatch: true,
             stop_execution: true,
@@ -239,7 +194,9 @@ pub(crate) fn on_own_work(ctx: &Ctx<'_>, space: SpaceId) -> Result<Andon> {
 /// Whether this device's agents are held in `space` by what only this device knows: it may be behind,
 /// or keeps to a stop that the member who let it in again does not know.
 pub(crate) fn held_here(ctx: &Ctx<'_>, space: SpaceId) -> Result<bool> {
-    Ok(in_doubt(ctx, space)? || !kept(ctx.tx, space)?.is_empty())
+    Ok(in_doubt(ctx, space)?
+        || crate::receive::behind(ctx, space)?
+        || !kept(ctx.tx, space)?.is_empty())
 }
 
 impl Endpoint {

@@ -952,7 +952,8 @@ pub(crate) fn suspect_actions(
                         SuspectRemedy::RevertControllerSet
                     }
                     ControllerStatementBody::DerivativeRelax { .. }
-                    | ControllerStatementBody::DerivativeLoosen { .. } => SuspectRemedy::Quarantine,
+                    | ControllerStatementBody::DerivativeLoosen { .. }
+                    | ControllerStatementBody::LiftThread { .. } => SuspectRemedy::Quarantine,
                     body if body.is_consent_change() => SuspectRemedy::NarrowAuthority,
                     _ => SuspectRemedy::Quarantine,
                 },
@@ -1009,6 +1010,7 @@ pub(crate) fn revert_suspect(ctx: &Ctx<'_>, state: &IdentityState) -> Result<()>
                 body,
                 ControllerStatementBody::DerivativeRelax { .. }
                     | ControllerStatementBody::DerivativeLoosen { .. }
+                    | ControllerStatementBody::LiftThread { .. }
             )
             && crate::identity_journal::applied_here(ctx, record)?
             && !ctx.tx.exists(kind::SUSPECT_REVERTED, &record.digest)?
@@ -1031,6 +1033,7 @@ pub(crate) fn revert_suspect(ctx: &Ctx<'_>, state: &IdentityState) -> Result<()>
         .min_by_key(|version| version.replaced_at);
     if let Some(version) = first {
         tracing::warn!(target: "rtk_sdk", "consent manifest returned to its version before a suspect range");
+        crate::consent::changing(ctx)?;
         let reverted = match ctx
             .tx
             .get::<ConsentManifest>(kind::SINGLETON, b"consent-manifest")?
@@ -1634,9 +1637,146 @@ impl Endpoint {
         .await
     }
 
+    /// Claimed third-party issuers on a local identity binding. An issuer hint is advisory.
+    #[cfg(feature = "openpgp")]
+    pub async fn certification_claims(&self) -> Result<Vec<(ControllerKeyId, Vec<Vec<u8>>)>> {
+        self.run(|ctx| {
+            let mut claims = Vec::new();
+            for (_, record, binding) in verified(ctx, ctx.principal()?)? {
+                if let Some(armored) = public_certificate(&record) {
+                    let cert = rtk_crypto::OpenPgpCert::from_armored(armored)?;
+                    claims.push((binding.key().id()?, cert.certification_issuers()));
+                }
+            }
+            Ok(claims)
+        })
+        .await
+    }
+
     /// This principal's installed external-key role bindings, rebuilt from their evidence.
     pub async fn external_bindings(&self) -> Result<Vec<ExternalRoleBinding>> {
         self.run(|ctx| live(ctx, ctx.principal()?)).await
+    }
+}
+
+#[cfg(feature = "openpgp")]
+fn public_certificate(record: &BindingRecord) -> Option<&str> {
+    record
+        .renewals
+        .last()
+        .map_or(&record.evidence, |r| &r.evidence)
+        .openpgp_certificate
+        .as_deref()
+}
+
+#[cfg(feature = "openpgp")]
+fn certification_time(at: Timestamp) -> Result<std::time::SystemTime> {
+    std::time::UNIX_EPOCH
+        .checked_add(std::time::Duration::from_millis(at.as_millis()))
+        .ok_or_else(|| Outcome::Malformed.into())
+}
+
+/// The public identity certificate accompanies only offers to a space that names its certifier.
+pub(crate) fn certification(
+    ctx: &Ctx<'_>,
+    policy: &rtk_policy::TemplatePolicy,
+) -> Result<Option<String>> {
+    let Some(named) = policy.admission_certifier.as_deref() else {
+        return Ok(None);
+    };
+    #[cfg(not(feature = "openpgp"))]
+    {
+        let _ = (ctx, named);
+        Err(Outcome::CapabilityAbsent.into())
+    }
+    #[cfg(feature = "openpgp")]
+    {
+        if named.len() > 32768 {
+            return Err(Outcome::Malformed.into());
+        }
+        let issuer = rtk_crypto::OpenPgpCert::from_armored(named)?;
+        let at = certification_time(ctx.now)?;
+        for (_, record, binding) in verified(ctx, ctx.principal()?)? {
+            if binding.role() != rtk_proto::BindingRole::IdentityAttestation
+                || binding.revoked_at().is_some()
+                || ctx.now < binding.validity_start()
+                || ctx.now >= binding.expiry()
+            {
+                continue;
+            }
+            if let Some(text) = public_certificate(&record)
+                && text.len() <= 32768
+                && rtk_crypto::OpenPgpCert::from_armored(text)?.certified_by(&issuer, at)
+            {
+                return Ok(Some(text.to_owned()));
+            }
+        }
+        Err(Outcome::NotAdmitted.into())
+    }
+}
+
+/// Check the candidate's certificate against the exact witnessed lookup used for this Add.
+pub(crate) fn require_certification(
+    policy: &rtk_policy::TemplatePolicy,
+    certificate: Option<&str>,
+    entry: &rtk_kt::KtEntry,
+    at: Timestamp,
+) -> Result<()> {
+    let Some(named) = policy.admission_certifier.as_deref() else {
+        return Ok(());
+    };
+    #[cfg(not(feature = "openpgp"))]
+    {
+        let _ = (named, certificate, entry, at);
+        Err(Outcome::CapabilityAbsent.into())
+    }
+    #[cfg(feature = "openpgp")]
+    {
+        let Some(text) = certificate.filter(|s| s.len() <= 32768 && named.len() <= 32768) else {
+            return Err(Outcome::NotAdmitted.into());
+        };
+        let issuer = rtk_crypto::OpenPgpCert::from_armored(named)?;
+        let subject = rtk_crypto::OpenPgpCert::from_armored(text)?;
+        let time = certification_time(at)?;
+        if subject.certified_by(&issuer, time) {
+            for attr in &entry.attributes {
+                let rtk_kt::KtAttribute::AttestedKey {
+                    key,
+                    purpose: rtk_proto::BindingRole::IdentityAttestation,
+                    ..
+                } = attr
+                else {
+                    continue;
+                };
+                let KeyMaterial::OpenPgp {
+                    primary,
+                    fingerprint,
+                } = key
+                else {
+                    continue;
+                };
+                if *primary != subject.fingerprint()
+                    || subject
+                        .signing_key_expiry(fingerprint)?
+                        .is_some_and(|end| time >= end)
+                {
+                    continue;
+                }
+                let id = key.id()?;
+                if entry.attributes.iter().any(|a|matches!(a,rtk_kt::KtAttribute::ExternalKeyRole(b) if b.key_fingerprint==id.0 && b.role==rtk_proto::BindingRole::IdentityAttestation.kt_name()
+                    && b.valid_from<=at && b.expires_at.is_some_and(|end|at<end) && b.revoked_at.is_none() && b.compromised_since.is_none())){
+                    rtk_env::log::note!(Info,rtk_env::log::Step::Admission,"named certifier signed the witnessed identity key",principal=entry.principal);
+                    return Ok(());
+                }
+            }
+        }
+        rtk_env::log::note!(
+            Refused,
+            rtk_env::log::Step::Admission,
+            "no current certification by the key named in space policy",
+            principal = entry.principal
+        );
+        Err(Outcome::NotAdmitted.into())
     }
 }
 

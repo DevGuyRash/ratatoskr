@@ -6,7 +6,7 @@ use rtk_env::ManualClock;
 use rtk_labels::{labels::LabelHistory, ledger::DisclosureLedger};
 use rtk_links::{
     LinkVerb, RetrievalMode, linkbox,
-    machine::{ActionFacts, CreateSpec, CreationAuthority, IpClass, NewLink, State, prepare},
+    machine::{ActionFacts, CreateSpec, CreationAuthority, IpClass, NewLink, State},
     serving::{BrokerSigner, LinkStore, Method, ServeRequest, apply_authority},
     urls::{Fragment, OpenUrl, PublicLinkUrl, new_link_id},
 };
@@ -18,6 +18,19 @@ use rtk_store::{
 };
 use rtk_types::{LinkLevel, ReachClass};
 use std::{future::ready, sync::Arc};
+
+/// Supply the simulated ceremony over exactly the resolved scope in the transport rehearsal.
+pub(super) fn prepare(
+    spec: CreateSpec,
+    authority: &CreationAuthority,
+    now: Timestamp,
+    registry: &OperationRegistry,
+) -> rtk_links::Result<rtk_links::machine::CreationPlan> {
+    let draft = rtk_links::machine::resolve(spec, authority, now, registry, &Default::default())?;
+    let confirmation = draft.declaration().confirmation_scope()?;
+    let scope = draft.declaration().scope.digest()?;
+    draft.authorize(Some(confirmation), Some(scope))
+}
 
 pub(super) async fn run(
     results: &mut Results,
@@ -140,7 +153,6 @@ pub(super) async fn run(
         ceiling_at: None,
         locked: false,
         gateway_accepted: false,
-        approval_required: false,
         approved_scope: None,
         confirmed_scope: None,
     };

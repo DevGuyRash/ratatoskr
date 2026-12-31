@@ -819,6 +819,7 @@ fn f3_defaults_enforce_admission_secret_dispatch_and_posture_inputs() {
     let sender = rtk_types::PrincipalId::from_bytes([78; 16]);
     let space = SpaceId::from_bytes([79; 16]);
     let policy = AgentConsentPolicy {
+        initial_direct_introductions: false,
         own_org: Some(own_org),
         allowed_org_roles: [(partner_org, "partner".to_owned())].into_iter().collect(),
         contained_secret_principals: BTreeSet::new(),

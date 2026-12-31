@@ -34,13 +34,35 @@ pub(super) fn log(label: &str) -> PathBuf {
     PathBuf::from(LOGS).join(format!("{label}.log"))
 }
 
+/// The name launchd knows the sandbox launcher by, and the one of each operator's starter.
+pub(super) const LAUNCHER: &str = "org.ratatoskr.rtkd-launcher";
+pub(super) const STARTER: &str = "org.ratatoskr.rtkd-starter";
+
+/// The starter in the session of whoever logs in. It ends at once for everybody but the operator, and
+/// starts again only when it failed, as it does once an upgrade replaced it.
+fn starter(executable: &str) -> InstallFile {
+    InstallFile {
+        relative_path: format!("LaunchAgents/{STARTER}.plist").into(),
+        text: format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n<key>Label</key><string>{STARTER}</string>\n<key>ProgramArguments</key><array><string>{executable}</string><string>agent-starter</string></array>\n<key>RunAtLoad</key><true/>\n<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>\n<key>ThrottleInterval</key><integer>5</integer>\n<key>ExitTimeOut</key><integer>20</integer>\n</dict></plist>\n"
+        ),
+    }
+}
+
 struct Daemon<'a> {
     label: String,
     user: &'a str,
+    group: &'a str,
     home: PathBuf,
     arguments: Vec<&'a str>,
 }
 impl Daemon<'_> {
+    fn file(&self) -> InstallFile {
+        InstallFile {
+            relative_path: format!("LaunchDaemons/{}.plist", self.label).into(),
+            text: self.text(),
+        }
+    }
     /// Started at every start of the machine and again however its process ends, as the systemd
     /// units are. No core of it is dumped. launchd's own limit of 256 open files is too low for a
     /// service with several stores and connections, and only `Interactive` keeps macOS from slowing
@@ -49,6 +71,7 @@ impl Daemon<'_> {
         let Self {
             label,
             user,
+            group,
             home,
             arguments,
         } = self;
@@ -57,7 +80,7 @@ impl Daemon<'_> {
             .map(|argument| format!("<string>{argument}</string>"))
             .collect();
         format!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n<key>Label</key><string>{label}</string>\n<key>ProgramArguments</key><array>{arguments}</array>\n<key>UserName</key><string>{user}</string>\n<key>GroupName</key><string>{user}</string>\n<key>EnvironmentVariables</key><dict><key>CREDENTIALS_DIRECTORY</key><string>{}</string><key>HOME</key><string>{}</string></dict>\n<key>RunAtLoad</key><true/>\n<key>KeepAlive</key><true/>\n<key>ThrottleInterval</key><integer>5</integer>\n<key>ExitTimeOut</key><integer>20</integer>\n<key>ProcessType</key><string>Interactive</string>\n<key>Umask</key><integer>63</integer>\n<key>SoftResourceLimits</key><dict><key>Core</key><integer>0</integer><key>NumberOfFiles</key><integer>8192</integer></dict>\n<key>HardResourceLimits</key><dict><key>Core</key><integer>0</integer></dict>\n<key>StandardErrorPath</key><string>{}</string>\n</dict></plist>\n",
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n<key>Label</key><string>{label}</string>\n<key>ProgramArguments</key><array>{arguments}</array>\n<key>UserName</key><string>{user}</string>\n<key>GroupName</key><string>{group}</string>\n<key>EnvironmentVariables</key><dict><key>CREDENTIALS_DIRECTORY</key><string>{}</string><key>HOME</key><string>{}</string></dict>\n<key>RunAtLoad</key><true/>\n<key>KeepAlive</key><true/>\n<key>ThrottleInterval</key><integer>5</integer>\n<key>ExitTimeOut</key><integer>20</integer>\n<key>ProcessType</key><string>Interactive</string>\n<key>Umask</key><integer>63</integer>\n<key>SoftResourceLimits</key><dict><key>Core</key><integer>0</integer><key>NumberOfFiles</key><integer>8192</integer></dict>\n<key>HardResourceLimits</key><dict><key>Core</key><integer>0</integer></dict>\n<key>StandardErrorPath</key><string>{}</string>\n</dict></plist>\n",
             handed(label).display(),
             home.display(),
             log(label).display(),
@@ -65,9 +88,27 @@ impl Daemon<'_> {
     }
 }
 
-/// The definitions of `services` and their custodians, relative to `/Library/LaunchDaemons`.
-pub(super) fn definitions(executable: &str, services: &BTreeSet<Service>) -> Vec<InstallFile> {
-    let mut files = Vec::new();
+/// The definitions of `services` and their custodians, relative to `/Library`, with the operator's
+/// starter and, if there is one, the sandbox launcher.
+pub(super) fn definitions(
+    executable: &str,
+    services: &BTreeSet<Service>,
+    launcher: bool,
+) -> Vec<InstallFile> {
+    let mut files = vec![starter(executable)];
+    if launcher {
+        // Only root may register the services of `container` outside a session.
+        files.push(
+            Daemon {
+                label: LAUNCHER.into(),
+                user: "root",
+                group: "wheel",
+                home: "/var/root".into(),
+                arguments: vec![executable, "sandbox-launcher"],
+            }
+            .file(),
+        );
+    }
     for service in services {
         let (name, user) = (service.name(), service.user());
         let mut own = vec![executable];
@@ -83,20 +124,19 @@ pub(super) fn definitions(executable: &str, services: &BTreeSet<Service>) -> Vec
             Daemon {
                 label: service.custodian_launchd_label(),
                 user: service.custody_account(),
+                group: service.custody_account(),
                 home: service.custodian_state(),
                 arguments: vec![executable, "custodian", "--service", &name],
             },
             Daemon {
                 label: service.launchd_label(),
                 user: &user,
+                group: &user,
                 home: service.state(),
                 arguments: own,
             },
         ] {
-            files.push(InstallFile {
-                relative_path: format!("{}.plist", daemon.label).into(),
-                text: daemon.text(),
-            });
+            files.push(daemon.file());
         }
     }
     files

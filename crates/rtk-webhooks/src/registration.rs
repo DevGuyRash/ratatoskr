@@ -14,7 +14,7 @@ use zeroize::Zeroizing;
 
 pub const LOSS_OF_CONTROL: &str =
     "this sink keeps what it receives. A burn-by hint is advisory, with no bound.";
-pub const RETENTION_NOTICE: &str = "A sink's own retention cannot be controlled.";
+pub const RETENTION_NOTICE: &str = "A sink chooses its own retention. A burn during delivery can expose bytes for up to the burn feed staleness bound plus transmission time.";
 /// What a sink can do with a ping (PRD §17.3 "Ping webhook").
 pub const PING_NOTICE: &str = "A ping is a signal and authorizes nothing: whoever reads the space after it needs their own access, through a gateway their own delegate capability.";
 /// The least time for which a sink keeps the event IDs it has seen (PRD §17.3 "Replay inside the
@@ -98,6 +98,31 @@ pub struct Config {
     pub infrastructure: Option<OperatingParty>,
 }
 impl Config {
+    /// Insert this destination into the member's signed `EgressDeclaration`. Who runs the sink, its
+    /// scope and the registration's identity are visible in the plaintext inventory; the full URL
+    /// stays in the sealed declaration/local registration, not a broker-visible effect record.
+    pub fn inventory_destination(&self) -> Result<rtk_labels::inventory::Destination> {
+        use rtk_labels::inventory::{Destination, DestinationId, DestinationKind};
+        if self.kind != Kind::Egress {
+            return Err(Error::policy("only egress is a plaintext recipient"));
+        }
+        let mut destination = Destination {
+            id: DestinationId([0; 16]),
+            name: format!(
+                "webhook {} ({}), effect scope {:?}",
+                self.id,
+                self.recipient(),
+                self.scope
+            ),
+            kind: DestinationKind::EgressWebhook,
+            placement: self.placement(),
+        };
+        destination.id = destination
+            .expected_id()
+            .map_err(|_| Error::malformed("inventory destination"))?;
+        Ok(destination)
+    }
+
     /// Where an egress sink stands to the host. It is outside the member's own trust domain
     /// whoever runs it.
     pub fn placement(&self) -> rtk_labels::inventory::Placement {
@@ -339,6 +364,9 @@ impl Registration {
                 "use ingest registration with verified sender profile",
             ));
         }
+        if let Stance::E2 { lookup_url, .. } = &config.stance {
+            https_with_defaults(lookup_url, &operational)?;
+        }
         let (retry_horizon, redrive_window) = retention_horizons(&operational);
         config.stance = config.stance.qualified(&operational);
         if config.kind == Kind::Egress {
@@ -445,25 +473,7 @@ impl Registration {
     /// scope and the registration's identity are visible in the plaintext inventory; the full URL
     /// stays in the sealed declaration/local registration, not a broker-visible effect record.
     pub fn inventory_destination(&self) -> Result<rtk_labels::inventory::Destination> {
-        use rtk_labels::inventory::{Destination, DestinationId, DestinationKind};
-        if self.config.kind != Kind::Egress {
-            return Err(Error::policy("only egress is a plaintext recipient"));
-        }
-        let mut destination = Destination {
-            id: DestinationId([0; 16]),
-            name: format!(
-                "webhook {} ({}), effect scope {:?}",
-                self.config.id,
-                self.config.recipient(),
-                self.config.scope
-            ),
-            kind: DestinationKind::EgressWebhook,
-            placement: self.config.placement(),
-        };
-        destination.id = destination
-            .expected_id()
-            .map_err(|_| Error::malformed("inventory destination"))?;
-        Ok(destination)
+        self.config.inventory_destination()
     }
     pub fn approval_text(&self) -> Result<String> {
         self.config.approval_text()
@@ -604,7 +614,7 @@ impl Registration {
             return Err(Error::signature("challenge expired"));
         }
         let destination = https_with_defaults(&challenge.url(), &self.operational)?;
-        let permit = workers.acquire(self.config.id, self.config.registrant, now)?;
+        let permit = workers.acquire_sink(&self.config, now)?;
         let response = network
             .send(
                 HttpRequest::new(http::Method::GET, destination, Zeroizing::new(Vec::new())),
@@ -613,7 +623,11 @@ impl Registration {
             )
             .await;
         let now = clock.now();
-        if let Some(healthy) = crate::workers::sink_health(&response) {
+        // A missing challenge file says nothing about the health of other
+        // registrations that share this origin.
+        if !response.as_ref().is_ok_and(|r| r.status.is_client_error())
+            && let Some(healthy) = crate::workers::sink_health(&response)
+        {
             permit.complete(healthy, now);
         }
         let response = response?;
@@ -739,6 +753,27 @@ pub(crate) fn https_with_defaults(
     url: &str,
     settings: &rtk_types::OperationalDefaults,
 ) -> Result<Destination> {
+    // PC-54. Only plain route segments belong here. Reject query strings and
+    // encoded segments before normalization, including on the approval surface.
+    if url.contains(['?', '%', '='])
+        || url.split('/').skip(3).any(|segment| {
+            matches!(
+                segment.to_ascii_lowercase().as_str(),
+                "token"
+                    | "secret"
+                    | "credential"
+                    | "password"
+                    | "key"
+                    | "api-key"
+                    | "api_key"
+                    | "access_token"
+                    | "bearer"
+                    | "authorization"
+            )
+        })
+    {
+        return Err(Error::policy("credentials are not allowed in webhook URLs"));
+    }
     let d = Destination::parse_with_defaults(url, settings)?;
     if d.protocol() != Protocol::Https {
         return Err(Error::policy("HTTPS required"));

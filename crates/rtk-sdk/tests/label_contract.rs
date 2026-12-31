@@ -632,7 +632,10 @@ async fn authenticated_broker_observations_apply_to_existing_and_future_spaces_a
                 facts.contains(r#"encryption layer unknown, method "none""#),
                 "{facts}"
             );
-            assert!(facts.contains("up to 0 days after deletion"), "{facts}");
+            assert!(
+                facts.contains("file associations for up to 0 days after deletion"),
+                "{facts}"
+            );
             assert!(!facts.contains("encrypted disk"), "{facts}");
             assert!(
                 inventory

@@ -467,6 +467,32 @@ async fn an_importer_missing_a_mark_holds_content_offline_stale_until_it_syncs()
     let id = alice.endpoint.send(once).await.unwrap();
     a.wait_accepted(id, WAIT).await.unwrap();
     sent.push(alice.endpoint.sent_ref(id).await.unwrap());
+    let mut compose = rtk_sdk::Compose::new(
+        space,
+        thread,
+        Payload::Text(rtk_proto::TextPayload {
+            text: "with a file".into(),
+            supersedes: None,
+        }),
+    );
+    compose.attachments.push(
+        alice
+            .endpoint
+            .prepare_attachment(
+                space,
+                std::io::Cursor::new(b"brief".to_vec()),
+                "brief.txt".into(),
+                "text/plain".into(),
+                5,
+                &a,
+            )
+            .await
+            .unwrap(),
+    );
+    let id = alice.endpoint.send(compose).await.unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    let file = alice.endpoint.sent_ref(id).await.unwrap();
+    sent.push(file);
     a.close().await;
     let bundle = alice
         .endpoint
@@ -488,13 +514,23 @@ async fn an_importer_missing_a_mark_holds_content_offline_stale_until_it_syncs()
         {
             let view = bob.endpoint.message_view(*message).await.unwrap();
             assert_eq!(serde_json::to_value(view.state).unwrap(), "offline-stale");
-            assert_eq!(view.text.is_some(), *message == sent[0]);
+            assert_eq!(view.text.is_some(), *message != sent[1]);
         }
     }
     assert!(matches!(
         bob.endpoint.release_offline_stale().await,
         Err(SdkError::Outcome(Outcome::OfflineStale))
     ));
+    // Its burns are unknown too, so the file stays closed (§5.1).
+    let nowhere = common::blobs::Blobs::start(&pki).await;
+    assert_eq!(
+        bob.endpoint
+            .read_attachment(file, 0, 5, &nowhere)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::OfflineStale
+    );
     // Synchronized from an authoritative source: the marking clears.
     bob.endpoint.apply_feeds(pki.feeds(2)).await.unwrap();
     for message in &sent {
@@ -518,6 +554,11 @@ async fn an_importer_missing_a_mark_holds_content_offline_stale_until_it_syncs()
         );
     }
     assert_eq!(text_of(&bob, sent[0]).await, "offline 0");
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    b.connected(WAIT).await.unwrap();
+    let read = bob.endpoint.read_attachment(file, 0, 5, &b).await;
+    assert_eq!(read.unwrap().as_slice(), b"brief");
+    b.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -843,7 +884,11 @@ async fn a_file_beyond_the_receive_window_can_be_retried_after_its_prefix() {
     let first = bob.endpoint.import_bundle(tail.clone()).await.unwrap();
     assert_eq!(first.items[0].waiting_for, None);
     assert_eq!(first.items[0].outcome, Some(Outcome::DependencyMissing));
+    // What was dropped was seen: until Bob has come to it, he may lack a stop.
+    let held = async || bob.endpoint.space_info(space).await.unwrap().agents_held;
+    assert!(held().await);
     bob.endpoint.import_bundle(prefix.clone()).await.unwrap();
+    assert!(held().await);
     assert_eq!(
         bob.endpoint.space_info(space).await.unwrap().cursor,
         sent[1023].seq
@@ -860,6 +905,7 @@ async fn a_file_beyond_the_receive_window_can_be_retried_after_its_prefix() {
         retried.items
     );
     assert_eq!(text_of(&bob, last).await, "offline 1024");
+    assert!(!held().await);
     assert_eq!(
         bob.endpoint
             .history(space)

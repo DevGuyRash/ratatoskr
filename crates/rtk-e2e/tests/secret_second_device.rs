@@ -598,3 +598,47 @@ async fn a_tool_whose_clock_goes_wrong_after_a_use_ends_as_what_it_did_last() {
     drop(laptop);
     desk.stop().await;
 }
+
+/// §4.7. The owner revokes only the laptop. A credential sealed to it earlier and successfully
+/// used there must stop working even though the owner never revokes the credential itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn revoking_a_device_stops_use_of_its_existing_envelope() {
+    let canary = Canary::generate(&mut rand_core::OsRng);
+    let mut desk = secret::Fixture::of_person(common::Backend::Sqlite, &canary).await;
+    let mut laptop =
+        Daemon::resume_binary_with_failpoints(laptop_state(&desk), desk.binary.clone(), None).await;
+    joins(&desk, &mut laptop).await;
+    let up = ["up", "--broker", &desk.remote];
+    let device = own_devices::done(&laptop, &up).await["device"].clone();
+    let origin = desk.api.origin();
+    let (handle, _) = puts_on_the_laptop(&desk, &laptop, canary.value(), |_| {}).await;
+    let used = uses(&laptop, handle, &origin).await;
+    assert_eq!(used["result"]["exit"], 0, "{used}");
+    assert_eq!(desk.api.authorized(), 1);
+    let args = json!({"device":device}).to_string();
+    let revoke = ["device", "revoke", "--args", &args];
+    let decision = rtk(&desk.daemon, &revoke).await;
+    if decision["outcome"] == "ceremony-required" {
+        own_devices::confirmed(&desk, &desk.daemon, &decision["proposal_id"]).await;
+        own_devices::completes("the device revocation", &desk.daemon, &revoke).await;
+    } else {
+        assert_eq!(decision["status"], "completed", "{decision}");
+    }
+    for restart in [false, true] {
+        if restart {
+            laptop.restart().await;
+            let refused = rtk(&laptop, &up).await;
+            assert_ne!(refused["status"], "completed", "{refused}");
+        }
+        let denied = uses(&laptop, handle, &origin).await;
+        assert!(denied["outcome"].is_string(), "{denied}");
+        assert_ne!(denied["result"]["exit"], 0, "{denied}");
+        assert_eq!(
+            desk.api.authorized(),
+            1,
+            "no authorized call after device removal"
+        );
+    }
+    drop(laptop);
+    desk.stop().await;
+}

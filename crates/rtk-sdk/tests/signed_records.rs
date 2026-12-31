@@ -559,6 +559,7 @@ async fn disclosure(
 ) -> Signed<rtk_proto::DisclosureIntent> {
     let signed = Signed::sign(
         rtk_proto::DisclosureIntent {
+            webhook: None,
             ledger_id: rtk_proto::LedgerId::from_bytes([53; 16]),
             attempt_id: rtk_types::AttemptId::from_bytes([54; 16]),
             space,

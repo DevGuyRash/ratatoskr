@@ -14,6 +14,7 @@ pub(super) fn visible_policy<S: serde::Serializer>(
         && let Some(policy) = policy
     {
         let mut value = serde_json::to_value(policy).map_err(serde::ser::Error::custom)?;
+        value["leave_window_minutes"] = policy.leave_window_minutes.into();
         value["webhooks_allowed"] = policy.webhooks_allowed.into();
         return value.serialize(serializer);
     }
@@ -110,11 +111,35 @@ pub struct HandleChangeView {
     pub at: Timestamp,
 }
 
+/// A self-removal still awaiting a peer commit (§12.9).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct PendingLeave {
+    #[schemars(with = "Via<PrincipalId>")]
+    pub principal: PrincipalId,
+    #[schemars(with = "Via<Timestamp>")]
+    pub due_at: Timestamp,
+    pub overdue: bool,
+}
+
 /// Current visible space and its earned label.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct SpaceView {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub handle_changes: Vec<HandleChangeView>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_leaves: Vec<PendingLeave>,
+    /// Current space floor and ceiling (§8.3).
+    #[serde(default)]
+    #[schemars(with = "Via<RetentionClass>")]
+    pub retention: RetentionClass,
+    #[serde(default)]
+    #[schemars(with = "Vec<Via<BurnTrigger>>")]
+    pub default_burn: Vec<BurnTrigger>,
+    #[schemars(with = "Option<Via<PrincipalId>>")]
+    pub auditor: Option<PrincipalId>,
+    /// Changes seen on this device, in policy order.
+    #[serde(default)]
+    pub retention_changes: Vec<String>,
     #[serde(default)]
     pub member_classes: Vec<MemberClassView>,
     /// Full applied template policy (§6.15). Older daemons omit it.
@@ -396,6 +421,10 @@ pub struct AttachmentInput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<Via<Timestamp>>")]
     pub expires_at: Option<Timestamp>,
+    /// Instead of `expires_at`: how long the file lasts once the message is accepted (§7.9).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Via<DurationMs>>")]
+    pub expires_after: Option<DurationMs>,
     pub name: String,
     pub media_type: String,
     pub source: AttachmentSource,
@@ -719,7 +748,7 @@ pub struct AttachmentInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<Via<Timestamp>>")]
     pub expires_at: Option<Timestamp>,
-    /// This endpoint has erased the key. No assertion about any other copy.
+    /// This use has ended. The authenticated body can still supply the key for a report.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub erased: bool,
     pub index: u32,

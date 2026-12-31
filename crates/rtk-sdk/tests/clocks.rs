@@ -283,6 +283,7 @@ async fn disclosures_and_links_are_booked_by_everybody_though_their_authors_cloc
         let at = room.pki.now().saturating_add(ahead);
         let ledger = rtk_proto::LedgerId::from_bytes([n; 16]);
         let intent = room.signs(rtk_proto::DisclosureIntent {
+            webhook: None,
             ledger_id: ledger,
             attempt_id: rtk_types::AttemptId::from_bytes([n; 16]),
             space: room.space,

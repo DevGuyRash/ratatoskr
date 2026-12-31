@@ -5,10 +5,31 @@
 pub(super) mod github;
 mod mail;
 mod matrix;
+#[cfg(feature = "adapter-platform-matrix")]
+mod sealed;
+
+pub const MATRIX_REVIEW_REQUIRED: &str =
+    "Encrypted Matrix requires a recorded independent security review (PRD §22.3, §25 E3).";
+
+/// Part of the build. Credentials, runtime settings and generic adapter reviews
+/// cannot promote this composition.
+pub fn matrix_reviewed() -> bool {
+    #[cfg(feature = "adapter-platform-matrix")]
+    {
+        sealed::reviewed(include_str!("platform/matrix-review.json"))
+    }
+    #[cfg(not(feature = "adapter-platform-matrix"))]
+    {
+        false
+    }
+}
+
 mod socket;
 pub mod staged;
 mod telegram;
+pub use telegram::telegram_text;
 mod transfer;
+pub use transfer::slack_text;
 
 use super::schema::{bridge_platform, fixed_error, outside};
 use super::{AdapterManifest, BoundAdapter, Finish, Plan, PlanInput, Projection, StepResult};
@@ -25,8 +46,8 @@ use zeroize::Zeroizing;
 pub const GITHUB_MARK: &str = "<!-- posted by a ratatoskr bridge -->";
 pub const MAX_FILE: usize = 512 * 1024;
 pub const MAX_DOCUMENT: usize = 768 * 1024;
-/// The name of a post: up to 17 of the longest IDs Matrix has, with a space between two.
-pub const MAX_POST: usize = 17 * 256;
+/// The name of a post: a room and up to 17 Matrix event IDs, with a space between two.
+pub const MAX_POST: usize = 18 * 256;
 /// Non-secret, creator-fixed routing facts for a platform use. `gateway` is the exact
 /// allowed session/upload origin (or the exact callback URL for Twilio verification, and the
 /// media origin of an SMS provider that serves received MMS files without authentication).
@@ -38,7 +59,9 @@ pub const MAX_POST: usize = 17 * 256;
 /// GitHub: `account` is `owner/repo`, and the credential an access token. For a GitHub App it is
 /// `owner/repo#<the App's client ID>`, and the credential the App's private key.
 ///
-/// Matrix: `account` is the bridge account's full user ID. Telegram: it is the bot's username.
+/// Matrix: `account` is the bridge account's full user ID. For a dedicated
+/// encrypted login, `gateway` holds the device, room and approved public keys.
+/// Telegram: `account` is the bot's username.
 /// Voice: the credential is a Telnyx API key, `account` the Call Control application's ID followed
 /// by the calling number (`<connection id>/+15550100`), and `gateway` the one `wss` origin a call's
 /// audio may be streamed to.
@@ -146,9 +169,9 @@ pub enum Request {
     Poll {
         cursor: Option<String>,
     },
-    /// What a Matrix room said between two positions, newest first: a sync says no more of a busy
-    /// room than its last events, and where the ones before them start.
+    /// Read one Matrix room forward, optionally taking up a direct invitation first.
     Messages {
+        invited: bool,
         room: String,
         from: String,
         to: String,
@@ -217,6 +240,28 @@ pub enum Request {
     /// Whether the GitHub repository the creator fixed is private now (PRD §25 E3).
     Repository,
     Phone(PhoneCommand),
+    MatrixRelay {
+        registration: rtk_types::RegistrationId,
+        room: String,
+        action: Relay,
+    },
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum Relay {
+    Read {
+        since: Option<String>,
+        from: Option<String>,
+        late: Vec<String>,
+    },
+    Post {
+        text: String,
+        files: Vec<File>,
+    },
+    File {
+        event: String,
+    },
+    End,
 }
 /// What a voice bridge does with a telephone call (PRD §17.6 "Phone: voice"), in Telnyx's Call
 /// Control API. Each command carries the attempt's key, so the provider ignores a repeat.
@@ -261,6 +306,25 @@ impl Request {
         }
         let request: Self = rtk_codec::from_slice(bytes)?;
         match &request {
+            Self::MatrixRelay { room, action, .. } => {
+                atom(room, 256)?;
+                match action {
+                    Relay::Post { text, files } => validate_post(text, files)?,
+                    Relay::File { event } => atom(event, 256)?,
+                    Relay::Read { since, from, late } => {
+                        if late.len() > 128 {
+                            return Err(outside());
+                        }
+                        for token in since.iter().chain(from) {
+                            atom(token, 1024)?;
+                        }
+                        for id in late {
+                            atom(id, 256)?;
+                        }
+                    }
+                    Relay::End => {}
+                }
+            }
             Self::PostMedia { target, text, urls } => {
                 atom(target, 256)?;
                 if text.len() > 32768 || urls.is_empty() || urls.len() > 16 {
@@ -288,15 +352,7 @@ impl Request {
                 if let Some(thread) = thread {
                     atom(thread, 64)?;
                 }
-                if text.len() > 32768
-                    || files.len() > 16
-                    || files.iter().map(|f| f.bytes.len()).sum::<usize>() > MAX_FILE
-                {
-                    return Err(outside());
-                }
-                for file in files {
-                    file.validate()?;
-                }
+                validate_post(text, files)?;
             }
             Self::Upload { target, file } => {
                 atom(target, 256)?;
@@ -327,7 +383,7 @@ impl Request {
                     atom(&cursor.session, 256)?;
                 }
             }
-            Self::Messages { room, from, to } => {
+            Self::Messages { room, from, to, .. } => {
                 atom(room, 256)?;
                 atom(from, 1024)?;
                 atom(to, 1024)?;
@@ -404,6 +460,11 @@ impl Request {
     }
     pub fn operation(&self) -> &'static str {
         match self {
+            Self::MatrixRelay { action, .. } => match action {
+                Relay::Post { .. } => "send",
+                Relay::File { .. } => "download",
+                Relay::Read { .. } | Relay::End => "receive",
+            },
             Self::Notify { .. } => "notify",
             Self::Mail { .. }
             | Self::Post { .. }
@@ -425,6 +486,18 @@ impl Request {
             | Self::VerifyStagedGithub { .. } => "verify",
         }
     }
+}
+fn validate_post(text: &str, files: &[File]) -> Result<()> {
+    if text.len() > 32768
+        || files.len() > 16
+        || files.iter().map(|f| f.bytes.len()).sum::<usize>() > MAX_FILE
+    {
+        return Err(outside());
+    }
+    for file in files {
+        file.validate()?;
+    }
+    Ok(())
 }
 fn atom(value: &str, max: usize) -> Result<()> {
     if value.is_empty() || value.len() > max || value.chars().any(char::is_control) {
@@ -450,9 +523,12 @@ impl PlatformPlan {
             Request::Phone(PhoneCommand::Reject { .. } | PhoneCommand::Hangup { .. }) => {
                 return true;
             }
-            Request::Post { .. } | Request::Upload { .. }
-                if !matches!(self.platform.as_str(), "sms" | "twilio" | "email") =>
-            {
+            Request::Post { .. }
+            | Request::Upload { .. }
+            | Request::MatrixRelay {
+                action: Relay::Post { .. },
+                ..
+            } if !matches!(self.platform.as_str(), "sms" | "twilio" | "email") => {
                 rtk_delivery::OutboundKind::BridgeChat
             }
             _ => return false,
@@ -514,7 +590,13 @@ impl BoundAdapter for Adapter {
             Request::Notify { .. } => platform != "voice",
             Request::Mail { .. } | Request::Mailbox { .. } => platform == "email",
             Request::Socket { .. } => matches!(platform.as_str(), "slack" | "discord"),
-            Request::Messages { .. } => platform == "matrix",
+            Request::MatrixRelay { .. } if !matrix_reviewed() => {
+                return Err(Error::new(
+                    Outcome::CapabilityAbsent,
+                    MATRIX_REVIEW_REQUIRED,
+                ));
+            }
+            Request::MatrixRelay { .. } | Request::Messages { .. } => platform == "matrix",
             Request::Poll { .. } => matches!(platform.as_str(), "matrix" | "telegram"),
             Request::VerifyTwilio { .. } | Request::TwilioMessage { .. } => platform == "twilio",
             Request::TelegramFile { .. } => platform == "telegram",
@@ -528,10 +610,22 @@ impl BoundAdapter for Adapter {
         if !allowed {
             return Err(outside());
         }
+        let gateway = field("gateway")?;
+        // A normal sync can acknowledge to-device messages. Reserve this
+        // login for its own relay, including the redaction of its posts.
+        if platform == "matrix"
+            && gateway.trim_start().starts_with('{')
+            && !matches!(
+                request,
+                Request::MatrixRelay { .. } | Request::Delete { .. }
+            )
+        {
+            return Err(outside());
+        }
         Ok(Plan::Platform(PlatformPlan {
             platform,
             account,
-            gateway: field("gateway")?,
+            gateway,
             gateway_pin: pin.try_into().map_err(|_| outside())?,
             request,
             effect: input.ext_key,
@@ -575,7 +669,11 @@ struct Slot {
     session: SharedSession,
 }
 #[derive(Default)]
-pub(crate) struct Sessions(Mutex<SessionRegistry>, tokio::sync::Mutex<transfer::Tokens>);
+pub(crate) struct Sessions(
+    Mutex<SessionRegistry>,
+    tokio::sync::Mutex<transfer::Tokens>,
+    #[cfg(feature = "adapter-platform-matrix")] tokio::sync::Mutex<()>,
+);
 #[derive(Default)]
 struct SessionRegistry {
     slots: BTreeMap<[u8; 32], Slot>,
@@ -696,6 +794,30 @@ impl Custodian {
         #[cfg(feature = "adapter-platform-github")]
         let value = minted.as_ref().unwrap_or(value);
         let (status, body) = match &plan.request {
+            #[cfg(feature = "adapter-platform-matrix")]
+            Request::MatrixRelay {
+                registration,
+                room,
+                action,
+            } => {
+                // The SDK records device keys on tracing spans, including
+                // when reopening an account. Keep its spans out of logs.
+                // The enclosing bound use still journals the typed outcome.
+                use tracing::instrument::WithSubscriber as _;
+                self.matrix_relay(
+                    plan,
+                    destination,
+                    value,
+                    handle,
+                    generation,
+                    received,
+                    *registration,
+                    room,
+                    action,
+                )
+                .with_subscriber(tracing::Dispatch::none())
+                .await?
+            }
             Request::Notify { target, notice } if plan.platform == "email" => {
                 mail::address(&plan.account)?;
                 mail::address(target)?;

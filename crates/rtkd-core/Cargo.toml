@@ -12,10 +12,11 @@ publish.workspace = true
 default = []
 # What only a test may assume of its fixtures; no program is built with it.
 test-support = []
+test-clock = ["rtk-sdk/test-clock"]
 calls = ["dep:rtk-calls", "rtk-sdk/calls"]
 # Telephones in calls: the voice bridge, which needs both a bridge and call media (§6.14, §17.6).
 voice = ["notify", "calls", "rtk-bridges/voice", "dep:tokio-tungstenite"]
-openpgp = ["rtk-authority/openpgp"]
+openpgp = ["rtk-authority/openpgp", "rtk-sdk/openpgp"]
 smime = ["rtk-authority/smime", "rtk-sdk/smime"]
 opaque = ["rtk-authority/opaque"]
 wasmtime = ["rtk-wasm/wasmtime"]
@@ -102,7 +103,7 @@ serde.workspace = true
 serde_bytes.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["io-std"] }
 tokio-util.workspace = true
 tokio-rustls.workspace = true
 toml = { workspace = true, features = ["display"] }
@@ -124,6 +125,9 @@ windows-registry.workspace = true
 windows-service.workspace = true
 windows-sys.workspace = true
 
+[target.'cfg(target_os = "freebsd")'.dependencies]
+rustix = { workspace = true, features = ["process"] }
+
 [target.'cfg(target_os = "linux")'.dependencies]
 nix = { workspace = true, features = ["mount", "sched", "resource", "term"] }
 landlock.workspace = true
@@ -131,6 +135,8 @@ seccompiler.workspace = true
 rustix = { workspace = true, features = ["fs"] }
 
 [dev-dependencies]
+matrix-sdk-crypto.workspace = true
+ruma.workspace = true
 rtk-custodian = { workspace = true, features = ["adapter-ci", "cell-test-backend", "remote-custodian"] }
 rtk-net.workspace = true
 proptest.workspace = true
@@ -154,6 +160,10 @@ ssh-key.workspace = true
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 nix = { workspace = true, features = ["ptrace", "uio"] }
+
+[[test]]
+name = "agent_machine"
+harness = false
 
 [[test]]
 name = "processes"

@@ -30,6 +30,7 @@ impl ApiExecutor for SlowUse {
             Request::Run(input) => completed(
                 id,
                 RunResult {
+                    refusals: Vec::new(),
                     request: RequestId::from_bytes([1; 16]),
                     enforcement: input.enforcement,
                     exit: Some(0),

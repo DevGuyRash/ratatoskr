@@ -95,6 +95,7 @@ fn franked_report_disclosure_has_a_stable_bounded_encoding() {
     .unwrap();
     verify_report(&report, &f.devices, &f.broker_public, &broker_key).unwrap();
     let encoded = report.encode().unwrap();
+    assert!(FrankedReport::decode(include_bytes!("golden/report-v1.rce")).is_err());
     assert_eq!(encoded.as_slice(), include_bytes!("golden/report.rce"));
     assert_eq!(
         FrankedReport::decode(&encoded).unwrap().encode().unwrap(),

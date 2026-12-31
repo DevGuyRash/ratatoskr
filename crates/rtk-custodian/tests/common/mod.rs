@@ -352,6 +352,7 @@ impl Env {
             cells: CellBackend::Unavailable,
             rng: Box::new(OsRng),
             gate_minted_lifetime: CustodianConfig::DEFAULT_GATE_MINTED_LIFETIME,
+            designations: rtk_custodian::Designations::load(self.dir.path()).unwrap(),
             reviewed_adapters: BTreeSet::new(),
         }
     }
@@ -1071,6 +1072,7 @@ pub fn child_config(dir: &std::path::Path, clock: Arc<ManualClock>) -> Custodian
         cells: CellBackend::Unavailable,
         rng: Box::new(OsRng),
         gate_minted_lifetime: CustodianConfig::DEFAULT_GATE_MINTED_LIFETIME,
+        designations: rtk_custodian::Designations::load(dir).unwrap(),
         reviewed_adapters: BTreeSet::from([reviewed("acme-http"), reviewed("assertion-exchange")]),
     }
 }
@@ -1150,6 +1152,7 @@ pub fn reserve_message(
         retention_class: rtk_types::RetentionClass::default(),
         effect_class: None,
         idempotency_key: rtk_proto::IdempotencyKey(random16()),
+        file_commitment: None,
         content_commitment: rtk_crypto::ContentCommitment([0; 32]),
         policy_generation: Generation(1),
         capability_ref: None,
@@ -1253,6 +1256,8 @@ pub fn fixture_snapshot(
     };
     let space = q.spaces[0];
     let snapshot = FeedSnapshot {
+        custody: None,
+        home: None,
         nonce: q.nonce,
         device: q.device,
         spaces: q.spaces,

@@ -177,7 +177,7 @@ The installed service runs under an account of its own and starts nothing in you
    pass_environment = ["CODEX_HOME"]   # further variables of your session
    ```
 
-3. `systemctl --user enable --now rtkd-starter`
+3. `systemctl --user enable --now rtkd-starter`. On macOS and Windows the installer has done this.
 
 The service never names a program, and a `command` in its configuration starts nothing. Until your session is there, wakes wait in the inbox and `rtk --service endpoint adapter status` says so. An agent ends with your session. To have agents woken while you are not logged in, an administrator runs `loginctl enable-linger` for your account. After you point `agents.toml` at another program because one failed to start, the next try can take up to five minutes. An agent started this way counts as X0, also when it is confined: that it is confined is only your account's word to the service. A confined agent's workspace must not hold `~/.config/ratatoskr`, and it finds `rtk` where the `PATH` of your session has it.
 
@@ -426,7 +426,7 @@ A redeemer is shown a code and waits for you. `rtk link get LINK` shows who wait
 
 Direct, bridged-pair and note-to-self spaces have fixed parties. Their members can add or readmit eligible devices of those parties without holding `invite` or `admit`. To include a new principal, including a replacement after total loss, start a new space.
 
-`rtk dm WHO` can return a space at once. On `ceremony-required` the introduction may still be on your machine. Keep both daemons running and repeat the command until you have a space or the introduction ends. Use `--new` only to start another after that. Add `--note` to say who you are. The peer checks `rtk airlock list` and reviews `rtk confirm PROPOSAL`. Where local confirmation is allowed, repeat with `--code CODE` to accept or `--code CODE --decline` to decline. `rtk airlock decline --args '{"space":"SPACE"}'` burns **all** held invitations to that space. An unanswered introduction burns after 14 days. `rtk airlock list` also shows what became of the ones you sent.
+`rtk dm WHO` can return a space at once. On `ceremony-required` the introduction may still be on your machine. Keep both daemons running and repeat the command until you have a space or the introduction ends. Use `--new` only to start another after that. Add `--note` to say who you are. Only a controller-signed direct-introduction allowance can accept this in advance. Reviewing the default contact rules leaves it waiting. The peer checks `rtk airlock list` and reviews `rtk confirm PROPOSAL`. Where local confirmation is allowed, repeat with `--code CODE` to accept or `--code CODE --decline` to decline. `rtk airlock decline --args '{"space":"SPACE"}'` burns **all** held invitations to that space. An unanswered introduction burns after 14 days. `rtk airlock list` also shows what became of the ones you sent.
 
 `rtk dm WHO` reopens the most recent direct space you both use. If both daemons ask at once, one proposal goes ahead and the other is withdrawn. You still decide whether to join. Use `rtk dm WHO --new` for a separate topic. If two spaces were already admitted, both remain usable. The first join of the other party dates each conversation, and the greater space ID wins a tie.
 
@@ -438,7 +438,7 @@ Closing introductions with `rtk consent broker-filter` keeps out strangers. A me
 
 If a declared custodian uses a device operated by an organization, the space label and `rtk archive read` name that organization. Principal-held keys do not give the principal’s home organization access.
 
-An archive starts with opt-in. Shortening its retention cannot admit messages that were ineligible when sent. A new default burn trigger applies to future messages. Lowering the ceiling below an archived message’s lifetime deletes its wrapped key on compliant devices, even if the restriction is later lifted.
+An archive starts with opt-in. Shortening its retention cannot admit messages that were ineligible when sent. A new default burn trigger applies to future messages. To give existing messages the same time limit, set `existing_messages` to `confirm-irreversible` in `rtk space policy-set-envelope --args`; `preview` only shows the warning. This cannot be undone. It reaches back to the last message your device had when you confirmed, and it deletes the archived copies of those messages at once, imported ones too. Messages after that point stay archived if they were eligible when sent. Lowering the ceiling below an archived message’s lifetime deletes its wrapped key on compliant devices, even if the restriction is later lifted.
 
 `rtk archive read` shows what a space's custodians archived, including messages sent before you joined or while a restored device was away. It says `complete` once every custodian that could have more has answered; until then `unanswered` names those still to answer, and `owed` counts the messages nobody has accounted for. `omitted` counts what the custodians say is not archived, such as controls and messages with a burn class. A custodian runs `rtk archive rotate` to destroy the key its burned entries were wrapped to.
 

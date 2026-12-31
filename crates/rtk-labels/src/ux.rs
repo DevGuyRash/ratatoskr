@@ -292,11 +292,30 @@ impl DisclosureAnswer {
                 line.state
             ));
         }
+        for line in &self.declared {
+            if !line.left() {
+                lines.push(format!(
+                    "{} via {} at {} ({}).",
+                    line.object,
+                    line.path,
+                    when(line.at),
+                    line.state
+                ));
+            }
+            if let Some(end) = line.revoked_at {
+                lines.push(format!(
+                    "{} was revoked at {}. Earlier copies may remain.",
+                    line.path,
+                    when(end)
+                ));
+            }
+        }
         if lines.is_empty() {
             lines.push(
                 "The ledger here records nothing that took this message out of the group.".into(),
             );
         }
+        lines.extend(self.observed_by_broker.iter().cloned());
         lines.extend(self.limits.iter().cloned());
         lines.join("\n")
     }
@@ -348,6 +367,8 @@ impl DisclosureLine {
             },
             path: match &intent.path {
                 rtk_proto::DisclosurePath::Link(level) => format!("link {level}"),
+                rtk_proto::DisclosurePath::HostEnlistment(service) => format!("host service enrollment ({service:?})"),
+                rtk_proto::DisclosurePath::HostIngest => "host-terminated inbound event".into(),
                 rtk_proto::DisclosurePath::Webhook => "webhook".into(),
                 rtk_proto::DisclosurePath::Bridge(mode) => format!("bridge ({mode})"),
                 rtk_proto::DisclosurePath::Notify(event) => format!("notify notice ({event})"),
@@ -393,7 +414,7 @@ impl DisclosureLine {
     }
 }
 /// A time as a person reads it, to the minute, in UTC.
-fn when(at: Timestamp) -> String {
+pub fn when(at: Timestamp) -> String {
     let minutes = at.as_millis() / 60_000;
     // Civil date from days since 1970-01-01, counted in years that begin in March.
     let days = minutes / 1440 + 719_468;
@@ -1303,7 +1324,9 @@ impl SecurityAnswer {
                         line.assurance.as_deref().unwrap_or("not established")
                     ),
                 };
-                if line.id == "effects" {
+                if line.id == "effects"
+                    || crate::guarantees::BURN_GUARANTEES.contains(&line.id.as_str())
+                {
                     text.push_str(". ");
                     text.push_str(&line.statement);
                 }

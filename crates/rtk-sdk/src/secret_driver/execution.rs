@@ -85,12 +85,29 @@ impl Endpoint {
         let outside = || Outcome::SecretUseDenied {
             reason: Some(SecretUseDeniedReason::OutsideAdapter),
         };
-        let clause = delivery
+        let denied = async || {
+            if let Err(failure) = bound::record_denial(
+                self,
+                gate,
+                (delivery.space(), handle),
+                &input.use_name,
+                input.request,
+                Some(delegate),
+            )
+            .await
+            {
+                tracing::warn!(outcome = %failure.outcome(), "could not record gateway use refusal");
+            }
+        };
+        let Some(clause) = delivery
             .policy
             .uses
             .iter()
             .find(|c| c.name == input.use_name)
-            .ok_or_else(outside)?;
+        else {
+            denied().await;
+            return Err(outside().into());
+        };
         let UseForm::Bound {
             adapter, operation, ..
         } = &clause.form
@@ -109,17 +126,25 @@ impl Endpoint {
         if bound::charges(manifest) {
             return Err(Outcome::BudgetDenied.into());
         }
-        let mut params =
-            rtk_custodian::adapter::typed_parameters(args.parameters).map_err(domain)?;
+        let mut params = match rtk_custodian::adapter::typed_parameters(args.parameters) {
+            Err(error) if matches!(error.outcome, Outcome::SecretUseDenied { .. }) => {
+                denied().await;
+                return Err(domain(error));
+            }
+            result => result.map_err(domain)?,
+        };
         let content = args
             .content_base64
             .map(|text| data_encoding::BASE64.decode(text.as_bytes()))
             .transpose()
             .map_err(|_| Outcome::Malformed)?;
-        if manifest.content_max.is_some() != content.is_some() {
+        bound::sign_content(&mut params, content.as_deref());
+        if manifest.content_max.is_some() != content.is_some()
+            || clause.validate_before_reservation(&params).is_err()
+        {
+            denied().await;
             return Err(outside().into());
         }
-        bound::sign_content(&mut params, content.as_deref());
         let arguments = rtk_codec::to_vec(&(handle, &input.use_name, &params))?;
         let deadline = input.deadline.min(gift.expires).min(scope.expires);
         let grant = delivery

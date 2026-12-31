@@ -247,6 +247,31 @@ fn slice(handle: SecretHandleId, to: PrincipalId, request: RequestId) -> Result<
     ))
 }
 
+/// What a wait may have changed for one relay: this device's right, the secret's standing and the
+/// recipient's yes. It is asked after each one, right before uses are reserved or the value is
+/// sealed.
+struct Allowed<'a> {
+    agreed: recipients::Agreed,
+    endpoint: &'a rtk_sdk::Endpoint,
+    gift: rtk_sdk::SecretGift,
+}
+impl Allowed<'_> {
+    async fn still(&self) -> Result<rtk_sdk::SecretGateState> {
+        self.agreed.stands(self.endpoint).await?;
+        let state = self
+            .endpoint
+            .secret_gate_state(self.gift.space, "secret:share".into())
+            .await
+            .map_err(domain)?;
+        state.require().map_err(domain)?;
+        self.endpoint
+            .require_secret_standing(self.gift)
+            .await
+            .map_err(domain)?;
+        Ok(state)
+    }
+}
+
 /// The relaying custodian's view of the creating space, for one relay's reservation.
 struct Register<'a> {
     peer: &'a crate::custody::CustodianPeer,
@@ -295,7 +320,12 @@ impl Register<'_> {
         }
     }
     /// Win the transferred uses before the custodian relays them (§7.11 `sequenced`, "Relay").
-    async fn reserve(&self, client: &rtk_sdk::BrokerClient, call: &RelayCall) -> Result<()> {
+    async fn reserve(
+        &self,
+        client: &rtk_sdk::BrokerClient,
+        call: &RelayCall,
+        allowed: &Allowed<'_>,
+    ) -> Result<()> {
         for _ in 0..crate::secret_register::ROUNDS {
             let held = self
                 .endpoint
@@ -316,6 +346,7 @@ impl Register<'_> {
                 }
                 _ => return Err(Error::malformed("spend-register reservation")),
             };
+            allowed.still().await?;
             let sequenced =
                 crate::secret_register::publish(self.endpoint, client, self.space, &proposal)
                     .await?;
@@ -477,7 +508,7 @@ pub(super) async fn relay(
         .secret_burn(held.space, child.expires)
         .await
         .map_err(domain)?;
-    let evidence = recipients::relay_evidence(
+    let (evidence, agreed) = recipients::relay_evidence(
         &endpoint,
         peer,
         &client,
@@ -491,17 +522,15 @@ pub(super) async fn relay(
         .refresh_secret_authority(held.space)
         .await
         .map_err(crate::secret_reception::feed_error)?;
-    let state = sdk
-        .secret_gate_state(held.space, "secret:share".into())
-        .await
-        .map_err(domain)?;
-    state.require().map_err(domain)?;
-    sdk.require_secret_standing(held.gift)
-        .await
-        .map_err(domain)?;
+    let allowed = Allowed {
+        agreed,
+        endpoint: sdk,
+        gift: held.gift,
+    };
+    let state = allowed.still().await?;
     let info = sdk.space_info(held.space).await.map_err(domain)?;
     let holder = sdk.device_key().to_bytes();
-    let call = RelayCall {
+    let mut call = RelayCall {
         intent,
         after: info.cursor,
         evidence,
@@ -558,9 +587,15 @@ pub(super) async fn relay(
             handle: input.handle,
             child: child.digest().map_err(domain)?,
         }
-        .reserve(&client, &call)
+        .reserve(&client, &call, &allowed)
         .await?;
+        rtk_env::failpoints::rendezvous("secret.relay.reserved").await;
+        let ended = endpoint.revoked_among(held.sources.clone()).await?;
+        call.facts.revoked.extend(ended);
     }
+    let state = allowed.still().await?;
+    call.facts.revocation_as_of = state.revocation_as_of;
+    call.facts.revoked.extend(state.revoked);
     let (relayed, ledger) = match peer.gate(GateCall::Relay(Box::new(call))).await? {
         GateAnswer::Relayed { child, ledger, .. } => (child, ledger),
         GateAnswer::Refused(outcome) => {

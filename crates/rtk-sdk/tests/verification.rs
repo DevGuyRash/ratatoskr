@@ -259,6 +259,15 @@ async fn member_checkpoint_equivocation_on_postgresql() {
 /// on with the others. The proposer hands it both, and its own device checks them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_member_that_missed_a_statement_checks_the_ones_it_is_handed() {
+    second_conflict(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_broker_conflict_stops_a_recovery_already_agreed() {
+    second_conflict(true).await;
+}
+
+async fn second_conflict(broker_conflict: bool) {
     let pki = common::system_pki();
     let broker = pki.sqlite_broker();
     let alice = Member::enroll(&pki, 4311, PrincipalKind::Human).await;
@@ -373,70 +382,153 @@ async fn a_member_that_missed_a_statement_checks_the_ones_it_is_handed() {
         .confirm_recovery(proposal, confirmation)
         .await
         .unwrap();
-    carol
+    let answer = carol
         .endpoint
         .answer_reinitialization(invited.clone())
         .await
         .unwrap();
-    // A second signer conflicts after the first report. Neither can be invited back.
-    let mut view = carol.endpoint.comparison(space).await.unwrap();
-    alice.endpoint.compare_peer(view.clone()).await.unwrap();
-    let key = carol
-        .keystore
-        .signing_key(rtk_sdk::DEVICE_KEY)
-        .unwrap()
-        .unwrap();
-    let mut changed = view.checkpoint.statement.clone();
-    changed.epoch_authenticator[0] ^= 1;
-    view.checkpoint = Signed::sign(changed, &key).unwrap();
-    alice.endpoint.compare_peer(view).await.unwrap();
-    let next = alice
-        .endpoint
-        .propose_reinitialization(
-            space,
-            None,
-            vec![],
-            pki.template(rtk_policy::SpaceTemplate::Solo),
-        )
-        .await
-        .unwrap();
-    assert_eq!(next.plan.excluded, [bob.principal, carol.principal].into());
-    assert_eq!(next.plan.proofs.len(), 2);
-    let decision = alice.endpoint.proposal(next.proposal).await.unwrap();
-    for member in [bob.principal, carol.principal] {
-        assert!(
-            decision
-                .text
-                .contains(&format!("Principal {member} stays out"))
-        );
-    }
-    // The first plan allowed Carol. New evidence invalidates even that already issued plan.
-    assert_eq!(
+    if broker_conflict {
+        let confirmation = common::confirmed(&alice, proposed.proposal).await;
         alice
             .endpoint
-            .reinitialize(proposed.plan.destination, vec![])
+            .confirm_recovery(proposed.proposal, confirmation)
             .await
-            .unwrap_err()
-            .outcome(),
-        Outcome::PolicyDenied
-    );
-    let confirmation = common::confirmed(&alice, next.proposal).await;
-    alice
-        .endpoint
-        .confirm_recovery(next.proposal, confirmation)
-        .await
-        .unwrap();
-    let fresh = alice
-        .endpoint
-        .reinitialize(next.plan.destination, vec![])
-        .await
-        .unwrap();
-    alice.endpoint.publish_space(&a, fresh).await.unwrap();
-    let policy = alice.endpoint.managed_policy(fresh).await.unwrap();
-    assert_eq!(
-        policy.recovery.unwrap().excluded,
-        [bob.principal, carol.principal].into()
-    );
+            .unwrap();
+        let destination = proposed.plan.destination;
+        let mut welcomes = alice
+            .endpoint
+            .complete_reinitialization(&a, destination, vec![answer.clone()])
+            .await
+            .unwrap();
+        let (_, welcome) = welcomes.pop().unwrap();
+
+        // Both people agreed before they could prove the server had also lied.
+        // Alice has already issued a Welcome, but Carol has not used it yet.
+        let mut changed = broker
+            .log(space)
+            .await
+            .into_iter()
+            .find(|d| d.annotation.statement.seq == withheld)
+            .unwrap();
+        let mut statement = changed.annotation.statement.clone();
+        statement.delivered_at = statement
+            .delivered_at
+            .saturating_add(rtk_types::DurationMs::from_mins(1));
+        changed.annotation = Signed::sign(statement, &pki.broker).unwrap();
+        for member in [&alice, &carol] {
+            member
+                .endpoint
+                .process_delivery(changed.clone())
+                .await
+                .unwrap();
+            assert!(matches!(
+                member.endpoint.fork_response(space).await.unwrap(),
+                rtk_sdk::ForkResponse::BrokerSuccession { .. }
+            ));
+        }
+        let refused = |error: rtk_sdk::SdkError| {
+            assert_eq!(error.outcome(), Outcome::Fenced);
+            let reason = error.explanation().unwrap();
+            assert!(reason.contains("fresh encrypted group"), "{reason}");
+        };
+        refused(
+            alice
+                .endpoint
+                .complete_reinitialization(&a, destination, vec![answer])
+                .await
+                .unwrap_err(),
+        );
+        refused(
+            carol
+                .endpoint
+                .answer_reinitialization(invited.clone())
+                .await
+                .unwrap_err(),
+        );
+        refused(
+            carol
+                .endpoint
+                .join_reinitialized(welcome.clone())
+                .await
+                .unwrap_err(),
+        );
+        refused(carol.endpoint.accept_welcome(welcome).await.unwrap_err());
+        assert_eq!(
+            carol
+                .endpoint
+                .space_info(destination)
+                .await
+                .unwrap_err()
+                .outcome(),
+            Outcome::NotFound
+        );
+        for member in [&alice, &carol] {
+            assert_eq!(
+                member.endpoint.space_info(space).await.unwrap().state,
+                SpaceState::Contradicted
+            );
+        }
+    } else {
+        // A second signer conflicts after the first report. Neither can be invited back.
+        let mut view = carol.endpoint.comparison(space).await.unwrap();
+        alice.endpoint.compare_peer(view.clone()).await.unwrap();
+        let key = carol
+            .keystore
+            .signing_key(rtk_sdk::DEVICE_KEY)
+            .unwrap()
+            .unwrap();
+        let mut changed = view.checkpoint.statement.clone();
+        changed.epoch_authenticator[0] ^= 1;
+        view.checkpoint = Signed::sign(changed, &key).unwrap();
+        alice.endpoint.compare_peer(view).await.unwrap();
+        let next = alice
+            .endpoint
+            .propose_reinitialization(
+                space,
+                None,
+                vec![],
+                pki.template(rtk_policy::SpaceTemplate::Solo),
+            )
+            .await
+            .unwrap();
+        assert_eq!(next.plan.excluded, [bob.principal, carol.principal].into());
+        assert_eq!(next.plan.proofs.len(), 2);
+        let decision = alice.endpoint.proposal(next.proposal).await.unwrap();
+        for member in [bob.principal, carol.principal] {
+            assert!(
+                decision
+                    .text
+                    .contains(&format!("Principal {member} stays out"))
+            );
+        }
+        // The first plan allowed Carol. New evidence invalidates even that already issued plan.
+        assert_eq!(
+            alice
+                .endpoint
+                .reinitialize(proposed.plan.destination, vec![])
+                .await
+                .unwrap_err()
+                .outcome(),
+            Outcome::PolicyDenied
+        );
+        let confirmation = common::confirmed(&alice, next.proposal).await;
+        alice
+            .endpoint
+            .confirm_recovery(next.proposal, confirmation)
+            .await
+            .unwrap();
+        let fresh = alice
+            .endpoint
+            .reinitialize(next.plan.destination, vec![])
+            .await
+            .unwrap();
+        alice.endpoint.publish_space(&a, fresh).await.unwrap();
+        let policy = alice.endpoint.managed_policy(fresh).await.unwrap();
+        assert_eq!(
+            policy.recovery.unwrap().excluded,
+            [bob.principal, carol.principal].into()
+        );
+    }
     for client in [a, b] {
         client.close().await;
     }

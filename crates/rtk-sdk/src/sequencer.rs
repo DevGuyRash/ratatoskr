@@ -1,4 +1,6 @@
-//! Which broker sequences a space (PRD §18.1, §18.2): the endpoint's own, or a partner's.
+//! Which broker sequences a space (PRD §18.1, §18.2, §18.4). A space
+//! can move from the endpoint's own broker to an appointed successor. The
+//! appointment sets the first position of its new signing key.
 //!
 //! An endpoint pins its home broker. It joins a space that another broker sequences only when the
 //! invitation, which the inviting device signed, names a broker that the installed list of partner
@@ -41,6 +43,9 @@ pub(crate) fn partner(tx: &Tx<'_>, space: SpaceId) -> Result<Option<Partner>> {
 
 /// The key `space`'s sequencer signs with.
 pub(crate) fn key_in(tx: &Tx<'_>, trust: &TrustAnchors, space: SpaceId) -> Result<VerifyingKey> {
+    if let Some(key) = crate::succession::current(tx, space)? {
+        return Ok(key);
+    }
     Ok(partner(tx, space)?.map_or(trust.broker, |partner| partner.key))
 }
 
@@ -54,12 +59,40 @@ pub(crate) fn id(ctx: &Ctx<'_>, space: SpaceId) -> Result<BrokerId> {
     Ok(BrokerId::from_key(&key(ctx, space)?))
 }
 
+/// Historical items remain attributable after multiple changes of sequencer.
+pub(crate) fn key_at(ctx: &Ctx<'_>, space: SpaceId, seq: rtk_types::Seq) -> Result<VerifyingKey> {
+    let moves = crate::succession::moves(ctx.tx, space)?;
+    let current = match moves.last() {
+        Some(m) => m.successor,
+        None => crate::succession::current(ctx.tx, space)?
+            .unwrap_or(partner(ctx.tx, space)?.map_or(ctx.inner.trust.broker, |p| p.key)),
+    };
+    Ok(rtk_retention::integrity::annotation_key(
+        seq,
+        current,
+        intervals(&moves),
+    ))
+}
+
+/// Each interval ends at the appointment verified by this endpoint.
+pub(crate) fn intervals(
+    moves: &[crate::succession::Move],
+) -> impl Iterator<Item = (rtk_types::Seq, VerifyingKey)> {
+    moves
+        .iter()
+        .map(|m| (m.installed.statement.0.anchor.seq, m.previous))
+}
+
 /// An annotation, once the sequencer of the space it names has signed it.
 pub(crate) fn verify_item<'a>(
     ctx: &Ctx<'_>,
     annotation: &'a SignedAnnotation,
 ) -> Result<&'a DeliveryAnnotation> {
-    Ok(annotation.verify(&key(ctx, annotation.statement.space)?)?)
+    Ok(annotation.verify(&key_at(
+        ctx,
+        annotation.statement.space,
+        annotation.statement.seq,
+    )?)?)
 }
 
 /// Whether this endpoint takes and sends anything in `space` now: its own broker sequences it, or

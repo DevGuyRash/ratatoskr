@@ -10,6 +10,41 @@ use rtk_proto::{DerivativePolicy, Payload, SealedBody};
 use rtk_types::{Kind, MessageRef, Outcome, PrincipalId, RequestId, SpaceId, ThreadId, Timestamp};
 use std::collections::BTreeSet;
 
+impl crate::BrokerClient {
+    /// Check one retained post after leaving its space (§17.6). Possession of
+    /// the exact reference permits the same one-bit query as for projections.
+    pub async fn mirrored_source_burned(&self, message: MessageRef) -> Result<bool> {
+        let (salt, key) = self
+            .endpoint
+            .run(move |ctx| {
+                Ok((
+                    ctx.random::<16>(),
+                    crate::sequencer::key(ctx, message.space)?,
+                ))
+            })
+            .await?;
+        let query = rtk_broker::wire::CheckProjection {
+            sources: vec![message],
+            salt,
+        };
+        let answer: rtk_broker::wire::ProjectionStatus = self
+            .request(&query, std::time::Duration::from_secs(5))
+            .await?;
+        let proof = rtk_proto::ProjectionProof::following(
+            answer.end,
+            answer.handovers,
+            Default::default(),
+            &key,
+            message.space,
+        )?;
+        let end = proof.answer.statement;
+        if end.selection != rtk_proto::ProjectionEnd::selection(salt, &query.sources)? {
+            return Err(Outcome::TargetMismatch.into());
+        }
+        Ok(end.burned)
+    }
+}
+
 /// Non-content facts of one held message. Available for view-limited messages without
 /// consuming their view.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -21,7 +56,7 @@ pub struct MessageFacts {
     /// `view-once` or `after-n-reads`: such content is never mirrored or relay-sealed, and a
     /// notice about it carries only `new-message` (PRD §17.6).
     pub view_limited: bool,
-    /// The burn class its sender chose.
+    /// The sender's burn class with any subsequent time limits (§8.3).
     pub burn: rtk_types::BurnClass,
     /// An MLS membership commit: it has no content to export or burn, and reports only that
     /// the roster changed.
@@ -29,6 +64,25 @@ pub struct MessageFacts {
     /// Distinct principals who joined at this commit (§17.6).
     pub joined: u64,
     pub at: Timestamp,
+}
+
+impl MessageFacts {
+    fn of(held: &crate::receive::MessageRecord, policy: &crate::SpacePolicy) -> Self {
+        let message = held.reference();
+        let header = &held.header.statement;
+        let burn = rtk_retention::policy::timed_class(&policy.tightenings, message.seq, header);
+        Self {
+            message,
+            author: held.sender,
+            thread: header.thread,
+            kind: header.kind.clone(),
+            view_limited: burn.is_per_principal(),
+            burn: burn.triggers,
+            joined: held.joined,
+            commit: held.status == crate::receive::MessageStatus::Commit,
+            at: held.annotation.statement.delivered_at,
+        }
+    }
 }
 
 /// A held message prepared for an outbound bridge gate. The payload has already passed the
@@ -72,17 +126,8 @@ fn message_facts(ctx: &crate::endpoint::Ctx<'_>, message: MessageRef) -> Result<
     if !commit {
         outbound_gate(ctx, message)?;
     }
-    Ok(MessageFacts {
-        message,
-        author: held.sender,
-        thread: held.header.statement.thread,
-        kind: held.header.statement.kind.clone(),
-        view_limited: held.header.statement.burn_class.is_per_principal(),
-        burn: held.header.statement.burn_class.triggers.clone(),
-        commit,
-        joined: held.joined,
-        at: held.annotation.statement.delivered_at,
-    })
+    let record = crate::space::load(ctx.tx, message.space)?;
+    Ok(MessageFacts::of(&held, &record.policy))
 }
 
 fn notice_source(
@@ -117,6 +162,134 @@ impl Endpoint {
         self.run_changed(move |ctx| {
             for message in messages {
                 notice_source(ctx, message, summary)?;
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    /// Q's stay starts at the Add. Sequence a copy of the original broker
+    /// policy after that commit, before delivering the Welcome over home. No
+    /// rights change and neither a missing notice nor an invitation substitutes
+    /// for the authenticated copy on Q's own device.
+    pub async fn publish_pair_policy(
+        &self,
+        client: &crate::BrokerClient,
+        space: SpaceId,
+    ) -> Result<()> {
+        let change = self
+            .run(move |ctx| {
+                if crate::pair_service::space(ctx.tx)? != Some(space) {
+                    return Ok(None);
+                }
+                let record = crate::space::load(ctx.tx, space)?;
+                let mut policy: rtk_broker::SpacePolicy = ctx
+                    .tx
+                    .get(crate::join::BROKER_POLICY, space.as_bytes())?
+                    .ok_or(Outcome::PolicyInputStale)?;
+                if record.policy.creator != ctx.principal()?
+                    || policy.succession != record.policy.succession
+                    || policy.lock != crate::space::admission_lock(&record.group)
+                {
+                    return Err(Outcome::PolicyInputStale.into());
+                }
+                if policy.generation != rtk_types::Generation(1) {
+                    return Ok(None);
+                }
+                policy.generation = rtk_types::Generation(2);
+                Ok(Some(rtk_broker::wire::PolicyChange { space, policy }))
+            })
+            .await?;
+        if let Some(change) = change {
+            let _: rtk_broker::wire::AuthorityAck = client
+                .request(&change, std::time::Duration::from_secs(10))
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Check the creator's first invitation against its own device, both policy copies
+    /// and the current membership (§6.11, §18.4). The linked principal need not have
+    /// joined. Their account link and enrollment are separate evidence at the bridge.
+    pub async fn check_bridged_origin(
+        &self,
+        invitation: rtk_proto::Signed<crate::Invitation>,
+    ) -> Result<()> {
+        self.run(move |ctx| {
+            let me = ctx.principal()?;
+            let key = ctx.inner.keys().signing().verifying_key();
+            let original = invitation.verify(&key)?;
+            let space = original.space;
+            let crate::SpaceKind::BridgedPair {
+                bridge,
+                linked_principal,
+                counterpart,
+                ..
+            } = &original.policy.kind
+            else {
+                return Err(Outcome::PolicyDenied.into());
+            };
+            if ctx.delegate.is_some()
+                || *bridge != me
+                || original.inviter != me
+                || original.inviter_device != ctx.inner.device
+                || original.policy.creator != me
+                || original.policy_statement.statement.creator_device != ctx.inner.device
+                || original.invitee != *counterpart
+                || original.policy.generation != rtk_types::Generation(1)
+            {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            original.policy_statement.verify(&key)?;
+            crate::space::check_policy(
+                ctx,
+                space,
+                &original.policy,
+                &original.policy_statement.statement,
+            )?;
+            original
+                .policy
+                .kind
+                .verify_membership(me, &original.group)?;
+            let record = crate::space::load(ctx.tx, space)?;
+            let published: rtk_broker::SpacePolicy = ctx
+                .tx
+                .get(crate::join::BROKER_POLICY, space.as_bytes())?
+                .ok_or(Outcome::PolicyInputStale)?;
+            if !record.is_operational()
+                || record.joined_at != rtk_types::Seq(0)
+                || record.pending_commit.is_some()
+                || record.policy.creator != me
+                || record.policy.kind != original.policy.kind
+                || record.main_thread != original.main_thread
+                || record.policy.succession != original.policy.succession
+                || record.policy.succession
+                    != crate::pair_service::initial(ctx, space, &record.policy.kind)?
+                || published.lock != crate::space::admission_lock(&record.group)
+                || published.succession != record.policy.succession
+            {
+                return Err(Outcome::PolicyInputStale.into());
+            }
+            record.policy.kind.verify_membership(me, &record.group)?;
+            // The intact-tip procedure requires a unique device per principal.
+            let mut principals = BTreeSet::new();
+            let mut devices = BTreeSet::new();
+            let mut keys = std::collections::HashSet::new();
+            for cert in crate::space::shown_roster(ctx, space)? {
+                if !principals.insert(cert.principal)
+                    || !devices.insert(cert.device)
+                    || !keys.insert(cert.device_key)
+                    || (cert.principal == me
+                        && (cert.device != ctx.inner.device || cert.device_key != key))
+                    || (cert.principal != me
+                        && cert.principal != *counterpart
+                        && Some(cert.principal) != *linked_principal)
+                {
+                    return Err(Outcome::PolicyDenied.into());
+                }
+            }
+            if !principals.contains(&me) || !principals.contains(counterpart) {
+                return Err(Outcome::NotAdmitted.into());
             }
             Ok(())
         })
@@ -187,6 +360,75 @@ impl Endpoint {
             .await
     }
 
+    /// Apply the source space's current restrictions at a webhook delivery (§12.1, §17.3).
+    pub async fn webhook_consent(&self, message: MessageRef) -> Result<()> {
+        self.run_changed(move |ctx| {
+            outbound_gate(ctx, message)?;
+            let held = crate::receive::message(ctx.tx, message.space, message.seq)?
+                .filter(|held| held.reference() == message && held.has_content())
+                .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
+            let plaintext = crate::receive::message_body(ctx.tx, message.space, message.seq)?
+                .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
+            let body = SealedBody::from_plaintext(&plaintext)?;
+            if body.derivative_policy.webhook != rtk_proto::DerivativeValue::Allow {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            crate::derivation::author_consent(
+                ctx,
+                message,
+                held.sender,
+                &body,
+                rtk_policy::DerivativeKind::Webhook,
+            )
+            .map_err(|error| match error {
+                SdkError::Outcome(Outcome::DeclinedByRecipientPolicy) => {
+                    SdkError::Outcome(Outcome::PolicyDenied)
+                }
+                other => other,
+            })
+        })
+        .await
+    }
+
+    /// Evaluate the rights actually exercised in the source thread, including its andon.
+    pub async fn webhook_authority(
+        &self,
+        space: SpaceId,
+        thread: ThreadId,
+        scope: rtk_webhooks::registration::EffectScope,
+    ) -> Result<()> {
+        self.run(move |ctx| {
+            let record = crate::space::load(ctx.tx, space)?;
+            for right in [
+                Some(rtk_webhooks::registration::Kind::Egress.right()),
+                scope.required_right(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                let mut operation = rtk_policy::OperationRequest::new(right, Vec::new());
+                operation.space = Some(space);
+                operation.thread = Some(thread);
+                let principal = ctx.principal()?;
+                let decision = crate::authority::DecisionFacts::read(
+                    ctx,
+                    &record,
+                    principal,
+                    &operation,
+                    rtk_policy::Boundary::EgressDelivery,
+                    Some(ctx.inner.device),
+                    None,
+                )?
+                .evaluate(&ctx.inner.registry, &record, principal, &operation);
+                if !decision.allowed {
+                    return Err(decision.outcome.unwrap_or(Outcome::PolicyDenied).into());
+                }
+            }
+            Ok(())
+        })
+        .await
+    }
+
     /// The content a bridge may export, after the retention gate. A view-limited message is
     /// never readable here: its view belongs to the recipient, not to a platform.
     pub async fn bridge_message(&self, message: MessageRef) -> Result<BridgeMessage> {
@@ -195,17 +437,8 @@ impl Endpoint {
             let held = crate::receive::message(ctx.tx, message.space, message.seq)?
                 .filter(|held| held.reference() == message && held.has_content())
                 .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
-            let facts = MessageFacts {
-                message,
-                author: held.sender,
-                thread: held.header.statement.thread,
-                kind: held.header.statement.kind.clone(),
-                view_limited: held.header.statement.burn_class.is_per_principal(),
-                burn: held.header.statement.burn_class.triggers.clone(),
-                commit: false,
-                joined: 0,
-                at: held.annotation.statement.delivered_at,
-            };
+            let record = crate::space::load(ctx.tx, message.space)?;
+            let facts = MessageFacts::of(&held, &record.policy);
             if facts.view_limited {
                 return Err(SdkError::Outcome(Outcome::NotVisible));
             }
@@ -243,6 +476,7 @@ impl Endpoint {
         self.run(move |ctx| {
             // Read from just after `after`, a page at a time, so the cost of a pass follows
             // new activity, not the length of the space's history.
+            let policy = crate::space::load(ctx.tx, space)?.policy;
             let mut from = crate::store::seq_key(space, after);
             let mut facts = Vec::new();
             while facts.len() < limit {
@@ -267,17 +501,7 @@ impl Endpoint {
                                     | crate::receive::MessageStatus::Commit
                             )
                         })
-                        .map(|record| MessageFacts {
-                            message: record.reference(),
-                            author: record.sender,
-                            thread: record.header.statement.thread,
-                            kind: record.header.statement.kind.clone(),
-                            view_limited: record.header.statement.burn_class.is_per_principal(),
-                            burn: record.header.statement.burn_class.triggers.clone(),
-                            joined: record.joined,
-                            commit: record.status == crate::receive::MessageStatus::Commit,
-                            at: record.annotation.statement.delivered_at,
-                        }),
+                        .map(|record| MessageFacts::of(&record, &policy)),
                 );
             }
             facts.truncate(limit);

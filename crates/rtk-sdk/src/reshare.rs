@@ -92,8 +92,7 @@ fn shareable(
         .check_reshare(header)
         .map_err(|error| SdkError::Outcome(rtk_types::HasOutcome::outcome(&error)))?;
     let copy = matches!(&body.payload, Payload::External(value) if value.source == RESHARE_SOURCE);
-    if body.has_timed_attachments()
-        || !can_follow(header)
+    if !can_follow(header)
         || copy
         || !(matches!(
             header.kind,
@@ -221,11 +220,16 @@ fn compose(ctx: &mut Ctx<'_>, source: MessageRef, to: &BTreeSet<PrincipalId>) ->
     });
     compose.derivative_policy = body.derivative_policy.clone();
     // Same space, same readers: the attachments keep their keys and their stored ciphertext.
-    compose.attachments = body
-        .attachments
-        .iter()
-        .map(|attachment| PreparedAttachment::shared(source, attachment))
-        .collect();
+    for attachment in &body.attachments {
+        let mut prepared = PreparedAttachment::shared(source, attachment);
+        let end = attachment.deadline(held.annotation.statement.delivered_at);
+        if end.is_some_and(|at| at <= ctx.clock) {
+            return Err(Outcome::TargetBurned.into());
+        }
+        prepared.attachment.expires_after = None;
+        prepared.attachment.expires_at = end;
+        compose.attachments.push(prepared);
+    }
     Ok(compose)
 }
 
@@ -296,16 +300,26 @@ fn follows(
     inner: &SealedBody,
 ) -> Result<()> {
     let (copied, source) = (&header.statement, &original.header.statement);
-    let sealed = |body: &SealedBody| -> Vec<[u8; 32]> {
-        let blobs = body.attachments.iter();
-        blobs.map(|a| a.sealed.ciphertext_hash).collect()
-    };
-    if body.has_timed_attachments()
+    if inner.file_commitment()? != source.file_commitment
+        || body.attachments.len() != inner.attachments.len()
+        || body
+            .attachments
+            .iter()
+            .zip(&inner.attachments)
+            .any(|(copy, file)| {
+                let end = file.deadline(original.annotation.statement.delivered_at);
+                file.sealed.ciphertext_hash != copy.sealed.ciphertext_hash
+                    || file.sealed.key.expose_secret() != copy.sealed.key.expose_secret()
+                    || file.size != copy.size
+                    || end.is_some_and(|limit| {
+                        copy.deadline(annotation.statement.delivered_at)
+                            .is_none_or(|at| at > limit)
+                    })
+            })
         || copied.thread != source.thread
         || matches!(copied.audience, Audience::ThreadSubscribers)
         || body.derivative_policy != inner.derivative_policy
         || copied.burn_class.hide_until_floor != source.burn_class.hide_until_floor
-        || sealed(body) != sealed(inner)
     {
         return Err(Outcome::TargetMismatch.into());
     }

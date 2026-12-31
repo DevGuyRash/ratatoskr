@@ -214,6 +214,14 @@ fn a_server_comes_back_after_its_machine_is_lost() {
     let space = open_direct(&ada, &bob_id);
     say(&ada, &space, "before the backup");
     hears(&bob, "before the backup");
+    let attached = json!({
+        "space": space, "text": "with a file attached",
+        "idempotency_key": rtk_types::RequestId::from_bytes([42; 16]),
+        "attachments": [{"name": "sample", "media_type": "text/plain",
+                         "source": {"kind": "inline", "data": "YWJj"}}]
+    });
+    ada.done(&["send", "--args", &attached.to_string()]);
+    hears(&bob, "with a file attached");
     let with_dave = open_direct(&dave, &ada_id);
     say(&dave, &with_dave, "Dave was here");
     hears(&ada, "Dave was here");
@@ -283,6 +291,18 @@ fn a_server_comes_back_after_its_machine_is_lost() {
     let from = ["--from", text(&backup), "--witnessed", text(&heads)];
     let said = succeeds(&machine, "restore", &directory, &from);
     assert!(said.contains("server resume"), "{said}");
+    // A storage loss between copying the primary and reconciling its files.
+    let id = space.parse::<rtk_types::SpaceId>().unwrap();
+    let files = directory
+        .join("broker/blobs")
+        .join(data_encoding::HEXLOWER.encode(id.as_bytes()));
+    let file = std::fs::read_dir(files)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.join("sealed").exists() && !path.join("cards").exists())
+        .unwrap();
+    let reference = file.file_name().unwrap().to_str().unwrap().to_owned();
+    std::fs::remove_dir_all(file).unwrap();
     // Two servers would act for one organization, and nothing here can tell that the other is gone.
     // So whoever only tries a backup out does not push the server aside.
     let run = ["server", "run", "--dir", text(&directory)];
@@ -314,6 +334,13 @@ fn a_server_comes_back_after_its_machine_is_lost() {
     let said = succeeds(&machine, "resume", &directory, &gone_for_good);
     assert!(!said.contains("previous return"), "{said}");
     assert!(said.contains("Enrolled after the backup: 2."), "{said}");
+    assert!(
+        said.contains("Files withheld")
+            && said.contains("Missing files (1)")
+            && said.contains("Cleanup deferred through"),
+        "{said}"
+    );
+    assert!(!said.contains(&reference), "{said}");
     let new = Server {
         machine,
         directory,

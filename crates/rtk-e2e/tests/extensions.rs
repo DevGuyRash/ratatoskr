@@ -1,5 +1,11 @@
 //! WASM extensions through the shipped daemon and broker (PRD §16, §24 T9).
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[path = "../../rtk-broker/tests/common/mod.rs"]
+mod common;
+#[path = "support/provisioned.rs"]
+mod provisioned;
+#[path = "support/succession.rs"]
+mod succession;
 mod support;
 use rtk_api::{dto::*, ops};
 use rtk_crypto::{KeyClass, SeededRng, SigningKey};
@@ -3297,6 +3303,524 @@ async fn an_e2_effect_cut_off_by_a_crash_is_settled_by_its_key_and_not_sent_agai
     assert_eq!((counts.requests, counts.performed), (1, 1));
 }
 
+/// Lose the daemon after the keyed effect and lose its sequencer before
+/// any lookup. The question and the eventual result need the new route.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_interrupted_extension_is_settled_only_once_after_succession() {
+    interrupted_extension(common::Backend::Sqlite, false, KEEPS_KEYS).await;
+}
+
+/// After another member wrote past the executor's last checked position
+/// the old journal and the original outside key still identify the call.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fresh_appointment_checks_the_original_effect_once_after_restart() {
+    interrupted_extension(common::Backend::Sqlite, true, KEEPS_KEYS).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn postgres_fresh_appointment_checks_the_original_effect_after_opening() {
+    interrupted_extension(common::Backend::Postgres, true, KEEPS_KEYS).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fresh_appointment_with_a_missing_outside_receipt_cannot_justify_repeating_the_action() {
+    interrupted_extension(
+        common::Backend::Sqlite,
+        true,
+        rtk_testkit::ExternalMode::NonConforming,
+    )
+    .await;
+}
+
+// A live preflight waits for the receiver to apply the sequencer's
+// current head. Only the read may repeat, never the grant or the effect.
+async fn catch_up(executor: &Endpoint) {
+    let preview = PreflightRequest {
+        action: PreflightAction::Request(send_request(executor.space, executor.thread, 77)),
+        cached_only: false,
+    };
+    succession::until("the executor has the current group history", async || {
+        !completed(executor.daemon.call::<ops::Preflight>(&preview).await).cached_only
+    })
+    .await;
+}
+
+async fn interrupted_extension(
+    backend: common::Backend,
+    fresh: bool,
+    mode: rtk_testkit::ExternalMode,
+) {
+    use std::{fs, time::Duration};
+    use succession::{approve, done, group, replacement_config};
+    let Some(env) = common::Env::new(backend).await else {
+        return;
+    };
+    let missing = matches!(mode, rtk_testkit::ExternalMode::NonConforming);
+    let (mut people, mut old, remote) = if fresh && !missing {
+        provisioned::recovery_team(&env).await
+    } else {
+        provisioned::moderated_team(&env, &["", ""], 0).await
+    };
+    let mut daemon = people.remove(0);
+    let key = provisioned::device_key(&mut daemon).await;
+    let mut returning = Vec::new();
+    for member in people.iter_mut().skip(1) {
+        let key = provisioned::device_key(member).await;
+        let id = succession::up(member, &remote).await;
+        returning.push((id.principal, id.device, key));
+    }
+    let fake = rtk_testkit::ExternalFake::start(&env.ca, mode).await;
+    let url = fake.effect_url();
+    let origin = origin_of(&url);
+    let mut budgets = Budgets::default();
+    budgets.invocation.wall_clock = DurationMs::from_secs(15);
+    provision_with_network(
+        daemon.state.path(),
+        vec![e2_module(
+            &url,
+            &fake.outcome_url(""),
+            DurationMs::from_days(30),
+        )],
+        budgets,
+        rtkd_core::extension::NetworkProvision {
+            ca: vec![env.ca.cert_der().to_vec()],
+            internal: vec![(origin.clone(), vec!["127.0.0.1".parse().unwrap()])],
+        },
+    );
+    daemon.restart().await;
+    let owner = succession::up(&daemon, &remote).await;
+    let space = group(&daemon).await;
+    let name = space.to_string();
+    let e = Endpoint {
+        thread: main_thread(&daemon, space).await,
+        space,
+        principal: owner.principal,
+        daemon,
+    };
+    // Creation can finish before the receiver applies the founding policy.
+    catch_up(&e).await;
+    e.authorize(&[
+        "test:run",
+        "ext:install",
+        "ext:grant:network",
+        "ext:grant:output",
+    ])
+    .await;
+    let last_writer = if fresh {
+        let key = provisioned::device_key(&mut people[0]).await;
+        let who = succession::up(&people[0], &remote).await;
+        for member in &people {
+            succession::join_group(&e.daemon, member, space).await;
+        }
+        Some((key, who.device))
+    } else {
+        None
+    };
+    let (state, config, _) = replacement_config(&env, &remote);
+    let path = config.to_str().unwrap();
+    let (_, candidate) = e
+        .daemon
+        .cli(&["operator", "succession", "--config", path], None)
+        .await;
+    let broker = candidate["broker"].as_str().unwrap();
+    // The group has one administrator. Naming the operator does not give
+    // the operator that administrator's vote.
+    done(&e.daemon, &["space", "successors", &name, "--name", broker]).await;
+    // The declaration belongs to the generation that names the replacement.
+    let installation = e.install_namespace("test.net").await;
+    let mut k = Keyed {
+        e,
+        installation,
+        fake,
+        origin,
+    };
+    k.fake
+        .queue(rtk_testkit::Disposition::DelayAfter(Duration::from_secs(
+            25,
+        )));
+    let (request, grants) = k.e.network_call(&k.installation, &k.origin, 10).await;
+    {
+        let call = k.e.invoke(request, grants);
+        tokio::pin!(call);
+        tokio::select! {
+            reply = &mut call => panic!("the call was still open: {reply:?}"),
+            () = async {
+                tokio::time::timeout(Duration::from_secs(30), k.fake.wait_for_performed(1)).await.unwrap();
+                // Fix the common point *after* the sealed attempt copies
+                // and before this invocation has received any result. All
+                // remaining work after this marker is on the other side of
+                // the cut. Do not guess what a withheld control did.
+                if let Some((signer, device)) = &last_writer {
+                    succession::send_after_growth(&people[0], signer, *device, &name, "call in progress").await;
+                    succession::receives(&k.e.daemon, "call in progress").await;
+                } else {
+                    // The broker accepted the attempt controls before the call,
+                    // but this sole voter also needs to have read them all.
+                    catch_up(&k.e).await;
+                }
+                k.e.daemon.process.as_ref().unwrap().signal(nix::sys::signal::Signal::SIGKILL);
+            } => {}
+        }
+    }
+    assert!(!k.e.daemon.process.as_mut().unwrap().wait().await.success());
+    if let Some((key, device)) = last_writer {
+        succession::send_after_growth(
+            &people[0],
+            &key,
+            device,
+            &name,
+            "after the executor stopped",
+        )
+        .await;
+        for member in people.iter().skip(1) {
+            succession::receives(member, "after the executor stopped").await;
+        }
+    }
+    succession::wait_for_audit(&state, space).await;
+    old.signal(nix::sys::signal::Signal::SIGKILL);
+    assert!(!old.wait().await.success());
+    drop(old);
+    if fresh && !missing {
+        succession::separate_home(&env, &state).await;
+    } else {
+        fs::remove_file(state.join("broker.seed")).unwrap();
+    }
+    k.e.daemon.restart().await;
+    let (_, offer) =
+        k.e.daemon
+            .cli(
+                &["operator", "succession", "--config", path, "--space", &name],
+                None,
+            )
+            .await;
+    if fresh {
+        use serde_json::json;
+        use succession::recovery_step;
+        let daemon = &mut k.e.daemon;
+        assert!(offer["offer"].is_string(), "inspection: {offer}");
+        let report = recovery_step(daemon, json!({"step":"history","offer":offer["offer"]})).await;
+        assert_eq!(report["status"], "completed", "{report}");
+        let mut members = vec![owner.principal];
+        members.extend(returning.iter().map(|(person, _, _)| *person));
+        let appoint = json!({"step":"appoint","offer":offer["offer"],"reports":[report["result"]["handovers"][0]["text"]],"members":members});
+        let draft = recovery_step(daemon, appoint.clone()).await;
+        assert_eq!(draft["status"], "completed", "{draft}");
+        assert!(draft["result"]["proposal"].is_null(), "{draft}");
+        let agree = json!({"step":"agree","certificate":draft["result"]["handovers"][0]["text"]});
+        let ask = recovery_step(daemon, agree.clone()).await;
+        succession::separated(daemon, &key, owner.device, &ask["result"]["proposal"]).await;
+        let agreement = recovery_step(daemon, agree.clone()).await;
+        let mut signatures = vec![agreement["result"]["handovers"][0]["text"].clone()];
+        for (member, (_, device, signer)) in people.iter_mut().skip(1).zip(&returning) {
+            let ask = recovery_step(member, agree.clone()).await;
+            assert_eq!(ask["status"], "completed", "{ask}");
+            succession::separated(member, signer, *device, &ask["result"]["proposal"]).await;
+            let signed = recovery_step(member, agree.clone()).await;
+            signatures.push(signed["result"]["handovers"][0]["text"].clone());
+        }
+        let mut appoint = appoint;
+        appoint["agreements"] = json!(signatures);
+        let pending = recovery_step(daemon, appoint.clone()).await;
+        assert_eq!(pending["status"], "completed", "{pending}");
+        succession::separated(daemon, &key, owner.device, &pending["result"]["proposal"]).await;
+        let ballot = recovery_step(daemon, appoint).await;
+        let cert = recovery_step(daemon,json!({"step":"certify","offer":offer["offer"],"ballots":[ballot["result"]["handovers"][0]["text"]]})).await;
+        let file = env.path("appointment.json");
+        fs::write(&file, json!({"reply":cert}).to_string()).unwrap();
+        let (_, inspected) = daemon
+            .cli(
+                &[
+                    "operator",
+                    "succession",
+                    "--config",
+                    path,
+                    "--appointment",
+                    file.to_str().unwrap(),
+                ],
+                None,
+            )
+            .await;
+        let review =
+            json!({"step":"reconcile","space":space,"request":request,"work":inspected["work"]});
+        assert_eq!(k.fake.counts().lookups, 0);
+        assert_eq!(inspected["actions"][0]["space"], json!(space));
+        assert_eq!(inspected["actions"][0]["request"], json!(request));
+        assert_eq!(inspected["actions"][0]["epoch"], 0);
+        assert_eq!(inspected["actions"][0]["review"], "outcome-unknown");
+        // SQLite observes the receipt before activation. PostgreSQL
+        // first looks it up after the new conversation is already live.
+        let checks = if backend == common::Backend::Postgres {
+            0
+        } else {
+            2
+        };
+        for repetition in 0..checks {
+            daemon.restart().await;
+            let result = recovery_step(daemon, review.clone()).await;
+            if missing {
+                assert_eq!(result["outcome"], "outcome-unknown", "{result}");
+                assert!(result["reason"].as_str().unwrap().contains("Do not repeat"));
+            } else {
+                assert_eq!(
+                    result["result"]["space"],
+                    json!(space),
+                    "check {repetition}, lookups {}: {result}",
+                    k.fake.counts().lookups
+                );
+            }
+            let calls = k.fake.requests();
+            assert_eq!(calls.len(), if missing { 2 + repetition } else { 2 });
+            assert!(calls[1..].iter().all(|call|matches!(call,rtk_testkit::ExternalRequest::Lookup(found) if found==effect_key(&calls))));
+            assert_eq!(k.fake.counts().performed, 1);
+        }
+        if !missing {
+            // After activation only the settlement operation can use the
+            // retired journal. A lost reply must not repeat even the lookup.
+            let certificate = &cert["result"]["handovers"][0]["text"];
+            let assemble =
+                json!({"step":"assemble","certificate":certificate,"agreements":signatures});
+            let all = recovery_step(daemon, assemble.clone()).await;
+            assert_eq!(all["status"], "completed", "{all}");
+            for member in people.iter().skip(1) {
+                let copy = recovery_step(member, assemble.clone()).await;
+                assert_eq!(
+                    copy["result"]["handovers"][0]["text"], all["result"]["handovers"][0]["text"],
+                    "{copy}"
+                );
+            }
+            fs::write(&file, json!({"reply":all}).to_string()).unwrap();
+            let (_, list) = daemon
+                .cli(
+                    &[
+                        "operator",
+                        "succession",
+                        "--config",
+                        path,
+                        "--agreements",
+                        file.to_str().unwrap(),
+                    ],
+                    None,
+                )
+                .await;
+            let dest = &list["agreed_destination"];
+            assert_eq!(dest, &inspected["destination"], "{list}");
+            let invitations =
+                recovery_step(daemon, json!({"step":"invitations","space":dest})).await;
+            let letters = invitations["result"]["handovers"].as_array().unwrap();
+            assert_eq!(letters.len(), 2);
+            let mut answers = Vec::new();
+            for (member, (principal, _, _)) in people.iter_mut().skip(1).zip(&returning) {
+                let letter = letters
+                    .iter()
+                    .find(|l| l["to"] == json!(principal))
+                    .unwrap();
+                let offer = recovery_step(
+                    member,
+                    json!({"step":"consent","invitation":letter["text"]}),
+                )
+                .await;
+                assert_eq!(offer["status"], "completed", "{offer}");
+                answers.push((*principal, offer["result"]["handovers"][0]["text"].clone()));
+            }
+            drop(people[2].process.take());
+            let _home = succession::home_service(&env, daemon, 0).await;
+            let opened = succession::open_after_stops(daemon, &name, dest, &file, path).await;
+            let (initial, _, _) =
+                support::Process::broker(&config, &env.path("captures"), None, false).await;
+            let mut welcomes = Vec::new();
+            for (index, (principal, answer)) in answers.into_iter().enumerate() {
+                let point = if index == 0 {
+                    "succession.admission_saved"
+                } else {
+                    "succession.admission_applied"
+                };
+                let welcome =
+                    succession::admit_after_stop(daemon, principal, answer, Some(point)).await;
+                welcomes.push((principal, welcome));
+            }
+            let [(peer, early), (agent, late)] = welcomes.as_slice() else {
+                panic!("expected two Welcomes");
+            };
+            let enter = json!({"step":"enter","welcome":early,"receipt":opened["receipt"]});
+            let joined = recovery_step(&people[1], enter.clone()).await;
+            assert_eq!(&joined["result"]["space"], dest, "{joined}");
+            drop(initial);
+            let (mut replacement, _, _) = support::Process::broker_at(
+                &config,
+                &env.path("captures"),
+                Some("succession.settlement_applied=crash"),
+                false,
+                succession::THREE_DAYS,
+            )
+            .await;
+            daemon.restart_at(succession::THREE_DAYS).await;
+            people[1].restart_at(succession::THREE_DAYS).await;
+            assert_eq!(joined, recovery_step(&people[1], enter).await);
+            succession::no_admin(&people[1], dest.as_str().unwrap(), *peer).await;
+            people[2].restart_at(succession::THREE_DAYS).await;
+            let enter = json!({"step":"enter","welcome":late,"receipt":opened["receipt"]});
+            let joined = recovery_step(&people[2], enter.clone()).await;
+            assert_eq!(&joined["result"]["space"], dest, "{joined}");
+            people[2].restart().await;
+            assert_eq!(joined, recovery_step(&people[2], enter).await);
+            succession::no_admin(&people[2], dest.as_str().unwrap(), *agent).await;
+            let name = dest.as_str().unwrap();
+            succession::send_after_growth(
+                &people[1],
+                &returning[0].2,
+                returning[0].1,
+                name,
+                "work continues",
+            )
+            .await;
+            succession::receives(&people[2], "work continues").await;
+            succession::send_once(&people[2], name, "the agent is back").await;
+            succession::receives(daemon, "the agent is back").await;
+            // Neither activation nor the first exchange in the new space
+            // may do the lookup on behalf of the retired executor.
+            assert_eq!(
+                k.fake.counts().lookups,
+                u64::from(backend == common::Backend::Sqlite)
+            );
+            let mut refused = serde_json::Value::Null;
+            succession::until("the retired journal commits before the reply", async || {
+                let reply = recovery_step(daemon, review.clone()).await;
+                if reply["status"] == "reported" && refused != reply["outcome"] {
+                    refused = reply["outcome"].clone();
+                    eprintln!("Waiting for settlement: {refused} {}", reply["reason"]);
+                }
+                replacement.child.try_wait().unwrap().is_some()
+            })
+            .await;
+            assert!(
+                String::from_utf8_lossy(&replacement.stderr())
+                    .contains("succession.settlement_applied: crash")
+            );
+            drop(replacement);
+            let (_replacement, _, _) = support::Process::broker_at(
+                &config,
+                &env.path("captures"),
+                None,
+                false,
+                succession::THREE_DAYS,
+            )
+            .await;
+            let mut first = serde_json::Value::Null;
+            for _ in 0..2 {
+                daemon.restart().await;
+                let mut answer = serde_json::Value::Null;
+                succession::until("same journal receipt", async || {
+                    let reply = recovery_step(daemon, review.clone()).await;
+                    if reply["status"] == "reported" && answer["outcome"] != reply["outcome"] {
+                        eprintln!(
+                            "Waiting for the receipt: {} {}",
+                            reply["outcome"], reply["reason"]
+                        );
+                    }
+                    answer = reply;
+                    answer["result"]["handovers"][0]["text"].is_string()
+                })
+                .await;
+                assert_eq!(answer["result"]["space"], json!(space));
+                if !first.is_null() {
+                    assert_eq!(first, answer);
+                }
+                first = answer;
+            }
+            let calls = k.fake.requests();
+            let key = effect_key(&calls);
+            assert!(matches!(
+                calls.as_slice(),
+                [rtk_testkit::ExternalRequest::Send(_), rtk_testkit::ExternalRequest::Lookup(found)]
+                    if found == key
+            ));
+            let counts = k.fake.counts();
+            assert_eq!(
+                (counts.requests, counts.performed, counts.lookups),
+                (1, 1, 1)
+            );
+        }
+        return;
+    }
+    let file = env.path("offer.json");
+    fs::write(&file, serde_json::to_vec(&offer).unwrap()).unwrap();
+    let ballot = approve(
+        &k.e.daemon,
+        &key,
+        owner.device,
+        &name,
+        file.to_str().unwrap(),
+        &offer,
+    )
+    .await;
+    assert_eq!(k.fake.counts().lookups, 0);
+    let vote = env.path("vote.json");
+    fs::write(&vote, serde_json::to_vec(&ballot).unwrap()).unwrap();
+    let (_, installed) =
+        k.e.daemon
+            .cli(
+                &[
+                    "operator",
+                    "succession",
+                    "--config",
+                    path,
+                    "--vote",
+                    vote.to_str().unwrap(),
+                ],
+                None,
+            )
+            .await;
+    assert_eq!(installed["installed"], true, "{installed}");
+    // A stopped daemon must start its own reconciler when only the
+    // appointed route survives. No command or manual retry after startup
+    // may be needed to make the first lookup.
+    drop(k.e.daemon.process.take());
+    let (_replacement, _, _) =
+        support::Process::broker(&config, &env.path("captures"), None, false).await;
+    k.e.daemon.restart_without_requests();
+    let seen = tokio::time::timeout(Duration::from_secs(240), async {
+        while k.fake.counts().lookups == 0 {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    })
+    .await;
+    let (_, route) = k.e.daemon.cli(&["space", "successors", &name], None).await;
+    assert_eq!(route["reply"]["result"]["current"], broker, "{route}");
+    if seen.is_err() {
+        let inbox = k.unknown().await;
+        let detail = completed(
+            k.e.daemon
+                .call::<ops::RequestGet>(&RequestRef { space, request })
+                .await,
+        );
+        panic!(
+            "the executor did not look up the existing key. State {:?}, open calls {}, gap and permission {:?}",
+            detail.status.state,
+            inbox.effects.len(),
+            inbox
+                .effects
+                .iter()
+                .map(|e| (e.evidence_gap, e.may_reconcile, e.call_started))
+                .collect::<Vec<_>>()
+        );
+    }
+    assert_eq!(k.fake.counts().requests, 1);
+    let status = rtk_proto::ResultStatus::Completed;
+    let result = k.result(request, status.clone(), br#"{"outcome":1}"#).await;
+    k.e.daemon.restart().await;
+    assert_eq!(k.result(request, status, br#"{"outcome":1}"#).await, result);
+    let counts = k.fake.counts();
+    assert!(counts.lookups > 0);
+    assert_eq!((counts.requests, counts.performed), (1, 1));
+    let calls = k.fake.requests();
+    let original = effect_key(&calls);
+    assert!(
+        calls[1..].iter().all(|call| matches!(call,
+        rtk_testkit::ExternalRequest::Lookup(key) if key == original)),
+        "{calls:?}"
+    );
+}
+
 /// PB4 is after the outcome acknowledgement but before the result is queued.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_e2_effect_interrupted_after_its_outcome_only_needs_the_result() {
@@ -3686,12 +4210,8 @@ async fn broker_swaps_live_and_keeps_only_a_healthy_candidate() {
     );
 }
 
-#[path = "../../rtk-broker/tests/common/mod.rs"]
-mod common;
 #[path = "support/org_daemons.rs"]
 mod org_daemons;
-#[path = "support/provisioned.rs"]
-mod provisioned;
 #[path = "support/second_device.rs"]
 mod second_device;
 #[path = "support/whole_journey.rs"]

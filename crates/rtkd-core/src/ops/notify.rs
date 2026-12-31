@@ -281,8 +281,7 @@ pub(crate) mod enabled {
             .into_iter()
             .find(|record| record.owner == runtime.principal() && record.view.registration == id)
             .ok_or_else(|| Error::refused(Outcome::NotFound, "notify registration"))?;
-        let client = runtime.sequencer().await?;
-        let removed = is_removed(&client, &record).await?;
+        let removed = is_removed(&runtime, &record).await?;
         Ok((record.view, removed))
     }
 
@@ -304,12 +303,13 @@ pub(crate) mod enabled {
         Ok(status.removed)
     }
 
-    async fn is_removed(client: &rtk_sdk::BrokerClient, record: &Record) -> Result<bool> {
+    async fn is_removed(runtime: &EndpointRuntime, record: &Record) -> Result<bool> {
         if record.removed {
             return Ok(true);
         }
         for destination in &record.view.destinations {
-            if removed_in_space(client, destination.space, record.view.registration).await? {
+            let client = runtime.sequencer_for(destination.space).await?;
+            if removed_in_space(&client, destination.space, record.view.registration).await? {
                 return Ok(true);
             }
         }
@@ -443,9 +443,9 @@ pub(crate) mod enabled {
     ) -> Result<Option<rtk_broker::wire::NotifyRemoved>> {
         let record = &records[index];
         let id = record.view.registration;
-        let client = runtime.sequencer().await?;
         let mut committed = None;
         for destination in &record.view.destinations {
+            let client = runtime.sequencer_for(destination.space).await?;
             let space_store = store(context, destination.space)?;
             let registration = match Registration::open(space_store.clone(), id).await {
                 Ok(registration) => registration,
@@ -483,6 +483,26 @@ pub(crate) mod enabled {
             if record.removed {
                 continue;
             }
+            let info = endpoint
+                .space_info(destination.space)
+                .await
+                .map_err(domain)?;
+            let ended = endpoint
+                .send(rtk_sdk::Compose::new(
+                    destination.space,
+                    info.main_thread,
+                    rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
+                        name: rtk_sdk::NOTIFY_CONTROL.into(),
+                        body: rtk_codec::to_vec(&id)
+                            .map_err(|_| Error::malformed("notify removal"))?,
+                    }),
+                ))
+                .await
+                .map_err(domain)?;
+            client
+                .wait_accepted(ended, std::time::Duration::from_secs(30))
+                .await
+                .map_err(domain)?;
             if still_declared(
                 records,
                 &registration,
@@ -572,7 +592,6 @@ pub(crate) mod enabled {
         let mut bytes = [0u8; 16];
         rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut bytes);
         let id = RegistrationId::from_bytes(bytes);
-        let client = runtime.sequencer().await?;
         let identity = endpoint.identity().await.map_err(domain)?;
         let mut configs = Vec::new();
         for destination in &input.destinations {
@@ -638,7 +657,7 @@ pub(crate) mod enabled {
         });
         let index = records.len() - 1;
         save(context, &records).await?;
-        if let Err(error) = tell(context, endpoint, &client, owner, configs).await {
+        if let Err(error) = tell(context, endpoint, runtime, owner, configs).await {
             // Undone where it can be. Where not, it stays on the list and `remove` ends it.
             let undone = withdraw(context, endpoint, runtime, &mut records, index).await;
             rtk_env::log::note!(
@@ -663,12 +682,13 @@ pub(crate) mod enabled {
     async fn tell(
         context: &DispatchContext,
         endpoint: &rtk_sdk::Endpoint,
-        client: &rtk_sdk::BrokerClient,
+        runtime: &EndpointRuntime,
         owner: PrincipalId,
         configs: Vec<Config>,
     ) -> Result<()> {
         for config in configs {
             let (space, id) = (config.space, config.id);
+            let client = runtime.sequencer_for(space).await?;
             let info = endpoint.space_info(space).await.map_err(domain)?;
             let registration = Registration::create(
                 config,
@@ -683,7 +703,7 @@ pub(crate) mod enabled {
                 },
                 &milestones()?,
                 store(context, space)?,
-                &rtk_bridges::registration::NotifyJournal::new(endpoint, client, space, id),
+                &rtk_bridges::registration::NotifyJournal::new(endpoint, &client, space, id),
                 rtk_env::SystemClock.now(),
             )
             .await
@@ -716,8 +736,7 @@ pub(crate) mod enabled {
             }) {
                 continue;
             }
-            let client = runtime.sequencer().await?;
-            if !is_removed(&client, &record).await? {
+            if !is_removed(runtime, &record).await? {
                 items.push(record.view);
             }
         }

@@ -344,7 +344,10 @@ impl EffectRunner {
             .run({
                 let log = log.clone();
                 move |ctx| {
-                    Ok(holds_reconcile(ctx, space)?
+                    // The ordinary adapter may continue an unanswered call.
+                    // A retired space grants only check_original's read.
+                    Ok(!crate::succession::retired(ctx.tx, space)?
+                        && holds_reconcile(ctx, space)?
                         && (log.extension.is_some()
                             || matches!(
                                 local_standing(ctx, &log, false)?,
@@ -410,7 +413,12 @@ impl EffectRunner {
                 .run({
                     let log = log.clone();
                     move |ctx| {
-                        Ok(needs_person(ctx, space, request, Some(attempt))?
+                        let review = if log.extension.is_some() {
+                            lookup_needs_person(ctx, space, request, attempt)?
+                        } else {
+                            needs_person(ctx, space, request, Some(attempt))?
+                        };
+                        Ok(review
                             || !matches!(
                                 local_standing(ctx, &log, false)?,
                                 Standing::Unknown { gap: false }
@@ -544,7 +552,8 @@ impl EffectRunner {
     ) -> Result<Option<EffectPermit>> {
         let held = self.request_record(space, request).await?;
         let me = self.endpoint.device();
-        if self.endpoint.broker_regressed()
+        if self.endpoint.retired_destination(space).await?.is_some()
+            || self.endpoint.broker_regressed()
             || held.history_only
             || held.result.is_some()
             || held
@@ -577,7 +586,7 @@ impl EffectRunner {
                     || if marked {
                         !may_confirm_lookup(ctx, space, request, attempt)?
                     } else {
-                        needs_person(ctx, space, request, Some(attempt))?
+                        lookup_needs_person(ctx, space, request, attempt)?
                             && recovered_decision(ctx, space, request, attempt)?.is_none()
                     }
                 {
@@ -705,7 +714,7 @@ impl EffectRunner {
             return Ok(None);
         }
         if log.record.as_ref() != Some(&record) || log.extension.is_none() {
-            let known = self.attempt_copies(log.effect, true).await?;
+            let known = self.attempt_copies(log.effect, request, true).await?;
             self.endpoint
                 .run(move |ctx| {
                     inherit_attempt_history(ctx, &mut log, &known)?;
@@ -748,7 +757,11 @@ impl EffectRunner {
     ) -> Result<()> {
         let _guard = self.lock(space, request).await;
         let held = self.request_record(space, request).await?;
-        if self.endpoint.broker_regressed() || held.result.is_some() || held.history_only {
+        if self.endpoint.retired_destination(space).await?.is_some()
+            || self.endpoint.broker_regressed()
+            || held.result.is_some()
+            || held.history_only
+        {
             return Ok(());
         }
         let live = held
@@ -1003,7 +1016,8 @@ fn confirmed_answer(ctx: &Ctx<'_>, log: &AttemptLog) -> Result<bool> {
 }
 
 fn pending_result(ctx: &Ctx<'_>, log: &AttemptLog) -> Result<bool> {
-    if !log.record_acked
+    if crate::succession::retired(ctx.tx, log.space)?
+        || !log.record_acked
         || log.extension.is_none()
         || !crate::request::load(ctx.tx, log.space, log.request)?
             .is_some_and(|held| held.result.is_none() && !held.history_only)
@@ -1064,6 +1078,23 @@ pub(super) fn extension_status(ctx: &Ctx<'_>, log: &AttemptLog) -> Result<Option
     })
 }
 
+// A lookup requires the authenticated replay for this request. An
+// unrelated space waiting for home cannot supply it or veto it. This
+// applies only to looking up an existing key, never to sending a call.
+fn lookup_held(ctx: &Ctx<'_>, space: SpaceId) -> Result<bool> {
+    Ok(crate::rejoin::resync_held(ctx.tx, space)?
+        && !crate::succession::following_intact(ctx, space)?)
+}
+
+fn lookup_needs_person(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    request: RequestId,
+    attempt: AttemptId,
+) -> Result<bool> {
+    Ok(lookup_held(ctx, space)? || inconclusive_replay(ctx, space, request, attempt)?)
+}
+
 /// An unfinished attempt or a PB4 success can be confirmed by lookup.
 /// A different decision still needs a person (§19 step 4, §20.1).
 fn may_confirm_lookup(
@@ -1074,7 +1105,7 @@ fn may_confirm_lookup(
 ) -> Result<bool> {
     if !crate::evidence::complete(ctx, space)?
         || !crate::evidence::holds(ctx, space, attempt)?
-        || crate::rejoin::resync_held(ctx.tx, space)?
+        || lookup_held(ctx, space)?
         || missing_attempt(
             ctx,
             space,
@@ -1096,7 +1127,7 @@ fn recovered_decision(
     request: RequestId,
     attempt: AttemptId,
 ) -> Result<Option<Resolution>> {
-    if crate::rejoin::resync_held(ctx.tx, space)? || !crate::evidence::holds(ctx, space, attempt)? {
+    if lookup_held(ctx, space)? || !crate::evidence::holds(ctx, space, attempt)? {
         return Ok(None);
     }
     let Some(decision) = crate::evidence::settlement(ctx, space, attempt)? else {
@@ -1205,5 +1236,337 @@ fn recorded_response(
             details,
         }) if attempt_id == attempt.attempt_id => Ok(Some(rtk_codec::from_slice(&details)?)),
         _ => Err(Outcome::PolicyDenied.into()),
+    }
+}
+
+/// A recovery observation never authorizes a retry, closes an original
+/// claim, spends an approval or advances the evidence journal.
+const OBSERVED: &str = "fresh-original-observation";
+
+#[derive(Serialize, Deserialize)]
+struct Observation {
+    digest: [u8; 32],
+    record: Signed<ReconciliationRecord>,
+    receipt: Option<Signed<rtk_proto::ReconciliationCommit>>,
+}
+
+impl EffectRunner {
+    /// Resolve the catalog entry locally. Nothing in an operator handover
+    /// specifies the service, arguments, original key or lookup URL.
+    pub async fn original_operation(&self, space: SpaceId, request: RequestId) -> Result<String> {
+        Ok(self.request_record(space, request).await?.op)
+    }
+
+    /// PRD §§10.3, 18.4. A read by the original key only. A missing
+    /// receipt (including expiry of the provider's record) proves nothing.
+    pub async fn check_original(
+        &self,
+        space: SpaceId,
+        request: RequestId,
+        work: Signed<rtk_broker::succession::fresh::Work>,
+        contract: Option<(&str, &str, DurationMs)>,
+        lookup: impl AsyncFnOnce(&EffectPermit) -> Option<Shown>,
+    ) -> Result<()> {
+        let _guard = self.lock(space, request).await;
+        let (plan, certificate) = self.endpoint.appointed_space(space).await?;
+        let proposal = &certificate.offer.statement.proposal;
+        let proof = work.verify(&proposal.successor)?;
+        if proof.appointment != plan.statement.anchor.hash || proof.head != proposal.evidence {
+            return Err(Outcome::Fenced.into());
+        }
+        let Some(item) = proof.attempts.iter().rev().find(|a| a.request == request) else {
+            return Err(SdkError::OriginalUnknown(
+                "The signed work report lacks this attempt. Ask the appointed operator for the original journal entry.",
+            ));
+        };
+        // No point-in-time evidence head has placed an E3 attempt before
+        // this anchor. Its original evidence survives, its status is unknown.
+        if item.class != EffectClass::E2 {
+            return Err(SdkError::OriginalUnknown(
+                "The journal cannot place this E3 action before the checkpoint. Ask the original executor for evidence.",
+            ));
+        }
+        if item.executor != self.endpoint.device() {
+            return Err(SdkError::OriginalUnknown(
+                "Ask the device that ran this request to check its original receipt.",
+            ));
+        }
+        let Some(log) = self.held_log(space, request).await? else {
+            return Err(SdkError::OriginalUnknown(
+                "Ask the original executor to restore its local request journal.",
+            ));
+        };
+        let Some(record) = &log.record else {
+            return Err(SdkError::OriginalUnknown(
+                "Ask the original executor for its signed attempt.",
+            ));
+        };
+        if !log.record_acked || log.evidence_gap {
+            return Err(SdkError::OriginalUnknown(
+                "This device lacks a complete journal acknowledgment. Ask the operator to recover the original evidence journal.",
+            ));
+        }
+        if log.effect != item.effect
+            || !item
+                .matches(record)
+                .map_err(|_| SdkError::Outcome(Outcome::HeaderMismatch))?
+            || !log.attempts.iter().all(|attempt| {
+                proof.attempts.iter().any(|other| {
+                    other.request == request
+                        && other.effect == log.effect
+                        && other.attempt == *attempt
+                })
+            })
+        {
+            return Err(SdkError::OriginalUnknown(
+                "The signed attempts disagree. Ask the operator and executor to compare their records.",
+            ));
+        }
+        let (attempt, digest, effect, revision) =
+            (item.attempt, item.digest, item.effect, log.revision);
+        let key = crate::evidence::outcome_key(space, attempt);
+        let check = key.clone();
+        let signed = record.clone();
+        let inspection = certificate.offer.statement;
+        let destination = plan.destination;
+        let (allowed, observed) = self
+            .endpoint
+            .run(move |ctx| {
+                verify_stored_attempt(ctx, &signed)?;
+                let saved = ctx.tx.get::<Observation>(OBSERVED, &check)?;
+                let observed = saved.as_ref().is_some_and(|o| o.digest == digest);
+                let committed = observed && saved.is_some_and(|o| o.receipt.is_some());
+                // The original inspection pins the old work. Its device
+                // counter predates every send in the new conversation.
+                // After activation use the live destination comparison
+                // while retaining the old attempt and both sets of rights.
+                if crate::succession::retired(ctx.tx, space)? {
+                    crate::succession::require_ready(ctx, destination)?;
+                    if !space::load(ctx.tx, destination)?.is_operational()
+                        || !holds_reconcile(ctx, destination)?
+                        || crate::rejoin::restore_unresolved(ctx.tx, destination)?
+                    {
+                        return Err(SdkError::OriginalUnknown(
+                            "Ask the administrator of the new space to check the executor’s current membership and reconciliation rights.",
+                        ));
+                    }
+                } else {
+                    crate::succession::ballot_ready(ctx, &inspection)?;
+                }
+                let allowed = holds_reconcile(ctx, space)?
+                    && !crate::rejoin::restore_unresolved(ctx.tx, space)?
+                    && (committed || !contradicts(ctx, space, request, attempt, None)?);
+                Ok((allowed, observed))
+            })
+            .await?;
+        if !allowed {
+            return Err(SdkError::OriginalUnknown(
+                "Ask the original administrator to check reconciliation rights and the executor to compare its saved decisions with the journal.",
+            ));
+        }
+        if item.resolution.is_some() || item.recorded.is_some_and(|r| r != OutcomeStatus::Unknown) {
+            return Err(SdkError::OriginalUnknown(
+                "The journal already records a decision. Ask the reconciler for that receipt.",
+            ));
+        }
+        if observed {
+            return Ok(());
+        }
+        let Some((name, prefix, retention)) = contract else {
+            return Err(SdkError::OriginalUnknown(
+                "Ask the operator for the original extension with its signed outcome lookup and retention period.",
+            ));
+        };
+        let Some(original) = log.extension.as_ref() else {
+            return Err(SdkError::OriginalUnknown(
+                "This device has no saved lookup contract. Ask the original executor for proof of the outcome.",
+            ));
+        };
+        let held = self.request_record(space, request).await?;
+        if held.op != name
+            || held.history_only
+            || held.result.is_some()
+            || original.shown.is_some()
+            || log.call_started != Some(attempt)
+            || log.not_sent == Some(attempt)
+        {
+            return Err(SdkError::OriginalUnknown(
+                "This request is no longer open for lookup here. Ask the original executor for its latest result.",
+            ));
+        }
+        let configured = ExtensionLookup::new(prefix, retention, original.destination);
+        if configured.target() != original.target() {
+            return Err(SdkError::OriginalUnknown(
+                "The lookup contract changed. Ask the operator to restore the original extension and destination.",
+            ));
+        }
+        let Some(permit) = self.permit_by_key(&log, attempt).await? else {
+            return Err(SdkError::OriginalUnknown(
+                "The original request key is unavailable. Ask the outside service for a receipt.",
+            ));
+        };
+        let effect_key = self.effect_key(space, request).await?;
+        let args = self.args(space, request).await?;
+        if permit.ext_key != ExtKey(rtk_crypto::ext_key(&effect_key, &item.effect, item.epoch))
+            || record.statement.args_commitment.0
+                != rtk_crypto::args_commitment(
+                    &effect_key,
+                    &held.op,
+                    args.as_slice(),
+                    &configured.target(),
+                    &item.effect,
+                )?
+        {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        let Some(shown) = lookup(&permit).await else {
+            return Err(SdkError::OriginalUnknown(
+                "The outside service did not confirm completion. Ask it for the receipt for the original key.",
+            ));
+        };
+        if shown.resolution != Resolution::ConfirmedDone || shown.response.is_none() {
+            return Err(SdkError::OriginalUnknown(
+                "The outside service supplied no positive receipt. Ask it to check the original key.",
+            ));
+        }
+        // Save only the positive observation against the old attempt. A
+        // lost reply can repeat a read but cannot repeat the action.
+        if self.endpoint.appointed_space(space).await?.0 != plan {
+            return Err(Outcome::Fenced.into());
+        }
+        self.endpoint
+            .run_changed(move |ctx| {
+                if read_log(ctx, &log_key(space, request))?.is_none_or(|l| l.revision != revision)
+                    || !holds_reconcile(ctx, space)?
+                    || contradicts(ctx, space, request, attempt, None)?
+                {
+                    return Err(SdkError::OriginalUnknown("The local record changed during lookup. Ask the executor to compare its latest evidence before checking again."));
+                }
+                let record = Signed::sign(
+                    ReconciliationRecord {
+                        attempt_id: attempt,
+                        effect_id: effect,
+                        request_id: request,
+                        resolution: Resolution::ConfirmedDone,
+                        reconciler: ctx.inner.device,
+                        time: ctx.now,
+                        next_attempt_epoch: None,
+                        ceremony: None,
+                    },
+                    ctx.inner.keys().signing(),
+                )?;
+                let mut log = log;
+                log.response = shown.response;
+                persist_log(ctx, &mut log)?;
+                ctx.tx.put(
+                    OBSERVED,
+                    &key,
+                    &Observation {
+                        digest,
+                        record,
+                        receipt: None,
+                    },
+                )?;
+                ctx.next_generation()?;
+                Ok(())
+            })
+            .await
+    }
+
+    /// Finish a positive observation once. Use exactly the original signed
+    /// decision after a crash, including when only the reply was lost.
+    pub async fn settle_original(
+        &self,
+        client: &crate::BrokerClient,
+        space: SpaceId,
+        request: RequestId,
+    ) -> Result<Signed<rtk_proto::ReconciliationCommit>> {
+        let _guard = self.lock(space, request).await;
+        let (plan, cert) = self.endpoint.appointed_space(space).await?;
+        if self.endpoint.retired_destination(space).await? != Some(plan.destination)
+            || client.successor_space != Some(plan.destination)
+        {
+            return Err(Outcome::Fenced.into());
+        }
+        let (key, observed) = self
+            .endpoint
+            .run(move |ctx| {
+                let log = read_log(ctx, &log_key(space, request))?.ok_or(Outcome::NotFound)?;
+                let attempt = log.call_started.ok_or(Outcome::Fenced)?;
+                let key = crate::evidence::outcome_key(space, attempt);
+                let saved: Observation = ctx.tx.get(OBSERVED, &key)?.ok_or(Outcome::NotFound)?;
+                if !holds_reconcile(ctx, space)?
+                    || log.evidence_gap
+                    || saved.record.statement.effect_id != log.effect
+                    || saved.record.statement.request_id != request
+                    || saved.record.statement.reconciler != ctx.inner.device
+                    || saved.receipt.is_none() && contradicts(ctx, space, request, attempt, None)?
+                {
+                    return Err(Outcome::PolicyDenied.into());
+                }
+                Ok((key, saved))
+            })
+            .await?;
+        if let Some(receipt) = observed.receipt {
+            return Ok(receipt);
+        }
+        let event = EvidenceEvent::Reconciliation(observed.record.clone()).dedup_key()?;
+        let reply = client
+            .domain_request(
+                rtk_proto::caps::SIGNATURE_BINDING
+                    .parse()
+                    .map_err(|_| SdkError::Outcome(Outcome::Malformed))?,
+                rtk_broker::succession::fresh::SETTLE.into(),
+                rtk_broker::succession::fresh::Settlement {
+                    source: space,
+                    destination: plan.destination,
+                    agreement: plan
+                        .agreement_id()
+                        .map_err(|_| SdkError::Outcome(Outcome::Fenced))?,
+                    attempt_digest: observed.digest,
+                    record: observed.record.clone(),
+                },
+            )
+            .await?;
+        let receipt: Signed<rtk_proto::ReconciliationCommit> = rtk_codec::from_slice(&reply.body)?;
+        let proof = receipt.verify(&cert.offer.statement.proposal.successor)?;
+        if proof.space != space || proof.event != event {
+            return Err(Outcome::Fenced.into());
+        }
+        self.endpoint
+            .run_changed(move |ctx| {
+                let mut saved: Observation = ctx.tx.get(OBSERVED, &key)?.ok_or(Outcome::Fenced)?;
+                if saved.record != observed.record {
+                    return Err(Outcome::CasConflict.into());
+                }
+                if let Some(old) = saved.receipt {
+                    return Ok(old);
+                }
+                apply_reconciliation(ctx, space, &saved.record)?;
+                let mut log = read_log(ctx, &log_key(space, request))?.ok_or(Outcome::NotFound)?;
+                log.resolutions.push(saved.record.clone());
+                log.extension.as_mut().ok_or(Outcome::Fenced)?.shown =
+                    Some(Resolution::ConfirmedDone);
+                persist_log(ctx, &mut log)?;
+                let mut held = crate::request::require(ctx.tx, space, request)?;
+                held.claim = None;
+                crate::request::store(ctx.tx, &held)?;
+                let mut lifecycle = crate::request_lifecycle::ensure(ctx.tx, &held)?;
+                if lifecycle.state() == rtk_delivery::RequestState::Submitted {
+                    lifecycle.apply(
+                        rtk_delivery::LifecycleEvent::OperationalClose {
+                            reason: rtk_delivery::CloseReason::Completed,
+                            at: lifecycle.observed_at().max(saved.record.statement.time),
+                        },
+                        Ok(()),
+                    )?;
+                    crate::request_lifecycle::store(ctx, space, &lifecycle)?;
+                }
+                saved.receipt = Some(receipt.clone());
+                ctx.tx.put(OBSERVED, &key, &saved)?;
+                ctx.next_generation()?;
+                Ok(receipt)
+            })
+            .await
     }
 }

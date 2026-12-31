@@ -1,6 +1,30 @@
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Whether this process is somebody else's program that carries the endpoint as a library.
+static EMBEDDED: AtomicBool = AtomicBool::new(false);
+
+/// Say that this process is not `rtkd` (PRD §17.5, "Library"). Its own executable then never
+/// stands in for `rtkd`: it is neither started with `rtkd`'s arguments nor installed as a service.
+pub fn embed() {
+    EMBEDDED.store(true, Ordering::Relaxed);
+}
+
+/// The executable that serves the daemon's process roles: the one that is running. A host program
+/// of the library has none, so what needs a separate process is refused in it.
+pub(crate) fn program() -> Result<PathBuf> {
+    if EMBEDDED.load(Ordering::Relaxed) {
+        return Err(Error::Explained {
+            outcome: rtk_types::Outcome::CapabilityAbsent,
+            reason: "this program carries Ratatoskr as a library and has no process for that: ask a running daemon"
+                .into(),
+        });
+    }
+    Ok(std::env::current_exe()?)
+}
 
 /// SHA-256 of a file as large as an executable, read in pieces.
 pub(crate) fn file_digest(mut file: std::fs::File) -> Result<[u8; 32]> {
@@ -154,6 +178,13 @@ pub fn prepare_service() -> Result<()> {
     };
     setrlimit(Resource::RLIMIT_CORE, 0, 0).map_err(|_| Error::absent("core dump suppression"))?;
     prctl::set_dumpable(false).map_err(|_| Error::absent("process inspection suppression"))
+}
+
+/// The same on FreeBSD, where one setting keeps from both (`procctl(2)`, `PROC_TRACE_CTL`).
+#[cfg(target_os = "freebsd")]
+pub fn prepare_service() -> Result<()> {
+    rustix::process::set_dumpable_behavior(None, rustix::process::DumpableBehavior::NotDumpable)
+        .map_err(|_| Error::absent("process inspection suppression"))
 }
 
 /// Called only in a fresh binary entry, before a runtime or key loading. Both role and sandbox

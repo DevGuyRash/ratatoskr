@@ -326,6 +326,7 @@ pub(super) fn run(
         )?;
         let disclosure = Signed::sign(
             DisclosureIntent {
+                webhook: None,
                 ledger_id: ledger,
                 attempt_id: attempt,
                 space: space(),

@@ -157,6 +157,9 @@ impl Identities {
             linked_at: now,
         };
         let output = link.clone();
+        let proof = confirmation
+            .ok_or(Error(Outcome::CeremonyRequired))?
+            .clone();
         self.store
             .transaction(move |tx| {
                 let k = key("link-code", &id)?;
@@ -166,6 +169,13 @@ impl Identities {
                 }
                 challenge.used = true;
                 put(tx, &k, &challenge)?;
+                // Keep the signed, separated decision with the current link. A second
+                // ceremony, even for the same device, has a different proposal ID.
+                put(
+                    tx,
+                    &key("account-proof", &link.account)?,
+                    &(challenge.proposal, proof),
+                )?;
                 put(tx, &key("account", &link.account)?, &link)
             })
             .await?;
@@ -525,35 +535,10 @@ pub async fn start_bridged(
 ) -> Result<(rtk_types::SpaceId, Signed<rtk_sdk::Invitation>)> {
     let identity = endpoint.identity().await.map_err(mapped)?;
     let kind = account.pair_kind(&identity.certificate.statement, linked, counterpart)?;
-    let space = match left_empty(endpoint, &kind).await? {
-        Some(space) => space,
-        None => {
-            let made = endpoint.create_space(template, kind).await;
-            made.map_err(mapped)?
-        }
-    };
-    let invitation = endpoint
-        .invite_before_publishing(space, counterpart)
+    endpoint
+        .begin_bridged_pair(template, kind)
         .await
-        .map_err(mapped)?;
-    Ok((space, invitation))
-}
-/// The pair space of `kind` that this endpoint is alone in.
-async fn left_empty(
-    endpoint: &rtk_sdk::Endpoint,
-    kind: &rtk_sdk::SpaceKind,
-) -> Result<Option<rtk_types::SpaceId>> {
-    use rtk_sdk::SpaceState::{Active, PendingPublication};
-    for space in endpoint.spaces().await.map_err(mapped)? {
-        let info = endpoint.space_info(space).await.map_err(mapped)?;
-        if info.kind == *kind
-            && matches!(info.state, Active | PendingPublication)
-            && info.devices.len() == 1
-        {
-            return Ok(Some(space));
-        }
-    }
-    Ok(None)
+        .map_err(mapped)
 }
 /// Approval buttons are navigation only; a platform account cannot answer a decision.
 pub fn approve_on_platform() -> Result<()> {

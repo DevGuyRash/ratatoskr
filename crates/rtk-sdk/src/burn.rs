@@ -70,6 +70,7 @@ pub(crate) fn derived(
     if let Some(body) = body {
         crate::effect::replay::burned(tx, &body.payload);
     }
+    crate::consent_ask::forget(tx, message)?;
     crate::attachment::clear_cache(tx, message)?;
     crate::search::remove(tx, message)?;
     crate::archive::burn(tx, message)?;
@@ -163,50 +164,7 @@ pub(crate) fn derived(
         tx.delete(kind::REPLIED_TO, &reply_key(target, message))?;
     }
     tx.delete(kind::REDACTION, &key)?;
-    tx.delete(crate::attachment::ERASED, &key)?;
     Ok(())
-}
-
-/// Before timed bodies were excluded from reporting, a denied message could leave
-/// its whole opening outside the attachment expiry index. Remove those copies once
-/// on upgrade, preserving the openings that moderators can actually verify (§9.4).
-pub(crate) fn discard_timed_evidence(tx: &Tx<'_>) -> Result<()> {
-    const DONE: &[u8] = b"timed-evidence-removed";
-    if tx.exists(kind::SINGLETON, DONE)? {
-        return Ok(());
-    }
-    let mut after = None;
-    loop {
-        let page = tx.scan_after::<Option<MessageRef>>(
-            crate::reporting::EVIDENCE,
-            &[],
-            after.as_deref(),
-            64,
-        )?;
-        if page.is_empty() {
-            break;
-        }
-        for (key, target) in page {
-            if let Some(bytes) = tx.get_secret(crate::reporting::EVIDENCE, &key)?
-                && crate::store::stored_body(&bytes)?.has_timed_attachments()
-            {
-                tx.delete(crate::reporting::EVIDENCE, &key)?;
-                if let Some(mut held) = tx.get::<MessageRecord>(kind::MESSAGE, &key)? {
-                    if let Some(target) =
-                        target.filter(|target| target.space == held.reference().space)
-                    {
-                        tx.delete(kind::QUOTE, &reply_key(target, held.reference()))?;
-                    }
-                    if matches!(held.status, MessageStatus::Denied(_)) && in_the_clear(&held) {
-                        held.erase_frame();
-                        tx.put(kind::MESSAGE, &key, &held)?;
-                    }
-                }
-            }
-            after = Some(key);
-        }
-    }
-    tx.put(kind::SINGLETON, DONE, &())
 }
 
 /// Index a quoting reply by its target. A target already burned here never leaves its excerpt

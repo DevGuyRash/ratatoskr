@@ -4,7 +4,7 @@ use crate::endpoint::Ctx;
 use crate::{Endpoint, OutboxId, Result, SdkError};
 use rtk_crypto::{HpkeEnvelope, KeyClass, StatementClass, X25519Public, X25519Secret};
 use rtk_proto::{ControlPayload, Payload, Signed, Statement};
-use rtk_types::{DeviceId, DurationMs, Generation, Outcome, PrincipalId, SpaceId, Timestamp};
+use rtk_types::{DeviceId, Generation, Outcome, PrincipalId, SpaceId, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use zeroize::Zeroizing;
@@ -598,20 +598,16 @@ pub(crate) fn open_join_request_ctx(
         || data.device != request.device
         || data.note.len() > 4096
         || data.expires <= ctx.now
-        || data.expires > ctx.now.saturating_add(DurationMs::from_days(14))
+        || data.expires > request_expiry(ctx)?
     {
         return Err(Outcome::NotAdmitted.into());
     }
     Ok(data)
 }
 
-/// When a request made now lapses: after this device's airlock window, and after the 14 days that an
-/// approver takes at the most.
+/// The local window sets both the requested lifetime and the longest one we accept.
 pub(crate) fn request_expiry(ctx: &Ctx<'_>) -> Result<Timestamp> {
-    let window = ctx.operational()?.airlock_window;
-    Ok(ctx
-        .now
-        .saturating_add(window.min(DurationMs::from_days(14))))
+    Ok(ctx.now.saturating_add(ctx.operational()?.airlock_window))
 }
 
 pub(crate) fn seal_join_request_ctx(

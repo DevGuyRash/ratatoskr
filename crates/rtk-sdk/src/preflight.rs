@@ -100,6 +100,14 @@ impl Endpoint {
                 return Err(Outcome::NotVisible.into());
             }
             let info = crate::space::info(ctx, space)?;
+            if record
+                .policy
+                .policy
+                .disabled_link_levels
+                .contains(&input.level)
+            {
+                return Err(Outcome::PolicyDenied.into());
+            }
             input.target_confidentiality = info.confidentiality;
             input.target_host_confidential =
                 info.label == rtk_types::ConfidentialityLabel::HostConfidential;
@@ -215,7 +223,7 @@ impl Endpoint {
         mut compose: crate::Compose,
         copies: Vec<(MessageRef, usize)>,
         max_bytes: u64,
-        deadlines: Vec<rtk_types::Timestamp>,
+        mut deadlines: Vec<rtk_types::Timestamp>,
         key: rtk_types::RequestId,
         intent: [u8; 32],
     ) -> Result<Option<(SendPreview, EndpointPreview)>> {
@@ -224,8 +232,10 @@ impl Endpoint {
                 return Ok(None);
             }
             for (source, index) in copies {
-                crate::attachment::copy_source(ctx, source, index, compose.space, max_bytes)?
-                    .map_err(SdkError::Outcome)?;
+                let copy =
+                    crate::attachment::copy_source(ctx, source, index, compose.space, max_bytes)?
+                        .map_err(SdkError::Outcome)?;
+                deadlines.extend(copy.expires_at);
                 compose.derived_from.insert(source);
             }
             preview_in(ctx, compose, deadlines).map(Some)
@@ -295,6 +305,9 @@ fn send_in(
     mut compose: crate::Compose,
     attachment_deadlines: Vec<rtk_types::Timestamp>,
 ) -> Result<(SendPreview, Delivery, rtk_wake::WakeRequest)> {
+    if compose.attachments.len().max(attachment_deadlines.len()) > rtk_proto::MAX_ATTACHMENTS {
+        return Err(Outcome::Malformed.into());
+    }
     let space = compose.space;
     let to = compose.thread;
     let record = crate::space::load(ctx.tx, space)?;
@@ -328,10 +341,7 @@ fn send_in(
     .collect();
     let membership_grew = record.membership_generation > record.acknowledged_generation;
     let human = ctx.identity()?.credential.statement.kind == rtk_proto::PrincipalKind::Human;
-    if !human
-        && (!crate::egress::agent_allows(ctx, &record)?
-            || membership_grew && !crate::space::agent_policy_validates(ctx, &record)?)
-    {
+    if !crate::egress::posture_allows(ctx, &record, Some(to))? {
         return Err(Outcome::PolicyDenied.into());
     }
     let ceremony_required = (membership_grew && human && record.policy.policy.expansion_hold)
@@ -358,9 +368,13 @@ fn send_in(
         if crate::transparent::travels(&record, &kind)? {
             return Err(Outcome::PolicyDenied.into());
         }
-        if let Err(error) =
-            crate::attachment::check_deadline(&record, envelope.retention, at, ctx.now)
-        {
+        if let Err(error) = crate::attachment::check_deadline(
+            &record,
+            envelope.retention,
+            at,
+            ctx.now,
+            class.hide_until_floor,
+        ) {
             let outcome = rtk_types::HasOutcome::outcome(&error);
             if !conflicts.contains(&outcome) {
                 conflicts.push(outcome);
@@ -561,7 +575,10 @@ fn evaluate_in(
         .as_ref()
         .map(|value| rtk_crypto::sha256(&value.0));
     let token = if let Some(capability) = capability {
-        let token = rtk_policy::CapabilityToken::from_bytes(capability.0)?;
+        let (session, token) = crate::capability::request_token(&capability, ctx.inner.device)?;
+        if session.is_some() && session != ctx.inner.live_key().map(|key| key.verifying_key()) {
+            return Err(Outcome::PolicyDenied.into());
+        }
         Some(rtk_policy::verify_capability(
             &ctx.inner.registry,
             &token,
@@ -569,7 +586,9 @@ fn evaluate_in(
             ctx.now,
             &operation,
             &format!("space:{}", space.to_bare_string()),
-            ctx.inner.keys().signing().verifying_key().to_bytes(),
+            session
+                .unwrap_or_else(|| ctx.inner.keys().verifying_key())
+                .to_bytes(),
             &marks.revoked.iter().cloned().collect::<Vec<_>>(),
             marks
                 .revocation
@@ -583,7 +602,6 @@ fn evaluate_in(
     let grants =
         crate::authority::grants_for(ctx, &record, me, &operation, boundary, member.as_ref())?;
     let restrictions = crate::authority::restrictions_on(ctx, &record, me, boundary)?;
-    let (ledger, history) = crate::label_state::ledger(ctx.tx, space)?;
     let actual_inventory = crate::label_state::inventories(ctx, space)?;
     let thread = operation.thread.unwrap_or(record.main_thread);
     let mut recipients = std::collections::BTreeMap::new();
@@ -645,6 +663,7 @@ fn evaluate_in(
         .map_err(|_| SdkError::Outcome(Outcome::TargetUnavailable))?;
     let combinations = crate::runtime_facts::facts(
         ctx,
+        space,
         &declarations,
         &record.policy,
         &record.group.history,
@@ -739,8 +758,8 @@ fn evaluate_in(
         labels: LabelSnapshot {
             inventory: actual_inventory.plaintext.clone(),
             inputs: labels,
-            history,
-            exported_objects: ledger.exported_objects(ctx.now),
+            history: actual_inventory.history,
+            exported_objects: actual_inventory.exported,
         },
         combinations,
         bounds: observations.bounds(),

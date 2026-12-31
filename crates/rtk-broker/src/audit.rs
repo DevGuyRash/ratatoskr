@@ -32,24 +32,56 @@ impl Stream {
 #[derive(Clone)]
 pub struct AuditStore {
     db: EndpointStore,
+    pub(crate) past: std::sync::Arc<Vec<Tenure>>,
+}
+
+/// Immutable audit prefixes pinned by the sequenced transfer, one per former writer.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Tenure {
+    /// Last message position under this key in the appointed space.
+    pub through: rtk_types::Seq,
+    /// The authority journal may already contain a burn whose public
+    /// notice has not been assigned a message position yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authority: Option<JournalHead>,
+    pub key: rtk_crypto::VerifyingKey,
+    pub heads: Vec<JournalHead>,
 }
 fn sql(error: impl std::fmt::Display) -> StoreError {
     StoreError::Backend(error.to_string())
 }
-fn verified_head(
-    bytes: &[u8],
-    scope: Scope,
-    broker: &rtk_crypto::VerifyingKey,
-) -> Result<JournalHead, StoreError> {
-    let signed: Signed<AuditHead> = rtk_codec::from_slice(bytes).map_err(sql)?;
-    let claimed = signed.verify(broker).map_err(sql)?;
-    if claimed.broker != rtk_proto::BrokerId::from_key(broker) || claimed.head.scope != scope {
-        return Err(StoreError::Refused(rtk_types::Outcome::JournalUnavailable));
-    }
-    Ok(claimed.head)
-}
-
 impl AuditStore {
+    fn signer<'a>(
+        &'a self,
+        scope: Scope,
+        position: u64,
+        latest: &'a rtk_crypto::VerifyingKey,
+    ) -> &'a rtk_crypto::VerifyingKey {
+        self.past
+            .iter()
+            .find(|prior| {
+                prior
+                    .heads
+                    .iter()
+                    .any(|h| h.scope == scope && position <= h.position)
+            })
+            .map_or(latest, |prior| &prior.key)
+    }
+    fn verified_head(
+        &self,
+        bytes: &[u8],
+        scope: Scope,
+        broker: &rtk_crypto::VerifyingKey,
+    ) -> Result<JournalHead, StoreError> {
+        let signed: Signed<AuditHead> = rtk_codec::from_slice(bytes).map_err(sql)?;
+        let broker = self.signer(scope, signed.statement.head.position, broker);
+        let claimed = signed.verify(broker).map_err(sql)?;
+        if claimed.broker != rtk_proto::BrokerId::from_key(broker) || claimed.head.scope != scope {
+            return Err(StoreError::Refused(rtk_types::Outcome::JournalUnavailable));
+        }
+        Ok(claimed.head)
+    }
+
     pub fn open(path: impl AsRef<std::path::Path>) -> BrokerResult<Self> {
         let db = EndpointStore::open(path)?;
         db.with_txn(|tx| {
@@ -64,7 +96,10 @@ impl AuditStore {
             Ok(())
         })?;
         db.with_txn(|tx| { tx.execute_batch("CREATE TABLE IF NOT EXISTS audit_heads(scope BLOB PRIMARY KEY, value BLOB NOT NULL); CREATE TABLE IF NOT EXISTS audit_records(scope BLOB NOT NULL, position INTEGER NOT NULL, source BLOB UNIQUE NOT NULL, record BLOB NOT NULL, PRIMARY KEY(scope,position));").map_err(sql)?; Ok(()) })?;
-        Ok(Self { db })
+        Ok(Self {
+            db,
+            past: Default::default(),
+        })
     }
 
     fn collection_cursor(&self, scope: Scope, stream: Stream) -> BrokerResult<u64> {
@@ -106,7 +141,12 @@ impl AuditStore {
                 let record = records
                     .first()
                     .ok_or_else(|| BrokerError::refused(rtk_types::Outcome::JournalUnavailable))?;
-                if record.verify(broker)?.entry.head() != *anchor {
+                if record
+                    .verify(self.signer(anchor.scope, anchor.position, broker))?
+                    .entry
+                    .head()
+                    != *anchor
+                {
                     return Err(BrokerError::refused(rtk_types::Outcome::JournalUnavailable));
                 }
             }
@@ -164,7 +204,7 @@ impl AuditStore {
                             [&scope_bytes], |r| r.get(0),
                         ).optional().map_err(sql)?;
                         chain.insert(match prior {
-                            Some(bytes) => AuditLog::from_head(verified_head(&bytes, scope, &verifier)?),
+                            Some(bytes) => AuditLog::from_head(self.verified_head(&bytes, scope, &verifier)?),
                             None => AuditLog::new(scope),
                         })
                     }
@@ -212,7 +252,7 @@ impl AuditStore {
                 let bytes: Vec<u8> = row.get(1).map_err(sql)?;
                 heads.push(if let Some(broker) = broker {
                     let scope: Vec<u8> = row.get(0).map_err(sql)?;
-                    verified_head(&bytes, rtk_codec::from_slice(&scope).map_err(sql)?, broker)?
+                    self.verified_head(&bytes, rtk_codec::from_slice(&scope).map_err(sql)?, broker)?
                 } else {
                     rtk_codec::from_slice::<Signed<AuditHead>>(&bytes)
                         .map_err(sql)?
@@ -232,6 +272,9 @@ impl AuditStore {
         broker: &rtk_crypto::VerifyingKey,
         witnessed: &[JournalHead],
     ) -> BrokerResult<()> {
+        for prior in self.past.iter() {
+            self.verify_anchors(broker, &prior.heads)?;
+        }
         self.db.with_txn(|tx| {
             let mut query = tx
                 .prepare("SELECT scope,value FROM audit_heads ORDER BY scope")
@@ -242,7 +285,7 @@ impl AuditStore {
                 let scope_bytes: Vec<u8> = row.get(0).map_err(sql)?;
                 let scope: Scope = rtk_codec::from_slice(&scope_bytes).map_err(sql)?;
                 let bytes: Vec<u8> = row.get(1).map_err(sql)?;
-                let claimed = verified_head(&bytes, scope, broker)?;
+                let claimed = self.verified_head(&bytes, scope, broker)?;
                 let mut log = AuditLog::new(scope);
                 let anchors: Vec<_> = witnessed.iter().filter(|h| h.scope == scope).collect();
                 let mut matched = 0usize;
@@ -260,7 +303,7 @@ impl AuditStore {
                 while let Some(row) = records.next().map_err(sql)? {
                     let bytes: Vec<u8> = row.get(0).map_err(sql)?;
                     let record: Signed<AuditRecord> = rtk_codec::from_slice(&bytes).map_err(sql)?;
-                    log.apply(&record, broker)
+                    log.apply(&record, self.signer(scope,record.statement.entry.position(),broker))
                         .map_err(|e| StoreError::Refused(e.outcome()))?;
                     for anchor in &anchors {
                         if anchor.position == log.head().position {
@@ -481,29 +524,33 @@ where
 /// supplies the retained header if the ciphertext disappeared before the next collection.
 pub(crate) async fn collect<P, J>(
     shared: &std::sync::Arc<crate::context::Shared<P, J>>,
-) -> BrokerResult<()>
+) -> BrokerResult<Vec<JournalHead>>
 where
     P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Clone + 'static,
     J: rtk_store::JournalStore + Clone + 'static,
 {
     use rtk_retention::audit::{AuditKind as K, AuditSubject as S};
     // Shutdown can discard a page in preparation, but waits for a submitted commit.
-    for scope in shared.journals.authority.scopes().await? {
+    let heads = crate::witnessing::heads(shared, &shared.journals.authority).await?;
+    for head in &heads {
+        let scope = head.scope;
         shared.check_running()?;
         let audit = shared.audit.clone();
         let mut from = crate::space::run_compute(shared, move || {
             audit.collection_cursor(scope, Stream::Authority)
         })
         .await?;
-        loop {
+        // Stop at the captured head. An idle scope needs no second remote
+        // lookup, and an active one cannot keep extending the cycle.
+        while from <= head.position {
             shared.check_running()?;
             let entries = shared
                 .journals
                 .authority
-                .read_from(scope, from, 128)
+                .read_from(scope, from, (head.position - from + 1).min(128) as usize)
                 .await?;
             if entries.is_empty() {
-                break;
+                return Err(BrokerError::refused(rtk_types::Outcome::JournalUnavailable));
             }
             let mut events = Vec::with_capacity(entries.len());
             for entry in entries {
@@ -609,6 +656,18 @@ where
                         }
                         at = stamp;
                         (K::Recovery, S::Principal(principal))
+                    }
+                    rtk_proto::AuthorityEvent::SealedAuthority { space, ref record } => {
+                        // The message (or its burn proof) supplies the role event
+                        // with its actor and position. Do not count it twice.
+                        let (_, said) = crate::closure::statement(record)?;
+                        if let crate::wire::LogRecord::Message(sent) = said
+                            && sent.header.statement.claimed_state_change
+                                == Some(rtk_proto::StateChange::RoleChange)
+                        {
+                            continue;
+                        }
+                        (K::PolicyChanged, S::Space(space))
                     }
                     rtk_proto::AuthorityEvent::RoleDowngrade { space, .. } => {
                         (K::RoleChanged, S::Space(space))
@@ -791,5 +850,5 @@ where
             }
         }
     }
-    Ok(())
+    Ok(heads)
 }

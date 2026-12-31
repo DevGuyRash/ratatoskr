@@ -97,6 +97,7 @@ pub(crate) async fn require_member(
 }
 
 struct Cell {
+    #[cfg_attr(not(feature = "notify"), expect(dead_code))]
     id: rtk_secrets::CellId,
     key: SigningKey,
     attestation: Vec<u8>,
@@ -200,6 +201,7 @@ impl BoundUses {
 
     /// A direct use owns these cells until its last possible release. Their
     /// keys are never reused, even if the custodian is no longer reachable.
+    #[cfg_attr(not(feature = "notify"), expect(dead_code))]
     pub(crate) async fn finish(&self, gate: &impl UseGate) {
         let cells = std::mem::take(&mut *self.cells.lock().await);
         for cell in cells.into_values() {
@@ -210,6 +212,31 @@ impl BoundUses {
                 tracing::warn!("secret execution cell cleanup was not confirmed");
             }
         }
+    }
+
+    /// Record a policy refusal without ever giving the custodian a performable request.
+    pub(crate) async fn record_denial(
+        &self,
+        context: &DispatchContext,
+        gate: &impl UseGate,
+        record: &secret_state::Usable,
+        name: &str,
+        request_id: rtk_types::RequestId,
+        behalf: Option<rtk_types::PrincipalId>,
+    ) -> Result<()> {
+        let runtime = context.endpoint()?;
+        let handle = record.policy.handle;
+        self.hold(gate, handle, record).await?;
+        rtk_sdk::secret_driver::bound::record_denial(
+            runtime.endpoint(),
+            &crate::secret_register::Transport(gate),
+            (record.space, handle),
+            name,
+            request_id,
+            behalf,
+        )
+        .await
+        .map_err(crate::ops::domain)
     }
 
     /// The signed call for one use of the clause `name` of the secret `handle`, with the
@@ -231,12 +258,20 @@ impl BoundUses {
         let runtime = context.endpoint()?;
         let endpoint = runtime.endpoint();
         let record = usable(context, handle).await?;
-        let clause: &UseClause = record
-            .policy
-            .uses
-            .iter()
-            .find(|clause| clause.name == name)
-            .ok_or_else(|| Error::denied("credential has no such use"))?;
+        let Some(clause) = record.policy.uses.iter().find(|clause| clause.name == name) else {
+            let request = space.map(|(_, request)| request).unwrap_or_else(|| {
+                let mut id = [0; 16];
+                rand_core::RngCore::fill_bytes(&mut OsRng, &mut id);
+                rtk_types::RequestId::from_bytes(id)
+            });
+            if let Err(failure) = self
+                .record_denial(context, gate, &record, name, request, behalf)
+                .await
+            {
+                tracing::warn!(outcome = %failure.outcome(), "could not record secret use refusal");
+            }
+            return Err(Error::denied("credential has no such use"));
+        };
         secret_state::require_bound(
             runtime.enrolls_as(),
             matches!(clause.form, rtk_secrets::policy::UseForm::Bound { .. }),
@@ -251,22 +286,21 @@ impl BoundUses {
         )
         .await?;
         self.hold(gate, handle, &record).await?;
-        if let Err(error) = crate::secret_reception::carry_feed(
+        let carried = crate::secret_reception::carry_feed(
             &runtime,
             gate,
             handle,
             record.policy.carry_key.as_ref().map(|_| record.gift),
         )
-        .await
+        .await;
+        #[cfg(any(feature = "notify", all(any(unix, windows), feature = "egress-proxy")))]
+        if let Err(error) = &carried
+            && error.outcome() == Outcome::PolicyInputStale
+            && let Some(peer) = context.custodian.as_ref()
         {
-            #[cfg(any(feature = "notify", all(target_os = "linux", feature = "egress-proxy")))]
-            if error.outcome() == Outcome::PolicyInputStale
-                && let Some(peer) = context.custodian.as_ref()
-            {
-                return Err(peer.refusal(Outcome::PolicyInputStale));
-            }
-            return Err(error);
+            return Err(peer.refusal(Outcome::PolicyInputStale));
         }
+        carried?;
         // Once: the lock it takes may be held while something waits for the broker.
         if !record.facts.held_before {
             secret_state::note_held(&context.state_dir, handle, record.policy.generation).await?;

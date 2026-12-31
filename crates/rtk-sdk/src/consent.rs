@@ -54,12 +54,9 @@ pub(crate) fn check_notify(
         return Err(SdkError::NotifyRefused(NotifyRefused::Unreadable));
     }
     let mut world = world(ctx, record, ctx.principal()?, None)?;
+    world.notify_allowed = record.policy.policy.notify_allowed;
     let accepted = evaluate(ctx, ConsentAction::SpacePosture, &world)?.is_allow();
-    // Choosing one's own notice destination is explicit consent (§17.6).
-    // Keep label and manifest restrictions. Only agents need an operator list.
-    if ctx.identity()?.credential.statement.kind != rtk_proto::PrincipalKind::Human {
-        world.destination = Some(platform.clone());
-    }
+    world.destination = Some(platform.clone());
     if !evaluate(ctx, ConsentAction::SpacePosture, &world)?.is_allow() {
         let agent = ctx.identity()?.credential.statement.kind == rtk_proto::PrincipalKind::Agent;
         return Err(SdkError::NotifyRefused(match (accepted, agent) {
@@ -90,6 +87,7 @@ impl crate::Endpoint {
             crate::withdrawal::require_named(ctx.tx, "consent.manifest")?;
             let (mut manifest, mut policy) = crate::ops::consent_config(ctx.tx)?;
             if let Some(policy) = &mut policy {
+                policy.initial_direct_introductions = false;
                 policy.contained_secret_principals.clear();
                 policy.approved_destinations.clear();
             }
@@ -283,10 +281,18 @@ pub(crate) fn roles_for(
     sender: PrincipalId,
     manifest: Option<&ConsentManifest>,
 ) -> Result<std::collections::BTreeSet<(SpaceId, String)>> {
-    let mut held = std::collections::BTreeSet::new();
     let Some(manifest) = manifest else {
-        return Ok(held);
+        return Ok(Default::default());
     };
+    roles_in(ctx, sender, manifest)
+}
+
+fn roles_in(
+    ctx: &Ctx<'_>,
+    sender: PrincipalId,
+    manifest: &ConsentManifest,
+) -> Result<std::collections::BTreeSet<(SpaceId, String)>> {
+    let mut held = std::collections::BTreeSet::new();
     for rule in &manifest.rules {
         if let rtk_proto::ConsentSubject::Role { space, role } = rule.subject()
             && let Some(record) = crate::space::find(ctx.tx, *space)?
@@ -335,6 +341,7 @@ pub(crate) fn usable(ctx: &Ctx<'_>) -> Result<bool> {
 
 /// Only decisions use this filtered copy. Storage, review and replication need the original
 /// version, including all its rules, for signatures and for comparison with the next version.
+#[derive(Serialize, Deserialize)]
 pub(crate) struct DecisionRules {
     pub manifest: Option<ConsentManifest>,
     pub policy: Option<rtk_policy::AgentConsentPolicy>,
@@ -358,6 +365,233 @@ pub(crate) fn for_decision(ctx: &Ctx<'_>) -> Result<DecisionRules> {
         policy,
         withdrawn,
     })
+}
+
+// A marker discloses no rule or version, even to the other members. Only
+// this device can associate its outbox ID with the private previous rules.
+pub(crate) const BOUNDARY_CONTROL: &str = "rtk-sdk.consent-boundary";
+const CHANGE: &str = "consent-change";
+const CARRIER: &str = "consent-carrier";
+const RETRY: &str = "consent-retry";
+const BEFORE: &str = "consent-before-sequence";
+const WAITING: &str = "consent-before-publication";
+
+pub(crate) fn changing(ctx: &Ctx<'_>) -> Result<()> {
+    if ctx.consent_before.borrow().is_none() {
+        ctx.consent_before.replace(Some(for_decision(ctx)?));
+    }
+    Ok(())
+}
+
+pub(crate) fn sequence_change(ctx: &mut Ctx<'_>) -> Result<()> {
+    let Some(before) = ctx.consent_before.take() else {
+        return Ok(());
+    };
+    let after = for_decision(ctx)?;
+    // Include replacements, resets, rollbacks and denials learned from another device.
+    // Only a new restriction is a publication. A release needs its own signature.
+    if let Some(manifest) = &after.manifest
+        && before.manifest.as_ref() != Some(manifest)
+    {
+        crate::governance::publish_narrowing(ctx, before.manifest.as_ref(), manifest)?;
+    }
+    let relevant = |rules: &DecisionRules| {
+        rules
+            .manifest
+            .iter()
+            .flat_map(|m| &m.rules)
+            .filter(|r| {
+                matches!(
+                    r.action(),
+                    ConsentAction::Dispatch
+                        | ConsentAction::Secrets
+                        | ConsentAction::Wake
+                        | ConsentAction::Mention
+                        | ConsentAction::ReplyNotification
+                        | ConsentAction::Observation
+                )
+            })
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    if relevant(&before) == relevant(&after) && before.policy == after.policy {
+        return Ok(());
+    }
+    for record in crate::space::all(ctx.tx)?
+        .into_iter()
+        .filter(SpaceRecord::is_operational)
+    {
+        let space = record.space.as_bytes();
+        let change = ctx
+            .tx
+            .get::<u64>(CHANGE, space)?
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or(SdkError::Outcome(Outcome::PolicyDenied))?;
+        ctx.tx.put(CHANGE, space, &change)?;
+        ctx.tx.put(
+            WAITING,
+            &crate::outbox::entry_key(record.space, change),
+            &before,
+        )?;
+        queue_marker(ctx, &record, change)?;
+    }
+    Ok(())
+}
+
+// No refusal of this empty control may roll back the user's local restriction.
+fn queue_marker(ctx: &mut Ctx<'_>, record: &SpaceRecord, change: u64) -> Result<()> {
+    let space = record.space.as_bytes();
+    ctx.tx.raw().execute_batch("SAVEPOINT consent_marker")?;
+    let queued = crate::outbox::queue(
+        ctx,
+        crate::Compose::new(
+            record.space,
+            record.main_thread,
+            rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
+                name: BOUNDARY_CONTROL.into(),
+                body: Vec::new(),
+            }),
+        ),
+    );
+    match crate::receive::verdict(queued)? {
+        Ok(id) => {
+            ctx.tx.raw().execute_batch("RELEASE consent_marker")?;
+            ctx.tx.put(CARRIER, &id.0, &change)?;
+            ctx.tx.delete(RETRY, space)
+        }
+        Err(_) => {
+            ctx.tx
+                .raw()
+                .execute_batch("ROLLBACK TO consent_marker; RELEASE consent_marker")?;
+            ctx.tx.put(
+                RETRY,
+                space,
+                &ctx.now.saturating_add(rtk_types::DurationMs::from_mins(1)),
+            )
+        }
+    }
+}
+
+pub(crate) fn retry_marker(ctx: &mut Ctx<'_>, record: &SpaceRecord) -> Result<()> {
+    let space = record.space.as_bytes();
+    if record.is_operational()
+        && let Some(at) = ctx.tx.get::<rtk_types::Timestamp>(RETRY, space)?
+        && at <= ctx.now
+        && let Some(change) = ctx.tx.get::<u64>(CHANGE, space)?
+    {
+        queue_marker(ctx, record, change)?;
+    }
+    Ok(())
+}
+
+/// Only an authenticated acceptance on this device's own outbox advances the cut.
+/// A later marker also covers every earlier change whose marker failed.
+pub(crate) fn settled(tx: &crate::store::Tx<'_>, entry: &crate::outbox::OutboxEntry) -> Result<()> {
+    use crate::outbox::EntryState;
+    let Some(change) = tx.get::<u64>(CARRIER, &entry.id.0)? else {
+        return Ok(());
+    };
+    let space = entry.space.as_bytes();
+    tx.delete(CARRIER, &entry.id.0)?;
+    if let EntryState::Accepted { seq, .. } = entry.state {
+        let through = crate::outbox::entry_key(entry.space, change);
+        for (key, before) in tx.scan::<DecisionRules>(WAITING, space)? {
+            if key > through {
+                break;
+            }
+            let mut bound = crate::store::seq_key(entry.space, seq);
+            bound.extend_from_slice(&key[space.len()..]);
+            tx.put(BEFORE, &bound, &before)?;
+            tx.delete(WAITING, &key)?;
+        }
+    } else if tx.get::<u64>(CHANGE, space)? == Some(change) {
+        let at = if matches!(entry.state, EntryState::Failed(Outcome::NotAdmitted)) {
+            entry.created_at
+        } else {
+            entry
+                .created_at
+                .saturating_add(rtk_types::DurationMs::from_mins(1))
+        };
+        tx.put(RETRY, space, &at)?;
+    }
+    Ok(())
+}
+
+/// An outstanding change has no authority yet. For a delayed request, a
+/// later loosening must not undo a refusal between its position and now.
+pub(crate) fn at_event(
+    ctx: &Ctx<'_>,
+    message: rtk_types::MessageRef,
+    action: ConsentAction,
+    world: &rtk_policy::ConsentWorld,
+    current: ConsentResult,
+) -> Result<ConsentResult> {
+    if !current.is_allow() {
+        return Ok(current);
+    }
+    let mut allowed = current;
+    let mut check = |before: &DecisionRules| -> Result<bool> {
+        // The current manifest need no longer mention a role the old one denied.
+        let mut earlier;
+        let facts = if let (Some(sender), Some(manifest)) = (world.sender, &before.manifest)
+            && manifest
+                .rules
+                .iter()
+                .any(|r| matches!(r.subject(), rtk_proto::ConsentSubject::Role { .. }))
+        {
+            earlier = world.clone();
+            earlier.sender_roles = roles_in(ctx, sender, manifest)?;
+            &earlier
+        } else {
+            world
+        };
+        match before.evaluate(ctx, action, facts, false)? {
+            ConsentResult::Allow { ceiling } => {
+                if let ConsentResult::Allow { ceiling: now } = &mut allowed {
+                    *now = now.iter().copied().chain(ceiling).min();
+                }
+                Ok(true)
+            }
+            refused => {
+                allowed = refused;
+                Ok(false)
+            }
+        }
+    };
+    if let Some(before) = ctx.consent_before.borrow().as_ref()
+        && !check(before)?
+    {
+        return Ok(allowed);
+    }
+    for (kind, start) in [
+        (WAITING, None),
+        (
+            BEFORE,
+            Some(crate::store::seq_key(message.space, message.seq)),
+        ),
+    ] {
+        let mut after = start;
+        loop {
+            let page = ctx.tx.scan_after::<DecisionRules>(
+                kind,
+                message.space.as_bytes(),
+                after.as_deref(),
+                16,
+            )?;
+            let done = page.len() < 16;
+            for (key, before) in page {
+                if !check(&before)? {
+                    return Ok(allowed);
+                }
+                after = Some(key);
+            }
+            if done {
+                break;
+            }
+        }
+    }
+    Ok(allowed)
 }
 
 impl DecisionRules {

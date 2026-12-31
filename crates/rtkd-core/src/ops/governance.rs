@@ -13,6 +13,7 @@ fn statement_matches(operation: OperationId, body: &rtk_proto::ControllerStateme
             OperationId::ConsentLoosen,
             ControllerStatementBody::ConsentLoosen(_)
                 | ControllerStatementBody::DerivativeLoosen { .. }
+                | ControllerStatementBody::LiftThread { .. }
                 | ControllerStatementBody::MentionPull { .. }
         ) | (
             OperationId::ConsentReplace,
@@ -24,6 +25,9 @@ fn statement_matches(operation: OperationId, body: &rtk_proto::ControllerStateme
         ) | (
             OperationId::ConsentAnswer,
             ControllerStatementBody::AskAnswer { .. }
+                | ControllerStatementBody::DispatchAllow { .. }
+                | ControllerStatementBody::Approval { .. }
+                | ControllerStatementBody::RevealAllow { .. }
         ) | (
             OperationId::ConsentDerivativeRelax,
             ControllerStatementBody::DerivativeRelax { .. }
@@ -158,7 +162,7 @@ pub(super) async fn dispatch(
             compose.wake = rtk_types::WakeLevel::Interrupt;
             compose.audience = rtk_proto::Audience::Principals([input.target].into());
             compose.wake_targets.insert(input.target);
-            let client = endpoint.sequencer().await?;
+            let client = endpoint.sequencer_for(input.space).await?;
             let sdk = endpoint.endpoint();
             let id = sdk.send(compose).await.map_err(domain)?;
             client
@@ -233,8 +237,8 @@ pub(super) async fn dispatch(
                 return answer;
             }
             // What becomes of a request without evidence is recorded only as a person decided it.
-            if let rtk_sdk::TypedDecision::ReconcileEvidenceGap(_) = decision {
-                let client = endpoint.sequencer().await?;
+            if let rtk_sdk::TypedDecision::ReconcileEvidenceGap(gap) = &decision {
+                let client = endpoint.sequencer_for(gap.space).await?;
                 let settled = rtk_sdk::EffectRunner::new(endpoint.endpoint().clone())
                     .reconcile_evidence_gap(&client, input.proposal, confirmation)
                     .await;
@@ -283,7 +287,7 @@ pub(super) async fn dispatch(
                     .acknowledge_membership(growth.space, Some(confirmation))
                     .await
                     .map_err(domain)?;
-                if let Ok(client) = endpoint.sequencer().await {
+                if let Ok(client) = endpoint.sequencer_for(growth.space).await {
                     client.flush();
                 }
                 context
@@ -347,7 +351,7 @@ pub(super) async fn dispatch(
             // The decision is durable in the outbox; the answer is where the space stands once
             // the broker has sequenced it.
             let seq = endpoint
-                .sequencer()
+                .sequencer_for(space)
                 .await?
                 .wait_accepted(queued, std::time::Duration::from_secs(30))
                 .await
@@ -367,7 +371,14 @@ pub(super) async fn dispatch(
         }
         (OperationId::RoleList, Request::RoleList(input)) => {
             let spaces = match input.space {
-                Some(space) => vec![space],
+                Some(space) => vec![
+                    endpoint
+                        .endpoint()
+                        .recovery_prefix(space)
+                        .await
+                        .map_err(domain)?
+                        .0,
+                ],
                 None => endpoint.endpoint().spaces().await.map_err(domain)?,
             };
             let mut roles = Vec::new();
@@ -384,9 +395,14 @@ pub(super) async fn dispatch(
             crate::api::completed(operation, super::thread::page(roles, &input)?)
         }
         (OperationId::RoleGet, Request::RoleGet(input)) => {
+            let (source, _) = endpoint
+                .endpoint()
+                .recovery_prefix(input.space)
+                .await
+                .map_err(domain)?;
             let role = endpoint
                 .endpoint()
-                .role_record(input.space, input.role)
+                .role_record(source, input.role)
                 .await
                 .map_err(domain)?;
             crate::api::completed(operation, role_view(role)?)
@@ -423,7 +439,7 @@ pub(super) async fn dispatch(
                         .into_iter()
                         .map(|(role, version)| rtk_api::dto::HeldRoleView { role, version })
                         .collect(),
-                    grants: view.grants.into_iter().map(grant_view).collect(),
+                    grants: view.grants.into_iter().filter_map(grant_view).collect(),
                     stated: stated(view.rules, endpoint.endpoint().now()),
                     decision: view.decision.map(|(operation, outcome)| {
                         rtk_api::dto::AuthorityDecisionView {
@@ -460,7 +476,7 @@ pub(super) async fn dispatch(
                     .map_err(domain)?
             };
             let (capability, pending) = endpoint
-                .sequencer()
+                .sequencer_for(input.space)
                 .await?
                 .issue_grant_with_publication(
                     input.space,
@@ -699,7 +715,15 @@ pub(super) async fn dispatch(
                         .await
                 }
             }
-            .map_err(domain)?;
+            .map_err(|error| {
+                if matches!(operation, OperationId::ConsentReplace | OperationId::ConsentLoosen)
+                    && error.outcome() == Outcome::CasConflict
+                {
+                    Error::refused(Outcome::CasConflict, "Consent changed. Run `rtk consent ls`, review the current rules and sign the edit against that version.")
+                } else {
+                    domain(error)
+                }
+            })?;
             context
                 .changes
                 .send_modify(|value| *value = value.wrapping_add(1));
@@ -812,21 +836,22 @@ fn role_view(role: rtk_sdk::RoleRecord) -> Result<rtk_api::dto::RoleView> {
     })
 }
 
-fn grant_view(grant: rtk_policy::ScopedGrant) -> rtk_api::dto::ScopedGrantView {
+fn grant_view(grant: rtk_policy::ScopedGrant) -> Option<rtk_api::dto::ScopedGrantView> {
     let (thread, operation) = match grant.target {
+        rtk_policy::GrantTarget::TemplatePublisher { .. } => return None,
         rtk_policy::GrantTarget::Space(_) => (None, None),
         rtk_policy::GrantTarget::Thread(_, thread) => (Some(thread), None),
         rtk_policy::GrantTarget::Operation { op, .. } => (None, Some(op)),
         rtk_policy::GrantTarget::OperationThread { thread, op, .. } => (Some(thread), Some(op)),
     };
-    rtk_api::dto::ScopedGrantView {
+    Some(rtk_api::dto::ScopedGrantView {
         right: grant.right,
         thread,
         operation,
         issued_at: grant.issued_at,
         expiry: grant.expiry,
         authority_generation: grant.authority_generation,
-    }
+    })
 }
 
 async fn role_write(
@@ -946,7 +971,7 @@ pub(super) async fn change_answer(
     // that queues publication, even when the broker never accepts it.
     let revoked = operation == OperationId::GrantRevoke;
     const LOCAL: &str = "Revoked on this device. Publication to the space is unconfirmed.";
-    let Ok(client) = endpoint.sequencer().await else {
+    let Ok(client) = endpoint.sequencer_for(space).await else {
         if revoked {
             return waiting(operation, LOCAL);
         }
@@ -1168,18 +1193,25 @@ async fn join(
     context: &Arc<DispatchContext>,
     input: rtk_api::dto::JoinRequest,
 ) -> Result<Value> {
-    let space = match (input.space, input.link) {
-        (Some(space), None) => space,
-        (None, Some(link)) if input.note.is_empty() && input.introduction.is_none() => {
+    let (space, handle_key) = match (input.space, input.link) {
+        (Some(space), None) => (space, None),
+        (None, Some(link)) if input.introduction.is_none() => {
             let agreed = input.accept_disclosure;
-            let joined = super::link::join(link, agreed, endpoint, context).await?;
-            return crate::api::completed(
-                OperationId::Join,
-                rtk_api::dto::JoinView {
-                    next_step: joined.next_step(),
-                    ..join_view(joined.progress, Some(joined.redemption))
-                },
-            );
+            if let Some(handle) = super::link::handle(&link, agreed, endpoint, context).await? {
+                (handle.space, Some(handle.key))
+            } else {
+                if !input.note.is_empty() {
+                    return Err(Error::malformed("a guest ticket takes no join note"));
+                }
+                let joined = super::link::join(link, agreed, endpoint, context).await?;
+                return crate::api::completed(
+                    OperationId::Join,
+                    rtk_api::dto::JoinView {
+                        next_step: joined.next_step(),
+                        ..join_view(joined.progress, Some(joined.redemption))
+                    },
+                );
+            }
         }
         _ => {
             return Err(Error::malformed(
@@ -1203,6 +1235,26 @@ async fn join(
             ),
             _ => domain(error),
         })?;
+    if let Some(expected) = handle_key {
+        if expected != key.public {
+            rtk_env::log::note!(
+                Refused,
+                rtk_env::log::Step::Admission,
+                "handle key differs from the verified space card",
+                space
+            );
+            return Err(Error::refused(
+                Outcome::PolicyInputStale,
+                "admission key changed",
+            ));
+        }
+        rtk_env::log::note!(
+            Debug,
+            rtk_env::log::Step::Admission,
+            "verified handle against signed space card",
+            space
+        );
+    }
     // The request introduces this principal to an approver that may never have met it.
     if let Some(kt) = &kt {
         endpoint
@@ -1300,6 +1352,7 @@ fn join_request_view(request: rtk_sdk::JoinRequestInfo) -> rtk_api::dto::JoinReq
             })
             .collect(),
         untrusted_note: request.note,
+        trust_floor: request.trust_floor.into(),
         expires: request.expires,
         approved: request.approved,
         approved_by: request

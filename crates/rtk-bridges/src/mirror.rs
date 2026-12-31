@@ -82,7 +82,7 @@ fn watch_key(id: RegistrationId, message: MessageRef) -> Vec<u8> {
 
 /// Mirror gates re-evaluated at every attempt, including retries (PRD §17.6 G3–G4): the
 /// author's fresh consent projection and the message's burn state for content; current
-/// authority and the attachment's journaled state for every kind. A burn never prevents its
+/// authority and the attachment's journaled state for new deliveries. A burn never prevents its
 /// own deletion request, and a notice has no business at a mirror boundary.
 pub struct MirrorBoundary {
     pub endpoint: Endpoint,
@@ -109,11 +109,34 @@ impl BoundaryChecks for MirrorBoundary {
             .require_fresh_authority()
             .await
             .map_err(mapped)?;
-        if !crate::bridge::stands(&self.endpoint, &self.client, registration).await? {
-            return Err(Outcome::PolicyDenied.into());
+        if self
+            .endpoint
+            .pair_service(config.space)
+            .await
+            .map_err(mapped)?
+            .is_some()
+        {
+            self.client.refresh_authority().await.map_err(mapped)?;
         }
         if kind == OutboundKind::BurnDeletion {
-            return Ok(());
+            if message.space != config.space {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            if matches!(
+                self.endpoint.message_facts(message).await,
+                Err(rtk_sdk::SdkError::Outcome(Outcome::TargetBurned))
+            ) || self
+                .client
+                .mirrored_source_burned(message)
+                .await
+                .map_err(mapped)?
+            {
+                return Ok(());
+            }
+            return Err(Outcome::PolicyDenied.into());
+        }
+        if !crate::bridge::stands(&self.endpoint, &self.client, registration).await? {
+            return Err(Outcome::PolicyDenied.into());
         }
         crate::attach::require_mode(&self.endpoint, config.mode.wire()).await?;
         if self.statement {
@@ -176,7 +199,7 @@ impl<T: PlatformTransport> Bridge<T> {
     /// certificate the attachment's sealed announcement carried.
     async fn relay_key(&self, registration: &Registration) -> Result<Option<RelayKey>> {
         let config = registration.config();
-        if !matches!(config.mode, Mode::RelaySealed) {
+        if config.matrix_relay() || !matches!(config.mode, Mode::RelaySealed) {
             return Ok(None);
         }
         #[cfg(not(any(feature = "openpgp", feature = "smime")))]
@@ -351,6 +374,25 @@ impl<T: PlatformTransport> Bridge<T> {
         pass
     }
 
+    /// The burn authorizes withdrawal (§10.6). No platform reads, new posts,
+    /// space reads or resubmission of an unfinished post after detachment.
+    pub(crate) async fn withdraw_ended(&self, registration: &Registration) -> Result<MirrorReport> {
+        let mut report = MirrorReport::default();
+        if let Some(flight) = self.recover_finished(registration, &mut report).await? {
+            if flight.deletion {
+                if !self.resume(registration, flight, &mut report).await? {
+                    return Ok(report);
+                }
+            } else {
+                // Its watch already holds the carrier request. A recorded platform
+                // ID still permits deletion, but posting can never resume.
+                self.set_flight(registration.config().id, None).await?;
+            }
+        }
+        self.delete_burned(registration, &mut report, true).await?;
+        Ok(report)
+    }
+
     async fn mirror_once(&self, registration: &Registration) -> Result<MirrorReport> {
         self.sync(registration).await?;
         drop(registration.admit(self.clock.now()).await?);
@@ -403,11 +445,12 @@ impl<T: PlatformTransport> Bridge<T> {
         }
         // The burn feed is applied before anything is decided about a post: a burned message
         // is never posted, and its earlier post is withdrawn.
-        if let Err(error) = self.client.synchronize_burns().await {
+        let session = self.client_for(registration.config().space).await?;
+        if let Err(error) = session.synchronize_burns().await {
             report.deferred = Some(rtk_types::HasOutcome::outcome(&error));
             return Ok(report);
         }
-        if let Err(error) = self.delete_burned(registration, &mut report).await {
+        if let Err(error) = self.delete_burned(registration, &mut report, false).await {
             report.deferred = Some(error.0);
             return Ok(report);
         }
@@ -640,7 +683,7 @@ impl<T: PlatformTransport> Bridge<T> {
             },
             network: Ok(()),
             relay_header_protection: matches!(config.mode, Mode::RelaySealed)
-                && cfg!(any(feature = "openpgp", feature = "smime")),
+                && crate::registration::relay_sealed_built(config.platform),
         };
         // An opt-in counts for an hour and is renewed in the log. One that ran out while the bridge
         // was away may be renewed in what it has not read yet, and a placeholder would be for good.
@@ -690,9 +733,12 @@ impl<T: PlatformTransport> Bridge<T> {
         if info.expires_at.is_some() || info.erased || info.size > MAX_FILE {
             return uncarried();
         }
+        let Ok(session) = self.client_for(message.space).await else {
+            return uncarried();
+        };
         match self
             .endpoint
-            .read_attachment(message, index as usize, MAX_FILE, &*self.client)
+            .read_attachment(message, index as usize, MAX_FILE, &*session)
             .await
         {
             Ok(bytes) => File {
@@ -720,7 +766,7 @@ impl<T: PlatformTransport> Bridge<T> {
                 &self.transport,
                 &MirrorBoundary {
                     endpoint: self.endpoint.clone(),
-                    client: self.client.clone(),
+                    client: self.client_for(registration.config().space).await?,
                     content: delivery.carries_content(),
                     statement: delivery.is_statement(),
                 },
@@ -1015,7 +1061,9 @@ impl<T: PlatformTransport> Bridge<T> {
         };
         let files = CopyFiles::of(config.platform, files);
         let said = key("copy-told", &(config.id, message))?;
-        if store.get::<CopyState>(said.clone()).await? != Some(state) {
+        if registration.is_live(self.clock.now()).await
+            && store.get::<CopyState>(said.clone()).await? != Some(state)
+        {
             let dialogue = crate::dialogue::Dialogue::CopyBurned {
                 registration: config.id,
                 message,
@@ -1041,11 +1089,20 @@ impl<T: PlatformTransport> Bridge<T> {
         &self,
         registration: &Registration,
         report: &mut MirrorReport,
+        ended: bool,
     ) -> Result<()> {
         let id = registration.config().id;
         let now = self.clock.now();
         for posted in self.watched(id).await? {
-            if !self.burned(posted.message).await {
+            let burned = if ended {
+                self.client
+                    .mirrored_source_burned(posted.message)
+                    .await
+                    .map_err(mapped)?
+            } else {
+                self.burned(posted.message).await
+            };
+            if !burned {
                 continue;
             }
             self.burn_carried(&posted).await?;

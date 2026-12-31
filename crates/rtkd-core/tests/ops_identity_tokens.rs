@@ -685,6 +685,7 @@ async fn two_member_spaces_enforce_administration_invitation_projection_and_thre
         Outcome::PolicyDenied,
     );
     let envelope = EnvelopeRequest {
+        existing_messages: None,
         space: space.space,
         if_generation: Generation(1),
         retention: rtk_types::RetentionClass::new(DurationMs::ZERO, Some(DurationMs::from_days(7)))
@@ -834,6 +835,15 @@ async fn leaving_stops_send_and_processing_and_a_peer_consumes_the_self_remove()
         Outcome::LeavePending,
     );
     let leave = b.request_space_leave(space).await.unwrap();
+    let view = complete(bob.call::<ops::SpaceGet>(&SpaceRequest { space }).await);
+    let pending = serde_json::to_value(&view).unwrap();
+    let pending = &pending["pending_leaves"][0];
+    assert_eq!(
+        pending["principal"],
+        serde_json::json!(bob.runtime.principal())
+    );
+    assert_eq!(pending["overdue"], false);
+    assert!(!pending["due_at"].is_null());
     refuse(
         bob.call::<ops::SpaceLeave>(&SpaceLeaveRequest {
             space,
@@ -870,6 +880,19 @@ async fn leaving_stops_send_and_processing_and_a_peer_consumes_the_self_remove()
             .contains(&bob.runtime.principal())
     );
     assert!(b.body(a.sent_ref(id).await.unwrap()).await.is_err());
+    let explained = complete(
+        bob.call::<ops::Explain>(&ExplainRequest {
+            target: ExplainTarget::Consent(bob.runtime.principal()),
+            diagram: false,
+        })
+        .await,
+    );
+    assert!(
+        explained.detail.unwrap()["consent"]["non_waivable"]
+            .as_str()
+            .unwrap()
+            .contains("already removed")
+    );
     alice.close().await;
     bob.close().await;
 }

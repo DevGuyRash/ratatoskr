@@ -149,6 +149,7 @@ pub struct OrgCredentials {
 fn renews(seen: &PrincipalCredential, issued: &PrincipalCredential, now: Timestamp) -> bool {
     seen.expiry <= now.saturating_add(LONGEST)
         && PrincipalCredential {
+            external_roles: issued.external_roles.clone(),
             issued_at: issued.issued_at,
             expiry: issued.expiry,
             ..seen.clone()

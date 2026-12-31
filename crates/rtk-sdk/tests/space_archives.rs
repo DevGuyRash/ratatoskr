@@ -31,8 +31,8 @@ use std::sync::Arc;
 
 const WEEK: DurationMs = DurationMs::from_days(7);
 
-struct World {
-    deployment: Deployment,
+struct World<P = rtk_store::SqlitePrimaryStore, J = rtk_store::SqliteJournalStore> {
+    deployment: Deployment<P, J>,
     clock: Arc<ManualClock>,
     /// Every enrolled member's endpoint.
     endpoints: std::sync::Mutex<Vec<rtk_sdk::Endpoint>>,
@@ -50,6 +50,13 @@ impl World {
             endpoints: Default::default(),
         }
     }
+}
+
+impl<P, J> World<P, J>
+where
+    P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Clone + 'static,
+    J: rtk_store::JournalStore + Clone + 'static,
+{
     async fn members<const N: usize>(&self, seed: u64) -> [Member; N] {
         let mut members = Vec::new();
         for n in 0..N as u64 {
@@ -68,6 +75,17 @@ impl World {
     }
     /// Alice's space, archived for a week by `custodians`.
     async fn space(&self, alice: Seat<'_>, custodians: &[&Member]) -> SpaceId {
+        self.with_history(
+            alice,
+            HistoryPolicy::Archive {
+                custodians: custodians.iter().map(|c| c.principal).collect(),
+                retention: WEEK,
+            },
+        )
+        .await
+    }
+
+    async fn with_history(&self, alice: Seat<'_>, history: HistoryPolicy) -> SpaceId {
         let template = self.deployment.pki.template(SpaceTemplate::Team);
         let options = CreationOptions {
             name: "archived".into(),
@@ -78,10 +96,7 @@ impl World {
             default_burn: None,
             retention: None,
             group: GroupPolicy {
-                history: HistoryPolicy::Archive {
-                    custodians: custodians.iter().map(|c| c.principal).collect(),
-                    retention: WEEK,
-                },
+                history,
                 ..Default::default()
             },
             witness_k: None,
@@ -320,6 +335,9 @@ async fn a_custodians_second_device_fetches_what_the_first_archived() {
     world.join((&alice, &a), (&bob, &b), space).await;
     say((&alice, &a), space, "first", |_| {}).await;
     archived(&bob, space, 1).await;
+    a.synchronize_evidence(space).await.unwrap();
+    let inventory = alice.endpoint.space_inventories(space).await.unwrap();
+    assert_eq!(inventory.exported.live.get("archive"), Some(&1));
 
     let pki = &world.deployment.pki;
     let second = bob.link_device(pki, 7329).await;
@@ -548,7 +566,7 @@ async fn an_archived_message_names_the_delegate_that_wrote_it() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn timed_key_disappears_on_both_devices_without_losing_text_or_sibling() {
+async fn timed_access_ends_on_both_devices_without_losing_text_or_sibling() {
     use rtk_sdk::BlobTransport;
     use rtk_types::{HasOutcome, Outcome};
 
@@ -590,7 +608,7 @@ async fn timed_key_disappears_on_both_devices_without_losing_text_or_sibling() {
         .unwrap();
     conflict
         .attachments
-        .push(too_soon.expire_at(deadline, &a).await.unwrap());
+        .push(too_soon.expire_at(deadline).unwrap());
     assert_eq!(
         alice.endpoint.send(conflict).await.unwrap_err().outcome(),
         Outcome::BurnConflictsRetentionFloor
@@ -609,7 +627,7 @@ async fn timed_key_disappears_on_both_devices_without_losing_text_or_sibling() {
             .await
             .unwrap();
         compose.attachments.push(if name == "first" {
-            file.expire_at(deadline, &a).await.unwrap()
+            file.expire_after(DurationMs::from_secs(5)).unwrap()
         } else {
             file
         });
@@ -645,7 +663,7 @@ async fn timed_key_disappears_on_both_devices_without_losing_text_or_sibling() {
             b.as_ref(),
         )
         .await;
-    assert_eq!(copy.err().unwrap().outcome(), Outcome::PolicyDenied);
+    assert_eq!(copy.unwrap().info().expires_at, Some(deadline));
 
     clock.advance(DurationMs::from_millis(1));
     assert_eq!(
@@ -738,9 +756,7 @@ async fn queued_attachment(
             )
             .await
             .unwrap();
-        compose
-            .attachments
-            .push(file.expire_at(at, &a).await.unwrap());
+        compose.attachments.push(file.expire_at(at).unwrap());
     }
     close_broker_client(b).await;
     close_broker_client(a).await;
@@ -842,6 +858,7 @@ async fn reproducible_request_rejects_short_lived_attachment() {
             space,
             thread,
             Payload::Request(rtk_proto::RequestPayload {
+                feedback_key: None,
                 op: "send".into(),
                 args: rtk_codec::to_vec(&std::collections::BTreeMap::from([(
                     "text",
@@ -875,8 +892,7 @@ async fn reproducible_request_rejects_short_lived_attachment() {
         .unwrap();
     let mut short = make(47);
     short.attachments.push(
-        file.expire_at(now.saturating_add(DurationMs::from_hours(1)), &a)
-            .await
+        file.expire_at(now.saturating_add(DurationMs::from_hours(1)))
             .unwrap(),
     );
     endpoint
@@ -890,4 +906,696 @@ async fn reproducible_request_rejects_short_lived_attachment() {
         result.unwrap_err().outcome(),
         Outcome::BurnConflictsAcceptanceContract
     );
+}
+
+/// PRD §8.3. A hold protects bytes without extending access.
+/// Use two independent deadlines so an already gone file cannot return.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hold_between_two_file_deadlines_protects_only_the_live_file() {
+    hold_between_deadlines(World::start(DurationMs::from_hours(12)).await).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hold_between_two_file_deadlines_on_postgresql() {
+    if let Some((world, _cluster)) = postgres_world().await {
+        hold_between_deadlines(world).await;
+    }
+}
+
+async fn postgres_world() -> Option<(
+    World<rtk_store_pg::PostgresPrimaryStore, rtk_store_pg::PostgresJournalStore>,
+    rtk_testkit::PgCluster,
+)> {
+    let (primary, authority, evidence, cluster) = sdk::pg::broker_stores().await?;
+    let start = SystemClock.now().as_millis() - DurationMs::from_hours(12).as_millis();
+    let clock = Arc::new(ManualClock::new(Timestamp::from_millis(start)));
+    let deployment = Deployment::with_stores(
+        clock.clone(),
+        deployment::SEED,
+        primary,
+        authority,
+        evidence,
+        tempfile::tempdir().unwrap(),
+    )
+    .await;
+    Some((
+        World {
+            deployment,
+            clock,
+            endpoints: Default::default(),
+        },
+        cluster,
+    ))
+}
+
+async fn hold_between_deadlines<P, J>(world: World<P, J>)
+where
+    P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Clone + 'static,
+    J: rtk_store::JournalStore + Clone + 'static,
+{
+    use rtk_sdk::BlobTransport;
+    use rtk_types::{HasOutcome, Outcome};
+    let [mut alice, bob, carol] = world.members(7411).await;
+    let a = world.deployment.client(&alice).await;
+    let b = world.deployment.client(&bob).await;
+    let c = world.deployment.client(&carol).await;
+    let space = world
+        .with_history((&alice, &a), HistoryPolicy::ReShare)
+        .await;
+    world.join((&alice, &a), (&bob, &b), space).await;
+    world.join((&alice, &a), (&carol, &c), space).await;
+    eventually(&bob.endpoint, || async {
+        bob.endpoint
+            .space_info(space)
+            .await
+            .unwrap()
+            .members
+            .contains(&carol.principal)
+    })
+    .await;
+    bob.endpoint
+        .acknowledge_membership(space, None)
+        .await
+        .unwrap();
+    alice
+        .endpoint
+        .acknowledge_membership(space, None)
+        .await
+        .unwrap();
+    // The upload alone will be old enough for deletion at the hold.
+    // Only the accepted send can protect this ordinary file.
+    let mut uploads = vec![];
+    for _ in 0..2 {
+        uploads.push(
+            alice
+                .endpoint
+                .prepare_attachment(
+                    space,
+                    std::io::Cursor::new(b"plain".to_vec()),
+                    "plain.txt".into(),
+                    "text/plain".into(),
+                    5,
+                    a.as_ref(),
+                )
+                .await
+                .unwrap(),
+        );
+    }
+    // Force the held deletion to sort first in the device queue.
+    uploads.sort_by_key(|file| file.info().ciphertext_hash);
+    let other = uploads.pop().unwrap();
+    let plain = uploads.pop().unwrap();
+    let blob = plain.info().ciphertext_hash;
+    let unrelated = other.info().ciphertext_hash;
+    world.clock.advance(DurationMs::from_secs(6));
+    let ordinary = say((&alice, &a), space, "ordinary", |compose| {
+        compose.attachments.push(plain)
+    })
+    .await;
+    close_broker_client(a).await;
+    alice.reopen(&world.deployment.pki).await;
+    let a = world.deployment.client(&alice).await;
+    let other = say((&alice, &a), space, "unrelated", |compose| {
+        compose.attachments.push(other)
+    })
+    .await;
+    let other = alice
+        .endpoint
+        .history(space)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|row| row.message.seq == other)
+        .unwrap()
+        .message;
+    let start = world.clock.now();
+    let mut files = vec![];
+    for ms in [4999, 5001] {
+        let file = alice
+            .endpoint
+            .prepare_attachment(
+                space,
+                std::io::Cursor::new(b"brief".to_vec()),
+                format!("{ms}.txt"),
+                "text/plain".into(),
+                5,
+                a.as_ref(),
+            )
+            .await
+            .unwrap();
+        files.push(
+            file.expire_at(start.saturating_add(DurationMs::from_millis(ms)))
+                .unwrap(),
+        );
+    }
+    let seq = say((&alice, &a), space, "retain text", |compose| {
+        compose.attachments = files
+    })
+    .await;
+    eventually(&bob.endpoint, || async {
+        bob.endpoint.space_info(space).await.unwrap().cursor >= seq
+    })
+    .await;
+    let message = alice
+        .endpoint
+        .history(space)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|row| row.message.seq == seq)
+        .unwrap()
+        .message;
+    bob.endpoint
+        .read_attachment_range(message, 1, 0, 5, b.as_ref())
+        .await
+        .unwrap();
+    world.clock.advance(DurationMs::from_secs(5));
+    let generation = alice
+        .endpoint
+        .managed_policy(space)
+        .await
+        .unwrap()
+        .generation;
+    let change = || rtk_sdk::space_management::PolicyChange {
+        retention: RetentionClass::new(DurationMs::from_secs(10), Some(WEEK)),
+        ..Default::default()
+    };
+    assert_eq!(
+        bob.endpoint
+            .change_space_policy(space, generation, change())
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    let (id, _) = alice
+        .endpoint
+        .change_space_policy(space, generation, change())
+        .await
+        .unwrap();
+    let applied = a.wait_accepted(id, WAIT).await.unwrap();
+    eventually(&bob.endpoint, || async {
+        bob.endpoint.space_info(space).await.unwrap().cursor >= applied
+    })
+    .await;
+    world.clock.advance(DurationMs::from_millis(1));
+    let delete = rtk_broker::blob::BlobDelete { space, blob };
+    let expire = rtk_broker::blob::BlobExpire {
+        space,
+        blob,
+        until: world.clock.now(),
+    };
+    assert_eq!(
+        a.request::<_, rtk_broker::wire::Accepted>(&delete, WAIT)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::BurnConflictsRetentionFloor
+    );
+    assert_eq!(
+        a.request::<_, rtk_broker::wire::Accepted>(&expire, WAIT)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    let ordinary = bob
+        .endpoint
+        .history(space)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|row| row.message.seq == ordinary)
+        .unwrap()
+        .message;
+    assert_eq!(
+        bob.endpoint
+            .read_attachment(ordinary, 0, 5, b.as_ref())
+            .await
+            .unwrap()
+            .as_slice(),
+        b"plain"
+    );
+    assert_eq!(
+        alice
+            .endpoint
+            .request_burn(ordinary)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::BurnConflictsRetentionFloor
+    );
+    let shared = bob
+        .endpoint
+        .reshare(
+            vec![ordinary],
+            [carol.principal].into(),
+            rtk_types::RequestId::from_bytes([7; 16]),
+            [7; 32],
+        )
+        .await
+        .unwrap()[0];
+    let copy = b.wait_accepted(shared, WAIT).await.unwrap();
+    eventually(&carol.endpoint, || async {
+        carol.endpoint.space_info(space).await.unwrap().cursor >= copy
+    })
+    .await;
+    for (member, client) in [(&alice, a.as_ref()), (&bob, b.as_ref())] {
+        assert_eq!(
+            member
+                .endpoint
+                .read_attachment(message, 0, 5, client)
+                .await
+                .unwrap_err()
+                .outcome(),
+            Outcome::TargetBurned
+        );
+        assert_eq!(
+            member
+                .endpoint
+                .read_attachment(message, 1, 5, client)
+                .await
+                .unwrap_err()
+                .outcome(),
+            Outcome::TargetBurned
+        );
+        assert_eq!(
+            member
+                .endpoint
+                .read_attachment_range(message, 1, 0, 5, client)
+                .await
+                .unwrap_err()
+                .outcome(),
+            Outcome::TargetBurned
+        );
+    }
+    world.clock.advance(DurationMs::from_millis(4999));
+    // The original can burn, but its deletion queue must not take
+    // the copy's ciphertext with it before the second minimum.
+    a.burn(alice.endpoint.request_burn(ordinary).await.unwrap())
+        .await
+        .unwrap();
+    a.burn(alice.endpoint.request_burn(other).await.unwrap())
+        .await
+        .unwrap();
+    let gone = rtk_broker::blob::BlobGet {
+        space,
+        blob: unrelated,
+        index: 0,
+    };
+    assert_eq!(
+        a.request::<_, rtk_broker::blob::BlobChunk>(&gone, WAIT)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::NotFound
+    );
+    let get = rtk_broker::blob::BlobGet {
+        space,
+        blob,
+        index: 0,
+    };
+    assert_eq!(
+        a.get_for(ordinary, blob, 0).await.unwrap_err().outcome(),
+        Outcome::NotFound
+    );
+    world.clock.advance(DurationMs::from_millis(6001));
+    assert_eq!(
+        a.request::<_, rtk_broker::blob::BlobChunk>(&get, WAIT)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::NotFound
+    );
+    for member in [&alice, &bob] {
+        let body = member.endpoint.body(message).await.unwrap();
+        assert!(body.attachments.iter().all(|file| file.erased));
+    }
+    refresh((&alice, &a)).await;
+    // An ordinary draft that outlives the upload ceiling must surface
+    // the refusal to the sending device, even before the hourly sweep.
+    let generation = alice
+        .endpoint
+        .managed_policy(space)
+        .await
+        .unwrap()
+        .generation;
+    let (id, _) = alice
+        .endpoint
+        .change_space_policy(
+            space,
+            generation,
+            rtk_sdk::space_management::PolicyChange {
+                retention: RetentionClass::new(
+                    DurationMs::from_secs(10),
+                    Some(DurationMs::from_secs(30)),
+                ),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    alice
+        .endpoint
+        .publish_managed_policy(&a, space)
+        .await
+        .unwrap();
+    let file = alice
+        .endpoint
+        .prepare_attachment(
+            space,
+            std::io::Cursor::new(b"draft".to_vec()),
+            "draft.txt".into(),
+            "text/plain".into(),
+            5,
+            a.as_ref(),
+        )
+        .await
+        .unwrap();
+    let mut draft = Compose::new(
+        space,
+        alice.endpoint.space_info(space).await.unwrap().main_thread,
+        Payload::Text(TextPayload {
+            text: "late draft".into(),
+            supersedes: None,
+        }),
+    );
+    draft.attachments.push(file);
+    close_broker_client(a).await;
+    let id = alice.endpoint.send(draft).await.unwrap();
+    world.clock.advance(DurationMs::from_secs(31));
+    let a = world.deployment.client(&alice).await;
+    assert_eq!(
+        a.wait_accepted(id, WAIT).await.unwrap_err().outcome(),
+        Outcome::PolicyDenied
+    );
+    close_broker_client(a).await;
+    close_broker_client(b).await;
+    close_broker_client(c).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_reader_keeps_the_quote_and_the_other_file() {
+    file_and_quote(World::start(DurationMs::from_hours(12)).await).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_reader_keeps_the_quote_and_the_other_file_on_postgresql() {
+    if let Some((world, _cluster)) = postgres_world().await {
+        file_and_quote(world).await;
+    }
+}
+
+// T-BRN-16c. Only the re-shared file inherits the relative end. The
+// original text, a sibling file and a text-only quote outlive it.
+async fn file_and_quote<P, J>(world: World<P, J>)
+where
+    P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Clone + 'static,
+    J: rtk_store::JournalStore + Clone + 'static,
+{
+    use rtk_sdk::{BlobTransport, ReplyState};
+    use rtk_types::{HasOutcome, Outcome};
+    let [alice, bob, late] = world.members(7430).await;
+    let a = world.deployment.client(&alice).await;
+    let b = world.deployment.client(&bob).await;
+    let c = world.deployment.client(&late).await;
+    let space = world
+        .with_history((&alice, &a), HistoryPolicy::ReShare)
+        .await;
+    world.join((&alice, &a), (&bob, &b), space).await;
+    world.join((&alice, &a), (&late, &c), space).await;
+    close_broker_client(c).await;
+    let half = DurationMs::from_secs(3);
+    let life = DurationMs::from_secs(6);
+    let deadline = world.clock.now().saturating_add(life);
+    let mut files = Vec::new();
+    for data in ["brief", "other"] {
+        let file = alice
+            .endpoint
+            .prepare_attachment(
+                space,
+                std::io::Cursor::new(data.as_bytes().to_vec()),
+                data.into(),
+                "text/plain".into(),
+                5,
+                a.as_ref(),
+            )
+            .await
+            .unwrap();
+        files.push(if data == "brief" {
+            file.expire_after(life).unwrap()
+        } else {
+            file
+        });
+    }
+    let first = files[0].info().ciphertext_hash;
+    let second = files[1].info().ciphertext_hash;
+    let seq = say((&alice, &a), space, "keep this text", |msg| {
+        msg.attachments = files
+    })
+    .await;
+    let source = alice
+        .endpoint
+        .history(space)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|row| row.message.seq == seq)
+        .unwrap()
+        .message;
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let reply = alice
+        .endpoint
+        .reply(
+            source,
+            thread,
+            "still here".into(),
+            Some("this text".into()),
+        )
+        .await
+        .unwrap();
+    a.wait_accepted(reply, WAIT).await.unwrap();
+    let reply = alice.endpoint.sent_ref(reply).await.unwrap();
+    world.clock.advance(half);
+    let id = alice
+        .endpoint
+        .reshare(
+            vec![source],
+            [bob.principal].into(),
+            rtk_types::RequestId::from_bytes([28; 16]),
+            [29; 32],
+        )
+        .await
+        .unwrap()[0];
+    let seq = a.wait_accepted(id, WAIT).await.unwrap();
+    let copy = alice.endpoint.sent_ref(id).await.unwrap();
+    eventually(&bob.endpoint, || async {
+        bob.endpoint.space_info(space).await.unwrap().cursor >= seq
+    })
+    .await;
+    assert_eq!(
+        bob.endpoint
+            .read_attachment(copy, 0, 5, b.as_ref())
+            .await
+            .unwrap()
+            .as_slice(),
+        b"brief"
+    );
+    assert_eq!(
+        bob.endpoint.body(copy).await.unwrap().attachments[0].expires_at,
+        Some(deadline)
+    );
+    world.clock.advance(half);
+    for message in [source, copy] {
+        assert_eq!(
+            b.get_for(message, first, 0).await.unwrap_err().outcome(),
+            Outcome::NotFound
+        );
+        assert_eq!(
+            bob.endpoint
+                .read_attachment(message, 0, 5, b.as_ref())
+                .await
+                .unwrap_err()
+                .outcome(),
+            Outcome::TargetBurned
+        );
+    }
+    let c = world.deployment.client(&late).await;
+    c.flush();
+    eventually(&late.endpoint, || async {
+        late.endpoint.space_info(space).await.unwrap().cursor >= seq
+    })
+    .await;
+    for (member, client) in [(&late, c.as_ref()), (&bob, b.as_ref())] {
+        let body = member.endpoint.body(source).await.unwrap();
+        assert!(matches!(body.payload,Payload::Text(t) if t.text=="keep this text"));
+        assert!(body.attachments[0].erased);
+        assert_eq!(
+            member
+                .endpoint
+                .read_attachment(source, 1, 5, client)
+                .await
+                .unwrap()
+                .as_slice(),
+            b"other"
+        );
+        assert!(matches!(
+            member.endpoint.reply_state(reply).await.unwrap(),
+            ReplyState::Resolved(Some(_))
+        ));
+        assert!(
+            member
+                .endpoint
+                .message_tombstones(source)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            member
+                .endpoint
+                .history_entry(source)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            rtk_sdk::HistoryStatus::Validated
+        );
+    }
+    a.burn(alice.endpoint.request_burn(source).await.unwrap())
+        .await
+        .unwrap();
+    eventually(&late.endpoint, || async {
+        late.endpoint.reply_state(reply).await.unwrap() == ReplyState::TargetBurned
+    })
+    .await;
+    assert_eq!(
+        late.endpoint
+            .message_tombstones(source)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        c.get_for(source, second, 0).await.unwrap_err().outcome(),
+        Outcome::NotFound
+    );
+    for client in [a, b, c] {
+        close_broker_client(client).await;
+    }
+}
+
+/// §8.3, §7.9. The confirmed limit reaches back exactly to the editor's position: in the custodian's
+/// archive and in the copy that a later member imported without ever holding the message. What was
+/// sent after it stays, also in both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_confirmed_time_limit_retires_archived_keys_before_the_chat_copy() {
+    use rtk_sdk::space_management::PolicyChange;
+    use rtk_types::{BurnClass, BurnTrigger};
+
+    let world = World::start(DurationMs::from_hours(12)).await;
+    let [alice, bob, carol] = world.members(7431).await;
+    let a = world.deployment.client(&alice).await;
+    let b = world.deployment.client(&bob).await;
+    let c = world.deployment.client(&carol).await;
+    let space = world.space((&alice, &a), &[&bob]).await;
+    world.join((&alice, &a), (&bob, &b), space).await;
+    let seq = say((&alice, &a), space, "not for the archive", |_| {}).await;
+    archived(&bob, space, 1).await;
+    world.join((&alice, &a), (&carol, &c), space).await;
+    let seats: [Seat<'_>; 2] = [(&carol, &c), (&bob, &b)];
+    world.answered(&carol, &bob, &seats, space).await;
+    assert_eq!(texts(&carol, space).await, ["not for the archive"]);
+    let message = bob
+        .endpoint
+        .history(space)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|entry| entry.message.seq == seq)
+        .unwrap()
+        .message;
+    let after = BurnTrigger::AfterDuration {
+        after: DurationMs::from_secs(5),
+    };
+    let limit = |tighten_existing, triggers: Vec<BurnTrigger>| PolicyChange {
+        tighten_existing,
+        default_burn: Some(rtk_proto::HeaderBurnClass {
+            triggers: BurnClass::new(triggers),
+            hide_until_floor: false,
+        }),
+        ..Default::default()
+    };
+    let reached = async |member: &Member, generation| {
+        eventually(&member.endpoint, || async {
+            let info = member.endpoint.space_info(space).await.unwrap();
+            info.policy_generation == generation
+        })
+        .await;
+    };
+    let before = alice
+        .endpoint
+        .space_info(space)
+        .await
+        .unwrap()
+        .policy_generation;
+    let (id, generation) = alice
+        .endpoint
+        .change_space_policy(space, before, limit(true, vec![after]))
+        .await
+        .unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    reached(&bob, generation).await;
+    reached(&carol, generation).await;
+    // The change itself erases them. No upkeep pass ran since.
+    assert!(texts(&bob, space).await.is_empty());
+    assert!(texts(&carol, space).await.is_empty());
+    assert!(bob.endpoint.body(message).await.is_ok());
+    // Past the cut an ordinary default decides, and only for what is sent from then on.
+    let (id, generation) = alice
+        .endpoint
+        .change_space_policy(space, generation, limit(false, vec![]))
+        .await
+        .unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    reached(&bob, generation).await;
+    // An edit comes after the cut and still takes no more time than the message has left.
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let words = "the same in other words".into();
+    let id = alice.endpoint.edit(message, thread, words).await.unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    let edit = alice.endpoint.sent_ref(id).await.unwrap();
+    assert!(
+        !alice
+            .endpoint
+            .message_facts(edit)
+            .await
+            .unwrap()
+            .burn
+            .is_none()
+    );
+    say((&alice, &a), space, "after the limit", |_| {}).await;
+    archived(&bob, space, 1).await;
+    let (id, generation) = alice
+        .endpoint
+        .change_space_policy(space, generation, limit(false, vec![after]))
+        .await
+        .unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    reached(&bob, generation).await;
+    bob.endpoint.maintain_archives().await.unwrap();
+    assert_eq!(texts(&bob, space).await, ["after the limit"]);
+    close_broker_client(c).await;
+    close_broker_client(a).await;
+    close_broker_client(b).await;
+    world.clock.advance(DurationMs::from_secs(5));
+    for member in [&alice, &bob] {
+        member.endpoint.settle_due_burns().await.unwrap();
+        assert_ne!(
+            member.endpoint.erasure(message).await.unwrap(),
+            rtk_sdk::Erasure::Held
+        );
+    }
 }

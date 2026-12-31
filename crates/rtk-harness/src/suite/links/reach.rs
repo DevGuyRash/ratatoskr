@@ -285,7 +285,6 @@ pub(super) async fn run(
         ceiling_at: None,
         locked: false,
         gateway_accepted: true,
-        approval_required: false,
         approved_scope: Some(digest),
         confirmed_scope: Some(digest),
     };

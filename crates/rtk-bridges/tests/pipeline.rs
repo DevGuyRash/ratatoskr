@@ -3109,9 +3109,6 @@ impl rtk_sdk::BlobTransport for FailingBlobs {
     async fn get(&self, _: SpaceId, _: [u8; 32], _: u32) -> rtk_sdk::Result<Vec<u8>> {
         Err(Outcome::TargetUnavailable.into())
     }
-    async fn delete(&self, _: SpaceId, _: [u8; 32], _: MessageRef) -> rtk_sdk::Result<()> {
-        Err(Outcome::TargetUnavailable.into())
-    }
 }
 impl rtk_bridges::ingest::AttachmentSource for FileSource {
     async fn fetch(

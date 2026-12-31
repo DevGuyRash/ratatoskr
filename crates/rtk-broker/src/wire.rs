@@ -45,6 +45,15 @@ use crate::policy::SpacePolicy;
 
 pub use rtk_proto::compat;
 
+/// §12.3. On a proxied text or reply, the member signs these three values in
+/// `capability_ref`. They can only narrow that member's own send authority. The
+/// receiving endpoint also authenticates the issuer and sealed attribution.
+pub type ProxySend = (
+    rtk_policy::CapabilityRoot,
+    [u8; 32],
+    rtk_proto::CapabilityRef,
+);
+
 /// The broker's operation names.
 pub mod ops {
     /// [`SpaceCreate`](super::SpaceCreate).
@@ -104,7 +113,6 @@ pub mod ops {
     /// [`BurnSubmit`](super::BurnSubmit).
     pub const BURN: &str = "authority.burn";
     pub const CHECK_PROJECTION: &str = "authority.check-projection";
-    pub const REMOVE_PROJECTION_FILES: &str = "authority.remove-projection-files";
     pub const PROJECTION_BURN: &str = "authority.projection-burn";
     /// [`RevokeSubmit`](super::RevokeSubmit).
     pub const REVOKE: &str = "authority.revoke";
@@ -865,21 +873,15 @@ pub struct CheckProjection {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectionStatus {
     pub end: Signed<rtk_proto::ProjectionEnd>,
+    /// Each former server's word for the one after it, oldest first (§18.4).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub handovers: Vec<Signed<rtk_proto::SequencerHandover>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectionBurn {
     pub target: MessageRef,
     pub end: rtk_proto::ProjectionProof,
-}
-
-/// The actual burned header and the opening of its signed file selection.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RemoveProjectionFiles {
-    pub opening: [u8; 16],
-    pub header: SignedHeader,
-    pub seq: Seq,
-    pub hashes: Vec<[u8; 32]>,
 }
 
 /// An explicit burn by a holder of `burn` (§8.4): the signed request names the message.
@@ -1701,11 +1703,14 @@ frame_body!(
 );
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LinkDiagnosticRead {
+    /// Receipt numbers start at one.
+    pub after: u32,
     pub space: SpaceId,
     pub link: rtk_types::LinkId,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LinkDiagnostic {
+    pub receipts: Vec<Signed<Receipt>>,
     pub declaration: Vec<u8>,
     pub revoked: bool,
     pub fetches: u64,
@@ -1743,11 +1748,6 @@ frame_body!(
     "authority.projection-status"
 );
 frame_body!(ProjectionBurn, AUTHORITY_CAP, ops::PROJECTION_BURN);
-frame_body!(
-    RemoveProjectionFiles,
-    AUTHORITY_CAP,
-    ops::REMOVE_PROJECTION_FILES
-);
 frame_body!(IdentitySubmit, AUTHORITY_CAP, ops::IDENTITY_SUBMIT);
 frame_body!(IdentityReceipt, AUTHORITY_CAP, ops::IDENTITY_RECEIPT);
 frame_body!(IdentityLogRead, AUTHORITY_CAP, ops::IDENTITY_LOG);

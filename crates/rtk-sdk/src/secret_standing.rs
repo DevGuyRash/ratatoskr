@@ -189,6 +189,7 @@ pub(crate) fn given(
     {
         crate::secret_proof::root(ctx, message, payload)?;
     }
+    crate::secret_audit::given(ctx, gift, payload)?;
     let key = given_key(&gift, message.seq);
     ctx.tx
         .put(GIVEN_IN, &seq_key(message.space, message.seq), &key)?;

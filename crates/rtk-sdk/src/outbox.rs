@@ -23,7 +23,7 @@ use rtk_types::{
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-use crate::endpoint::{Ctx, Endpoint, with_mls};
+use crate::endpoint::{Ctx, Endpoint, with_space_mls};
 use crate::error::{Result, SdkError};
 use crate::receive::verdict;
 use crate::space::{self, SpaceRecord};
@@ -405,12 +405,21 @@ pub(crate) fn store(tx: &Tx<'_>, entry: &OutboxEntry) -> Result<()> {
                 forget_body(tx, entry.id.key())?;
             }
         }
+        if matches!(entry.state, EntryState::Accepted { .. }) {
+            tx.delete(UPLOADED_TO, &entry.id.0)?;
+        }
         if entry.meta.kind == Kind::Approval {
             tx.delete(crate::approval::REQUIRED_PROOF, &entry.id.0)?;
         }
         tx.delete(kind::OUTBOX_REDACTED, &entry.id.0)?;
         if !tx.exists(UNANSWERED, &key)? {
             tx.delete(LOST_QUOTE, &entry.id.0)?;
+        }
+        if entry.meta.kind == Kind::Control {
+            crate::consent::settled(tx, entry)?;
+        }
+        if entry.meta.kind == Kind::Control {
+            tx.delete(CALL_START, &entry.id.0)?;
         }
         crate::transmission::settled(tx, entry.id)?;
         tx.delete(kind::OUTBOX_OPEN, &key)
@@ -485,6 +494,8 @@ pub(crate) fn forget_body(tx: &Tx<'_>, key: rtk_proto::IdempotencyKey) -> Result
 /// The excerpt a waiting body lost because the message it quotes burned: that message, and the digest
 /// of the excerpt. It stays while a copy that was signed with the excerpt may still be sequenced.
 const LOST_QUOTE: &str = "outbox-lost-quote";
+/// The sequencer that holds the files a waiting message uploaded.
+const UPLOADED_TO: &str = "outbox-uploaded-to";
 
 /// What `entry` quoted, if `header`, which was sequenced, was signed for its body with the excerpt that
 /// `body` does not have any more (§6.7). One that was signed again since says what `body` says.
@@ -971,6 +982,9 @@ pub(crate) fn carries_content(payload: &Payload) -> Result<bool> {
         | ControlPayload::Andon { .. }
         | ControlPayload::Attempt(_) => false,
         ControlPayload::OutcomeDetails { .. } => true,
+        ControlPayload::Domain { name, body } if name == crate::consent::BOUNDARY_CONTROL => {
+            !body.is_empty()
+        }
         #[cfg(feature = "calls")]
         ControlPayload::Domain { name, body } if name == crate::calls::CONTROL => {
             !crate::calls::without_content(name, body)
@@ -1200,6 +1214,12 @@ pub(crate) fn send_envelope(
 /// As [`queue`], for wake targets that were checked when they were named. The sequencer's answer
 /// names one that has left since.
 pub(crate) fn queue_checked(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<OutboxId> {
+    if compose.attachments.len() > rtk_proto::MAX_ATTACHMENTS {
+        return Err(Outcome::Malformed.into());
+    }
+    if let Payload::Request(request) = &mut compose.payload {
+        request.feedback_key = Some(crate::request::feedback_key(ctx)?);
+    }
     if let Payload::Secret(secret) = &compose.payload {
         // What this device seals to itself is no gift: a bridge's own platform credential.
         let given = secret.envelopes.iter();
@@ -1208,6 +1228,9 @@ pub(crate) fn queue_checked(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<O
                 crate::secret_consent::require_recipient(ctx, recipient)?;
             }
         }
+    }
+    if crate::state_control::journaled(&compose.payload) {
+        compose.state_change = Some((StateChange::AuthorityChange, Generation(0)));
     }
     crate::ops::prepare_quote(ctx, &mut compose)?;
     if let Some(id) = crate::delegate::before(ctx, &compose)? {
@@ -1292,25 +1315,22 @@ pub(crate) fn queue_checked(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<O
     if let Payload::Request(request) = &compose.payload
         && request.independently_reproducible_evidence
     {
-        // The signed class is built later, from these same prepared attachments.
-        let mut evidence = envelope.clone();
-        evidence.retention = envelope.retention.with_attachment_deadline(
-            compose
-                .attachments
-                .iter()
-                .filter_map(|a| a.attachment.expires_at)
-                .min(),
-        );
-        rtk_retention::policy::AcceptanceContract::c1(request.deadline).check(
-            &evidence,
+        let end = compose
+            .attachments
+            .iter()
+            .filter_map(|a| a.attachment.deadline(ctx.now))
+            .min();
+        rtk_retention::policy::AcceptanceContract::c1(request.deadline).check_evidence(
+            &envelope,
             &burn_class,
             ctx.now,
+            end,
         )?;
     }
     // Protocol replies may be queued while a confirmation is pending; their content is
     // still held by the same preparation/transmission gate as an ordinary message.
     if compose.payload.kind() != Kind::Control {
-        pre_send(ctx, compose.space)?;
+        pre_send(ctx, compose.space, compose.thread)?;
         tell_agent(ctx, compose.space, &compose.payload.kind())?;
     }
     if compose.wake == WakeLevel::None && !compose.wake_targets.is_empty() {
@@ -1347,7 +1367,7 @@ pub(crate) fn queue_checked(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<O
                     .and_then(|request| request.capability.as_ref())
             })
             .ok_or(SdkError::Outcome(Outcome::PolicyDenied))?;
-        let token = rtk_policy::CapabilityToken::from_bytes(capability.0.clone())?;
+        let (_, token) = crate::capability::request_token(capability, ctx.inner.device)?;
         let issuer = crate::capability::issuer(ctx, &record, &token)?;
         rtk_policy::capability_constraints(&token, issuer.root)?;
     }
@@ -1373,18 +1393,34 @@ pub(crate) fn queue_checked(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<O
             .derived_from
             .retain(|source| source.space == compose.space);
     }
+    if !compose.attachments.is_empty() {
+        body.file_opening = Some(rtk_crypto::FileOpening::generate(&mut *ctx.rng));
+    }
+    // A file of this space that is only shared again moves with it. Any other lies as an upload
+    // where this device sent it, and an upload stays behind when the space moves (§18.4).
+    let uploads = compose.attachments.iter().any(|file| {
+        file.source
+            .is_none_or(|source| source.space != compose.space)
+    });
     for prepared in compose.attachments {
         if prepared.space != compose.space {
             return Err(Outcome::HeaderMismatch.into());
         }
-        if let Some(at) = prepared.attachment.expires_at {
+        if let Some(at) = prepared.attachment.deadline(ctx.now) {
             if crate::transparent::travels(&record, &kind)? {
                 return Err(Outcome::PolicyDenied.into());
             }
-            crate::attachment::check_deadline(&record, envelope.retention, at, ctx.now)?;
+            crate::attachment::check_deadline(
+                &record,
+                envelope.retention,
+                at,
+                ctx.now,
+                burn_class.hide_until_floor,
+            )?;
         }
         body.attachments.push(prepared.attachment);
     }
+    body.file_commitment()?;
     body.reply_to = compose.reply_to;
     body.quote = compose.quote;
     body.reply_depth = reply_depth;
@@ -1403,7 +1439,6 @@ pub(crate) fn queue_checked(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<O
     crate::derivation::track_summary_draft(ctx, id, &body)?;
     crate::burn::track_pending(ctx.tx, id, &mut body)?;
     crate::effect::replay::track_draft(ctx, id, &body.payload)?;
-    crate::attachment::schedule(ctx.tx, crate::attachment::CopyOf::Draft(id), &body)?;
     let (_, plaintext) = body.to_plaintext(&[])?;
     let (
         request_id,
@@ -1440,7 +1475,13 @@ pub(crate) fn queue_checked(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<O
         }
         None => {
             let request_id =
-                if body.quote.is_some() && crate::request_close::waits(&burn_class.triggers) {
+                if let Payload::Control(rtk_proto::ControlPayload::Domain { name, body }) =
+                    &body.payload
+                    && name == crate::governance::NARROWING_CONTROL
+                {
+                    crate::governance::narrowing_id(compose.space, id.0, body)?
+                } else if body.quote.is_some() && crate::request_close::waits(&burn_class.triggers)
+                {
                     crate::request_close::independent_id(&body)?
                 } else {
                     RequestId::from_bytes(ctx.random())
@@ -1457,7 +1498,7 @@ pub(crate) fn queue_checked(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<O
         }
     };
     let (claimed_state_change, claim_generation) = match compose.state_change {
-        Some((StateChange::FollowBurn { grant, files }, generation)) => {
+        Some((StateChange::FollowBurn { grant }, generation)) => {
             let grant = rtk_proto::ProjectionEnd::for_copy(
                 grant,
                 compose.space,
@@ -1465,7 +1506,7 @@ pub(crate) fn queue_checked(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<O
                 request_id,
                 id.key(),
             )?;
-            (Some(StateChange::FollowBurn { grant, files }), generation)
+            (Some(StateChange::FollowBurn { grant }), generation)
         }
         Some((change, generation)) => (Some(change), generation),
         None => (None, Generation(0)),
@@ -1490,6 +1531,10 @@ pub(crate) fn queue_checked(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<O
     };
     rtk_env::log::link(Some(request_id), None, None);
     crate::budget::admit_claim(ctx, &record, &meta)?;
+    if uploads {
+        let server = crate::sequencer::key(ctx, compose.space)?;
+        ctx.tx.put(UPLOADED_TO, &id.0, &server)?;
+    }
     let entry = OutboxEntry {
         id,
         space: compose.space,
@@ -1530,21 +1575,22 @@ pub(crate) enum SendGate {
 ///
 /// Becoming public is the same to a transparent space (§6.2), whatever its policy says of
 /// expansion: a human confirms it before they send again.
-pub(crate) fn send_gate(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<SendGate> {
+pub(crate) fn send_gate(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    thread: Option<ThreadId>,
+) -> Result<SendGate> {
     let mut record = space::load(ctx.tx, space)?;
     let grew = record.membership_generation > record.acknowledged_generation;
     let human = ctx.identity()?.credential.statement.kind == rtk_proto::PrincipalKind::Human;
+    if !crate::egress::posture_allows(ctx, &record, thread)? {
+        return Ok(SendGate::Waiting(None));
+    }
     if !human {
-        if !crate::egress::agent_allows(ctx, &record)? {
-            return Ok(SendGate::Waiting(None));
-        }
         // What an agent wrote before its space became public is refused by itself (`entry_gate`),
         // and it is told before it writes there again (`tell_agent`).
         if !grew {
             return Ok(SendGate::Open);
-        }
-        if !space::agent_policy_validates(ctx, &record)? {
-            return Ok(SendGate::Refused);
         }
         space::acknowledge(ctx, &mut record)?;
         return Ok(SendGate::Open);
@@ -1596,8 +1642,8 @@ fn tell_agent(ctx: &mut Ctx<'_>, space: SpaceId, kind: &Kind) -> Result<()> {
     crate::transparent::publish_decided(ctx, space)
 }
 
-fn pre_send(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
-    match send_gate(ctx, space)? {
+fn pre_send(ctx: &mut Ctx<'_>, space: SpaceId, thread: ThreadId) -> Result<()> {
+    match send_gate(ctx, space, Some(thread))? {
         SendGate::Open => Ok(()),
         SendGate::Paused(proposal) => Err(SdkError::CeremonyRequired(proposal)),
         SendGate::Waiting(Some(text)) => Err(SdkError::AudienceChanged(space, text)),
@@ -1643,7 +1689,10 @@ fn admission_carrier(ctx: &mut Ctx<'_>, entry: &OutboxEntry, payload: &Payload) 
         return Ok(false);
     };
     Ok(
-        if name == crate::space_management::LEAVE_CONTROL || takes_back(ctx, entry, payload)? {
+        if (name == crate::consent::BOUNDARY_CONTROL && body.is_empty())
+            || name == crate::space_management::LEAVE_CONTROL
+            || takes_back(ctx, entry, payload)?
+        {
             true
         } else if name == space::ADMISSION_CONTROL {
             verdict(space::check_admission_data(
@@ -1723,7 +1772,14 @@ fn entry_gate(ctx: &mut Ctx<'_>, entry: &OutboxEntry) -> Result<SendGate> {
         {
             return Ok(SendGate::Refused);
         }
-        if verdict(crate::derivation::send_check(ctx, entry.id, &body.payload))?.is_err() {
+        // A widening that lost its generation is void for everybody. If it may have left, only the
+        // broker can say what became of it, and what follows waits for that answer. So it goes again as
+        // it is, and what it takes back is carried on once it was sequenced.
+        let settles =
+            crate::derivation::lost_widening(ctx, &body.payload)? && !can_unlink(ctx, entry)?;
+        if !settles
+            && verdict(crate::derivation::send_check(ctx, entry.id, &body.payload))?.is_err()
+        {
             return Ok(SendGate::Refused);
         }
     }
@@ -1734,7 +1790,7 @@ fn entry_gate(ctx: &mut Ctx<'_>, entry: &OutboxEntry) -> Result<SendGate> {
     {
         return Ok(SendGate::Refused);
     }
-    send_gate(ctx, entry.space)
+    send_gate(ctx, entry.space, Some(entry.meta.thread))
 }
 
 /// The op class a non-request message carries in its header. A control that takes something away says
@@ -1922,6 +1978,7 @@ pub(crate) fn commit_header(ctx: &mut Ctx<'_>, record: &mut SpaceRecord) -> Resu
         .retention,
         effect_class: None,
         idempotency_key: IdempotencyKey(ctx.random()),
+        file_commitment: None,
         content_commitment: ContentCommitment([0; 32]),
         policy_generation: space::header_generation(ctx.tx, record)?,
         capability_ref: None,
@@ -1948,7 +2005,7 @@ fn sign_and_link(
 /// Prepare only the next send. Ordinary transmission must not load or encrypt an entire
 /// offline backlog before the first frame can leave (§5, bounded backpressure).
 pub(crate) fn prepare_space(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
-    if crate::recovery_evidence::require_ready(ctx).is_err() {
+    if crate::succession::require_ready(ctx, space).is_err() {
         return Ok(());
     }
     let mut record = space::load(ctx.tx, space)?;
@@ -1981,7 +2038,7 @@ fn lift_urgent(ctx: &mut Ctx<'_>, first: &OutboxEntry) -> Result<bool> {
     let space = first.space;
     if !held_by_pre_send(ctx, first)?
         || !matches!(
-            send_gate(ctx, space)?,
+            send_gate(ctx, space, Some(first.meta.thread))?,
             SendGate::Paused(_) | SendGate::Waiting(_)
         )
     {
@@ -2103,15 +2160,13 @@ pub(crate) fn prepare_membership(
 }
 
 fn defer_held_prepared(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
-    if !matches!(
-        send_gate(ctx, space)?,
-        SendGate::Paused(_) | SendGate::Waiting(_)
-    ) {
-        return Ok(());
-    }
     if let Some(entry) = first_open(ctx, space)?
         && held_by_pre_send(ctx, &entry)?
         && matches!(entry.state, EntryState::Prepared { .. })
+        && matches!(
+            send_gate(ctx, space, Some(entry.meta.thread))?,
+            SendGate::Paused(_) | SendGate::Waiting(_)
+        )
     {
         // The received growth commit advanced the MLS epoch past this unaccepted send.
         // Its old ciphertext can no longer be accepted; any earlier accepted send was
@@ -2218,6 +2273,11 @@ fn prepare_in_order(
     }
     let plaintext = pending_body(ctx.tx, &entry)?;
     let mut body = crate::store::stored_body(&plaintext)?;
+    if body.absolute_file_end().is_some_and(|end| end <= ctx.clock) {
+        entry.state = EntryState::Failed(Outcome::TargetBurned);
+        store(ctx.tx, &entry)?;
+        return Ok(true);
+    }
     if let Payload::Control(rtk_proto::ControlPayload::Domain { name, body: bytes }) =
         &mut body.payload
     {
@@ -2284,9 +2344,10 @@ fn prepare_in_order(
         wake_targets: meta.wake_targets.clone(),
         budget_claim: meta.budget_claim.clone(),
         burn_class: meta.burn_class.clone(),
-        retention_class: retention.with_attachment_deadline(body.attachment_deadline()),
+        retention_class: retention,
         effect_class: meta.effect_class,
         idempotency_key: entry.id.key(),
+        file_commitment: body.file_commitment()?,
         content_commitment: ContentCommitment([0; 32]),
         policy_generation: space::header_generation(ctx.tx, record)?,
         capability_ref: meta.capability_ref.clone(),
@@ -2591,12 +2652,53 @@ fn can_unlink(ctx: &Ctx<'_>, entry: &OutboxEntry) -> Result<bool> {
     Ok(crate::transmission::can_recall(ctx, entry)? || ctx.tx.exists(STALE, &entry.id.0)?)
 }
 
+// A start belongs to the process serving its forwarder (§6.14). False
+// while it owns the start, true if it stopped with an ambiguous send.
+// Keep the release fence even in a build without media support.
+pub(crate) const CALL_START: &str = "outbox-call-start";
+
+fn orphaned(tx: &Tx<'_>, entry: &OutboxEntry) -> Result<bool> {
+    Ok(entry.meta.kind == Kind::Control && tx.get::<bool>(CALL_START, &entry.id.0)? == Some(true))
+}
+
+pub(crate) fn abandon_start(ctx: &mut Ctx<'_>, id: OutboxId) -> Result<OutboxStatus> {
+    let entry = load(ctx.tx, id)?.ok_or(Outcome::NotFound)?;
+    if !entry.waits() {
+        return Ok(entry.status());
+    }
+    if !ctx.tx.exists(CALL_START, &id.0)? {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    if withdraw(ctx, id, Outcome::TimedOut)? {
+        return Ok(OutboxStatus::Failed(Outcome::TimedOut));
+    }
+    // A copy may already be at the sequencer. Preserve its exact link for
+    // late acceptance, but never originate another copy after giving up.
+    ctx.tx.put(CALL_START, &id.0, &true)?;
+    Ok(OutboxStatus::Failed(Outcome::OutcomeUnknown {
+        reason: None,
+    }))
+}
+
+pub(crate) fn recover_starts(ctx: &mut Ctx<'_>) -> Result<()> {
+    for (key, _) in ctx.tx.scan::<bool>(CALL_START, &[])? {
+        let id = OutboxId(crate::store::exact(&key, "call start")?);
+        abandon_start(ctx, id)?;
+    }
+    Ok(())
+}
+
 /// Both transports stop at a held or unlinked send. The suffix may need
 /// new chain links before a later pass can send it.
 pub(crate) fn for_release(
     ctx: &mut Ctx<'_>,
     mut entry: OutboxEntry,
 ) -> Result<Option<SendMessage>> {
+    if orphaned(ctx.tx, &entry)? {
+        // A late definitive refusal can now permit unlinking.
+        abandon_start(ctx, entry.id)?;
+        return Ok(None);
+    }
     if space::load(ctx.tx, entry.space)?.state == space::SpaceState::Removed
         || crate::transmission::settling(ctx.tx, entry.id)?
         || crate::contradiction::lost(ctx.tx, entry.space)?
@@ -2604,6 +2706,7 @@ pub(crate) fn for_release(
     {
         return Ok(None);
     }
+    let mut declaration = None;
     let mut audit = None;
     let mut parent_proof = None;
     let mut refusal = match burn_refusal(ctx.tx, &entry)? {
@@ -2636,6 +2739,9 @@ pub(crate) fn for_release(
                 replace_queued_body(ctx.tx, &entry, &body.to_plaintext(&[])?.1)?;
             }
             return Ok(None);
+        }
+        if let Some(opening) = body.file_opening.take() {
+            declaration = Some((opening, body.file_uses()?));
         }
         let record = space::load(ctx.tx, entry.space)?;
         for source in crate::derivation::source_spaces(ctx, &body)? {
@@ -2722,7 +2828,27 @@ pub(crate) fn for_release(
         let record = space::load(ctx.tx, entry.space)?;
         crate::transparent::epoch(&record, &header.statement.kind, &mls)?;
     }
+    let file_instruction = if let Some((opening, uses)) = declaration {
+        let Some(key) = crate::attachment::sealing_key(ctx, entry.space)? else {
+            return Ok(None);
+        };
+        Some(rtk_proto::files::FileInstruction::seal(
+            &key,
+            &header,
+            &mls,
+            &opening,
+            &uses,
+            ctx.clock,
+            ctx.inner.keys().signing(),
+        )?)
+    } else {
+        if header.statement.file_commitment.is_some() {
+            return Ok(None);
+        }
+        None
+    };
     Ok(Some(SendMessage {
+        file_instruction,
         audit,
         parent_proof,
         header,
@@ -2735,7 +2861,7 @@ fn refresh_stale(ctx: &mut Ctx<'_>, entry: &mut OutboxEntry) -> Result<()> {
     let EntryState::Prepared { mls, header, .. } = &entry.state else {
         return Ok(());
     };
-    let epoch = with_mls(ctx, |p, v| {
+    let epoch = crate::endpoint::with_space_mls(ctx, entry.space, |p, v| {
         Ok(Group::from_space(entry.space).info(p, v)?.epoch)
     })?;
     let record = space::load(ctx.tx, entry.space)?;
@@ -2788,7 +2914,7 @@ fn erase(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
     let header = commit_header(ctx, &mut record)?;
     let keys = ctx.inner.keys();
     let signer = keys.mls();
-    let commit = with_mls(ctx, |p, v| {
+    let commit = with_space_mls(ctx, space, |p, v| {
         Ok(Group::from_space(space).self_update(p, signer, &header, v)?)
     })?;
     let id = queue_commit(ctx, space, header, commit, space::CommitPurpose::Update)?;
@@ -2871,11 +2997,15 @@ pub(crate) struct PreparationFault {
 pub(crate) struct Retired {
     pub ids: Vec<OutboxId>,
     pub reread: Vec<(SpaceId, Seq)>,
+    pub keys: Vec<SpaceId>,
 }
 
 /// What the session has read and applied. A fresh read may reconcile an
 /// earlier uncertain send, but never a send admitted after that read.
 pub(crate) struct Reading {
+    /// Scope preparation as well as admission. An unrelated connection cannot
+    /// resolve an exhausted send with its own reading of a different space.
+    pub subscribed: Option<BTreeSet<SpaceId>>,
     pub after: Option<SpaceId>,
     pub applied: std::collections::BTreeMap<SpaceId, Seq>,
     pub before_read: std::collections::BTreeMap<SpaceId, u64>,
@@ -2898,11 +3028,12 @@ fn sendable<T>(
     limit: usize,
     working: &Working,
     session: Option<&Reading>,
+    keys: &mut Vec<SpaceId>,
     mut select: impl FnMut(&mut Ctx<'_>, SpaceId, OutboxId) -> Result<Option<T>>,
 ) -> Result<Vec<(T, SendMessage)>> {
-    if crate::recovery_evidence::require_ready(ctx).is_err()
-        || crate::contradiction::device_lost(ctx.tx)?
-    {
+    // Device loss holds every route. Startup comparison is per space below,
+    // so an installed successor can proceed while home is unavailable.
+    if crate::contradiction::device_lost(ctx.tx)? {
         return Ok(Vec::new());
     }
     let mut out = Vec::new();
@@ -2928,6 +3059,15 @@ fn sendable<T>(
         }
     }
     for space in spaces {
+        if session
+            .and_then(|reading| reading.subscribed.as_ref())
+            .is_some_and(|set| !set.contains(&space.space))
+        {
+            continue;
+        }
+        if crate::succession::require_ready(ctx, space.space).is_err() {
+            continue;
+        }
         // Only the session that resumed this destination may send it.
         let closed =
             |ctx: &Ctx<'_>| -> Result<bool> {
@@ -2942,6 +3082,7 @@ fn sendable<T>(
             let before_read = if closed(ctx)? { None } else { before_read };
             settle_unanswered(ctx, space.space, before_read)?;
         }
+        crate::consent::retry_marker(ctx, &space)?;
         // Most spaces have nothing to do in most passes. Each step below reads the space's whole
         // record again, so tell those apart first.
         if !rotating
@@ -3047,6 +3188,12 @@ fn sendable<T>(
         }
         if let Some(entry) = next {
             let id = entry.id;
+            if matches!(&entry.state,EntryState::Prepared{header,..} if header.statement.file_commitment.is_some())
+                && crate::attachment::sealing_key(ctx, entry.space)?.is_none()
+            {
+                keys.push(entry.space);
+                continue;
+            }
             let Some(message) = for_release(ctx, entry)? else {
                 continue;
             };
@@ -3098,6 +3245,21 @@ pub(crate) fn withdraw_unsent(ctx: &mut Ctx<'_>, withdrawn: Vec<OutboxEntry>) ->
 pub(crate) fn cancel_space_sends(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
     for entry in entries(ctx.tx, space)?.into_iter().rev() {
         cancel(ctx, entry)?;
+    }
+    Ok(())
+}
+
+/// A fresh opening ends retries. Its verified inspection excluded any
+/// pending MLS commit. Other sends may have reached the discarded tail.
+pub(crate) fn retire_sends(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
+    cancel_unsent(ctx, space)?;
+    for mut entry in entries(ctx.tx, space)?.into_iter().rev() {
+        if matches!(entry.kind, EntryKind::Commit(_)) {
+            cancel(ctx, entry)?;
+        } else if entry.waits() {
+            entry.state = EntryState::Failed(Outcome::OutcomeUnknown { reason: None });
+            store(ctx.tx, &entry)?;
+        }
     }
     Ok(())
 }
@@ -3254,9 +3416,14 @@ impl Endpoint {
             return Err(Outcome::Overloaded.into());
         }
         self.run(move |ctx| {
-            let batch = sendable(ctx, limit, &Working::default(), None, |_, _, id| {
-                Ok(Some(id))
-            })?;
+            let batch = sendable(
+                ctx,
+                limit,
+                &Working::default(),
+                None,
+                &mut Vec::new(),
+                |_, _, id| Ok(Some(id)),
+            )?;
             for (id, _) in &batch {
                 crate::transmission::exported(ctx.tx, *id)?;
             }
@@ -3289,8 +3456,9 @@ impl Endpoint {
                 // Redrive intent and admission share the fence: no later pass can discard
                 // the acknowledgment of a send this pass admitted (PRD §10.1).
                 let mut retired = Retired {
-                    ids: crate::transmission::take_redrives(ctx)?,
+                    ids: crate::transmission::take_redrives(ctx, reading.subscribed.as_ref())?,
                     reread: Vec::new(),
+                    keys: Vec::new(),
                 };
                 let mut slots = window;
                 let mut used = std::collections::BTreeMap::new();
@@ -3319,31 +3487,38 @@ impl Endpoint {
                 }
                 // Silent partners leave one slot for home, and one partner
                 // can occupy at most half of the admission window.
-                let ready = sendable(ctx, slots, &at, Some(&reading), |ctx, space, id| {
-                    if reading.reserved.contains(&id) && !retired.ids.contains(&id) {
-                        return Ok(None);
-                    }
-                    let count = crate::sequencer::partner(ctx.tx, space)?.map(|peer| {
-                        used.entry(rtk_proto::BrokerId::from_key(&peer.key))
-                            .or_default()
-                    });
-                    if count
-                        .as_deref()
-                        .is_some_and(|n| *n >= window / 2 || away >= window.saturating_sub(1))
-                    {
-                        return Ok(None);
-                    }
-                    at.space(space);
-                    at.entry(Some(id));
-                    let admission = crate::transmission::admit(ctx, id)?;
-                    if let Some(count) = count
-                        && admission.is_some()
-                    {
-                        *count += 1;
-                        away += 1;
-                    }
-                    Ok(admission)
-                })?;
+                let ready = sendable(
+                    ctx,
+                    slots,
+                    &at,
+                    Some(&reading),
+                    &mut retired.keys,
+                    |ctx, space, id| {
+                        if reading.reserved.contains(&id) && !retired.ids.contains(&id) {
+                            return Ok(None);
+                        }
+                        let count = crate::sequencer::partner(ctx.tx, space)?.map(|peer| {
+                            used.entry(rtk_proto::BrokerId::from_key(&peer.key))
+                                .or_default()
+                        });
+                        if count
+                            .as_deref()
+                            .is_some_and(|n| *n >= window / 2 || away >= window.saturating_sub(1))
+                        {
+                            return Ok(None);
+                        }
+                        at.space(space);
+                        at.entry(Some(id));
+                        let admission = crate::transmission::admit(ctx, id)?;
+                        if let Some(count) = count
+                            && admission.is_some()
+                        {
+                            *count += 1;
+                            away += 1;
+                        }
+                        Ok(admission)
+                    },
+                )?;
                 Ok((retired, ready))
             })();
             at.finished(prepared)
@@ -3446,6 +3621,31 @@ impl Endpoint {
         .await
     }
 
+    /// Why this send ended with `outcome`, in words where this device knows what helps.
+    pub async fn send_refusal(&self, id: OutboxId, outcome: Outcome) -> SdkError {
+        if outcome != Outcome::PolicyDenied {
+            return outcome.into();
+        }
+        let left_behind = self
+            .run(move |ctx| {
+                let entry = load(ctx.tx, id)?.ok_or(Outcome::NotFound)?;
+                let server: Option<rtk_crypto::VerifyingKey> = ctx.tx.get(UPLOADED_TO, &id.0)?;
+                Ok(match server {
+                    Some(server) => server != crate::sequencer::key(ctx, entry.space)?,
+                    None => false,
+                })
+            })
+            .await;
+        match left_behind {
+            Ok(true) => SdkError::RecoveryStep {
+                outcome,
+                reason: "Not sent. This conversation moved to a new server while the message waited, and its file was still on the old one. Attach the file again and send a new message.",
+            },
+            Ok(false) => outcome.into(),
+            Err(error) => error,
+        }
+    }
+
     /// Where an outbox entry stands, or `None` where its source burned and the log can still show
     /// what became of it.
     pub(crate) async fn known_status(&self, id: OutboxId) -> Result<Option<OutboxStatus>> {
@@ -3482,7 +3682,10 @@ impl Endpoint {
     pub async fn sent_ref(&self, id: OutboxId) -> Result<MessageRef> {
         self.run(move |ctx| {
             let entry = load(ctx.tx, id)?.ok_or(SdkError::Outcome(Outcome::NotFound))?;
-            if known_removal(ctx, &entry) || burned_unanswered(ctx, &entry)? {
+            if orphaned(ctx.tx, &entry)?
+                || known_removal(ctx, &entry)
+                || burned_unanswered(ctx, &entry)?
+            {
                 return Err(Outcome::OutcomeUnknown { reason: None }.into());
             }
             match entry.state {
@@ -3545,7 +3748,7 @@ pub(crate) fn burn_draft(ctx: &Ctx<'_>, id: OutboxId) -> Result<()> {
 
 pub(crate) fn status(ctx: &Ctx<'_>, id: OutboxId) -> Result<OutboxStatus> {
     let entry = load(ctx.tx, id)?.ok_or(SdkError::Outcome(Outcome::NotFound))?;
-    if known_removal(ctx, &entry) || burned_unanswered(ctx, &entry)? {
+    if orphaned(ctx.tx, &entry)? || known_removal(ctx, &entry) || burned_unanswered(ctx, &entry)? {
         return Ok(OutboxStatus::Failed(Outcome::OutcomeUnknown {
             reason: None,
         }));

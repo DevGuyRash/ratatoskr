@@ -122,6 +122,21 @@ pub(crate) fn unopposed_times(
     ctx: &Ctx<'_>,
     principal: PrincipalId,
 ) -> Result<std::collections::BTreeMap<[u8; 32], Timestamp>> {
+    Ok(applied(ctx, principal, |_| true)?
+        .into_iter()
+        .filter_map(|record| match record.state {
+            StatementState::Applied { at } => Some((record.digest, at)),
+            _ => None,
+        })
+        .collect())
+}
+
+/// Only a signed read through the effective time proves an unopposed decision.
+pub(crate) fn applied(
+    ctx: &Ctx<'_>,
+    principal: PrincipalId,
+    matches: impl Fn(&ControllerStatementBody) -> bool,
+) -> Result<Vec<StatementRecord>> {
     let Some(read) = completed_at(ctx, principal)? else {
         return Ok(Default::default());
     };
@@ -131,13 +146,9 @@ pub(crate) fn unopposed_times(
     };
     Ok(state
         .statements
-        .iter()
-        .filter_map(|record| match record.state {
-            StatementState::Applied { at } if record.position <= through && at <= read => {
-                Some((record.digest, at))
-            }
-            _ => None,
-        })
+        .into_iter()
+        .filter(|record| matches(&record.statement.statement.body))
+        .filter(|record| matches!(record.state,StatementState::Applied { at } if record.position <= through && at <= read))
         .collect())
 }
 
@@ -168,6 +179,19 @@ pub enum ControllerWrite {
     /// It and a competing change vetoed one another: only the identity authority's
     /// re-identification resolves the controller set now (§12.9).
     Contested,
+}
+
+/// Where a reveal stands that fewer controller keys signed than reveal at once (§12.9).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RevealStanding {
+    /// No controller put it before the principal's devices.
+    Unasked,
+    /// They may still object, until then.
+    Waits(Timestamp),
+    /// One objected, or it was signed with a key that no longer counts.
+    Stopped,
+    /// Nobody objected in time.
+    Settled,
 }
 
 /// The proposal ID a pending statement or recovery event is shown and vetoed by.
@@ -896,6 +920,7 @@ fn settle_consent(ctx: &Ctx<'_>, principal: PrincipalId, state: &IdentityState) 
             body,
             ControllerStatementBody::DerivativeRelax { .. }
                 | ControllerStatementBody::DerivativeLoosen { .. }
+                | ControllerStatementBody::LiftThread { .. }
         );
         if effect == Some(None) || effect.is_some() && !apart {
             continue;
@@ -1422,6 +1447,7 @@ fn take_on(
     }
     if !fresh.is_empty() {
         keep_in_force(ctx, principal, true)?;
+        crate::secret_audit::retry(ctx, principal)?;
     }
     for event in &fresh {
         if let IdentityEvent::Record(record) = event {
@@ -1575,7 +1601,11 @@ fn replay(
         recorded: &recorded,
         verifier: ctx.inner.webauthn(),
     };
-    let mut state = rtk_identity::replay_identity(&entries, &cx, now)?;
+    let read = rtk_identity::JournalPoint {
+        position: through,
+        at: completed_at(ctx, principal)?.unwrap_or(Timestamp::from_millis(0)),
+    };
+    let mut state = rtk_identity::replay_observed_identity(&entries, &cx, now, read)?;
     // One that waits is shown, and decides nothing about the controllers yet.
     if let Some(shown) = &shown {
         state.recoveries = recoveries(shown)?;
@@ -1785,6 +1815,55 @@ enum Submission {
 }
 
 impl Endpoint {
+    /// Where the reveal `decision` names stands, by this principal's journal read to its end now.
+    pub async fn reveal_standing(
+        &self,
+        client: &BrokerClient,
+        decision: [u8; 32],
+    ) -> Result<RevealStanding> {
+        self.sync_identity(client).await?;
+        self.run(move |ctx| {
+            let principal = ctx.principal()?;
+            let same = |body: &ControllerStatementBody| {
+                matches!(body, ControllerStatementBody::RevealAllow { decision: of, .. } if *of == decision)
+            };
+            if !applied(ctx, principal, same)?.is_empty() {
+                return Ok(RevealStanding::Settled);
+            }
+            let state = state_of(ctx, principal)?;
+            let last = state
+                .statements
+                .iter()
+                .rfind(|record| same(&record.statement.statement.body));
+            Ok(match last.map(|record| &record.state) {
+                None => RevealStanding::Unasked,
+                Some(StatementState::Pending(change)) => RevealStanding::Waits(change.window_ends),
+                Some(StatementState::Applied { at }) => RevealStanding::Waits(*at),
+                Some(_) => RevealStanding::Stopped,
+            })
+        })
+        .await
+    }
+
+    /// Whether a reveal of `secret` waits for objections, or can be carried out since, as far as this
+    /// device read the principal's journal.
+    pub async fn reveal_waits(&self, secret: rtk_types::SecretHandleId) -> Result<bool> {
+        self.run(move |ctx| {
+            let state = state_of(ctx, ctx.principal()?)?;
+            Ok(state.statements.iter().any(|record| {
+                matches!(record.statement.statement.body, ControllerStatementBody::RevealAllow { secret: of, .. } if of == secret)
+                    && match &record.state {
+                        StatementState::Pending(_) => true,
+                        StatementState::Applied { at } => {
+                            ctx.now < at.saturating_add(rtk_types::defaults::SETTLED_REVEAL_LIFETIME)
+                        }
+                        _ => false,
+                    }
+            }))
+        })
+        .await
+    }
+
     /// Journal one of this principal's identity events at its sequencer, record the receipt
     /// and broadcast the event into every space it belongs to. The event must already be what
     /// the caller means: the dry run refuses what the evaluators would refuse. `access` is this
@@ -1822,6 +1901,7 @@ impl Endpoint {
                                     ControllerStatementBody::ConsentReset { .. }
                                         | ControllerStatementBody::DerivativeRelax { .. }
                                         | ControllerStatementBody::DerivativeLoosen { .. }
+                                        | ControllerStatementBody::LiftThread { .. }
                                 )
                         }) && unread(ctx, &settle(ctx)?)?
                         {
@@ -1912,7 +1992,13 @@ impl Endpoint {
             body if body.is_consent_change() => {
                 self.submit_consent(client, statement, digest).await
             }
-            _ => {
+            body => {
+                let answers = matches!(
+                    body,
+                    ControllerStatementBody::Approval { .. }
+                        | ControllerStatementBody::DispatchAllow { .. }
+                        | ControllerStatementBody::RevealAllow { .. }
+                );
                 let state = self
                     .submit_identity(
                         client,
@@ -1921,6 +2007,10 @@ impl Endpoint {
                         None,
                     )
                     .await?;
+                if answers {
+                    // The receipt proves this position alone. Learn the prefix before answering.
+                    return write_of(&self.sync_identity(client).await?, digest);
+                }
                 write_of(&state, digest)
             }
         }
@@ -2322,6 +2412,7 @@ impl Endpoint {
         self.read_journal(client, principal, None).await?;
         self.run_changed(move |ctx| {
             let state = settle(ctx)?;
+            crate::consent_ask::settle(ctx)?;
             keep_in_force(ctx, principal, false)?;
             crate::declaration::catch_up(ctx, principal)?;
             relay_open(ctx, &state)?;

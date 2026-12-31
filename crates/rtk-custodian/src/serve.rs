@@ -26,6 +26,14 @@ use zeroize::Zeroizing;
 
 /// Largest secret value the ingest socket accepts.
 pub const MAX_VALUE_BYTES: u64 = 1024 * 1024;
+/// Maximum waiting local entry plans at a remote custodian.
+pub const MAX_ENTRY_PLANS: usize = 32;
+/// Maximum simultaneous connections on the creator's entry socket.
+pub const MAX_ENTRY_CONNECTIONS: usize = 8;
+/// One connection covers authentication, preview and upload.
+pub const ENTRY_CONNECTION_MINUTES: u64 = 3;
+/// Upper bound on the activation proposal and its local entry plan.
+pub const IMPORT_PROPOSAL_LIFETIME: rtk_types::DurationMs = rtk_types::DurationMs::from_mins(15);
 /// Value frames of `rtk secret put` carry at most this many bytes.
 pub const VALUE_CHUNK: usize = 64 * 1024;
 /// Connections served at once on both sockets together.
@@ -282,6 +290,10 @@ async fn serve_gate(
 pub async fn answer_gate(custodian: &Custodian, call: GateCall) -> GateAnswer {
     let refused = |e: Error| GateAnswer::Refused(e.outcome);
     match call {
+        // Local gate clients have a separate creator channel.
+        GateCall::PlanEntry { .. } | GateCall::ActivateEntry { .. } => {
+            GateAnswer::Refused(Outcome::CapabilityAbsent)
+        }
         // Remote maintenance requires the separate transport's class and publication checks.
         GateCall::BackupCustody { .. } | GateCall::RotateCustodian { .. } => {
             GateAnswer::Refused(Outcome::CapabilityAbsent)
@@ -376,7 +388,19 @@ pub async fn answer_gate(custodian: &Custodian, call: GateCall) -> GateAnswer {
             .destroy_cell(cell)
             .await
             .map_or_else(refused, |()| GateAnswer::Done),
+        GateCall::ConnectWebhook {
+            call,
+            internal,
+            source,
+        } => custodian.connect_webhook(*call, internal, source).await,
+        GateCall::ReleaseWebhook { nonce, allowed } => {
+            custodian.release_webhook(nonce, allowed).await
+        }
         GateCall::Use(call) => GateAnswer::Use(custodian.use_secret(*call).await),
+        GateCall::RecordDenial(passport) => custodian
+            .record_denial(&passport)
+            .await
+            .map_or_else(refused, |entry| GateAnswer::Ledger(vec![entry])),
         GateCall::ActivatedGrants {
             space,
             policy,
@@ -485,6 +509,11 @@ pub async fn answer_gate(custodian: &Custodian, call: GateCall) -> GateAnswer {
             .explain_page(handle, Some(after))
             .await
             .map_or_else(refused, GateAnswer::Explained),
+        GateCall::Classify { uses, mut evidence } => {
+            crate::adapter::registry::observe_operations(&uses, &mut evidence);
+            custodian.inner.designations.classify(&uses, &mut evidence);
+            GateAnswer::Classified(evidence)
+        }
         GateCall::AdapterClasses { operations } => {
             if operations.len() > 256 {
                 return refused(crate::Error::new(
@@ -525,6 +554,13 @@ pub async fn answer_gate(custodian: &Custodian, call: GateCall) -> GateAnswer {
                         .find(|((owner, _), item)| *owner == principal && item.seq == seq)
                         .map(|(_, item)| item),
                 };
+                if let Some(payload) = copy.and_then(|copy| copy.payload.as_ref()) {
+                    let bundle = crate::PolicyBundle::decode(&payload.policy)?;
+                    custodian
+                        .inner
+                        .designations
+                        .require_signed_version(state, &bundle.policy)?;
+                }
                 Ok(GateAnswer::RelayCopy(copy.cloned().map(Box::new)))
             })
             .await

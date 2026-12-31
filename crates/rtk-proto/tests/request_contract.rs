@@ -58,7 +58,7 @@ proptest! {
 
     #[test]
     fn contract_requests_round_trip(op in "[a-z.]{1,30}", args in prop::collection::vec(any::<u8>(), 0..1024), deadline in any::<u64>(), contract in any::<bool>()) {
-        let request = RequestPayload { op, args, deadline: Timestamp::from_millis(deadline), independently_reproducible_evidence: contract };
+        let request = RequestPayload { feedback_key: None, op, args, deadline: Timestamp::from_millis(deadline), independently_reproducible_evidence: contract };
         let bytes = rtk_codec::to_vec(&request).unwrap();
         prop_assert_eq!(rtk_codec::from_slice::<RequestPayload>(&bytes).unwrap(), request);
     }

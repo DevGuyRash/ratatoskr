@@ -4,18 +4,22 @@
 #[cfg(target_os = "linux")]
 #[path = "../../rtk-broker/tests/common/mod.rs"]
 mod common;
+#[path = "support/dropbox.rs"]
+mod dropbox;
 #[cfg(target_os = "linux")]
 #[allow(dead_code)] // The fixture of the secret suite; one test here needs part of it.
 #[path = "support/secret.rs"]
 mod secret;
 mod support;
+#[cfg(target_os = "linux")]
+use dropbox::post_to_box;
+use dropbox::{creator, deposit, holder_trusting, plain_box, search};
 
 use rtk_api::{dto::*, ops};
 use rtk_links::{linkbox, urls::OpenUrl};
-use rtk_net::{Destination, InternalDestination, Network, NetworkPolicy, Protocol};
+use rtk_net::Network;
 use rtk_testkit::agents::{AgentResponse, NaiveAgent, Reach};
 use rtk_types::{HasOutcome, Outcome};
-use std::sync::Arc;
 use support::{Daemon, completed};
 
 /// Build every executable these tests run before any daemon starts: a daemon re-execs itself,
@@ -49,49 +53,10 @@ fn holder(state: &std::path::Path, origin: &str) -> Network {
     holder_trusting(std::fs::read(state.join("broker/tls.der")).unwrap(), origin)
 }
 
-fn holder_trusting(ca: Vec<u8>, origin: &str) -> Network {
-    let destination = Destination::parse(origin).unwrap();
-    let mut policy = NetworkPolicy::default();
-    policy.allowed_origins.insert(destination.origin().clone());
-    policy
-        .allowed_ports
-        .insert((Protocol::Https, destination.port()));
-    policy.internal_destinations.push(InternalDestination {
-        origin: destination.origin().clone(),
-        addresses: [std::net::Ipv4Addr::LOCALHOST.into()].into(),
-    });
-    let tls = rtk_net::tls::ClientTls::new(
-        rtk_net::tls::TrustRoots::Private(vec![ca.into()]),
-        None,
-        None,
-        Arc::new(rtk_env::SystemClock),
-    )
-    .unwrap();
-    Network::new(policy, Arc::new(rtk_net::SystemDns::new().unwrap()), tls)
-}
-
 // Supply public trust anchors before the journey. Neither agent can call the daemon.
 fn reader(daemon: &Daemon, reach: Reach) -> NaiveAgent {
     let root = std::fs::read(daemon.state.path().join("broker/tls.der")).unwrap();
     NaiveAgent::trusting(reach, root.into())
-}
-
-async fn creator(daemon: &Daemon, up: &UpResult) -> rtk_identity::DeviceCertificate {
-    let devices = completed(
-        daemon
-            .call::<ops::DeviceList>(&PrincipalPageRequest {
-                principal: up.principal,
-                cursor: None,
-                limit: 64,
-            })
-            .await,
-    );
-    devices
-        .items
-        .into_iter()
-        .map(|view| view.certificate.decode().unwrap().statement)
-        .find(|certificate| certificate.device == up.device)
-        .unwrap()
 }
 
 fn upgrade(page: &AgentResponse) -> Option<&str> {
@@ -435,96 +400,12 @@ async fn rtk_paste_prints_a_url_that_opens_once_and_a_passphrase_makes_it_l2() {
     assert!(!status.success(), "{empty}");
 }
 
-/// A stranger with the URL and `age`: fetch the drop box, open its descriptor against the
-/// creator's certificate, seal to the receiver key and post with the bearer. Returns the
-/// status of the post, or the refusal that hid the box before there was anything to post.
-async fn deposit(
-    network: &Network,
-    certificate: &rtk_identity::DeviceCertificate,
-    url: &str,
-    link: rtk_types::LinkId,
-    content: &[u8],
-) -> Result<u16, Outcome> {
-    post_to_box(network, certificate, url, link, |descriptor| {
-        let key: age::x25519::Recipient = descriptor.receiver.age_recipient.parse().unwrap();
-        age::encrypt(&key, content).unwrap()
-    })
-    .await
-}
-
-/// A stranger's post to the box at `url`, sealed as `seal` says from the descriptor that
-/// `certificate`'s device signed.
-async fn post_to_box(
-    network: &Network,
-    certificate: &rtk_identity::DeviceCertificate,
-    url: &str,
-    link: rtk_types::LinkId,
-    seal: impl FnOnce(&rtk_links::dropbox::OpenedDropBox) -> Vec<u8>,
-) -> Result<u16, Outcome> {
-    let mut open = OpenUrl::parse(url).unwrap();
-    let boxed = rtk_links::client::fetch_box(network, &mut open, false)
-        .await
-        .map_err(|error| error.outcome())?;
-    let descriptor =
-        rtk_links::dropbox::open_box(&boxed, &open.fragment, None, certificate, link).unwrap();
-    let bearer = descriptor.credential.expose_for_redemption();
-    let post = format!(
-        "{}/l/{}",
-        open.fragment.origin().as_str(),
-        data_encoding::BASE32_NOPAD.encode(link.as_bytes())
-    );
-    let mut request = rtk_net::HttpRequest::new(
-        http::Method::POST,
-        Destination::parse(&post).unwrap(),
-        zeroize::Zeroizing::new(seal(&descriptor)),
-    );
-    request.headers.insert(
-        http::header::CONTENT_TYPE,
-        http::HeaderValue::from_static("application/age"),
-    );
-    request.headers.insert(
-        http::header::AUTHORIZATION,
-        http::HeaderValue::from_str(&format!("Bearer {}", bearer.as_str())).unwrap(),
-    );
-    Ok(network
-        .send(
-            request,
-            rtk_net::Limits {
-                absolute: rtk_types::DurationMs::from_secs(65),
-                ..Default::default()
-            },
-            rtk_net::SendProgress::default(),
-        )
-        .await
-        .unwrap()
-        .status
-        .as_u16())
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn rtk_link_create_makes_a_drop_box_whose_deposits_the_daemon_screens() {
     let (mut daemon, up) = bootstrap().await;
     let space = up.solo.space;
     let certificate = creator(&daemon, &up).await;
-    let request = LinkCreateRequest {
-        passphrase_transfer: None,
-        uses: Some(3),
-        shortener: None,
-        space,
-        level: rtk_types::LinkLevel::L1,
-        verb: rtk_policy::LinkVerb::Post,
-        mode: rtk_policy::RetrievalMode::Repeatable,
-        messages: vec![],
-        expiry: rtk_env::Clock::now(&rtk_env::SystemClock)
-            .saturating_add(rtk_types::DurationMs::from_hours(2)),
-        rights: vec![],
-        gateway: None,
-        approval: None,
-        gateway_endpoint: None,
-        secret_intake: None,
-        join: None,
-        enroll: None,
-    };
+    let request = plain_box(space);
     read_handle(&daemon, &request).await;
     let args = serde_json::to_string(&request).unwrap();
     let (status, created) = daemon.cli(&["link", "create", "--args", &args], None).await;
@@ -580,33 +461,6 @@ async fn rtk_link_create_makes_a_drop_box_whose_deposits_the_daemon_screens() {
     );
 }
 
-/// Wait for the messages `query` finds in `space`.
-async fn search(daemon: &Daemon, space: rtk_types::SpaceId, query: &str) -> Vec<MessageView> {
-    tokio::time::timeout(support::WAIT, async {
-        loop {
-            let found = completed(
-                daemon
-                    .call::<ops::MessageSearch>(&SearchRequest {
-                        space: Some(space),
-                        query: query.into(),
-                        page: PageRequest {
-                            space: Some(space),
-                            cursor: None,
-                            limit: 10,
-                        },
-                    })
-                    .await,
-            );
-            if !found.items.is_empty() {
-                break found.items;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        }
-    })
-    .await
-    .unwrap_or_else(|_| panic!("no message matches {query:?}"))
-}
-
 /// A secret drop box of the fixture's daemon, and what a depositor needs to post to it.
 #[cfg(target_os = "linux")]
 struct SecretBox {
@@ -627,16 +481,20 @@ impl SecretBox {
         let metadata: SecretMetadataInput =
             serde_json::from_value(fixture.metadata(0, |_| {})).unwrap();
         let request = LinkCreateRequest {
+            receive_for: None,
+            drop_offer: None,
             passphrase_transfer: None,
             uses: Some(uses),
             shortener: None,
             space: fixture.up.solo.space,
             level: rtk_types::LinkLevel::L1,
             verb: rtk_policy::LinkVerb::Post,
-            mode: rtk_policy::RetrievalMode::Repeatable,
+            mode: Some(rtk_policy::RetrievalMode::Repeatable),
             messages: vec![],
-            expiry: rtk_env::Clock::now(&rtk_env::SystemClock)
-                .saturating_add(rtk_types::DurationMs::from_hours(2)),
+            expiry: Some(
+                rtk_env::Clock::now(&rtk_env::SystemClock)
+                    .saturating_add(rtk_types::DurationMs::from_hours(2)),
+            ),
             rights: vec![],
             gateway: None,
             approval: None,

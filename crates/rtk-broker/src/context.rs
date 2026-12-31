@@ -9,7 +9,7 @@ use rtk_identity::IdentityAuthorityKeyCertificate;
 use rtk_policy::{BrokerConsentFilter, OperationRegistry};
 use rtk_proto::{BrokerId, Scope};
 use rtk_store::{JournalApplier, JournalStore, PrimaryStore};
-use rtk_types::{DeviceId, DurationMs, OrgId, PrincipalId, SpaceId, Timestamp};
+use rtk_types::{DeviceId, DurationMs, OrgId, PrincipalId, SpaceId, Timestamp, WakeLevel};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
@@ -54,6 +54,8 @@ pub(crate) type Consents = HashMap<PrincipalId, (Vec<u8>, Arc<BrokerConsentFilte
 
 /// Broker-wide state.
 pub(crate) struct Shared<P, J> {
+    pub(crate) appointed: Option<rtk_types::SpaceId>,
+    pub(crate) archive: Option<crate::succession::Archive>,
     pub trace: std::sync::OnceLock<Arc<dyn rtk_env::TraceSink>>,
     pub(crate) enrollment: Option<Arc<dyn crate::DeviceCodeService>>,
     /// Requests of devices without an identity, for their org's authority to take (§4.2).
@@ -93,6 +95,8 @@ pub(crate) struct Shared<P, J> {
     pub(crate) audit: crate::audit::AuditStore,
     pub(crate) blobs: crate::blob::BlobStore,
     pub(crate) federation: Option<Arc<crate::federation::Federation>>,
+    /// Replacements that are asked for readers of copies (§8.8).
+    pub(crate) sources: crate::projection::Sources,
     pub(crate) pools: crate::pool::Pools,
     /// What the broker offers in capability negotiation (§23.4).
     pub(crate) offer: rtk_proto::CapabilityOffer,
@@ -116,6 +120,13 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
+    pub(crate) fn archive_for(
+        &self,
+        space: rtk_types::SpaceId,
+    ) -> Option<crate::succession::Archive> {
+        self.archive.filter(|a| a.space == space)
+    }
+
     pub(crate) fn check_running(&self) -> crate::BrokerResult<()> {
         if self.cancel.is_cancelled() {
             Err(crate::BrokerError::refused(
@@ -274,6 +285,52 @@ where
                 .insert((principal, Some(device)));
         }
         Ok(revoked)
+    }
+
+    pub(crate) async fn consent_ceiling(
+        &self,
+        filter: Arc<rtk_policy::BrokerConsentFilter>,
+        now: Timestamp,
+        action: rtk_proto::ConsentAction,
+        mut world: rtk_policy::ConsentWorld,
+    ) -> BrokerResult<Option<WakeLevel>> {
+        if !filter.applies_at(now, action) {
+            return Ok(Some(WakeLevel::Interrupt));
+        }
+        if let Some((maximum, window)) = filter.rate_limit() {
+            let category = match action {
+                rtk_proto::ConsentAction::Wake => "consent-wake",
+                rtk_proto::ConsentAction::Contact => "consent-contact",
+                _ => "consent-dispatch",
+            };
+            let Some(used) =
+                self.limiter
+                    .consent_usage(category, filter.principal, maximum, window, now)
+            else {
+                return Ok(None);
+            };
+            world.rate_usage = Some((window, used));
+        }
+        self.journals
+            .compute()
+            .submit(move || {
+                for wake in [
+                    WakeLevel::Interrupt,
+                    WakeLevel::Urgent,
+                    WakeLevel::Normal,
+                    WakeLevel::None,
+                ] {
+                    if filter.permits(now, action, wake, &world, &[], now)? {
+                        return Ok(Some(wake));
+                    }
+                    if action != rtk_proto::ConsentAction::Wake {
+                        break;
+                    }
+                }
+                Ok::<_, rtk_policy::PolicyError>(None)
+            })?
+            .await?
+            .map_err(crate::BrokerError::from)
     }
 
     /// The principal's broker-enforced consent filter projection, if it published one. The

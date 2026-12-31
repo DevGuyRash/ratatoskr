@@ -7,7 +7,7 @@ use crate::{
 use rtk_crypto::{
     BrokerFrankingKey, ContentCommitment, FrankingContext, FrankingKey, FrankingTag, VerifyingKey,
 };
-use rtk_proto::{SealedBody, SignedAnnotation, SignedHeader};
+use rtk_proto::{FRANKING_VERSION, SealedBody, SignedAnnotation, SignedHeader};
 use rtk_types::{DeviceId, EvidenceStatus, MessageRef, Outcome, Seq, SpaceId, Timestamp};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
@@ -95,8 +95,8 @@ impl FrankedReport {
             annotation,
         })
     }
-    /// Explicit disclosure encoding, in a zeroizing buffer. Four canonical RCE byte strings:
-    /// plaintext, opening, signed header, signed annotation. No secret type implements serde.
+    /// Explicit disclosure encoding, in a zeroizing buffer. Five canonical RCE byte strings:
+    /// version, plaintext, opening, signed header, signed annotation. No secret type implements serde.
     pub fn encode(&self) -> Result<Zeroizing<Vec<u8>>, Error> {
         let header = rtk_codec::to_vec(&self.header)?;
         let annotation = rtk_codec::to_vec(&self.annotation)?;
@@ -105,11 +105,12 @@ impl FrankedReport {
         let capacity = self
             .plaintext
             .len()
-            .checked_add(32 + 40)
+            .checked_add(FRANKING_VERSION.len() + 32 + 50)
             .and_then(|n| n.checked_add(header.len()))
             .and_then(|n| n.checked_add(annotation.len()))
             .ok_or(Error::Invalid("report too large"))?;
         let mut out = Zeroizing::new(Vec::with_capacity(capacity));
+        rtk_codec::write_bytes(&mut out, FRANKING_VERSION.as_bytes());
         rtk_codec::write_bytes(&mut out, &self.plaintext);
         rtk_codec::write_bytes(&mut out, self.opening.expose_secret());
         rtk_codec::write_bytes(&mut out, &header);
@@ -124,6 +125,9 @@ impl FrankedReport {
             return Err(Error::Invalid("report too large"));
         }
         let mut rest = bytes;
+        if rtk_codec::read_bytes(&mut rest)? != FRANKING_VERSION.as_bytes() {
+            return Err(Error::Invalid("report version"));
+        }
         let plaintext = rtk_codec::read_bytes(&mut rest)?;
         let opening = rtk_codec::read_bytes(&mut rest)?;
         let header = rtk_codec::read_bytes(&mut rest)?;
@@ -141,6 +145,7 @@ impl FrankedReport {
         );
         Self::from_parts(Zeroizing::new(plaintext.to_vec()), key, header, annotation)
     }
+    /// The exact opening includes all file keys, even for expired uses (§9.4).
     pub fn plaintext(&self) -> &[u8] {
         &self.plaintext
     }

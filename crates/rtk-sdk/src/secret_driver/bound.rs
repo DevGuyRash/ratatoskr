@@ -331,3 +331,67 @@ pub fn preflight(answer: rtk_custodian::protocol::GateAnswer) -> Result<Prefligh
         _ => Err(rtk_types::Outcome::Malformed.into()),
     }
 }
+
+/// Record a use refused before submission. The cell signs no parameters, token
+/// or journal claim and this call can only add a refusal to the use ledger.
+pub async fn record_denial(
+    endpoint: &Endpoint,
+    gate: &impl super::Gate,
+    (space, handle): (SpaceId, rtk_types::SecretHandleId),
+    name: &str,
+    request_id: RequestId,
+    on_behalf_of: Option<PrincipalId>,
+) -> Result<()> {
+    use rtk_custodian::protocol::{GateAnswer, GateCall};
+    use rtk_types::Outcome;
+
+    let principal = endpoint.identity().await?.certificate.statement.principal;
+    let key = SigningKey::generate(&mut rtk_crypto::OsRng, rtk_crypto::KeyClass::Session);
+    let nonce = endpoint.run(|ctx| Ok(ctx.random::<32>())).await?;
+    let answer = gate
+        .ask(GateCall::RegisterCell {
+            kind: rtk_custodian::CellKind::Execution,
+            principal,
+            key: key.verifying_key(),
+            valid_until: endpoint.now().saturating_add(CELL_LIFETIME),
+            need_bits: 0,
+        })
+        .await?;
+    let GateAnswer::Cell { cell, attestation } = answer else {
+        return Err(match answer {
+            GateAnswer::Refused(outcome) => outcome,
+            _ => Outcome::Malformed,
+        }
+        .into());
+    };
+    let request = UseRequest {
+        handle,
+        use_name: name.to_owned(),
+        parameters: Vec::new(),
+        space,
+        request_id,
+        effect: rtk_proto::UseEffect::Internal,
+        clause: name.to_owned(),
+        nonce,
+        cell_key: key.verifying_key(),
+        attestation,
+        on_behalf_of,
+    };
+    let result = async {
+        let passport = Signed::sign(request, &key).map_err(domain)?;
+        gate.ask(GateCall::RecordDenial(Box::new(passport))).await
+    }
+    .await;
+    let _ = gate.ask(GateCall::DestroyCell { cell }).await;
+    let entries = match result? {
+        GateAnswer::Ledger(entries) => entries,
+        GateAnswer::Refused(outcome) => return Err(outcome.into()),
+        _ => return Err(Outcome::Malformed.into()),
+    };
+    let [entry] = entries.as_slice() else {
+        return Err(Outcome::Malformed.into());
+    };
+    super::queue_ledger(endpoint, space, entry)
+        .await
+        .map(drop)
+}

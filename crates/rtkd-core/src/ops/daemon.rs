@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// Shutdown of the endpoint supervisor is owned by `rtkd run`, never by a detached task.
 #[derive(Clone)]
 pub struct Lifecycle {
-    #[cfg(all(target_os = "linux", feature = "egress-proxy"))]
+    #[cfg(all(any(unix, windows), feature = "egress-proxy"))]
     pub(crate) approvals: crate::secret_run::implementation::PendingApprovals,
     endpoint_running: Arc<AtomicBool>,
     veiled_available: Arc<AtomicBool>,
@@ -19,7 +19,7 @@ pub struct Lifecycle {
 impl Default for Lifecycle {
     fn default() -> Self {
         Self {
-            #[cfg(all(target_os = "linux", feature = "egress-proxy"))]
+            #[cfg(all(any(unix, windows), feature = "egress-proxy"))]
             approvals: Default::default(),
             endpoint_running: Arc::new(AtomicBool::new(true)),
             veiled_available: Default::default(),
@@ -183,7 +183,11 @@ pub(super) async fn dispatch(
                     Error::denied(
                         "a system install needs an administrator: run `rtk install --system` with the released `rtkd` in an elevated terminal",
                     )
-                } else if cfg!(any(target_os = "linux", target_os = "macos")) {
+                } else if cfg!(any(
+                    target_os = "linux",
+                    target_os = "macos",
+                    target_os = "freebsd"
+                )) {
                     Error::denied(
                         "a system install needs root: run `rtk install --system` with the released `rtkd` as root",
                     )
@@ -229,7 +233,12 @@ async fn status(operation: OperationId, context: &DispatchContext) -> Result<Val
         }
     }
     // An installed custodian is its own service: it runs if it answers its client.
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        windows
+    ))]
     if let Some(peer @ crate::custody::CustodianPeer::Service(_)) = &context.custodian {
         running.retain(|role| *role != rtk_api::dto::DaemonRole::Custodian);
         match peer.describe().await {
@@ -317,6 +326,7 @@ async fn status(operation: OperationId, context: &DispatchContext) -> Result<Val
         .map(|(by, ahead)| rtk_api::dto::ClockDifference { by, ahead });
     let mut expiring: Vec<rtk_api::dto::Expiring> = Vec::new();
     let (mut foreign_codes, mut accepted_codes) = (Vec::new(), Vec::new());
+    let mut stopped: Vec<rtk_api::dto::StoppedSpace> = Vec::new();
     for agent in context
         .endpoint
         .iter()
@@ -328,6 +338,7 @@ async fn status(operation: OperationId, context: &DispatchContext) -> Result<Val
                 expiring.push(overdue);
             }
         }
+        stopped.extend(crate::contradictions::stopped(&agent).await?);
         let accepted = agent.endpoint().accepted_first_codes().await;
         for code in accepted.map_err(domain)? {
             let mut description = code.describe();
@@ -439,6 +450,7 @@ async fn status(operation: OperationId, context: &DispatchContext) -> Result<Val
             rejoining,
             removals,
             unpublished,
+            stopped,
             org_roots,
             partners,
             partners_refused,

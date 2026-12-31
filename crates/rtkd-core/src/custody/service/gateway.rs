@@ -48,7 +48,7 @@ async fn exchange(peer: &ServicePeer, mut stream: rtk_ipc::LocalStream) -> Resul
 
 pub async fn gateway_service(stop: impl Future<Output = ()>) -> Result<()> {
     let service = Service::Gateway;
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "freebsd"))]
     crate::service::await_custodian(service)?;
     let peer = Arc::new(ServicePeer::open(service)?);
     let installation = peer.installation();
@@ -83,7 +83,7 @@ pub async fn gateway_service(stop: impl Future<Output = ()>) -> Result<()> {
     )
     .lines();
     let mut calls = JoinSet::new();
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "freebsd"))]
     let mut probes = JoinSet::new();
     let mut ready = false;
     let mut serving = false;
@@ -110,9 +110,9 @@ pub async fn gateway_service(stop: impl Future<Output = ()>) -> Result<()> {
                 }
                 if !ready {
                     crate::service::notify_ready()?;
-                    #[cfg(target_os = "macos")]
+                    #[cfg(any(target_os = "macos", target_os = "freebsd"))]
                     {
-                        // launchd waits for a live listener. Bind only after the released
+                        // The installer waits for a live listener. Bind only after the released
                         // child has announced HTTPS readiness or first-time provisioning.
                         let socket = rtk_ipc::PeerListener::bind(
                             state.join("ready.sock"), rtk_ipc::current_user_id(),

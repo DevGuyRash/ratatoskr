@@ -167,6 +167,10 @@ async fn a_sequenced_host_destination_starts_history_at_its_own_item() {
     };
     destination.id = destination.expected_id().unwrap();
     let info = s.bob.endpoint.space_info(s.id).await.unwrap();
+    let mut shortener = destination.clone();
+    shortener.kind = DestinationKind::Shortener;
+    shortener.placement = Placement::EndpointLocal;
+    shortener.id = shortener.expected_id().unwrap();
     let id = s
         .bob
         .endpoint
@@ -178,7 +182,7 @@ async fn a_sequenced_host_destination_starts_history_at_its_own_item() {
                 policy_generation: info.policy_generation,
                 issued_at: s.pki.now(),
                 refresh_interval: DurationMs::from_days(1),
-                destinations: vec![destination],
+                destinations: vec![destination, shortener],
                 persists_plaintext_to_disk: false,
                 user_backup: false,
                 backup_includes_custodian_keys: false,
@@ -193,6 +197,45 @@ async fn a_sequenced_host_destination_starts_history_at_its_own_item() {
     s.apply_through(seq).await;
     let after = s.history().await;
     assert_eq!(&after[..before.len()], &before);
+    let inventory = s.alice.endpoint.space_inventories(s.id).await.unwrap();
+    assert_eq!(inventory.exported.host_readable_disclosures, 1);
+    let reason = inventory
+        .combinations
+        .reductions
+        .iter()
+        .find(|r| r.id.to_string() == "LR-15")
+        .unwrap();
+    assert!(reason.description.contains("shortener"));
+    assert!(!reason.description.contains("consent"));
+    let path = s
+        .bob
+        .endpoint
+        .declare_backup_paths(s.id, false, true)
+        .await
+        .unwrap();
+    s.apply_through(s.sender.wait_accepted(path, WAIT).await.unwrap())
+        .await;
+    assert!(
+        s.alice
+            .endpoint
+            .space_inventories(s.id)
+            .await
+            .unwrap()
+            .combinations
+            .reductions
+            .iter()
+            .any(|r| r.id.to_string() == "LR-16")
+    );
+    let renewed = s
+        .bob
+        .endpoint
+        .refresh_egress_declaration(s.id)
+        .await
+        .unwrap();
+    s.apply_through(s.sender.wait_accepted(renewed, WAIT).await.unwrap())
+        .await;
+    let inventory = s.alice.endpoint.space_inventories(s.id).await.unwrap();
+    assert_eq!(inventory.exported.host_readable_disclosures, 1);
     let current = after.last().unwrap();
     assert_eq!(current.from.seq, seq);
     assert!(
@@ -371,4 +414,27 @@ async fn posture_expiry_starts_history_at_the_first_item_at_its_deadline() {
             .any(|p| p.description.starts_with("LR-19:"))
     );
     s.sender.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_sequencers_signed_offer_qualifies_e1() {
+    let s = Space::new(11239, false).await;
+    let reduced = async || {
+        s.bob
+            .endpoint
+            .space_inventories(s.id)
+            .await
+            .unwrap()
+            .combinations
+            .reductions
+            .iter()
+            .any(|r| r.id.to_string() == "LR-22")
+    };
+    assert!(!reduced().await);
+    s.sender.close().await;
+    s.broker.async_only();
+    let connected = BrokerClient::start(s.bob.endpoint.clone(), s.broker.connector());
+    connected.connected(WAIT).await.unwrap();
+    assert!(reduced().await);
+    connected.close().await;
 }

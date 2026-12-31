@@ -40,6 +40,9 @@ where
     Ok(head)
 }
 
+/// A dedicated original sequencer has no authority to refresh home feeds.
+pub const SPACE_FEEDS: &str = "endpoint.space-feeds";
+
 /// How long the identity authority beside this broker may take to state the head of its log.
 const HEAD_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -102,7 +105,9 @@ where
     shared.journals.require_not_fail_closed()?;
     let signed: Signed<FeedQuery> = crate::wire::decode(&frame.body)?;
     let query = signed.verify(&caller.key)?;
+    let scoped = shared.appointed.is_some() || frame.op == SPACE_FEEDS;
     if query.device != caller.device
+        || (scoped && query.spaces.len() != 1)
         || query.spaces.len() > 1024
         || query.spaces.iter().collect::<BTreeSet<_>>().len() != query.spaces.len()
     {
@@ -115,11 +120,17 @@ where
     // PRD freshness bound, and cannot be mislabeled as having preceded this snapshot.
     let mut at = shared.now();
     let mut logs = Vec::with_capacity(query.spaces.len());
-    let mut scopes = BTreeMap::from([
-        (Scope::Principal(caller.principal), None),
-        (Scope::Org(caller.org), None),
-        (Scope::Deployment, None),
-    ]);
+    let mut custody = None;
+    // A replacement answers only for the space it was appointed to.
+    let mut scopes = if scoped {
+        BTreeMap::new()
+    } else {
+        BTreeMap::from([
+            (Scope::Principal(caller.principal), None),
+            (Scope::Org(caller.org), None),
+            (Scope::Deployment, None),
+        ])
+    };
     for space in &query.spaces {
         let scope = Scope::Space(*space);
         shared.journals.settle(scope).await?;
@@ -141,7 +152,10 @@ where
     }
     visibility.established().await;
     for space in &query.spaces {
-        let observed = crate::space::observe(shared, *space, at).await?;
+        let reader = (query.control_after.is_some() && query.spaces.len() == 1)
+            .then_some((caller.address(), caller.key));
+        let observed = crate::space::observe(shared, *space, at, reader).await?;
+        custody = observed.custody;
         if let Some(through) = observed.through {
             logs.push((*space, through));
         }
@@ -262,7 +276,11 @@ where
             position,
             hash: rtk_proto::tagged_digest("ratatoskr.sdk.authority-head-set-private/2", &heads)?,
         };
-        let kt = pinned_log_head(shared).await;
+        let kt = if scoped {
+            None
+        } else {
+            pinned_log_head(shared).await
+        };
         Some(Signed::sign(
             AuthorityFeeds {
                 revocation_head: Some((head, at)),
@@ -281,8 +299,26 @@ where
     } else {
         None
     };
+    let home = if query.spaces.is_empty()
+        && feeds
+            .as_ref()
+            .is_some_and(|s| s.statement.kt_head.is_some())
+    {
+        Some(Signed::sign(
+            crate::succession::fresh::HomeCheck {
+                agreement: query.nonce,
+                device: caller.device,
+                at,
+            },
+            shared.keys.signing(),
+        )?)
+    } else {
+        None
+    };
     let snapshot = Signed::sign(
         FeedSnapshot {
+            custody,
+            home,
             nonce: query.nonce,
             device: query.device,
             spaces: query.spaces.clone(),

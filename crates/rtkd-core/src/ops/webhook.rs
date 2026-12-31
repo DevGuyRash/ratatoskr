@@ -61,7 +61,7 @@ pub(super) async fn remove(
 ) -> Result<rtk_api::dto::Committed> {
     let entry = get(context, registration).await?;
     let runtime = context.endpoint()?;
-    let client = runtime.sequencer().await?;
+    let client = runtime.sequencer_for(entry.view.space).await?;
     let committed: rtk_broker::wire::WebhookRemoved = client
         .request(
             &rtk_broker::wire::WebhookRemove {
@@ -172,6 +172,7 @@ async fn declarations(
         let view = WebhookView {
             last_ping_delivery: None,
             last_ping_possible_duplicates: None,
+            possible_duplicates: Default::default(),
             challenge: None,
             internal_exception: declaration.internal_exception,
             registration: config.id,
@@ -233,52 +234,46 @@ async fn declarations(
         Some(s) => vec![s],
         None => endpoint.spaces().await.map_err(domain)?,
     };
-    if !spaces.is_empty() {
-        let client = runtime.sequencer().await?;
-        for space in spaces {
-            let journal =
-                super::diagnostics::authority_pages(&client, rtk_proto::Scope::Space(space))
-                    .await?;
-            if !journal.iter().any(|(_,event)|matches!(event,Some(rtk_proto::AuthorityEvent::RegistrationDeclared{registrant,registration,kind:rtk_proto::RegistrationKind::Webhook,..}) if *registrant==runtime.principal() && id.is_none_or(|i|i==*registration))) {
+    for space in spaces {
+        let client = runtime.sequencer_for(space).await?;
+        let journal =
+            super::diagnostics::authority_pages(&client, rtk_proto::Scope::Space(space)).await?;
+        if !journal.iter().any(|(_,event)|matches!(event,Some(rtk_proto::AuthorityEvent::RegistrationDeclared{registrant,registration,kind:rtk_proto::RegistrationKind::Webhook,..}) if *registrant==runtime.principal() && id.is_none_or(|i|i==*registration))) {
                 continue;
             }
-            match client
-                .request::<_, MemberHookStatus>(
-                    &MemberHook {
-                        space,
-                        action: MemberHookAction::Inspect,
-                    },
-                    Duration::from_secs(30),
-                )
-                .await
-            {
-                Ok(status) if id.is_none_or(|i| i == status.registration) => {
-                    let entry = transport(space, status)?;
-                    entries.insert((space, entry.view.registration, runtime.principal()), entry);
-                }
-                Ok(_) => {}
-                Err(error)
-                    if matches!(
-                        error.outcome(),
-                        Outcome::NotFound
-                            | Outcome::CapabilityAbsent
-                            | Outcome::NotAdmitted
-                            | Outcome::PolicyDenied
-                    ) => {}
-                Err(error) => return Err(domain(error)),
+        match client
+            .request::<_, MemberHookStatus>(
+                &MemberHook {
+                    space,
+                    action: MemberHookAction::Inspect,
+                },
+                Duration::from_secs(30),
+            )
+            .await
+        {
+            Ok(status) if id.is_none_or(|i| i == status.registration) => {
+                let entry = transport(space, status)?;
+                entries.insert((space, entry.view.registration, runtime.principal()), entry);
             }
+            Ok(_) => {}
+            Err(error)
+                if matches!(
+                    error.outcome(),
+                    Outcome::NotFound
+                        | Outcome::CapabilityAbsent
+                        | Outcome::NotAdmitted
+                        | Outcome::PolicyDenied
+                ) => {}
+            Err(error) => return Err(domain(error)),
         }
     }
     Ok(entries.into_values().collect())
 }
 
 async fn removals(runtime: &EndpointRuntime, entries: &mut [Observed]) -> Result<()> {
-    if entries.is_empty() {
-        return Ok(());
-    }
-    let client = runtime.sequencer().await?;
     for group in entries.chunk_by_mut(|a, b| a.view.space == b.view.space) {
         let space = group[0].view.space;
+        let client = runtime.sequencer_for(space).await?;
         let events =
             super::diagnostics::authority_pages(&client, rtk_proto::Scope::Space(space)).await?;
         let removed: BTreeSet<_> = events
@@ -336,6 +331,7 @@ fn transport(space: SpaceId, status: MemberHookStatus) -> Result<Observed> {
     let view = WebhookView {
         last_ping_delivery: None,
         last_ping_possible_duplicates: None,
+        possible_duplicates: Default::default(),
         registration: id,
         space,
         kind: WebhookKind::MemberDelivery,
@@ -467,7 +463,7 @@ pub(super) async fn register(
     let expires = input
         .expiry
         .unwrap_or_else(|| now.saturating_add(rtk_types::DurationMs::from_days(30)));
-    let client = runtime.sequencer().await?;
+    let client = runtime.sequencer_for(space).await?;
     let status: MemberHookStatus = client
         .request(
             &MemberHook {
@@ -500,7 +496,7 @@ pub(super) async fn verify(context: &DispatchContext, id: RegistrationId) -> Res
         return Err(Error::refused(Outcome::PolicyDenied, "webhook owner"));
     }
     let space = entry.view.space;
-    let client = context.endpoint()?.sequencer().await?;
+    let client = context.endpoint()?.sequencer_for(space).await?;
     let status: MemberHookStatus = client
         .request(
             &MemberHook {

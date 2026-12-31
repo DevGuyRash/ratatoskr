@@ -11,6 +11,7 @@ use rtk_types::{ClientClass, ConfidentialityLabel};
 
 pub(crate) fn facts(
     ctx: &Ctx<'_>,
+    space: rtk_types::SpaceId,
     declarations: &[rtk_labels::inventory::SequencedDeclaration],
     policy: &SpacePolicy,
     history: &rtk_mls::HistoryPolicy,
@@ -81,6 +82,9 @@ pub(crate) fn facts(
         ..Default::default()
     };
     for member in &input.roster {
+        facts.contained_use_granted |= policy
+            .rules(member.certificate.principal)
+            .is_some_and(|rules| !rules.revoked && !rules.contained_secret_uses.is_empty());
         facts.s2_recipient_unsupported |= member.custodian_class == rtk_types::CustodianClass::Sc3;
         if let Some(posture) =
             crate::posture::current(ctx.tx, &ctx.inner.trust, member.certificate.device, ctx.now)?
@@ -105,10 +109,16 @@ pub(crate) fn facts(
             {
                 facts.host_terminated_ingest = true
             }
-            DestinationKind::Shortener => facts.shortener_or_broker_consent = true,
+            DestinationKind::Shortener => facts.shortener_attached = true,
+            DestinationKind::OpaqueServer => facts.opaque_backup = true,
             _ => {}
         }
     }
+    facts.shortener_attached |= ctx
+        .tx
+        .scan::<crate::StandingPath>("standing-plaintext-path", space.as_bytes())?
+        .into_iter()
+        .any(|(_, path)| path.shortened && !path.revoked && ctx.now < path.expires);
     facts.gateway_custodian = declarations.iter().any(|d| {
         let declaration = d.declaration();
         let destinations = &declaration.destinations;
@@ -134,6 +144,7 @@ pub(crate) fn facts(
                 })
         })
     });
+    refresh(ctx, space, &mut facts)?;
     Ok(facts)
 }
 /// Only these predicates have all their inputs in the current space projection.
@@ -148,4 +159,32 @@ pub(crate) fn scope_to_space(report: &mut rtk_labels::CombinationReport) {
         })
         .map(|rule| rule.id.to_owned())
         .collect();
+}
+
+/// Inputs that can change independently of the sequenced space policy or MLS epoch.
+pub(crate) fn refresh(
+    ctx: &Ctx<'_>,
+    space: rtk_types::SpaceId,
+    facts: &mut ConfigFacts,
+) -> Result<()> {
+    facts.broker_consent = crate::broker_consent::disclosed(ctx.tx)?;
+    facts.external_role_stale = crate::identity_bindings::live(ctx, ctx.principal()?)?
+        .iter()
+        .any(|binding| {
+            binding.revoked_at().is_none()
+                && binding.compromised_since().is_none()
+                && binding.validity_start() <= ctx.now
+                && ctx.now < binding.expiry()
+                && binding.status_high_water().is_none_or(|at| {
+                    !at.is_fresh(ctx.now, rtk_types::defaults::EXTERNAL_KEY_STATUS_POLLING)
+                })
+        });
+    facts.async_replication_only = crate::sequencer::partner(ctx.tx, space)?.is_none()
+        && ctx
+            .inner
+            .async_only
+            .load(std::sync::atomic::Ordering::Relaxed);
+    #[cfg(feature = "calls")]
+    crate::calls::label_facts(ctx, space, facts)?;
+    Ok(())
 }

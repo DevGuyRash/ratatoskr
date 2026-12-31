@@ -264,28 +264,9 @@ pub struct Base {
     pub log_ca: TestCa,
     pub bridge: Arc<Bridge<FakeTransport>>,
     pub store: BridgeStore,
+    pub pair_sessions: rtk_bridges::bridge::PairSessions,
     pub _dir: tempfile::TempDir,
 }
-/// Counts what an installed service shows its operator.
-#[allow(dead_code)]
-#[derive(Clone, Default)]
-pub struct Shown(pub Arc<std::sync::atomic::AtomicUsize>);
-impl tracing::Subscriber for Shown {
-    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
-        metadata.target() == "rtk_service" && *metadata.level() <= tracing::Level::WARN
-    }
-    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-        tracing::span::Id::from_u64(1)
-    }
-    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
-    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
-    fn event(&self, _: &tracing::Event<'_>) {
-        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    }
-    fn enter(&self, _: &tracing::span::Id) {}
-    fn exit(&self, _: &tracing::span::Id) {}
-}
-
 /// Serves the members fresh feeds until it is dropped.
 pub struct Fresh(tokio::task::JoinHandle<()>);
 impl Drop for Fresh {
@@ -294,6 +275,7 @@ impl Drop for Fresh {
     }
 }
 impl Base {
+    #[allow(clippy::too_many_arguments)]
     fn open_bridge(
         platform: Platform,
         member: &sdk::Member,
@@ -302,35 +284,39 @@ impl Base {
         store: &BridgeStore,
         transport: FakeTransport,
         clock: Arc<dyn rtk_env::Clock>,
+        pair_sessions: &rtk_bridges::bridge::PairSessions,
     ) -> Arc<Bridge<FakeTransport>> {
         // The workspace or mailbox the credential serves, and the conversation it mirrors.
         let (namespace, target) = match platform {
             Platform::Email => ("bridge@example.test", "human@example.test"),
             _ => ("team", "channel"),
         };
-        Arc::new(Bridge::new(
-            member.endpoint.clone(),
-            m.clone(),
-            store.clone(),
-            carrier,
-            Provision {
-                platform,
-                local: Local {
-                    credential: SecretHandleId::from_bytes([8; 16]),
-                    namespace: namespace.into(),
-                    target: target.into(),
+        Arc::new(
+            Bridge::new(
+                member.endpoint.clone(),
+                m.clone(),
+                store.clone(),
+                carrier,
+                Provision {
+                    platform,
+                    local: Local {
+                        credential: SecretHandleId::from_bytes([8; 16]),
+                        namespace: namespace.into(),
+                        target: target.into(),
+                    },
+                    private_repository: false,
                 },
-                private_repository: false,
-            },
-            transport,
-            workers(),
-            clock,
-            Arc::new(rtk_crypto::SigningKey::generate(
-                &mut rtk_crypto::SeededRng::from_u64(77),
-                rtk_crypto::KeyClass::Device,
-            )),
-            milestones(),
-        ))
+                transport,
+                workers(),
+                clock,
+                Arc::new(rtk_crypto::SigningKey::generate(
+                    &mut rtk_crypto::SeededRng::from_u64(77),
+                    rtk_crypto::KeyClass::Device,
+                )),
+                milestones(),
+            )
+            .with_pair_sessions(pair_sessions.clone()),
+        )
     }
 
     pub fn restart_bridge(&mut self) {
@@ -352,6 +338,7 @@ impl Base {
                 self.member.endpoint.clone(),
             ),
             pki.clock.clone(),
+            &self.pair_sessions,
         );
     }
 
@@ -1042,6 +1029,7 @@ impl Base {
             rtk_store::EndpointStore::open(role.join("bridge.db")).unwrap(),
             pki.pool.clone(),
         );
+        let pair_sessions = rtk_bridges::bridge::PairSessions::default();
         let bridge = Self::open_bridge(
             platform,
             &member,
@@ -1050,6 +1038,7 @@ impl Base {
             &store,
             FakeTransport::new(&transport_ca, &fake, pki, member.endpoint.clone()),
             clock,
+            &pair_sessions,
         );
         // Attaching is a floor right the template does not hand out; the policy issuer grants it.
         let mut rights = alice
@@ -1111,6 +1100,7 @@ impl Base {
             log_ca,
             bridge,
             store,
+            pair_sessions,
             _dir: bridge_dir,
         })
     }
@@ -1800,6 +1790,42 @@ pub fn on_large_stack<F: std::future::Future<Output = ()> + 'static>(journey: fn
         .unwrap()
         .join()
         .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+}
+
+impl Base {
+    /// Close the clients and read each database again. Startup compares against
+    /// the live home through WSS, even when the pair's own service is gone.
+    pub async fn reopen_parties(&mut self) {
+        async fn reopen(
+            world: &deployment::Deployment,
+            member: &mut sdk::Member,
+            client: &mut Arc<BrokerClient>,
+        ) {
+            client.stop().await.unwrap();
+            member.seed += 1000;
+            let mut config = world.pki.config(member.keystore.clone(), member.seed);
+            for platform in Platform::ORDER {
+                for descriptor in rtk_bridges::outbound::operation_descriptors(platform).unwrap() {
+                    config.operations.register(descriptor).unwrap();
+                }
+            }
+            let db = rtk_store::EndpointStore::open(&member.db).unwrap();
+            member.endpoint = rtk_sdk::Endpoint::open(db, config).await.unwrap();
+            *client = world.client(member).await;
+            assert_eq!(
+                client.synchronize_endpoint().await.unwrap(),
+                rtk_sdk::StartupState::Normal
+            );
+            client.register_endpoint_state().await.unwrap();
+            client.flush();
+            client.refresh_authority().await.unwrap();
+        }
+        self.pair_sessions.lock().await.clear();
+        reopen(&self.world, &mut self.member, &mut self.m).await;
+        reopen(&self.world, &mut self.bob, &mut self.b).await;
+        reopen(&self.world, &mut self.carol, &mut self.c).await;
+        self.restart_bridge();
+    }
 }
 
 /// Count replies only after the reader has caught up through the retry.

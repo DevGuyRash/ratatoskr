@@ -878,3 +878,60 @@ async fn accepting_a_report_keeps_the_surviving_prefix_sqlite() {
 async fn accepting_a_report_keeps_the_surviving_prefix_postgres() {
     accepted_report(Backend::Postgres).await;
 }
+
+/// A sealed role restriction behind a lost message leaves a restore gap, never a
+/// space closure. Reopening the same primary must still be able to load it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_journaled_role_edit_after_a_gap_survives_two_restarts() {
+    let (world, broker, [author, reader]) = World::new(Backend::Sqlite).await.unwrap();
+    let space = world.space;
+    let owner = &world.owner.endpoint;
+    let role = |expected, holders| rtk_sdk::RoleWrite {
+        role: "helpers".into(),
+        expected: rtk_types::Generation(expected),
+        rights: [rtk_policy::Right::new("burn").unwrap()].into(),
+        constraints: Default::default(),
+        holders,
+        parents: Vec::new(),
+        expires: None,
+        reason: "change helpers".into(),
+        stop: Default::default(),
+    };
+    let create = owner
+        .write_role(
+            space,
+            role(0, [world.guest.principal].into()),
+            rtk_sdk::RoleMutation::Create,
+        )
+        .await
+        .unwrap();
+    author.wait_accepted(create, WAIT).await.unwrap();
+    sdk::eventually(owner, || async {
+        owner.role_record(space, "helpers".into()).await.is_ok()
+    })
+    .await;
+    reader.close().await;
+    author.close().await;
+    broker.stop().await;
+    let older = common::older_primary(&world.env).await;
+    let broker = world.runs(&Stores::main(&world.env)).await;
+    let author = world.returns(&world.owner).await;
+    let lost = world.owner_said(&author, "after backup").await;
+    let edit = owner
+        .write_role(
+            space,
+            role(1, Default::default()),
+            rtk_sdk::RoleMutation::Edit,
+        )
+        .await
+        .unwrap();
+    let changed = author.wait_accepted(edit, WAIT).await.unwrap();
+    assert!(changed > lost.seq);
+    author.close().await;
+    broker.stop().await;
+    for _ in 0..2 {
+        let restored = world.runs(&older).await;
+        assert_eq!(restored.report.closed_spaces, [(space, lost.seq)]);
+        restored.stop().await;
+    }
+}

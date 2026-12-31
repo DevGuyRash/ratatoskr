@@ -88,6 +88,8 @@ pub(crate) struct Deferred {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct HandleRecord {
     pub display_name: String,
+    /// This custodian recognized the format of this generation at acceptance (§25 F2).
+    pub recognized: bool,
     pub space: SpaceId,
     /// The creator's capability root, pinned when the secret was accepted.
     pub creator_root: CapabilityRoot,
@@ -592,9 +594,23 @@ pub(crate) struct AuthorityWatch {
 /// Principal and scope returned by the authenticated issuer for this exact version.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct IssuerScope {
+    /// Canonical origin of the authenticated token endpoint.
     pub issuer: String,
-    pub subject: String,
+    pub subject: Option<String>,
     pub scopes: std::collections::BTreeSet<String>,
+}
+
+impl IssuerScope {
+    pub(crate) fn new(origin: &rtk_net::Origin, scope: &str, subject: Option<&str>) -> Self {
+        Self {
+            issuer: origin.as_str().to_owned(),
+            // Twin independence still needs a usable subject and a bounded scope.
+            subject: subject
+                .filter(|s| !s.trim().is_empty() && s.len() <= 512 && scope.len() <= 8192)
+                .map(str::to_owned),
+            scopes: scope.split_ascii_whitespace().map(str::to_owned).collect(),
+        }
+    }
 }
 
 /// Everything persisted, keyed by record.

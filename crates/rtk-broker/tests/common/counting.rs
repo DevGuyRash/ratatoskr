@@ -5,6 +5,8 @@ use rtk_store::*;
 use rtk_types::{DeviceId, Generation, Outcome, Seq, SpaceId, Timestamp};
 use std::sync::{Arc, Mutex};
 
+type PagePermit = tokio::sync::oneshot::Sender<()>;
+
 struct ApplyFailure {
     /// Nothing fails before a transaction of this scope began.
     after: Option<Scope>,
@@ -80,6 +82,14 @@ pub struct StandingReads {
 }
 
 #[derive(Clone)]
+struct PageDelay {
+    from: Seq,
+    max: usize,
+    delay: std::time::Duration,
+    places: Arc<tokio::sync::Semaphore>,
+}
+
+#[derive(Clone)]
 pub struct Counting<S> {
     inner: S,
     independent: bool,
@@ -88,9 +98,13 @@ pub struct Counting<S> {
     lookups: Arc<Mutex<Vec<Scope>>>,
     apply_failure: Arc<Mutex<Option<ApplyFailure>>>,
     apply_calls: Arc<Mutex<std::collections::BTreeMap<Scope, usize>>>,
+    fail_after_fence: Arc<Mutex<Option<(Scope, bool)>>>,
+    heads: Arc<Mutex<Vec<Scope>>>,
+    interrupt_append: Arc<Mutex<Option<(Scope, bool)>>>,
     scopes_before_failure: Arc<Mutex<Option<usize>>>,
     unavailable: Arc<Mutex<Option<Scope>>>,
     index_reads: Arc<Mutex<usize>>,
+    before_page: Arc<Mutex<Option<tokio::sync::mpsc::Sender<PagePermit>>>>,
     index_gate: Arc<tokio::sync::RwLock<()>>,
     standing_reads: Arc<Mutex<std::collections::BTreeMap<Scope, StandingReads>>>,
     standing_stall: Arc<Mutex<Option<ScopeStall>>>,
@@ -101,8 +115,10 @@ pub struct Counting<S> {
     generation_stall: Arc<Mutex<Option<ScopeStall>>>,
     page_stall: Arc<Mutex<Option<PageStall>>>,
     register_stall: Arc<Mutex<Vec<RegisterStall>>>,
+    page_delays: Arc<Mutex<std::collections::BTreeMap<SpaceId, PageDelay>>>,
     apply_stall: Arc<Mutex<Option<ApplyStall>>>,
     begin_stall: Arc<Mutex<Option<ScopeStall>>>,
+    slow_keys: Arc<Mutex<Vec<DedupKey>>>,
     state_stall: Arc<Mutex<Option<(DedupKey, ScopeStall)>>>,
     register_failure: Arc<Mutex<Option<SpaceId>>>,
     begin_waiters: Arc<Mutex<Vec<Scope>>>,
@@ -120,9 +136,13 @@ impl<S> Counting<S> {
             lookups: Arc::default(),
             apply_failure: Arc::default(),
             apply_calls: Arc::default(),
+            fail_after_fence: Arc::default(),
+            heads: Arc::default(),
+            interrupt_append: Arc::default(),
             scopes_before_failure: Arc::default(),
             unavailable: Arc::default(),
             index_reads: Arc::default(),
+            before_page: Arc::default(),
             index_gate: Arc::default(),
             standing_reads: Arc::default(),
             standing_stall: Arc::default(),
@@ -132,9 +152,11 @@ impl<S> Counting<S> {
             generation_task: Arc::default(),
             generation_stall: Arc::default(),
             page_stall: Arc::default(),
+            page_delays: Arc::default(),
             register_stall: Arc::default(),
             apply_stall: Arc::default(),
             begin_stall: Arc::default(),
+            slow_keys: Arc::default(),
             state_stall: Arc::default(),
             register_failure: Arc::default(),
             begin_waiters: Arc::default(),
@@ -171,6 +193,13 @@ impl<S> Counting<S> {
     /// Hold every read of the index of revocations until the guard is dropped.
     pub async fn hold_revocations(&self) -> tokio::sync::OwnedRwLockWriteGuard<()> {
         self.index_gate.clone().write_owned().await
+    }
+
+    /// Let another writer commit before each successive index page is read.
+    pub fn pace_revocations(&self) -> tokio::sync::mpsc::Receiver<PagePermit> {
+        let (tx, rx) = tokio::sync::mpsc::channel(2);
+        *self.before_page.lock().unwrap() = Some(tx);
+        rx
     }
 
     pub fn revocation_reads(&self) -> (usize, usize) {
@@ -251,6 +280,22 @@ impl<S> Counting<S> {
         std::mem::take(&mut *self.reads.lock().unwrap())
     }
 
+    pub fn withhold_after_fence(&self, scope: Scope) {
+        *self.fail_after_fence.lock().unwrap() = Some((scope, false));
+    }
+
+    pub fn restore_reads(&self) {
+        *self.fail_after_fence.lock().unwrap() = None;
+    }
+
+    pub fn take_heads(&self) -> Vec<Scope> {
+        std::mem::take(&mut *self.heads.lock().unwrap())
+    }
+
+    pub fn interrupt_after_append(&self, scope: Scope) {
+        *self.interrupt_append.lock().unwrap() = Some((scope, false));
+    }
+
     pub fn fail_scopes_after(&self, successes: usize) {
         *self.scopes_before_failure.lock().unwrap() = Some(successes);
     }
@@ -269,6 +314,25 @@ impl<S> Counting<S> {
         tokio::sync::oneshot::Sender<()>,
     ) {
         hold_scope(&self.generation_stall, Scope::Space(space))
+    }
+
+    pub fn delay_pages(
+        &self,
+        space: SpaceId,
+        from: Seq,
+        max: usize,
+        delay: std::time::Duration,
+        places: Arc<tokio::sync::Semaphore>,
+    ) {
+        self.page_delays.lock().unwrap().insert(
+            space,
+            PageDelay {
+                from,
+                max,
+                delay,
+                places,
+            },
+        );
     }
 
     pub fn hold_page(
@@ -347,6 +411,22 @@ impl<S> Counting<S> {
         tokio::sync::oneshot::Sender<()>,
     ) {
         hold_scope(&self.begin_stall, scope)
+    }
+
+    pub fn delay_single_read(&self, key: DedupKey) {
+        self.slow_keys.lock().unwrap().push(key);
+    }
+
+    async fn pause_state(&self, scope: Scope, keys: &[DedupKey]) {
+        let stall = self
+            .state_stall
+            .lock()
+            .unwrap()
+            .take_if(|(held, pending)| keys.contains(held) && pending.scope == scope);
+        if let Some((_, stall)) = stall {
+            let _ = stall.observed.send(());
+            let _ = stall.released.await;
+        }
     }
 
     /// Pause before the next read of what `scope` keeps under `key`.
@@ -630,6 +710,17 @@ impl<S: PrimaryStore> PrimaryStore for Counting<S> {
             .lock()
             .unwrap()
             .push((Scope::Space(space), from.0));
+        let delay = self.page_delays.lock().unwrap().get(&space).cloned();
+        if let Some(delay) = delay
+            && delay.from == from
+            && delay.max == max
+        {
+            let _place = delay
+                .places
+                .try_acquire()
+                .expect("too many concurrent reads");
+            tokio::time::sleep(delay.delay).await;
+        }
         let before = self
             .page_stall
             .lock()
@@ -773,6 +864,15 @@ impl<S: JournalApplier> JournalApplier for Counting<S> {
     ) -> StoreResult<Vec<(u64, Scope, u64)>> {
         *self.index_reads.lock().unwrap() += 1;
         let _open = self.index_gate.read().await;
+        let pace = self.before_page.lock().unwrap().clone();
+        if let Some(tx) = pace
+            && after.is_some_and(|cursor| cursor > 0)
+        {
+            let (release, released) = tokio::sync::oneshot::channel();
+            if tx.send(release).await.is_ok() {
+                let _ = released.await;
+            }
+        }
         self.inner.revocations(after, limit).await
     }
     fn applied_head(
@@ -817,16 +917,21 @@ impl<S: JournalApplier> JournalApplier for Counting<S> {
         scope: Scope,
         key: DedupKey,
     ) -> StoreResult<Option<Vec<u8>>> {
-        let stall = self
-            .state_stall
-            .lock()
-            .unwrap()
-            .take_if(|(held, pending)| *held == key && pending.scope == scope);
-        if let Some((_, stall)) = stall {
-            let _ = stall.observed.send(());
-            let _ = stall.released.await;
+        self.pause_state(scope, &[key]).await;
+        if self.slow_keys.lock().unwrap().contains(&key) {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         }
         self.inner.state(kind, scope, key).await
+    }
+
+    async fn states(
+        &self,
+        kind: JournalKind,
+        scope: Scope,
+        keys: &[DedupKey],
+    ) -> StoreResult<Vec<Option<Vec<u8>>>> {
+        self.pause_state(scope, keys).await;
+        self.inner.states(kind, scope, keys).await
     }
 }
 
@@ -861,6 +966,7 @@ impl<S: JournalStore> JournalStore for Counting<S> {
     }
 
     async fn head(&self, scope: Scope) -> StoreResult<JournalHead> {
+        self.heads.lock().unwrap().push(scope);
         let stall = self
             .head_stall
             .lock()
@@ -869,6 +975,15 @@ impl<S: JournalStore> JournalStore for Counting<S> {
         if let Some(stall) = stall {
             let _ = stall.observed.send(());
             let _ = stall.released.await;
+        }
+        if self
+            .interrupt_append
+            .lock()
+            .unwrap()
+            .take_if(|v| *v == (scope, true))
+            .is_some()
+        {
+            return Err(StoreError::Unavailable);
         }
         self.inner.head(scope).await
     }
@@ -879,6 +994,9 @@ impl<S: JournalStore> JournalStore for Counting<S> {
         position: u64,
         max: usize,
     ) -> StoreResult<Vec<JournalEntry>> {
+        if *self.fail_after_fence.lock().unwrap() == Some((scope, true)) {
+            return Err(StoreError::Unavailable);
+        }
         self.reads.lock().unwrap().push((scope, position));
         let entries = self.inner.read_from(scope, position, max).await?;
         let stall = self
@@ -902,13 +1020,20 @@ impl<S: JournalStore> JournalStore for Counting<S> {
         self.inner.find_dedup(scope, key)
     }
 
-    fn advance_generation(
+    async fn advance_generation(
         &self,
         scope: Scope,
         generation: Generation,
         holder: BrokerId,
-    ) -> impl Future<Output = StoreResult<()>> + Send {
-        self.inner.advance_generation(scope, generation, holder)
+    ) -> StoreResult<()> {
+        self.inner
+            .advance_generation(scope, generation, holder)
+            .await?;
+        let mut failure = self.fail_after_fence.lock().unwrap();
+        if *failure == Some((scope, false)) {
+            *failure = Some((scope, true));
+        }
+        Ok(())
     }
 
     async fn append_cas(
@@ -920,6 +1045,9 @@ impl<S: JournalStore> JournalStore for Counting<S> {
         dedup_key: DedupKey,
         body: Vec<u8>,
     ) -> StoreResult<AppendOutcome> {
+        if *self.fail_after_fence.lock().unwrap() == Some((scope, true)) {
+            return Err(StoreError::Unavailable);
+        }
         if matches!(scope, Scope::Space(_)) {
             // The caller already owns the apply fence, including the PG row lock.
             rtk_env::failpoints::rendezvous("broker.space_journal_append").await;
@@ -928,6 +1056,13 @@ impl<S: JournalStore> JournalStore for Counting<S> {
             .inner
             .append_cas(scope, position, lease, prev_hash, dedup_key, body)
             .await?;
+        {
+            let mut interrupt = self.interrupt_append.lock().unwrap();
+            if *interrupt == Some((scope, false)) {
+                *interrupt = Some((scope, true));
+                return Err(StoreError::CommitUnknown);
+            }
+        }
         let stall = self
             .appended_stall
             .lock()
@@ -951,5 +1086,59 @@ impl<S: JournalStore> JournalStore for Counting<S> {
         } else {
             self.inner.qualification()
         }
+    }
+}
+
+/// Simulate independent journal custody for a restore drill. Only the
+/// primary is rolled back. Both journal implementations, the signed
+/// witness proof, replay and all reads and writes are real.
+pub async fn restore_files(
+    env: &Env,
+    stores: &super::Stores,
+    space: SpaceId,
+    mut options: Start,
+) -> rtk_broker::BrokerResult<TestBroker> {
+    options.restored = true;
+    let head = env
+        .journal_head(super::Db::Authority, Scope::Space(space))
+        .await;
+    options.witnessed = Some(super::witnessed(&[head], &super::log_key(7)));
+    if let Some(pg) = &env.pg {
+        use rtk_store_pg::{PostgresJournalStore, PostgresPrimaryStore};
+        let primary = PostgresPrimaryStore::from_pool(pg.pool(&stores.primary, 16))
+            .await
+            .unwrap();
+        let authority = PostgresJournalStore::from_pool(pg.pool(&stores.authority, 8), &primary)
+            .await
+            .unwrap();
+        let evidence = PostgresJournalStore::from_pool(pg.pool(&stores.evidence, 8), &primary)
+            .await
+            .unwrap();
+        env.run(
+            Counting::new(primary),
+            Counting::independent(authority),
+            Counting::independent(evidence),
+            options,
+            true,
+            env.seed,
+            &stores.state,
+            None,
+        )
+        .await
+    } else {
+        let primary = SqlitePrimaryStore::open(env.path(&stores.primary)).unwrap();
+        let authority = SqliteJournalStore::open(env.path(&stores.authority)).unwrap();
+        let evidence = SqliteJournalStore::open(env.path(&stores.evidence)).unwrap();
+        env.run(
+            Counting::new(primary),
+            Counting::independent(authority),
+            Counting::independent(evidence),
+            options,
+            false,
+            env.seed,
+            &stores.state,
+            None,
+        )
+        .await
     }
 }

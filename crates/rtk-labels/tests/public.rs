@@ -917,6 +917,7 @@ fn disclosure_event(
         args_commitment: rtk_proto::ArgsCommitment([0; 32]),
     };
     let intent = DisclosureIntent {
+        webhook: None,
         ledger_id: ledger,
         attempt_id: attempt,
         space,
@@ -1346,6 +1347,12 @@ fn guarantee_evidence_uses_registered_capabilities() {
     )
     .unwrap();
     assert_eq!(view.assurance, Some(guarantees::AssuranceLevel::Enforced));
+    for id in ["burn-and-expiry", "burn-key-erasure"] {
+        let view =
+            guarantees::evaluate(id, &Bounds::ok(), &BTreeSet::new(), Some(&verified)).unwrap();
+        assert_eq!(view.assurance, None);
+        assert_eq!(view.evidence_label, "unproven in this build");
+    }
     let claim = verified.claim(&claim_capability, "enforced").unwrap();
     assert_eq!(claim.capability, claim_capability);
     assert!(
@@ -1643,6 +1650,7 @@ fn disclosure_ledger_follows_intent_possible_outcome_reconciliation_and_shred_pl
         args_commitment: rtk_proto::ArgsCommitment([0; 32]),
     };
     let di = DisclosureIntent {
+        webhook: None,
         ledger_id,
         attempt_id: attempt,
         space,
@@ -1721,6 +1729,7 @@ fn disclosure_ledger_follows_intent_possible_outcome_reconciliation_and_shred_pl
         args_commitment: rtk_proto::ArgsCommitment([0; 32]),
     };
     let di = DisclosureIntent {
+        webhook: None,
         ledger_id,
         attempt_id: attempt,
         space,
@@ -1930,6 +1939,7 @@ fn link_retention_uses_the_earliest_expiry_or_revocation() {
         args_commitment: rtk_proto::ArgsCommitment([0; 32]),
     };
     let di = DisclosureIntent {
+        webhook: None,
         ledger_id,
         attempt_id: attempt,
         space,
@@ -2027,12 +2037,23 @@ fn link_retention_uses_the_earliest_expiry_or_revocation() {
 
 #[test]
 fn normative_catalogs_and_status_registries_are_complete() {
-    assert_eq!(rtk_labels::catalog::EXPOSURE_PATHS.len(), 27);
+    assert_eq!(rtk_labels::catalog::EXPOSURE_PATHS.len(), 28);
     let carry = rtk_labels::catalog::path_for(&rtk_proto::DisclosurePath::SecretCarry).unwrap();
     for field in ["space ID", "log position", "deletion", "deadline"] {
         assert!(carry.exposed.contains(field));
     }
-    assert_eq!(rtk_labels::guarantees::GUARANTEES.len(), 28);
+    assert_eq!(rtk_labels::guarantees::GUARANTEES.len(), 30);
+    assert!(rtk_labels::HOST_VISIBLE_METADATA.iter().any(|entry| {
+        entry.contains("couriers see file presence")
+            && entry.contains("ordered references")
+            && entry.contains("deadline")
+            && entry.contains("readable backups")
+    }));
+    assert!(
+        rtk_labels::HOST_VISIBLE_METADATA
+            .iter()
+            .any(|entry| entry.contains("transfer operators") && entry.contains("timing"))
+    );
     assert!(!rtk_labels::HOST_INVISIBLE.is_empty());
     assert!(!rtk_labels::HOST_CAPABILITIES.is_empty());
     assert!(
@@ -2070,6 +2091,8 @@ fn normative_catalogs_and_status_registries_are_complete() {
         "receipts",
         "budgets-cost-14-3",
         "burn-and-expiry",
+        "burn-receipts",
+        "burn-key-erasure",
         "exposure",
         "human-ceremonies",
         "wake",
@@ -2251,13 +2274,18 @@ fn rejected_disclosures_never_claim_delivery() {
                 &mut replayed_history,
             )
             .unwrap();
-        // D8: restore cannot know the attempt never started; its conservative mark survives.
-        assert_eq!(replayed_history.exposures().len(), 1);
-        assert_eq!(history.exposures().is_empty(), !started);
-        assert!(replayed_history.render().contains("possibly delivered"));
-        assert!(!history.render().contains("was delivered"));
-        assert_eq!(history.render().contains("possibly delivered"), started);
-        assert_eq!(history.exposures().len(), usize::from(started));
+        // Replay retains its conservative mark, qualified by the definite refusal.
+        assert!(
+            replayed_history
+                .exposures()
+                .iter()
+                .any(|record| matches!(record, labels::ExposureRecord::Mark(_)))
+        );
+        for evidence in [&history, &replayed_history] {
+            assert!(evidence.render().contains("refused"));
+            assert!(!evidence.render().contains("possibly delivered"));
+            assert!(!evidence.render().contains("was delivered"));
+        }
         assert!(!ledger.entry(id).unwrap().counts_as_exposure());
         assert_eq!(
             ledger
@@ -2644,6 +2672,7 @@ fn live_and_replayed_outcomes_and_reconciliations_agree() {
                     }
                     Resolution::ConfirmedNotDone => {
                         assert!(rendered.contains("did not occur"));
+                        assert!(!rendered.contains("possibly delivered"));
                     }
                     Resolution::Abandoned => assert_eq!(reconciled_history, history),
                 }
@@ -4271,5 +4300,26 @@ fn current_presentation_keeps_the_same_epoch_barrier_as_sequenced_history() {
     assert_eq!(
         history.ranges()[0].decision.label,
         rtk_types::ConfidentialityLabel::Sealed
+    );
+}
+
+#[test]
+fn matrix_relay_distinguishes_the_operator_and_recipients_from_the_homeserver() {
+    let label = rtk_labels::bridge_assurance(rtk_proto::BridgeMode::RelaySealed, true, "matrix");
+    assert_eq!(
+        label.plaintext_recipients,
+        ["bridge operator", "Matrix recipients"]
+    );
+    assert!(
+        label
+            .statement
+            .contains("Matrix homeservers see ciphertext")
+    );
+    assert!(label.statement.contains("room membership"));
+    assert!(label.statement.contains("Deletion is not guaranteed"));
+    assert!(
+        label
+            .statement
+            .contains("do not establish a Ratatoskr identity")
     );
 }

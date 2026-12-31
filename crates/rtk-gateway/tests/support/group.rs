@@ -202,6 +202,7 @@ pub fn creator(pki: &sdk::Pki, files: &std::path::Path) -> custodian::CustodianC
         cells: custodian::CellBackend::Unavailable,
         rng: Box::new(rtk_crypto::OsRng),
         gate_minted_lifetime: custodian::CustodianConfig::DEFAULT_GATE_MINTED_LIFETIME,
+        designations: Default::default(),
         reviewed_adapters: Default::default(),
     }
 }

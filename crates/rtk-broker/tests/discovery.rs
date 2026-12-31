@@ -1484,6 +1484,15 @@ async fn operator_statement(env: Env) {
     let expected = operator();
     assert_eq!(statement.at_rest_encryption, expected.at_rest_encryption);
     assert_eq!(statement.backup_retention_ms, Some(30 * 86_400_000));
+    for fact in [
+        "14 days",
+        "28 days",
+        "7 days",
+        "24 hours",
+        "file associations for up to 30 days after removal",
+    ] {
+        assert!(statement.delivery_record_retention.contains(fact));
+    }
     assert_eq!(statement.client_ip_retention, expected.client_ip_retention);
     assert_eq!(
         statement.join_request_retention,
@@ -1676,6 +1685,7 @@ async fn join_cap(env: Env) {
             clock: Some(clock.clone()),
             limits: rtk_broker::config::Limits {
                 space_mailbox: 2,
+                airlock_window_ms: DurationMs::from_days(21).as_millis(),
                 ..Default::default()
             },
             rates: RateLimits {
@@ -1757,6 +1767,13 @@ async fn join_cap(env: Env) {
     owner.close().await;
     requester.close().await;
     clock.advance(DurationMs::from_days(14));
+    let mut requester = Client::connect(broker.addr, &env.ca, &requester_id).await;
+    assert_eq!(
+        refused(&requester.call(&submit(4)).await),
+        Outcome::Overloaded
+    );
+    requester.close().await;
+    clock.advance(DurationMs::from_days(7));
     let mut requester = Client::connect(broker.addr, &env.ca, &requester_id).await;
     open_or_refusal::<Accepted>(&requester.call(&submit(4)).await)
         .expect("expired entries release live slots");

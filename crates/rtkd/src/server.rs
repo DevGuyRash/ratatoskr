@@ -615,7 +615,7 @@ async fn resume(
         );
     }
     println!(
-        "This is the server now. It applied the journals through the verified heads.\n\
+        "This is the server now. It applied the journals through the verified heads.\n{files}\n\
          \nNot brought back: messages, attachments and new spaces from after the backup.{closed}{unwitnessed}{unknown}\n\
          \nNext:\n\
          1. Start it: rtkd server run --dir {dir}. The address in the connection file has to lead here.\n\
@@ -624,6 +624,7 @@ async fn resume(
          4. A member whose daemon starts again may have to confirm once that the server lost part of its record: `rtk space recover` with acknowledge-regression. If a space has a gap that the journals cannot fill, its members start a new one.\n\
          5. Make a new backup now, and copy the heads again: rtkd server heads --dir {dir} --to PLACE",
         dir = dir.display(),
+        files = file_report(&resumed.files),
         closed = closed(&resumed.closed_spaces),
         unwitnessed = match resumed.unwitnessed {
             0 => String::new(),
@@ -841,13 +842,28 @@ async fn stop(child: &mut tokio::process::Child) {
     let _ = child.kill().await;
 }
 
+fn file_report(files: &rtk_broker::blob::FileRecovery) -> String {
+    let due = match files.deferred_until {
+        Some(at) if at.as_millis() == u64::MAX => "Cleanup deferred until the hold ends.".into(),
+        Some(at) => format!(
+            "Cleanup deferred through {}, subject to later holds.",
+            at.rfc3339()
+        ),
+        None => "No deferred cleanup.".into(),
+    };
+    format!(
+        "File recovery gap. Files withheld ({}). Missing files ({}). {due}",
+        files.withheld, files.missing
+    )
+}
+
 /// What the broker of a copy found in its journals, for the person who started it (§19).
 pub fn restored(report: &rtk_broker::RestoreReport, why: &rtk_broker::place::Copied) -> String {
     use rtk_broker::ServingMode;
     let mut text = format!("This is a copy of a broker: {why}.\n");
     text.push_str(match report.mode {
         ServingMode::Serving => {
-            return "The restored broker has complete journals and serves.".into();
+            return format!("The restored broker has complete journals and serves. {}", file_report(&report.files));
         }
         ServingMode::EvidenceGap => {
             "The restored broker delivers messages. It accepts no change of members or rights and no request with an effect outside, because its journals do not prove that nothing is missing:"

@@ -7,6 +7,7 @@ use rtk_sdk::{Endpoint, EndpointConfig, WssConnector};
 use rtk_store::EndpointStore;
 use rtk_types::Outcome;
 
+use crate::api::{AnswerStream, InProcess};
 use crate::{Client, EventStream};
 
 pub(crate) enum Resource {
@@ -15,12 +16,15 @@ pub(crate) enum Resource {
     Connector(Box<Mutex<Option<WssConnector>>>),
     Token(Arc<EnrollmentToken>),
     Stream(Arc<EventStream>),
+    Answers(Arc<AnswerStream>),
     Buffer(Vec<u8>),
 }
 
 pub(crate) enum Configuration {
     New(Box<(EndpointStore, EndpointConfig)>, bool),
     Attached(Endpoint),
+    /// Opened here from its state directory, on the runtime the client will use.
+    Opened(Box<InProcess>, tokio::runtime::Runtime),
 }
 
 struct Table {

@@ -208,6 +208,7 @@ async fn native_files_use_provider_grammars_over_tls_and_never_return_credential
         let origin = Arc::new(Mutex::new(String::new()));
         let fake=Fake::start(&ca,{
             let value=value.clone(); let origin=origin.clone();
+            let resolved = std::sync::atomic::AtomicBool::new(false);
             move |seen| {
                 if seen.path=="/upload" { assert!(seen.authorization.is_none()); assert_eq!(seen.body,b"file from a platform human"); return Reply::Raw(200,vec![],b"ok".to_vec()); }
                 if platform=="telegram" {
@@ -246,8 +247,20 @@ async fn native_files_use_provider_grammars_over_tls_and_never_return_credential
                     "/v2/messages"=>Reply::Json(200,json!({"data":{"id":"post"}})),
                     path if path.starts_with("/repos/owner/repo/contents/")=>Reply::Json(201,json!({"content":{"html_url":"https://github.example/owner/repo/blob/icon@2x.png","sha":"object"}})),
                     "/repos/owner/repo/issues/channel/comments"=>{let body:serde_json::Value=serde_json::from_slice(&seen.body).unwrap();let body=body["body"].as_str().unwrap();assert!(body.contains("@\u{200b}someone"));assert!(body.contains("https://github.example/owner/repo/blob/icon@2x.png"));assert!(!body.contains("icon@\u{200b}2x.png"));assert!(body.ends_with(rtk_custodian::adapter::platform::GITHUB_MARK));Reply::Json(201,json!({"id":17}))},
+                    "/_matrix/client/v3/user/sender/account_data/m.direct" => {
+                        let current = if resolved.swap(true, std::sync::atomic::Ordering::Relaxed) {"later"} else {"channel"};
+                        Reply::Json(200,json!({"@reader:example.org":[current]}))
+                    }
+                    "/_matrix/client/v3/rooms/channel/state/m.room.encryption/"=>Reply::Json(404,json!({"errcode":"M_NOT_FOUND"})),
+                    "/_matrix/client/v3/rooms/channel/state" => Reply::Json(200,json!([
+                        {"type":"m.room.create","sender":"sender"},
+                        {"type":"m.room.join_rules","content":{"join_rule":"invite"}},
+                        {"type":"m.room.member","state_key":"sender","content":{"membership":"join"}},
+                        {"type":"m.room.member","state_key":"@reader:example.org","content":{"membership":"join"}}
+                    ])),
                     path if path.starts_with("/_matrix/media/v3/upload?")=>Reply::Json(200,json!({"content_uri":"mxc://matrix.example/file"})),
                     path if path.starts_with("/_matrix/client/v3/rooms/channel/send/")=>{assert_eq!(seen.method,"PUT");Reply::Json(200,json!({"event_id":"event"}))},
+                    path if path.starts_with("/_matrix/client/v3/rooms/channel/redact/event/")=>Reply::Json(200,json!({})),
                     other=>panic!("unexpected provider route {other}"),
                 }
             }
@@ -274,7 +287,11 @@ async fn native_files_use_provider_grammars_over_tls_and_never_return_credential
         };
         let request = Request::Post {
             thread: None,
-            target: "channel".into(),
+            target: if platform == "matrix" {
+                "@reader:example.org".into()
+            } else {
+                "channel".into()
+            },
             text: if platform == "slack" {
                 "<!channel> <!here> <@U123> & prose"
             } else if platform == "github" {
@@ -334,6 +351,36 @@ async fn native_files_use_provider_grammars_over_tls_and_never_return_credential
                     .filter(|seen| seen.path.ends_with("/token"))
                     .count(),
                 1
+            );
+        }
+        if platform == "matrix" {
+            let (_, bytes) = output(&answer, value.as_bytes());
+            let parts: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            let parts: Vec<String> = serde_json::from_value(parts["bridge_parts"].clone()).unwrap();
+            let delete = Request::Delete {
+                target: "@reader:example.org".into(),
+                post: parts.join(" "),
+            };
+            let answer = gate
+                .call(call(
+                    &creator,
+                    &cell,
+                    &policy,
+                    &profile,
+                    &delete,
+                    effect(),
+                    &env,
+                ))
+                .await;
+            assert_eq!(output(&answer, value.as_bytes()).0, 200);
+            assert_eq!(
+                fake.seen()
+                    .iter()
+                    .filter(|s| s
+                        .path
+                        .starts_with("/_matrix/client/v3/rooms/channel/redact/event/"))
+                    .count(),
+                2
             );
         }
         if platform == "slack" {

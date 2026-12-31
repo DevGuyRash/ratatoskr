@@ -222,7 +222,7 @@ async fn guards(
     // Relay-sealed mail goes to the attacher's own bound key: the certificate must be the one
     // the attacher's live mail-encryption binding names, now (PRD §4.11, §17.6).
     #[cfg(any(feature = "openpgp", feature = "smime"))]
-    if plan.mode == BridgeMode::RelaySealed {
+    if plan.platform == crate::Platform::Email && plan.mode == BridgeMode::RelaySealed {
         let certificate = plan
             .relay_certificate
             .as_deref()

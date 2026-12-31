@@ -243,6 +243,7 @@ impl RequestParties {
             | StateChange::Appoint(_)
             | StateChange::RoleChange
             | StateChange::CloseSpace
+            | StateChange::AuthorityChange
             | StateChange::RaiseRetentionFloor(_) => false,
         }
     }

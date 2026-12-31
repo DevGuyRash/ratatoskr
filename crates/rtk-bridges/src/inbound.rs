@@ -30,6 +30,10 @@ pub enum Inbound {
 pub trait InboundSource: Send + Sync {
     /// Progress marker for one event: opaque to the pass, understood by `commit`.
     type Ack: Send;
+    /// Forget a device dedicated to an ended attachment.
+    fn retire(&self, _registration: &Registration) -> impl Future<Output = Result<()>> + Send {
+        async { Err(Outcome::CapabilityAbsent.into()) }
+    }
     /// The next events after the committed position. A refused event is still returned (as an
     /// error) with its marker, so the position can move past it.
     fn next(
@@ -61,6 +65,9 @@ pub struct InboundReport {
 #[cfg(all(any(unix, windows), feature = "custodian-http"))]
 pub(crate) fn source_of(registration: &Registration) -> String {
     let config = registration.config();
+    if config.matrix_relay() {
+        return format!("matrix/{}", config.id);
+    }
     format!("{}/{}", config.platform.name(), config.namespace)
 }
 
@@ -130,6 +137,12 @@ impl<T> Bridge<T> {
         self.sync(registration).await?;
         if !self.ready(registration.config().id).await? {
             return Err(Outcome::CapabilityAbsent.into());
+        }
+        let client = self.client_for(registration.config().space).await?;
+        if !std::sync::Arc::ptr_eq(&client, &self.client) {
+            return self
+                .ingest_ready(registration, inbound, files, client.as_ref())
+                .await;
         }
         self.ingest_ready(registration, inbound, files, blobs).await
     }
@@ -748,7 +761,7 @@ impl<T> Bridge<T> {
                 match inbound {
                     Err(Error(outcome)) => report.dropped.push(outcome),
                     Ok(inbound) => {
-                        match self.ingest_ready(registration, inbound, files, blobs).await {
+                        match self.ingest_event(registration, inbound, files, blobs).await {
                             Ok(_) => report.accepted += 1,
                             Err(error) if transient(&error.0) => {
                                 report.deferred = Some(error.0);

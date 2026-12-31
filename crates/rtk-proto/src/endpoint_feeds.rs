@@ -13,14 +13,41 @@ pub struct FeedCursor {
     pub hash: EntryHash,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct FeedQuery {
+    /// Custody's private replay cursor. A normal endpoint asks for no custody evidence.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub control_after: Option<Seq>,
     pub nonce: [u8; 32],
     pub device: DeviceId,
     pub spaces: Vec<SpaceId>,
     /// The endpoint's durable cursors, one per scope at most, positions above zero.
     pub cursors: Vec<FeedCursor>,
 }
+// The query is also part of the custodian's durable progress.
+impl<'de> Deserialize<'de> for FeedQuery {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            #[serde(default)]
+            control_after: crate::compat::Newer<Option<Seq>>,
+            nonce: [u8; 32],
+            device: DeviceId,
+            spaces: Vec<SpaceId>,
+            cursors: Vec<FeedCursor>,
+        }
+        let fields: Fields = crate::compat::fields(deserializer)?;
+        Ok(Self {
+            control_after: fields.control_after.0,
+            nonce: fields.nonce,
+            device: fields.device,
+            spaces: fields.spaces,
+            cursors: fields.cursors,
+        })
+    }
+}
+
 impl Statement for FeedQuery {
     fn statement_class(&self) -> StatementClass {
         StatementClass::new("ratatoskr.sdk.authority-feed-query", KeyClass::Device)
@@ -56,6 +83,8 @@ pub struct RevokedSecret {
 }
 #[derive(Serialize, Deserialize)]
 pub struct FeedSnapshot {
+    /// Present for a single-space custody observation with published grants.
+    pub custody: Option<crate::custody::CustodyHead>,
     pub nonce: [u8; 32],
     pub device: DeviceId,
     pub spaces: Vec<SpaceId>,
@@ -66,6 +95,9 @@ pub struct FeedSnapshot {
     /// Signed heads, present only when every scope was read through its head. A partial
     /// snapshot claims no freshness: the endpoint persists its cursors and asks again.
     pub feeds: Option<Signed<AuthorityFeeds>>,
+    /// Portable confirmation of the home check for an empty space set (§18.4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home: Option<Signed<HomeCheck>>,
     /// Secret revocations journaled after the cursors.
     pub revoked_secrets: Vec<RevokedSecret>,
     /// Burn-feed notices journaled in the queried spaces after the cursors (§8.5).
@@ -150,4 +182,37 @@ pub fn verified<'a>(
         return Err(Outcome::PolicyInputStale);
     }
     Ok(snapshot)
+}
+
+/// A complete, non-space feed response for this device and agreement.
+/// It supplies no membership or signing authority. The receipt can be
+/// checked independently without exporting the home journal cursors.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HomeCheck {
+    pub agreement: [u8; 32],
+    pub device: DeviceId,
+    pub at: Timestamp,
+}
+impl Statement for HomeCheck {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new("ratatoskr.succession.home/1", KeyClass::Broker)
+    }
+}
+
+impl HomeCheck {
+    /// All three inputs came from the same observation.
+    pub fn current(&self, agreement: [u8; 32], device: DeviceId, now: Timestamp) -> bool {
+        use rtk_types::defaults::{
+            BURN_SYNC_MAX_STALENESS, KT_MAX_STALENESS, REVOCATION_FEED_FRESHNESS,
+        };
+        self.agreement == agreement
+            && self.device == device
+            && [
+                REVOCATION_FEED_FRESHNESS,
+                BURN_SYNC_MAX_STALENESS,
+                KT_MAX_STALENESS,
+            ]
+            .iter()
+            .all(|age| self.at.is_fresh(now, *age))
+    }
 }

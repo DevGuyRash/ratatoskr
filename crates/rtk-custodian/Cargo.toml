@@ -32,7 +32,7 @@ adapter-platform-github = ["adapter-platform", "dep:rustls"]
 adapter-platform-discord = ["adapter-platform"]
 adapter-platform-sms = ["adapter-platform"]
 adapter-platform-teams = ["adapter-platform"]
-adapter-platform-matrix = ["adapter-platform"]
+adapter-platform-matrix = ["adapter-platform", "dep:matrix-sdk-crypto", "dep:matrix-sdk-common", "dep:async-trait", "dep:ruma"]
 adapter-platform-telegram = ["adapter-platform"]
 adapter-platform-twilio = ["adapter-platform", "dep:hmac", "dep:sha1"]
 adapter-platform-voice = ["adapter-platform"]
@@ -80,6 +80,10 @@ tracing.workspace = true
 tokio.workspace = true
 zeroize.workspace = true
 rusqlite.workspace = true
+matrix-sdk-crypto = { workspace = true, optional = true }
+matrix-sdk-common = { workspace = true, optional = true }
+async-trait = { workspace = true, optional = true }
+ruma = { workspace = true, optional = true }
 http.workspace = true
 data-encoding.workspace = true
 ed25519-dalek.workspace = true
@@ -115,6 +119,9 @@ toml.workspace = true
 serde.workspace = true
 
 [dev-dependencies]
+matrix-sdk-crypto = { workspace = true, features = ["testing"] }
+matrix-sdk-test.workspace = true
+assert_matches.workspace = true
 rcgen.workspace = true
 tokio-tungstenite.workspace = true
 x509-parser.workspace = true

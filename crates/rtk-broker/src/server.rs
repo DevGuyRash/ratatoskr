@@ -94,10 +94,10 @@ pub(crate) struct Server<P, J> {
 impl<P, J> Server<P, J> {
     /// The binding a session established over this request gets.
     fn binding(&self, browser: bool, exporter: [u8; 32]) -> ChannelBinding {
-        if self.behind_proxy {
-            ChannelBinding::Proxied
-        } else if browser {
+        if browser {
             ChannelBinding::Browser
+        } else if self.behind_proxy {
+            ChannelBinding::Proxied
         } else {
             ChannelBinding::Exporter(exporter)
         }
@@ -327,6 +327,12 @@ fn respond(status: StatusCode, content_type: &'static str, body: Bytes) -> Respo
     let headers = response.headers_mut();
     headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    // Include refusals and malformed requests. All unknown paths share the same response.
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert("x-robots-tag", HeaderValue::from_static("noindex"));
     rtk_net::tls::insert_hsts(headers);
     response
 }
@@ -529,6 +535,25 @@ where
     let browser = origin.is_some();
     let mut response = match (method, path.as_str()) {
         (Method::OPTIONS, _) if browser => preflight(),
+        // A browser cannot add an arbitrary header to a WebSocket handshake.
+        (Method::GET, "/v1/ws")
+            if browser
+                && request
+                    .headers()
+                    .get(header::SEC_WEBSOCKET_PROTOCOL)
+                    .is_none_or(|v| v != "rtk.host-trusting.v1") =>
+        {
+            browser_notice()
+        }
+        (Method::POST, "/v1/session/hello" | "/v1/session/prove")
+            if browser
+                && request
+                    .headers()
+                    .get("rtk-browser-notice")
+                    .is_none_or(|v| v != "host-trusting") =>
+        {
+            browser_notice()
+        }
         // Real-runtime transport faults (§15.4), before any session state changes.
         (Method::GET, "/v1/ws") if rtk_env::failpoint!("broker.block_upgrade").is_err() => {
             not_found()
@@ -567,6 +592,15 @@ where
     response
 }
 
+fn browser_notice() -> Response<Body> {
+    rtk_env::log::note!(
+        Info,
+        rtk_env::log::Step::Admission,
+        "browser session awaits host-trusting notice acknowledgement"
+    );
+    respond(StatusCode::PRECONDITION_REQUIRED,"text/plain",Bytes::from_static(b"Host-trusting browser. Whoever serves this page can change its code and read or change sealed content. Display this before connecting. Then use RTK-Browser-Notice: host-trusting or the WebSocket protocol rtk.host-trusting.v1."))
+}
+
 /// The CORS preflight answer for an allowed browser origin.
 fn preflight() -> Response<Body> {
     let mut response = respond(StatusCode::NO_CONTENT, "text/plain", Bytes::new());
@@ -577,7 +611,7 @@ fn preflight() -> Response<Body> {
     );
     headers.insert(
         header::ACCESS_CONTROL_ALLOW_HEADERS,
-        HeaderValue::from_static("content-type, rtk-proof"),
+        HeaderValue::from_static("content-type, rtk-proof, rtk-browser-notice"),
     );
     headers.insert(
         header::ACCESS_CONTROL_MAX_AGE,
@@ -781,6 +815,7 @@ where
                     &server.router,
                     &session,
                     frame,
+                    None,
                 )
                 .await
             }
@@ -1162,6 +1197,7 @@ where
         }
         (Method::GET, "/v1/directory") => directory(server, request, ip, relayed).await,
         (Method::POST, "/v1/kt/lookup") => kt_lookup(server, request).await,
+        (Method::POST, crate::projection::PATH) => projection(server, request, ip).await,
         (Method::GET, "/v1/kt/checkpoint") => kt_checkpoint(server).await,
         (Method::GET, "/v1/kt/consistency") => kt_consistency(server, request).await,
         (Method::GET, path) if path.starts_with("/v1/feeds/") => {
@@ -1674,6 +1710,18 @@ where
     let Ok(identifier) = decode_body::<LookupIdentifier>(&body) else {
         return not_found();
     };
+    // Process tests can withhold one public lookup without taking down
+    // the home service or changing its directory (§§4.3, 15.4).
+    #[cfg(feature = "test-clock")]
+    if let LookupIdentifier::Principal(id) = &identifier
+        && rtk_env::failpoint!(&format!(
+            "kt.unavailable.{}",
+            data_encoding::HEXLOWER.encode(id.as_bytes())
+        ))
+        .is_err()
+    {
+        return not_found();
+    }
     // A prefix or malformed handle isn't an exact lookup. Only a failure
     // to answer a valid query should report an unavailable log.
     if identifier.alpha().is_err() {
@@ -1721,6 +1769,58 @@ where
     .await
 }
 
+/// Whether an original was deleted, for a server that asks on behalf of its readers (§8.8).
+async fn projection<P, J>(
+    server: Arc<Server<P, J>>,
+    request: Request<Incoming>,
+    ip: IpAddr,
+) -> Response<Body>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let shared = server.shared.clone();
+    // One address asks for a whole organization.
+    let mut rate = shared.rates.lookups;
+    rate.count = rate.count.saturating_mul(shared.rates.org_multiplier);
+    let checks = [(Subject::Address(ip), rate)];
+    if !shared.limiter.allow("projection", &checks, shared.now()) {
+        return closing(respond(
+            StatusCode::TOO_MANY_REQUESTS,
+            "text/plain",
+            Bytes::from_static(b"overloaded"),
+        ));
+    }
+    let limit = crate::projection::MAX_QUESTION;
+    let body = match read_body(&shared, request.into_body(), limit).await {
+        Ok(body) => body,
+        Err(refused) => return refused.response(),
+    };
+    let Ok(query) = decode_body::<crate::wire::CheckProjection>(&body) else {
+        return not_found();
+    };
+    let answer = crate::projection::public(&shared, &query)
+        .await
+        .and_then(|status| {
+            status
+                .map(|status| crate::wire::encode(&status))
+                .transpose()
+        });
+    match answer {
+        Ok(Some(bytes)) => respond(
+            StatusCode::OK,
+            "application/vnd.ratatoskr.projection",
+            bytes.into(),
+        ),
+        Ok(None) => not_found(),
+        Err(_) => respond(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "text/plain",
+            Bytes::from_static(b"target-unavailable"),
+        ),
+    }
+}
+
 fn kt_answer(
     result: crate::BrokerResult<Option<Vec<u8>>>,
     content: &'static str,
@@ -1759,11 +1859,6 @@ fn locator_page() -> Response<Body> {
         Bytes::from_static(LOCATOR_PAGE),
     );
     let headers = response.headers_mut();
-    headers.insert(
-        header::REFERRER_POLICY,
-        HeaderValue::from_static("no-referrer"),
-    );
-    headers.insert("x-robots-tag", HeaderValue::from_static("noindex"));
     headers.insert(
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static("default-src 'none'"),
@@ -1938,11 +2033,6 @@ where
             if let Some(guide) = guide {
                 headers.insert(rtk_net::fetch::LINK_GUIDE, guide);
             }
-            headers.insert(
-                header::REFERRER_POLICY,
-                HeaderValue::from_static("no-referrer"),
-            );
-            headers.insert("x-robots-tag", HeaderValue::from_static("noindex"));
             headers.insert(
                 header::CONTENT_SECURITY_POLICY,
                 HeaderValue::from_static(
@@ -2123,6 +2213,12 @@ where
     let mut response = Response::new(Full::new(Bytes::new()).boxed_unsync());
     *response.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
     let headers = response.headers_mut();
+    if binding == ChannelBinding::Browser {
+        headers.insert(
+            header::SEC_WEBSOCKET_PROTOCOL,
+            HeaderValue::from_static("rtk.host-trusting.v1"),
+        );
+    }
     headers.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
     headers.insert(header::CONNECTION, HeaderValue::from_static("Upgrade"));
     if let Ok(accept) = HeaderValue::from_str(&accept) {
@@ -2468,7 +2564,15 @@ where
                 }
                 let responses = match lanes.place(server, session, frame) {
                     Placed::Here(frame) => {
-                        dispatch(shared, &server.sessions, &server.router, session, frame).await
+                        dispatch(
+                            shared,
+                            &server.sessions,
+                            &server.router,
+                            session,
+                            frame,
+                            None,
+                        )
+                        .await
                     }
                     Placed::Waits => Vec::new(),
                     Placed::Answer(answers) => answers,

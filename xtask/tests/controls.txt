@@ -10,6 +10,7 @@ link-created
 link-revoked
 rtk-bridges.attachment
 rtk-bridges.detached
+rtk-bridges.registration
 rtk-sdk.acceptance
 rtk-sdk.admission
 rtk-sdk.admission-key
@@ -28,6 +29,7 @@ rtk-sdk.call/1
 rtk-sdk.capability-issuer/1
 rtk-sdk.ceremony
 rtk-sdk.comparison/2
+rtk-sdk.consent-boundary
 rtk-sdk.consent-openings/1
 rtk-sdk.contact-consent
 rtk-sdk.coordination
@@ -83,4 +85,5 @@ rtk.secret.delivery/1
 rtk.secret.offer-answer/2
 rtk.secret.offer/2
 rtk.secret.standing/1
+rtk.secret.use-ledger/1
 webhook-declared

@@ -71,7 +71,7 @@ pub fn named_org_managed_controllers(
         accountable_operator: operator_id,
         offline_recovery: recovery_id,
         routine_use_threshold: 1,
-        high_risk_use_threshold: 2,
+        high_risk_use_threshold: rtk_types::defaults::HIGH_RISK_CONTROLLER_KEYS,
     })
 }
 

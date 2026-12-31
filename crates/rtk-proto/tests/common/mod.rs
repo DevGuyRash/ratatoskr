@@ -123,6 +123,7 @@ pub fn header(kind: Kind, op_class: OpClass) -> PublicHeader {
         retention_class: RetentionClass::default(),
         effect_class,
         idempotency_key: IdempotencyKey([13; 16]),
+        file_commitment: None,
         content_commitment: ContentCommitment([0; 32]),
         policy_generation: Generation(3),
         capability_ref: Some(CapabilityRef(vec![0xca, 0xfe])),
@@ -147,6 +148,7 @@ pub fn text_body(text: &str) -> SealedBody {
 pub fn request_body() -> SealedBody {
     let mut body = SealedBody::new(
         Payload::Request(RequestPayload {
+            feedback_key: None,
             independently_reproducible_evidence: false,
             op: "webhook.deliver".to_owned(),
             args: vec![1, 2, 3],
@@ -219,6 +221,7 @@ pub fn full_body() -> SealedBody {
         sealed: vec![21; 40],
     }];
     body.attachments = vec![Attachment {
+        expires_after: None,
         expires_at: None,
         sealed: SealedAttachment {
             key: AttachmentKey::from_bytes([22; 32]),
@@ -249,6 +252,7 @@ pub fn payloads(keys: &Keys) -> Vec<(&'static str, Payload)> {
         (
             "request",
             Payload::Request(RequestPayload {
+                feedback_key: None,
                 independently_reproducible_evidence: false,
                 op: "webhook.deliver".to_owned(),
                 args: vec![1, 2, 3],
@@ -406,6 +410,9 @@ pub struct Sent {
 pub fn send(keys: &Keys, mut header: PublicHeader, body: &SealedBody, buckets: &[u32]) -> Sent {
     let (bucket, plaintext) = body.to_plaintext(buckets).unwrap();
     header.size_bucket = bucket;
+    if body.file_opening.is_some() {
+        header.file_commitment = body.file_commitment().unwrap();
+    }
     let commitment = commit(
         &body.franking_key,
         &header.commitment_input().unwrap(),
@@ -473,6 +480,7 @@ pub fn disclosing_attempt_record() -> AttemptRecord {
 
 pub fn disclosure_intent() -> DisclosureIntent {
     DisclosureIntent {
+        webhook: None,
         ledger_id: LedgerId([26; 16]),
         attempt_id: attempt(),
         space: space(),
@@ -940,6 +948,7 @@ pub fn authority_events(keys: &Keys) -> Vec<(&'static str, AuthorityEvent)> {
         (
             "registration-declared",
             AuthorityEvent::RegistrationDeclared {
+                device: None,
                 space: space(),
                 registration: RegistrationId::from_bytes([45; 16]),
                 kind: RegistrationKind::Notify,
@@ -992,6 +1001,7 @@ pub fn device_certificate(keys: &Keys, admitted_by: Admitter) -> DeviceCertifica
 
 pub fn principal_credential(keys: &Keys) -> PrincipalCredential {
     PrincipalCredential {
+        external_roles: Vec::new(),
         enrollment_passkey: None,
         reissued: false,
         home_nonce: None,
@@ -1133,6 +1143,7 @@ pub fn bundle_items(keys: &Keys) -> Vec<BundleItem> {
         },
         BundleItem::Secret(secret_payload()),
         BundleItem::Outbound(SendMessage {
+            file_instruction: None,
             audit: None,
             parent_proof: None,
             header: sent.deliver.header,

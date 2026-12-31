@@ -168,14 +168,14 @@ Publish a higher generation to replace a list. Removing the file does not clear 
 
 On an organization-managed agent the approval service must have a matching manifest reviewed by the organization's security owner within 90 days. The daemon asks the service to renew expiring allowances. Without a matching signed reissue the allowances lapse. A local controller review cannot substitute for this approval. Bridge opt-ins keep their own expiry.
 
-On a founding installation, nobody can write to a new agent before the person who controls it has decided that. `consent review` shows what the agent would accept, by default conversations with members of your organization. Repeat it with the code it prints to approve that for 90 days.
+On a founding installation, nobody can write to a new agent before the person who controls it has decided that. `consent review` shows what the agent would accept, by default conversations with members of your organization. Repeat it with the code it prints to authorize automatic 30-day renewals for 90 days. The last renewal can keep the agent accepting work through day 120. Bridge opt-ins do not renew. To stop an allowance sooner, withdraw it.
 
 ```sh
 rtk consent review
 rtk consent review --code CODE
 ```
 
-Until you approve, introductions wait in `rtk airlock list`. After 30 days without a first review the agent declines them.
+A stranger’s direct introduction waits in `rtk airlock list` even after a general review. To accept one sender in advance, sign a Contact allowance with subject `{"direct-introduction":{"org":"ORG","principal":"PRINCIPAL"}}` in a replacement manifest. To propose this for all listed members of your organization, set `initial_direct_introductions = true` under `[consent]` in `daemon.toml` **before enrollment**. The controller must sign the version containing it. The founding installation signs its first version itself. Changing the setting later does not change existing agents. To withdraw the opt-in, remove the rule. Your organization’s contact limits still apply. Introductions within a space always wait. This is how the prior consent in §4.3 and F3 fits the airlock in §12.9. After 30 days without a first review the agent declines pending introductions.
 
 Run these commands in the directory the agent works in. Check for a warning at enrollment. If it wrote `.ratatoskr/identity`, `rtk` refuses to act as another agent here or below. If it failed, name the state directory with `--state-dir DIR`.
 
@@ -206,6 +206,67 @@ rtkd device enroll --state-dir DIR --invitation invitation
 The second command shows what is about to be created and asks for a code. Then it prints an address on `localhost` to open in a browser, where the passkey signs. Afterwards it shows a **recovery code**. Write it down with the principal and keep them apart from the computer. Type `CONFIRM` and the short prompt code to finish. Until you confirm, run the same command again after an interruption. The first display needs the server to record the code. After that, you can repeat the display and confirm offline even if you already deleted the invitation. Anyone who has the recovery code can take over the identity. Without the code and without a device only you, the operator, can give that person a new identity.
 
 After confirmation delete `invitation` and leave `rtk --state-dir DIR daemon run` running. Use another shell and the same `--state-dir DIR` for the commands that follow.
+
+A controller widening a rule must name the current manifest version, even after an automatic renewal. On `cas-conflict`, read `rtk consent ls` again and review and sign the change against the new version.
+
+A tighter rule applies before the next dispatch, even if the daemon has prepared the briefing. New permissions for requests, secrets and notifications take effect after the device sequences an empty marker in each space. A request that arrived at the server earlier still faces the earlier rules even if you were offline. The marker carries no rules.
+
+For agents, `operations` under `[consent]` in `daemon.toml` and the operations you provision for extensions set the maximum set of requests the agent can accept. A blanket controller approval cannot expand that set. To refuse one operation from one sender, use `"action":"dispatch"` and `"subject":{"operation":{"name":"send","principal":"PRINCIPAL"}}` in an `add-deny` change. Omit `principal` to cover every sender.
+
+To decline relays from a principal while still receiving direct offers, use `"action":"secrets"` and `"subject":{"secret":{"principal":"PRINCIPAL","relay":true}}`. You can combine this with `"sealed":true` for S2 (`false` for S1), a use `name`, and a `class` such as `"MRA-3"` or `"veiled"`. Each use must pass. For agents, contained S2 uses require the operator to list the sender in `contained_secrets_from`. The recipient checks both creator and relayer before accepting a relay.
+
+By default `rtk ack` marks an ordinary message read on your device only. An Observation allowance for its sender and scope also sends a read receipt. A local acknowledgment completes with the message position. A receipt going to the sender reports `durably-queued`. Requests, limited views, after-ack burns and register replacements keep their required acknowledgments. An explicit claim to have acted is a separate receipt (§9.2).
+
+A request refused before dispatch reads `declined-by-recipient-policy` at the sender. To share which dispatch rule refused it, mark that rule `"reveal":true`. The sender’s `rtk explain message` then shows the rule reference under `published_reason`. The server forwards an encrypted reference. A refusal is advisory and carries no signature.
+
+With `rtk consent broker-filter`, the broker learns the rules you select. Contact rules and their rate limit apply to new introductions before delivery. Retrying an accepted introduction costs no extra slot. After one hour, your endpoint decides on its own again.
+
+### Leaving a space
+
+`rtk explain consent PRINCIPAL` explains which duties remain even if contact is denied. A block cannot veto an emergency stop, cancellation, revocation, removal, an administrator’s safety notice or the audit and envelope obligations declared before joining. You can leave. If already removed, no further request is needed.
+
+`rtk space leave SPACE` stops local work immediately. While a member must still commit the removal, `rtk space get SPACE` shows `pending_leaves` with a deadline and an `overdue` flag. The default window is one hour from submission. Set `leave_window_minutes` in the space template policy to a value from 1 to 1440. The first deadline stands across retries. An online peer can commit the removal without administrative rights. If overdue, ask a member to reconnect. A deadline cannot remove a member while every peer is offline.
+
+### Stop sending when a space changes
+
+Use `rtk consent ls` to check your rules. To refuse spaces that allow notices, use the current version in place of 1 in `rtk consent narrow --args '{"base_version":1,"changes":[{"kind":"add-deny","action":"space-posture","scope":"global","subject":"notify-allowed"}]}'`. Use `"peer-notify"` instead to refuse only when another member has a notice registration.
+
+Other subjects include `{"peer-below":"X1"}` (a peer with no current enforcement declaration counts as X0), `{"label-below":"sealed"}`, `"via-bridge"` and `{"destination-outside":["email"]}`. Use the names in the space inventory, or the platform for notices and bridges. An agent also needs its operator's approval for destinations under `[consent]` in `daemon.toml`.
+
+Your endpoint checks the invitation policy first and the current members and destinations when it receives the Welcome. It checks again before sending, including when releasing queued drafts. A failed check pauses sends. Acknowledging a change to the audience does not lift a personal restriction.
+
+### Reopen copying in a thread
+
+A copy restriction you sign applies in the spaces you already use. Global restrictions also go to spaces you join later. Members receive only the copy restrictions for their space. The controller who removes a thread restriction from the private manifest with `rtk consent replace` must also release the signed restriction that other members hold. Run `rtk consent lift-thread SPACE THREAD`, check the publication and repeat with `--code CODE`. A single signature waits for the objection window. If several devices published restrictions, repeat for each until the command reports no matching publication. Other rules and the limits each message carried still apply.
+
+After you restore a backup and rejoin, the device checks the space's latest copy decision. If it is newer than the backup, the device publishes again above that generation, keeping a refusal and granting at most copying within the space. A backup cannot renew a bridge permission.
+
+### Controller decisions
+
+An injected or misbehaving agent that does not control a controller key cannot widen its own exposure. A malicious or compromised controller can loosen the manifest. This protection does not cover a sidecar that can reach the controller key (CC-3) or a compromised endpoint that already holds the plaintext. Read the consent explanation in `rtk up` and `rtk consent review` before approving the rules.
+
+Use `rtk airlock list` to find a dispatch request or secret offer waiting for you. Get the named proposal with `rtk proposal get --args '{"proposal":"ID"}'`. On your deciding device, give `rtkd device sign` a JSON object containing the encoded proposal in `proposal` and either `"allow"` or `"deny"` in `answer`. Read the operation or the secret and its uses before signing. Return the signed statement with `rtk consent answer --args @FILE`. An answer covers only this item. An offer lapses after five minutes. A request lapses at its deadline or the end of the airlock period, whichever comes first. A high-risk dispatch for a managed agent needs the same controller signatures or objection period as a high-risk approval.
+
+When an organization-managed agent answers an E3 or high-authority question with `rtk approval decide`, an approval first returns `ceremony-required`. Read the typed proposal, including its scope, arguments and expiry. On a deciding device for that principal, pass the quoted proposal string from `rtk proposal get` to `rtkd device sign`. Submit the signed statement with `rtk consent answer --args @FILE`. Two distinct current controller keys can authorize immediately. With one, wait for the 72-hour objection period and a complete journal sync. A timely objection stops the approval. Repeat the same decision before the proposal and request expire. A registry requirement for a human still needs an eligible person's ceremony.
+
+After a one-key controller change, reconnect each device to read the identity journal through the deadline. A device that has received only a broadcast cannot conclude that nobody objected. An objection sequenced before the deadline counts even if the notice reaches that device later. The `H-RACE-9` rehearsal checks the deadline and both sides of it.
+
+To see your own stored secret again, run `rtkd device reveal` on a separate deciding device. Give the key it prints to `rtk secret reveal`, and paste back what that prints. With two controller keys on that device, confirm once and hand in the confirmation with `rtk confirm`. Run `rtk secret reveal` again with the same key and paste its answer. The value appears on that device alone.
+
+With one controller key, all your devices first have 72 hours to object:
+
+1. The deciding device says that it holds too few keys, and prints two lines after you confirm. Keep both, and the key from the start.
+2. Hand in the second line with `rtk consent answer --args @FILE`. The 72 hours start then. The answer names a proposal. To stop the reveal, run `rtk controller object` with that proposal on any of your devices.
+3. After 72 hours, and within two days of that, hand in the first line with `rtk confirm --args @FILE`. Handed in earlier, it says until when your devices can object. A custodian installed apart from the daemon learns the end of the wait from your organization's identity authority, which can take another hour.
+4. Run `rtk secret reveal` again with the same key, and give its answer to `rtkd device reveal --finish` on the deciding device.
+
+While a reveal waits, another key for the same secret is refused, so nobody can restart the wait unnoticed. Until the wait ends, the key that signed counts for no other high-risk controller decision. `rtk explain controller` and `rtk consent review` show on each of your devices what waits. If you did not ask for it, object and replace the controller key. Where your whole controller set is a single key, only the identity authority of your organization can object.
+
+Use `rtk explain controller` to see which controller keys authorized approvals and completed reveals recorded on this endpoint. Each entry names a space and sequence. After a compromise, `rtk explain revocation` lists the affected actions for the revoked key and time range. Review those requests and rotate any revealed credential at its source. A recorded reveal means the custodian sealed it for the deciding device. The endpoint cannot tell whether a person read it.
+
+### Resuming work after a role replacement
+
+After an emergency role replacement, leave continuing work on its original authority. For work selected to stop, wait for a safe point and check for outstanding effects before resuming. Submit a new child request with the stopped request's ID in `parent_request`, a new request ID and idempotency key, and a capability issued under the new authority. Where the endpoint can issue that capability, omit `capability_ref`. The old request stays stopped. Use `rtk explain request` on the child to read the role versions and authority generations along the chain. A missing historical authority generation is unknown (zero in the delegation list).
 
 ### When the consent rules are lost
 
@@ -293,6 +354,8 @@ In `rtk explain key`, read `holds` for the observation at the current key transp
 
 The key panel lists both statements for each attestation and the dates they cover. They show control at signing time. They do not establish a person’s identity or current authority.
 
+See [local signing agents](notes/external-signing.md) for first-device enrollment, generating both signatures on a signing device, and offline PKCS#11 keys.
+
 To associate an SSH or OpenPGP key without granting authority, use `rtk key bind` with a signed `RoleBinding` whose purpose (the `role` field) is `identity-attestation`. Supply both signatures in `evidence` and confirm the proposal. A contact can request `rtk key list` for your principal and compare `fingerprint` with the SSH SHA256 fingerprint or the hexadecimal OpenPGP signing fingerprint they already know. Check the validity dates and revocation flag. The contact sees the witnessed publication without the monitor URLs.
 
 The first-device entry describes the passkey at enrollment. A device-bound credential cannot be backed up by its authenticator. A sync-capable credential may have no reported backup yet. A synced credential depends on account recovery at the sync provider. For a cloud signer, use the `cloud-kms` material with the Ed25519 public `key` and declared `operator`. The KMS operator can sign whenever its policy allows. Ratatoskr cannot see changes to that policy. A generic external signer leaves its custody unspecified.
@@ -315,6 +378,8 @@ Use `rtk computer add` on the first computer and `rtk computer join` on the new 
 ### Secrets on a machine of their own
 
 On an ordinary installation every program of your account can read what the agents there use. On Linux a [system install](../crates/rtkd-core/README.md#linux-system-install) keeps such secrets away from them. So does a custodian on another machine: [set one up and put a secret into it](../crates/rtkd-core/README.md#custodian-on-another-machine).
+
+If your organization marks destinations as production or able to mint authority, [install its policy on the custodian](#custody-policy-for-destinations-and-issuers) before creating a secret.
 
 Allow up to 55 seconds for a veiled cell, plus the time to submit the request, record the result and carry it back. The custodian runs one machine at a time and lets two requests wait. Further requests return `overloaded`. The 40 seconds for startup include waiting for the core, preparing the image and starting the machine. If the machine cannot start in time, the use returns `capability-absent`. Neither refusal spends a use, a place in the rate limit or observation bits.
 
@@ -353,6 +418,20 @@ Read `links` in a message or search result for native URLs in the same order as 
 Edits keep their original target in history. When two corrections name the same draft, the latest in sequence wins. Open a link to either earlier draft to find the latest available correction.
 
 With `rtk reaction send`, only your latest token counts. Reactions inherit the target’s burn rules and remaining retention time. Burning the latest reaction removes your token on that endpoint. The broker allows 30 reaction updates per principal per minute across spaces by default. Organization and probation limits also apply. New updates above the limit return `overloaded`.
+
+### Give an agent permission to post in one thread
+
+Run the program as a delegate on a member's machine. Replace the two IDs and the program name below. The program receives permission to send in that thread for 15 minutes. Add `--allow read` only if it also needs to read there.
+
+```sh
+rtk delegate run --space space:… --thread thread:… --allow send --expires 15m -- my-program
+```
+
+The member encrypts the post. The broker checks the thread and expiry when the post arrives, so a post still waiting after the deadline is refused. Other members can see which delegate wrote it. Check the reported class before trusting a program with private work. A D2 delegate can reach its parent's state. Use `rtk delegate list` to see which grants are still live and `rtk delegate revoke principal:…` to end one.
+
+For a member, `rtk grant issue` binds the capability to one device. Another computer signed in as the same person needs its own capability. An online request that the endpoint authorizes for itself uses its current session key. After reconnecting, check the original request's status before starting new work. A new session can recover a previous acceptance but cannot use that session's proof for a new request.
+
+A role tightening applies at the next check of queued work. The broker journals the sealed change before confirming its position. A queued or unconfirmed edit may still be waiting. Check the role version with `rtk role get` before relying on the change.
 
 ### Somebody who lost their computer
 
@@ -453,6 +532,16 @@ This procedure needs a trusted founder machine while the drive is connected. For
 
 **Keep the server's clock right,** and check it before `rtkd server init`. If somebody changes their devices or keys while it is more than an hour off, and changes them again after it was set right, their identity can stop working, and nothing repairs it ([details](FOLLOWUPS.md#clocks-and-long-absence)).
 
+### File storage and recovery
+
+The sequencing broker learns the ordered references, reuse and deadlines even on submissions it opens and refuses. Members can read the sealed names, content keys and media types. A relay or bundle courier sees file presence. Anyone handling transfers sees references, times and sizes and can draw inferences from them. Name every storage, transfer, backup and recovery operator in the deployment disclosure. Include proxy log lifetimes and the encryption actually used. The broker writes no separate transfer log. Do not log request bodies at a proxy.
+
+A draft is available only to its uploading device for at most 14 days from the first byte. Keep local source files until acceptance. Member introductions have a separate purpose and a fixed audience and expire within 28 days of the first byte. Cancellation closes access. A signed message can use up to 64 files. Relative file deadlines start at acceptance. Each read after acceptance needs the particular message and its current ciphertext authority. A global burn closes its uses without waiting for a device. An independent use can last indefinitely without a ceiling. A floor or hold can keep inaccessible bytes. So the broker's signed receipt for a deleted message says when its files are left out of that claim. An hourly sweep forgets ended associations and retires released instances before unlinking them. Keep the primary, journals, clocks and storage available. Investigate warnings about delayed sweeps or removal exceeding 24 hours. Check storage versions, caches and replicas too.
+
+Use a single consistent private volume for the active `blobs` tree on every node sharing a PostgreSQL primary. It must support locking, durable rename and synchronous visibility of writes and removals. Two running brokers never share an identity: the older one closes. A broker with another identity can enforce holds and remove drafts, but cannot read which message uses a file. It serves those files only after a succession has handed them over. Do not serve stale replicas or start an empty volume as a replacement. A node that cannot verify current authority must stop transfers and cleanup. Restrict access to `blobs/keys` to serving nodes. Do not snapshot this directory into routine backups. The server rotates the private sealing key every 21 days. Its validity ends 28 days from the start of the slot. Instructions can travel for seven days from sealing. Retirement follows seven days after expiry. A final move carries the active rotation. Keep the old machine fenced and retire the old copy.
+
+Restore the primary with its messages and encrypted file registers together. Restore the chunk volume and replay both journals before serving or removing files. Do not restore a second list of associations. The broker closes old view attempts, checks surviving chunks and withholds drafts, cards and uses it cannot establish. A file accepted since the backup can be lost even if its bytes survive. A fresh upload must use fresh encryption. Check the restore report for withheld and missing counts and deferred cleanup. Keep withheld bytes through the greatest retention floor since the backup measured from fencing, or from restore start if there was no earlier fence. The broker logs `cleanup of withheld files deferred` with the date when it starts and whenever the date changes, and `withheld files released` once they can go. Longer duties still apply. Broker backups may retain ciphertext and file associations for up to the declared backup period after removal. Keep the broker seed separate from database access. A readable server backup can expose those associations.
+
 ### Check a device after restoring a backup
 
 Run `rtk daemon status` and read `device_checkpoint`. Compare `local` with `broker` (the last startup comparison) and `member` (the highest signed count returned by another reader). A missing count means no evidence. Each reader saves a signed count for its peers and returns it through the server. The daemon checks cached replies at startup and keeps asking while connected. If nobody saw the newer count or the server withholds replies, two matching backups can still conceal a loss.
@@ -524,7 +613,7 @@ Afterwards:
 - Somebody enrolled after the backup goes on, and you can remove them as soon as their daemon was connected once.
 - Make a new backup and a new copy of the heads.
 
-**What members notice.** Their daemons connect again by themselves, and each message from before the backup arrives once. A device can learn how far the conversation went from the server’s signed list of deletions, even before it receives the last message. If the server now reports a shorter conversation, the device reports `broker-record-regressed`. When the device has seen a longer history, `rtk space recovery SPACE` shows the missing positions from the number after `broker` through `held`. Equal numbers mean only the server has reported a loss. Ask the operator whether the server was restored and whether the missing record can come back.
+**What members notice.** Restoring a backup loses later messages and the minimum and maximum times those messages set for their files. Their daemons connect again by themselves, and each message from before the backup arrives once. A device can learn how far the conversation went from the server’s signed list of deletions, even before it receives the last message. If the server now reports a shorter conversation, the device reports `broker-record-regressed`. When the device has seen a longer history, `rtk space recovery SPACE` shows the missing positions from the number after `broker` through `held`. Equal numbers mean only the server has reported a loss. Ask the operator whether the server was restored and whether the missing record can come back.
 
 A space loss holds outgoing messages in that space. A device loss holds them in every space. Either stops new E2 and E3 work through this broker until the loss is resolved. If the operator confirms a permanent loss, acknowledge each affected scope separately.
 
@@ -548,6 +637,31 @@ A message that was sent after the backup and deleted for everybody leaves no suc
 **When upgrading a server without a `generation` file**, normal startup works only at journal generation zero. If the journal has advanced, check that no other server is using it. Only once the original is stopped, start the intended successor once with `rtk-broker --restore` or `rtkd broker --restored`. The same applies if the file was lost.
 
 **If the old machine turns up again,** its server refuses to start and says that the journals went on without it. If it still runs somewhere, it stops accepting anything within about ten seconds, and what it accepted in that time is lost. It learns this from the object store: one that cannot reach the store does not notice. So `--original-is-gone` remains your word. Switch the old machine off if you can.
+
+### When a space stops because evidence conflicts
+
+A space stops at a member's device when it holds two signed things that cannot both be true. Nothing is sent there any more and no agent works in it. Nobody has to look for it:
+
+- **The person at that device** sees it in `rtk daemon status`, and every other command of `rtk` says so too, until they acknowledge it or the members go on in a new space.
+- **The owners of the space** get one message from each member who found it, in their direct conversation. If there is none yet, it comes with a request for one.
+- **You, as the operator of the server,** find it in `rtk daemon status` on the server, once for each member who found it, for 30 days. You learn the ID of the space, who reported it and the kind of evidence, not the name and nothing that was written there.
+
+These messages travel through the server. If the server itself is at fault, it can hold them back, but not what the device tells its own person. In a conversation of two only the two people and the operator learn of it.
+
+Then run `rtk space recovery SPACE` on the device that stopped. It says whose evidence conflicts and how to go on.
+
+### When two uses claim the same allowance
+
+The creator of a counted secret and its recipients compare the signed records of its uses, also those that arrive late or in another order. A repeated record, a retried use, a reservation that was given back and a count that its creator raised are no conflict. Two uses of the same place are one, and stop the space. The device keeps both records. `rtk space recovery SPACE` shows one of two kinds:
+
+- `duplicate-use-ordinal`: one custodian signed two uses of the same place. It was put back from an old copy, or it runs twice. The answer names its key, the secret and who created it. That key does not count any more on this device.
+- `overlapping-winning-reservations`: two custodians each say that they won the same use. That alone does not show who is wrong, because the server may have shown them different histories. Compare over another channel what the other members see.
+
+What to do:
+
+1. Whoever created the secret rotates the credential at its source, that is at the service that issued it. Only this ends what a custodian already holds.
+2. Whoever runs a custodian that was named sets up a new one with keys of its own. `rtk custodian rotate` is not enough, because the key it signs with stays the same. On an ordinary installation stop the daemon, move the folder `custodian` out of its state directory and start the daemon again. The secrets in it are gone from there, so put them in again.
+3. Agree over another channel who goes on. One of you runs `rtk space recover` with the step `propose` and names them in `members`.
 
 ### Get both journals back from a partner
 
@@ -860,6 +974,24 @@ For `rtk request submit --args`, set `"role":{"name":"reviewers"}`, `"targets":[
 
 A sender who sees `wake-denied: unreported` or `wake-downgraded: unreported` received a lower signed grant without a usable explanation from the broker. The message was accepted. Do not resend it to obtain a reason.
 
+## Check where a message went
+
+Read the `disclosures` field on a message for the endpoint's declarations, broker observations and limits. A link's revocation stops future use. It cannot undo an earlier redemption. For the retained details of a single entry use `rtk explain disclosure LEDGER_ID`. An archive, link snapshot or restricted view may lack current evidence.
+
+Run `rtk security disclosures "$MESSAGE"` with the JSON message reference. A possible exposure means the endpoint prepared to release the content. A crash or a lost acknowledgment can leave that record even if nobody received it.
+
+A broker observation of a link redemption gives the time and coarse IP class. It cannot tell you whether the reader decrypted the content. `rtk explain link LINK_ID` also shows fetch and redemption totals and the latest page of signed receipts. A ping reports activity that may span several messages. Look in the space inventory for 2xx responses the broker observed. Those responses say nothing about later use by the sink.
+
+Check the exported objects line in the space inventory for live egress webhooks, bridges and notify registrations. An idle registration counts once. Two schedules for one destination count twice. A delivery or digest adds evidence about what left without adding another registration. The count follows the declarations, withdrawals and expirations your device knows.
+
+The host-readable disclosure count includes enlisting a host-operated credential proxy, custodian, gateway or summarizer. An I-2 webhook records the host enrollment before the host starts serving it and a separate mark for each distinct inbound event the member accepts. A refresh or retry adds no second mark. These space-wide records do not imply that the host received all earlier messages.
+
+A definite refusal or a reconciler’s confirmation of non-delivery leaves an audit record. Neither counts as an exposure.
+
+The inventory and preflight also report conditions that weaken a guarantee. LR-13 identifies grants of contained secret use, which can reveal the secret to an agent. LR-15 distinguishes a shortener seeing clicks from a consent filter disclosed to the broker. LR-16 identifies OPAQUE backup retrieval and LR-17 visible speaking activity. LR-21 warns that an active external role lacks a recent status check. LR-22 follows the home broker’s signed storage offer at connection time. Reconnect after changing replication to refresh it.
+
+A gateway waits for the broker to journal each delegate or L3 read before returning content. The same rule applies to starting an archive, making a backup, copying into a weaker space, carrying a sealed gift across spaces and preparing a call forwarder. These disclosures need a broker connection even though the operation is repeatable (§7.10 and §19). If you see `journal-unavailable`, restore that connection and check the ledger before trying again.
+
 ## Cancel a paid generation
 
 Run `rtk request cancel --args '{"space":"SPACE","request":"REQUEST","reason":"REASON"}'` or cancel the budget reservation. The endpoint blocks new dispatch and asks the custodian to close an active provider connection. The custodian keeps the attempt and use records. A disconnect cannot undo work the provider has accepted.
@@ -871,6 +1003,36 @@ Run `rtk --json safety get --args '{"space":"SPACE","request":"REQUEST"}'`. Deco
 ### Reconcile a lost provider reply
 
 For a provider or billing proxy that supplies signed final usage, pin its billing device verification key as `report_key` in `BindProvider`. The custodian sends an opaque `x-rtk-usage-reference` header (32 bytes in lowercase hex). The billing service signs `rtk_delivery::ProviderUsage` with the decoded reference and the final input and output token counts. Use `rtk_proto::Signed::sign` with its device key. Submit the signed record through `budget.apply` as `ReconcileProvider { ledger, request, report }`. The reference can also be read from the original `ModelCostBinding::usage_reference()`. Repeating the identical report is safe. The original key and prices apply even if a later binding changed them. Without a verified report, the disputed maximum stays charged. Leave `report_key` unset for providers without this facility.
+
+## Custody policy for destinations and issuers
+
+After initialization, install `custody-policy.json` on each custodian that creates or holds the organization's secrets. Keep it out of the agent's control. Use the directory that holds `custodian.db` on SQLite, including when PostgreSQL replaces that database.
+
+| Custodian | Policy file |
+|---|---|
+| User install | `STATE/custodian/custody-policy.json` under the local daemon's state directory |
+| Installed service on Linux or macOS | `/var/lib/rtk-custodian/SERVICE/custodian/custody-policy.json` |
+| Installed service on Windows | `%ProgramData%\Ratatoskr\services\rtk-custodian-SERVICE\state\custodian\custody-policy.json` |
+| Remote, including one serving a gateway | `STATE/custodian/custody-policy.json` on the custodian host, under the remote service's state directory |
+| Gateway with its bundled custodian | `STATE/custodian/custody-policy.json` under the gateway configuration's `state` directory |
+
+Replace `SERVICE` with `endpoint` or `bridge-PLATFORM`. Restart the custodian to load changes. An absent file adds no designations. A file that cannot be read or parsed stops startup.
+
+For existing secrets the custodian checks destinations and the issuer scopes it recorded for that generation against the new file. A higher floor can stop use or reveal immediately after restart. Relay, relay retries and redelivery require the signed policy to carry the applicable floor. If it is missing, issue a new generation with a policy that covers it. Removing a designation leaves signed restrictions in force. A custodian that never received an issuer's scope can only apply the evidence it has.
+
+```json
+{
+  "production": ["https://deploy.example.org"],
+  "minting": ["https://keys.example.org"],
+  "minting_scopes": {"https://issuer.example.org": ["issue:keys", "create:principals"]}
+}
+```
+
+Use canonical HTTPS origins without a path or trailing slash. The issuer origin is that of the token endpoint. Scope names match whole, case-sensitive words in the issuer's scope string. These lists grant no network access.
+
+One production destination raises the entire secret to SC-1 unless the creator signs `acknowledged: same-host-custody` for SC-2. A minting destination or scope requires SC-1 and bound uses even with that acknowledgment. Set `creator_declares_minting` when the issuer can grant this authority. If a new minting scope only becomes known after exchange and the signed policy does not already require the hard SC-1 floor, custody withholds the credential. Treat that exchange as unresolved and check issuance at the provider before trying again.
+
+On a handle, `kind: creator-declared` means custody could not corroborate the declared kind from the value's format. Only a format that identifies a single kind counts as corroboration. A corroborated format alone establishes neither the issuer's permissions nor hardware attestation. A refused operation can appear as `unknown-use` in the use ledger. A refusal before journaling carries no attempt ID or spend stamp.
 
 ## Paired exchange
 
@@ -923,6 +1085,10 @@ Plan around these. [The register](FOLLOWUPS.md#setting-up-a-server) has the rest
 - **A lost disk ends the server,** unless it was set up with [its journals in an object store](#come-back-after-the-disk-is-lost). Then you set up a new one and invite everybody again. Even with the store, messages since the last backup are lost. A space cannot move to another server either.
 - **People on the servers of two organizations cannot share a space.**
 - **Nobody tells you that somebody asks to join a space.** You have to look: `rtk join list`.
+
+### Join requests
+
+To extend the join window beyond its 14-day default, set `airlock-window` in the endpoints’ `[bounds]` and `airlock_window_ms` in the broker’s `[limits]` to the same duration. For example, use `"21d"` and `1814400000` for three weeks. A deciding endpoint refuses a requested lifetime beyond its own window. The broker bounds storage independently.
 
 ### Moderate directory cards
 

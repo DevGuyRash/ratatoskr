@@ -1,6 +1,7 @@
 //! A person with two daemons (PRD §4.3) has one view of a view-once message between them (§8.4),
 //! with the shipped programs alone: they link the second daemon, confirm it on a device no agent
-//! reaches, ask to join a space with it, and read there.
+//! reaches, ask to join a space with it, and read there. After a key rotation (§4.5)
+//! existing, new and returning members enforce both copy restrictions (§12.9).
 #![cfg(target_os = "linux")]
 #[path = "support/org_daemons.rs"]
 mod org_daemons;
@@ -72,7 +73,26 @@ async fn a_running_daemon_cannot_sign_with_a_controller_it_handed_over() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_person_with_two_daemons_views_a_view_once_message_once() {
+    // Four daemons share one loopback address and poll the same key log. Give
+    // this temporary broker a lookup budget for all four during enrollment,
+    // rotation and rejoining. Keep the embedded broker's ordinary SQLite journals.
     let alice = Daemon::start().await;
+    let broker = alice.state.path().join("broker");
+    rtk_ipc::ensure_secure_socket_dir(&broker).unwrap();
+    std::fs::write(
+        broker.join("journal.toml"),
+        r#"[journal.authority]
+backend = "sqlite"
+path = "authority.db"
+[journal.evidence]
+backend = "sqlite"
+path = "evidence.db"
+[rate.lookups]
+count = 1200
+per_ms = 60000
+"#,
+    )
+    .unwrap();
     done(&alice, &["up"]).await;
     let place = tempfile::tempdir().unwrap();
     let (bob, endpoint, up) = enrolled(&alice).await;
@@ -167,9 +187,9 @@ async fn a_person_with_two_daemons_views_a_view_once_message_once() {
 
     // They take one of their daemons out of the space, and the other one goes on there.
     let up = done(&laptop, &["up", "--broker", &endpoint]).await;
-    let (place, person) = (space.as_str().unwrap(), up["principal"].as_str().unwrap());
+    let (group, person) = (space.as_str().unwrap(), up["principal"].as_str().unwrap());
     let device = up["device"].as_str().unwrap();
-    let remove = ["space", "remove", place, person, "--device", device];
+    let remove = ["space", "remove", group, person, "--device", device];
     let refused = reply(&laptop, &remove).await;
     assert_eq!(refused["outcome"], "policy-denied", "{refused}");
     done(&bob, &remove).await;
@@ -184,6 +204,89 @@ async fn a_person_with_two_daemons_views_a_view_once_message_once() {
     .await;
     let seen = done(&bob, &["space", "get", "--args", &ask]).await;
     assert_ne!(seen["removed"], true, "{seen}");
+
+    // With the laptop out, rotate the key through the person's other device. Alice
+    // sees both restrictions live. A stranger and the laptop get them on joining.
+    let (guest, _, _) = enrolled(&alice).await;
+    let _guest_phone = phone_of(&guest, &place.path().join("guest")).await;
+    done(&alice, &["up"]).await;
+    let certificate = done(&bob, &["device", "get", "--args", rotate[3]]).await;
+    let certificate: rtk_api::dto::DeviceView = serde_json::from_value(certificate).unwrap();
+    let before = certificate
+        .certificate
+        .decode()
+        .unwrap()
+        .statement
+        .device_key;
+    org_daemons::decided(&bob, &phone, &endpoint, &rotate).await;
+    let threads = completes(
+        &bob,
+        &["thread", "list"],
+        &json!({"space":space,"limit":10}),
+    )
+    .await;
+    let thread = &threads["items"][0]["thread"];
+    assert!(thread.is_string(), "{threads}");
+    let current = reply(&bob, &["consent", "list", "--args", "{}"]).await;
+    let mut version = match current["outcome"].as_str() {
+        Some("not-found") => 0,
+        _ => current["result"]["version"].as_u64().unwrap(),
+    };
+    let published = json!({"space":space,"principal":person});
+    for closed in [
+        json!(rtk_types::ThreadId::from_bytes([8; 16])),
+        thread.clone(),
+    ] {
+        let args = json!({"base_version":version, "changes":[{
+            "kind":"add-deny","subject":"anyone","action":"derivatives",
+            "scope":{"thread":[space, closed]},"bridge":null
+        }]})
+        .to_string();
+        let narrowed = reply(&bob, &["consent", "narrow", "--args", &args]).await;
+        assert_eq!(narrowed["outcome"], "durably-queued", "{narrowed}");
+        version += 1;
+        eventually("the existing member reads the restriction", async || {
+            let view = reply(
+                &alice,
+                &["consent", "list", "--args", &published.to_string()],
+            )
+            .await;
+            if view["result"]["version"] == version {
+                Ok(())
+            } else {
+                Err(view)
+            }
+        })
+        .await;
+    }
+    joins(&guest, &bob, &space).await;
+    joins(&laptop, &bob, &space).await;
+    let original = json!({
+        "space":space, "thread":thread, "text":"read these words",
+        "idempotency_key":rtk_types::RequestId::from_bytes([2;16])
+    });
+    let sent = completes(&bob, &["send"], &original).await;
+    assert!(!sent["message"].is_null(), "{sent}");
+    for reader in [&alice, &guest, &laptop] {
+        let rules = completes(reader, &["consent", "list"], &published).await;
+        assert_eq!(rules["version"], version, "{rules}");
+        let rules: rtk_api::dto::ConsentView = serde_json::from_value(rules).unwrap();
+        assert!(rules.manifest.decode().unwrap().verify(&before).is_err());
+        let target = json!({"message":sent["message"]});
+        let read = completes(reader, &["message", "read"], &target).await;
+        assert_eq!(read["text"], "read these words", "{read}");
+        let quote = json!({
+            "space":space, "thread":thread, "text":"reply",
+            "idempotency_key":rtk_types::RequestId::from_bytes([3;16]),
+            "reply_to":sent["message"], "quote":{"excerpt":{"text":"these words"}}
+        })
+        .to_string();
+        let refused = reply(reader, &["send", "--args", &quote]).await;
+        assert_eq!(
+            refused["outcome"], "declined-by-recipient-policy",
+            "{refused}"
+        );
+    }
 }
 
 /// §4.3, §6.11. An existing direct space reaches a linked daemon by the ordinary

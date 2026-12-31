@@ -114,6 +114,10 @@ impl rtk_proto::Statement for Evidence {
 }
 
 impl Evidence {
+    pub(crate) fn response(&self) -> Option<(RegistrationId, Timestamp)> {
+        (self.status == Status::Delivered).then_some((self.registration, self.at))
+    }
+
     pub(crate) fn dedup(&self) -> BrokerResult<DedupKey> {
         Ok(wire::state_key(
             "ping-evidence",
@@ -893,7 +897,7 @@ where
     let config = hook.registration.config();
     let permit = service
         .workers()
-        .acquire(config.id, config.registrant, shared.now())
+        .acquire_sink(config, shared.now())
         .map_err(mapped)?;
     let signers = std::iter::once(hook.generation)
         .chain(hook.retired.iter().map(|(generation, _)| *generation))

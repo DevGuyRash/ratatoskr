@@ -222,6 +222,7 @@ impl Custodian {
                 return Ok(GateAnswer::Feed(progress.next.clone()));
             }
             let next = FeedQuery {
+                control_after: Some(Seq(0)),
                 device: envelope.device,
                 spaces: vec![record.space],
                 nonce: self.random(),
@@ -399,6 +400,10 @@ impl Custodian {
                 ))
             })
             .await?;
+        #[cfg(feature = "remote-custodian")]
+        if let Some(through) = ended {
+            self.cancel_entries(handle, |g| g <= through).await;
+        }
         #[cfg(feature = "adapter-platform")]
         if let Some(through) = ended {
             self.inner.platform_sessions.retire(handle, through).await?;

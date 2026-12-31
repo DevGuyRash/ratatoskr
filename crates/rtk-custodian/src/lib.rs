@@ -77,6 +77,8 @@ mod commit;
 pub mod conformance;
 mod custodian;
 mod delivery;
+mod designations;
+pub use designations::Designations;
 mod entropy;
 mod envelope;
 mod error;

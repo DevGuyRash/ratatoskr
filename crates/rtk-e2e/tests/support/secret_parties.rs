@@ -89,6 +89,7 @@ async fn opened(
         cells: CellBackend::Unavailable,
         rng: Box::new(OsRng),
         gate_minted_lifetime: CustodianConfig::DEFAULT_GATE_MINTED_LIFETIME,
+        designations: Default::default(),
         reviewed_adapters: Default::default(),
     })
     .await
@@ -662,7 +663,7 @@ pub async fn confirm(
         panic!("the activation proposal");
     };
     let proposal = result.proposal.decode().unwrap();
-    let policy: rtk_secrets::policy::UsePolicy = rtk_codec::from_slice(&proposal.decision).unwrap();
+    let (policy, _) = rtkd_core::ops::secret::activation_decision(&proposal.decision).unwrap();
     // Each recipient, and whoever the policy lets it be relayed to by name, needs the grant of
     // the person's controllers for a use that places the value in a tool (§25 D4).
     let controller = controller_key(policy.creator);

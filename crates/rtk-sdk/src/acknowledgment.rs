@@ -182,6 +182,30 @@ pub(crate) fn settle(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
     Ok(())
 }
 
+/// Requests and retention duties require receipts. Reading ordinary mail is private
+/// unless the recipient opted into observation for the sender and message scope.
+pub(crate) fn report_read(ctx: &Ctx<'_>, held: &MessageRecord) -> Result<bool> {
+    let message = held.reference();
+    let header = &held.header.statement;
+    if header.kind == rtk_types::Kind::Request
+        || header.burn_class.is_per_principal()
+        || awaits(held)
+        || ctx
+            .tx
+            .exists(REPLACED, &seq_key(message.space, message.seq))?
+    {
+        return Ok(true);
+    }
+    let record = crate::space::load(ctx.tx, message.space)?;
+    let world = crate::consent::world(ctx, &record, held.sender, Some(header.thread))?;
+    let action = rtk_proto::ConsentAction::Observation;
+    let current = crate::consent::evaluate(ctx, action, &world)?;
+    Ok(matches!(
+        crate::consent::at_event(ctx, message, action, &world, current)?,
+        rtk_policy::ConsentResult::Allow { ceiling: None }
+    ))
+}
+
 /// Whether `held` burns once it is acknowledged, and its trigger has not been settled yet.
 fn awaits(held: &MessageRecord) -> bool {
     held.has_content()

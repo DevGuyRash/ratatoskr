@@ -354,6 +354,7 @@ fn all_vectors() -> Vectors {
             Frame::wrap(
                 2,
                 &SendMessage {
+                    file_instruction: None,
                     audit: None,
                     parent_proof: None,
                     header: sent.deliver.header.clone(),
@@ -380,6 +381,7 @@ fn all_vectors() -> Vectors {
             Frame::wrap(
                 4,
                 &Denial {
+                    sealed_rule: None,
                     message: message_ref(),
                     outcome: Outcome::HeaderMismatch,
                 },
@@ -414,6 +416,7 @@ fn all_vectors() -> Vectors {
             Frame::wrap(
                 6,
                 &AttemptAck {
+                    commit: None,
                     reconciliation: None,
                     attempt_id: attempt(),
                     position: 7,
@@ -678,7 +681,7 @@ fn every_wire_and_journal_type_matches_its_golden_vector() {
         let golden = committed
             .iter()
             .find(|l| l.split(' ').next() == Some(name))
-            .unwrap_or_else(|| panic!("no golden vector for {name}"));
+            .unwrap_or_else(|| panic!("no golden vector for {name}: {line}"));
         assert_eq!(line, golden, "vector {name} changed");
     }
     assert_eq!(

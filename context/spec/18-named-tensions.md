@@ -71,7 +71,7 @@ Every tension has: an identifier `T<n>`, a title "X vs. Y", a status, the pull i
 
 **Burn machinery** (T4, T21, T23, T28; §8). Elements named: precedence order `ceiling > floor > trigger > delivery`; `view-once` (at most one attempt, loss possible); recipient-copy burn (local behavior only, does not cascade); archive eligibility (decided at send time); late burn (goes through key rotation); **tombstone** (keeps the sender-signed header and a checkable authorization); request-based burn split into **operational close** and **dispute close**, with unaccepted requests lapsing; managed-quote deletion (converges through the **burn feed** and a **staleness gate**); `compact-tombstones` space option; burned headers' digests are shown to all members via the burn feed; `burn-by` hint on webhook deliveries (no bound).
 
-**Typed operation / authority** (T5; §6.4). Authority comes only from typed operations validated **before** injection or action. Requested wake and granted wake have separate authenticated representations (§11.2). Franking is accountability only (§9.4). Sealed sender: **dropped** (§12.8).
+**Typed operation / authority** (T5; §6.4). Authority comes only from typed operations validated **before** injection or action. Requested wake and granted wake have separate authenticated representations (§11.2). Franking is accountability only (§9.4). Sealed sender: **dropped** (§12.8). File enforcement adds no content authority (§7.9).
 
 **Projection** (T6). A separate key boundary; the **projecting member** is an explicit, scoped declassification authority with a **signed manifest**. Invariant (cost): recipients cannot verify what the projector should have withheld. Other finer boundaries: per-object keys; secret envelopes sealed to custodian keys. One MLS group = one boundary.
 
@@ -105,7 +105,7 @@ Every tension has: an identifier `T<n>`, a title "X vs. Y", a status, the pull i
 
 **Franking / reporting setting** (T22; §9.4). Franking makes a reported message non-deniable to the moderator. A space may disable reporting (keeps deniability, gives up accountability). The label shows which applies.
 
-**Sealed conversation structure** (T23; §6.7, §6.8, §6.12, §6.13). Replies, mentions, locators, register names live in the sealed body. Request lineage stays public (hop counts and fencing need it).
+**Sealed conversation structure** (T23; §6.7, §6.8, §6.12, §6.13). Replies, mentions, locators, register names live in the sealed body. Request lineage stays public (hop counts and fencing need it). Routing and file reuse may suggest relationships.
 
 **Consent manifest** (T24, T25, T34; §12.9). Manifest at the endpoint by default; broker rules opt-in and marked; allowances expire and are enumerable; defaults conservative; silence on a bridge means withheld; consent subtracts and never grants; Andon, cancel, revocation, removal, and declared audit duties sit outside consent; controller key that the agent cannot invoke; controller separation classes CC-1, CC-2, CC-3.
 
@@ -309,7 +309,7 @@ T4
 26. The residual MUST be stated: withholding until a time trigger fires is indistinguishable from delay.
 
 T5
-27. The broker MUST enforce only header claims.
+27. The broker MUST enforce header claims and authenticated file-use terms without reading sealed content.
 28. Authority MUST come from typed operations validated before injection or action (§6.4).
 29. Franking MUST be labeled accountability only (§9.4), never prevention.
 30. Requested wake and granted wake MUST have separate authenticated representations.
@@ -678,6 +678,7 @@ Tests are grouped by tension. Each is written to run end to end through `rtkd` +
 - AT-T5-2. Given a wake request without a matching role-granted wake right, When the broker processes it, Then the requested-wake representation is kept distinct from the granted-wake representation and no wake is granted.
 - AT-T5-3. Given any send API, When capabilities are listed, Then no sealed-sender mode exists.
 - AT-T5-4. Given a commit that breaks a membership lock delivered by the broker, When endpoints validate it, Then they reject it and the space becomes `contradicted`, with the broker never having read the body.
+- AT-T5-5. Accept a valid file instruction. Verify that it grants no content key, admission or operation right.
 
 ### T6
 - AT-T6-1. Given a projection created by a member with scoped declassification authority, When recipients open it, Then they get a signed manifest naming the projecting member, and the API states they cannot verify what was withheld.
@@ -766,7 +767,7 @@ Tests are grouped by tension. Each is written to run end to end through `rtkd` +
 ### T23
 - AT-T23-1. Given a burned target with quoting replies, When the burn is sequenced, Then the broker performs no cascade; compliant endpoints delete managed quotes from the burn feed within the staleness gate.
 - AT-T23-2. Given a mention that wakes a principal or expands the delivery audience, When sent, Then the broker sees the woken set (`wake_targets`) or the audience expansion and its timing, and the header carries no explicit mention field, so the broker does not learn that a mention caused the change (resolved from §6.8). A mention that needs no routing change adds nothing the host can attribute to it.
-- AT-T23-3. Given a request chain, When the broker inspects headers, Then request lineage (hop counts, fencing) is visible but reply/mention structure is not.
+- AT-T23-3. Given a request chain, When the broker inspects headers, Then request lineage (hop counts, fencing) is visible but reply and mention targets remain sealed even when reuse of a file suggests a relationship.
 
 ### T24
 - AT-T24-1. Given a default agent consent manifest, When inspected, Then it is held at the endpoint, its allowances have expiries and are enumerable, and no broker-enforced rule exists unless opted in (and then it is marked as disclosed to the host).
@@ -910,7 +911,7 @@ Resolved crate choices from §22.6, §16.7, §25: OpenMLS (MLS), rustls with aws
 | T2 | §3.4, §7.5, §7.11 | Two inventories; declarations; credential proxy placement. |
 | T3 | §7.8, §13.10, §3.4 path 3 | Release trust; pastes; host-trusting sessions. |
 | T4 | §8.1, §8.3 to §8.6 | Burn semantics and precedence. |
-| T5 | §6.4, §9.4, §11.2, §11.4, §12.8, §6.11, §6.13 | Typed ops; franking; wake; sealed sender; locks; registers. |
+| T5 | §6.4, §7.9, §9.4, §11.2, §11.4, §12.8, §6.11, §6.13 | Typed ops; franking; wake; sealed sender; locks; registers. |
 | T6 | §7.9, §7.11 | Projections, per-object keys, custodian envelopes. |
 | T7 | §12.5, §17.5 | Delegate classes, platform isolation table. |
 | T8 | §13.2, §3.4, §3.5 | Join policy, open-sealed. |

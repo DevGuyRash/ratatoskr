@@ -775,11 +775,14 @@ async fn a_tier_l_value_longer_than_the_comparison_bound_is_never_compared() {
     let (authorize, _pending) = rtk_custodian::sidecar::authorization_channel();
     let session = rtk_custodian::sidecar::EgressProxy::new(
         custodian.clone(),
-        tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(),
+        rtk_custodian::sidecar::ToolConnections::Listener(
+            tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(),
+        ),
         contained.handle,
         header.name.clone(),
         cell.key.verifying_key(),
         contained.expires,
+        None,
         authorize,
     )
     .await
@@ -1328,11 +1331,12 @@ async fn proxy_terminates_tls_and_substitutes_only_at_the_pin_for_a_long_lived_s
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let proxy = EgressProxy::new(
         custodian.clone(),
-        listener,
+        rtk_custodian::sidecar::ToolConnections::Listener(listener),
         p.handle,
         clause.name.clone(),
         cell.key.verifying_key(),
         p.expires,
+        None,
         authorize,
     )
     .await
@@ -1494,6 +1498,63 @@ async fn proxy_terminates_tls_and_substitutes_only_at_the_pin_for_a_long_lived_s
     tasks.shutdown().await;
 }
 
+/// A tool in a machine without a network reaches its session over that machine's streams (§17.5), and
+/// the session holds it to the same destinations as one that comes in by a listener.
+#[tokio::test]
+async fn a_machines_streams_reach_only_the_sessions_destination() {
+    use rtk_custodian::sidecar::{EgressProxy, ToolConnections, authorization_channel};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let env = Env::new();
+    let ca = rtk_testkit::TestCa::new();
+    let fake = Fake::start(&ca, |_| Reply::Raw(200, vec![], vec![])).await;
+    let mut config = env.config();
+    config.network = Some(network(&ca, &[&fake.origin], env.clock.clone()));
+    let custodian = Custodian::open(config).await.unwrap();
+    let creator = Creator::new(1);
+    let (p, clause) = pass_through_policy(&custodian, &creator, fake.destination(), 5, env.now());
+    import(&custodian, &creator, &p, b"4271", env.now()).await;
+    let cell = Cell::register(&custodian, env.now()).await;
+    let address = "127.0.0.1:41000".parse().unwrap();
+    let (machine, opened) = tokio::sync::mpsc::channel(4);
+    let proxy = EgressProxy::new(
+        custodian.clone(),
+        ToolConnections::Machine { address, opened },
+        p.handle,
+        clause.name.clone(),
+        cell.key.verifying_key(),
+        p.expires,
+        None,
+        authorization_channel().0,
+    )
+    .await
+    .unwrap();
+    assert_eq!(proxy.info().address, address);
+    let (stop, shutdown) = tokio::sync::oneshot::channel::<()>();
+    let serving = tokio::spawn(proxy.serve(async {
+        let _ = shutdown.await;
+    }));
+    let allowed = fake.origin.trim_start_matches("https://").to_owned();
+    for (destination, expected) in [("example.com:443", b"403"), (allowed.as_str(), b"200")] {
+        let (mut tool, inside) = tokio::io::duplex(8 * 1024);
+        machine.send(inside).await.unwrap();
+        tool.write_all(
+            format!("CONNECT {destination} HTTP/1.1\r\nHost: {destination}\r\n\r\n").as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut status = [0; 12];
+        tool.read_exact(&mut status).await.unwrap();
+        assert_eq!(&status[9..], expected, "{destination}");
+    }
+    // A machine that ended makes no more connections, and the session waits for its gate.
+    drop(machine);
+    tokio::task::yield_now().await;
+    assert!(!serving.is_finished());
+    stop.send(()).unwrap();
+    serving.await.unwrap().unwrap();
+    assert!(fake.seen().is_empty());
+}
+
 /// Open a pass-through proxy session as the gate would, without a request channel.
 async fn output_session(
     custodian: &Custodian,
@@ -1505,11 +1566,12 @@ async fn output_session(
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     rtk_custodian::sidecar::EgressProxy::new(
         custodian.clone(),
-        listener,
+        rtk_custodian::sidecar::ToolConnections::Listener(listener),
         handle,
         use_name.into(),
         cell_key,
         expires,
+        None,
         rtk_custodian::sidecar::authorization_channel().0,
     )
     .await
@@ -1546,11 +1608,12 @@ impl LiveSession {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let proxy = EgressProxy::new(
             custodian.clone(),
-            listener,
+            rtk_custodian::sidecar::ToolConnections::Listener(listener),
             p.handle,
             clause.name.clone(),
             cell.key.verifying_key(),
             p.expires,
+            None,
             authorize,
         )
         .await
@@ -1841,6 +1904,23 @@ async fn a_path_limit_cannot_be_left() {
     client.ready().await.unwrap();
     assert_ne!(client.send_request(rerouted).await.unwrap().status(), 200);
     assert_eq!(
+        session.emitted.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "only the allowed path reached the gate for journaling"
+    );
+    assert!(
+        custodian
+            .ledger(p.handle, 0)
+            .await
+            .unwrap()
+            .iter()
+            .any(
+                |e| matches!(e.statement.outcome, Some(Outcome::SecretUseDenied { .. }))
+                    && e.statement.attempt.is_none()
+                    && e.statement.stamp.is_none()
+            )
+    );
+    assert_eq!(
         fake.seen().len(),
         1,
         "only the request within the limit left"
@@ -1940,6 +2020,7 @@ struct TwoOrigins {
     env: Env,
     custodian: Custodian,
     policy: UsePolicy,
+    value: String,
     fake: Fake,
     other: Fake,
     session: LiveSession,
@@ -1966,6 +2047,7 @@ impl TwoOrigins {
             env,
             custodian,
             policy,
+            value,
             fake,
             other,
             session,
@@ -2027,8 +2109,30 @@ async fn only_requests_for_the_credential_say_how_a_tool_ended() {
     two.session.tasks.shutdown().await;
 }
 
-/// §7.11, §10.2. Of two requests that overlap, the one that reaches the gate last counts,
-/// whichever check ended first. The pause belongs to the process, so this runs in one of its own.
+/// §7.11, §10.2. A request refused because it carries the value stays visible, also to somebody
+/// who reads a silent tool. It ends the run only while no use was made; beside one it is listed,
+/// once however often it came, and the tool's output is released.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refusal_in_between_is_listed_beside_the_use_that_was_made() {
+    let mut two = TwoOrigins::start().await;
+    let denied = Outcome::SecretUseDenied { reason: None };
+    let carrying = format!("/use?v={}", two.value);
+    assert_eq!(two.session.request(&two.fake.origin, &carrying).await, 403);
+    assert_eq!(two.refused().await, Some(denied.clone()));
+    assert_eq!(two.session.request(&two.fake.origin, "/use").await, 200);
+    assert_eq!(two.session.request(&two.fake.origin, &carrying).await, 403);
+    let collected = two.session.collector.collect(&b"done"[..]).await.unwrap();
+    assert_eq!(collected.output, b"done");
+    assert_eq!(
+        (collected.refused, collected.refusals),
+        (None, vec![denied])
+    );
+    assert_eq!(two.fake.seen().len(), 1);
+    two.session.tasks.shutdown().await;
+}
+
+/// §7.11, §10.2. Of two requests that overlap, the one that reaches the gate last decides how the
+/// run ends, whichever check ended first, and the refusal stays listed. The pause belongs to the process, so this runs in one of its own.
 #[cfg(feature = "remote-custodian")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_use_that_reaches_the_gate_after_a_refused_one_takes_its_place() {
@@ -2070,8 +2174,11 @@ async fn a_use_that_reaches_the_gate_after_a_refused_one_takes_its_place() {
     release.send(()).unwrap();
     assert_eq!(first.await.unwrap(), 200);
     let collected = two.session.collector.collect(&b"done"[..]).await.unwrap();
-    let ended = (collected.output, collected.refused);
-    assert_eq!(ended, (b"done".to_vec(), None));
+    let ended = (collected.output, collected.refused, collected.refusals);
+    assert_eq!(
+        ended,
+        (b"done".to_vec(), None, vec![Outcome::PolicyInputStale])
+    );
     two.session.tasks.shutdown().await;
 }
 
@@ -2444,6 +2551,13 @@ async fn a_typed_session_reaches_each_allowed_operation_of_its_adapter() {
     assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
     let created: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(created["outcome"], "created");
+    let (status, _) = session
+        .typed(
+            &json!({"use": create_order.name, "parameters": {"sku":"widget","quantity":1001}})
+                .to_string(),
+        )
+        .await;
+    assert_eq!(status, 403);
     let (status, body) = session
         .typed(
             &json!({"use": "bound:acme-http:verify_key_prefix", "parameters": {"prefix": "ac"}})
@@ -2456,6 +2570,13 @@ async fn a_typed_session_reaches_each_allowed_operation_of_its_adapter() {
     );
     assert_eq!(session.emitted.load(std::sync::atomic::Ordering::SeqCst), 2);
     assert_eq!(fake.seen().len(), 2);
+    let entries = custodian.ledger(p.handle, 0).await.unwrap();
+    for name in ["unknown-use", create_order.name.as_str()] {
+        assert!(entries.iter().any(|e| e.statement.use_name == name
+            && matches!(e.statement.outcome, Some(Outcome::SecretUseDenied { .. }))
+            && e.statement.attempt.is_none()
+            && e.statement.stamp.is_none()));
+    }
 }
 
 /// R4 for typed uses (§7.11 Tier L, "Using a secret"): a typed use of a Tier L credential is
@@ -2566,6 +2687,15 @@ async fn a_tier_l_typed_use_returns_its_projection_and_output() {
             emitted,
             "refused before the gate"
         );
+        // A silent tool's run does not hide it, nor the refusal of the value before it.
+        let spent = Outcome::BoundViolated {
+            parameter: rtk_types::Param::NTry,
+        };
+        let collected = session.collector.collect(&b""[..]).await.unwrap();
+        assert_eq!(collected.refused, Some(spent.clone()));
+        let carried = carried.then_some(Outcome::SecretUseDenied { reason: None });
+        let reasons: Vec<_> = carried.into_iter().chain([spent]).collect();
+        assert_eq!(collected.refusals, reasons);
     }
     assert_eq!(fake.seen().len(), 1);
 }
@@ -6033,7 +6163,7 @@ async fn separate_registry_publication_grants_send_the_provider_wire_format() {
 async fn cloud_assertions_are_provider_bound_and_access_tokens_become_sealed_handles() {
     use rtk_custodian::adapter::cloud::Exchange;
     use std::process::{Command, Stdio};
-    for profile in ["gcp", "azure"] {
+    for (profile, minting) in [("gcp", true), ("gcp", false), ("azure", false)] {
         let mut env = Env::new();
         if profile == "azure" {
             env.key_store = key_file(env.dir.path());
@@ -6114,6 +6244,13 @@ async fn cloud_assertions_are_provider_bound_and_access_tokens_become_sealed_han
             }
         })
         .await;
+        if minting {
+            std::fs::write(
+                env.dir.path().join("custody-policy.json"),
+                json!({"minting_scopes":{(issuer.origin.clone()):["read"]}}).to_string(),
+            )
+            .unwrap();
+        }
         let mut config = env.config();
         config.conformance.facts.claimed = rtk_types::CustodianClass::Sc1;
         config.network = Some(network(
@@ -6237,6 +6374,35 @@ async fn cloud_assertions_are_provider_bound_and_access_tokens_become_sealed_han
             user_verified: true,
             ceremony_completed: true,
         });
+        let phase = |answer: &UseAnswer| {
+            rtk_custodian::adapter::harness::compiled("assertion-exchange")
+                .unwrap()
+                .manifest()
+                .operation("exchange")
+                .unwrap()
+                .decode_charged(&done(answer))
+                .unwrap()
+        };
+        if minting {
+            let answer = gate.call(call).await;
+            // This charged channel exposes only the issuance phase, even on a policy error.
+            assert_eq!(
+                phase(&answer).get("phase"),
+                Some(&rtk_custodian::adapter::ProjectedValue::Text(
+                    "pending".into()
+                ))
+            );
+            assert!(
+                issuer.seen().is_empty(),
+                "the child did not carry a minting floor"
+            );
+            assert_eq!(
+                c.explain(child.handle).await.unwrap_err().outcome,
+                Outcome::NotFound
+            );
+            gate.close().await;
+            continue;
+        }
         let answer = if profile == "azure" {
             std::fs::write(env.dir.path().join("ca.der"), ca.cert_der().as_ref()).unwrap();
             std::fs::write(env.dir.path().join("origin"), &issuer.origin).unwrap();
@@ -6287,15 +6453,8 @@ async fn cloud_assertions_are_provider_bound_and_access_tokens_become_sealed_han
             answer
         } else {
             let answer = gate.call(call).await;
-            let decoded = rtk_custodian::adapter::harness::compiled("assertion-exchange")
-                .unwrap()
-                .manifest()
-                .operation("exchange")
-                .unwrap()
-                .decode_charged(&done(&answer))
-                .unwrap();
             assert_eq!(
-                decoded.get("phase"),
+                phase(&answer).get("phase"),
                 Some(&rtk_custodian::adapter::ProjectedValue::Text(
                     "ready".into()
                 ))

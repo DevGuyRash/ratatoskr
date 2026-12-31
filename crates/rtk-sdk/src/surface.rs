@@ -114,15 +114,14 @@ impl Endpoint {
 
     /// Take one permitted view of a `view-once` or `after-n-reads` message (§8.4): the attempt is
     /// recorded durably before the content is returned, and the content is never returned again.
-    /// Where this principal's devices share the count, [`crate::BrokerClient::claim_view`] comes
-    /// first.
+    /// Where the broker counts the views, [`crate::BrokerClient::claim_view`] comes first.
     pub async fn take_view(&self, message: MessageRef) -> Result<MessageView> {
         self.run_changed(move |ctx| {
             let (held, view) = match taken(ctx, message)? {
                 Ok(view) => view,
                 Err(outcome) => return Ok(Err(outcome)),
             };
-            held_view(ctx, &held, view).map(Ok)
+            member_view(ctx, &held, view).map(Ok)
         })
         .await?
         .map_err(SdkError::Outcome)
@@ -154,6 +153,7 @@ impl Endpoint {
     pub fn archived_view(&self, held: HistoricalMessage) -> Result<MessageView> {
         let content = content(&self.inner.registry, None, held.body.payload)?;
         Ok(MessageView {
+            disclosures: None,
             message: held.message,
             author: held.author,
             on_behalf_of: held.on_behalf_of,
@@ -198,6 +198,7 @@ impl Endpoint {
         let kind = message.payload.kind();
         let content = content(&self.inner.registry, None, message.payload)?;
         Ok(MessageView {
+            disclosures: None,
             message: message.message,
             author: message.author,
             on_behalf_of: message.on_behalf_of,
@@ -301,7 +302,16 @@ pub(crate) fn local_view(
         return withheld(ctx, &held, state, trust.into()).map(Ok);
     }
     let view = sealed_view(ctx, message, &body)?;
-    held_view(ctx, &held, view).map(Ok)
+    member_view(ctx, &held, view).map(Ok)
+}
+
+/// The full view of a held message whose content the caller may show.
+fn member_view(ctx: &Ctx<'_>, held: &MessageRecord, view: SealedBodyView) -> Result<MessageView> {
+    let mut rendered = held_view(ctx, held, view)?;
+    if ctx.delegate.is_none() {
+        rendered.disclosures = Some(Box::new(crate::security_answers::disclosures(ctx, held)?));
+    }
+    Ok(rendered)
 }
 
 pub(crate) fn held_view(
@@ -425,6 +435,7 @@ fn withheld(
     let header = &held.header.statement;
     let space = crate::space::load(ctx.tx, header.space)?;
     Ok(MessageView {
+        disclosures: None,
         message: held.reference(),
         author: held.sender,
         on_behalf_of: crate::delegate::writer(ctx, header)?,
@@ -1000,11 +1011,12 @@ impl Endpoint {
             let question = crate::ops::held_question(ctx, &held)?;
             let (ask, _) = preview(ctx, &held, &question, &record)?;
             let ceremony_required = ctx.inner.registry.resolve(&question.op).ceremony_required;
-            let excluded = [held.requester];
+            let requester = crate::approval::excluded_requester(&record, &held);
+            let excluded = requester.as_slice();
             let approvers = if ceremony_required {
-                crate::approval::named_people(ctx, &record, &excluded)?
+                crate::approval::named_people(ctx, &record, excluded)?
             } else {
-                crate::approval::named_approvers(&record, &excluded, ctx.now)
+                crate::approval::named_approvers(&record, excluded, ctx.now)
             };
             let (questions, answers) = observed_answers(ctx, &question, ask.generation)?;
             Ok(Ok(dto::ApprovalStatusView {
@@ -1051,7 +1063,7 @@ impl Endpoint {
         &self,
         input: dto::ApprovalDecisionRequest,
     ) -> Result<crate::OutboxId> {
-        let ask = self
+        let (ask, controllers) = self
             .run_changed(move |ctx| {
                 let (message, ask) = crate::bridge_approval::read_question(ctx, input.message)?;
                 if ctx.inner.registry.resolve(&ask.op).ceremony_required
@@ -1064,20 +1076,21 @@ impl Endpoint {
                 {
                     return Err(Outcome::PolicyDenied.into());
                 }
-                Ok(ask)
+                let controllers = crate::approval::controller_required(ctx, &ask)?;
+                Ok((ask, controllers))
             })
             .await?;
         let decision = match input.decision {
             dto::ApprovalDecisionView::Approve => rtk_proto::ApprovalDecision::Approve,
             dto::ApprovalDecisionView::Reject => rtk_proto::ApprovalDecision::Reject,
         };
-        self.approve(
-            ask,
-            decision,
-            self.now()
-                .saturating_add(rtk_types::DurationMs::from_mins(10)),
-        )
-        .await
+        let mut until = self
+            .now()
+            .saturating_add(rtk_types::DurationMs::from_mins(10));
+        if controllers && decision == rtk_proto::ApprovalDecision::Approve {
+            until = until.saturating_add(rtk_types::defaults::CONTROLLER_OBJECTION_WINDOW);
+        }
+        self.approve(ask, decision, until).await
     }
 }
 

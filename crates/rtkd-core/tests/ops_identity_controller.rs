@@ -7907,3 +7907,51 @@ async fn a_contact_can_check_a_two_way_ssh_attestation_without_granting_a_role()
     a.close().await;
     f.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stale_replacement_cannot_add_an_allowance_after_a_renewal() {
+    let daemon = Clocked::start().await;
+    let a = api::Api::start(daemon.dir.path(), daemon.runtime.clone()).await;
+    let lists = rtkd_core::config::ConsentConfig::default();
+    rtkd_core::consent::apply(&daemon.runtime, &daemon.runtime, &lists)
+        .await
+        .unwrap();
+    let endpoint = daemon.runtime.endpoint();
+    let mut edit = consent_of(&daemon).await;
+    let both = [&daemon.working, &daemon.recovery];
+    let renewal = endpoint.consent_approved_again(edit.clone()).await.unwrap();
+    endpoint
+        .approve_consent_again(
+            replace_consent(&daemon, renewal.clone(), &both)
+                .statement
+                .decode()
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    edit.base_version = Some(edit.version);
+    edit.version += 1;
+    edit.rules.push(
+        rtk_proto::ConsentRule::new(
+            rtk_proto::ConsentSubject::Anyone,
+            rtk_proto::ConsentAction::Dispatch,
+            rtk_proto::ConsentDecision::Allow,
+            None,
+            rtk_proto::ConsentScope::Global,
+            Some(endpoint.now().saturating_add(DurationMs::from_days(1))),
+            false,
+            None,
+            None,
+        )
+        .unwrap(),
+    );
+    reported(
+        a.call::<ops::ConsentReplace>(&replace_consent(&daemon, edit, &both))
+            .await,
+        Outcome::CasConflict,
+    );
+    assert_eq!(consent_of(&daemon).await, renewal);
+    a.close().await;
+    drop(daemon.runtime);
+    daemon.broker.shutdown().await;
+}

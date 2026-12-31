@@ -310,6 +310,8 @@ pub fn handle_panel(
             l.entropy()
         ));
     }
+    let kind_basis = KindBasis::observed(p.evidence.recognized_kind.is_some());
+    labels.push(kind_basis.label().to_owned());
     let handle = SecretHandle::new(
         p.handle,
         name,
@@ -331,11 +333,7 @@ pub fn handle_panel(
         mode,
         custody,
         evidence: EvidenceStatus::Unreviewed,
-        kind_basis: if p.evidence.recognized_kind.is_some() {
-            KindBasis::Corroborated
-        } else {
-            KindBasis::CreatorDeclared
-        },
+        kind_basis,
         lineage: l.id(),
         spent_bits: l.spent_bits(),
         remaining_bits: l.available_bits(),

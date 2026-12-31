@@ -30,7 +30,7 @@ async fn preflight_covers_every_action_without_committing_or_consuming_state() {
     send.text = "preflight must not send this".into();
     let mut link: LinkCreateRequest = fixture("link.create");
     link.space = space;
-    link.expiry = expiry;
+    link.expiry = Some(expiry);
     let mut webhook: WebhookRegisterRequest = fixture("webhook.register");
     webhook.space = space;
     webhook.kind = WebhookKind::MemberDelivery;
@@ -249,6 +249,12 @@ async fn preflight_covers_every_action_without_committing_or_consuming_state() {
                         assert_eq!(registration.readers, vec![runtime.principal()]);
                     }
                     PreflightAction::Secret(_) => {
+                        assert!(
+                            result
+                                .unknown
+                                .iter()
+                                .any(|item| item.contains("organization custody floor"))
+                        );
                         assert_eq!(result.secrets.len(), 1);
                         assert_eq!(result.secrets[0].principal, runtime.principal());
                         assert_eq!(result.secrets[0].mode, SecretMode::Contained);
@@ -601,7 +607,6 @@ async fn link_and_revocation_explanations_read_the_brokers_own_lifecycle_records
         ceiling_at: None,
         locked: false,
         gateway_accepted: false,
-        approval_required: false,
         approved_scope: None,
         confirmed_scope: None,
     };
@@ -731,6 +736,15 @@ async fn link_and_revocation_explanations_read_the_brokers_own_lifecycle_records
     assert_eq!(registration.fetches, 0);
     assert_eq!(registration.redemptions, 0);
     assert!(!registration.revoked);
+    for limit in [
+        "redirect a browser",
+        "does not prove opening",
+        "cannot recall",
+        "QR code",
+        "mirror bridge",
+    ] {
+        assert!(registration.declaration.contains(limit), "{limit}");
+    }
     // The shortener operator is named in the link's disclosure (§13.7).
     assert!(
         registration

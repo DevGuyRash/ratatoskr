@@ -24,7 +24,7 @@ mod store;
 mod webhooks;
 
 pub use bridges::BRIDGE_PLATFORMS;
-pub use spaces::{SPACE_BRIDGED_PAIR, SPACE_CONTROLS, SPACE_TRANSPARENT, WAKE_JOIN};
+pub use spaces::{FILE_USE, SPACE_BRIDGED_PAIR, SPACE_CONTROLS, SPACE_TRANSPARENT, WAKE_JOIN};
 pub use store::STORE_E1;
 
 use crate::defaults::Param;

@@ -26,6 +26,7 @@ fn credentials_require_a_pinned_root_valid_signature_and_current_interval() {
     .unwrap();
     let credential = Signed::sign(
         PrincipalCredential {
+            external_roles: Vec::new(),
             enrollment_passkey: None,
             reissued: false,
             home_nonce: None,

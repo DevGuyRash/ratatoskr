@@ -1176,6 +1176,7 @@ pub fn render(value: &serde_json::Value, json_mode: bool) -> String {
                     Some(format!("Compare space {} at epoch {} over a separate trusted channel.\nSafety number {}", head.space, head.epoch, head.safety_number().ok()?))
                 })
                 .or_else(|| invitation_note(result).map(str::to_owned))
+                .or_else(|| refusals_note(result))
                 .or_else(|| {
                     [
                         OperationId::SecretGet,
@@ -1244,6 +1245,22 @@ fn invitation_note(result: &serde_json::Value) -> Option<&'static str> {
     waits.then_some(
         "The invitation is on its way. Nothing tells whether they were asked or have not answered. `rtk airlock list` shows when they joined.",
     )
+}
+
+/// A run that used its secret completes, and its tool may not say that it was refused in between.
+fn refusals_note(result: &serde_json::Value) -> Option<String> {
+    let refusals: Vec<_> = result
+        .get("refusals")?
+        .as_array()?
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    (!refusals.is_empty()).then(|| {
+        format!(
+            "The tool used the secret, and other requests of it for the secret were refused: {}",
+            refusals.join(", ")
+        )
+    })
 }
 
 /// PRD §6.14: until a call's media has a §22.4 review record, every human-facing view of the
@@ -1434,6 +1451,17 @@ mod tests {
 
     fn completed(result: serde_json::Value) -> serde_json::Value {
         serde_json::json!({"reply": {"status": "completed", "result": result}})
+    }
+
+    #[test]
+    fn human_run_output_says_what_was_refused_in_between() {
+        let mut run = serde_json::json!({"exit": 0, "output": "done"});
+        let silent = render(&completed(run.clone()), false);
+        assert_eq!(silent, serde_json::to_string_pretty(&run).unwrap());
+        run["refusals"] = serde_json::json!(["policy-input-stale", "secret-use-denied"]);
+        let text = render(&completed(run), false);
+        let last = text.lines().last().unwrap();
+        assert!(last.ends_with("were refused: policy-input-stale, secret-use-denied"));
     }
 
     #[test]

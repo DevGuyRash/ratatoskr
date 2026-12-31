@@ -12,8 +12,8 @@
 //! 5. The custodian operator uses [`place`] and [`trust`] to install the declaration and pins.
 //! 6. On the agent's machine, [`connect`] configures the daemon from the approved answer.
 //!
-//! [`serve`] then answers the use API and nothing else: a value reaches this custodian only
-//! sealed to its key, as an import from another device (§7.11). The class it states is SC-1. It
+//! [`serve`] answers the use API and runs a separate local ingest listener for
+//! `rtk secret put --entry` (§7.11). The class it states is SC-1. It
 //! is in force only while the release signers' record covers this build, the daemon has read the
 //! statement's digest in its principal's KT entry, and the daemon runs on another machine.
 //! A separate infrastructure authority signs the physical control declaration. This evidence
@@ -175,6 +175,7 @@ pub async fn init(
     conformance: Option<&Path>,
     key_source: KeySource,
 ) -> Result<()> {
+    super::entry_socket(state)?;
     let files = directory(state);
     if state.join("endpoint.db").try_exists()? {
         return Err(Error::denied(
@@ -363,7 +364,7 @@ fn keep_records(
 pub fn status(state: &Path) -> Result<()> {
     let files = directory(state);
     let host: Host = load(&files.join(HOST), "remote custodian")?;
-    let digest = crate::process::file_digest(std::fs::File::open(std::env::current_exe()?)?)?;
+    let digest = crate::process::file_digest(std::fs::File::open(crate::process::program()?)?)?;
     let record = record(&files, digest);
     print(&serde_json::json!({
         "url": host.url,
@@ -716,6 +717,32 @@ pub fn disconnect(state: &Path) -> Result<()> {
 
 /// Serve the custodian's use API until `stop`.
 pub async fn serve(state: &Path, stop: impl Future<Output = ()>) -> Result<()> {
+    serve_on(state, stop, crate::second_device::host_mark).await
+}
+
+/// Exercise the server with a simulated second machine in the process tests.
+#[cfg(feature = "test-support")]
+pub async fn serve_fixture(state: &Path, stop: impl Future<Output = ()>) -> Result<()> {
+    // The console signed the installation's real, pair-scoped mark. Simulate
+    // separation only for the client's independently scoped connection probe.
+    let machine = placement(&directory(state))?.pair.machine;
+    serve_on(state, stop, move |name| {
+        let mark = crate::second_device::host_mark(name);
+        if mark.machine == Some(machine) {
+            mark
+        } else {
+            rtk_identity::HostMark::new(name, Some(b"another"), Some(b"another"))
+        }
+    })
+    .await
+}
+
+async fn serve_on(
+    state: &Path,
+    stop: impl Future<Output = ()>,
+    mark: impl Fn(rtk_types::PrincipalId) -> rtk_identity::HostMark + Clone + Send + Sync + 'static,
+) -> Result<()> {
+    let socket = super::entry_socket(state)?;
     let files = directory(state);
     let host: Host = load(&files.join(HOST), "remote custodian")?;
     let client = match std::fs::read(files.join(CLIENT)) {
@@ -775,6 +802,17 @@ pub async fn serve(state: &Path, stop: impl Future<Output = ()>) -> Result<()> {
     custodian.establish_conformance(false);
     let listener = tokio::net::TcpListener::bind(host.listen).await?;
     tracing::info!(target: "rtk_service", listen = %host.listen, "serving the custodian's use API");
+    let mut seed = Zeroizing::new([0; 32]);
+    rand_core::RngCore::try_fill_bytes(&mut rand_core::OsRng, &mut *seed)
+        .map_err(|_| Error::refused(Outcome::Failed, "entry credential"))?;
+    let (tokens, _) = super::token_from_entropy(seed.clone())?;
+    let local = rtk_ipc::IpcListener::bind(
+        &socket,
+        rtk_ipc::PeerAuthorization::for_current_user(tokens),
+    )
+    .await?;
+    write(&socket.with_extension("token"), &*seed)?;
+    let ingest = rtk_custodian::remote::serve_entries(custodian.clone(), local);
     let monitor = custodian.run_authority_monitor(cancellation.cancelled());
     let served = rtk_custodian::remote::serve_managed(
         custodian.clone(),
@@ -784,7 +822,7 @@ pub async fn serve(state: &Path, stop: impl Future<Output = ()>) -> Result<()> {
             TrustRoots::Private(vec![client.clone().into()]),
             vec![pin(&client)?],
         ),
-        crate::second_device::host_mark,
+        mark,
         move |identity| {
             if identity.statement_key != host.identity.statement_key {
                 return Err(Outcome::SignatureInvalid.into());
@@ -799,6 +837,7 @@ pub async fn serve(state: &Path, stop: impl Future<Output = ()>) -> Result<()> {
         stop,
     );
     let result = tokio::select! {
+        result = ingest => result.map_err(domain),
         served = served => served.map_err(|error| {
             Error::refused(error.outcome(), "the custodian's use API")
         }),

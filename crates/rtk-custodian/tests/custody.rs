@@ -220,6 +220,17 @@ async fn put_streams_the_value_to_the_ingest_socket_and_the_message_carries_only
     .await
     .unwrap();
     let payload = sealed(answer);
+    let declared = |handle: &rtk_types::SecretHandle| {
+        assert!(
+            handle
+                .labels()
+                .iter()
+                .any(|l| l == "kind: creator-declared"),
+            "{:?}",
+            handle.labels()
+        );
+    };
+    declared(&payload.handle);
     assert_eq!(payload.envelopes.len(), 1);
     assert_eq!(payload.envelopes[0].custodian_key, key);
     let encoded = rtk_codec::to_vec(&payload).unwrap();
@@ -247,6 +258,7 @@ async fn put_streams_the_value_to_the_ingest_socket_and_the_message_carries_only
         panic!("accepted: {answer:?}");
     };
     assert_eq!(handle.id(), policy.handle);
+    declared(&handle);
     assert!(
         handle
             .labels()
@@ -1722,6 +1734,69 @@ async fn generation_refuses_a_declared_kind_that_contradicts_the_generator() {
     );
 }
 
+/// The custodian applies the organization's own classifications to an ordinary bearer.
+/// The gate cannot omit the signed floor, even if this custodian itself earns SC-1.
+#[tokio::test]
+async fn origin_designations_must_travel_in_the_signed_policy() {
+    for designation in ["minting", "production"] {
+        let env = Env::new();
+        std::fs::write(
+            env.dir.path().join("custody-policy.json"),
+            serde_json::json!({(designation): ["https://api.acme.test"]}).to_string(),
+        )
+        .unwrap();
+        let home = env.open().await;
+        let key = home.identity().custodian_key;
+        let creator = Creator::new(1);
+        let mut p = policy(
+            &creator,
+            key,
+            SecretKind::Token,
+            vec![token_clause(api())],
+            None,
+            env.now(),
+        );
+        let put = async |p: &rtk_secrets::policy::UsePolicy| {
+            let value = bearer();
+            home.put(
+                &creator.context(),
+                creator.request(p, IngestOrigin::Import, key, value.len(), env.now()),
+                Zeroizing::new(value),
+            )
+            .await
+        };
+        assert_eq!(put(&p).await, IngestAnswer::Refused(Outcome::PolicyDenied));
+        let observed = rtk_custodian::serve::answer_gate(
+            &home,
+            GateCall::Classify {
+                uses: p.uses.clone(),
+                evidence: p.evidence.clone(),
+            },
+        )
+        .await;
+        p.evidence.destination_mints = designation == "minting";
+        p.evidence.production = designation == "production";
+        assert_eq!(observed, GateAnswer::Classified(p.evidence.clone()));
+        assert!(matches!(
+            put(&p).await,
+            IngestAnswer::PendingActivation { .. }
+        ));
+    }
+}
+
+#[test]
+fn invalid_designations_cannot_silently_disable_the_floor() {
+    let env = Env::new();
+    for file in [
+        r#"{"mint":["https://api.acme.test"]}"#,
+        r#"{"production":["https://api.acme.test/path"]}"#,
+        r#"{"minting_scopes":{"https://api.acme.test":["read issue:keys"]}}"#,
+    ] {
+        std::fs::write(env.dir.path().join("custody-policy.json"), file).unwrap();
+        assert!(rtk_custodian::Designations::load(env.dir.path()).is_err());
+    }
+}
+
 /// F2 applies when an envelope arrives, before this receiver can use or register its value.
 #[tokio::test]
 async fn accepting_an_envelope_enforces_the_custodian_floor_before_use() {
@@ -2349,4 +2424,51 @@ async fn a_repeated_end_commits_nothing() {
         (0, 0),
         "commits made by a repeated retirement and a repeated revocation"
     );
+}
+
+#[tokio::test]
+async fn ambiguous_key_armor_is_only_creator_declared() {
+    let env = Env::new();
+    let home = env.open().await;
+    let creator = Creator::new(1);
+    let p = policy(
+        &creator,
+        home.identity().custodian_key,
+        SecretKind::SigningKey,
+        vec![token_clause(api())],
+        None,
+        env.now(),
+    );
+    let value = [
+        "-----BEGIN ",
+        "OPENSSH PRIVATE ",
+        "KEY-----\n",
+        &data_encoding::BASE64.encode(&random32()),
+    ]
+    .concat();
+    let payload = import_payload(&home, &creator, &p, value.as_bytes(), env.now()).await;
+    let held = home
+        .accept(payload.clone(), creator.facts(IngestOrigin::Import))
+        .await
+        .unwrap();
+    for handle in [
+        payload.handle,
+        held,
+        home.explain(p.handle).await.unwrap().handle,
+    ] {
+        assert!(
+            handle
+                .labels()
+                .iter()
+                .any(|label| label == "kind: creator-declared"),
+            "{:?}",
+            handle.labels()
+        );
+        assert!(
+            !handle
+                .labels()
+                .iter()
+                .any(|label| label == "kind: corroborated")
+        );
+    }
 }

@@ -164,30 +164,18 @@ impl Custodian {
         if next == target.custodian_key {
             return Err(Outcome::PolicyInputStale.into());
         }
-        if !self.takes_named_keys() {
+        let certified = if !self.takes_named_keys() {
             let proof = proof.ok_or_else(|| Error::from(Outcome::PolicyInputStale))?;
             let (named, current) = self
                 .certified_recipient(&target, proof, allow_partner)
                 .await?;
-            if named
-                .custodian
-                .is_some_and(|c| c.statement.custodian_class == rtk_types::CustodianClass::Sc3)
-                && self
-                    .read(|state, _| {
-                        Ok(state
-                            .issuance
-                            .deliveries
-                            .get(&id)
-                            .is_some_and(|row| row.policy.creator != target.principal))
-                    })
-                    .await?
-            {
-                return Err(Outcome::UnsupportedForRecipient.into());
-            }
             if current != next {
                 return Err(Outcome::PolicyInputStale.into());
             }
-        }
+            Some(named)
+        } else {
+            None
+        };
         self.read(|state, _| {
             let row = state
                 .issuance
@@ -195,6 +183,14 @@ impl Custodian {
                 .get(&id)
                 .filter(|r| r.policy.expires > self.now() && r.target == target)
                 .ok_or_else(missing)?;
+            self.inner
+                .designations
+                .require_signed_version(state, &row.policy)?;
+            if row.policy.creator != target.principal
+                && let Some(named) = &certified
+            {
+                self.check_named_floor(&row.policy, named)?;
+            }
             let (space, value) =
                 envelope::open_scoped(&self.inner.keys, &row.staged, &staging(&row.policy))?;
             envelope::seal(

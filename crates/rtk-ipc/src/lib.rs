@@ -625,8 +625,23 @@ pub fn peer_credentials(stream: &tokio::net::UnixStream) -> Result<PeerCredentia
     })
 }
 
+/// Retrieves peer credentials on FreeBSD using `getpeereid`. The process ID is in the kernel's
+/// answer to `LOCAL_PEERCRED` too, but `nix` does not hand it on.
+#[cfg(target_os = "freebsd")]
+pub fn peer_credentials(stream: &tokio::net::UnixStream) -> Result<PeerCredentials, IpcError> {
+    let (uid, gid) = nix::unistd::getpeereid(stream).map_err(IpcError::PeerCredentials)?;
+    Ok(PeerCredentials {
+        uid: uid.as_raw(),
+        gid: gid.as_raw(),
+        pid: None,
+    })
+}
+
 /// The named-pipe/peer-credential construction is not implemented on this Unix target.
-#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+#[cfg(all(
+    unix,
+    not(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))
+))]
 pub fn peer_credentials(_stream: &tokio::net::UnixStream) -> Result<PeerCredentials, IpcError> {
     Err(IpcError::CapabilityAbsent)
 }

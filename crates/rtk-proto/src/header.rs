@@ -1,4 +1,4 @@
-//! The sender-signed public header (§6.3): exactly the 24 fields the broker enforces or needs
+//! The sender-signed public header (§6.3): the fields the broker enforces or needs
 //! to route, and nothing else. There is no reply, mention, locator, register-name, or secret
 //! field, so none can be filled in by mistake; those live in the sealed body.
 //!
@@ -17,6 +17,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::ProtoError;
 use crate::sign::{Signed, Statement, classes, tagged_digest};
+
+/// §9.4 disclosure format, and the commitment domain of a message with files.
+pub const FRANKING_VERSION: &str = "rtk.franking/2";
 
 /// A header with its sender device's signature.
 pub type SignedHeader = Signed<PublicHeader>;
@@ -68,6 +71,9 @@ pub struct PublicHeader {
     pub idempotency_key: IdempotencyKey,
     /// The franking commitment to the body (§9.4).
     pub content_commitment: ContentCommitment,
+    /// Hides and binds the complete ordered file list (§§6.3, 7.9).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_commitment: Option<[u8; 32]>,
     /// The space policy generation in force.
     pub policy_generation: Generation,
     /// The capability token authorizing the message (§4.10).
@@ -127,7 +133,14 @@ impl PublicHeader {
     /// The canonical header bytes the franking commitment covers: every field except
     /// `content_commitment` itself (§9.4), so the commitment is not circular.
     pub fn commitment_input(&self) -> Result<Vec<u8>, ProtoError> {
-        Ok(rtk_codec::to_vec(&HeaderForCommitment::of(self))?)
+        let header = HeaderForCommitment::of(self);
+        // A report discloses the file keys, so the signed commitment names the format it is
+        // disclosed in. The input for messages without files is unchanged.
+        if self.file_commitment.is_some() {
+            Ok(rtk_codec::to_vec(&(FRANKING_VERSION, header))?)
+        } else {
+            Ok(rtk_codec::to_vec(&header)?)
+        }
     }
 }
 
@@ -215,7 +228,6 @@ pub enum StateChange {
     /// public headers from linking copies of the same source selection.
     FollowBurn {
         grant: [u8; 32],
-        files: [u8; 32],
     },
     /// Requester's salted commitment to its sealed acceptance appointment (§6.5).
     Appoint([u8; 32]),
@@ -235,6 +247,9 @@ pub enum StateChange {
     /// Close the space (§8.4 `on-space-close`). The signed header that carries it is the signed
     /// close statement: the sequencer acts on it without reading the sealed body.
     CloseSpace,
+    /// A sealed role revision, authority snapshot or grant withdrawal. Its sequence and
+    /// ciphertext commit together in the authority journal (§12.2, §19).
+    AuthorityChange,
     /// Protect existing messages from the policy control onward, before the
     /// new retention envelope reaches the authority journal (§8.3).
     RaiseRetentionFloor(DurationMs),
@@ -318,6 +333,70 @@ pub struct BudgetClaim {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CapabilityRef(#[serde(with = "serde_bytes")] pub Vec<u8>);
 
+/// A live request's Biscuit names the presenting session key (§4.9–4.10). The
+/// device signs its public header and the session signs this presentation, so
+/// the executor can verify possession even after the connection has ended.
+#[derive(Serialize, Deserialize)]
+struct Presentation {
+    device: DeviceId,
+    key: rtk_crypto::VerifyingKey,
+    token: CapabilityRef,
+}
+
+impl Statement for Presentation {
+    fn statement_class(&self) -> rtk_crypto::StatementClass {
+        rtk_crypto::StatementClass::new(
+            "ratatoskr.request.presentation/1",
+            rtk_crypto::KeyClass::Session,
+        )
+    }
+}
+
+impl CapabilityRef {
+    // Zero cannot start a Biscuit protobuf field. Keep raw grants and offline
+    // device credentials distinct from an explicitly session-bound presentation.
+    const PRESENTATION: &[u8] = b"\0session/1";
+
+    pub fn present(
+        self,
+        device: DeviceId,
+        key: &rtk_crypto::SigningKey,
+    ) -> Result<Self, ProtoError> {
+        let proof = Signed::sign(
+            Presentation {
+                device,
+                key: key.verifying_key(),
+                token: self,
+            },
+            key,
+        )?;
+        let mut bytes = Self::PRESENTATION.to_vec();
+        bytes.extend(rtk_codec::to_vec(&proof)?);
+        Ok(Self(bytes))
+    }
+
+    /// The authenticated holder and token. A malformed proof never falls back to
+    /// the device key. The broker also compares the key with its actual session.
+    pub fn presentation(
+        &self,
+        device: DeviceId,
+    ) -> Result<Option<(rtk_crypto::VerifyingKey, Self)>, ProtoError> {
+        let Some(bytes) = self.0.strip_prefix(Self::PRESENTATION) else {
+            return Ok(None);
+        };
+        let proof: Signed<Presentation> = rtk_codec::from_slice(bytes)?;
+        proof.verify(&proof.statement.key)?;
+        if proof.statement.device != device {
+            return Err(ProtoError::EvidenceMismatch);
+        }
+        Ok(Some((proof.statement.key, proof.statement.token)))
+    }
+
+    pub fn has_presentation(&self) -> bool {
+        self.0.starts_with(Self::PRESENTATION)
+    }
+}
+
 /// The send idempotency key (§10.1). Deduplicates the send only, never the effect.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct IdempotencyKey(pub [u8; 16]);
@@ -387,6 +466,8 @@ struct HeaderForCommitment<'a> {
     budget_claim: &'a Option<BudgetClaim>,
     burn_class: &'a HeaderBurnClass,
     retention_class: &'a RetentionClass,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    file_commitment: Option<[u8; 32]>,
     effect_class: &'a Option<EffectClass>,
     idempotency_key: &'a IdempotencyKey,
     policy_generation: &'a Generation,
@@ -415,6 +496,7 @@ impl<'a> HeaderForCommitment<'a> {
             budget_claim: &h.budget_claim,
             burn_class: &h.burn_class,
             retention_class: &h.retention_class,
+            file_commitment: h.file_commitment,
             effect_class: &h.effect_class,
             idempotency_key: &h.idempotency_key,
             policy_generation: &h.policy_generation,
@@ -448,6 +530,8 @@ struct RawHeader {
     effect_class: Option<EffectClass>,
     idempotency_key: IdempotencyKey,
     content_commitment: ContentCommitment,
+    #[serde(default)]
+    file_commitment: Option<[u8; 32]>,
     policy_generation: Generation,
     capability_ref: Option<CapabilityRef>,
     prev_link: ChainLink,
@@ -479,6 +563,7 @@ impl TryFrom<RawHeader> for PublicHeader {
             effect_class: raw.effect_class,
             idempotency_key: raw.idempotency_key,
             content_commitment: raw.content_commitment,
+            file_commitment: raw.file_commitment,
             policy_generation: raw.policy_generation,
             capability_ref: raw.capability_ref,
             prev_link: raw.prev_link,

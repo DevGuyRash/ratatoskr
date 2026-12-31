@@ -105,13 +105,8 @@ async fn members_and_a_newcomer_that_never_met_authenticate_each_other() {
     }
 }
 
-/// Somebody who never met anybody asks to join a space whose members' cards do not fit the Welcome.
-/// The approver learns who asks from the request. The newcomer learns who everybody is once it
-/// joined, from what the approver left at the broker, and without the approver.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_stranger_asks_to_join_a_space_too_large_for_one_welcome() {
-    let world = world().await;
-    let space = bare_space_of(&world, SpaceTemplate::Community).await;
+async fn large_space(world: &World) -> (SpaceId, Vec<Member>, Vec<BrokerClient>) {
+    let space = bare_space_of(world, SpaceTemplate::Community).await;
     let mut members = Vec::new();
     for seed in 9711..9720 {
         members.push(Member::enroll(&world.pki, seed, PrincipalKind::Human).await);
@@ -123,7 +118,7 @@ async fn a_stranger_asks_to_join_a_space_too_large_for_one_welcome() {
         for other in &members[index + 1..] {
             introduce(member, other).await;
         }
-        clients.push(session(&world, member).await);
+        clients.push(session(world, member).await);
         join(&world.pki, alice, &world.client, member, space).await;
     }
     // Nobody is added with a card of more than 64 KiB, but what the log holds of a member grows. Now
@@ -148,6 +143,125 @@ async fn a_stranger_asks_to_join_a_space_too_large_for_one_welcome() {
         .map(|member| rtk_codec::to_vec(&member.facts).unwrap().len())
         .sum();
     assert!(size > 900 * 1024, "one frame does not carry {size}");
+    (space, members, clients)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stored_cards_outlive_the_message_ceiling() {
+    use rtk_types::{DurationMs, RetentionClass};
+    let clock = std::sync::Arc::new(common::OffClock::default());
+    let pki = broker_pki_at(clock.clone());
+    let alice = Member::enroll(&pki, 311, PrincipalKind::Human).await;
+    let mut world = connect_world(pki, alice).await;
+    let (space, members, clients) = large_space(&world).await;
+    let alice = &world.alice;
+    let generation = alice
+        .endpoint
+        .managed_policy(space)
+        .await
+        .unwrap()
+        .generation;
+    let (id, _) = alice
+        .endpoint
+        .change_space_policy(
+            space,
+            generation,
+            rtk_sdk::space_management::PolicyChange {
+                retention: RetentionClass::new(
+                    DurationMs::from_hours(1),
+                    Some(DurationMs::from_days(1)),
+                ),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    world.client.wait_accepted(id, WAIT).await.unwrap();
+    alice
+        .endpoint
+        .publish_managed_policy(&world.client, space)
+        .await
+        .unwrap();
+    let carol = Member::enroll(&world.pki, 9771, PrincipalKind::Human).await;
+    introduce(alice, &carol).await;
+    let invitation = alice.endpoint.invite(space, carol.principal).await.unwrap();
+    let offer = match carol
+        .endpoint
+        .consider_invitation(invitation)
+        .await
+        .unwrap()
+    {
+        rtk_sdk::JoinDecision::Offer(offer) => *offer,
+        _ => common::accept_from_airlock(&carol, space).await,
+    };
+    alice
+        .endpoint
+        .prepare_introductions(&world.client, None, space, carol.principal)
+        .await
+        .unwrap();
+    let pending = alice.endpoint.admit(offer).await.unwrap();
+    world
+        .client
+        .wait_accepted(pending.commit, WAIT)
+        .await
+        .unwrap();
+    let welcome = alice.endpoint.welcome(pending).await.unwrap();
+    assert!(welcome.stored.is_some());
+    let files = world
+        ._dir
+        .path()
+        .join("state/blobs")
+        .join(data_encoding::HEXLOWER.encode(space.as_bytes()));
+    let count = || std::fs::read_dir(&files).unwrap().count();
+    alice
+        .endpoint
+        .drive_pending_joins(&world.client)
+        .await
+        .unwrap();
+    assert_eq!(count(), 1);
+    world.client.stop().await.unwrap();
+    world.alice.reopen(&world.pki).await;
+    clock.advance(DurationMs::from_hours(2));
+    world.client = connect(&world, &world.alice);
+    world.client.connected(WAIT).await.unwrap();
+    world
+        .alice
+        .endpoint
+        .drive_pending_joins(&world.client)
+        .await
+        .unwrap();
+    assert_eq!(count(), 1);
+    clock.advance(DurationMs::from_hours(24));
+    let client = session(&world, &carol).await;
+    carol
+        .endpoint
+        .meet_members(&welcome, &client, None)
+        .await
+        .unwrap();
+    carol.endpoint.accept_welcome(welcome).await.unwrap();
+    for member in &members {
+        assert!(
+            carol
+                .endpoint
+                .identity_facts(member.principal)
+                .await
+                .is_ok()
+        );
+    }
+    for client in clients.into_iter().chain([client]) {
+        client.stop().await.ok();
+    }
+    shutdown(world).await;
+}
+
+/// Somebody who never met anybody asks to join a space whose members' cards do not fit the Welcome.
+/// The approver learns who asks from the request. The newcomer learns who everybody is once it
+/// joined, from what the approver left at the broker, and without the approver.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stranger_asks_to_join_a_space_too_large_for_one_welcome() {
+    let world = world().await;
+    let (space, members, clients) = large_space(&world).await;
+    let alice = &world.alice;
     eventually(&alice.endpoint, || async {
         let upkeep = alice.endpoint.maintain_admission_keys(&world.client).await;
         upkeep.is_ok() && alice.endpoint.admission_public_key(space).await.is_ok()

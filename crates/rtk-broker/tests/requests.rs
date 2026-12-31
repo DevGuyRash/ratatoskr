@@ -3268,6 +3268,7 @@ async fn exports(env: Env) {
         let ledger_id = rtk_proto::LedgerId::from_bytes(random16());
         record.disclosure_ref = Some(ledger_id);
         let intent = DisclosureIntent {
+            webhook: None,
             ledger_id,
             attempt_id: record.attempt_id,
             space,

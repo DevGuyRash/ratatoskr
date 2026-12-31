@@ -78,6 +78,8 @@ pub struct JournalStanding {
     pub controllers: Option<ControllerSet>,
     /// Where they are, as the devices state it, and the custodians of theirs that KT carries.
     pub custody: CustodyRecords,
+    /// The reveals one controller key signed and nobody objected to in time (§12.9).
+    pub settled: Vec<rtk_identity::SettledReveal>,
 }
 
 /// A device set under construction, in the order of a journal.
@@ -399,6 +401,9 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             .active_devices()
             .filter(|device| !record.revoked_devices.contains(device))
             .collect();
+        let settled = state.as_ref().map_or_else(Vec::new, |state| {
+            rtk_identity::SettledReveal::among(&state.statements, now)
+        });
         let controllers = state.and_then(|state| state.controller_set);
 
         let current = self.kt_entry(&held).await?;
@@ -428,6 +433,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             active,
             controllers,
             custody,
+            settled,
         };
         if standing.record == held && next == history && standing.entry == current {
             return Ok(Some(standing));

@@ -55,7 +55,7 @@ impl Instructions {
             self.level, self.verb, self.mode
         );
         if let Some(key) = self.admission_key {
-            text.push_str(&format!("\nAdmission HPKE key (X25519, base64url): {}. Seal a join request to this key using the documented join-request format; an invite/admit holder decides admission. This key grants no membership.\n", data_encoding::BASE64URL_NOPAD.encode(&key.to_bytes())));
+            text.push_str(&format!("\nAdmission HPKE key (X25519, base64url): {}. Seal a join request to this key using the documented join-request format; an invite/admit holder decides admission. This key grants no membership. Run `rtk join URL` with this handle to request admission.\n", data_encoding::BASE64URL_NOPAD.encode(&key.to_bytes())));
         }
         response(200, "text/plain; charset=utf-8", text.into_bytes())
     }

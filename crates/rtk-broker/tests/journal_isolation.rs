@@ -1,5 +1,5 @@
 //! PRD §19. A stopped execution-evidence journal in one space must not stop ordinary
-//! messages sharing its SQLite shard. Exercise both an append and the restore observation.
+//! messages in another space on either backend. Exercise both an append and the restore observation.
 mod common;
 use common::counting::Counting;
 use common::*;
@@ -7,17 +7,48 @@ use rtk_proto::{AttemptAck, Scope, SendAccepted, StateChange};
 use rtk_store::{SqliteJournalStore, SqlitePrimaryStore};
 use rtk_types::{EffectClass, Generation};
 
-#[tokio::test]
-async fn another_space_delivers_while_evidence_or_closure_waits_for_the_head() {
-    let env = Env::new(Backend::Sqlite).await.unwrap();
-    let evidence = Counting::new(SqliteJournalStore::open(env.path("evidence.db")).unwrap());
+on_both! {
+    another_space_delivers_while_evidence_or_closure_waits_for_the_head => isolation;
+}
+
+async fn isolation(env: Env) {
+    if let Some(pg) = &env.pg {
+        use rtk_store_pg::{PostgresJournalStore, PostgresPrimaryStore};
+        let primary = PostgresPrimaryStore::from_pool(pg.pool(&pg.primary, 8))
+            .await
+            .unwrap();
+        let journal = async |name: &str| {
+            PostgresJournalStore::from_pool(pg.pool(name, 8), &primary)
+                .await
+                .unwrap()
+        };
+        let authority = journal(&pg.authority).await;
+        let evidence = journal(&pg.evidence).await;
+        delivery(&env, primary, authority, evidence).await;
+    } else {
+        delivery(
+            &env,
+            SqlitePrimaryStore::open(env.path("primary.db")).unwrap(),
+            SqliteJournalStore::open(env.path("authority.db")).unwrap(),
+            SqliteJournalStore::open(env.path("evidence.db")).unwrap(),
+        )
+        .await;
+    }
+}
+
+async fn delivery<P, J>(env: &Env, primary: P, authority: J, evidence: J)
+where
+    P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Clone + 'static,
+    J: rtk_store::JournalStore + Clone + 'static,
+{
+    let evidence = Counting::new(evidence);
     let broker = env
         .run(
-            SqlitePrimaryStore::open(env.path("primary.db")).unwrap(),
-            Counting::new(SqliteJournalStore::open(env.path("authority.db")).unwrap()),
+            primary,
+            Counting::new(authority),
             evidence.clone(),
             Start::default(),
-            false,
+            env.pg.is_some(),
             env.seed,
             "state",
             None,
@@ -177,5 +208,167 @@ async fn in_memory_card_publication_and_wake_do_not_queue_behind_their_own_write
     );
     recipient.close().await;
     sender.close().await;
+    broker.stop().await;
+}
+
+/// Lose access to KT journal entries after startup verified both chains and
+/// took the new generation. The latest device set must still decide admission.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn temporary_outage_preserves_verified_reads_and_recovers_publication() {
+    use rtk_types::{HasOutcome, Outcome};
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let id = env.org.identity();
+    let removed = env.org.device_of(id.principal);
+    let broker = env.start(Start::default()).await;
+    let name = rtk_kt::LookupIdentifier::Principal(id.principal);
+    let listing = kt_entry_of(id.principal, &id.credential, &[&id.certificate]);
+    broker
+        .running
+        .kt_append(
+            name.clone(),
+            kt_entry_of(
+                id.principal,
+                &id.credential,
+                &[&id.certificate, &removed.certificate],
+            ),
+        )
+        .await;
+    broker
+        .running
+        .kt_append(name.clone(), listing.clone())
+        .await;
+    let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+    let space = create_space(&mut owner).await;
+    let sent = send_text(&mut owner, space, 0, b"saved").await;
+    owner.close().await;
+    let digest = rtk_proto::tagged_digest("ratatoskr.broker.kt-log", &broker.kt_log).unwrap();
+    let scope = Scope::Org(rtk_types::OrgId::from_bytes(
+        digest[..16].try_into().unwrap(),
+    ));
+    broker.stop().await;
+
+    let restart = || async {
+        let authority = Counting::new(SqliteJournalStore::open(env.path("authority.db")).unwrap());
+        authority.withhold_after_fence(scope);
+        let broker = env
+            .run(
+                SqlitePrimaryStore::open(env.path("primary.db")).unwrap(),
+                authority.clone(),
+                Counting::new(SqliteJournalStore::open(env.path("evidence.db")).unwrap()),
+                Start::default(),
+                false,
+                env.seed,
+                "state",
+                None,
+            )
+            .await
+            .unwrap();
+        (broker, authority)
+    };
+    let (broker, authority) = restart().await;
+    let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+    resume(&mut owner, space, 0).await;
+    let items = items_through(&mut owner, sent.annotation.statement.seq.0, WAIT).await;
+    assert_eq!(items.last().and_then(Item::body), Some(b"saved".to_vec()));
+    assert_eq!(
+        Client::establish(broker.addr, &env.ca, &removed, Binding::Exporter)
+            .await
+            .err(),
+        Some(Outcome::NotAdmitted)
+    );
+    let another = env.org.identity();
+    let publish = || {
+        broker.running.try_kt_append(
+            rtk_kt::LookupIdentifier::Principal(another.principal),
+            kt_entry_of(
+                another.principal,
+                &another.credential,
+                &[&another.certificate],
+            ),
+        )
+    };
+    assert_eq!(
+        publish().await.unwrap_err().outcome(),
+        Outcome::JournalUnavailable
+    );
+    authority.restore_reads();
+    publish().await.unwrap();
+    owner.close().await;
+    broker.stop().await;
+
+    // With no local log the server must first recover the missing records.
+    std::fs::remove_file(env.path("state/kt.db")).unwrap();
+    let (broker, authority) = restart().await;
+    assert!(!broker.report.kt_complete);
+    assert_eq!(
+        Client::establish(broker.addr, &env.ca, &removed, Binding::Exporter)
+            .await
+            .err(),
+        Some(Outcome::JournalUnavailable)
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    authority.restore_reads();
+    tokio::time::timeout(std::time::Duration::from_secs(8), async {
+        loop {
+            if broker
+                .running
+                .try_kt_append(name.clone(), listing.clone())
+                .await
+                .is_ok()
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("publication resumes before the next witness cycle");
+    assert_eq!(
+        Client::establish(broker.addr, &env.ca, &removed, Binding::Exporter)
+            .await
+            .err(),
+        Some(Outcome::NotAdmitted)
+    );
+    broker.stop().await;
+}
+
+/// The audit pass of a witness cycle should ask for other heads while the
+/// first one is outstanding and skip empty suffixes.
+#[tokio::test]
+async fn temporary_outage_does_not_serialize_the_other_head_reads() {
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let (broker, _, authority) = common::counting::start(&env, Start::default()).await;
+    let mut owner = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let mut spaces = [
+        create_space(&mut owner).await,
+        create_space(&mut owner).await,
+    ];
+    spaces.sort();
+    broker.audited(spaces[0]).await;
+    authority.take_heads();
+    authority.take_reads();
+    let (seen, release) = authority.hold_head(Scope::Space(spaces[0]));
+    let check = async {
+        seen.await.unwrap();
+        loop {
+            if authority.take_heads().contains(&Scope::Space(spaces[1])) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        release.send(()).unwrap();
+    };
+    tokio::time::timeout(WAIT, async {
+        tokio::join!(check, broker.audited(spaces[0]));
+    })
+    .await
+    .unwrap();
+    assert!(
+        !authority
+            .take_reads()
+            .iter()
+            .any(|(scope, _)| matches!(scope, Scope::Space(_)))
+    );
+    owner.close().await;
     broker.stop().await;
 }

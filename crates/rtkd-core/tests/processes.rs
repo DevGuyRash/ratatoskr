@@ -152,7 +152,7 @@ fn main() {
         );
         println!("native sandbox unavailable: capability-absent asserted");
     }
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
     {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -1231,7 +1231,7 @@ async fn rejected_children_never_become_ready() {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
 async fn bounded_calls_and_shutdown() {
     let supervisor = Supervisor::start(
         SupervisorPlan::user(std::env::current_exe().unwrap()),

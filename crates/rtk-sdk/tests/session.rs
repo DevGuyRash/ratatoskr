@@ -646,6 +646,42 @@ async fn a_faster_resume_does_not_shorten_an_overloaded_cursor_read() {
     client.close().await;
 }
 
+/// Count requests at the broker before a refusal can trigger individual retries.
+/// Reconnecting with one more space must leave the first full group intact in size.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn initial_resume_splits_only_beyond_1024_spaces() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let member = Member::enroll(&pki, 7613, PrincipalKind::Human).await;
+    let mut spaces = BTreeSet::new();
+    for sizes in [&[1024][..], &[1024, 1][..]] {
+        while spaces.len() < sizes.iter().sum::<usize>() {
+            let space = member
+                .endpoint
+                .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+                .await
+                .unwrap();
+            assert!(spaces.insert(space));
+        }
+        let mut attempts = broker.overload_resume(DurationMs::from_millis(60_000));
+        let client = BrokerClient::start(member.endpoint.clone(), broker.connector());
+        client.connected(WAIT).await.unwrap();
+        let mut remaining = spaces.clone();
+        for &size in sizes {
+            let (_, group) = tokio::time::timeout(WAIT, attempts.recv())
+                .await
+                .expect("initial resume")
+                .unwrap();
+            assert_eq!(group.cursors.len(), size);
+            for cursor in group.cursors {
+                assert!(remaining.remove(&cursor.space));
+            }
+        }
+        assert!(remaining.is_empty());
+        client.close().await;
+    }
+}
+
 /// A refused read can be retried independently, but it cannot carry an
 /// early subscription past the delay on the original group (§15.2).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1515,6 +1551,7 @@ async fn silent_report_reads_release_the_window_for_another_space() {
     assert!(broker.kept_reads(space).is_empty());
     broker.lose_reports(space, 7);
     broker.keep_denial(rtk_proto::Denial {
+        sealed_rule: None,
         message,
         outcome: Outcome::PolicyDenied,
     });

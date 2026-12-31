@@ -11,6 +11,8 @@ use rtk_types::Outcome;
 
 /// What a server that goes on knows about itself.
 pub struct Resumed {
+    /// Aggregate losses and preservation duties, with no file references.
+    pub files: rtk_broker::blob::FileRecovery,
     /// Members the log lists that the operator's daemon does not know yet: they were enrolled after
     /// the backup. It learns of each once that member's own daemon is connected again.
     pub unknown_members: usize,
@@ -108,6 +110,7 @@ pub async fn resume_with(
     copies::take_along(&operator, &canonical)?;
     place::claim(&operator, &canonical)?;
     Ok(Resumed {
+        files: report.files,
         recovered,
         unknown_members,
         unwitnessed: report.unwitnessed.len(),

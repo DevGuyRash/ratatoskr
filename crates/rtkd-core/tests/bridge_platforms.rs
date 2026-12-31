@@ -321,9 +321,21 @@ impl Running {
         Self::start_on(Arc::new(rtk_env::SystemClock), terms, shipped).await
     }
     async fn start_on(clock: Arc<dyn rtk_env::Clock>, terms: &Terms, shipped: bool) -> Self {
+        Self::start_with_keys(clock, terms, shipped, None).await
+    }
+    async fn start_with_keys(
+        clock: Arc<dyn rtk_env::Clock>,
+        terms: &Terms,
+        shipped: bool,
+        peer: Option<serde_json::Value>,
+    ) -> Self {
+        let relay = peer.is_some();
         let base = Base::build_for(clock, terms.platform).await;
         let ca = TestCa::new();
         let fake = ProviderFake::start(&ca, terms.provider).await;
+        if let Some(keys) = peer {
+            fake.matrix_peer(keys);
+        }
         if terms.provider == Provider::Telegram {
             // The group talked before anybody bridged it, and Telegram keeps that for a day.
             fake.telegram_says(terms.target.parse().unwrap(), 41, "before the bridge");
@@ -427,13 +439,13 @@ impl Running {
         let view = match &person {
             Some(person) => {
                 person
-                    .approves_the_bridge(&base, &alice, &bob, terms.platform)
+                    .approves_the_bridge(&base, &alice, &bob, terms.platform, relay)
                     .await
             }
-            None => attach(&base, &alice, &bob, terms.platform).await,
+            None => attach_mode(&base, &alice, &bob, terms.platform, relay).await,
         };
         #[cfg(not(target_os = "linux"))]
-        let view = attach(&base, &alice, &bob, terms.platform).await;
+        let view = attach_mode(&base, &alice, &bob, terms.platform, relay).await;
         let bridge = base.member.principal;
         awaited("the bridge to join the space", || async {
             base.member
@@ -460,7 +472,15 @@ impl Running {
             )
             .declared_destinations
             // The workspace itself, which only the bridge's operator knows (PRD §17.6).
-            .contains(&format!("\"{}\" via mirror bridge", terms.workspace))
+            .contains(&format!(
+                "\"{}\" via {}",
+                terms.workspace,
+                if relay {
+                    "relay-sealed bridge"
+                } else {
+                    "mirror bridge"
+                }
+            ))
         })
         .await;
         // Publishing a standing opt-in waits for the same audience review as a message.
@@ -565,6 +585,20 @@ impl Running {
             pin: fake.spki(),
         };
         let (gateway, pin) = match terms.provider {
+            Provider::Matrix if fake.matrix_peer_keys().is_some() => {
+                let keys = fake.matrix_peer_keys().unwrap();
+                let mut pins = serde_json::json!({});
+                for key in keys.as_array().unwrap() {
+                    let device = &key["device_keys"];
+                    pins[device["user_id"].as_str().unwrap()] =
+                        serde_json::json!({"PEER":device["keys"]["ed25519:PEER"]});
+                }
+                (
+                    serde_json::json!({"room":terms.target,"device":"RELAY","pins":pins})
+                        .to_string(),
+                    fake.spki(),
+                )
+            }
             Provider::Discord => fake.gateway(),
             // The one place a call's audio may go: the bridge's own listener.
             Provider::Telnyx if terms.platform == Platform::Voice => {
@@ -1152,7 +1186,19 @@ fn attachment(base: &Base, platform: Platform) -> BridgeAttachRequest {
 /// Alice asks her daemon to attach the bridge. Her own approval does not count (PRD §17.6); Bob
 /// approves what his device shows him, and her daemon attaches.
 async fn attach(base: &Base, alice: &Daemon, bob: &Daemon, platform: Platform) -> BridgeView {
-    let request = attachment(base, platform);
+    attach_mode(base, alice, bob, platform, false).await
+}
+async fn attach_mode(
+    base: &Base,
+    alice: &Daemon,
+    bob: &Daemon,
+    platform: Platform,
+    relay: bool,
+) -> BridgeView {
+    let mut request = attachment(base, platform);
+    if relay {
+        request.mode = Some(rtk_proto::BridgeMode::RelaySealed);
+    }
     let proposal = match alice.call::<ops::BridgeAttach>(&request).await.reply {
         Reply::Reported {
             outcome: Outcome::CeremonyRequired,
@@ -1180,7 +1226,11 @@ async fn attach(base: &Base, alice: &Daemon, bob: &Daemon, platform: Platform) -
         platform.display_name(),
         OPERATOR,
         &base.member.principal.to_string(),
-        "this platform keeps what it receives",
+        if relay {
+            "Matrix homeservers see ciphertext"
+        } else {
+            "this platform keeps what it receives"
+        },
     ] {
         assert!(asks[0].rendered.contains(shown), "{}", asks[0].rendered);
     }
@@ -1489,7 +1539,7 @@ async fn github() {
         r.fake.posts()[0].deleted
     })
     .await;
-    r.bob_says("still here").await;
+    let remaining = r.bob_says("still here").await;
     r.shows("still here").await;
     // The repository is opened to everybody (PRD §25 E3): nothing more goes there, whatever the
     // operator attested, and what was said meanwhile follows once it is private again.
@@ -1516,6 +1566,16 @@ async fn github() {
     checked_as(&late, &late_client, r.base.space, "pay the invoice", &told).await;
     r.detach().await;
     r.bridge_is_out().await;
+    let ended = r.copy_of(remaining).await;
+    assert_eq!(ended.state, BurnCopyState::Unknown);
+    assert!(ended.statement.contains("GitHub") && ended.statement.contains("ended"));
+    awaited("withdraw the comment after leaving", || async {
+        r.fake
+            .posts()
+            .iter()
+            .any(|post| post.text.contains("still here") && post.deleted)
+    })
+    .await;
     // Nothing is taken in either: there is nowhere for it to go.
     let late = r.fake.comment("created", known::ISSUE, 505, 42, "too late");
     assert_eq!(late.deliver(&r.ca, &r.url).await, 503);
@@ -1934,6 +1994,10 @@ async fn slack() {
             .iter()
             .any(|post| post.text.contains("stays in the space"))
     );
+
+    // 8,001 ampersands expand to 40,005 characters on the wire.
+    r.bob_says(&"&".repeat(8001)).await;
+    r.shows(rtk_bridges::outbound::WITHHELD_PLACEHOLDER).await;
 
     // Files go both ways with the bot's token.
     r.bob_sends("the plan", &[("plan.txt", "text/plain", b"step one")])
@@ -2765,6 +2829,14 @@ async fn telegram() {
     assert_eq!(heard["attachment_refusals"], serde_json::json!([]));
     assert_eq!(heard["attachment_urls"].as_array().unwrap().len(), 1);
     assert_eq!(r.file_with("the site today", 11).await, b"large photo");
+    // Each four-character unit grows to five. The last character is multibyte.
+    let boundary = format!("{}🚀", "@ab ".repeat(819));
+    let rendered = format!("{}🚀", "@\u{200b}ab ".repeat(819));
+    r.bob_says(&boundary).await;
+    r.shows(&rendered).await;
+    r.bob_says(&format!("{boundary}!")).await;
+    r.shows(rtk_bridges::outbound::WITHHELD_PLACEHOLDER).await;
+    assert!(!r.posted().contains(&format!("{rendered}!")));
     // An answer lost after Telegram took the message: it is posted again, which is a nuisance, and
     // Telegram never tells a bot its own words.
     r.fake.fail_next(Fault::LostAnswer);
@@ -2950,7 +3022,7 @@ async fn matrix() {
         r.fake.matrix_says(room, ben, line);
     }
     r.hears("line 129").await;
-    assert!(r.fake.matrix_gaps_read() > 1, "the gap was read back");
+    assert!(r.fake.matrix_gaps_read() > 40, "the gap was read back");
     let heard = r.heard_texts().await;
     assert_eq!(heard[0], "ship it");
     assert_eq!(
@@ -2985,6 +3057,37 @@ async fn matrix() {
     r.fake.matrix_says(room, ann, "after the restore");
     r.hears("after the restore").await;
     assert_eq!(r.heard_texts().await.len(), before + 1);
+
+    let visitors = r.fake.matrix_busy_invitations(17);
+    awaited(
+        "every invitation retried after a temporary refusal",
+        || async {
+            visitors
+                .iter()
+                .all(|user| r.fake.matrix_room_of(user).is_some())
+        },
+    )
+    .await;
+    let waiting = r.fake.matrix_room_of(&visitors[0]).unwrap();
+    r.fake.matrix_state_unavailable(&waiting, true);
+    r.fake.matrix_says(
+        &waiting,
+        &visitors[0],
+        &format!("talk {}", world::BOB_HANDLE),
+    );
+    r.fake.matrix_says(room, ann, "other rooms still advance");
+    r.hears("other rooms still advance").await;
+    r.fake.matrix_state_unavailable(&waiting, false);
+    awaited(
+        "private request retained across a failed state read",
+        || async {
+            r.fake
+                .posts()
+                .iter()
+                .any(|p| p.to == waiting && p.text.contains("Bridged conversation"))
+        },
+    )
+    .await;
 
     // Mallory's server claims that Bob opened rooms: one she is in, one she made and left, one
     // that anybody can read. The bridge looks, and leaves; nothing meant for Bob goes to them. One
@@ -3121,12 +3224,13 @@ async fn matrix() {
         .reply;
     assert!(
         matches!(
-            sealed,
+            &sealed,
             Reply::Reported {
                 outcome: Outcome::CapabilityAbsent,
                 proposal_id: None,
+                reason: Some(reason),
                 ..
-            }
+            } if reason == rtk_custodian::adapter::platform::MATRIX_REVIEW_REQUIRED
         ),
         "{sealed:?}"
     );
@@ -3749,7 +3853,7 @@ mod person {
             )
         }
         /// `rtk send` of nothing but words, or of the whole request where `policy` states one.
-        async fn writes(&self, r: &Running, text: &str, policy: Option<Value>) {
+        pub(super) async fn writes(&self, r: &Running, text: &str, policy: Option<Value>) {
             let space = r.base.space.to_string();
             let sent = match policy {
                 None => {
@@ -3796,8 +3900,12 @@ mod person {
             alice: &Daemon,
             bob: &Daemon,
             platform: Platform,
+            relay: bool,
         ) -> BridgeView {
-            let request = attachment(base, platform);
+            let mut request = attachment(base, platform);
+            if relay {
+                request.mode = Some(rtk_proto::BridgeMode::RelaySealed);
+            }
             let ask = serde_json::to_string(&request).unwrap();
             let (asked, _) = self.rtk(alice, &["bridge", "attach", "--args", &ask]).await;
             assert_eq!(asked["outcome"], "ceremony-required", "{asked}");
@@ -3838,7 +3946,11 @@ mod person {
             for part in [
                 platform.display_name(),
                 OPERATOR,
-                "this platform keeps what it receives",
+                if relay {
+                    "Matrix homeservers see ciphertext"
+                } else {
+                    "this platform keeps what it receives"
+                },
                 &base.member.principal.to_string(),
                 &base.alice.principal.to_string(),
                 &base.space.to_string(),
@@ -4139,12 +4251,7 @@ async fn timed_picture() {
     let until = bob
         .now()
         .saturating_add(rtk_types::DurationMs::from_mins(2));
-    let file = compose
-        .attachments
-        .remove(0)
-        .expire_at(until, &r.base.b)
-        .await
-        .unwrap();
+    let file = compose.attachments.remove(0).expire_at(until).unwrap();
     compose.attachments.insert(0, file);
     let sent = bob.send(compose).await.unwrap();
     r.base.b.wait_accepted(sent, sdk::WAIT).await.unwrap();
@@ -4166,5 +4273,262 @@ async fn timed_picture() {
     assert!(bob.bridge_message(message).await.is_ok());
     assert_eq!(r.fake.fetch(&got.url).await.bytes, b"lasting");
     assert_eq!(r.kept_files(), 1);
+    r.close().await;
+}
+
+/// The isolated test build supplies an independent review fixture. The ordinary
+/// build exercises the refusal in the unencrypted Matrix journey above.
+#[test]
+#[ignore = "requires the isolated matrix-relay-test build"]
+fn encrypted_matrix_two_devices() {
+    assert!(rtk_custodian::adapter::platform::matrix_reviewed());
+    world::on_large_stack(encrypted_matrix);
+}
+
+async fn encrypted_matrix() {
+    use matrix_sdk_crypto::{
+        AttachmentDecryptor, AttachmentEncryptor, DecryptionSettings, EncryptionSettings,
+        EncryptionSyncChanges, OlmMachine, TrustRequirement, types::requests::AnyOutgoingRequest,
+    };
+    use ruma::{
+        api::client::{
+            keys::{get_keys, upload_keys},
+            to_device::send_event_to_device,
+        },
+        device_id, room_id, user_id,
+    };
+    use serde_json::{Value, from_value, json};
+    use std::io::Read;
+    let _serial = SERIAL.lock().await;
+    let room = room_id!("!ops:matrix.example");
+    let peer = user_id!("@peer:matrix.example");
+    let bot = user_id!("@bridge:matrix.example");
+    let client = OlmMachine::new(peer, device_id!("PEER")).await;
+    async fn publish(client: &OlmMachine) -> Value {
+        let mut keys = Value::Null;
+        for outgoing in client.outgoing_requests().await.unwrap() {
+            if let AnyOutgoingRequest::KeysUpload(k) = outgoing.request() {
+                keys = json!({"device_keys":k.device_keys,"one_time_keys":k.one_time_keys});
+                let response = upload_keys::v3::Response::new(
+                    from_value(json!({"signed_curve25519":50})).unwrap(),
+                );
+                client
+                    .mark_request_as_sent(outgoing.request_id(), &response)
+                    .await
+                    .unwrap();
+            }
+        }
+        keys
+    }
+    let keys = publish(&client).await;
+    let leaving = OlmMachine::new(user_id!("@leaving:matrix.example"), device_id!("PEER")).await;
+    let mut r = Running::start_with_keys(
+        Arc::new(rtk_env::SystemClock),
+        &MATRIX,
+        cfg!(target_os = "linux"),
+        Some(json!([keys, publish(&leaving).await])),
+    )
+    .await;
+    awaited("the bridge to publish its public device keys", || async {
+        !r.fake.matrix_bridge_keys().is_null()
+    })
+    .await;
+    let (qid, _) = client.query_keys_for_users([bot]);
+    let mut response = get_keys::v3::Response::new();
+    response.device_keys = from_value(
+        json!({(known::MATRIX_BOT):{"RELAY":r.fake.matrix_bridge_keys()["device_keys"]}}),
+    )
+    .unwrap();
+    client.mark_request_as_sent(&qid, &response).await.unwrap();
+    let message = r
+        .bob_sends(
+            "sealed plans",
+            &[("private.txt", "text/plain", b"initial draft")],
+        )
+        .await;
+    awaited("two encrypted parts", || async {
+        r.fake.matrix_ciphertexts().len() == 2
+    })
+    .await;
+    let settings = DecryptionSettings {
+        sender_device_trust_requirement: TrustRequirement::Untrusted,
+    };
+    let sync = EncryptionSyncChanges {
+        to_device_events: from_value(json!(r.fake.matrix_inbox())).unwrap(),
+        changed_devices: &Default::default(),
+        one_time_keys_counts: &Default::default(),
+        unused_fallback_keys: None,
+        next_batch_token: None,
+    };
+    client.receive_sync_changes(sync, &settings).await.unwrap();
+    let events = r.fake.matrix_ciphertexts();
+    let mut received = Vec::new();
+    for event in &events {
+        let clear = client
+            .decrypt_room_event(&from_value(event.clone()).unwrap(), room, &settings)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_str(clear.event.json().get()).unwrap();
+        received.push(value["content"].clone());
+    }
+    assert_eq!(received[0]["body"], "sealed plans");
+    assert_eq!(received[1]["filename"], "private.txt");
+    let metadata = &received[1]["file"];
+    let media = r.fake.matrix_cipherfile(metadata["url"].as_str().unwrap());
+    assert_ne!(media, b"initial draft");
+    let mut bytes = Vec::new();
+    AttachmentDecryptor::new(&mut media.as_slice(), from_value(metadata.clone()).unwrap())
+        .unwrap()
+        .read_to_end(&mut bytes)
+        .unwrap();
+    assert_eq!(bytes, b"initial draft");
+
+    // Hold the room key while sending the first event. It can only be read
+    // after another polling round, without redelivery by the sender.
+    let shares = client
+        .share_room_key(room, std::iter::once(bot), EncryptionSettings::default())
+        .await
+        .unwrap();
+    assert!(!shares.is_empty());
+    let mut delayed = Vec::new();
+    for req in shares {
+        delayed.push(json!({"sender":peer,"type":req.event_type,"content":json!(req.messages)[known::MATRIX_BOT]["RELAY"]}));
+        client
+            .mark_request_as_sent(&req.txn_id, &send_event_to_device::v3::Response::new())
+            .await
+            .unwrap();
+    }
+    let send = async |body: Value| {
+        let encrypted = client
+            .encrypt_room_event_raw(room, "m.room.message", &from_value(body).unwrap())
+            .await
+            .unwrap();
+        r.fake.matrix_event(
+            room.as_str(),
+            peer.as_str(),
+            "m.room.encrypted",
+            json!(encrypted.content),
+        )
+    };
+    let original = send(json!({"msgtype":"m.text","body":"late message"})).await;
+    tokio::time::sleep(ROUND).await;
+    assert!(r.heard_texts().await.is_empty());
+    // Drop the bridge worker after the ciphertext arrives. Its next round
+    // must reopen the cursor and consult the same custodian device.
+    r.service.shutdown().await;
+    r.service = BridgeServiceWorker::start(
+        r.bridge_daemon.context.clone(),
+        r.custody.gate(),
+        r.role.clone(),
+    )
+    .unwrap();
+    for event in delayed {
+        r.fake.matrix_to_bridge(event);
+    }
+    r.fake.matrix_event(
+        room.as_str(),
+        peer.as_str(),
+        "m.room.encrypted",
+        json!({"algorithm":"unknown"}),
+    );
+    send(json!({"msgtype":"m.text","body":"next message"})).await;
+    awaited(
+        "late key and a message after an undecryptable event",
+        || async {
+            let texts = r.heard_texts().await;
+            texts.iter().any(|s| s.ends_with("late message"))
+                && texts.iter().any(|s| s.ends_with("next message"))
+        },
+    )
+    .await;
+    r.hears("[Matrix pinned device] next message").await;
+    for heard in r.heard().await {
+        assert_eq!(heard["trust"], "BridgeAsserted");
+    }
+    send(json!({"msgtype":"m.text","body":"* corrected","m.new_content":{"msgtype":"m.text","body":"corrected"},"m.relates_to":{"rel_type":"m.replace","event_id":original}})).await;
+    awaited("an edit naming the original", || async {
+        r.heard_texts()
+            .await
+            .iter()
+            .any(|s| s.contains(&original) && s.ends_with("corrected"))
+    })
+    .await;
+
+    let mut input = &b"private answer"[..];
+    let mut encryptor = AttachmentEncryptor::new(&mut input);
+    let mut ciphertext = vec![];
+    encryptor.read_to_end(&mut ciphertext).unwrap();
+    let mut file = json!(encryptor.finish());
+    file["url"] = json!(r.fake.matrix_upload_cipherfile(ciphertext));
+    send(json!({"msgtype":"m.file","body":"my answer","filename":"answer.txt","file":file,"info":{"mimetype":"text/plain"}})).await;
+    awaited("the encrypted reply file", || async {
+        r.heard_texts()
+            .await
+            .iter()
+            .any(|s| s.ends_with("my answer"))
+    })
+    .await;
+    let caption = r
+        .heard_texts()
+        .await
+        .into_iter()
+        .find(|s| s.ends_with("my answer"))
+        .unwrap();
+    assert_eq!(r.file_with(&caption, 14).await, b"private answer");
+    r.fake.matrix_event(
+        room.as_str(),
+        peer.as_str(),
+        "m.room.redaction",
+        json!({"redacts":original}),
+    );
+    r.hears(&format!("[Matrix redaction of {original}]")).await;
+    assert!(
+        r.fake
+            .matrix_shares()
+            .contains(&"@leaving:matrix.example".to_owned())
+    );
+    r.fake.matrix_peer(json!([keys]));
+    #[cfg(target_os = "linux")]
+    r.person
+        .as_ref()
+        .unwrap()
+        .writes(&r, "new membership", None)
+        .await;
+    #[cfg(not(target_os = "linux"))]
+    r.bob_says("new membership").await;
+    awaited("another session", || async {
+        r.fake.matrix_ciphertexts().len() == 3
+    })
+    .await;
+    assert_ne!(
+        events[0]["content"]["session_id"],
+        r.fake.matrix_ciphertexts()[2]["content"]["session_id"]
+    );
+    assert_eq!(r.fake.matrix_shares(), [peer.as_str()]);
+    r.fake.matrix_peer(json!([]));
+    send(json!({"msgtype":"m.text","body":"missing device listing"})).await;
+    r.hears("[Matrix unverified device] missing device listing")
+        .await;
+    let replaced = OlmMachine::new(peer, device_id!("PEER")).await;
+    r.fake.matrix_peer(json!([publish(&replaced).await]));
+    send(json!({"msgtype":"m.text","body":"changed listing"})).await;
+    r.hears("[Matrix changed device key] changed listing").await;
+    r.bob_says("no delivery on a changed key").await;
+    tokio::time::sleep(ROUND).await;
+    assert_eq!(r.fake.matrix_ciphertexts().len(), 3);
+    assert!(r.fake.matrix_shares().is_empty());
+    r.fake.matrix_peer(json!([keys]));
+    r.burn(message).await;
+    awaited("both original encrypted parts redacted", || async {
+        r.fake.posts().iter().take(2).all(|p| p.deleted)
+    })
+    .await;
+    assert!(r.custody.matrix_records() > 0);
+    r.detach().await;
+    awaited("device state erased after detach", || async {
+        r.custody.matrix_records() == 0
+    })
+    .await;
+
     r.close().await;
 }

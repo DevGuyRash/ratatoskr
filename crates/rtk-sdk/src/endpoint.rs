@@ -121,6 +121,8 @@ pub(crate) struct Inner {
     pub keystore: Arc<dyn KeyStore>,
     /// The device keys in use: replaced once a device-key rotation completes (§4.5).
     keys: std::sync::RwLock<Arc<DeviceKeys>>,
+    /// Only the authenticated driver owns its ephemeral signing key.
+    pub session_key: Mutex<Weak<rtk_crypto::SigningKey>>,
     pub device: DeviceId,
     pub clock: Arc<dyn Clock>,
     rng: Mutex<Box<dyn Rng + Send>>,
@@ -130,9 +132,12 @@ pub(crate) struct Inner {
     pub registry: OperationRegistry,
     pub trust: TrustAnchors,
     pub changes: watch::Sender<u64>,
+    pub route_change: watch::Sender<()>,
+    pub successors_compared: Mutex<BTreeMap<SpaceId, VerifyingKey>>,
     pub startup: Mutex<StartupState>,
     /// Set when a broker's record was found behind this endpoint's state.
     pub regressed: std::sync::atomic::AtomicBool,
+    pub async_only: std::sync::atomic::AtomicBool,
     /// Last measured offset from the home broker in milliseconds, for diagnostics only.
     clock_ahead: std::sync::atomic::AtomicI64,
     /// Completed source reads belong to live sessions and one membership.
@@ -146,6 +151,8 @@ pub(crate) struct Inner {
     pub quote_sync: tokio::sync::Notify,
     /// One complete evidence replay per space, shared by every endpoint client.
     pub evidence_locks: crate::evidence::ReplayLocks,
+    /// Current broker session, without keeping its driver alive.
+    pub disclosure_session: Mutex<Option<crate::client::DisclosureSession>>,
     /// One speculative MLS application opening at a time per group.
     pub openings: SharedLocks<SpaceId>,
     #[cfg(feature = "test-support")]
@@ -204,6 +211,13 @@ impl Inner {
         })
     }
 
+    pub(crate) fn live_key(&self) -> Option<Arc<rtk_crypto::SigningKey>> {
+        self.session_key
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .upgrade()
+    }
+
     /// The device keys in use now.
     pub(crate) fn keys(&self) -> Arc<DeviceKeys> {
         self.keys
@@ -250,12 +264,18 @@ pub(crate) struct Ctx<'a> {
     /// its own: it could not read it, or does not know the key it was signed with. Other members may
     /// have applied it.
     pub unjudged: std::cell::Cell<bool>,
+    /// Prior private choices to put in space order before this transaction commits.
+    pub consent_before: std::cell::RefCell<Option<crate::consent::DecisionRules>>,
     /// Whether a gap in what this endpoint read of a space is being repaired
     /// ([`crate::derivation::repairing`]).
     pub repairing: std::cell::Cell<bool>,
     /// Whether waiting items may be tried now ([`crate::receive::retry_waiting`]).
     pub waiting: std::cell::Cell<crate::receive::Waiting>,
     pub opening: Option<crate::opening::Opening>,
+    pub disclosures: crate::derivation::Disclosures,
+    /// Transaction-local permission to start an agreed group or drain
+    /// its exact signed prefix after a live startup comparison (§18.4).
+    pub recovery_start: Option<SpaceId>,
 }
 
 impl Ctx<'_> {
@@ -360,6 +380,16 @@ pub(crate) fn with_mls<T>(
     with_mls_read(ctx, apply)
 }
 
+/// The same MLS transaction gate for an operation confined to this one group.
+pub(crate) fn with_space_mls<T>(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    apply: impl FnOnce(&Provider<'_, &Tx<'_>>, &rtk_mls::Validation<'_>) -> Result<T>,
+) -> Result<T> {
+    crate::succession::require_ready(ctx, space)?;
+    with_mls_read(ctx, apply)
+}
+
 /// Inspect public group state while startup comparison is pending. Callers must not encrypt,
 /// decrypt, or merge through this path.
 pub(crate) fn with_mls_read<T>(
@@ -390,6 +420,7 @@ pub(crate) fn supported() -> BTreeSet<CapabilityId> {
         rtk_types::capabilities::SPACE_CONTROLS,
         "space.direct",
         rtk_types::capabilities::SPACE_BRIDGED_PAIR,
+        rtk_types::capabilities::FILE_USE,
         rtk_types::capabilities::WAKE_JOIN,
         rtk_types::capabilities::SPACE_TRANSPARENT,
         "locator",
@@ -570,6 +601,7 @@ impl Endpoint {
         // view. Restored snapshots already discarded uncertain views at rejoin.
         let resume = self.startup_state() == StartupState::Synchronizing;
         self.run_changed(move |ctx| {
+            crate::outbox::recover_starts(ctx)?;
             crate::handling::recover(ctx)?;
             if resume {
                 crate::dispatch::recover_claims(ctx)?;
@@ -787,12 +819,16 @@ impl Endpoint {
                 registry: config.operations,
                 trust: config.trust,
                 changes,
+                route_change: watch::channel(()).0,
+                successors_compared: Default::default(),
                 startup: Mutex::new(startup),
                 retirement_overdue: std::sync::atomic::AtomicBool::new(false),
                 verified_egress: Mutex::new(BTreeMap::new()),
                 regressed: std::sync::atomic::AtomicBool::new(false),
+                async_only: Default::default(),
                 clock_ahead: std::sync::atomic::AtomicI64::new(0),
                 read_to_end: Default::default(),
+                session_key: Default::default(),
                 duplicate: std::sync::atomic::AtomicBool::new(false),
                 effect_locks: Default::default(),
                 quote_sync: Default::default(),
@@ -805,6 +841,7 @@ impl Endpoint {
                 member_maintenance: Default::default(),
                 outbound_policy_locks: Default::default(),
                 admission_locks: Default::default(),
+                disclosure_session: Default::default(),
                 wake: Mutex::new(crate::dispatch::WakeRuntime::new(config.wake)),
                 told_public: Default::default(),
                 quorum: Default::default(),
@@ -1311,9 +1348,12 @@ impl Inner {
                 delegate: None,
                 v_quorum: None,
                 unjudged: std::cell::Cell::new(false),
+                consent_before: Default::default(),
                 repairing: std::cell::Cell::default(),
                 waiting: std::cell::Cell::default(),
                 opening: None,
+                disclosures: Default::default(),
+                recovery_start: None,
             };
             if ctx.preview.is_some() {
                 return apply(&mut ctx);
@@ -1327,6 +1367,7 @@ impl Inner {
             // Also catch up a generation committed by an earlier transaction whose reply was
             // lost. Reading it does not retry that transaction's mutation.
             if value.is_ok() {
+                crate::consent::sequence_change(&mut ctx)?;
                 crate::effect::replay::finish(&ctx)?;
                 durable_generation.set(
                     tx.get::<LocalDevice>(kind::SINGLETON, LOCAL)?

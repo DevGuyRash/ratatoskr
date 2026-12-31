@@ -136,6 +136,9 @@ struct RawConfig {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct WebhookConfig {
+    pub allowed_origins: Vec<String>,
+    pub denied_origins: Vec<String>,
+    pub source_address: Option<std::net::IpAddr>,
     /// Internal sinks this operator allows, each an exact origin at exact addresses. No
     /// registration can add one, and a match is named on the registration.
     pub internal: Vec<InternalSink>,
@@ -147,7 +150,12 @@ pub struct WebhookConfig {
 }
 impl WebhookConfig {
     fn is_empty(&self) -> bool {
-        self.internal.is_empty() && self.ca.is_empty() && self.ingest.is_none()
+        self.allowed_origins.is_empty()
+            && self.denied_origins.is_empty()
+            && self.source_address.is_none()
+            && self.internal.is_empty()
+            && self.ca.is_empty()
+            && self.ingest.is_none()
     }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -172,6 +180,8 @@ pub struct ConsentConfig {
     /// The kinds of principals of the agents' own org that may contact them without sharing a
     /// space.
     pub contact: BTreeSet<OrgRole>,
+    /// Request a direct-introduction opt-in for these roles in new agents' first manifests.
+    pub initial_direct_introductions: bool,
     /// Orgs whose members may ask to add these agents to a space.
     pub partner_orgs: BTreeSet<rtk_types::OrgId>,
     /// Operations these agents execute on request. Nothing is executed until it is listed.
@@ -192,6 +202,7 @@ pub enum OrgRole {
 impl Default for ConsentConfig {
     fn default() -> Self {
         Self {
+            initial_direct_introductions: false,
             contact: [OrgRole::Human, OrgRole::Agent].into(),
             partner_orgs: BTreeSet::new(),
             operations: BTreeSet::new(),
@@ -238,6 +249,7 @@ impl ConsentConfig {
         });
         rtk_policy::AgentConsentPolicy {
             own_org: Some(own_org),
+            initial_direct_introductions: self.initial_direct_introductions,
             allowed_org_roles: self
                 .contact
                 .iter()

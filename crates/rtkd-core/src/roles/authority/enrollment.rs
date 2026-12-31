@@ -718,15 +718,15 @@ async fn declare<P: JournalApplier, J: JournalStore>(
         .clone();
     // The journal says what the principal's other devices are and which controllers are in force.
     let entries = journals.read(principal).ok_or_else(denied)?;
-    let (mut records, active, in_force, verified) =
+    let (mut records, active, in_force, settled) =
         match journal::standing(service, principal, entries).await? {
             Some(journaled) => (
                 journaled.custody,
                 journaled.active,
                 journaled.controllers,
-                true,
+                Some(journaled.settled),
             ),
-            None => (Default::default(), [device].into(), None, false),
+            None => (Default::default(), [device].into(), None, None),
         };
     // Following the journal may have removed the device or changed its key.
     if !active.contains(&device) || service.active_device(device).await? != key {
@@ -758,7 +758,7 @@ async fn declare<P: JournalApplier, J: JournalStore>(
     };
     // Only the verified history can establish a deciding device. A signed
     // declaration of the current role cannot erase earlier service to agents.
-    let keys = verified.then(|| {
+    let keys = settled.map(|settled| {
         rtk_sdk::DeviceKeys::from_journal(
             record.enrollment.credential.statement.kind,
             key,
@@ -766,6 +766,7 @@ async fn declare<P: JournalApplier, J: JournalStore>(
             &set,
             &active,
             &records,
+            &settled,
         )
     });
     let posture = rtk_sdk::MemberPosture::issue(

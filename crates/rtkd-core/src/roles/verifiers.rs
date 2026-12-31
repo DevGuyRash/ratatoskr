@@ -182,6 +182,7 @@ async fn open(state: &Path, gateway: bool, pins: &Installation) -> Result<Custod
         cells: rtk_custodian::CellBackend::Unavailable,
         rng: Box::new(rtk_crypto::OsRng),
         gate_minted_lifetime: CustodianConfig::DEFAULT_GATE_MINTED_LIFETIME,
+        designations: rtk_custodian::Designations::load(&dir).map_err(domain)?,
         reviewed_adapters: Default::default(),
     })
     .await

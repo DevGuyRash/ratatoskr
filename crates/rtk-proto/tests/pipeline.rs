@@ -11,6 +11,12 @@ use rtk_types::{
     SecretHandleId, SecretKind, WakeLevel,
 };
 
+fn declared_body() -> SealedBody {
+    let mut body = full_body();
+    body.file_opening = Some(rtk_crypto::FileOpening::from_bytes([42; 32]));
+    body
+}
+
 /// Run step 1 for a sent message with the fixture keys.
 fn open(keys: &Keys, sent: &Sent) -> Result<Opened, ProtoError> {
     UnvalidatedMessage::from(sent.deliver.clone()).open(
@@ -36,7 +42,7 @@ fn a_valid_message_passes_every_step_in_order() {
     let sent = send(
         &keys,
         header(Kind::Text, OpClass::Inform),
-        &full_body(),
+        &declared_body(),
         &[1024],
     );
     let opened = open(&keys, &sent).unwrap();
@@ -330,7 +336,7 @@ fn header_honesty_checks_kind_size_op_class_and_effect_key() {
     let sent = send(
         &keys,
         header(Kind::Text, OpClass::Inform),
-        &full_body(),
+        &declared_body(),
         &[],
     );
     let opened = open(&keys, &sent).unwrap();
@@ -595,7 +601,7 @@ fn a_copy_without_its_burned_excerpt_opens_only_as_a_redacted_one() {
     let mut sent = send(
         &keys,
         header(Kind::Text, OpClass::Inform),
-        &full_body(),
+        &declared_body(),
         &[1024],
     );
     let open_redacted = |sent: &Sent| {
@@ -607,7 +613,7 @@ fn a_copy_without_its_burned_excerpt_opens_only_as_a_redacted_one() {
         )
     };
     assert!(open_redacted(&sent).is_err(), "it still quotes");
-    let mut body = full_body();
+    let mut body = declared_body();
     assert!(body.quote.take().is_some());
     sent.plaintext = body.to_plaintext(&[1024]).unwrap().1;
     let error = open(&keys, &sent).unwrap_err();
@@ -619,24 +625,16 @@ fn a_copy_without_its_burned_excerpt_opens_only_as_a_redacted_one() {
 }
 
 #[test]
-fn attachment_deadline_is_committed_and_key_erasure_is_local_only() {
+fn attachment_deadline_and_key_are_both_authenticated() {
     let keys = keys();
-    let mut body = full_body();
+    let mut body = declared_body();
     body.attachments[0].expires_at = Some(at(5000));
-    let mut sent = send(&keys, header(Kind::Text, OpClass::Inform), &body, &[4096]);
-    let local = |sent: &Sent| {
-        UnvalidatedMessage::from(sent.deliver.clone()).open_after_attachment_erasure(
-            &keys.broker.verifying_key(),
-            &keys.device.verifying_key(),
-            &sent.aad,
-            &sent.plaintext,
-        )
-    };
+    let timed_header = header(Kind::Text, OpClass::Inform);
+    let mut sent = send(&keys, timed_header, &body, &[4096]);
     assert_eq!(
         open(&keys, &sent).unwrap().body().attachments[0].expires_at,
         Some(at(5000))
     );
-    assert!(local(&sent).is_err());
     body.attachments[0].expires_at = Some(at(6000));
     sent.plaintext = body.to_plaintext(&[4096]).unwrap().1;
     assert_eq!(
@@ -650,8 +648,4 @@ fn attachment_deadline_is_committed_and_key_erasure_is_local_only() {
         open(&keys, &sent).unwrap_err(),
         ProtoError::HeaderMismatch("content_commitment")
     );
-    let opened = local(&sent).unwrap();
-    assert!(opened.body().attachments[0].erased());
-    assert!(opened.body().quote.is_some());
-    assert_eq!(opened.body().payload, body.payload);
 }

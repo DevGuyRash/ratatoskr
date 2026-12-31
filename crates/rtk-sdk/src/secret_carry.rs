@@ -53,7 +53,7 @@ impl Endpoint {
         space: SpaceId,
         thread: ThreadId,
     ) -> Result<(OutboxId, bool)> {
-        self.run_changed(move |ctx| {
+        self.change_disclosing(move |ctx| {
             crate::withdrawal::require_named(ctx.tx, "secret.s1")?;
             let (gift, payload, burn) = carried(ctx, source)?;
             let target = crate::space::roster(ctx, space)?;

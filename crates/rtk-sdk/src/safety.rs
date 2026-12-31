@@ -350,7 +350,7 @@ pub(crate) fn record_header(
     };
     let mut effective = parent.attenuate(own.as_set().iter().cloned());
     if let Some(capability) = &h.capability_ref {
-        let token = rtk_policy::CapabilityToken::from_bytes(capability.0.clone())?;
+        let (_, token) = crate::capability::request_token(capability, h.sender_device)?;
         let issuer = crate::capability::issuer(ctx, &record, &token)?;
         effective = effective.attenuate(rtk_policy::capability_constraints(&token, issuer.root)?);
     }

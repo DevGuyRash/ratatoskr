@@ -808,6 +808,7 @@ pub(crate) async fn assemble<G: Gate + 'static>(
             runtime.bridge_signer()?,
             crate::ops::notify::milestones()?,
         )
+        .with_pair_sessions(runtime.successors.clone())
         .with_kt(runtime.kt_reader().await.ok())
         .with_media(media)
         .with_workspace_name(role.config.workspace_name.clone()),

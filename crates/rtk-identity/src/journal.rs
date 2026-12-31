@@ -890,6 +890,8 @@ pub enum StatementState {
 /// A journaled controller statement and its state.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StatementRecord {
+    /// Signatures verified against the set and bindings in force, excluding unverified claims.
+    pub verified_signers: Vec<ControllerKeyId>,
     /// The statement.
     pub statement: SignedControllerStatement,
     /// Its digest, which vetoes name.
@@ -1232,6 +1234,8 @@ struct Open {
 }
 
 struct Replay<'a, 'b> {
+    /// Latest completed journal read, independent of individual notices and the device clock.
+    read: JournalPoint,
     cx: &'a IdentityContext<'b>,
     now: Timestamp,
     vetoes: Vetoes,
@@ -1388,6 +1392,12 @@ impl Replay<'_, '_> {
                 Ok(Evaluated::Applied(Some(_))) if contested => {
                     StatementState::Refused(IdentityError::PolicyDenied)
                 }
+                // An incomplete device can observe a veto, but cannot infer silence from its clock.
+                Ok(Evaluated::Applied(Some(_)))
+                    if self.read.at < item.ends || self.read.position < record.position =>
+                {
+                    continue;
+                }
                 Ok(Evaluated::Applied(next)) => {
                     if let Some(next) = next {
                         self.set = next;
@@ -1477,6 +1487,7 @@ impl Replay<'_, '_> {
             .map_err(|_| IdentityError::Invalid("statement digest"))?;
         let index = self.statements.len();
         self.statements.push(StatementRecord {
+            verified_signers: Vec::new(),
             statement: statement.clone(),
             digest,
             position,
@@ -1542,6 +1553,7 @@ impl Replay<'_, '_> {
                 return Ok(());
             }
         };
+        self.statements[index].verified_signers = signers.clone();
         let snapshot = self.open_at(sequenced_at)?;
         let immediate =
             effective_without_window(&self.set, &statement.statement.body, signers.len());
@@ -2289,13 +2301,24 @@ pub fn replay_identity(
     cx: &IdentityContext<'_>,
     now: Timestamp,
 ) -> Result<IdentityState, IdentityError> {
+    replay_observed_identity(entries, cx, now, now.into())
+}
+
+/// Replay on a device that may have only a prefix and broadcasts (§12.9). A one-key controller
+/// change waits for a complete signed journal read covering its position and window end.
+pub fn replay_observed_identity(
+    entries: &[JournaledIdentity],
+    cx: &IdentityContext<'_>,
+    now: Timestamp,
+    read: JournalPoint,
+) -> Result<IdentityState, IdentityError> {
     if cx.device_set.principal() != cx.owner {
         return Err(IdentityError::NotAdmitted);
     }
     let ordered = in_effect(entries, now)?;
     let clock = |entry: &JournaledIdentity| (entry.position, entry.sequenced_at);
     let clock = ordered.iter().map(|entry| clock(entry)).collect();
-    replay(&ordered, clock, cx, now).map(|(state, _)| state)
+    replay(&ordered, clock, cx, now, read).map(|(state, _)| state)
 }
 
 /// Since which position of `entries`, the whole journal that `cx.device_set` was read from, the
@@ -2324,7 +2347,7 @@ pub(crate) fn code_void_since(
         kt_head_at: now,
         ..*cx
     };
-    replay(&ordered, clock, &cx, now).map(|(_, void_since)| void_since)
+    replay(&ordered, clock, &cx, now, now.into()).map(|(_, void_since)| void_since)
 }
 
 /// Replay the entries in `ordered` at `now`, where `clock` has the time at each. Beside the state it
@@ -2334,6 +2357,7 @@ fn replay(
     clock: BTreeMap<u64, Timestamp>,
     cx: &IdentityContext<'_>,
     now: Timestamp,
+    read: JournalPoint,
 ) -> Result<(IdentityState, Option<u64>), IdentityError> {
     let at = |entry: &JournaledIdentity| {
         (clock.get(&entry.position).copied()).unwrap_or(entry.sequenced_at)
@@ -2363,6 +2387,7 @@ fn replay(
         }
     }
     let mut replay = Replay {
+        read,
         cx,
         now,
         vetoes,

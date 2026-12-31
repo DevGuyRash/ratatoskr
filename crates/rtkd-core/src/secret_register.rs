@@ -26,7 +26,7 @@ pub(crate) async fn page(
         .map_err(domain)
 }
 
-#[cfg(any(feature = "notify", all(target_os = "linux", feature = "egress-proxy")))]
+#[cfg(any(feature = "notify", all(any(unix, windows), feature = "egress-proxy")))]
 pub(crate) async fn win(
     endpoint: &rtk_sdk::Endpoint,
     client: &rtk_sdk::BrokerClient,

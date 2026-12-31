@@ -44,10 +44,6 @@
 //! A first installation has nothing to go back to and saves nothing; its next run goes on with the
 //! same accounts, seeds and stores. If a service of it served although another did not start, it
 //! stays installed, and the next run is an upgrade.
-#[cfg(target_os = "macos")]
-use super::macos as manager;
-#[cfg(target_os = "linux")]
-use super::systemd as manager;
 use super::{
     CONFIGURATION, CUSTODIAN_USER, PREFIX, RUNTIME, Service, SystemInstall, SystemInstallRequest,
     custody_root,
@@ -56,6 +52,7 @@ use super::{
         Receipt, cell_init, check_path, credential_file, executable, hex, operator_file,
         read_receipt, read_root_owned, served, within,
     },
+    manager,
 };
 use crate::{Error, Result, process::BridgePlatform};
 use rtk_env::Clock;
@@ -88,6 +85,8 @@ pub struct SystemInstaller {
     pub conformance: Option<PathBuf>,
     /// The `rtk-cell-init` that record names, for veiled uses (§7.11 T-CELL).
     pub cell_init: Option<PathBuf>,
+    /// The saved image of the machines agents are confined in, where the system confines them so.
+    pub agent_image: Option<PathBuf>,
     /// The release trust (`ReleaseTrust`) to pin. Required first. Afterwards only the signers it
     /// names change it, by a rotation or a change of trust that a release record carries. One named
     /// then has to be what those changes lead to.
@@ -272,6 +271,7 @@ impl SystemInstaller {
         channel: &mut rtk_kt::ReleaseChannel,
         trust: &rtk_kt::ReleaseTrust,
         services: &BTreeSet<Service>,
+        operator: &str,
         old: Option<&Receipt>,
     ) -> Result<BTreeMap<PathBuf, Put>> {
         let root = self.root.as_path();
@@ -396,6 +396,17 @@ impl SystemInstaller {
                 "rtkd: no conformance record covers this build, so do not count the keys as separated from the operator's agents: its services report SC-3 and refuse S2 uses until one is installed with --conformance"
             ),
         }
+        let image = match &self.agent_image {
+            Some(_) if !cfg!(target_os = "macos") => {
+                return Err(Error::absent("agents need no image on this system"));
+            }
+            Some(path) => Some(source(path, MAX_EXECUTABLE)?),
+            None => held(&super::agent_image())?,
+        };
+        let launcher = image.is_some() || cfg!(target_os = "freebsd");
+        if let Some(bytes) = image {
+            put(super::agent_image(), bytes, 0o644);
+        }
         if services.contains(&Service::Gateway) {
             let program = super::gateway_program();
             let record = Service::Gateway.configured("release", "rce");
@@ -491,13 +502,13 @@ impl SystemInstaller {
             executable: executable(),
             services: services.clone(),
             cells,
+            launcher,
+            operator: operator.to_owned(),
         })?;
         for file in generated.files {
-            put(
-                Path::new(manager::DEFINITIONS).join(file.relative_path),
-                file.text.into_bytes(),
-                0o644,
-            );
+            let path = Path::new(manager::DEFINITIONS).join(file.relative_path);
+            let mode = mode(&path);
+            put(path, file.text.into_bytes(), mode);
         }
         Ok(files)
     }
@@ -559,7 +570,7 @@ impl SystemInstaller {
         {
             return Err(Error::refused(Outcome::NotFound, "installed service"));
         }
-        let plan = self.plan(&mut channel, &trust, &services, old.as_ref())?;
+        let plan = self.plan(&mut channel, &trust, &services, &operator, old.as_ref())?;
         let bytes =
             rtk_codec::to_vec(channel.trust()).map_err(|_| Error::malformed("release trust"))?;
         if read_root_owned(&pinned_trust(root), MAX_FILE)? != bytes {
@@ -629,12 +640,16 @@ impl SystemInstaller {
                 point("install.complete")?;
                 if live {
                     manager::start(root, &services)?;
+                    // Only wakes wait for it, and its next login starts it too.
+                    if let Err(error) = manager::start_starter(operator_uid) {
+                        eprintln!("rtkd: the operator's agent starter does not run yet: {error}");
+                    }
                 }
                 point("install.started")
             });
         let Err(error) = applied else {
             give_up_undo(root)?;
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "freebsd"))]
             manager::say_what_still_reaches_the_keys();
             return Ok(());
         };
@@ -727,12 +742,12 @@ impl SystemInstaller {
         if old.is_none() {
             new.push((CUSTODIAN_USER.into(), custody_root()));
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "freebsd"))]
         for service in services.difference(known) {
             manager::check_new_service(*service)?;
         }
         for (user, state) in new {
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "freebsd"))]
             if Path::new(RUNTIME).join(&user).try_exists()? {
                 return Err(Error::denied("service runtime directory already exists"));
             }
@@ -989,7 +1004,11 @@ fn forget(root: &Path) -> Result<()> {
 }
 
 fn mode(path: &Path) -> u32 {
-    if path == executable() || path == cell_init() || path == super::gateway_program() {
+    if path == executable()
+        || path == cell_init()
+        || path == super::gateway_program()
+        || cfg!(target_os = "freebsd") && path.starts_with(manager::DEFINITIONS)
+    {
         0o755
     } else {
         0o644
@@ -1088,7 +1107,8 @@ fn save(root: &Path, old: &Receipt) -> Result<()> {
             rtk_crypto::private_fs::sync_directory(within(root, Path::new(PREFIX)))?;
             continue;
         }
-        let limit = if *path == cell_init() || *path == super::gateway_program() {
+        let limit = if [cell_init(), super::gateway_program(), super::agent_image()].contains(path)
+        {
             MAX_EXECUTABLE
         } else {
             MAX_FILE
@@ -1138,6 +1158,7 @@ fn remove_service(root: &Path, service: Service) -> Result<()> {
     for name in service.credentials() {
         remove(&within(root, &credential_file(service, name)))?;
     }
+    remove(&within(root, &service.configured("import-device", "rce")))?;
     remove(&within(root, &operator_file(service)))
 }
 
@@ -1188,6 +1209,10 @@ pub fn uninstall(root: &Path) -> Result<()> {
     removing.progress = Progress::Removing;
     write_receipt(root, &removing)?;
     manager::retire(root, &services)?;
+    // The operator's account may be gone, and its session with it.
+    if let Ok(operator) = super::installation::uid(&receipt.operator) {
+        manager::stop_starter(operator)?;
+    }
     for service in &services {
         remove_service(root, *service)?;
     }

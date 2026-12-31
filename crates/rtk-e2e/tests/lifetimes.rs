@@ -49,6 +49,11 @@ impl Machine {
     /// A machine that shares `clock` with another one.
     fn at(clock: Rc<MovedClock>) -> Self {
         let disk = rtk_testkit::private_tempdir().unwrap();
+        std::fs::write(
+            disk.path().join("daemon.toml"),
+            "[consent]\ninitial_direct_introductions = true\n",
+        )
+        .unwrap();
         Self {
             state: disk.path().to_owned(),
             _disk: disk,
@@ -674,6 +679,24 @@ enum Link {
     LongJournal,
 }
 
+/// Run `work` with the stack an endpoint needs.
+fn runs<T: Send + 'static, F: Future<Output = T>>(work: impl FnOnce() -> F + Send + 'static) -> T {
+    std::thread::Builder::new()
+        .stack_size(rtk_env::STACK)
+        .spawn(move || {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_stack_size(rtk_env::STACK)
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(work())
+        })
+        .unwrap()
+        .join()
+        .unwrap()
+}
+
 /// While the daemon is stopped, journal real changes to the classes its device declares.
 /// Fourteen 32 KiB entries exceed one 512 KiB page after base64 encoding.
 async fn long_journal(state: &std::path::Path) {
@@ -716,20 +739,7 @@ impl Person {
         home.done(None, &["up"]);
         if matches!(case, Link::LongJournal) {
             let state = home.state.clone();
-            std::thread::Builder::new()
-                .stack_size(rtk_env::STACK)
-                .spawn(move || {
-                    tokio::runtime::Builder::new_multi_thread()
-                        .worker_threads(2)
-                        .thread_stack_size(rtk_env::STACK)
-                        .enable_all()
-                        .build()
-                        .unwrap()
-                        .block_on(long_journal(&state));
-                })
-                .unwrap()
-                .join()
-                .unwrap();
+            runs(move || async move { long_journal(&state).await });
         }
         home.start();
         let up = home.done(None, &["up"]);
@@ -958,6 +968,217 @@ impl Person {
         let (confirmed, _) = self.home.rtk(None, &["confirm", "--args", &confirmation]);
         assert_eq!(confirmed["outcome"], "durably-queued", "{confirmed}");
         self.home.done(None, &remove);
+    }
+
+    /// Put `value` in custody as a credential of their own, and let the phone activate it: what
+    /// `rtk secret reveal` is asked with, but for the key.
+    fn stores(&self, value: &str) -> Value {
+        let golden: Value =
+            serde_json::from_slice(include_bytes!("../../rtk-api/tests/golden/requests.json"))
+                .unwrap();
+        let mut metadata = golden["secret.put"]["metadata"].clone();
+        let up = self.home.done(None, &["up"]);
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap() + self.home.clock.moved();
+        let expiry = now + 24 * 60 * HOUR;
+        metadata["space"] = up["solo"]["space"].clone();
+        metadata["recipients"] = json!([self.principal]);
+        metadata["display_name"] = "their own credential".into();
+        metadata["origin"] = "import".into();
+        metadata["value_len"] = value.len().into();
+        metadata["declared_entropy_bits"] = 128.into();
+        let policy = &mut metadata["policy"];
+        policy["reveal"] = "controller".into();
+        policy["budget"] = json!({"mode": "none"});
+        policy["expiry"] = json!(expiry.as_millis() as u64);
+        policy["require_charged"] = false.into();
+        policy["acknowledgments"] = json!(["acknowledged: reveal-equivalent"]);
+        policy["contained_uses"] = json!([{
+            "form": {"kind": "http-header", "name": "authorization"},
+            "destination": {
+                "kind": "origin", "origin": "https://example.org",
+                "method": "GET", "path_prefix": "/resource",
+            },
+            "rate": {"uses": 1, "per": 60_000},
+        }]);
+        let file = self.place.path().join("credential");
+        std::fs::write(&file, value).unwrap();
+        std::fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+            .unwrap();
+        let metadata = metadata.to_string();
+        let file = file.to_str().unwrap();
+        let put = [
+            "secret",
+            "put",
+            "--metadata",
+            &metadata,
+            "--value-file",
+            file,
+        ];
+        let asked = self.home.eventually("the credential is in custody", || {
+            let (reply, _) = self.home.rtk(None, &put);
+            (reply["outcome"] == "imported, pending-activation").then_some(reply)
+        });
+        let proposal = json!({"proposal": asked["proposal_id"]}).to_string();
+        let shown = self
+            .home
+            .done(None, &["proposal", "get", "--args", &proposal]);
+        let (_, confirmation) = self
+            .phone
+            .confirm(&self.rtkd, "confirm", &shown.to_string());
+        self.home.done(None, &["confirm", "--args", &confirmation]);
+        let proposal: Rce<rtk_proto::Proposal> =
+            serde_json::from_value(shown["proposal"].clone()).unwrap();
+        let decision = proposal.decode().unwrap().decision;
+        let (policy, _) = rtkd_core::ops::secret::activation_decision(&decision).unwrap();
+        json!({"handle": policy.handle, "recipient": self.principal})
+    }
+
+    /// How many reveals the authority says nobody objected to, in what it says of the phone. The
+    /// daemon is stopped.
+    fn settled(&self) -> usize {
+        let state = self.home.state.clone();
+        let phone = self.phone_id.parse().unwrap();
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap() + self.home.clock.moved();
+        let now = rtk_types::Timestamp::from_millis(now.as_millis() as u64);
+        runs(move || async move {
+            let clock = std::sync::Arc::new(rtk_env::ManualClock::new(now));
+            let runtime = rtkd_core::endpoint::EndpointRuntime::open_at(
+                &state,
+                &rtkd_core::endpoint::EnrollAs::Agent,
+                clock,
+            )
+            .await
+            .unwrap();
+            let declared = runtime.endpoint().posture(phone).await.unwrap();
+            let issued = declared.and_then(|declared| declared.statement.issued);
+            let named = issued.and_then(|issued| issued.named);
+            named.map_or(0, |named| named.statement.settled.len())
+        })
+    }
+
+    /// The phone, which holds one controller key, confirms that it shows `secret`: how the daemon is
+    /// asked for it, the confirmation, and the statement their devices can object to.
+    fn asks_to_see(&self, secret: &Value) -> (String, String, String) {
+        let state = self.phone.state.to_str().unwrap();
+        let reveal = ["device", "reveal", "--state-dir", state];
+        let mut client = Client::start(self.phone.command(&self.rtkd, &reveal));
+        let mut asked = secret.clone();
+        asked["reveal_key"] = client.next()["reveal_key"].take();
+        let asked = asked.to_string();
+        let view = self
+            .home
+            .done(None, &["secret", "reveal", "--args", &asked]);
+        assert!(view["sealed"].is_null(), "{view}");
+        client.say(&view.to_string());
+        let rendered = client.next();
+        assert!(
+            text(&rendered, "rendered").contains("can object for 72 hours"),
+            "{rendered}"
+        );
+        client.say(&format!("CONFIRM {}", text(&rendered, "code")));
+        let confirmation = client.next().to_string();
+        let statement = client.next().to_string();
+        client.finished();
+        (asked, confirmation, statement)
+    }
+}
+
+/// Somebody whose phone holds one controller key sees a credential of their own again once each of
+/// their devices had 72 hours to object, and not at all when one did (PRD §12.9, §25 F1).
+#[test]
+fn a_person_with_one_controller_key_sees_their_credential_unless_a_device_objects() {
+    let mut person = Person::new();
+    let mut random = [0; 16];
+    rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut random);
+    let value = data_encoding::HEXLOWER.encode(&random);
+    let secret = person.stores(&value);
+    person.phone.hold_recovery(None);
+    let confirms = |confirmation: &str| {
+        let confirm = ["confirm", "--args", confirmation];
+        person.home.rtk(None, &confirm).0
+    };
+    let waits = |confirmation: &str| {
+        let refused = confirms(confirmation);
+        assert_eq!(refused["outcome"], "ceremony-required", "{refused}");
+        assert!(
+            text(&refused, "reason").contains("can object to this reveal until"),
+            "{refused}"
+        );
+    };
+    let hands_in = |statement: &str| {
+        let answer = ["consent", "answer", "--args", statement];
+        let taken = person.home.rtk(None, &answer).0;
+        assert_eq!(taken["outcome"], "durably-queued", "{taken}");
+        taken["proposal_id"].clone()
+    };
+
+    // ---- One of their devices objects ----
+    let (_, confirmation, statement) = person.asks_to_see(&secret);
+    let refused = confirms(&confirmation);
+    assert_eq!(refused["outcome"], "ceremony-required", "{refused}");
+    assert_eq!(refused["reason"], "controller grant threshold");
+    let waiting = hands_in(&statement);
+    waits(&confirmation);
+    let object = json!({"proposal": waiting}).to_string();
+    let (objected, _) = person
+        .home
+        .rtk(None, &["controller", "object", "--args", &object]);
+    assert_eq!(objected["outcome"], "durably-queued", "{objected}");
+    person.home.clock.pass(73 * HOUR);
+    person.home.eventually("the reveal is refused", || {
+        let reply = confirms(&confirmation);
+        assert_ne!(reply["status"], "completed", "{reply}");
+        (reply["outcome"] == "policy-denied").then_some(())
+    });
+
+    // ---- None does ----
+    let (asked, confirmation, statement) = person.asks_to_see(&secret);
+    hands_in(&statement);
+    waits(&confirmation);
+    // Nobody undoes the wait by asking for another key.
+    let mut other = secret.clone();
+    other["reveal_key"] = data_encoding::HEXLOWER.encode(&[7; 32]).into();
+    let other = other.to_string();
+    let (refused, _) = person
+        .home
+        .rtk(None, &["secret", "reveal", "--args", &other]);
+    assert_eq!(refused["outcome"], "policy-denied", "{refused}");
+    person.home.clock.pass(71 * HOUR);
+    person.home.eventually("the reveal still waits", || {
+        let reply = confirms(&confirmation);
+        assert_ne!(reply["status"], "completed", "{reply}");
+        (reply["outcome"] == "ceremony-required").then_some(())
+    });
+    person.home.clock.pass(2 * HOUR);
+    person.home.eventually("the value is sealed", || {
+        (confirms(&confirmation)["status"] == "completed").then_some(())
+    });
+    let view = person
+        .home
+        .done(None, &["secret", "reveal", "--args", &asked]);
+    assert!(!view.to_string().contains(&value));
+    let state = person.phone.state.to_str().unwrap();
+    let finish = ["device", "reveal", "--finish", "--state-dir", state];
+    let show = || {
+        let mut client = Client::start(person.phone.command(&person.rtkd, &finish));
+        client.say(&view.to_string());
+        client
+    };
+    let mut client = show();
+    assert!(client.next()["value"] == *value, "the value they stored");
+    client.finished();
+    assert!(show().refusal().contains("no reveal of this secret waits"));
+
+    // ---- Their identity authority says so to a custodian that does not believe the daemon ----
+    let deadline = Instant::now() + WAIT;
+    loop {
+        person.home.stop();
+        if person.settled() == 1 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the authority names the reveal");
+        person.home.start();
+        std::thread::sleep(Duration::from_secs(20));
     }
 }
 

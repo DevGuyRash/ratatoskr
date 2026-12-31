@@ -70,6 +70,10 @@ Veiled uses (PRD §7.11 T-CELL) need `--cell-init`: the conformance record names
 
 The service starts nothing in the operator's session, so an agent that a message wakes is started there by `rtkd agent-starter`, which the operator enables as the user unit `rtkd-starter.service` ([how](../rtk-cli/README.md#on-a-linux-system-install)). It connects to `/run/rtk-endpoint/starter.sock`, where the service admits the operator's account with the operator's own credential alone. The service sends the briefing and a credential for one run; the program comes from the operator's `agents.toml` and never from the service.
 
+Set `confined = true` for an agent on macOS or in a Windows system install, and it runs in a Linux virtual machine without a network. Install Apple's `container` or WSL 2.9.3 and [build the image](../../docs/notes/agent-machines.md#the-image) first; without them the agent isn't started, and `rtk adapter status` says what is missing. On Windows the starter reads `%APPDATA%\ratatoskr\agents.toml`. This has not been run on either system.
+
+The installers on macOS and Windows register the starter for the operator, start it at once if they are logged in and remove it with the installation. On macOS it is `/Library/LaunchAgents/org.ratatoskr.rtkd-starter.plist`, which ends at once for every other account, and on Windows the task `\Ratatoskr\agent-starter`.
+
 ## macOS system install
 
 **Do not count on it yet.** The [installation test](../rtk-e2e/tests/system_install_macos.rs) assumes a disposable Mac where only the account running the job can use sudo without a password. The operator is a separate administrator with no cached authorization. On the first GitHub runner, every administrator could use sudo without a password. The operator could become root and restart the custodian. The workflow now removes that group-wide exception before the test.
@@ -93,7 +97,8 @@ What differs from Linux:
 - launchd's definitions are `/Library/LaunchDaemons/org.ratatoskr.*.plist`. The services write what they report to `/var/log/ratatoskr`, one file each, which only root and that service can read.
 - Sockets are in `/var/lib/rtk-run`. Each service's seeds are in `/etc/ratatoskr/handed`, in files that it alone can read, because launchd hands over no secrets.
 - An access control list can let an account in where a file's mode does not show it. Any entry that allows something on the installed files, the stores or a directory above them withdraws SC-2, and the reason names the command that removes it.
-- `--root`, veiled cells and `rtk run` answer `capability-absent`. A secret is used with [`rtk secret use`](#secrets-through-the-local-api).
+- `rtk run` with a secret and confined delegates need `--agent-image FILE`: the [image](../../docs/notes/agent-machines.md#the-image) saved with `container image save`. The installer then also runs `org.ratatoskr.rtkd-launcher`, which starts the virtual machines as root, because `container` registers its services with launchd. Without the image both answer `capability-absent`. The tool or delegate is a Linux program of the image, and it sees no folder of the Mac.
+- `--root` and veiled cells answer `capability-absent`.
 - The keys are in files. This version uses neither the keychain nor the Secure Enclave, and its programs are not [signed for Apple](../../docs/RELEASING.md#before-the-first-signed-release).
 
 ## Windows system install
@@ -114,7 +119,8 @@ rtk install --system --operator alice --release-trust release-trust.rce --execut
 - Every service and every custodian is a Windows service with a virtual account of its own, such as `NT SERVICE\rtk-endpoint` and `NT SERVICE\rtk-custodian-endpoint`. Nobody can log on with one. The program is in `%ProgramFiles%\Ratatoskr`; the receipt, the configuration and the services' directories are in `%ProgramData%\Ratatoskr`. A service writes what it has to say to `service.log` in its directory, which administrators can read.
 - A custodian's keys are in a directory that only its account opens, under that account's data protection (DPAPI). Its pipe admits only the account of the service it was installed for.
 - **The operator must not administer the computer.** Programs of an administrator's account can make themselves elevated without a question, so nothing is out of their reach. The installer accepts such an account, says that the keys are not separated, and every status reports SC-3 with that reason. Members of Server Operators, Backup Operators and Hyper-V Administrators count too. The built-in administrator is refused.
-- `rtk run` confines nothing on Windows, so secrets are used through the custodian's bound adapters only. Veiled uses, `--cell-init` and `--root` are refused.
+- `rtk run` with a secret and confined delegates need `--agent-image FILE`: the [image](../../docs/notes/agent-machines.md#the-image) saved with `wslc image save`. The installer then also registers the service `rtk-launcher`, which starts the machines under a virtual account of its own. Nobody has shown that `wslc` works for such an account. Where it does not, both answer `capability-absent` with the reason. The tool or delegate is a Linux program of the image, and it sees no folder of the computer.
+- Veiled uses, `--cell-init` and `--root` are refused.
 - While an upgrade can still go back, the program it replaced lies beside the new one as `rtkd.replaced.exe`. If the new one does not start, run that with `install --system`.
 
 SC-2 needs the release signers' record for `windows-virtual-service-account` and this exact build. Without it the installation works and reports SC-3.
@@ -150,7 +156,13 @@ Carry the whole `handover` on one line, including the dots between pages for a l
 
 For a service of a system install, write down the [recovery sheet in step 2](#installed-custody-backups). Root does step 3, because the operator's credential is their agents' too and whoever links a device decides from then on: `sudo /opt/ratatoskr/rtkd device admit --service endpoint --code CODE`, with the answer on its input. That file is root's; do not run an `rtk` as root that your own account can write to. A daemon you run yourself shares its account with your agents, so one of them could link a device of its own before you do. The class still says where the keys are, and its basis says that this is the installation's own word.
 
-`rtkd device confirm` then shows any proposal `rtk proposal get` printed and signs the person's decision for `rtk confirm`. Each is shown in the words of the library that checks the confirmation, and a decision nobody could be shown is refused when it is proposed. The person answers with a code the device makes after it shows the decision; whatever was pasted with the proposal is dropped. A reveal is made for a key the device generates, so it has its own step: `rtkd device reveal` prints the key for `rtk secret reveal`, confirms the proposal that prints, and shows the value there alone. `rtkd device sign` shows a controller statement given as JSON in words and signs it. It refuses the three that name their subject by an ID alone and says where each is decided: an answer to a request on its proposal (`rtkd device confirm`), a veto with `rtk controller object`, and a reveal with `rtkd device reveal`. An agent that enrolls by device code is approved with `rtk enroll --approve-device-code` instead. That state directory serves no agent: `rtkd run` refuses it.
+For a system install, finish steps 1 through 4 before the first `rtk secret put`. In step 3 the administrator compares the code with the one on the separate machine. Once the controller change completes, the command automatically records the principal, device and public keys for that service. For an import kept only by its creator, the custodian reads that record at confirmation, even if it was already running when the device joined. No restart is needed. Confirm the proposal with `rtkd device confirm` there and return the answer with `rtk confirm`. Until then the secret stays unusable.
+
+If the service has no admission for this principal, the custodian needs the organization's signed device declaration and current log evidence under the administrator's `--broker SERVICE=FILE` and `--kt-trust SERVICE=FILE` settings. If neither is available, `capability-absent` tells you to link a device or repeat step 3 with the original answer and code. Repeat only for the device you still use to decide. A local admission cannot authorize sharing or a reveal.
+
+If you lose or replace the device, run `rtkd device revoke --service NAME --device ID` as administrator on this installation too. That clears the local admission before contacting the daemon. The custodian has no independent notice of a recovery or revocation made elsewhere. If the command is interrupted, retry it to finish revoking the device.
+
+`rtkd device confirm` then shows any proposal `rtk proposal get` printed and signs the person's decision for `rtk confirm`. Each is shown in the words of the library that checks the confirmation, and a decision nobody could be shown is refused when it is proposed. The person answers with a code the device makes after it shows the decision; whatever was pasted with the proposal is dropped. A reveal is made for a key the device generates, so it has its own step: `rtkd device reveal` prints the key for `rtk secret reveal`, confirms the proposal that prints, and shows the value there alone. With one controller key it also signs the statement the person's devices can object to for 72 hours, and `rtkd device reveal --finish` shows the value [after that](../../docs/operations.md#controller-decisions). `rtkd device sign` shows a controller statement given as JSON in words and signs it. It refuses the three that name their subject by an ID alone and says where each is decided: an answer to a request on its proposal (`rtkd device confirm`), a veto with `rtk controller object`, and a reveal with `rtkd device reveal`. An agent that enrolls by device code is approved with `rtk enroll --approve-device-code` instead. That state directory serves no agent: `rtkd run` refuses it.
 
 The controller class follows from signed evidence in the principal's identity journal. Each device states which controller keys it holds, whether it serves agents, marks of its machine (its machine ID and boot ID, hashed under the principal), and the classes it gives its agents (PRD §12.6): enforcement, unmediated paths and wake tier. An authority cannot know those classes, so its declaration carries the device's own signed statement of them, and every reader takes them from that. The class of its custodian is the device's word in the same way: the declaration carries the certificate the device signed. A daemon states X1. A key that an agent's machine ever held stays reachable, two devices with one mark are one machine, and the organization's authority states where the keys of an org-managed set are. The identity authority declares the class from that for each of its members, renews it every three days and replaces it at once when the evidence changes; members of the principal's spaces read it in the same journal. `rtk controller get` shows each key's class and on whose word it rests. A device decides in the person's name only if it holds a controller key in force itself and never served an agent. How it was let in, and what it later says of itself, change nothing about that, so a further device that you link reads and writes as you but confirms nothing. The device your controllers are on is removed only by your confirmation on it, or by root on a system install (`sudo /opt/ratatoskr/rtkd device revoke --service endpoint --device ID`), and while it decides it is asked about every other device too. A person who runs a second machine for the agent and calls it their own is not detected; the label then names the device whose statement that was.
 
@@ -382,9 +394,7 @@ rtkd remote-custodian init --state-dir /srv/custodian --url https://custodian.ex
 
 ### Put a secret into it
 
-To choose among devices, use the device ID from `rtk device list PRINCIPAL`. Add `"recipient_devices": {"principal:…": "device:…"}` to the metadata, with the same principal ID as in `recipients`. The daemon refuses the request if that device lacks a verified custodian in the space. Without a choice it selects the strongest eligible custodian, then the newest. Check the device ID and custodian key on the confirming device.
-
-You never type the value on the daemon's machine. You put it there from **another computer of yours**, sealed to the remote custodian ([link a second computer](../../docs/operations.md#a-second-computer-for-the-same-person) first). That computer runs a daemon with its own custodian and is in the same space. It can be the custodian's machine, with a state directory of its own for the daemon. For an Ed25519 key that signs JWTs, write this to `key.json`:
+Keep the value off the daemon's machine. You can enter it on the custodian's machine or send it sealed from another device. For an Ed25519 key that signs JWTs, write this to `key.json`:
 
 ```json
 {
@@ -409,6 +419,37 @@ You never type the value on the daemon's machine. You put it there from **anothe
   }
 }
 ```
+
+Replace the space, principal and expiry with yours. The expiry is in milliseconds since the Unix epoch. The key is a 32-byte seed.
+
+#### Local entry at the remote custodian
+
+First run `rtkd remote-custodian trust --state-dir DIR --connection connection.toml --fingerprint FINGERPRINT` on the custodian’s machine with the independently checked fingerprint and restart the service. Without those pins the custodian cannot verify the confirming device and refuses preparation with `capability-absent`.
+
+Set `origin` to `import` in that example. Name only the creating principal as recipient. On the daemon's machine run the first command below with metadata alone. An agent can instead call `secret.put` with `{"source":"custodian","metadata":…}`. The agent needs `secret:create`. A completed reply gives `entry`, `proposal` and `expires`. No value has been supplied yet.
+
+```sh
+rtk --json secret put --at-custodian --metadata @key.json
+```
+
+Carry the entry ID to the custodian's machine. There, as the account running `rtkd remote-custodian serve`, check the space, principal, destinations, uses and expiry before giving it a value. Anyone controlling the admitted daemon can propose a policy. Compare the proposal ID and the custodian key with the ones you intend to approve. Stop if they differ.
+
+```sh
+rtk --state-dir /srv/custodian secret put --entry ENTRY --preview
+rtk --state-dir /srv/custodian secret put --entry ENTRY --value-file seed.bin
+```
+
+The custodian accepts 1 byte through 1 MiB per value, up to 32 waiting plans and 8 simultaneous entry connections. A connection lasts at most three minutes. The command disconnects while you type, then reconnects and compares the entire plan before uploading. A changed plan stops the upload. The original deadline still applies.
+
+For other values you can omit `--value-file` to type one line with echo off on Unix or pipe exactly `value_len` bytes through standard input. Never give a value as an argument. Keep agents out of this account. The command lists what could see the value before sealing. It reports `imported, pending-activation` and the proposal ID, with an `Expires by` line in UTC. Return to the daemon's machine and run `rtk --json proposal get --args '{"proposal":"PROPOSAL"}'`. Give the result to `rtkd device confirm --state-dir DIR` on your separate confirming device. Check the policy again there, then give its answer to `rtk confirm --args @FILE` at the daemon. Finish within 15 minutes of preparation or by the policy expiry if sooner.
+
+A custodian on the daemon's machine answers `capability-absent` to this request. For `unsupported-for-recipient` check SC-1 in `rtk daemon status`. A wrong, spent or expired entry ID gives `not-found`. Restarting the custodian forgets unused entries. Ask for a new one if needed. A short or long file gives `malformed` and you can correct it and retry the same entry. If the upload answer was lost, try the confirmation before preparing a replacement.
+
+#### From another computer of yours
+
+To choose among devices, use the device ID from `rtk device list PRINCIPAL`. Add `"recipient_devices": {"principal:…": "device:…"}` to the metadata, with the same principal ID as in `recipients`. The daemon refuses the request if that device lacks a verified custodian in the space. Without a choice it selects the strongest eligible custodian, then the newest. Check the device ID and custodian key on the confirming device.
+
+Keep `origin` as `import-from-device`. [Link a second computer](../../docs/operations.md#a-second-computer-for-the-same-person) that runs a daemon with its own custodian and belongs to the same space. On that computer run both commands.
 
 ```sh
 rtk --json secret put --metadata @key.json --value-file seed.bin
@@ -476,7 +517,13 @@ Ping and egress sinks prove their origin with the challenge that registration re
 
 A sink must keep the `webhook-id` of every event it acted on for at least 24 hours and five minutes, the time in which an event is retried plus the time in which a captured request stays fresh, and do nothing for an ID it already has. An event that is redriven keeps its ID, so a sink of an egress webhook should keep the IDs for eight days and five minutes. These IDs are for webhook events only. The frames of a [member delivery](../rtk-cli/README.md#receive-encrypted-member-deliveries) carry none: a fresh proof signed by the broker authenticates each attempt, and the member deduplicates by message ID.
 
-`webhook.get` lists what did not arrive. An `outcome-unknown` delivery is not sent again until `reconcile` settles the request it names, whichever connection was lost. A dead letter can be redriven for 7 days, and then its content is deleted. A burn deletes the content of every delivery of the message at once. What may already have happened stays listed until it is reconciled. `webhook.rotate` signs with the old and the new key together for at least 24 hours and asks the origin to prove itself again.
+When omitted, `scope` is `unknown`, `stance` is E3 at most once and `signing` is `ed25519`. Use HTTPS routes without credentials, queries or encoded segments for delivery and E2 lookup. The endpoint accepts up to 16 active or pending egress and ingest registrations per registrant. Revoking a device ends its registrations, including across restarts. Revoking the principal ends them on all devices.
+
+Each attempt journals the final payload digest and whether the destination needed an internal exception. Retries and manual redrives share one effect and webhook ID, even across requests. Missing or altered event bytes stop delivery. Both signing modes check removal, source authority, thread consent and burn again after TLS connects. A burn can still race transmission for up to the burn feed staleness bound plus transmission time. The sink decides how long it keeps a copy. A burn-by hint has no bound.
+
+A 2xx acknowledges delivery. A 4xx ends it except for 408, 425 and 429. Those three and other unclear answers after sending leave the outcome unknown. The default waits for `reconcile`. E2 checks the sink's lookup and the duplicate-tolerant option retries with backoff and jitter. Pre-send failures can retry within the original horizon, including a new DNS check after an address refusal. A forbidden address receives nothing.
+
+`webhook.get`, `webhook.list` and `explain webhook` report `possible_duplicates` by event ID for recent successes. A dead letter can be redriven for up to seven days from its first dead letter, bounded by the original retry horizon plus seven days. Redriving never extends that limit. A burn deletes the queued content. What may already have happened stays listed until reconciled. `webhook.rotate` signs with the old and the new key together for at least 24 hours and asks the origin to prove itself again.
 
 For a sink that cannot verify Ed25519, set `signing` to `compat-hmac`. Both sides can forge with a shared secret, and the approval says so. A ping's secret is made by the broker and returned once as `secret`. An egress webhook's secret is put in custody first:
 
@@ -503,8 +550,13 @@ rtk --json secret put --webhook-secret --metadata @webhook-secret.json
 
 The use names the sink's origin and exact path (`deliver_keyed_event` for an E2 sink). No adapter of a shipped custodian has an independent review on record, so the use is labeled reveal-equivalent, needs that acknowledgment and is confirmed on another device. The command prints `webhook_secret` once, for the sink, and the proposal to confirm. Then register with the handle as `signing_handle`. The custodian must run under its own service identity: a user install answers `unsupported-for-recipient` to a registration that names a shared secret in custody (PRD §7.11, §17.5), and can use `ed25519` or a ping instead. The custodian signs each whole event and sends it, so this endpoint never holds the secret. To rotate, give the sink the next secret beside the current one, call `webhook.rotate` with the new handle, then serve the new challenge: deliveries move to the new secret when the origin proves itself.
 
+The daemon and broker each take `allowed_origins`, `denied_origins` and `source_address` under `[webhooks]`. Use exact HTTPS origins. An empty allowlist permits any otherwise eligible origin. Denial wins. The source must be a local bind address on the sending machine. The endpoint's private destination grants remain separate and its custodian must also permit the destination. Registrations sharing an origin share its rate and failure limits within a worker pool.
+
 ```toml
 [webhooks]
+allowed_origins = ["https://hooks.example.internal"]
+denied_origins = []
+# source_address = "192.0.2.10"
 # Sinks inside the operator's network. No registration can add one.
 internal = [{ origin = "https://hooks.example.internal", addresses = ["10.0.0.7"] }]
 

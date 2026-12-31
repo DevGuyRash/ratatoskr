@@ -105,7 +105,12 @@ impl Verified {
 /// [`accept`] for a release handed over as files. Exactly the artifact accepted last needs no new
 /// proof there, so that an installation can be tried again. A download gets no such leave: a
 /// server that keeps offering the installed release has to show that it still is the newest.
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    windows
+))]
 pub(crate) fn accept_file(
     channel: &mut rtk_kt::ReleaseChannel,
     given: &rtk_kt::ReleaseTrust,

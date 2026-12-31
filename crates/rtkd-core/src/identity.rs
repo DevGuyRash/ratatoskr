@@ -118,6 +118,7 @@ async fn maintain_endpoint(
     #[cfg(any(
         target_os = "linux",
         target_os = "macos",
+        target_os = "freebsd",
         windows,
         feature = "remote-custodian"
     ))]
@@ -180,6 +181,7 @@ async fn maintain_endpoint(
     #[cfg(any(
         target_os = "linux",
         target_os = "macos",
+        target_os = "freebsd",
         windows,
         feature = "remote-custodian"
     ))]
@@ -208,7 +210,12 @@ async fn maintain_endpoint(
     {
         tracing::warn!(target: "rtk_service", %error, "the organization did not declare this device");
     }
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        windows
+    ))]
     if custodian_published
         && let Some(peer) = runtime.installed_custodian()
         && peer.checks_keys()
@@ -320,6 +327,17 @@ async fn declare(
         }
     }
     Ok(any)
+}
+
+/// Retry unfinished changes before preparing another removal. Each
+/// client covers only its installed spaces, independently of home (§18.4).
+pub(crate) async fn maintain_memberships(endpoint: &Endpoint, client: &BrokerClient) {
+    if let Err(error) = endpoint.finish_native_changes(client).await {
+        tracing::warn!(target: "rtk_service", outcome = %error.outcome(), "unanswered changes of spaces were not looked for");
+    }
+    if let Err(error) = endpoint.remove_departed(client).await {
+        tracing::warn!(target: "rtk_service", outcome = %error.outcome(), "revoked members were not looked for");
+    }
 }
 
 /// [`maintain`] for an endpoint, its sequencer session and the identity-authority key it holds.
@@ -904,6 +922,9 @@ async fn round(
     let maintained = maintain_endpoint(runtime, members).await.map(drop);
     let erased = runtime.endpoint().erase_ended_key_packages().await;
     let consented = crate::consent::apply(runtime, founder, consent).await;
+    if let Err(error) = crate::contradictions::tell(runtime, founder).await {
+        tracing::debug!(outcome = %rtk_types::HasOutcome::outcome(&error), "somebody was not told of a stopped space");
+    }
     maintained
         .and(consented)
         .and(erased.map(drop).map_err(domain))
@@ -1768,6 +1789,15 @@ pub(crate) async fn ask_authority(
     runtime: &EndpointRuntime,
     step: &impl serde::Serialize,
 ) -> Result<Value> {
+    relay(runtime, step, rtk_types::DurationMs::from_secs(40)).await
+}
+
+/// Have the broker pass `request` to this device's org authority, and return its answer.
+pub(crate) async fn relay(
+    runtime: &EndpointRuntime,
+    request: &impl serde::Serialize,
+    within: rtk_types::DurationMs,
+) -> Result<Value> {
     let unavailable = || {
         Error::refused(
             Outcome::TargetUnavailable,
@@ -1786,7 +1816,7 @@ pub(crate) async fn ask_authority(
     )?;
     let body = rtk_codec::to_vec(&rtk_broker::wire::EnrollmentPost {
         org: provision.anchor.org,
-        body: serde_json::to_vec(step).map_err(|_| Error::malformed("enrollment request"))?,
+        body: serde_json::to_vec(request).map_err(|_| Error::malformed("enrollment request"))?,
     })
     .map_err(domain)?;
     let response = network
@@ -1797,7 +1827,7 @@ pub(crate) async fn ask_authority(
                 zeroize::Zeroizing::new(body),
             ),
             rtk_net::Limits {
-                absolute: rtk_types::DurationMs::from_secs(40),
+                absolute: within,
                 request_bytes: 128 * 1024,
                 response_bytes: 128 * 1024,
                 ..Default::default()
@@ -1821,7 +1851,7 @@ pub(crate) async fn ask_authority(
 const ENROLLMENT_POLL: Duration = Duration::from_secs(2);
 
 /// As the identity authority of an org on a standalone broker, answer what devices without an
-/// identity ask through it, until the daemon stops. It handles sign-in, ticket claims and recovery admissions.
+/// identity ask through it, until the daemon stops. It handles sign-in, ticket claims, recovery admissions and signed notices of stopped spaces.
 pub async fn serve_enrollment(
     runtime: Arc<EndpointRuntime>,
     context: Arc<crate::ops::DispatchContext>,
@@ -1879,6 +1909,9 @@ async fn answer_enrollment(
     context: &crate::ops::DispatchContext,
     body: &[u8],
 ) -> Value {
+    if let Some(taken) = crate::contradictions::take(runtime, body).await {
+        return taken;
+    }
     let answer = match serde_json::from_slice::<EnrollLink>(body) {
         Ok(step @ (EnrollLink::RedeemTicket { .. } | EnrollLink::AdmitRecovery { .. })) => {
             // Boxed: this is itself reached from a step.
@@ -2186,6 +2219,17 @@ pub(crate) async fn enroll_link(
     let shutdown = &context.lifecycle.shutdown;
     let endpoint = runtime.endpoint();
     let operation = OperationId::Enroll;
+    let class = context.caller.and_then(|c| c.frontend).map_or(
+        rtk_types::ClientClass::Native,
+        crate::frontend::FrontendClass::client_class,
+    );
+    if class == rtk_types::ClientClass::HostTrusting
+        && !matches!(link, EnrollLink::Offer { .. } | EnrollLink::Install { .. })
+    {
+        return Err(Error::denied(
+            "A hosted browser can link only through a compared host-trusting offer. Use an installed client for other enrollment ceremonies.",
+        ));
+    }
     match link {
         EnrollLink::OrgSignIn => completed(
             operation,
@@ -2286,12 +2330,17 @@ pub(crate) async fn enroll_link(
                 .change_recovery_code(&client, rotation.clone())
                 .await
                 .map_err(domain)?;
+            let without_backup = rotation.statement.backup_key.is_none();
             let note = if endpoint
                 .recovery_rotation_current(runtime.principal(), rotation)
                 .await
                 .map_err(domain)?
             {
-                "The new recovery code counts from now on. The old one still opens the backups made with it: make a new backup with the new code first, and only then destroy the old code and the old backups."
+                if without_backup {
+                    "The new recovery signer is in force. It supplied no backup key. Make a new backup under a passphrase before retiring your old code."
+                } else {
+                    "The new recovery code counts from now on. The old one still opens the backups made with it: make a new backup with the new code first, and only then destroy the old code and the old backups."
+                }
             } else {
                 EARLIER_CODE
             };
@@ -2338,7 +2387,10 @@ pub(crate) async fn enroll_link(
             let invitation = invitation
                 .decode()
                 .map_err(|_| Error::malformed("link invitation"))?;
-            let (offer, code) = endpoint.link_offer(invitation).await.map_err(link_error)?;
+            let (offer, code) = endpoint
+                .link_offer_for(invitation, class)
+                .await
+                .map_err(link_error)?;
             completed(
                 operation,
                 EnrollmentResult {
@@ -2944,9 +2996,14 @@ pub(crate) async fn enroll_link(
             install(runtime, shutdown, approval).await
         }
         EnrollLink::Install { approval } => {
-            let approval = approval
+            let approval: rtk_identity::LinkApproval = approval
                 .decode()
                 .map_err(|_| Error::malformed("link approval"))?;
+            if approval.certificate.statement.client_class != class {
+                return Err(Error::denied(
+                    "This certificate was approved for a different client class.",
+                ));
+            }
             install(runtime, shutdown, approval).await
         }
     }
@@ -3075,10 +3132,13 @@ pub(crate) async fn suspect_ranges(endpoint: &Endpoint) -> Result<Vec<rtk_api::d
 
 /// What a revoked external key's declared compromise left behind (§4.7, §4.11): each statement
 /// it signed inside its suspect range, for `explain revocation`. Other revocations list none.
-pub(crate) fn suspect_range_actions(
-    actions: &[rtk_explain::explain::SuspectAction],
-) -> Vec<String> {
-    actions
+pub(crate) async fn suspect_range_actions(
+    endpoint: &Endpoint,
+    record: &rtk_identity::RevocationRecord,
+    key: &rtk_proto::ControllerKeyId,
+    suspect: &[rtk_explain::explain::SuspectAction],
+) -> Result<Vec<String>> {
+    let mut actions: Vec<_> = suspect
         .iter()
         .map(|action| {
             format!(
@@ -3094,10 +3154,37 @@ pub(crate) fn suspect_range_actions(
                         "the consent manifest returned to its version before the range"
                     }
                     rtk_explain::explain::SuspectRemedy::Quarantine => {
-                        "already acted on; it cannot be undone"
+                        "quarantine the decision and check any recorded use"
                     }
                 }
             )
         })
-        .collect()
+        .collect();
+    if let Some(since) = record.compromised_since {
+        for entry in endpoint.controller_actions().await.map_err(domain)? {
+            if !entry.signers.contains(key) || entry.at < since || entry.at > record.sequenced_at {
+                continue;
+            }
+            let action = match entry.action {
+                rtk_explain::explain::ControllerUse::Approval { request } => {
+                    format!("approval of request {request}")
+                }
+                rtk_explain::explain::ControllerUse::Reveal {
+                    handle,
+                    generation,
+                    device,
+                } => format!(
+                    "reveal of {handle} generation {} to device {device}",
+                    generation.0
+                ),
+            };
+            actions.push(format!(
+                "{action} in space {} at sequence {} (time {}), already acted on",
+                entry.space,
+                entry.sequence.0,
+                entry.at.as_millis()
+            ));
+        }
+    }
+    Ok(actions)
 }

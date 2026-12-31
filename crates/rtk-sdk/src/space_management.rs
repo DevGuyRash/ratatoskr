@@ -92,6 +92,12 @@ pub struct CreationOptions {
 }
 #[derive(Clone, Debug, Default)]
 pub struct PolicyChange {
+    /// Replace the eligible brokers of a space. An empty set clears the policy.
+    pub successors: Option<BTreeSet<rtk_proto::BrokerId>>,
+    /// Group administrators may choose a threshold above a bare majority.
+    pub succession_quorum: Option<usize>,
+    /// Irreversibly add the new time default to the already seen chat history.
+    pub tighten_existing: bool,
     pub labels: Option<rtk_labels::labels::SpaceLabelPolicy>,
     pub policy: Option<TemplatePolicy>,
     pub confidentiality: Option<rtk_types::Confidentiality>,
@@ -135,6 +141,9 @@ const MAX_RESTRICTED_REGISTERS: usize = 256;
 pub(crate) fn policy_shape(ctx: &Ctx<'_>, policy: &SpacePolicy, group: &GroupPolicy) -> Result<()> {
     // PC-13 also applies before a fork can request approval or a policy can be queued.
     group.profile.ciphersuite()?;
+    if policy.tightenings.iter().any(|r| !r.valid()) {
+        return Err(Outcome::PolicyDenied.into());
+    }
     if !group.required_proven.is_empty() {
         crate::withdrawal::require_usable(ctx.tx, &group.required_proven)?;
     }
@@ -144,7 +153,12 @@ pub(crate) fn policy_shape(ctx: &Ctx<'_>, policy: &SpacePolicy, group: &GroupPol
         .validate()
         .map_err(|e| SdkError::from(rtk_types::HasOutcome::outcome(&e)))?;
     policy.policy.floor.check()?;
+    policy.policy.leave_window()?;
     crate::auto_admit::check_shape(policy)?;
+    if let Some(plan) = &policy.succession {
+        plan.validate(&space::admission_lock(group))
+            .map_err(|e| SdkError::from(rtk_types::HasOutcome::outcome(&e)))?;
+    }
     crate::transparent::check_agreement(policy, group)?;
     // The policy says what newcomers and later members see, and the group does it (§7.3).
     if policy.kind == SpaceKind::Group
@@ -192,6 +206,7 @@ pub(crate) fn policy_shape(ctx: &Ctx<'_>, policy: &SpacePolicy, group: &GroupPol
         return Err(Outcome::Malformed.into());
     }
     let envelope = policy.envelope()?;
+    envelope.validate_audit_floor(policy.auditor)?;
     if let Some(options) = &policy.retention_options {
         let example = options.allowed_triggers.iter().map(|kind| match kind {
             TriggerKind::ViewOnce => BurnTrigger::ViewOnce,
@@ -261,7 +276,8 @@ fn listed_join_mode(current: rtk_proto::JoinMode) -> rtk_proto::JoinMode {
 
 /// Whether `author` may change the space from `record` to `next`. Every step into or out of
 /// Listed, and every edit of a listed card, takes `list` (§13.9). A change of that and nothing
-/// else takes no more; any other takes administration of the space.
+/// else takes no more. A direct space's creator may name its eligible successors.
+/// Other changes take administration of the space.
 fn require_author(
     record: &SpaceRecord,
     next: &SpacePolicy,
@@ -283,6 +299,20 @@ fn require_author(
     expected.generation = next.generation;
     expected.policy.discoverability = to;
     expected.card = next.card.clone();
+    // Neither principal has general administrative rights in a direct space.
+    // Its creator can publish the eligible list. Both still have to sign a move.
+    if current.creator == author
+        && matches!(current.kind, SpaceKind::Direct { .. })
+        && next.succession != current.succession
+        && *group == record.group
+    {
+        let mut named = current.clone();
+        named.generation = next.generation;
+        named.succession.clone_from(&next.succession);
+        if named == *next {
+            return Ok(());
+        }
+    }
     let step = to == Listed || (from, to) == (Listed, Unlisted);
     if listing && step && *group == record.group && *next == expected {
         return Ok(());
@@ -291,6 +321,24 @@ fn require_author(
 }
 fn pending_key(space: SpaceId, device: DeviceId) -> Vec<u8> {
     [space.as_bytes().as_slice(), device.as_bytes()].concat()
+}
+
+/// Apply C1 before validating a newly selected default or set of allowed triggers.
+fn apply_burn_ceiling(ctx: &Ctx<'_>, policy: &mut SpacePolicy) -> Result<()> {
+    // Validate allowed triggers against the ceiling this policy will carry (§8.3).
+    if policy.retention_ceiling.is_none()
+        && (!policy.default_burn.triggers.triggers().is_empty()
+            || policy
+                .retention_options
+                .as_ref()
+                .is_some_and(|options| !options.allowed_triggers.is_empty()))
+    {
+        policy.retention_ceiling = Some(rtk_retention::policy::default_ceiling(
+            policy.retention_floor,
+            ctx.operational()?.burn_ceiling,
+        )?);
+    }
+    Ok(())
 }
 
 fn plan_named(
@@ -318,10 +366,6 @@ fn plan_named(
     }
     if let Some(default) = options.default_burn {
         planned.policy.default_burn = default;
-        planned
-            .policy
-            .envelope()?
-            .validate_default(&planned.policy.default_burn, ctx.now)?;
     }
     planned.group.profile = options.group.profile;
     planned.group.history = options.group.history;
@@ -342,6 +386,11 @@ fn plan_named(
     if let Some(within) = options.verified_within {
         planned.policy.verified_within = within;
     }
+    apply_burn_ceiling(ctx, &mut planned.policy)?;
+    planned
+        .policy
+        .envelope()?
+        .validate_default(&planned.policy.default_burn, ctx.now)?;
     policy_shape(ctx, &planned.policy, &planned.group)?;
     space::require_creator_floor(ctx, &planned.policy)?;
     planned.statement = Signed::sign(
@@ -459,11 +508,13 @@ impl Endpoint {
         options: CreationOptions,
         pending_publication: bool,
     ) -> Result<SpaceId> {
-        self.run_changed(move |ctx| {
+        let planned = self
+            .run(move |ctx| plan_named(ctx, template, SpaceKind::Group, options))
+            .await?;
+        self.change_disclosing(move |ctx| {
             if sources.is_empty() || sources.len() > 64 {
                 return Err(Outcome::Malformed.into());
             }
-            let planned = plan_named(ctx, template, SpaceKind::Group, options)?;
             let certificate = ctx.identity()?.certificate.statement.clone();
             let destination_label = space::earned_label(
                 ctx,
@@ -560,6 +611,9 @@ impl Endpoint {
         self.run_changed(move |ctx| {
             let mut record = space::load(ctx.tx, space)?;
             if record.state == crate::SpaceState::PendingPublication {
+                if let Some(plan) = &record.policy.recovery {
+                    crate::contradiction::require_consistent_broker(ctx, plan.source)?;
+                }
                 if record.policy.creator != ctx.principal()? {
                     return Err(Outcome::PolicyDenied.into());
                 }
@@ -605,6 +659,13 @@ impl Endpoint {
         options: PolicyChange,
     ) -> Result<(OutboxId, Generation)> {
         self.run_changed(move |ctx| {
+            if options
+                .successors
+                .as_ref()
+                .is_some_and(|ids| !ids.is_empty())
+            {
+                crate::succession::require_naming(ctx.tx, space)?;
+            }
             let mut record = space::load(ctx.tx, space)?;
             space::require_sendable(&record)?;
             crate::recovery_evidence::require_ready(ctx)?;
@@ -622,6 +683,32 @@ impl Endpoint {
             next.generation = base
                 .next()
                 .ok_or(SdkError::Outcome(Outcome::PolicyDenied))?;
+            if options.succession_quorum.is_some()
+                && (next.kind != SpaceKind::Group
+                    || options.successors.as_ref().is_none_or(BTreeSet::is_empty))
+            {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            if let Some(brokers) = options.successors {
+                let group = if !brokers.is_empty() && next.kind == SpaceKind::Group {
+                    let principals = crate::succession::administrators(ctx, &record, ctx.now)?;
+                    let required = options
+                        .succession_quorum
+                        .unwrap_or(principals.len() / 2 + 1);
+                    Some(rtk_broker::succession::AdministratorVote {
+                        principals,
+                        required,
+                    })
+                } else {
+                    None
+                };
+                next.succession = (!brokers.is_empty()).then_some(rtk_broker::succession::Plan {
+                    origin: crate::sequencer::key(ctx, space)?,
+                    brokers,
+                    group,
+                    pair: None,
+                });
+            }
             if let Some(buckets) = options.size_buckets {
                 next.buckets = buckets;
             }
@@ -652,6 +739,20 @@ impl Endpoint {
             }
             if let Some(value) = options.retention_options {
                 next.retention_options = Some(value);
+            }
+            if options.tighten_existing {
+                let class = options.default_burn.as_ref().ok_or(Outcome::PolicyDenied)?;
+                let [trigger] = class.triggers.triggers() else {
+                    return Err(Outcome::PolicyDenied.into());
+                };
+                let rule = rtk_retention::policy::Tightening {
+                    through: record.cursor,
+                    trigger: *trigger,
+                };
+                if !rule.valid() {
+                    return Err(Outcome::PolicyDenied.into());
+                }
+                next.tightenings.push(rule);
             }
             if let Some(value) = options.default_burn {
                 next.default_burn = value;
@@ -738,18 +839,7 @@ impl Endpoint {
                 let rights = space::expected_rights(&next, principal);
                 next.rights.insert(principal, rights);
             }
-            // Validate allowed triggers against the ceiling this policy will carry (§8.3).
-            if next.retention_ceiling.is_none()
-                && next
-                    .retention_options
-                    .as_ref()
-                    .is_some_and(|options| !options.allowed_triggers.is_empty())
-            {
-                next.retention_ceiling = rtk_retention::policy::default_ceiling(
-                    next.retention_floor,
-                    ctx.operational()?.burn_ceiling,
-                );
-            }
+            apply_burn_ceiling(ctx, &mut next)?;
             next.lowered_from = lowered_from(&record.policy, &next);
             policy_shape(ctx, &next, &group)?;
             check_policy_change(&record.policy, &next)?;
@@ -806,12 +896,16 @@ impl Endpoint {
                 group: group.clone(),
                 statement,
             };
+            let body = rtk_codec::to_vec(&change)?;
+            if body.len() > MAX_CHANGE {
+                return Err(Outcome::Malformed.into());
+            }
             let mut compose = Compose::new(
                 space,
                 record.main_thread,
                 Payload::Control(ControlPayload::Domain {
                     name: CONTROL.into(),
-                    body: rtk_codec::to_vec(&change)?,
+                    body,
                 }),
             );
             if let Some(raise) = raised_floor(&record.policy, &change.policy)? {
@@ -1009,9 +1103,11 @@ impl Endpoint {
                 let retention = record.policy.envelope()?.retention;
                 // A listing change must preserve the broker's role assignments and budget slices.
                 let mut policy = stored.clone();
+                policy.tightenings.clone_from(&record.policy.tightenings);
                 policy.visibility = record.policy.policy.discoverability;
                 policy.confidentiality = record.policy.policy.confidentiality;
                 policy.webhooks = record.policy.policy.webhooks_allowed;
+                policy.succession = record.policy.succession.clone();
                 let mut policy = crate::local_broker::project_rights(ctx, &record, &policy)?;
                 crate::join::apply_listing(ctx, &record, Some(&stored), &mut policy)?;
                 if snapshot.retention == Some(retention) && stored == policy {
@@ -1244,7 +1340,11 @@ pub(crate) fn source_class(
     Ok(rtk_retention::derivatives::SourceClass {
         source: held.reference(),
         sequenced_at: held.annotation.statement.delivered_at,
-        burn: header.burn_class.clone(),
+        burn: rtk_retention::policy::timed_class(
+            &record.policy.tightenings,
+            held.reference().seq,
+            header,
+        ),
         retention: message_envelope(tx, record, header)?.retention,
     })
 }
@@ -1397,7 +1497,17 @@ fn check_change(ctx: &Ctx<'_>, space: SpaceId, change: &Change) -> Result<()> {
     if Some(change.policy.generation) != change.base.next() {
         return Err(Outcome::PolicyInputStale.into());
     }
-    if change.policy.creator != record.policy.creator
+    if !change
+        .policy
+        .tightenings
+        .starts_with(&record.policy.tightenings)
+        || change.policy.tightenings.len() > record.policy.tightenings.len() + 1
+        || (change.policy.tightenings != record.policy.tightenings
+            && change.policy.tightenings.last().is_some_and(|rule| {
+                rule.through > record.cursor
+                    || change.policy.default_burn.triggers.triggers() != [rule.trigger]
+            }))
+        || change.policy.creator != record.policy.creator
         || change.policy.kind != record.policy.kind
         || change.group.membership != record.group.membership
         || change.group.is_transparent() != record.group.is_transparent()
@@ -1525,12 +1635,16 @@ pub(crate) fn check_commit(
     }
     Ok(())
 }
+/// A verified MLS key refresh that changed neither the roster nor policy (§18.4).
+pub(crate) const RENEWAL: &str = "space-key-renewal";
+
 pub(crate) fn commit_applied(
     ctx: &Ctx<'_>,
     record: &mut SpaceRecord,
     device: DeviceId,
     seq: rtk_types::Seq,
     group: &GroupPolicy,
+    renewal: bool,
 ) -> Result<()> {
     let key = pending_key(record.space, device);
     if let Some(change) = ctx.tx.get::<Change>(PENDING, &key)?
@@ -1546,6 +1660,14 @@ pub(crate) fn commit_applied(
         record.group = change.group;
         record.policy_statement = change.statement;
         ctx.tx.delete(PENDING, &key)?;
+    } else if renewal && *group == record.group {
+        // Remember this at merge time. A later inspection cannot recover
+        // the verified summary from the ciphertext after epoch erasure.
+        ctx.tx.put(
+            RENEWAL,
+            &crate::store::seq_key(record.space, record.cursor),
+            &(),
+        )?;
     }
     Ok(())
 }
@@ -1773,10 +1895,14 @@ impl Endpoint {
         news: Option<&tokio::sync::mpsc::Sender<crate::departure::Affected>>,
     ) -> Result<()> {
         let limited = news.is_some();
+        let only = client.successor_space;
         let left = self
             .run(move |ctx| {
                 let mut left = Vec::new();
                 for record in space::all(ctx.tx)? {
+                    if !crate::succession::maintains(ctx.tx, only, record.space)? {
+                        continue;
+                    }
                     if let Some(id) = pending_native(ctx.tx, record.space)?
                         && !crate::contact::admits_with(ctx, record.space, id)?
                     {
@@ -1806,7 +1932,12 @@ impl Endpoint {
         let finished = left.into_iter().map(async |(space, id)| {
             let id = match id {
                 Some(id) => id,
-                None => match self.run_changed(move |ctx| resume_order(ctx, space)).await {
+                None => match self.run_changed(move |ctx| {
+                    if !crate::succession::maintains(ctx.tx, only, space)? {
+                        return Ok(None);
+                    }
+                    resume_order(ctx, space)
+                }).await {
                     Ok(Some(id)) => id,
                     Ok(None) => return,
                     Err(error) => {
@@ -2170,6 +2301,7 @@ const LEAVING: &str = "incoming-space-leave";
 const SELF_REMOVE: &str = "automatic-self-remove";
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct LeaveRequest {
+    pub(crate) due_at: Timestamp,
     principal: PrincipalId,
     devices: BTreeSet<DeviceId>,
 }
@@ -2362,7 +2494,11 @@ pub(crate) fn leave(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<OutboxId> {
         return Err(Outcome::NotFound.into());
     }
     crate::outbox::cancel_unsent(ctx, space)?;
-    let request = LeaveRequest { principal, devices };
+    let request = LeaveRequest {
+        principal,
+        devices,
+        due_at: ctx.now.saturating_add(record.policy.policy.leave_window()?),
+    };
     let id = crate::outbox::queue(
         ctx,
         Compose::new(
@@ -2393,7 +2529,7 @@ pub(crate) fn apply_leave(
     body: &[u8],
 ) -> Result<()> {
     let sender = author.principal;
-    let request: LeaveRequest = rtk_codec::from_slice(body)?;
+    let mut request: LeaveRequest = rtk_codec::from_slice(body)?;
     if request.principal != sender || request.devices.is_empty() || request.devices.len() > 256 {
         return Err(Outcome::PolicyDenied.into());
     }
@@ -2405,8 +2541,16 @@ pub(crate) fn apply_leave(
     if expected != request.devices {
         return Err(Outcome::PolicyDenied.into());
     }
-    ctx.tx.put(LEAVING, &leave_key(space, sender), &request)?;
-    ctx.tx.delete(LEAVING_REFUSED, &leave_key(space, sender))?;
+    // No sender may extend the policy window, and a replay cannot restart it.
+    let key = leave_key(space, sender);
+    let window = space::load(ctx.tx, space)?.policy.policy.leave_window()?;
+    request.due_at = request.due_at.min(ctx.now.saturating_add(window));
+    if let Some(previous) = ctx.tx.get::<LeaveRequest>(LEAVING, &key)? {
+        request.due_at = request.due_at.min(previous.due_at);
+    } else {
+        ctx.tx.delete(LEAVING_REFUSED, &key)?;
+    }
+    ctx.tx.put(LEAVING, &key, &request)?;
     if sender == ctx.principal()? {
         crate::outbox::cancel_unsent(ctx, space)?;
         let mut record = space::load(ctx.tx, space)?;
@@ -2450,7 +2594,12 @@ pub(crate) fn queue_self_removes(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()
         let key = leave_key(space, principal);
         match ctx.tx.get::<RefusedRemoval>(LEAVING_REFUSED, &key)? {
             None => due.push((request, 0)),
-            Some(refused) if refused.is_over(ctx.now) => due.push((request, refused.times)),
+            Some(refused)
+                if refused.is_over(ctx.now)
+                    || refused.at < request.due_at && ctx.now >= request.due_at =>
+            {
+                due.push((request, refused.times));
+            }
             Some(_) => {}
         }
     }
@@ -2458,6 +2607,7 @@ pub(crate) fn queue_self_removes(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()
         return Ok(());
     }
     let members = space::roster(ctx, space)?;
+    due.sort_by_key(|(request, _)| request.due_at);
     for (request, refused) in due {
         let remaining = members
             .iter()

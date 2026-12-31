@@ -148,7 +148,7 @@ fn configured_link_lifetimes_preserve_explicit_expiry_burn_caps_and_level_maxima
         ),
         (LinkLevel::L2, LinkVerb::Enroll, DurationMs::from_hours(4)),
     ] {
-        let plan = prepare_with_defaults(
+        let plan = rtk_links::machine::resolve(
             spec(99, level, verb),
             &authority(),
             NOW,

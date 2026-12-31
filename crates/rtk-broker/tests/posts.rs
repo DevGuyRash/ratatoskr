@@ -140,6 +140,7 @@ fn remade(
         .encode()
         .unwrap();
     SendMessage {
+        file_instruction: None,
         audit: None,
         parent_proof: None,
         header,

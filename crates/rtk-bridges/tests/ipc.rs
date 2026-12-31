@@ -105,7 +105,13 @@ async fn authenticated_polling_maps_platform_users_files_commands_and_matrix_gat
         // Connection authentication is fresh even when the queued event is older than five minutes.
         let now = Timestamp::from_millis(2_000_000);
         let server = async {
-            for event_index in 0..if platform == "slack" { 3 } else { 1 } {
+            for event_index in 0..if platform == "slack" {
+                3
+            } else if platform.starts_with("matrix") {
+                2
+            } else {
+                1
+            } {
                 let mut stream = listener
                     .accept()
                     .await
@@ -140,11 +146,19 @@ async fn authenticated_polling_maps_platform_users_files_commands_and_matrix_gat
                     );
                 }
                 let body = match platform {
+                    "matrix" | "matrix-encrypted" if event_index == 0 => {
+                        let next = if platform == "matrix" {
+                            "cursor-1"
+                        } else {
+                            "cursor-2"
+                        };
+                        serde_json::json!({"next_batch":next,"active":["room"],"invited":[]})
+                    }
                     "matrix-encrypted" => {
-                        serde_json::json!({"next_batch":"cursor-2","rooms":{"join":{"room":{"timeline":{"events":[{"type":"m.room.encrypted"}]}}}}})
+                        serde_json::json!({"chunk":[{"type":"m.room.encrypted"}]})
                     }
                     "matrix" => {
-                        serde_json::json!({"next_batch":"cursor-1","rooms":{"join":{"room":{"timeline":{"events":[{"type":"m.room.encrypted"},{"type":"m.room.message","content":{"url":"https://evil.test/file"}},{"event_id":"event-1","type":"m.room.message","sender":"human","origin_server_ts":1000000,"content":{"msgtype":"m.file","body":"note.txt","url":"mxc://matrix.example/asset","info":{"mimetype":"text/plain"}}}]}}}}})
+                        serde_json::json!({"chunk":[{"type":"m.room.encrypted"},{"type":"m.room.message","content":{"url":"https://evil.test/file"}},{"event_id":"event-1","type":"m.room.message","sender":"human","origin_server_ts":1000000,"content":{"msgtype":"m.file","body":"note.txt","url":"mxc://matrix.example/asset","info":{"mimetype":"text/plain"}}}]})
                     }
                     "telegram" => {
                         serde_json::json!({"ok":true,"result":[{"update_id":4,"message":{"chat":{"id":-7},"migrate_to_chat_id":-77}},{"update_id":5,"message":{"message_id":1,"date":1000,"from":{"id":8,"is_bot":false},"chat":{"id":-77},"text":"renumbered"}},{"update_id":6,"message":{"from":{"id":8},"document":{}}},{"update_id":7,"message":{"message_id":3,"date":1000,"from":{"id":8,"is_bot":false},"chat":{"id":-99},"document":{"file_id":"file-1","file_name":"note.txt","mime_type":"text/plain"}}}]})
@@ -792,9 +806,6 @@ impl rtk_sdk::BlobTransport for UnavailableMailBlobs {
         Err(Outcome::TargetUnavailable.into())
     }
     async fn get(&self, _: SpaceId, _: [u8; 32], _: u32) -> rtk_sdk::Result<Vec<u8>> {
-        Err(Outcome::TargetUnavailable.into())
-    }
-    async fn delete(&self, _: SpaceId, _: [u8; 32], _: MessageRef) -> rtk_sdk::Result<()> {
         Err(Outcome::TargetUnavailable.into())
     }
 }

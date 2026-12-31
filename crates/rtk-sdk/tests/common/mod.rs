@@ -542,7 +542,7 @@ pub fn operations() -> OperationRegistry {
         .register(
             OperationDescriptor::new(
                 NOTIFY_E3,
-                "pager.notify/1",
+                "rtk.scalar.u64/1",
                 [Right::new(NOTIFY_E3).unwrap()],
                 OpClass::Act,
                 EffectClass::E3,
@@ -899,6 +899,7 @@ impl Member {
         };
         let credential = Signed::sign(
             PrincipalCredential {
+                external_roles: Vec::new(),
                 enrollment_passkey: None,
                 reissued: matches!(origin, EnrollmentOrigin::Reissued),
                 home_nonce: home_bound.then_some(nonce),
@@ -1173,6 +1174,22 @@ async fn configure_first_consent(
             }),
             Some(rtk_policy::AgentConsentPolicy {
                 own_org: Some(pki.org),
+                operation_allow_list: if endpoint
+                    .identity()
+                    .await
+                    .unwrap()
+                    .credential
+                    .statement
+                    .kind
+                    == PrincipalKind::Agent
+                {
+                    operations()
+                        .descriptors()
+                        .map(|op| op.op_name.clone())
+                        .collect()
+                } else {
+                    Default::default()
+                },
                 ..Default::default()
             }),
         )
@@ -1495,13 +1512,17 @@ async fn join_by(
 /// The member's human confirms on a separate device that the space's audience grew (§4.3), after
 /// which what it writes reaches the newcomers. Nothing to do while no confirmation is asked for.
 pub async fn confirm_growth(member: &Member, space: SpaceId) {
+    let key = rtk_crypto::KeyStore::signing_key(&*member.keystore, rtk_sdk::DEVICE_KEY)
+        .unwrap()
+        .unwrap();
+    confirm_growth_with_key(member, space, &key).await;
+}
+
+pub async fn confirm_growth_with_key(member: &Member, space: SpaceId, key: &SigningKey) {
     let changes = member.endpoint.membership_changes(space).await.unwrap();
     let Some(proposal) = changes.proposal else {
         return;
     };
-    let key = rtk_crypto::KeyStore::signing_key(&*member.keystore, rtk_sdk::DEVICE_KEY)
-        .unwrap()
-        .unwrap();
     let confirmation = Signed::sign(
         rtk_proto::CeremonyConfirmation {
             proposal: proposal.id,
@@ -1512,7 +1533,7 @@ pub async fn confirm_growth(member: &Member, space: SpaceId) {
             device: member.device,
             confirmed_at: member.endpoint.now(),
         },
-        &key,
+        key,
     )
     .unwrap();
     member

@@ -1396,3 +1396,60 @@ async fn a_rotated_gift_is_taken_from_another_space() {
     };
     assert_eq!(query.spaces, [space]);
 }
+
+#[tokio::test]
+async fn saved_relay_and_redelivery_recheck_destination_after_restart() {
+    use rtk_custodian::protocol::{GateAnswer, GateCall, RelayLookup};
+    use rtk_custodian::serve::answer_gate;
+    let creator = Creator::new(1);
+    let (carrier, user) = (Party::new(3).await, Party::new(4).await);
+    let mut parent = policy_for(&creator, &[(&carrier, 5)], &[&user], 1);
+    parent.uses[0].destination = rtk_secrets::policy::Destination::Origin {
+        origin: "https://issuer.test".into(),
+        identity_pin: [3; 32],
+    };
+    carrier
+        .custodian
+        .accept(
+            seal(&creator, &parent, &[&carrier]).await,
+            carrier.facts(&creator, &[]),
+        )
+        .await
+        .unwrap();
+    let mut child = child_of(&parent, &user, 2);
+    child.recipients[0].device = Some(user.target().device);
+    let call = carrier.relay(&parent, &child, &user);
+    let (payload, _, _) = carrier.custodian.relay(call.clone()).await.unwrap();
+    let id = payload.envelopes[0].delivery_id().unwrap();
+    let next = user.custodian.next_key().await.unwrap();
+    carrier.custodian.redeliver(id, next, None).await.unwrap();
+    drop(carrier.custodian);
+    carrier.env.closed().await;
+    std::fs::write(
+        carrier.env.dir.path().join("custody-policy.json"),
+        r#"{"minting":["https://issuer.test"]}"#,
+    )
+    .unwrap();
+    let home = Party::open(&carrier.env).await;
+    let copy = answer_gate(
+        &home,
+        GateCall::RelayCopy {
+            principal: call.caller,
+            lookup: RelayLookup::Request(call.request.request_id),
+        },
+    )
+    .await;
+    let retried = home.relay(call).await;
+    let delivered = home.redeliver(id, next, None).await;
+    assert_eq!(delivered.unwrap_err().outcome, Outcome::PolicyDenied);
+    assert_eq!(retried.unwrap_err().outcome, Outcome::PolicyDenied);
+    assert_eq!(copy, GateAnswer::Refused(Outcome::PolicyDenied));
+    assert_eq!(
+        home.explain(parent.handle)
+            .await
+            .unwrap()
+            .handle
+            .budget_remaining(),
+        Some(3)
+    );
+}

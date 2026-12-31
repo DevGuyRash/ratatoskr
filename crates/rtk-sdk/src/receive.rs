@@ -14,7 +14,7 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use rtk_mls::Group;
-use rtk_policy::{Boundary, CapabilityToken, ConsentResult, OperationRequest, verify_capability};
+use rtk_policy::{Boundary, ConsentResult, OperationRequest, verify_capability};
 use rtk_proto::{
     AdmissionChecked, BurnNotice, ConsentApplied, Deliver, Denial, DeviceCertificate, HeaderHonest,
     Issuer, Opened, OperationClasses, Payload, Receipt, ReceiptKind, ReceiptSubject,
@@ -95,6 +95,9 @@ pub(crate) struct MessageRecord {
     /// Sender's live named roles before applying this position (§12.2, §21.1).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub roles: Option<Vec<(String, rtk_types::Generation)>>,
+    /// Authority in force before this position, independent of sequencer succession.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authority_generation: Option<rtk_types::Generation>,
 }
 
 fn sender_roles(
@@ -210,24 +213,19 @@ pub(crate) fn held_opened(
     tx: &Tx<'_>,
     held: &MessageRecord,
 ) -> Result<(Zeroizing<Vec<u8>>, SealedBody)> {
-    check_opening(tx, held, held_plaintext(tx, held)?)
-}
-
-/// Only the reporting path may supply quarantined evidence instead of a held body.
-pub(crate) fn check_opening(
-    tx: &Tx<'_>,
-    held: &MessageRecord,
-    bytes: Zeroizing<Vec<u8>>,
-) -> Result<(Zeroizing<Vec<u8>>, SealedBody)> {
-    if crate::burn::redacted(tx, held.reference())?
-        || tx.exists(
-            crate::attachment::ERASED,
-            &seq_key(held.reference().space, held.reference().seq),
-        )?
-    {
+    let bytes = held_plaintext(tx, held)?;
+    if crate::burn::redacted(tx, held.reference())? {
         return Err(Outcome::TargetBurned.into());
     }
     let body = crate::store::stored_body(&bytes)?;
+    let opening = body
+        .encode()
+        .map_err(|_| crate::store::corrupt("message body"))?;
+    verify_held(held, &body, &opening)?;
+    Ok((bytes, body))
+}
+
+pub(crate) fn verify_held(held: &MessageRecord, body: &SealedBody, opening: &[u8]) -> Result<()> {
     let header = &held.header.statement;
     fn damaged<E>(_: E) -> SdkError {
         crate::store::corrupt("message body")
@@ -236,10 +234,9 @@ pub(crate) fn check_opening(
         &header.content_commitment,
         &body.franking_key,
         &header.commitment_input().map_err(damaged)?,
-        &body.encode().map_err(damaged)?,
+        opening,
     )
-    .map_err(damaged)?;
-    Ok((bytes, body))
+    .map_err(damaged)
 }
 
 pub(crate) fn device_receipt(
@@ -291,6 +288,7 @@ fn deny(
             superseded_by: None,
             refused_at: Some(step),
             joined: 0,
+            authority_generation: policy.map(crate::SpacePolicy::authority_generation),
             roles: policy
                 .map(|policy| sender_roles(policy, sender, annotation.statement.delivered_at)),
         },
@@ -298,7 +296,7 @@ fn deny(
     Ok(DeliveryReport {
         message,
         receipts,
-        denial: Some(Denial { message, outcome }),
+        denial: Some(feedback(ctx.tx, message, outcome)?),
         expired_undelivered: false,
     })
 }
@@ -333,7 +331,23 @@ pub(crate) fn queue_feedback(
     outcome: Outcome,
 ) -> Result<()> {
     tx.put(kind::DENIAL_SENT, key, &())?;
-    tx.put(kind::DENIAL_OUT, key, &Denial { message, outcome })
+    tx.put(kind::DENIAL_OUT, key, &feedback(tx, message, outcome)?)
+}
+
+fn feedback(tx: &Tx<'_>, message: MessageRef, outcome: Outcome) -> Result<Denial> {
+    let mut denial = Denial {
+        message,
+        outcome,
+        sealed_rule: None,
+    };
+    if denial.outcome == Outcome::DeclinedByExecutor
+        || denial.outcome == Outcome::DeclinedByRecipientPolicy
+    {
+        denial.outcome = Outcome::DeclinedByRecipientPolicy;
+        denial.sealed_rule = crate::request::disclosure(tx, &seq_key(message.space, message.seq))?
+            .and_then(|(_, sealed)| sealed);
+    }
+    Ok(denial)
 }
 
 /// Steps 2–5 for an opened message (§6.4), as checked again at every action boundary.
@@ -561,15 +575,39 @@ fn apply_consent(
     // recipient's consent to receive them; mentions and wakes are decided by the dispatch gates.
     match &opened.body().payload {
         Payload::Request(payload) => {
-            let result = dispatch_consent(ctx, record, sender.principal, &header, &payload.op)
-                .map_err(at_step(5))?;
-            if let Some(outcome) = result.sender_outcome(rtk_proto::ConsentAction::Dispatch) {
-                return Err(Rejection::Step(5, outcome));
+            let result = dispatch_consent(
+                ctx,
+                record,
+                sender.principal,
+                &header,
+                &payload.op,
+                opened.annotation().statement.message_ref(),
+            )
+            .map_err(at_step(5))?;
+            if !result.is_allow() {
+                crate::request::record_refusal_rule(
+                    ctx,
+                    opened.annotation().statement.message_ref(),
+                    payload,
+                    &result,
+                    record,
+                    sender.principal,
+                    header.thread,
+                )
+                .map_err(Rejection::Local)?;
+                return Err(Rejection::Step(5, Outcome::DeclinedByExecutor));
             }
         }
         Payload::Secret(secret) => {
-            crate::secret_consent::receive(ctx, record, sender.principal, header.thread, secret)
-                .map_err(at_step(5))?;
+            crate::secret_consent::receive(
+                ctx,
+                record,
+                sender.principal,
+                header.thread,
+                opened.annotation().statement.message_ref(),
+                secret,
+            )
+            .map_err(at_step(5))?;
         }
         _ => {}
     }
@@ -642,7 +680,11 @@ fn check_quote(ctx: &Ctx<'_>, record: &SpaceRecord, opened: &Opened) -> Result<(
                         managed: &rtk_retention::derivatives::ManagedQuotes::default(),
                         max_staleness: rtk_types::defaults::BURN_SYNC_MAX_STALENESS,
                         devices: &roster,
-                        broker_key: &crate::sequencer::key(ctx, held.header.statement.space)?,
+                        broker_key: &crate::sequencer::key_at(
+                            ctx,
+                            held.header.statement.space,
+                            held.annotation.statement.seq,
+                        )?,
                     },
                     ctx.now,
                 )?;
@@ -674,6 +716,7 @@ pub(crate) fn dispatch_consent(
     sender: PrincipalId,
     header: &rtk_proto::PublicHeader,
     op: &str,
+    message: MessageRef,
 ) -> Result<ConsentResult> {
     let identity = ctx.identity()?;
     let mut world = dispatch_world(ctx, record, sender, header.thread, op)?;
@@ -712,7 +755,17 @@ pub(crate) fn dispatch_consent(
         policy.own_org = Some(own);
         world.sender_org = Some(own);
     }
-    rules.evaluate(ctx, rtk_proto::ConsentAction::Dispatch, &world, own)
+    let action = rtk_proto::ConsentAction::Dispatch;
+    let current = rules.evaluate(ctx, action, &world, own)?;
+    let result = if own {
+        current
+    } else {
+        crate::consent::at_event(ctx, message, action, &world, current)?
+    };
+    if matches!(result, ConsentResult::Ask) && crate::consent_ask::granted(ctx, message)? {
+        return Ok(ConsentResult::Allow { ceiling: None });
+    }
+    Ok(result)
 }
 
 /// Step 4 (§6.4): the capability token against effective authority for this operation and
@@ -789,10 +842,11 @@ fn check_request(
         // Admission uses the actual parent envelope and original sequencing time, before
         // validation receipts or request records can attest the contract (PRD §8.4).
         let envelope = crate::space_management::message_envelope(ctx.tx, record, header)?;
-        rtk_retention::policy::AcceptanceContract::c1(payload.deadline).check(
+        rtk_retention::policy::AcceptanceContract::c1(payload.deadline).check_evidence(
             &envelope,
             &header.burn_class,
             sequenced_at,
+            opened.body().first_file_end(sequenced_at),
         )?;
     }
     Ok(())
@@ -938,7 +992,11 @@ pub(crate) fn operation_authority_constraints(
             &ctx.inner.registry.resolve(&operation.op).required_rights,
         )?;
     }
-    let token = CapabilityToken::from_bytes(capability.0.clone())?;
+    let (session, token) = crate::capability::request_token(capability, sender.device)?;
+    if intersect_member && session.is_some() {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    let holder = session.unwrap_or(holder);
     let marks = facts::marks_in(ctx, record.space)?;
     let (_, mut revocation_as_of) = marks.revocation.ok_or(Outcome::PolicyInputStale)?;
     // What is known up to a later moment covers an earlier one: a device that was away has read the
@@ -949,46 +1007,21 @@ pub(crate) fn operation_authority_constraints(
     }
     let revoked: Vec<Vec<u8>> = marks.revoked.iter().cloned().collect();
     let audience = format!("space:{}", record.space.to_bare_string());
-    // Grants are issued to a principal but remain holder-bound. A principal may have more than
-    // one active device, so accept the token when its concrete holder is any current device of
-    // that principal. No principal-level authority is inferred from a failed candidate.
-    let mut holders = vec![holder];
-    if let Some(principal_facts) = facts::load(ctx.tx, sender.principal)? {
-        let device_set =
-            principal_facts.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
-        for key in device_set.active_device_keys() {
-            if !holders.contains(&key) {
-                holders.push(key);
-            }
-        }
-    }
+    // The authenticated sender (or the proxy's signed attribution) fixes the presenting
+    // key. Only the token's own delegation proofs may extend its set of holders (§4.10).
     let issuer = crate::capability::issuer(ctx, record, &token)?;
-    let mut verification = None;
-    let mut last_error = None;
-    for candidate in holders {
-        match verify_capability(
-            registry,
-            &token,
-            issuer.root,
-            ctx.now,
-            operation,
-            &audience,
-            candidate.to_bytes(),
-            &revoked,
-            revocation_as_of,
-        ) {
-            Ok(value) => {
-                verification = Some(value);
-                break;
-            }
-            Err(error) => last_error = Some(error),
-        }
-    }
-    let verification = verification.ok_or_else(|| {
-        last_error
-            .map(|error| error.outcome())
-            .unwrap_or(Outcome::PolicyDenied)
-    })?;
+    let verification = verify_capability(
+        registry,
+        &token,
+        issuer.root,
+        ctx.now,
+        operation,
+        &audience,
+        holder.to_bytes(),
+        &revoked,
+        revocation_as_of,
+    )
+    .map_err(|error| error.outcome())?;
     crate::governance::require_generation(ctx, record, verification.authority_generation, request)?;
     let role_rights = record.policy.rights_at(sender.principal, ctx.now);
     let rules = record.policy.rules(sender.principal).unwrap_or_default();
@@ -1146,6 +1179,55 @@ pub(crate) fn short(ctx: &Ctx<'_>) -> Result<Vec<(SpaceId, Seq)>> {
     }
     Ok(short)
 }
+/// The furthest position of a space that a verified item showed this device to exist, by space. It stays
+/// where the item itself is dropped for being too far ahead.
+const SEEN: &str = "seen-ahead";
+#[derive(Default, Serialize, Deserialize)]
+struct Seen {
+    /// By a delivery. The broker delivers in order, so what is missing before it is missing.
+    delivered: Seq,
+    /// By the acceptance of an own send, or by a notice. Those overtake deliveries that are on their
+    /// way: with the position that was missing then, and since when.
+    announced: Option<(Seq, Seq, Timestamp)>,
+}
+/// How long a delivery may take that an acceptance or a notice overtook.
+const OVERTAKEN: rtk_types::DurationMs = rtk_types::DurationMs::from_secs(5);
+
+fn note_seen(ctx: &Ctx<'_>, cursor: Seq, seq: Seq, item: &Sequenced) -> Result<()> {
+    let key = item.annotation().statement.space;
+    let mut seen: Seen = ctx.tx.get(SEEN, key.as_bytes())?.unwrap_or_default();
+    if matches!(item, Sequenced::Delivery { .. }) {
+        seen.delivered = seen.delivered.max(seq);
+    } else {
+        let missing = Seq(cursor.0.saturating_add(1));
+        seen.announced = Some(match seen.announced {
+            Some((furthest, before, since)) if before == missing => {
+                (furthest.max(seq), missing, since)
+            }
+            Some((furthest, ..)) => (furthest.max(seq), missing, ctx.now),
+            None => (seq, missing, ctx.now),
+        });
+    }
+    ctx.tx.put(SEEN, key.as_bytes(), &seen)
+}
+/// Whether this device knows of a position in `space` that it did not come to yet. What it lacks before
+/// that may be a stop. Not asked while an item is applied, which is itself such a position.
+pub(crate) fn behind(ctx: &Ctx<'_>, space: SpaceId) -> Result<bool> {
+    if ctx.waiting.get() != Waiting::Free {
+        return Ok(false);
+    }
+    let (Some(record), Some(seen)) = (
+        space::find(ctx.tx, space)?,
+        ctx.tx.get::<Seen>(SEEN, space.as_bytes())?,
+    ) else {
+        return Ok(false);
+    };
+    Ok(seen.delivered > record.cursor
+        || seen.announced.is_some_and(|(furthest, _, since)| {
+            furthest > record.cursor && ctx.now.saturating_since(since) >= OVERTAKEN
+        }))
+}
+
 /// A verified item at the next position may hold a later withdrawal
 /// behind it even after the initial resume, or after a bundle import.
 pub(crate) fn waiting_at_cursor(tx: &Tx<'_>, space: SpaceId) -> Result<bool> {
@@ -1197,6 +1279,50 @@ impl Sequenced {
     }
 }
 
+/// Only original, authenticated items already buffered on import can
+/// complete a follower's comparison. Membership changes require the
+/// ordinary startup and rejoin path, not a carried same-epoch tail.
+pub(crate) fn carried_at(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    seq: Seq,
+    policy: &mut rtk_broker::SpacePolicy,
+) -> Result<Option<SignedAnnotation>> {
+    use rtk_broker::wire::Notice;
+    let item = ctx.tx.get::<Sequenced>(kind::AHEAD, &seq_key(space, seq))?;
+    Ok(match item {
+        Some(Sequenced::Delivery {
+            deliver,
+            bundled: true,
+            freshness: None,
+            ..
+        }) if deliver.header.statement.op_class != OpClass::Membership => Some(deliver.annotation),
+        Some(Sequenced::BrokerNotice(notice)) => {
+            crate::native_broker::verify_notice(ctx, &notice)?;
+            // Votes bind the final policy, including floor generations.
+            // Never learn a new electorate or admission lock this way.
+            if let Notice::Policy(next) | Notice::Floor { policy: next, .. } = notice.notice {
+                crate::native_broker::check_policy_notice(space, Some(policy), &next)?;
+                if next.succession != policy.succession || next.lock != policy.lock {
+                    return Err(Outcome::Fenced.into());
+                }
+                *policy = *next;
+            }
+            Some(notice.annotation)
+        }
+        _ => None,
+    })
+}
+
+/// Retry only the space whose quorum and live comparison were checked.
+/// The caller rechecks the applied history before this transaction commits.
+pub(crate) fn apply_carried(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
+    ctx.recovery_start = Some(space);
+    let result = drain_space(ctx, space, &mut Vec::new());
+    ctx.recovery_start = None;
+    result.map(drop)
+}
+
 /// What taking one sequenced item did.
 pub(crate) enum Taken {
     /// Applied, followed by any held items it unblocked; the item's own report comes first
@@ -1243,6 +1369,14 @@ pub(crate) fn take(ctx: &mut Ctx<'_>, item: Sequenced) -> Result<Taken> {
     let Some(record) = space::find(ctx.tx, statement.space)? else {
         return Err(SdkError::Outcome(Outcome::NotFound));
     };
+    // A session can outlive the vote. Preserve the signed evidence outside
+    // the ordered buffer, including notices and replies to earlier sends.
+    if crate::succession::frozen(ctx.tx, statement.space)? {
+        let evidence = item.annotation();
+        let key = rtk_proto::tagged_digest("ratatoskr.succession.late/1", evidence)?;
+        ctx.tx.put("succession-late", &key, evidence)?;
+        return Ok(Taken::Held);
+    }
     if statement.seq <= record.cursor {
         again(ctx, item.annotation())?;
         // The broker's acceptance of this device's own entry at a position already applied: the
@@ -1258,6 +1392,9 @@ pub(crate) fn take(ctx: &mut Ctx<'_>, item: Sequenced) -> Result<Taken> {
             settle_own(ctx, entry, annotation.clone())?;
         }
         return Ok(Taken::Already);
+    }
+    if !crate::contradiction::lost(ctx.tx, statement.space)? {
+        note_seen(ctx, record.cursor, statement.seq, &item)?;
     }
     match &item {
         // The broker sends what the space's authority decided ahead of the messages and only once,
@@ -1348,7 +1485,7 @@ pub(crate) fn burned_item(
     };
     if let Some((_, annotation)) = notice.burn_proof.as_deref()
         && annotation
-            .verify(&crate::sequencer::key(ctx, burn.space)?)
+            .verify(&crate::sequencer::key_at(ctx, burn.space, burn.seq)?)
             .is_ok_and(|statement| {
                 statement.message_ref() == named && !held.statement.same_item(statement)
             })
@@ -1374,7 +1511,7 @@ pub(crate) fn burns_from(
     let prefix = space.as_bytes();
     let applied = tx
         .scan_after::<rtk_broker::wire::NoticeDeliver>(
-            "native-broker-notice",
+            crate::native_broker::NOTICE,
             prefix,
             Some(&after),
             usize::MAX,
@@ -1418,7 +1555,11 @@ fn equivocation(
         return Ok(());
     }
     first
-        .verify(&crate::sequencer::key(ctx, statement.space)?)
+        .verify(&crate::sequencer::key_at(
+            ctx,
+            statement.space,
+            statement.seq,
+        )?)
         .map_err(|_| crate::store::corrupt("sequenced annotation"))?;
     // Kept also where the space stopped for something else: on a broker that signed two histories
     // no other way out holds.
@@ -1794,6 +1935,7 @@ pub(crate) fn shown(tx: &Tx<'_>, space: SpaceId, seq: Seq) -> Result<Option<Sign
 }
 /// Try again the items that waited for their time. A driver calls this periodically.
 pub(crate) fn retry_early(ctx: &mut Ctx<'_>) -> Result<()> {
+    crate::consent_ask::settle(ctx)?;
     for (key, (position, deadline)) in ctx.tx.scan::<(Seq, Timestamp)>(REQUEST_WAIT, &[])? {
         if deadline <= ctx.clock {
             let space = SpaceId::from_bytes(crate::store::exact(&key, "waiting request space")?);
@@ -2106,7 +2248,7 @@ fn process_delivery(
     bundle_state: Option<crate::InboxState>,
     expired: &mut bool,
 ) -> Result<Processed> {
-    if crate::recovery_evidence::require_ready(ctx).is_err() {
+    if crate::succession::require_ready(ctx, deliver.annotation.statement.space).is_err() {
         return Ok(Processed::Wait);
     }
     let annotation = deliver.annotation.clone();
@@ -2249,6 +2391,7 @@ fn header_only(
             superseded_by: None,
             refused_at: None,
             joined: 0,
+            authority_generation: None,
             roles: None,
         },
     )?;
@@ -2401,6 +2544,7 @@ fn settle_own(
                 let identity = ctx.identity()?;
                 let principal = identity.certificate.statement.principal;
                 let at = sequenced.statement.delivered_at;
+                let current = space::find(ctx.tx, message.space)?;
                 ctx.tx.put(
                     kind::MESSAGE,
                     &key,
@@ -2416,8 +2560,10 @@ fn settle_own(
                         superseded_by: None,
                         refused_at: None,
                         joined: 0,
-                        roles: space::find(ctx.tx, message.space)?
-                            .map(|record| sender_roles(&record.policy, principal, at)),
+                        authority_generation: current
+                            .as_ref()
+                            .map(|record| record.policy.authority_generation()),
+                        roles: current.map(|record| sender_roles(&record.policy, principal, at)),
                     },
                 )?;
             }
@@ -2481,14 +2627,12 @@ pub(crate) fn accept_entry(
     if statement.header_digest != header.digest()? || statement.space != entry.space {
         return Err(SdkError::Outcome(Outcome::HeaderMismatch));
     }
-    rtk_retention::policy::check_attachment_floor(
-        header.statement.retention_class,
-        statement.delivered_at,
-    )?;
     observe_generation(ctx.tx, statement.space, statement.generation)?;
     // The broker records it with everything it accepts (§4.6). A partner's does so for itself, and
     // the own one hears nothing of it (§18.1).
-    if crate::sequencer::partner(ctx.tx, statement.space)?.is_none() {
+    if crate::pair_service::space(ctx.tx)? == Some(statement.space) {
+        crate::pair_service::record(ctx.tx, statement.space, generation)?;
+    } else if crate::sequencer::partner(ctx.tx, statement.space)?.is_none() {
         crate::recovery_evidence::confirmed(ctx.tx, generation)?;
     }
     let message = statement.message_ref();
@@ -2515,6 +2659,7 @@ pub(crate) fn accept_entry(
                     superseded_by: None,
                     refused_at: None,
                     joined,
+                    authority_generation: None,
                     roles: None,
                 },
             )?;
@@ -2530,6 +2675,18 @@ pub(crate) fn accept_entry(
                 Err(fault) => return Err(fault),
             };
             let record = space::load(ctx.tx, entry.space)?;
+            if let Some(bytes) = &body {
+                let original = crate::store::stored_body(bytes)?;
+                if original.file_commitment()? != header.statement.file_commitment {
+                    return Err(Outcome::HeaderMismatch.into());
+                }
+                rtk_retention::policy::check_attachment_floor(
+                    header.statement.retention_class,
+                    statement.delivered_at,
+                    original.first_file_end(statement.delivered_at),
+                    header.statement.burn_class.hide_until_floor,
+                )?;
+            }
             ctx.tx.put_with_secret(
                 kind::MESSAGE,
                 &seq_key(message.space, message.seq),
@@ -2545,6 +2702,7 @@ pub(crate) fn accept_entry(
                     superseded_by: None,
                     refused_at: None,
                     joined: 0,
+                    authority_generation: Some(record.policy.authority_generation()),
                     roles: Some(sender_roles(
                         &record.policy,
                         identity.certificate.statement.principal,
@@ -2660,7 +2818,10 @@ fn applies_in_order(payload: &Payload) -> bool {
             crate::egress::LINK_CREATED_CONTROL,
             crate::egress::REATTEST_CONTROL,
             crate::external::INGEST_DECLARED_CONTROL,
+            crate::registrations::NOTIFY_CONTROL,
             crate::gateway_inventory::CONTROL,
+            crate::consent::BOUNDARY_CONTROL,
+            crate::governance::LIFT_CONTROL,
             crate::governance::NARROWING_CONTROL,
             crate::links::REVOKED_CONTROL,
             crate::request_lifecycle::CONTROL,
@@ -2711,7 +2872,7 @@ fn at_sequenced_time<T>(
     at_time(ctx, annotation.statement.delivered_at, apply)
 }
 
-/// Decrypt inside a savepoint; on any MLS failure undo its state writes.
+/// Apply something inside a savepoint; on any failure undo its writes, as with MLS state.
 fn with_savepoint<T>(tx: &Tx<'_>, apply: impl FnOnce() -> Result<T>) -> Result<T> {
     tx.raw().execute_batch("SAVEPOINT rtk_mls")?;
     match apply() {
@@ -2770,6 +2931,7 @@ fn foreign_delivery(
                 sender,
             ))));
         }
+        crate::succession::require_ready(ctx, space_id)?;
         if !labeled_commit
             && let Some(opening) = ctx.opening.take()
             && let Some(app) = opening.apply(tx, &deliver)?
@@ -2788,7 +2950,7 @@ fn foreign_delivery(
         } else {
             record.policy.policy.min_label
         };
-        with_mls(ctx, |p, v| {
+        crate::endpoint::with_space_mls(ctx, space_id, |p, v| {
             let group = Group::from_space(space_id);
             match group.process(p, &mls, &header, v)? {
                 rtk_mls::Processed::Application(app) => {
@@ -2864,6 +3026,7 @@ fn foreign_delivery(
                     superseded_by: None,
                     refused_at: None,
                     joined,
+                    authority_generation: None,
                     roles: None,
                 },
             )?;
@@ -2925,7 +3088,7 @@ fn foreign_delivery(
     let mls = deliver.mls.clone();
     let unvalidated = UnvalidatedMessage::from(deliver);
     let opened = match unvalidated.open(
-        &crate::sequencer::key(ctx, message.space)?,
+        &crate::sequencer::key_at(ctx, message.space, message.seq)?,
         &sender.device_key,
         &aad,
         &plaintext,
@@ -2981,6 +3144,59 @@ fn foreign_delivery(
         }));
     }
     take_opened(ctx, record, opened, &sender, mls, &plaintext, bundle_state)
+}
+
+/// Reopen only the exact quarantined delivery. All checks, including a subsequent denial, still apply.
+pub(crate) fn finish_ask(
+    ctx: &mut Ctx<'_>,
+    held: MessageRecord,
+    plaintext: &[u8],
+    bundle: Option<crate::InboxState>,
+    answer: rtk_proto::AskAnswer,
+) -> Result<()> {
+    if held.status != MessageStatus::Withheld {
+        return Err(Outcome::NotVisible.into());
+    }
+    let record = space::load(ctx.tx, held.reference().space)?;
+    if answer == rtk_proto::AskAnswer::Deny || !record.is_operational() {
+        let report = deny(
+            ctx,
+            &held.annotation,
+            &held.header,
+            &held.mls,
+            held.sender,
+            Some(&record.policy),
+            5,
+            Outcome::DeclinedByExecutor,
+            Vec::new(),
+        )?;
+        return queue_report(ctx, &report);
+    }
+    let sender = held.sender_certificate.ok_or(Outcome::NotAdmitted)?;
+    let deliver = Deliver {
+        annotation: held.annotation,
+        header: held.header,
+        mls: held.mls,
+    };
+    let aad = deliver.header.aad()?;
+    let clear = crate::transparent::travels(&record, &deliver.header.statement.kind)?;
+    let mls = deliver.mls.clone();
+    let opened = UnvalidatedMessage::from(deliver)
+        .open(
+            &crate::sequencer::key(ctx, record.space)?,
+            &sender.device_key,
+            &aad,
+            plaintext,
+        )?
+        .in_the_clear(clear);
+    let Processed::Done(mut report) =
+        take_opened(ctx, &record, opened, &sender, mls, plaintext, bundle)?
+    else {
+        return Err(Outcome::PolicyInputStale.into());
+    };
+    // The first receipt was sent when the authenticated request entered the airlock.
+    report.receipts = report.receipts.into_iter().skip(1).collect();
+    queue_report(ctx, &report)
 }
 
 /// Whether `payload` brings what an Add is checked against.
@@ -3075,23 +3291,101 @@ fn take_opened(
             receipts,
         )?));
     }
-    // A mismatched header cannot tell us whether the opening contains a timed key.
-    let timed = opened.body().has_timed_attachments();
     let at = annotation.statement.delivered_at;
     let judged = at_time(ctx, at, |ctx| {
         let retention = header.statement.retention_class;
-        if opened.body().attachment_deadline() != retention.attachment_deadline() {
+        if opened.body().file_commitment().ok() != Some(header.statement.file_commitment) {
             return Err(Rejection::Step(3, Outcome::HeaderMismatch));
         }
-        if let Some(deadline) = retention.attachment_deadline() {
+        for deadline in opened
+            .body()
+            .attachments
+            .iter()
+            .filter_map(|file| file.deadline(at))
+        {
             if clear {
                 return Err(Rejection::Step(3, Outcome::PolicyDenied));
             }
-            crate::attachment::check_deadline(record, retention, deadline, at)
-                .map_err(at_step(3))?;
+            crate::attachment::check_deadline(
+                record,
+                retention,
+                deadline,
+                at,
+                header.statement.burn_class.hide_until_floor,
+            )
+            .map_err(at_step(3))?;
         }
         judge_item(ctx, record, opened, sender, Boundary::Dispatch)
     });
+    if let Ok(checked) = &judged
+        && let Payload::Request(request) = &checked.opened.body().payload
+        && !history_only
+        && ctx.clock < request.deadline
+        && matches!(
+            dispatch_consent(
+                ctx,
+                record,
+                sender.principal,
+                &header.statement,
+                &request.op,
+                message
+            )?,
+            ConsentResult::Ask
+        )
+    {
+        let facts = facts::load(ctx.tx, ctx.principal()?)?.ok_or(Outcome::NotAdmitted)?;
+        let high_risk = crate::approval::managed(&facts)
+            && rtk_policy::ApprovalRequirement::high_risk_operation(
+                &ctx.inner.registry.resolve(&request.op),
+            );
+        let inquiry = crate::Inquiry {
+            message,
+            sender: sender.principal,
+            incoming: crate::Incoming::Dispatch {
+                op: request.op.clone(),
+                args: request.args.clone(),
+                high_risk,
+            },
+        };
+        let until = request
+            .deadline
+            .min(at.saturating_add(ctx.operational()?.airlock_window));
+        if ctx.clock < until {
+            crate::consent_ask::hold(ctx, inquiry, until, bundle_state, Some(plaintext))?;
+            ctx.tx.put(
+                kind::MESSAGE,
+                &seq_key(message.space, message.seq),
+                &MessageRecord {
+                    annotation,
+                    bundled: crate::bundle::protect(ctx, &header, &mls)?,
+                    joined: 0,
+                    header,
+                    mls,
+                    sender: sender.principal,
+                    sender_certificate: Some(sender.clone()),
+                    status: MessageStatus::Withheld,
+                    authority_generation: Some(record.policy.authority_generation()),
+                    received_at: ctx.now,
+                    superseded_by: None,
+                    refused_at: None,
+                    roles: Some(sender_roles(&record.policy, sender.principal, at)),
+                },
+            )?;
+            return Ok(Processed::Done(DeliveryReport {
+                message,
+                receipts,
+                denial: None,
+                expired_undelivered: false,
+            }));
+        }
+    }
+    // Step 5 may discard the opening. A refused child still inherits its foreign parent's limits.
+    let parent_constraints = match &judged {
+        Ok(item) if annotation.statement.proven_parent.is_some() => {
+            item.opened.body().lineage.parent_constraints.clone()
+        }
+        _ => Vec::new(),
+    };
     let validated = match judged.and_then(|judged| apply_consent(ctx, record, sender, judged)) {
         Ok(validated) => validated,
         Err(Rejection::Local(error)) => return Err(error),
@@ -3134,7 +3428,6 @@ fn take_opened(
             // Step 1 already verified the opening. Keep evidence away from all normal
             // body readers, including those that read the raw message column.
             if step == 3
-                && !timed
                 && matches!(
                     outcome,
                     Outcome::HeaderMismatch
@@ -3145,15 +3438,17 @@ fn take_opened(
                 && !matches!(record.policy.reporting(), crate::Reporting::Off)
             {
                 let body = crate::store::stored_body(plaintext)?;
+                let mut evidence = Zeroizing::new(Vec::with_capacity(plaintext.len()));
+                rtk_codec::write_bytes(&mut evidence, &body.encode()?);
                 ctx.tx.put_with_secret(
                     crate::reporting::EVIDENCE,
                     &seq_key(message.space, message.seq),
                     &body.reply_to,
-                    Some(plaintext),
+                    Some(&evidence),
                 )?;
                 crate::burn::track_quote(ctx.tx, message, &body)?;
             }
-            return Ok(Processed::Done(deny(
+            let denied = deny(
                 ctx,
                 &annotation,
                 &header,
@@ -3163,7 +3458,27 @@ fn take_opened(
                 step,
                 outcome,
                 receipts,
-            )?));
+            )?;
+            // Step 5 asks this member alone.
+            if step == 5
+                && let Some(deadline) = deadline
+            {
+                let recorded = with_savepoint(ctx.tx, || {
+                    crate::request::record_refused(
+                        ctx,
+                        &annotation,
+                        &header,
+                        sender.principal,
+                        deadline,
+                        history_only,
+                        &parent_constraints,
+                    )
+                });
+                if let Err(outcome) = verdict(recorded)? {
+                    tracing::info!(target: "rtk_sdk", %outcome, "a refused request counts for nobody");
+                }
+            }
+            return Ok(Processed::Done(denied));
         }
     };
     // §7.3, §8.6: a member who joined mid-request may never have seen even
@@ -3206,6 +3521,7 @@ fn take_opened(
             superseded_by: None,
             refused_at: None,
             joined: 0,
+            authority_generation: (!history_only).then(|| record.policy.authority_generation()),
             roles: (!history_only).then(|| {
                 sender_roles(
                     &record.policy,
@@ -3309,9 +3625,14 @@ pub(crate) fn open_copy(
     let mut signers = space::roster(ctx, statement.space)?;
     if let Some(principal) = facts::principal_of(ctx.tx, statement.sender_device)?
         && let Some(facts) = facts::load(ctx.tx, principal)?
+        && let Some(entry) = facts.entry(statement.sender_device)
+        && let Some(key) = facts
+            .keys_of(statement.sender_device)
+            .find(|key| header.verify(key).is_ok())
     {
-        let chain = facts.chain.into_iter();
-        signers.extend(chain.map(|entry| entry.certificate.statement));
+        let mut certificate = entry.certificate.statement.clone();
+        certificate.device_key = *key;
+        signers.push(certificate);
     }
     let sender = signers
         .into_iter()
@@ -3508,7 +3829,6 @@ pub(crate) fn apply_burn_notice(ctx: &Ctx<'_>, notice: &BurnNotice) -> Result<()
     ctx.tx
         .put(kind::BURN, &seq_key(notice.space, notice.seq), notice)?;
     crate::ops::forget_inherited(ctx.tx, notice.space, notice.seq)?;
-    crate::attachment::global_burn(ctx.tx, notice.space, notice.seq)?;
     let target = MessageRef {
         space: notice.space,
         seq: notice.seq,

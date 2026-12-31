@@ -222,6 +222,10 @@ impl Machine {
         // The daemon approved nothing in their name, however often it renewed.
         let unsigned = "No controller has signed this version";
         assert!(decision.contains(unsigned), "{decision}");
+        assert!(
+            decision.contains("accept direct introductions"),
+            "{decision}"
+        );
         let (_, code) = decision.rsplit_once("Code: ").unwrap();
         let approved = self.rtk(&[agent, &["consent", "review", "--code", code]].concat());
         assert_eq!(approved["reply"]["outcome"], "durably-queued", "{approved}");
@@ -365,6 +369,11 @@ impl Server {
         assert_eq!(shown["connection"]["fingerprint"], self.fingerprint);
         let joined = machine.rtk(&["connect", &file, "--fingerprint", &self.fingerprint]);
         assert_eq!(joined["installed"], true, "{joined}");
+        std::fs::write(
+            machine.state.join("daemon.toml"),
+            "[consent]\ninitial_direct_introductions = true\n",
+        )
+        .unwrap();
         machine
     }
     fn invitation(&self, kind: &[&str]) -> String {
@@ -555,7 +564,7 @@ fn agents_on_two_machines_talk_through_a_server_somebody_set_up() {
     assert!(storage.contains(&statement), "{storage}");
     assert!(storage.contains("LUKS2 on both volumes"), "{storage}");
     assert!(
-        storage.contains("up to 13 days after deletion"),
+        storage.contains("file associations for up to 13 days after removal"),
         "{storage}"
     );
     let query =
@@ -567,7 +576,7 @@ fn agents_on_two_machines_talk_through_a_server_somebody_set_up() {
     assert!(
         limits.contains("§19 storage: declared")
             && limits.contains("LUKS2 on both volumes")
-            && limits.contains("up to 13 days after deletion"),
+            && limits.contains("file associations for up to 13 days after deletion"),
         "{limits}"
     );
     say(&bob, &space, "hello back from the second machine");
@@ -967,6 +976,16 @@ fn a_server_is_checked_renewed_restarted_moved_and_put_back() {
     assert!(!twice && said.contains("is running"), "{said}");
     let (copied, said) = keep(&["backup", "--dir", &directory, "--to", &path("copy")]);
     assert!(copied, "{said}");
+    assert!(
+        std::path::Path::new(&directory)
+            .join("broker/blobs/keys")
+            .is_dir()
+    );
+    assert!(
+        !std::path::Path::new(&path("copy"))
+            .join("broker/blobs/keys")
+            .exists()
+    );
     let (moved, said) = keep(&[
         "backup",
         "--final",
@@ -1912,6 +1931,129 @@ fn a_team_space_spans_two_machines() {
     hears(&bob, "hello team");
     say(&bob, &team, "hello from the second machine");
     hears(&ada, "hello from the second machine");
+    ada_daemon.stop();
+    bob_daemon.stop();
+    running.stop();
+}
+
+/// Have the member whose daemon in `state` is stopped sign two checkpoints for one position of
+/// `space` that cannot both be true.
+fn equivocate(state: &Path, port: u16, space: &str) {
+    let key = second_device::device_key(state);
+    let space: rtk_types::SpaceId = space.parse().unwrap();
+    let lie = async {
+        let runtime = rtkd_core::endpoint::EndpointRuntime::open(state)
+            .await
+            .unwrap();
+        runtime
+            .start_remote_broker(&format!("wss://127.0.0.1:{port}/v1/ws"))
+            .await
+            .unwrap();
+        let endpoint = runtime.endpoint();
+        let mut one = endpoint.chain_checkpoint(space).await.unwrap().statement;
+        one.position = rtk_types::Seq(1_000_000);
+        let mut other = one.clone();
+        other.epoch_authenticator[0] ^= 1;
+        let thread = endpoint.space_info(space).await.unwrap().main_thread;
+        let client = runtime.sequencer().await.unwrap();
+        for checkpoint in [one, other] {
+            let signed = rtk_proto::Signed::sign(checkpoint, &key).unwrap();
+            let sent = endpoint
+                .send(rtk_sdk::Compose::new(
+                    space,
+                    thread,
+                    rtk_proto::Payload::Checkpoint(signed),
+                ))
+                .await
+                .unwrap();
+            client
+                .wait_accepted(sent, Duration::from_secs(60))
+                .await
+                .unwrap();
+        }
+        client.stop().await.unwrap();
+        runtime.stop_monitoring().await;
+    };
+    tokio::runtime::Runtime::new().unwrap().block_on(lie);
+}
+
+/// A space stops at its members because one of them signed two things that cannot both be true
+/// (§7.7). Nobody asks about it: whoever owns the space gets a message from the member who found
+/// it, and the operator of the server reads it in the status of their own daemon, once for each
+/// member, and in what every other command says.
+#[test]
+fn a_stopped_space_is_told_to_its_owner_and_the_operator() {
+    let port = rtk_testkit::free_port();
+    let server = Server::set_up(port);
+    let running = server.run();
+    let (ada, ada_daemon, ada_id) = server.enroll_agent();
+    let (bob, bob_daemon, bob_id) = server.enroll_agent();
+    let (eve, eve_daemon, eve_id) = server.enroll_agent();
+    open_direct(&bob, &ada_id);
+    let phone = second_device::SecondDevice::new(&ada.disk.path().join("phone"), None);
+    let invitation = ada.done(&["enroll", "--add-device"]);
+    let admit = phone.join(&rtkd(), &invitation);
+    let admitted = ada.done(&admit.each_ref().map(String::as_str));
+    phone.finish(&rtkd(), &admitted);
+    let create = ["space", "create", "--name", "Team"];
+    let team = ada.wait_for(&create, |made| made["space"].as_str().map(str::to_owned));
+    let ask = json!({ "space": team }).to_string();
+    for (machine, id) in [(&bob, &bob_id), (&eve, &eve_id)] {
+        ada.done(&["invite", &team, id]);
+        machine.wait_for(&["space", "get", "--args", &ask], |space| {
+            space["space"].is_string().then_some(())
+        });
+    }
+    say(&eve, &team, "the last thing everybody agreed on");
+    hears(&ada, "the last thing everybody agreed on");
+    hears(&bob, "the last thing everybody agreed on");
+    for machine in [&ada, &bob, &server.machine] {
+        assert!(machine.done(&["daemon", "status"])["stopped"].is_null());
+    }
+
+    eve_daemon.stop();
+    equivocate(&eve.state, port, &team);
+    let own = ada.wait_for(&["daemon", "status"], |status| {
+        Some(status["stopped"].as_array()?.clone())
+    });
+    assert_eq!(own.len(), 1, "{own:?}");
+    assert_eq!(own[0]["space"], team);
+    assert_eq!(own[0]["name"], "Team");
+    assert_eq!(own[0]["principal"], ada_id);
+
+    hears(&ada, "stopped on my device");
+    let reported = server
+        .machine
+        .wait_within(INTRODUCED, &["daemon", "status"], |status| {
+            let stopped = status["stopped"].as_array()?;
+            (stopped.len() >= 2).then(|| stopped.clone())
+        });
+    let mut by: Vec<_> = reported
+        .iter()
+        .map(|stopped| {
+            assert_eq!(stopped["space"], team);
+            assert!(stopped["name"].is_null(), "the operator is no member");
+            assert_eq!(stopped["evidence"], own[0]["evidence"]);
+            stopped["principal"].as_str().unwrap()
+        })
+        .collect();
+    by.sort_unstable();
+    let mut members = [ada_id.as_str(), bob_id.as_str()];
+    members.sort_unstable();
+    assert_eq!(by, members);
+    let said = server
+        .machine
+        .command(rtk())
+        .arg("--state-dir")
+        .arg(&server.machine.state)
+        .args(["space", "list"])
+        .output()
+        .unwrap();
+    let said = String::from_utf8(said.stderr).unwrap();
+    assert!(
+        said.contains(&format!("The space {team} stopped for {bob_id}")),
+        "{said}"
+    );
     ada_daemon.stop();
     bob_daemon.stop();
     running.stop();

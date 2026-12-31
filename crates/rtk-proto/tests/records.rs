@@ -772,3 +772,113 @@ fn a_use_request_for_an_external_effect_carries_its_journal_evidence() {
     assert!(passport.verify(&keys.session.verifying_key()).is_ok());
     assert!(Signed::sign(passport.statement.clone(), &keys.device).is_err());
 }
+
+/// A reader who holds only a copy follows its original from one server to the next (§8.8, §18.4).
+#[test]
+fn a_deletion_reaches_a_copy_only_through_every_former_sequencer() {
+    let mut rng = rtk_crypto::SeededRng::from_u64(8);
+    let [old, next, last, stranger] =
+        [(); 4].map(|()| rtk_crypto::SigningKey::generate(&mut rng, rtk_crypto::KeyClass::Broker));
+    let sources = [message_ref()];
+    let source = sources[0].space;
+    let binding = ProjectionBinding {
+        salt: [21; 16],
+        opening: [22; 16],
+        sequencer: old.verifying_key(),
+    };
+    let mut copy = header(rtk_types::Kind::External, rtk_types::OpClass::Act);
+    copy.space = rtk_types::SpaceId::from_bytes([23; 16]);
+    copy.claimed_state_change = Some(StateChange::FollowBurn {
+        grant: ProjectionEnd::for_copy(
+            binding.grant(&sources).unwrap(),
+            copy.space,
+            copy.sender_device,
+            copy.request_id,
+            copy.idempotency_key,
+        )
+        .unwrap(),
+    });
+    let copy = Signed::sign(copy, &keys().device).unwrap();
+    let step = |from: &rtk_crypto::SigningKey, to: &rtk_crypto::SigningKey, space, generation| {
+        Signed::sign(
+            SequencerHandover {
+                source: SequencerHandover::source(space).unwrap(),
+                former: from.verifying_key(),
+                successor: to.verifying_key(),
+                generation: Generation(generation),
+            },
+            from,
+        )
+        .unwrap()
+    };
+    let answer = |key: &rtk_crypto::SigningKey| {
+        Signed::sign(
+            ProjectionEnd {
+                selection: ProjectionEnd::selection(binding.salt, &sources).unwrap(),
+                sequencer: key.verifying_key(),
+                checked_at: T0,
+                burned: true,
+            },
+            key,
+        )
+        .unwrap()
+    };
+    let follow = |key, steps| {
+        ProjectionProof::following(
+            answer(key),
+            steps,
+            binding.opening,
+            &binding.sequencer,
+            source,
+        )
+    };
+    let whole = vec![step(&old, &next, source, 2), step(&next, &last, source, 3)];
+    let proof = follow(&last, whole.clone()).unwrap();
+    proof.authorizes(&copy).unwrap();
+    // Changes from before the copy was made say nothing about it and are left out.
+    let mut earlier = vec![step(&stranger, &old, source, 1)];
+    earlier.extend(whole.clone());
+    assert_eq!(follow(&last, earlier).unwrap(), proof);
+    // Without a move the proof is what it always was.
+    let unmoved = follow(&old, Vec::new()).unwrap();
+    unmoved.authorizes(&copy).unwrap();
+    let bytes = rtk_codec::to_vec(&unmoved).unwrap();
+    assert!(!bytes.windows(9).any(|part| part == b"handovers"));
+
+    let elsewhere = rtk_types::SpaceId::from_bytes([24; 16]);
+    let mut forged = step(&stranger, &last, source, 3);
+    forged.statement.former = next.verifying_key();
+    let broken = [
+        ("no link", Vec::new()),
+        ("the first link is missing", vec![whole[1].clone()]),
+        ("the last link is missing", vec![whole[0].clone()]),
+        (
+            "out of order",
+            whole.iter().rev().cloned().collect::<Vec<_>>(),
+        ),
+        ("another signer", vec![whole[0].clone(), forged]),
+        (
+            "another space",
+            vec![whole[0].clone(), step(&next, &last, elsewhere, 3)],
+        ),
+        (
+            "only about another space",
+            vec![
+                step(&old, &next, elsewhere, 2),
+                step(&next, &last, elsewhere, 3),
+            ],
+        ),
+    ];
+    for (what, steps) in broken {
+        assert!(follow(&last, steps).is_err(), "{what}");
+    }
+    // The server of the copy cannot know the space, and still accepts no gap.
+    for handovers in [Vec::new(), vec![whole[1].clone()], vec![whole[0].clone()]] {
+        let proof = ProjectionProof {
+            answer: answer(&last),
+            opening: binding.opening,
+            handovers,
+        };
+        assert!(proof.authorizes(&copy).is_err());
+    }
+}

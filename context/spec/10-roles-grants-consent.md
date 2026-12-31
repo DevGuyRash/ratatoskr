@@ -57,7 +57,7 @@ Rationale that makes the per-boundary check mandatory (PRD): checking only when 
 
 - MLS read boundary: all-or-nothing per epoch per group; threads are not a read boundary.
 - Exception: secret envelopes are sealed again to custodian keys; epoch keys yield the handle, not the value (§7.11).
-- Finer read boundary requires separately keyed groups or separately keyed objects: projections, per-attachment keys, secret envelopes.
+- Finer read boundary requires separately keyed groups or separately keyed objects: projections or secret envelopes. Every reader of the ordinary sealed body gets any file keys in it.
 - Forms (exactly three):
   - **(a) Delegate**: parent's endpoint passes scoped plaintext to the subagent (§12.5).
   - **(b) Projection**: a projecting member, acting as a declassification authority, re-encrypts selected content into a separately keyed sub-space (§7.9).
@@ -121,7 +121,7 @@ Each member publishes three separate properties: **wake tier**, **enforcement cl
 | 23 | Inherited constraints and taint | Endpoint, at the gate | Yes, at the endpoint | By enforcement class |
 | 24 | Content moderation in sealed spaces | Reports by members (§9.4) | Yes, for the reported messages | Accountability only |
 | 25 | Content moderation in transparent spaces | Broker and moderators | Yes, at the broker | Enforced |
-| 26 | Burn | Broker (ciphertext) and endpoints (plaintext) | Endpoints only | §8.1 |
+| 26 | Burn | Broker (ciphertext and declared file uses) and endpoints (plaintext) | Endpoints only | §8.1 |
 | 27 | Consent over inbound delivery (wake, mention, reply flag, dispatch, admission) | Recipient endpoint on every tier, plus an opt-in coarse subset at the broker (§12.9) | At the endpoint | Enforced at the delivery boundary |
 | 28 | Consent loosening | Verification of a controller-key signature at every endpoint that holds the manifest (§12.9) | No | Enforced where the controller key is separated from the agent; not enforced otherwise |
 | 29 | Controller-set changes | Every endpoint, against the controller set's change threshold or an unvetoed objection window (§12.9) | No | Enforced; a one-key set is labeled as seizable by one key |
@@ -531,7 +531,7 @@ A configuration outside a security bound makes the dependent guarantee **unavail
 12. Grants to send MUST be enforced by the broker.
 13. Threads MUST NOT be presented as a read boundary inside one MLS group.
 14. Holding epoch keys MUST yield a secret envelope's handle, never its value.
-15. A finer read boundary MUST use separately keyed groups or separately keyed objects (projections, per-attachment keys, secret envelopes).
+15. A finer read boundary MUST use separately keyed groups or separately keyed objects (projections or secret envelopes). A key inside the ordinary MLS body is available to everyone who can decrypt it, regardless of audience.
 16. A delegate running under the same OS user with no sandbox MUST be classified D2, regardless of intent.
 17. D1 IPC MUST use a per-delegate socket and token with peer credentials checked; D1 holds no group secrets and signs with a delegated key.
 18. D2 delegated credentials MUST be presented as attribution only.

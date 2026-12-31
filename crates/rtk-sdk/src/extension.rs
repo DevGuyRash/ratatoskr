@@ -182,7 +182,8 @@ impl Endpoint {
         &self,
         operations: std::collections::BTreeSet<String>,
     ) -> Result<()> {
-        self.run(move |ctx| {
+        self.run_changed(move |ctx| {
+            crate::consent::changing(ctx)?;
             let (_, policy) = crate::ops::consent_config(ctx.tx)?;
             let mut policy = policy.unwrap_or_default();
             policy.operation_allow_list.extend(operations);

@@ -66,9 +66,23 @@ async fn every_get_and_post_path_includes_fact_lookup_in_the_uniform_floor() {
         assert_eq!(reply.status(), 404);
         assert_floor(start);
     }
-    let redemption =
-        ticket::Redemption::sign(id(90), creator(), device(), None, NOW, &signer()).unwrap();
-    let credential = ticket::TicketCredential::generate(&mut SeededRng::from_u64(90));
+    let redemption = ticket::Redemption::sign(
+        id(90),
+        creator(),
+        device(),
+        None,
+        NOW,
+        &signer(),
+        &mut SeededRng::from_u64(50),
+    )
+    .unwrap();
+    let credential = ticket::TicketCredential::issue(
+        activate(spec(90, LinkLevel::L1, LinkVerb::JoinGuest))
+            .0
+            .declaration(),
+        &mut SeededRng::from_u64(90),
+    )
+    .unwrap();
     let start = tokio::time::Instant::now();
     assert!(
         store
@@ -76,8 +90,10 @@ async fn every_get_and_post_path_includes_fact_lookup_in_the_uniform_floor() {
                 rtk_links::tickets::TicketSubmission::new(
                     &credential,
                     redemption.clone(),
-                    Vec::new()
-                ),
+                    Vec::new(),
+                    &mut SeededRng::from_u64(73)
+                )
+                .unwrap(),
                 IpClass::Unknown,
                 hidden_facts(),
                 &pool()
@@ -103,6 +119,7 @@ async fn every_get_and_post_path_includes_fact_lookup_in_the_uniform_floor() {
         store
             .consume_ticket(
                 rtk_links::tickets::TicketConsume {
+                    check_only: false,
                     consume: grant,
                     reply: None
                 },

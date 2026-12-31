@@ -46,7 +46,7 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use crate::andon::{Andon, AndonScope};
-use crate::endpoint::{Ctx, with_mls, with_mls_read};
+use crate::endpoint::{Ctx, with_mls_read, with_space_mls};
 use crate::missed;
 use crate::outbox::{self, EntryState};
 use crate::space::{self, PolicyStatement, SpacePolicy, SpaceRecord, SpaceState};
@@ -219,6 +219,8 @@ struct Handoff {
     /// The first of them that may have been a stop, or have taken a right from somebody.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     hole: Option<Seq>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    restrictions: Option<missed::Page>,
 }
 impl rtk_proto::Statement for Handoff {
     fn statement_class(&self) -> StatementClass {
@@ -495,7 +497,12 @@ pub(crate) fn epoch_started(
         removes.iter().map(|removed| removed.device),
     )?;
     missed::epoch_started(ctx.tx, space)?;
-    let group = with_mls(ctx, |p, v| Ok(Group::from_space(space).info(p, v)?))?;
+    if !adds.is_empty() && own.is_none() {
+        missed::Page::snapshot(ctx.tx, space)?.reference(ctx.tx, space)?;
+    }
+    let group = crate::endpoint::with_space_mls(ctx, space, |p, v| {
+        Ok(Group::from_space(space).info(p, v)?)
+    })?;
     crate::let_in::members_changed(
         ctx.tx,
         space,
@@ -503,6 +510,11 @@ pub(crate) fn epoch_started(
         adds,
         removes,
         &group.members,
+    )?;
+    crate::succession::consume(
+        ctx.tx,
+        space,
+        adds.iter().copied().chain(removes.iter().map(|r| r.device)),
     )?;
     let mut open = admissions(ctx.tx, space)?;
     open.retain(|device, _| !removes.iter().any(|removed| removed.device == *device));
@@ -568,7 +580,7 @@ fn handoff_key(
 ) -> Result<(AeadKey, Vec<u8>)> {
     let context = rtk_codec::to_vec(&(commit, newcomer))?;
     let secret =
-        with_mls(ctx, |p, v| {
+        with_space_mls(ctx, space, |p, v| {
             Ok(Group::from_space(space).export_secret(
                 p,
                 ExporterPurpose::StateHandoff,
@@ -619,6 +631,7 @@ fn mandatory(
             departed,
             labels,
             roots,
+            restrictions: None,
             missed: missed::stated(ctx.tx, space, u64::MAX)?,
             hole: missed::hole(ctx.tx, space)?,
         },
@@ -686,7 +699,7 @@ pub(crate) fn projected_size(
             labels.declarations.push((commit, d.clone()));
         }
     }
-    Ok(rtk_codec::to_vec(&(handoff, notices))?.len() + SEAL_OVERHEAD)
+    Ok(rtk_codec::to_vec(&(handoff, notices))?.len() + SEAL_OVERHEAD + 128)
 }
 
 /// The committer of the Add at `commit`, once it is applied in full: the state sealed for
@@ -696,6 +709,7 @@ pub(crate) fn handoff(
     space: SpaceId,
     commit: Seq,
     newcomer: DeviceId,
+    room: usize,
 ) -> Result<Vec<u8>> {
     let state = capture(ctx, space)?;
     #[cfg(feature = "test-support")]
@@ -713,6 +727,17 @@ pub(crate) fn handoff(
         },
         _ => handoff,
     };
+    let mut handoff = handoff;
+    let page = missed::Page::snapshot(ctx.tx, space)?;
+    if page != missed::Page::default() {
+        let size =
+            rtk_codec::to_vec(&(&handoff, &notices))?.len() + rtk_codec::to_vec(&page)?.len();
+        handoff.restrictions = Some(if size + SEAL_OVERHEAD + 128 <= room {
+            page
+        } else {
+            page.reference(ctx.tx, space)?
+        });
+    }
     let signed = Signed::sign(handoff, ctx.inner.keys().signing())?;
     // The key is used once: it is bound to this epoch, commit and newcomer.
     let (key, aad) = handoff_key(ctx, space, commit, newcomer)?;
@@ -852,7 +877,13 @@ pub(crate) fn accept(
         ctx.tx.delete(of, space.as_bytes())?;
     }
     let handed = (&handoff.missed, handoff.hole);
-    missed::replace(ctx, space, commit, handed, held.is_some())?;
+    missed::replace(ctx, space, commit, committer.0, handed, held.is_some())?;
+    handoff.restrictions.clone().unwrap_or_default().take(
+        ctx.tx,
+        space,
+        commit,
+        space.as_bytes(),
+    )?;
     crate::verification::joined(ctx.tx, space)?;
     put_admissions(ctx, space, &state.admissions)?;
     // What is held now is exactly what was handed over, so the digest to compare is its.
@@ -973,7 +1004,9 @@ fn judge_anchor(
     bytes: &[u8],
 ) -> Result<()> {
     let anchor: Anchor = rtk_codec::from_slice_with_limits(bytes, LIMITS)?;
-    let current = with_mls(ctx, |p, v| Ok(Group::from_space(space).info(p, v)?.epoch))?;
+    let current = with_space_mls(ctx, space, |p, v| {
+        Ok(Group::from_space(space).info(p, v)?.epoch)
+    })?;
     if anchor.epoch > current || anchor.epoch.saturating_add(EPOCHS) <= current {
         return Err(Outcome::EpochStale.into());
     }
@@ -1378,7 +1411,9 @@ impl Endpoint {
     /// that keeps to its story.
     pub async fn false_anchor(&self, space: SpaceId) -> Result<Vec<u8>> {
         self.run(move |ctx| {
-            let epoch = with_mls(ctx, |p, v| Ok(Group::from_space(space).info(p, v)?.epoch))?;
+            let epoch = with_space_mls(ctx, space, |p, v| {
+                Ok(Group::from_space(space).info(p, v)?.epoch)
+            })?;
             let state = capture(ctx, space)?;
             let digest = falsified(ctx, space, state)?.digest()?;
             Ok(rtk_codec::to_vec(&Anchor {

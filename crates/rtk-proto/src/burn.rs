@@ -121,14 +121,6 @@ impl Statement for ProjectionEnd {
 }
 
 impl ProjectionEnd {
-    /// The ordered ciphertext hashes of the separately keyed destination blobs.
-    pub fn files(salt: [u8; 16], hashes: &[[u8; 32]]) -> Result<[u8; 32], ProtoError> {
-        if hashes.len() > 64 {
-            return Err(ProtoError::Invalid("projection files"));
-        }
-        tagged_digest("ratatoskr.projection-files", &(salt, hashes))
-    }
-
     pub fn selection(salt: [u8; 16], sources: &[MessageRef]) -> Result<[u8; 32], ProtoError> {
         if sources.is_empty()
             || sources.len() > 64
@@ -207,11 +199,41 @@ pub struct ProjectionBinding {
     pub sequencer: rtk_crypto::VerifyingKey,
 }
 
+/// A former sequencer's word for the key that goes on from it in one space (§18.4), so that who
+/// holds only a copy can follow a deletion there. It names no space, member or message: `source`
+/// is a digest that whoever knows the space can compare.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SequencerHandover {
+    pub source: [u8; 32],
+    pub former: rtk_crypto::VerifyingKey,
+    pub successor: rtk_crypto::VerifyingKey,
+    pub generation: rtk_types::Generation,
+}
+
+impl Statement for SequencerHandover {
+    fn statement_class(&self) -> StatementClass {
+        classes::SEQUENCER_HANDOVER
+    }
+}
+
+impl SequencerHandover {
+    /// The most changes of server one proof can span.
+    pub const MAX: usize = 32;
+
+    pub fn source(space: SpaceId) -> Result<[u8; 32], ProtoError> {
+        tagged_digest("ratatoskr.projection-source", &space)
+    }
+}
+
 /// The source's answer and the opening retained by the destination members.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectionProof {
     pub answer: Signed<ProjectionEnd>,
     pub opening: [u8; 16],
+    /// From the sequencer named by the copy to the one that answers, oldest first. Empty where
+    /// they are the same.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub handovers: Vec<Signed<SequencerHandover>>,
 }
 
 impl ProjectionProof {
@@ -226,11 +248,67 @@ impl ProjectionProof {
 
     /// Both positive and negative replies bind the key and selection to one copy.
     pub fn check_binding(&self, header: &SignedHeader) -> Result<(), ProtoError> {
-        let end = self.answer.verify(&self.answer.statement.sequencer)?;
+        let selection = self.answer.statement.selection;
         ProjectionEnd::check_grant(
             &header.statement,
-            ProjectionEnd::grant(end.sequencer, end.selection, self.opening)?,
+            ProjectionEnd::grant(self.origin()?, selection, self.opening)?,
         )
+    }
+
+    /// The answer of the sequencer of `space`, which goes on from the key `first`. `handovers` are
+    /// all it has, also those from before that key.
+    pub fn following(
+        answer: Signed<ProjectionEnd>,
+        handovers: Vec<Signed<SequencerHandover>>,
+        opening: [u8; 16],
+        first: &rtk_crypto::VerifyingKey,
+        space: SpaceId,
+    ) -> Result<Self, ProtoError> {
+        let proof = Self {
+            answer,
+            opening,
+            handovers: handovers
+                .into_iter()
+                .skip_while(|step| step.statement.former != *first)
+                .collect(),
+        };
+        let source = SequencerHandover::source(space)?;
+        if proof.origin()? != *first
+            || proof
+                .handovers
+                .iter()
+                .any(|step| step.statement.source != source)
+        {
+            return Err(ProtoError::Invalid("another sequencer"));
+        }
+        Ok(proof)
+    }
+
+    /// The first key of the chain that ends with the signer of the answer. Whoever cannot know the
+    /// space can still see that every step is about the same one.
+    fn origin(&self) -> Result<rtk_crypto::VerifyingKey, ProtoError> {
+        let broken = || ProtoError::Invalid("sequencer handover");
+        let signer = self.answer.statement.sequencer;
+        self.answer.verify(&signer)?;
+        let Some(first) = self.handovers.first() else {
+            return Ok(signer);
+        };
+        if self.handovers.len() > SequencerHandover::MAX {
+            return Err(broken());
+        }
+        let source = first.statement.source;
+        let mut key = first.statement.former;
+        for step in &self.handovers {
+            let next = step.verify(&key)?;
+            if next.former != key || next.source != source {
+                return Err(broken());
+            }
+            key = next.successor;
+        }
+        if key != signer {
+            return Err(broken());
+        }
+        Ok(first.statement.former)
     }
 }
 

@@ -304,7 +304,15 @@ impl Custodian {
         }
         // The receiver's custody floor applies before opening the envelope, not just at
         // its first use. The caller's actual execution class is checked again at use.
-        if !restored {
+        if !restored && mode == rtk_secrets::custody::CarryMode::S2Bound {
+            rtk_secrets::custody::check_s2(
+                &policy,
+                &self.observed_capabilities(&policy),
+                recipient.agent,
+                rtk_types::EnforcementClass::X1,
+                custody,
+            )?;
+        } else if !restored {
             rtk_secrets::custody::check_recipient(
                 &self.observed_capabilities(&policy),
                 rtk_secrets::custody::RecipientPath {
@@ -404,13 +412,7 @@ impl Custodian {
             }
             None
         };
-        if crate::entropy::recognize(value.expose())
-            .is_some_and(|kinds| !kinds.contains(&policy.evidence.kind))
-        {
-            return Err(Error::policy(
-                "declared kind contradicts a recognizable key format",
-            ));
-        }
+        let recognized = crate::entropy::corroborates(value.expose(), policy.evidence.kind)?;
         if policy.budget.mode == rtk_secrets::budget::BudgetMode::Sequenced
             && facts.sequencer.is_none()
         {
@@ -777,6 +779,7 @@ impl Custodian {
                             if txn.twin(&policy.handle).is_some() {
                                 txn.remove_twin(policy.handle);
                             }
+                            old.recognized = recognized;
                             old.bundle = bundle.clone();
                             old.authority = payload.authority.clone();
                             old.envelope = Some(envelope.clone());
@@ -837,6 +840,7 @@ impl Custodian {
                         }
                         Some(_) => return Err(Error::new(Outcome::EpochStale, "older generation")),
                         None => HandleRecord {
+                            recognized,
                             display_name: display_name.clone(),
                             space: facts.space,
                             creator_root: facts.creator_root,

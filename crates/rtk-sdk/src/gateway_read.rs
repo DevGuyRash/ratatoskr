@@ -1,5 +1,5 @@
 //! §17.4 and D2: current authority, burn and author consent before a durable read
-//! disclosure. Read disclosures are local journaled E1 observations, never external E2/E3.
+//! disclosure. Read disclosures are journaled E1 observations, never external E2/E3.
 use crate::GATEWAY_READ;
 use crate::endpoint::Ctx;
 use crate::store::kind;
@@ -115,7 +115,7 @@ impl DelegatedEndpoint {
         recipients: GatewayRecipients,
     ) -> Result<PreparedGatewayRead> {
         self.endpoint
-            .run_changed(move |ctx| {
+            .change_disclosing(move |ctx| {
                 crate::withdrawal::require_named(ctx.tx, "reach.r1")?;
                 recipients.validate()?;
                 let body =
@@ -250,7 +250,7 @@ impl crate::Endpoint {
         request: RequestId,
         recipients: GatewayRecipients,
     ) -> Result<GatewayRead> {
-        self.run_changed(move |ctx| {
+        self.change_disclosing(move |ctx| {
             recipients.validate()?;
             let principal = ctx.principal()?;
             crate::links::require_level(ctx.tx, rtk_types::LinkLevel::L3)?;
@@ -282,7 +282,7 @@ impl crate::Endpoint {
             let rtk_proto::ApprovalScope::Resolved(sources) = &declaration.scope else {
                 return Err(Outcome::PolicyDenied.into());
             };
-            if sources.is_empty() || sources.len() > 64 {
+            if sources.is_empty() || sources.len() > rtk_links::machine::MAX_GATEWAY_SOURCES {
                 return Err(Outcome::Malformed.into());
             }
             let mut bodies = Vec::new();
@@ -300,16 +300,18 @@ impl crate::Endpoint {
             let body = Zeroizing::new(
                 serde_json::to_vec(&bodies).map_err(|_| SdkError::from(Outcome::Malformed))?,
             );
-            let id = LedgerId::from_bytes(ctx.random());
-            let effect_key = rtk_crypto::EffectKey::generate(&mut *ctx.rng);
+            let step = crate::derivation::DisclosureStep::begin(ctx)?;
+            let id = step.ledger_id;
+            let (request_id, attempt_id) =
+                rtk_proto::AttemptEvent::disclosure_ids(declaration.space, ctx.inner.device, id)?;
             let attempt = rtk_proto::AttemptRecord {
-                attempt_id: rtk_types::AttemptId::from_bytes(ctx.random()),
-                effect_id: rtk_types::EffectId::from_bytes(ctx.random()),
-                request_id: request,
+                attempt_id,
+                effect_id: rtk_crypto::effect_id(&declaration.space, &request, id.as_bytes()),
+                request_id,
                 claim_generation: rtk_types::Generation(0),
                 effect_class: rtk_types::EffectClass::E1,
                 executor: ctx.inner.device,
-                time: ctx.now,
+                time: step.time,
                 disclosure_ref: Some(id),
                 args_commitment: rtk_proto::ArgsCommitment([0; 32]),
             };
@@ -318,7 +320,7 @@ impl crate::Endpoint {
                 &body,
                 id,
                 attempt,
-                &effect_key,
+                &step.key,
                 ctx.inner.keys().signing(),
             )
             .map_err(|e| SdkError::from(e.outcome()))?;
@@ -337,27 +339,16 @@ impl crate::Endpoint {
                     possible: true,
                 },
             )?;
-            // The locally signed event and monotonically numbered local journal are committed
-            // in this transaction. Replay makes the pre-response exposure conservatively possible.
-            let position: u64 = ctx
-                .tx
-                .get(kind::SINGLETON, b"gateway-read-position")?
-                .unwrap_or(0);
-            let position = position.checked_add(1).ok_or(Outcome::Overloaded)?;
-            ctx.tx
-                .put(kind::SINGLETON, b"gateway-read-position", &position)?;
-            ctx.tx
-                .put("gateway-read-events", &position.to_be_bytes(), &event)?;
             crate::label_state::record_event(
                 ctx,
                 declaration.space,
-                &rtk_proto::EvidenceEvent::Attempt(Box::new(event)),
+                &rtk_proto::EvidenceEvent::Attempt(Box::new(event.clone())),
             )?;
             let (ledger, _) = crate::label_state::ledger(ctx.tx, declaration.space)?;
-            let read =
-                GatewayRead::authorized(&declaration, &ledger, id, body, &effect_key, ctx.now)
-                    .map_err(|e| SdkError::from(e.outcome()))?;
+            let read = GatewayRead::authorized(&declaration, &ledger, id, body, &step.key, ctx.now)
+                .map_err(|e| SdkError::from(e.outcome()))?;
             rtk_env::failpoint!("gateway.before_plaintext")?;
+            step.finish(ctx, &event)?;
             Ok(Ok(read))
         })
         .await?
@@ -490,17 +481,22 @@ fn record(
     expiry: Option<Timestamp>,
     recipients: GatewayRecipients,
 ) -> Result<GatewayDisclosure> {
+    let step = crate::derivation::DisclosureStep::begin(ctx)?;
+    let ledger_id = step.ledger_id;
+    let (request, attempt_id) =
+        rtk_proto::AttemptEvent::disclosure_ids(space, ctx.inner.device, ledger_id)?;
     let intent = Signed::sign(
         DisclosureIntent {
-            ledger_id: LedgerId::from_bytes(ctx.random()),
-            attempt_id: rtk_types::AttemptId::from_bytes(ctx.random()),
+            webhook: None,
+            ledger_id,
+            attempt_id,
             space,
             object,
             path: DisclosurePath::GatewayRead,
             recipient_class: RecipientClass::Gateway,
             host_operated: !recipients.gateway.independent(),
             actor: ctx.inner.device,
-            time: ctx.now,
+            time: step.time,
             expiry,
         },
         ctx.inner.keys().signing(),
@@ -516,15 +512,14 @@ fn record(
         possible: true,
     };
     persist(ctx, disclosure.clone())?;
-    let request = ctx
+    let delegate_request = ctx
         .delegate
         .as_ref()
         .ok_or(Outcome::PolicyDenied)?
         .request();
-    let effect_key = rtk_crypto::EffectKey::generate(ctx.rng);
     let effect = rtk_crypto::effect_id(
         &space,
-        &request,
+        &delegate_request,
         disclosure.intent.statement.ledger_id.as_bytes(),
     );
     let attempt = Signed::sign(
@@ -535,10 +530,10 @@ fn record(
             claim_generation: rtk_types::Generation(0),
             effect_class: rtk_types::EffectClass::E1,
             executor: ctx.inner.device,
-            time: ctx.now,
+            time: step.time,
             disclosure_ref: Some(disclosure.intent.statement.ledger_id),
             args_commitment: rtk_proto::ArgsCommitment(rtk_crypto::args_commitment(
-                &effect_key,
+                &step.key,
                 GATEWAY_READ,
                 &disclosure.intent.statement.object,
                 &disclosure.recipients,
@@ -547,15 +542,14 @@ fn record(
         },
         ctx.inner.keys().signing(),
     )?;
+    let event =
+        rtk_proto::AttemptEvent::new(attempt, Some(disclosure.intent.clone()), Default::default())?;
     crate::label_state::record_event(
         ctx,
         space,
-        &rtk_proto::EvidenceEvent::Attempt(Box::new(rtk_proto::AttemptEvent::new(
-            attempt,
-            Some(disclosure.intent.clone()),
-            Default::default(),
-        )?)),
+        &rtk_proto::EvidenceEvent::Attempt(Box::new(event.clone())),
     )?;
+    step.finish(ctx, &event)?;
     Ok(disclosure)
 }
 /// What [`crate::delegate::require`] asks besides the delegate, for a read that this endpoint

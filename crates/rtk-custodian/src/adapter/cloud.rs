@@ -175,6 +175,19 @@ impl Custodian {
     ) -> Result<Phase> {
         let now = self.now();
         let bundle = PolicyBundle::decode(&plan.child.policy)?;
+        self.inner.designations.require_signed(&bundle.policy)?;
+        // The issuer must return the requested scope or omit it. Do not ask
+        // for a credential whose signed child policy lacks the required floor.
+        let destination = rtk_net::Destination::parse(&plan.audience)?;
+        if self.inner.designations.unsigned_minting_scope(
+            destination.origin(),
+            &plan.scope,
+            &bundle.policy.evidence,
+        ) {
+            return Err(Error::policy(
+                "minting scope outside the signed child policy",
+            ));
+        }
         if bundle.policy.creator != record.bundle.policy.creator
             || bundle.policy.recipients != record.bundle.policy.recipients
             || bundle.policy.handle == record.bundle.policy.handle
@@ -315,6 +328,10 @@ impl Custodian {
                     issuer_expires: Some(expires),
                     confirmed_revoked: false,
                 }];
+                txn.put_issuer_scope(
+                    crate::ingest::version_id(handle, bundle.policy.generation),
+                    crate::state::IssuerScope::new(destination.origin(), &plan.scope, None),
+                );
                 let state = txn.issuance_mut();
                 if aborted {
                     state

@@ -16,6 +16,34 @@ use std::{
 
 pub const WAIT: Duration = Duration::from_secs(60);
 
+pub async fn wait_for_audit(state: &std::path::Path, space: rtk_types::SpaceId) {
+    let scope = rtk_codec::to_vec(&rtk_proto::Scope::Space(space)).unwrap();
+    until("signed audit prefix", async || {
+        let db = rusqlite::Connection::open_with_flags(
+            state.join("audit.db"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM audit_records WHERE scope=?1)",
+            [&scope],
+            |r| r.get::<_, bool>(0),
+        )
+        .unwrap()
+    })
+    .await;
+}
+
+pub async fn until(what: &str, mut check: impl AsyncFnMut() -> bool) {
+    tokio::time::timeout(Duration::from_secs(120), async {
+        while !check().await {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{what}"));
+}
+
 /// W5 and W7 require durable acknowledgments. The default disposable cluster
 /// tests process crashes with disk flushes disabled.
 /// The node must be stopped and already configured for TLS.
@@ -37,10 +65,41 @@ pub async fn start_durable_node(cluster: &mut rtk_testkit::PgCluster, name: &str
     }
 }
 
+pub fn local_https(ca: Vec<u8>, origin: &str) -> rtk_net::Network {
+    use rtk_net::{Destination, InternalDestination, Network, NetworkPolicy, Protocol};
+    use std::sync::Arc;
+    let destination = Destination::parse(origin).unwrap();
+    let mut policy = NetworkPolicy::default();
+    policy.allowed_origins.insert(destination.origin().clone());
+    policy
+        .allowed_ports
+        .insert((Protocol::Https, destination.port()));
+    policy.internal_destinations.push(InternalDestination {
+        origin: destination.origin().clone(),
+        addresses: [std::net::Ipv4Addr::LOCALHOST.into()].into(),
+    });
+    let tls = rtk_net::tls::ClientTls::new(
+        rtk_net::tls::TrustRoots::Private(vec![ca.into()]),
+        None,
+        None,
+        Arc::new(rtk_env::SystemClock),
+    )
+    .unwrap();
+    Network::new(policy, Arc::new(rtk_net::SystemDns::new().unwrap()), tls)
+}
+
 pub async fn binary(package: &'static str, name: &'static str) -> PathBuf {
     tokio::task::spawn_blocking(move || rtk_testkit::bin_path(package, name))
         .await
         .unwrap()
+}
+
+pub(super) async fn timed_binary(name: &'static str) -> PathBuf {
+    tokio::task::spawn_blocking(move || {
+        rtk_testkit::bin_path_with_features(name, name, &["test-clock"])
+    })
+    .await
+    .unwrap()
 }
 
 pub struct Process {
@@ -101,12 +160,28 @@ impl Process {
         failpoints: Option<&str>,
         restore: bool,
     ) -> (Self, std::net::SocketAddr, String) {
-        let executable = binary("rtk-broker", "rtk-broker").await;
+        Self::broker_at(config, captures, failpoints, restore, 0).await
+    }
+    pub async fn broker_at(
+        config: &Path,
+        captures: &Path,
+        failpoints: Option<&str>,
+        restore: bool,
+        elapsed_ms: u64,
+    ) -> (Self, std::net::SocketAddr, String) {
+        let executable = if elapsed_ms == 0 {
+            binary("rtk-broker", "rtk-broker").await
+        } else {
+            timed_binary("rtk-broker").await
+        };
         let mut command = rtk_testkit::crash_command(executable);
         if restore {
             command.arg("--restore");
         }
-        command.arg(config).env_clear();
+        command
+            .arg(config)
+            .env_clear()
+            .env("RTK_TEST_ELAPSED_MS", elapsed_ms.to_string());
         if let Some(spec) = failpoints {
             command.env("RTK_FAILPOINTS", spec);
         }
@@ -152,6 +227,7 @@ pub struct Daemon {
     pub client: rtk_api::LocalClient,
     pub authorization: zeroize::Zeroizing<String>,
     executable: PathBuf,
+    elapsed_ms: u64,
     failpoints: Option<String>,
     partner_cli: Option<PathBuf>,
 }
@@ -164,13 +240,14 @@ impl Daemon {
         let state = tempfile::tempdir().unwrap();
         let executable = binary("rtkd", "rtkd").await;
         let (process, client, authorization) =
-            Self::launch(state.path(), &executable, None, true, false, true).await;
+            Self::launch(state.path(), &executable, None, true, 0, false, true).await;
         Self {
             state,
             process: Some(process),
             client,
             authorization,
             executable,
+            elapsed_ms: 0,
             failpoints: None,
             partner_cli: None,
         }
@@ -221,6 +298,7 @@ impl Daemon {
             &executable,
             failpoints.as_deref(),
             false,
+            0,
             false,
             expect_custodian,
         )
@@ -231,17 +309,18 @@ impl Daemon {
             client,
             authorization,
             executable,
+            elapsed_ms: 0,
             failpoints,
             partner_cli: None,
         }
     }
-    async fn launch(
+    fn spawn_daemon(
         state: &Path,
         executable: &Path,
         failpoints: Option<&str>,
         person: bool,
+        elapsed_ms: u64,
         partner_test: bool,
-        expect_custodian: bool,
     ) -> (Process, rtk_api::LocalClient, zeroize::Zeroizing<String>) {
         let mut seed = zeroize::Zeroizing::new([0; 32]);
         rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut *seed);
@@ -256,7 +335,8 @@ impl Daemon {
             // As an installed one: a command that names its agent finds the daemon by its state.
             .arg("--share-token")
             .args(person.then_some("--person"))
-            .env_clear();
+            .env_clear()
+            .env("RTK_TEST_ELAPSED_MS", elapsed_ms.to_string());
         if let Some(spec) = failpoints {
             command.env("RTK_FAILPOINTS", spec);
         }
@@ -274,6 +354,41 @@ impl Daemon {
         let mut client =
             rtk_api::LocalClient::new(state.join("api/rtkd.sock"), nix::unistd::geteuid().as_raw());
         client.set_token(token.authorization_header());
+        (process, client, authorization)
+    }
+    /// PRD §18.4. A status request can start background work itself.
+    /// Leave the daemon entirely alone until an outside observer sees it act.
+    pub fn restart_without_requests(&mut self) {
+        drop(self.process.take());
+        let (process, client, authorization) = Self::spawn_daemon(
+            self.state.path(),
+            &self.executable,
+            self.failpoints.as_deref(),
+            false,
+            self.elapsed_ms,
+            self.partner_cli.is_some(),
+        );
+        self.process = Some(process);
+        self.client = client;
+        self.authorization = authorization;
+    }
+    async fn launch(
+        state: &Path,
+        executable: &Path,
+        failpoints: Option<&str>,
+        person: bool,
+        elapsed_ms: u64,
+        partner_test: bool,
+        expect_custodian: bool,
+    ) -> (Process, rtk_api::LocalClient, zeroize::Zeroizing<String>) {
+        let (mut process, client, authorization) = Self::spawn_daemon(
+            state,
+            executable,
+            failpoints,
+            person,
+            elapsed_ms,
+            partner_test,
+        );
         tokio::time::timeout(Duration::from_secs(180), async {
             loop {
                 if let Some(status) = process.child.try_wait().unwrap() {
@@ -314,6 +429,16 @@ impl Daemon {
         .expect("daemon readiness");
         (process, client, authorization)
     }
+    pub fn now(&self) -> rtk_types::Timestamp {
+        rtk_env::Clock::now(&rtk_env::SystemClock)
+            .saturating_add(rtk_types::DurationMs::from_millis(self.elapsed_ms))
+    }
+    pub async fn restart_at(&mut self, elapsed_ms: u64) {
+        assert!(elapsed_ms >= self.elapsed_ms);
+        self.elapsed_ms = elapsed_ms;
+        self.executable = timed_binary("rtkd").await;
+        self.restart().await;
+    }
     /// Only the two-server journey uses these test builds, from the next restart on.
     pub async fn enable_partner_test(&mut self) {
         let (daemon, cli) = tokio::task::spawn_blocking(|| {
@@ -343,6 +468,7 @@ impl Daemon {
             &self.executable,
             failpoints,
             false,
+            self.elapsed_ms,
             self.partner_cli.is_some(),
             expect_custodian,
         )
@@ -460,10 +586,13 @@ impl Daemon {
         (status, bytes)
     }
 }
-pub fn completed<T: std::fmt::Debug>(response: Response<T>) -> T {
+#[track_caller]
+pub fn completed<T>(response: Response<T>) -> T {
     match response.reply {
         Reply::Completed { result } => result,
-        reply => panic!("required completed operation, got {reply:?}"),
+        Reply::Reported { outcome, .. } => {
+            panic!("expected {} to complete, got {outcome}", response.operation)
+        }
     }
 }
 pub fn write_json(path: &Path, value: &impl serde::Serialize) {

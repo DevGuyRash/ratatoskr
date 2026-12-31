@@ -152,6 +152,9 @@ pub(crate) struct Disclosure {
     /// Where the reveal's use-ledger record was sequenced in the space.
     #[serde(default)]
     pub revealed_at: Option<rtk_types::Seq>,
+    /// Verified current grant signers, saved with the pending ledger across a crash.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reveal_signers: Vec<rtk_proto::ControllerKeyId>,
 }
 
 /// A custodian and the key it signs its statements with, from KT.

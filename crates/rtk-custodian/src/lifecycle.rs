@@ -156,6 +156,8 @@ impl Custodian {
         handle: SecretHandleId,
         generation: Generation,
     ) -> Result<()> {
+        #[cfg(feature = "remote-custodian")]
+        self.cancel_entries(handle, |g| g == generation).await;
         self.transact(|txn, _| {
             if txn
                 .pending(&handle)
@@ -171,6 +173,8 @@ impl Custodian {
     /// Retire every envelope through `generation`, including an import still awaiting
     /// installation. Expiry, replacement and departure leave later generations open.
     pub async fn retire(&self, handle: SecretHandleId, generation: Generation) -> Result<()> {
+        #[cfg(feature = "remote-custodian")]
+        self.cancel_entries(handle, |g| g <= generation).await;
         let now = self.now();
         self.transact(|txn, durable| {
             if txn
@@ -200,12 +204,18 @@ impl Custodian {
             .platform_sessions
             .retire(handle, generation)
             .await?;
+        #[cfg(feature = "adapter-platform-matrix")]
+        self.retire_matrix(handle, generation).await?;
         Ok(())
     }
 
     async fn lifecycle(&self, handle: SecretHandleId, event: LedgerEvent) -> Result<()> {
         let now = self.now();
         let keys = &self.inner.keys;
+        #[cfg(feature = "remote-custodian")]
+        let reserved = self.cancel_entries(handle, |_| true).await;
+        #[cfg(not(feature = "remote-custodian"))]
+        let reserved = false;
         self.transact(|txn, durable| {
             if txn.deferred(&handle).is_some() {
                 txn.remove_deferred(handle);
@@ -221,7 +231,7 @@ impl Custodian {
                 if txn.registry().slot_terminated(handle) {
                     return Ok(());
                 }
-                if staged {
+                if staged || reserved {
                     // A device-to-device import need not have a local registration.
                     txn.registry_mut().retire_slot(handle);
                 } else {
@@ -258,6 +268,8 @@ impl Custodian {
             .platform_sessions
             .retire(handle, Generation(u64::MAX))
             .await?;
+        #[cfg(feature = "adapter-platform-matrix")]
+        self.retire_matrix(handle, Generation(u64::MAX)).await?;
         Ok(())
     }
 
@@ -364,7 +376,9 @@ impl Custodian {
             }).collect();
             let recovery = state.registry.recovery(record.bundle.policy.handle, self.now());
             let mut observed_policy = record.bundle.policy.clone();
-            observed_policy.evidence = self.observed_capabilities(&record.bundle.policy);
+            observed_policy.evidence = self.held_capabilities(state, record);
+            // Only the custodian's own observation corroborates a creator's declaration.
+            observed_policy.evidence.recognized_kind = record.recognized.then_some(observed_policy.evidence.kind);
             let mut panel = handle_panel(
                 record.display_name.clone(),
                 &observed_policy,
@@ -393,6 +407,9 @@ impl Custodian {
                 },
             );
             let mut labels = panel.handle.labels().to_vec();
+            if observed_policy.evidence.issuer_scope_mints {
+                labels.push("issuer scope requires SC-1 and bound use".to_owned());
+            }
             for u in &record.bundle.policy.uses {
                 if let UseForm::Bound { adapter, .. } = &u.form
                     && let Some(a) = self.inner.adapters.get(adapter)

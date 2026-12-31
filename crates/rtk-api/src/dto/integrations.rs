@@ -9,6 +9,13 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct LinkCreateRequest {
+    /// As the receiving member, prepare a signed drop offer for this creator instead of publishing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Via<PrincipalId>>")]
+    pub receive_for: Option<PrincipalId>,
+    /// As creator, name the receiver by its signed offer returned from receive_for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drop_offer: Option<String>,
     /// Caller-private passphrase handoff for L2: the inner factor of the box, never a URL query
     /// or a JSON value. It never leaves the caller's staging namespace and this endpoint.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -24,12 +31,16 @@ pub struct LinkCreateRequest {
     pub level: LinkLevel,
     #[schemars(with = "Via<rtk_policy::LinkVerb>")]
     pub verb: rtk_policy::LinkVerb,
-    #[schemars(with = "Via<rtk_policy::RetrievalMode>")]
-    pub mode: rtk_policy::RetrievalMode,
+    /// Defaults to once for tickets and L3 views, repeatable otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Via<rtk_policy::RetrievalMode>>")]
+    pub mode: Option<rtk_policy::RetrievalMode>,
     #[schemars(with = "Vec<Via<MessageRef>>")]
     pub messages: Vec<MessageRef>,
-    #[schemars(with = "Via<Timestamp>")]
-    pub expiry: Timestamp,
+    /// Omission selects the deployment lifetime for this level or ticket.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Via<Timestamp>>")]
+    pub expiry: Option<Timestamp>,
     #[schemars(with = "Vec<Via<rtk_policy::Right>>")]
     pub rights: Vec<rtk_policy::Right>,
     #[schemars(with = "Option<Via<PrincipalId>>")]
@@ -140,6 +151,15 @@ pub struct LinkRequest {
     pub link: LinkId,
 }
 
+/// A fixed snapshot. Report how many messages were withheld without identifying them.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct LinkSnapshotView {
+    pub items: Vec<super::MessageView>,
+    pub next_cursor: Option<String>,
+    #[serde(default)]
+    pub skipped: usize,
+}
+
 /// Open by public ID with an existing local grant reference, never a credential in a URL.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -182,6 +202,15 @@ pub struct LinkPostRequest {
 /// Public link metadata. Key fragments and bearer credentials never enter this serializable type.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct LinkView {
+    /// A prepared receiver has a signed offer and no URL. Give this to the named creator.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drop_offer: Option<String>,
+    /// Who can open this link and where protection ends (§13.4–8).
+    #[serde(default)]
+    pub sharing_notice: String,
+    /// Messages omitted because their authors restricted derivatives.
+    #[serde(default)]
+    pub skipped: usize,
     /// The creator's private handoff of the shareable URL with its key fragment, available
     /// only in the caller's own staging namespace and only in the reply to the creation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -315,6 +344,7 @@ pub enum SecretInputSource {
     Stdin,
     Terminal,
     File,
+    Custodian,
 }
 
 impl SecretInputSource {
@@ -421,6 +451,16 @@ pub enum SecretPutResult {
     Handoff(SecretIngestPlan),
     /// A generated secret, sealed in custody and published to its space.
     Created(SecretCreated),
+    /// Waiting for local entry at the remote custodian. No value has been received.
+    Remote {
+        #[schemars(with = "Via<RequestId>")]
+        entry: RequestId,
+        #[schemars(with = "Via<ProposalId>")]
+        proposal: ProposalId,
+        #[schemars(with = "Via<Timestamp>")]
+        expires: Timestamp,
+        next: String,
+    },
 }
 
 /// A secret the custodian generated at `secret.put`: only its handle and public part leave
@@ -620,8 +660,11 @@ pub struct WebhookRegisterRequest {
     pub selector: Option<String>,
     #[schemars(with = "Option<Via<Timestamp>>")]
     pub expiry: Option<Timestamp>,
+    #[serde(default)]
     pub scope: ExternalEffectScope,
+    #[serde(default)]
     pub stance: WebhookStance,
+    #[serde(default)]
     pub signing: WebhookSigning,
     /// Who runs an egress webhook's sink. The space's approvers, its label and its inventory go by
     /// this. A sink that names neither its operator nor its infrastructure counts as the host's.
@@ -723,6 +766,9 @@ pub struct WebhookView {
     /// Earlier attempts that may also have reached the sink, from this receipt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_ping_possible_duplicates: Option<u64>,
+    /// Possible extra deliveries by webhook-id in recent successful egress history.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub possible_duplicates: std::collections::BTreeMap<String, u64>,
     /// The ping registrant's latest broker-signed sink acceptance (§9.2).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_ping_delivery: Option<Rce<rtk_proto::Signed<rtk_proto::Receipt>>>,
@@ -1363,18 +1409,20 @@ pub enum WebhookKind {
     Egress,
     Ingest,
 }
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Default, Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum ExternalEffectScope {
     Notify,
     Page,
     Deploy,
     Billing,
+    #[default]
     Unknown,
 }
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Default, Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum WebhookSigning {
+    #[default]
     Ed25519,
     CompatHmac,
 }
@@ -1398,9 +1446,10 @@ pub enum DigestCadence {
     Hourly,
     Daily,
 }
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Default, Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "class", rename_all = "kebab-case")]
 pub enum WebhookStance {
+    #[default]
     E3AtMostOnce,
     DuplicateTolerant,
     E2 {

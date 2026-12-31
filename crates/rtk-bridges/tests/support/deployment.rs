@@ -12,13 +12,14 @@ use rtk_testkit::TestCa;
 use rtk_types::KeyCustody;
 use std::sync::Arc;
 
-pub struct Deployment {
+pub struct Deployment<P = SqlitePrimaryStore, J = SqliteJournalStore> {
     pub pki: sdk::Pki,
-    pub broker: rtk_broker::Broker<SqlitePrimaryStore, SqliteJournalStore>,
+    pub broker: rtk_broker::Broker<P, J>,
     pub ca: TestCa,
     pub port: u16,
     /// The one address inside this host the broker may send a webhook to.
     pub hook_port: u16,
+    seed: [u8; 32],
     pub dir: tempfile::TempDir,
     /// The spaces the members' clients hear nothing new of for now ([`Holding`]).
     pub held: tokio::sync::watch::Sender<Held>,
@@ -138,34 +139,65 @@ fn broker_signer(seed: &[u8; 32]) -> SigningKey {
     .unwrap();
     SigningKey::generate(&mut SeededRng::from_seed(*signing_seed), KeyClass::Broker)
 }
-const SEED: [u8; 32] = [61; 32];
+pub const SEED: [u8; 32] = [61; 32];
 impl Deployment {
     pub async fn start() -> Self {
         Self::start_on(Arc::new(rtk_env::SystemClock)).await
     }
     /// As [`Self::start`], with every endpoint, the broker and the test PKI reading `clock`.
     pub async fn start_on(clock: Arc<dyn rtk_env::Clock>) -> Self {
+        Self::with_key(clock, SEED).await
+    }
+
+    /// As [`Self::start_on`], with the broker's keys made from `seed`.
+    pub async fn with_key(clock: Arc<dyn rtk_env::Clock>, seed: [u8; 32]) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        Self::with_stores(
+            clock,
+            seed,
+            SqlitePrimaryStore::open(dir.path().join("primary.db")).unwrap(),
+            SqliteJournalStore::open(dir.path().join("authority.db")).unwrap(),
+            SqliteJournalStore::open(dir.path().join("evidence.db")).unwrap(),
+            dir,
+        )
+        .await
+    }
+}
+
+impl<P, J> Deployment<P, J>
+where
+    P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Clone + 'static,
+    J: rtk_store::JournalStore + Clone + 'static,
+{
+    pub async fn with_stores(
+        clock: Arc<dyn rtk_env::Clock>,
+        seed: [u8; 32],
+        primary: P,
+        authority: J,
+        evidence: J,
+        dir: tempfile::TempDir,
+    ) -> Self {
         let mut pki = sdk::Pki::new(clock);
-        let seed = SEED;
         let keys = BrokerKeys::from_seed(&seed, "bridges-test").unwrap();
         // The members pin exactly the broker that serves them.
         pki.broker = broker_signer(&seed);
         assert_eq!(pki.broker.verifying_key(), keys.verifying_key());
-        let dir = tempfile::tempdir().unwrap();
         let ca = TestCa::new();
         let hook_port = rtk_testkit::free_port();
         let broker = Self::launch(
             &pki,
-            keys,
             dir.path(),
-            &dir.path().join("primary.db"),
+            (primary, authority, evidence),
+            keys,
             &ca,
             hook_port,
+            0,
         )
         .await;
         let port = broker.local_addr().port();
         Self {
             pki,
+            seed,
             broker,
             ca,
             port,
@@ -176,22 +208,24 @@ impl Deployment {
     }
     async fn launch(
         pki: &sdk::Pki,
-        keys: BrokerKeys,
         dir: &std::path::Path,
-        primary: &std::path::Path,
+        (primary, authority, evidence): (P, J, J),
+        keys: BrokerKeys,
         ca: &TestCa,
         hook_port: u16,
-    ) -> rtk_broker::Broker<SqlitePrimaryStore, SqliteJournalStore> {
+        port: u16,
+    ) -> rtk_broker::Broker<P, J> {
+        assert_eq!(pki.broker.verifying_key(), keys.verifying_key());
         let leases = Leases::single(keys.broker_id());
         BrokerBuilder::new(
-            SqlitePrimaryStore::open(primary).unwrap(),
-            SqliteJournalStore::open(dir.join("authority.db")).unwrap(),
-            SqliteJournalStore::open(dir.join("evidence.db")).unwrap(),
+            primary,
+            authority,
+            evidence,
             keys,
             leases,
             pki.clock.clone(),
             Arc::new(ca.issue_localhost().server_config()),
-            "127.0.0.1:0".parse().unwrap(),
+            format!("127.0.0.1:{port}").parse().unwrap(),
             rtk_broker::operator_statement(&rtk_broker::config::OperatorConfig {
                 independence: Default::default(),
                 gateway_configs: Vec::new(),
@@ -229,22 +263,6 @@ impl Deployment {
         .start()
         .await
         .unwrap()
-    }
-
-    /// Restart on the earlier primary with the original journals (§19).
-    pub async fn restart_on(&mut self, primary: &std::path::Path) {
-        self.broker.shutdown().await;
-        self.broker = Self::launch(
-            &self.pki,
-            BrokerKeys::from_seed(&SEED, "bridges-test").unwrap(),
-            self.dir.path(),
-            primary,
-            &self.ca,
-            self.hook_port,
-        )
-        .await;
-        self.port = self.broker.local_addr().port();
-        assert_eq!(self.broker.serving_mode(), rtk_broker::ServingMode::Serving);
     }
 
     /// Enroll a member and publish its identity in the broker's key-transparency log.
@@ -303,6 +321,39 @@ impl Deployment {
 }
 
 impl Deployment {
+    /// Reopen the same stores at the address the clients already know.
+    pub async fn restart(&mut self) {
+        self.reopen(&self.dir.path().join("primary.db"), self.port)
+            .await;
+    }
+
+    /// Restart on the earlier primary with the original journals (§19).
+    pub async fn restart_on(&mut self, primary: &std::path::Path) {
+        self.reopen(primary, 0).await;
+    }
+
+    async fn reopen(&mut self, primary: &std::path::Path, port: u16) {
+        self.broker.shutdown().await;
+        self.broker = Self::launch(
+            &self.pki,
+            self.dir.path(),
+            (
+                SqlitePrimaryStore::open(primary).unwrap(),
+                SqliteJournalStore::open(self.dir.path().join("authority.db")).unwrap(),
+                SqliteJournalStore::open(self.dir.path().join("evidence.db")).unwrap(),
+            ),
+            BrokerKeys::from_seed(&self.seed, "bridges-test").unwrap(),
+            &self.ca,
+            self.hook_port,
+            port,
+        )
+        .await;
+        self.port = self.broker.local_addr().port();
+        assert_eq!(self.broker.serving_mode(), rtk_broker::ServingMode::Serving);
+    }
+}
+
+impl<P, J> Deployment<P, J> {
     /// Admit `joiner` into `space` created by `owner`, over the broker's native membership
     /// commit path.
     pub async fn join(
@@ -354,7 +405,7 @@ impl Deployment {
     }
 }
 
-impl Deployment {
+impl<P, J> Deployment<P, J> {
     /// A team space of `owner` with `members`, each of whom took note of everybody in it: content is
     /// sent only to a membership its sender knows.
     pub async fn team(

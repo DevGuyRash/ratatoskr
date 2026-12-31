@@ -9,6 +9,8 @@ mod enrollment;
 mod platform;
 #[path = "../../rtk-sdk/tests/common/mod.rs"]
 mod sdk;
+#[path = "support/shown.rs"]
+mod shown;
 #[path = "support/world.rs"]
 mod world;
 use rtk_bridges::{
@@ -181,7 +183,7 @@ async fn rounds_take_an_attachment_from_invitation_to_mirroring_and_isolate_faul
 async fn a_bridge_says_once_why_it_does_not_answer_an_invitation() {
     let _serial = SERIAL.lock().await;
     let s = Scenario::invited(Arc::new(rtk_env::SystemClock)).await;
-    let shown = world::Shown::default();
+    let shown = shown::Shown::default();
     let _guard = tracing::subscriber::set_default(shown.clone());
     let lines = || shown.0.load(Ordering::SeqCst);
     for (invitation, said) in [(vec![1], 1), (vec![2], 2)] {
@@ -229,7 +231,7 @@ async fn an_answer_that_cannot_be_read_is_told_once() {
         recipient: None,
     };
     let _: rtk_broker::wire::Accepted = s.m.request(&submit, sdk::WAIT).await.unwrap();
-    let shown = world::Shown::default();
+    let shown = shown::Shown::default();
     let _guard = tracing::subscriber::set_default(shown.clone());
     for _ in 0..3 {
         assert!(!drive(&s, &s.attacher).await.unwrap());
@@ -1151,4 +1153,51 @@ async fn activity_before_the_attacher_resumes_counts_as_joining() {
     assert!(!attach::never_came(alice, &s.attacher).await.unwrap());
     clock.advance(rtk_types::DurationMs::from_hours(25));
     assert!(!attach::never_came(alice, &s.attacher).await.unwrap());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_burn_after_the_bridge_left_only_withdraws_the_matching_post() {
+    let _serial = SERIAL.lock().await;
+    let s = Scenario::new().await;
+    s.adopted().await;
+    let service = Service {
+        bridge: s.bridge.clone(),
+        source: Connection(Default::default()),
+        files: NoFiles,
+        spaces: vec![s.space],
+        pair_template: s.world.pki.template(rtk_policy::SpaceTemplate::Team),
+    };
+    s.opts_in(&s.alice, &s.a).await;
+    let target = s.says(&s.alice, &s.a, "to be withdrawn").await;
+    s.says(&s.alice, &s.a, "leave in place").await;
+    service.round().await;
+    assert_eq!(s.texts(), ["to be withdrawn", "leave in place"]);
+    s.says(&s.alice, &s.a, "queued but never posted").await;
+    attach::detach(&s.alice.endpoint, &s.a, &s.attacher)
+        .await
+        .unwrap();
+    let ended = s
+        .alice
+        .endpoint
+        .announce_detached(s.space, s.id)
+        .await
+        .unwrap();
+    s.a.wait_accepted(ended, sdk::WAIT).await.unwrap();
+    sdk::eventually(&s.alice.endpoint, || async {
+        service.round().await;
+        let info = s.alice.endpoint.space_info(s.space).await.unwrap();
+        !info.members.contains(&s.member.principal)
+    })
+    .await;
+    assert_eq!(s.fake.count(), 2);
+    s.a.burn(s.alice.endpoint.request_burn(target).await.unwrap())
+        .await
+        .unwrap();
+    let round = service.round().await;
+    service.round().await;
+    let seen = s.fake.seen.lock().unwrap();
+    assert_eq!(seen.len(), 3, "{round:?}");
+    assert_eq!(seen[2].path, "/api/chat.delete");
+    let body: serde_json::Value = serde_json::from_slice(&seen[2].body).unwrap();
+    assert_eq!(body["ts"], "post-1");
 }

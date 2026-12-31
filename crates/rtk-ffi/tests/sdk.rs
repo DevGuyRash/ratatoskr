@@ -575,6 +575,7 @@ fn fresh_device_enrolls_through_handles_and_reopens_its_real_sqlite_store() {
         certificate_signer: proof.device_key,
         credential: Signed::sign(
             PrincipalCredential {
+                external_roles: Vec::new(),
                 enrollment_passkey: None,
                 reissued: false,
                 home_nonce: None,

@@ -1,0 +1,3517 @@
+//! A replacement takes over a direct conversation at its intact tip (PRD §18.4, §19, C3).
+//! Serialize the journeys because failure injection is process-wide.
+#![cfg(unix)]
+#[path = "../../rtk-broker/tests/common/mod.rs"]
+mod common;
+#[path = "../../rtk-broker/tests/support/live_links.rs"]
+mod live_links;
+#[path = "../../rtk-sdk/tests/common/mod.rs"]
+mod sdk;
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use common::{Backend, Env, Start, Stores};
+use rtk_broker::succession::{Appointment, Proposal, propose};
+use rtk_broker::{Broker, BrokerBuilder, BrokerKeys, Leases};
+use rtk_crypto::{KeyStore, SigningKey};
+use rtk_env::failpoints::{self, Action};
+use rtk_proto::{CeremonyChannel, CeremonyDecision, Scope};
+use rtk_sdk::{BrokerClient, SdkError, SpaceKind};
+use rtk_store::{
+    JournalApplier, JournalKind, JournalStore, PrimaryStore, SequencerLease, SqliteJournalStore,
+    SqlitePrimaryStore,
+};
+use rtk_types::{Generation, HasOutcome, Outcome, Seq, SpaceId};
+
+struct Seat {
+    member: sdk::Member,
+    client: BrokerClient,
+}
+/// `owner` admits `newcomer`, as the shipped daemons do it.
+async fn joins(owner: &Seat, newcomer: &Seat, space: SpaceId) {
+    let (a, b) = (&owner.member.endpoint, &newcomer.member.endpoint);
+    let invitation = a.invite(space, newcomer.member.principal).await.unwrap();
+    let offer = match b.consider_invitation(invitation).await.unwrap() {
+        rtk_sdk::JoinDecision::Offer(offer) => *offer,
+        rtk_sdk::JoinDecision::Held { .. } => {
+            sdk::accept_from_airlock(&newcomer.member, space).await
+        }
+        rtk_sdk::JoinDecision::Declined => panic!("their manifest allows it"),
+    };
+    let people = a.prepare_introductions(&owner.client, None, space, newcomer.member.principal);
+    people.await.unwrap();
+    let pending = a.admit(offer).await.unwrap();
+    a.bind_native_admission(pending).await.unwrap();
+    let committed = a.commit_native_change(&owner.client, pending.commit);
+    committed.await.unwrap();
+    let welcome = a.welcome(pending).await.unwrap();
+    b.accept_welcome(welcome).await.unwrap();
+    newcomer.client.flush();
+    owner.client.flush();
+    // They are in once they hold the key the committer sends right after the commit.
+    sdk::eventually(b, || async { b.create_space_locator(space).await.is_ok() }).await;
+}
+
+fn trusting(pki: &sdk::Pki) -> Start {
+    let anchor = rtk_broker::TrustAnchor {
+        org: pki.org,
+        root: pki.root.verifying_key(),
+        authorities: vec![pki.authority_cert.clone()],
+        namespace: None,
+        probationary: false,
+        generation: 0,
+        signers: None,
+    };
+    Start {
+        trust: Some(vec![anchor]),
+        ..Start::default()
+    }
+}
+
+fn connector(env: &Env, pki: &sdk::Pki, addr: SocketAddr) -> rtk_sdk::WssConnector {
+    rtk_sdk::WssConnector::new(
+        sdk::loopback_network(&env.ca, pki.clock.clone(), &[addr.port()]),
+        rtk_net::Destination::parse(&format!("wss://{addr}/v1/ws")).unwrap(),
+        rtk_net::Limits {
+            request_bytes: rtk_proto::MAX_FRAME_LEN,
+            response_bytes: rtk_proto::MAX_FRAME_LEN,
+            ..Default::default()
+        },
+    )
+}
+
+impl Seat {
+    async fn new<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 'static>(
+        env: &Env,
+        pki: &sdk::Pki,
+        first: &Broker<P, J>,
+        seed: u64,
+    ) -> Self {
+        let addr = first.local_addr();
+        let member = sdk::Member::enroll(pki, seed, rtk_proto::PrincipalKind::Human).await;
+        // A person's own device signs the certificate. The original identity
+        // authority publishes the binding before the first session.
+        let identity = member.endpoint.identity().await.unwrap();
+        let mut entry = common::kt_entry_of(
+            member.principal,
+            &identity.credential,
+            &[&identity.certificate],
+        );
+        entry
+            .controller_set
+            .clone_from(&identity.credential.statement.controller_set);
+        first
+            .kt_append(
+                rtk_kt::LookupIdentifier::Principal(member.principal),
+                entry,
+                pki.now(),
+            )
+            .await
+            .unwrap();
+        member
+            .endpoint
+            .verify_client_release(
+                sdk::release::trust(),
+                sdk::release::update(3, pki.now(), &[1, 2]),
+                0,
+            )
+            .await
+            .unwrap();
+        let client =
+            BrokerClient::start_bootstrap(member.endpoint.clone(), connector(env, pki, addr));
+        client.connected(sdk::WAIT).await.unwrap();
+        Self { member, client }
+    }
+
+    async fn say(&self, space: SpaceId, text: &str) -> Seq {
+        let endpoint = &self.member.endpoint;
+        let thread = endpoint.space_info(space).await.unwrap().main_thread;
+        let id = endpoint
+            .send_text(space, thread, text.into())
+            .await
+            .unwrap();
+        self.client.wait_accepted(id, sdk::WAIT).await.unwrap()
+    }
+
+    async fn sees(&self, space: SpaceId, seq: Seq, expected: &[&str]) {
+        let e = &self.member.endpoint;
+        sdk::eventually(e, || async {
+            e.space_info(space).await.unwrap().cursor >= seq
+        })
+        .await;
+        let mut texts = Vec::new();
+        for item in e.history(space).await.unwrap() {
+            if item.kind == rtk_types::Kind::Text
+                && let rtk_proto::Payload::Text(text) = e.body(item.message).await.unwrap().payload
+            {
+                texts.push(text.text);
+            }
+        }
+        assert_eq!(texts, expected);
+    }
+
+    async fn vote(&self, proposal: &Proposal) -> rtk_delivery::SuccessionVote {
+        let e = &self.member.endpoint;
+        let refused = e
+            .approve_succession(proposal.clone(), None)
+            .await
+            .unwrap_err();
+        let SdkError::CeremonyRequired(id) = refused else {
+            panic!("the principal must confirm the appointment: {refused:?}")
+        };
+        let rendered = e.proposal(id).await.unwrap();
+        assert!(rendered.text.contains("Appoint broker"));
+        assert_ne!(
+            rendered.text.contains("ordering checkpoint only"),
+            rendered.text.contains("reported checking")
+        );
+        let yes = e
+            .confirm_proposal(
+                rendered.proposal,
+                CeremonyDecision::Confirm,
+                CeremonyChannel::SeparateDevice,
+            )
+            .await
+            .unwrap();
+        e.approve_succession(proposal.clone(), Some(yes))
+            .await
+            .unwrap()
+    }
+
+    async fn connect<P, J>(&mut self, world: &World<P, J>, space: SpaceId, addr: SocketAddr) {
+        self.client = BrokerClient::start_successor(
+            self.member.endpoint.clone(),
+            connector(&world.env, &world.pki, addr),
+            space,
+        );
+        if let Err(error) = self.client.connected(sdk::WAIT).await {
+            panic!(
+                "successor connection failed: {error}, status {:?}",
+                *self.client.status().borrow()
+            );
+        }
+    }
+}
+
+struct World<P, J> {
+    listen: SocketAddr,
+    env: Env,
+    pki: sdk::Pki,
+    clock: sdk::OffClock,
+    push: Arc<rtk_broker::RecordingPush>,
+    primary: P,
+    authority: J,
+    evidence: J,
+    /// The replacements that the next server asks about originals it does not have.
+    replacements: Vec<rtk_broker::LogSource>,
+}
+
+impl World<SqlitePrimaryStore, SqliteJournalStore> {
+    async fn new() -> Self {
+        let env = Env::new(Backend::Sqlite).await.unwrap();
+        let db = Stores::main(&env);
+        Self::with_stores(
+            SqlitePrimaryStore::open(env.path(&db.primary)).unwrap(),
+            SqliteJournalStore::open(env.path(&db.authority)).unwrap(),
+            SqliteJournalStore::open(env.path(&db.evidence)).unwrap(),
+            env,
+        )
+    }
+}
+
+impl<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 'static> World<P, J> {
+    fn with_stores(primary: P, authority: J, evidence: J, env: Env) -> Self {
+        let clock = sdk::OffClock::default();
+        let mut pki = sdk::Pki::new(Arc::new(clock.clone()));
+        pki.broker = signer(&env.seed);
+        Self {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            primary,
+            authority,
+            evidence,
+            env,
+            clock,
+            push: Arc::new(rtk_broker::RecordingPush::new()),
+            pki,
+            replacements: Vec::new(),
+        }
+    }
+
+    async fn start(
+        &self,
+        seed: [u8; 32],
+        appointment: Option<Appointment>,
+    ) -> rtk_broker::BrokerResult<Broker<P, J>> {
+        let keys = BrokerKeys::from_seed(&seed, "rtk.broker.kt")?;
+        self.leave_seed(&seed);
+        let leases = Leases::single(keys.broker_id());
+        let mut builder = BrokerBuilder::new(
+            self.primary.clone(),
+            self.authority.clone(),
+            self.evidence.clone(),
+            keys,
+            leases,
+            self.pki.clock.clone(),
+            self.env.tls(),
+            self.listen,
+            rtk_broker::operator_statement(&common::operator()),
+            if seed == SECOND {
+                self.push.clone()
+            } else {
+                Arc::new(rtk_broker::RecordingPush::new())
+            },
+            self.env.path(if seed == self.env.seed {
+                "first"
+            } else if seed == SECOND {
+                "second"
+            } else if seed == THIRD {
+                "third"
+            } else {
+                "fourth"
+            }),
+        )
+        .postgres(self.env.pg.is_some())
+        .replacements(self.replacements.clone())
+        .trust(trusting(&self.pki).trust.unwrap());
+        if seed != self.env.seed {
+            builder = builder.surviving_files(self.env.path("first"));
+        }
+        if let Some(decision) = appointment {
+            builder = builder.succeed(decision);
+        }
+        builder.start().await
+    }
+
+    /// Every server leaves its seed with the surviving files, as the launcher does.
+    fn leave_seed(&self, seed: &[u8; 32]) {
+        use std::io::Write;
+        let first = self.env.path("first");
+        let dir = match *seed {
+            SECOND => first.join("sequencer-2"),
+            THIRD => first.join("sequencer-3"),
+            FOURTH => first.join("sequencer-4"),
+            _ => first,
+        };
+        let file = dir.join("broker.seed");
+        if !file.exists() {
+            std::fs::create_dir_all(&dir).unwrap();
+            rtk_crypto::private_fs::create(file)
+                .unwrap()
+                .write_all(seed)
+                .unwrap();
+        }
+    }
+
+    async fn propose(&self, space: SpaceId, seed: [u8; 32]) -> rtk_broker::BrokerResult<Proposal> {
+        propose(
+            &self.primary,
+            &self.authority,
+            &self.evidence,
+            &self.pki.pool,
+            space,
+            BrokerKeys::from_seed(&seed, "rtk.broker.kt")?.verifying_key(),
+        )
+        .await
+    }
+
+    async fn fenced(&self, space: SpaceId, old: SequencerLease, new: SequencerLease) {
+        assert!(matches!(
+            self.primary.sequenced(space, old).await,
+            Err(rtk_store::StoreError::Fenced)
+        ));
+        assert!(matches!(
+            self.primary.sequenced(space, new).await,
+            Err(rtk_store::StoreError::Fenced)
+        ));
+        let higher = Leases::single(old.holder)
+            .acquire(Scope::Space(space), new.generation)
+            .await
+            .unwrap();
+        assert!(matches!(
+            self.primary
+                .advance_generation(space, higher.generation, old.holder)
+                .await,
+            Err(rtk_store::StoreError::Fenced)
+        ));
+    }
+}
+
+#[path = "support/succession_signer.rs"]
+mod succession_signer;
+use succession_signer::signer;
+
+const SECOND: [u8; 32] = [91; 32];
+const THIRD: [u8; 32] = [92; 32];
+const FOURTH: [u8; 32] = [94; 32];
+
+// The failpoint registry is process-wide. Use the shipped worker stack
+// for the real broker and keep the journey off the test thread's stack.
+fn run_journey<F: Future<Output = ()>>(journey: impl FnOnce() -> F + Send + 'static) {
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _alone = ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    std::thread::Builder::new()
+        .stack_size(rtk_env::STACK)
+        .spawn(move || {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(4)
+                .thread_stack_size(rtk_env::STACK)
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(Box::pin(journey()))
+        })
+        .unwrap()
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+}
+
+#[test]
+fn only_both_members_can_move_the_intact_direct_space() {
+    run_journey(|| async {
+        journey(World::new().await, false).await;
+    });
+}
+
+#[test]
+fn interrupted_deposits_survive_the_move() {
+    run_journey(interrupted_posts);
+}
+
+#[test]
+fn intact_refusals_show_the_fresh_recovery_entry_point() {
+    use rtk_broker::succession::HistoryGap;
+    for gap in [
+        HistoryGap::Conflict { last_before: 4 },
+        HistoryGap::Discard { first: 5, last: 8 },
+        HistoryGap::Behind { first: 5, last: 8 },
+        HistoryGap::Different { position: 5 },
+    ] {
+        let text = gap.to_string();
+        assert!(
+            text.contains("rtk space recover") && text.contains("fresh"),
+            "{text}"
+        );
+        assert!(!text.contains("This version cannot"), "{text}");
+    }
+}
+
+#[test]
+fn a_transparent_group_protects_bundles_after_restart_without_its_home() {
+    run_journey(|| async {
+        let world = World::new().await;
+        let first = world.start(world.env.seed, None).await.unwrap();
+        let mut a = Seat::new(&world.env, &world.pki, &first, 9263).await;
+        let owner = &a.member.endpoint;
+        let space = owner
+            .create_space(
+                world.pki.template(rtk_policy::SpaceTemplate::Forum),
+                SpaceKind::Group,
+            )
+            .await
+            .unwrap();
+        owner.publish_space(&a.client, space).await.unwrap();
+        name_successor(&a, space).await;
+        let before = a.say(space, "original").await;
+        a.sees(space, before, &["original"]).await;
+        a.client.register_endpoint_state().await.unwrap();
+        a.client.stop().await.unwrap();
+        first.shutdown().await;
+        let proposal = world.propose(space, SECOND).await.unwrap();
+        let vote = a.vote(&proposal).await;
+        let decision = Appointment {
+            continuity: None,
+            statement: vote.statement.decision.clone(),
+            votes: vec![vote],
+        };
+        let second = world.start(SECOND, Some(decision.clone())).await.unwrap();
+        owner
+            .adopt_succession(proposal, decision, second.installed(space).await.unwrap())
+            .await
+            .unwrap();
+        // Reopen without simulating a startup response from the lost home.
+        let db = rtk_store::EndpointStore::open(&a.member.db).unwrap();
+        let config = world.pki.config(a.member.keystore.clone(), 10263);
+        a.member.endpoint = rtk_sdk::Endpoint::open(db, config).await.unwrap();
+        a.connect(&world, space, second.local_addr()).await;
+        let text = "the replacement can read this but the courier cannot";
+        let after = a.say(space, text).await;
+        a.sees(space, after, &["original", text]).await;
+        let owner = &a.member.endpoint;
+        let files = owner
+            .export_bundle(space, before, rtk_proto::MAX_BUNDLE_LEN, 100)
+            .await
+            .unwrap();
+        let mut found = false;
+        for file in files {
+            assert!(!file.windows(text.len()).any(|w| w == text.as_bytes()));
+            let bundle = rtk_proto::UnverifiedBundle::decode(&file)
+                .unwrap()
+                .verify(&owner.device_key())
+                .unwrap();
+            found |= bundle.items().iter().any(|item| matches!(item,
+                rtk_proto::BundleItem::Sequenced(d) if d.annotation.statement.seq == after && !d.mls.is_empty()
+            ));
+        }
+        assert!(found, "the protected message must travel in the bundle");
+        a.client.stop().await.unwrap();
+        second.shutdown().await;
+    });
+}
+
+#[test]
+fn one_missing_file_is_withheld_alone() {
+    run_journey(|| async { files_part_ways(World::new().await, true).await });
+}
+
+#[test]
+fn a_lost_server_key_withholds_every_file_and_no_message() {
+    run_journey(|| async { files_part_ways(World::new().await, false).await });
+}
+
+#[test]
+fn one_missing_file_is_withheld_alone_on_postgresql() {
+    run_journey(|| async {
+        if let Some(world) = postgres_world().await {
+            files_part_ways(world, true).await;
+        }
+    });
+}
+
+/// §18.4 AT-SUC-11. One file is missing. Another one had ended by its own time and was swept
+/// while its message lives. The last message was deleted with its file. The takeover goes on
+/// with the rest, wherever it is interrupted.
+/// The original and its copy get different replacements. The person who made the copy never comes
+/// back, and the only other reader of the copy has never seen the original's space.
+#[test]
+fn a_copy_ends_with_its_original_after_both_spaces_moved() {
+    run_journey(|| copy_follows(true));
+}
+
+#[test]
+fn a_copy_stays_when_the_former_key_is_lost() {
+    run_journey(|| copy_follows(false));
+}
+
+async fn copy_follows(predecessor: bool) {
+    let mut world = World::new().await;
+    let first = world.start(world.env.seed, None).await.unwrap();
+    let mut author = Seat::new(&world.env, &world.pki, &first, 9265).await;
+    let copier = Seat::new(&world.env, &world.pki, &first, 9266).await;
+    let mut reader = Seat::new(&world.env, &world.pki, &first, 9267).await;
+    let mut spaces = Vec::new();
+    for (owner, seed) in [(&author, SECOND), (&reader, THIRD)] {
+        let endpoint = &owner.member.endpoint;
+        let template = world.pki.template(rtk_policy::SpaceTemplate::Team);
+        let space = endpoint
+            .create_space(template, SpaceKind::Group)
+            .await
+            .unwrap();
+        endpoint.publish_space(&owner.client, space).await.unwrap();
+        joins(owner, &copier, space).await;
+        name_successor_of(owner, space, seed).await;
+        spaces.push(space);
+    }
+    let [source, destination] = <[_; 2]>::try_from(spaces).unwrap();
+    let (original, copy) = copies(&world.pki, &author, &copier, &reader, source, destination).await;
+    for seat in [&author, &copier, &reader] {
+        seat.client.register_endpoint_state().await.unwrap();
+        seat.client.stop().await.unwrap();
+    }
+    first.shutdown().await;
+    if !predecessor {
+        std::fs::remove_file(world.env.path("first/broker.seed")).unwrap();
+    }
+
+    let second = moves(&world, &author, source, SECOND).await;
+    world.replacements.push(rtk_broker::LogSource {
+        origin: format!("https://{}", second.local_addr()),
+        ca: world.env.ca.cert_der().to_vec(),
+        addresses: vec![second.local_addr().ip()],
+    });
+    let third = moves(&world, &reader, destination, THIRD).await;
+    author.connect(&world, source, second.local_addr()).await;
+    let burn = author.member.endpoint.request_burn(original).await.unwrap();
+    author.client.burn(burn).await.unwrap();
+    // The first question about a copy is due by now.
+    world.clock.set(120_000);
+    reader
+        .connect(&world, destination, third.local_addr())
+        .await;
+    let holds = &reader.member.endpoint;
+    if predecessor {
+        // The copy has a file of its own, which moved with the copy's space.
+        let read = holds.read_attachment(copy, 0, 4096, &reader.client).await;
+        assert_eq!(read.unwrap().as_slice(), COPIED);
+        sdk::eventually(holds, || async {
+            reader.client.burn_copies().await.unwrap();
+            holds.projection_manifest(copy).await.is_err()
+        })
+        .await;
+        assert_eq!(
+            holds.projection_manifest(copy).await.unwrap_err().outcome(),
+            Outcome::TargetBurned
+        );
+        let read = holds.read_attachment(copy, 0, 4096, &reader.client).await;
+        assert_eq!(read.unwrap_err().outcome(), Outcome::TargetBurned);
+    } else {
+        // Nobody vouches for the replacement, so its word alone deletes nothing.
+        assert_eq!(reader.client.burn_copies().await.unwrap(), 0);
+        holds.projection_manifest(copy).await.unwrap();
+    }
+    assert_eq!(
+        holds.space_info(source).await.unwrap_err().outcome(),
+        Outcome::NotFound
+    );
+    for seat in [author, reader] {
+        seat.client.stop().await.unwrap();
+    }
+    third.shutdown().await;
+    second.shutdown().await;
+}
+
+const COPIED: &[u8] = b"the file of the original";
+
+/// Move `space` to the server of `seed` with the vote of its only administrator.
+async fn moves<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 'static>(
+    world: &World<P, J>,
+    owner: &Seat,
+    space: SpaceId,
+    seed: [u8; 32],
+) -> Broker<P, J> {
+    let proposal = world.propose(space, seed).await.unwrap();
+    let vote = owner.vote(&proposal).await;
+    let decision = Appointment {
+        continuity: None,
+        statement: vote.statement.decision.clone(),
+        votes: vec![vote],
+    };
+    let server = world.start(seed, Some(decision.clone())).await.unwrap();
+    let installed = server.installed(space).await.unwrap();
+    owner
+        .member
+        .endpoint
+        .adopt_succession(proposal, decision, installed)
+        .await
+        .unwrap();
+    server
+}
+
+/// `copier` posts a message of `author` in the space of `reader`, with the author's leave.
+async fn copies(
+    pki: &sdk::Pki,
+    author: &Seat,
+    copier: &Seat,
+    reader: &Seat,
+    source: SpaceId,
+    destination: SpaceId,
+) -> (rtk_types::MessageRef, rtk_types::MessageRef) {
+    use rtk_types::DurationMs;
+    let (from, by) = (&author.member.endpoint, &copier.member.endpoint);
+    let thread = from.space_info(source).await.unwrap().main_thread;
+    let mut compose = rtk_sdk::Compose::new(
+        source,
+        thread,
+        rtk_proto::Payload::Text(rtk_proto::TextPayload {
+            text: "the original".into(),
+            supersedes: None,
+        }),
+    );
+    compose.derivative_policy.cross_post = rtk_proto::DerivativeValue::Allow;
+    let file = from
+        .prepare_attachment(
+            source,
+            std::io::Cursor::new(COPIED.to_vec()),
+            "copied.txt".into(),
+            "text/plain".into(),
+            4096,
+            &author.client,
+        )
+        .await
+        .unwrap();
+    compose.attachments.push(file);
+    let said = from.send(compose).await.unwrap();
+    author.client.wait_accepted(said, sdk::WAIT).await.unwrap();
+    let original = from.sent_ref(said).await.unwrap();
+    let consent = from.publish_derivative_consent(source, rtk_proto::DerivativeValue::Allow);
+    let consent = consent.await.unwrap();
+    author
+        .client
+        .wait_accepted(consent, sdk::WAIT)
+        .await
+        .unwrap();
+    let declassify = rtk_policy::Right::new("declassify").unwrap();
+    let audience: std::collections::BTreeSet<_> =
+        [copier.member.principal, reader.member.principal].into();
+    let rights = [
+        "read",
+        "send",
+        "claim",
+        "approval:sign",
+        "approval:verify",
+        "declassify",
+    ];
+    let granted = from
+        .publish_authority(
+            source,
+            copier.member.principal,
+            rtk_sdk::AuthorityRules {
+                rights: Some(
+                    rights
+                        .map(|right| rtk_policy::Right::new(right).unwrap())
+                        .into(),
+                ),
+                export_grants: vec![rtk_sdk::ExportGrant {
+                    right: declassify.clone(),
+                    source_thread: Some(thread),
+                    destination,
+                    audience: audience.clone(),
+                    issued_at: pki.now(),
+                    expiry: pki.now().saturating_add(DurationMs::from_mins(10)),
+                }],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    author
+        .client
+        .wait_accepted(granted, sdk::WAIT)
+        .await
+        .unwrap();
+    let selection = rtk_sdk::ExportSelection {
+        sources: vec![original],
+        destination,
+        thread: by.space_info(destination).await.unwrap().main_thread,
+        selection_rule: "explicit message selection".into(),
+        audience,
+        projection: false,
+    };
+    let capability = from
+        .grant_capability(
+            source,
+            from.device_key(),
+            [declassify].into(),
+            DurationMs::from_mins(10),
+        )
+        .await
+        .unwrap();
+    let (asked, request) = from
+        .request(rtk_sdk::RequestSpec {
+            space: source,
+            thread,
+            op: "cross-post".into(),
+            args: rtk_codec::to_vec(&selection).unwrap(),
+            capability,
+            deadline: pki.now().saturating_add(DurationMs::from_mins(10)),
+            parent: None,
+            audience: rtk_proto::Audience::ThreadSubscribers,
+            wake: rtk_types::WakeLevel::None,
+            wake_targets: Default::default(),
+        })
+        .await
+        .unwrap();
+    let seq = author.client.wait_accepted(asked, sdk::WAIT).await.unwrap();
+    sdk::eventually(by, || async {
+        by.space_info(source).await.unwrap().cursor >= seq
+    })
+    .await;
+    let system = by
+        .export_system_with_blobs(selection, 4096, &copier.client)
+        .await
+        .unwrap();
+    let runner = rtk_sdk::EffectRunner::new(by.clone());
+    runner
+        .claim(&copier.client, source, request, Generation(1))
+        .await
+        .unwrap();
+    let unasked = runner.run(&copier.client, source, request, &system).await;
+    assert_eq!(unasked.unwrap_err().outcome(), Outcome::PolicyDenied);
+    let until = pki.now().saturating_add(DurationMs::from_mins(10));
+    let ask = by.approval_request(source, request).await.unwrap();
+    let approve = rtk_proto::ApprovalDecision::Approve;
+    let refused = by.approve(ask, approve, until).await.unwrap_err();
+    let SdkError::CeremonyRequired(proposal) = refused else {
+        panic!("a person must confirm the copy: {refused:?}")
+    };
+    let rendered = by.proposal(proposal).await.unwrap();
+    let yes = by
+        .confirm_proposal(
+            rendered.proposal,
+            CeremonyDecision::Confirm,
+            CeremonyChannel::SeparateDevice,
+        )
+        .await
+        .unwrap();
+    let approved = by.approve_with_ceremony(proposal, yes).await.unwrap();
+    copier
+        .client
+        .wait_accepted(approved, sdk::WAIT)
+        .await
+        .unwrap();
+    let done = runner.run(&copier.client, source, request, &system).await;
+    let rtk_sdk::EffectOutcome::Done { response, .. } = done.unwrap() else {
+        panic!("the copy must be posted")
+    };
+    let posted: rtk_sdk::OutboxId = rtk_codec::from_slice(&response.body).unwrap();
+    copier
+        .client
+        .wait_accepted(posted, sdk::WAIT)
+        .await
+        .unwrap();
+    let copy = by.sent_ref(posted).await.unwrap();
+    let holds = &reader.member.endpoint;
+    sdk::eventually(holds, || async {
+        holds.projection_manifest(copy).await.is_ok()
+    })
+    .await;
+    (original, copy)
+}
+
+async fn files_part_ways<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 'static>(
+    world: World<P, J>,
+    predecessor: bool,
+) {
+    let env = &world.env;
+    let first = world.start(env.seed, None).await.unwrap();
+    let mut a = Seat::new(env, &world.pki, &first, 9264).await;
+    let space = a
+        .member
+        .endpoint
+        .create_space(
+            world.pki.template(rtk_policy::SpaceTemplate::Team),
+            SpaceKind::Group,
+        )
+        .await
+        .unwrap();
+    a.member
+        .endpoint
+        .publish_space(&a.client, space)
+        .await
+        .unwrap();
+    a.client.register_endpoint_state().await.unwrap();
+    name_successor(&a, space).await;
+    let hex = data_encoding::HEXLOWER;
+    let folders = env.path("first/blobs").join(hex.encode(space.as_bytes()));
+    let mut kept = Vec::new();
+    for files in [&["kept", "lost", "timed"][..], &["deleted"]] {
+        let owner = &a.member.endpoint;
+        let mut compose = rtk_sdk::Compose::new(
+            space,
+            owner.space_info(space).await.unwrap().main_thread,
+            rtk_proto::Payload::Text(rtk_proto::TextPayload {
+                text: files[0].into(),
+                supersedes: None,
+            }),
+        );
+        let mut paths = Vec::new();
+        for name in files {
+            let mut file = owner
+                .prepare_attachment(
+                    space,
+                    std::io::Cursor::new(name.as_bytes().to_vec()),
+                    format!("{name}.txt"),
+                    "text/plain".into(),
+                    4096,
+                    &a.client,
+                )
+                .await
+                .unwrap();
+            paths.push(folders.join(hex.encode(&file.info().ciphertext_hash)));
+            if *name == "timed" {
+                file = file
+                    .expire_after(rtk_types::DurationMs::from_mins(1))
+                    .unwrap();
+            }
+            compose.attachments.push(file);
+        }
+        let id = owner.send(compose).await.unwrap();
+        let seq = a.client.wait_accepted(id, sdk::WAIT).await.unwrap();
+        sdk::eventually(owner, || async {
+            owner.space_info(space).await.unwrap().cursor >= seq
+        })
+        .await;
+        kept.push((owner.sent_ref(id).await.unwrap(), paths));
+    }
+    let [(message, files), (last, deleted)] = <[_; 2]>::try_from(kept).unwrap();
+    let burn = a.member.endpoint.request_burn(last).await.unwrap();
+    a.client.burn(burn).await.unwrap();
+    a.client.synchronize_burns().await.unwrap();
+    // This one is uploaded, and its message waits for the server that takes over.
+    let owner = &a.member.endpoint;
+    let upload = std::io::Cursor::new(b"left behind".to_vec());
+    let (name, media) = ("left.txt".into(), "text/plain".into());
+    let left = owner
+        .prepare_attachment(space, upload, name, media, 4096, &a.client)
+        .await
+        .unwrap();
+    a.client.stop().await.unwrap();
+    let mut compose = rtk_sdk::Compose::new(
+        space,
+        owner.space_info(space).await.unwrap().main_thread,
+        rtk_proto::Payload::Text(rtk_proto::TextPayload {
+            text: "waits".into(),
+            supersedes: None,
+        }),
+    );
+    compose.attachments.push(left);
+    let waits = owner.send(compose).await.unwrap();
+    first.shutdown().await;
+    // The next start of the old server sweeps what has ended.
+    world.clock.set(120_000);
+    let swept = world.start(env.seed, None).await.unwrap();
+    tokio::time::timeout(sdk::WAIT, async {
+        while files[2].exists() || deleted[0].exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the old server removed the ended files");
+    swept.shutdown().await;
+    std::fs::remove_dir_all(&files[1]).unwrap();
+    assert!(files[0].exists());
+    if !predecessor {
+        std::fs::remove_file(env.path("first/broker.seed")).unwrap();
+    }
+
+    let proposal = world.propose(space, SECOND).await.unwrap();
+    let vote = a.vote(&proposal).await;
+    let decision = Appointment {
+        continuity: None,
+        statement: vote.statement.decision.clone(),
+        votes: vec![vote],
+    };
+    for point in [
+        "succession.after_primary",
+        "succession.after_authority_fence",
+        "succession.after_evidence_fence",
+        "journal.after_domain_write",
+        "succession.after_apply",
+        "succession.after_files",
+    ] {
+        failpoints::set(point, Action::Error);
+        let stopped = world.start(SECOND, Some(decision.clone())).await;
+        failpoints::remove(point);
+        assert!(stopped.is_err(), "{point}");
+        // Neither what travels nor what the new server keeps names a file.
+        for (table, column) in [("space_log", "ciphertext"), ("registers", "value")] {
+            let present = match env.backend {
+                Backend::Sqlite => format!("instr({column},$1)>0"),
+                Backend::Postgres => format!("position($1::bytea in {column})>0"),
+            };
+            let sql = format!("SELECT count(*) FROM {table} WHERE {present}");
+            let name = files[0].file_name().unwrap().to_str().unwrap();
+            let hash = hex.decode(name.as_bytes()).unwrap();
+            let found = env
+                .query_count_in(
+                    &Stores::main(env),
+                    common::Db::Primary,
+                    &sql,
+                    &[common::SqlParam::Bytes(hash)],
+                )
+                .await;
+            assert_eq!(found, 0, "{point} {table}");
+        }
+    }
+    let mut second = world.start(SECOND, Some(decision.clone())).await.unwrap();
+    a.member
+        .endpoint
+        .adopt_succession(proposal, decision, second.installed(space).await.unwrap())
+        .await
+        .unwrap();
+    // The first file stays while its folder does. Then it is reported as well, and still
+    // neither the server nor the messages are held up.
+    for (round, withheld, missing) in [(0, 1, 1), (1, 1, 1), (2, 2, 2)] {
+        let withheld = if predecessor { withheld } else { 2 };
+        let missing = if predecessor { missing } else { 1 };
+        if round > 0 {
+            a.client.stop().await.unwrap();
+            second.shutdown().await;
+            if round == 2 && predecessor {
+                std::fs::remove_dir_all(&files[0]).unwrap();
+            }
+            second = world.start(SECOND, None).await.unwrap();
+        }
+        a.connect(&world, space, second.local_addr()).await;
+        let owner = &a.member.endpoint;
+        let lost = owner.lost_files(space).await.unwrap().unwrap();
+        assert_eq!(
+            (lost.withheld, lost.missing),
+            (withheld, missing),
+            "{round}"
+        );
+        for (index, text) in [b"kept".as_slice(), b"lost", b"timed"].iter().enumerate() {
+            let read = owner.read_attachment(message, index, 4096, &a.client).await;
+            if index == 0 && predecessor && round < 2 {
+                assert_eq!(read.unwrap().as_slice(), *text);
+                continue;
+            }
+            let error = read.unwrap_err();
+            if index == 2 {
+                assert_eq!(error.outcome(), Outcome::TargetBurned);
+            } else {
+                assert_eq!(error.outcome(), Outcome::NotFound);
+                assert!(error.explanation().unwrap().contains("share it again"));
+            }
+        }
+        let rtk_proto::Payload::Text(text) = owner.body(message).await.unwrap().payload else {
+            panic!("the message itself moved")
+        };
+        assert_eq!(text.text, "kept");
+    }
+    let refused = a.client.wait_accepted(waits, sdk::WAIT).await.unwrap_err();
+    assert_eq!(refused.outcome(), Outcome::PolicyDenied);
+    let why = refused.explanation().unwrap();
+    assert!(why.contains("Attach the file again"), "{why}");
+    a.say(space, "the conversation goes on").await;
+    a.client.stop().await.unwrap();
+    second.shutdown().await;
+}
+
+#[test]
+fn no_intact_offer_or_installation_after_a_restore_closed_the_space() {
+    run_journey(|| async {
+        let mut world = World::new().await;
+        let first = world.start(world.env.seed, None).await.unwrap();
+        let a = Seat::new(&world.env, &world.pki, &first, 9262).await;
+        let owner = &a.member.endpoint;
+        let space = owner
+            .create_space(
+                world.pki.template(rtk_policy::SpaceTemplate::Team),
+                SpaceKind::Group,
+            )
+            .await
+            .unwrap();
+        owner.publish_space(&a.client, space).await.unwrap();
+        a.client.register_endpoint_state().await.unwrap();
+        name_successor(&a, space).await;
+        let seq = a.say(space, "before backup").await;
+        a.sees(space, seq, &["before backup"]).await;
+        let older = common::older_primary(&world.env).await;
+        let lost = a.say(space, "missing from backup").await;
+        let end = rtk_broker::wire::RevokeSubmit {
+            id: rtk_proto::RevocationId::from_bytes([8; 16]),
+            target: rtk_proto::RevocationTarget::Secret {
+                space,
+                handle: rtk_types::SecretHandleId::from_bytes([7; 16]),
+            },
+            compromised_since: None,
+            requested_at: owner.now(),
+        };
+        let answer: rtk_broker::wire::SecretRevocationAck =
+            a.client.request(&end, sdk::WAIT).await.unwrap();
+        assert!(matches!(
+            answer,
+            rtk_broker::wire::SecretRevocationAck::Committed { .. }
+        ));
+        sdk::eventually(owner, || async {
+            owner.space_info(space).await.unwrap().cursor > lost
+        })
+        .await;
+        a.client.stop().await.unwrap();
+        first.shutdown().await;
+        let proposal = world.propose(space, SECOND).await.unwrap();
+        let vote = a.vote(&proposal).await;
+        let decision = Appointment {
+            continuity: None,
+            statement: vote.statement.decision.clone(),
+            votes: vec![vote],
+        };
+        // The journals still have the revocation, but no record that
+        // could reconstruct the intervening ordinary message.
+        world.primary = SqlitePrimaryStore::open(world.env.path(&older.primary)).unwrap();
+        let failed = world.start(SECOND, Some(decision)).await.err().unwrap();
+        assert_eq!(failed.outcome(), Outcome::BrokerRecordRegressed);
+        assert_eq!(
+            world.propose(space, SECOND).await.unwrap_err().outcome(),
+            Outcome::BrokerRecordRegressed
+        );
+    });
+}
+
+#[test]
+fn conflicts_before_and_after_voting() {
+    run_journey(|| async {
+        conflict_at_vote(false, false).await;
+        conflict_at_vote(true, false).await;
+        conflict_at_vote(true, true).await;
+    });
+}
+
+#[test]
+fn interrupted_removal_after_succession() {
+    run_journey(|| interrupted_removal(false));
+}
+
+#[test]
+fn unanswered_removal_at_the_inspected_tip_survives_once() {
+    run_journey(|| interrupted_removal(true));
+}
+
+#[test]
+fn old_anchors_and_renewed_agreements() {
+    run_journey(|| long_tail(false));
+}
+
+#[test]
+fn a_subscription_comparison_and_erasure_update_may_follow_the_anchor() {
+    run_journey(|| long_tail(true));
+}
+
+#[test]
+fn administrator_expires_before_transfer() {
+    run_journey(|| temporary_administrator(true));
+}
+
+#[test]
+fn administrator_expires_after_transfer() {
+    run_journey(|| temporary_administrator(false));
+}
+
+#[test]
+fn postgres_direct_space_transfer() {
+    run_journey(|| postgres_journey(false));
+}
+
+#[test]
+fn postgres_pending_transfer_requires_quorum() {
+    run_journey(|| postgres_journey(true));
+}
+
+async fn name_successor(a: &Seat, space: SpaceId) {
+    name_successor_of(a, space, SECOND).await;
+}
+
+async fn name_successor_of(a: &Seat, space: SpaceId, seed: [u8; 32]) {
+    let owner = &a.member.endpoint;
+    let successor = BrokerKeys::from_seed(&seed, "rtk.broker.kt")
+        .unwrap()
+        .broker_id();
+    let (id, _) = owner
+        .change_space_policy(
+            space,
+            owner.space_info(space).await.unwrap().policy_generation,
+            rtk_sdk::space_management::PolicyChange {
+                successors: Some([successor].into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let seq = a.client.wait_accepted(id, sdk::WAIT).await.unwrap();
+    sdk::eventually(owner, || async {
+        owner.space_info(space).await.unwrap().cursor >= seq
+    })
+    .await;
+    owner
+        .publish_managed_policy(&a.client, space)
+        .await
+        .unwrap();
+}
+
+/// PRD §4.7, §18.4. A nonvoting member has two admissions. The
+/// administrator stops after the first commit, before preparing the second.
+async fn interrupted_removal(before_loss: bool) {
+    let world = World::new().await;
+    let first = world.start(world.env.seed, None).await.unwrap();
+    let pki = &world.pki;
+    let a = Seat::new(&world.env, pki, &first, 9271).await;
+    let mut desk = sdk::Member::enroll(pki, 9272, rtk_proto::PrincipalKind::Human).await;
+    let phone = desk.link_device(pki, 9273).await;
+    let mut entry = common::kt_entry_of(
+        desk.principal,
+        &desk.facts.credential,
+        &desk
+            .facts
+            .chain
+            .iter()
+            .map(|cert| &cert.certificate)
+            .collect::<Vec<_>>(),
+    );
+    entry
+        .controller_set
+        .clone_from(&desk.facts.credential.statement.controller_set);
+    first
+        .kt_append(
+            rtk_kt::LookupIdentifier::Principal(desk.principal),
+            entry,
+            pki.now(),
+        )
+        .await
+        .unwrap();
+    sdk::introduce(&desk, &phone).await;
+    let mut other = Vec::new();
+    for member in [desk, phone] {
+        sdk::introduce(&a.member, &member).await;
+        member
+            .endpoint
+            .verify_client_release(
+                sdk::release::trust(),
+                sdk::release::update(3, pki.now(), &[1, 2]),
+                0,
+            )
+            .await
+            .unwrap();
+        let client = BrokerClient::start_bootstrap(
+            member.endpoint.clone(),
+            connector(&world.env, pki, first.local_addr()),
+        );
+        client.connected(sdk::WAIT).await.unwrap();
+        other.push(Seat { member, client });
+    }
+    let e = a.member.endpoint.clone();
+    let space = e
+        .create_space(
+            pki.template(rtk_policy::SpaceTemplate::Team),
+            SpaceKind::Group,
+        )
+        .await
+        .unwrap();
+    e.publish_space(&a.client, space).await.unwrap();
+    for seat in &other {
+        joins(&a, seat, space).await;
+    }
+    name_successor(&a, space).await;
+    let before = e.space_info(space).await.unwrap();
+    assert_eq!(before.devices.len(), 3);
+    for seat in &other {
+        seat.client.stop().await.unwrap();
+    }
+    a.client.stop().await.unwrap();
+    // Complete the signed audit pass before stopping the original service.
+    assert!(
+        !first
+            .audit_records(Scope::Space(space), 1)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    first.shutdown().await;
+    let proposal = world.propose(space, SECOND).await.unwrap();
+    let pending = if before_loss {
+        let order = e
+            .order_removal(space, other[0].member.principal, None)
+            .await
+            .unwrap();
+        let id = e.queue_native_removal(space, order[0].0).await.unwrap();
+        assert!(e.commit_native_change(&a.client, id).await.is_err());
+        assert!(e.is_undecided(id).await.unwrap());
+        let mut inspection = rtk_broker::succession::Offer {
+            files: None,
+            checked_at: pki.now(),
+            epoch: before.epoch + 1,
+            generations: Default::default(),
+            proposal: proposal.clone(),
+        };
+        let signed = |report| rtk_proto::Signed::sign(report, &signer(&SECOND)).unwrap();
+        assert_eq!(
+            e.inspect_succession(signed(inspection.clone()))
+                .await
+                .unwrap_err()
+                .outcome(),
+            Outcome::Fenced
+        );
+        inspection.epoch = before.epoch;
+        e.inspect_succession(signed(inspection)).await.unwrap();
+        Some((order, id))
+    } else {
+        None
+    };
+    let vote = a.vote(&proposal).await;
+    let decision = Appointment {
+        continuity: None,
+        statement: vote.statement.decision.clone(),
+        votes: vec![vote],
+    };
+    let second = world.start(SECOND, Some(decision.clone())).await.unwrap();
+    let installed = second.installed(space).await.unwrap();
+    e.adopt_succession(proposal.clone(), decision.clone(), installed.clone())
+        .await
+        .unwrap();
+    let home = a.client;
+    let client = BrokerClient::start_successor(
+        e.clone(),
+        connector(&world.env, pki, second.local_addr()),
+        space,
+    );
+    client.connected(sdk::WAIT).await.unwrap();
+    let (order, id) = if let Some(pending) = pending {
+        pending
+    } else {
+        let order = e
+            .order_removal(space, other[0].member.principal, None)
+            .await
+            .unwrap();
+        let id = e.queue_native_removal(space, order[0].0).await.unwrap();
+        (order, id)
+    };
+    assert_eq!(order.len(), 2);
+    e.commit_native_change(&client, id).await.unwrap();
+    assert_eq!(e.space_info(space).await.unwrap().devices.len(), 2);
+    // A wrong connection must not prepare, consume or lock the next order.
+    let before_retry = e.device_state().await.unwrap().statement;
+    e.finish_native_changes(&home).await.unwrap();
+    let after_retry = e.device_state().await.unwrap().statement;
+    assert_eq!(after_retry.generation, before_retry.generation);
+    assert!(e.removal_pending(space, vec![order[1].0]).await.unwrap());
+    e.finish_native_changes(&client).await.unwrap();
+    let after = e.space_info(space).await.unwrap();
+    assert_eq!(after.epoch, before.epoch + 2);
+    assert_eq!(after.devices.len(), 1);
+    assert!(after.devices.contains(&a.member.device));
+    e.finish_native_changes(&client).await.unwrap();
+    assert!(
+        !e.removal_pending(space, order.iter().map(|(device, _)| *device).collect())
+            .await
+            .unwrap()
+    );
+    assert_eq!(e.space_info(space).await.unwrap().epoch, after.epoch);
+    client.close().await;
+    second.shutdown().await;
+    if !before_loss {
+        // The signature on a second installation is evidence even when
+        // the stale quorum package accompanying it cannot be adopted.
+        let mut other = installed.statement;
+        other.0.anchor.hash[0] ^= 1;
+        let unrelated = rtk_proto::Signed::sign(other.clone(), &signer(&THIRD)).unwrap();
+        assert!(
+            e.adopt_succession(proposal.clone(), decision.clone(), unrelated)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            e.space_info(space).await.unwrap().state,
+            rtk_sdk::SpaceState::Active
+        );
+        let conflicting = rtk_proto::Signed::sign(other, &signer(&SECOND)).unwrap();
+        assert!(
+            e.adopt_succession(proposal, decision, conflicting)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            e.space_info(space).await.unwrap().state,
+            rtk_sdk::SpaceState::Contradicted
+        );
+    }
+}
+
+/// §7.7, §18.4. A second signature at the same position changes no cursor
+/// or length. It must still stop a saved appointment, also after restart.
+async fn conflict_at_vote(already_voted: bool, replace: bool) {
+    let world = World::new().await;
+    let first = world.start(world.env.seed, None).await.unwrap();
+    let mut a = Seat::new(&world.env, &world.pki, &first, 9261).await;
+    let e = &a.member.endpoint;
+    let space = e
+        .create_space(
+            world.pki.template(rtk_policy::SpaceTemplate::Team),
+            SpaceKind::Group,
+        )
+        .await
+        .unwrap();
+    e.publish_space(&a.client, space).await.unwrap();
+    a.client.register_endpoint_state().await.unwrap();
+    name_successor(&a, space).await;
+    let seq = a.say(space, "one position").await;
+    a.sees(space, seq, &["one position"]).await;
+    a.client.stop().await.unwrap();
+    // Complete the signed audit pass before stopping the original service.
+    assert!(
+        !first
+            .audit_records(Scope::Space(space), 1)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    first.shutdown().await;
+    let proposal = world.propose(space, SECOND).await.unwrap();
+    let prior = if already_voted {
+        let vote = a.vote(&proposal).await;
+        assert_eq!(
+            e.succession_vote(space).await.unwrap().unwrap().statement,
+            vote.statement
+        );
+        assert!(e.succession_routes().await.unwrap().contains(&space));
+        Some(vote)
+    } else {
+        None
+    };
+
+    let row = world
+        .primary
+        .read_space_from(space, seq, 1)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    let rtk_broker::wire::LogRecord::Message(item) =
+        rtk_broker::wire::LogRecord::decode(&row.ciphertext).unwrap()
+    else {
+        panic!("the stored text");
+    };
+    let annotation = rtk_proto::DeliveryAnnotation {
+        claim_exhausted: false,
+        readmitted: None,
+        proven_parent: None,
+        request_hop_limit: None,
+        wake_window: None,
+        space,
+        seq,
+        generation: row.generation,
+        delivered_at: item
+            .accepted_at
+            .saturating_add(rtk_types::DurationMs::from_mins(1)),
+        wake_granted: rtk_types::WakeLevel::None,
+        header_digest: item.header.digest().unwrap(),
+        epoch: item.epoch,
+        franking_tag: rtk_crypto::FrankingTag([0; 32]),
+    };
+    e.process_delivery(rtk_proto::Deliver {
+        annotation: rtk_proto::Signed::sign(annotation, &world.pki.broker).unwrap(),
+        header: item.header,
+        mls: item.mls,
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        e.fork_response(space).await.unwrap(),
+        rtk_sdk::ForkResponse::BrokerSuccession { .. }
+    ));
+    let Some(vote) = prior.filter(|_| !replace) else {
+        // Even after an intact vote this evidence belongs in the appointment.
+        // The common checkpoint must end before the disputed position,
+        // even if the last retained row agrees with the inspection.
+        let inspected = rtk_proto::Signed::sign(
+            rtk_broker::succession::Offer {
+                files: None,
+                checked_at: world.pki.now(),
+                epoch: e.space_info(space).await.unwrap().epoch,
+                generations: Default::default(),
+                proposal,
+            },
+            &signer(&SECOND),
+        )
+        .unwrap();
+        let history = e.succession_history(inspected.clone()).await.unwrap();
+        assert!(history.statement.conflict.is_some());
+        let draft = rtk_sdk::FreshDraft {
+            offer: inspected.clone(),
+            reports: vec![history],
+            members: None,
+        };
+        let agreements = vec![agree_to_roster(e, draft.clone()).await];
+        if replace {
+            // Even a proved conflict cannot release a vote unilaterally.
+            assert!(matches!(
+                e.appoint_fresh(draft.clone(), agreements.clone()).await,
+                Err(error) if error.outcome() == Outcome::CasConflict
+            ));
+            let request = e.retire_vote(space).await.unwrap();
+            let key = signer(&SECOND);
+            let receipt = rtk_proto::Signed::sign(
+                rtk_delivery::Retirement {
+                    decision: request.statement.0.statement.decision,
+                    server: key.verifying_key(),
+                },
+                &key,
+            )
+            .unwrap();
+            e.record_retirement(receipt).await.unwrap();
+        }
+        let (plan, review) = e
+            .appoint_fresh(draft.clone(), agreements.clone())
+            .await
+            .unwrap();
+        assert_eq!(plan.fork, Some(seq));
+        assert_eq!(plan.statement.anchor.seq, Seq(seq.0 - 1));
+        let id = review.unwrap_err();
+        let pending = e.proposal(id).await.unwrap();
+        assert!(
+            pending
+                .text
+                .contains(&format!("conflicting records at position {}", seq.0))
+        );
+        let yes = e
+            .confirm_proposal(
+                pending.proposal,
+                CeremonyDecision::Confirm,
+                CeremonyChannel::SeparateDevice,
+            )
+            .await
+            .unwrap();
+        e.confirm_fresh(id, yes).await.unwrap();
+        let ballot = e.appoint_fresh(draft, agreements).await.unwrap().1.unwrap();
+        e.certify_fresh(rtk_broker::succession::fresh::Certificate {
+            offer: inspected,
+            ballots: vec![ballot],
+        })
+        .await
+        .unwrap();
+        a.member.reopen(&world.pki).await;
+        let e = &a.member.endpoint;
+        assert_eq!(e.appointed_space(space).await.unwrap().0, plan);
+        assert!(matches!(
+            e.fork_response(space).await.unwrap(),
+            rtk_sdk::ForkResponse::BrokerSuccession { .. }
+        ));
+        return;
+    };
+    assert_eq!(
+        e.succession_vote(space).await.unwrap_err().outcome(),
+        Outcome::Fenced
+    );
+    a.member.reopen(&world.pki).await;
+    let e = &a.member.endpoint;
+    assert!(!e.succession_routes().await.unwrap().contains(&space));
+    assert!(!e.has_successor(space).await.unwrap());
+    for error in [
+        e.succession_vote(space).await.unwrap_err(),
+        e.approve_succession(proposal.clone(), None)
+            .await
+            .unwrap_err(),
+        e.check_succession_votes(proposal, vec![vote])
+            .await
+            .unwrap_err(),
+    ] {
+        assert_eq!(error.outcome(), Outcome::Fenced);
+        assert!(
+            error
+                .explanation()
+                .unwrap()
+                .contains("fresh encrypted group")
+        );
+    }
+    assert_eq!(
+        e.sequencer_key(space).await.unwrap(),
+        world.pki.broker.verifying_key()
+    );
+}
+
+/// The first post lost its landing report, the second its redemption
+/// answer. A poster repeating the same ciphertext must learn one landing
+/// for each, even when its receipt and annotation have different signers.
+async fn interrupted_posts() {
+    use rtk_sdk::links::{DropSpec, LinkCreate, LinkCredential};
+    let mut world = World::new().await;
+    let first = world.start(world.env.seed, None).await.unwrap();
+    world.listen = first.local_addr();
+    let mut a = Seat::new(&world.env, &world.pki, &first, 9251).await;
+    let stranger = Seat::new(&world.env, &world.pki, &first, 9252).await;
+    sdk::introduce(&a.member, &stranger.member).await;
+    let e = a.member.endpoint.clone();
+    let space = e
+        .create_space(
+            world.pki.template(rtk_policy::SpaceTemplate::Team),
+            SpaceKind::Group,
+        )
+        .await
+        .unwrap();
+    e.publish_space(&a.client, space).await.unwrap();
+    a.client.register_endpoint_state().await.unwrap();
+    name_successor(&a, space).await;
+    let network = sdk::loopback_network(
+        &world.env.ca,
+        world.pki.clock.clone(),
+        &[world.listen.port()],
+    );
+    let origin = format!("https://{}", world.listen);
+    let input = LinkCreate {
+        space,
+        level: rtk_types::LinkLevel::L1,
+        verb: rtk_links::LinkVerb::Post,
+        mode: rtk_links::RetrievalMode::Repeatable,
+        messages: Vec::new(),
+        expiry: e.now().saturating_add(rtk_types::DurationMs::from_hours(2)),
+        rights: Default::default(),
+        paste: false,
+        drop: Some(DropSpec {
+            offer: None,
+            uses: 5,
+            secret_receiver: None,
+        }),
+        shortener: None,
+        join: None,
+        enroll: None,
+    };
+    let link = e
+        .prepare_link(input.clone(), origin.clone(), None)
+        .await
+        .unwrap()
+        .link;
+    let created = a.client.create_link(link).await.unwrap();
+    let url = LinkCredential::parse(created.credential.as_ref().unwrap())
+        .unwrap()
+        .share_url()
+        .unwrap()
+        .to_string();
+    let descriptor = e.open_drop_box(&url, None, &network).await.unwrap();
+    let outside = &stranger.member.endpoint;
+    outside.open_drop_box(&url, None, &network).await.unwrap();
+    stranger.client.stop().await.unwrap();
+    let receiver: age::x25519::Recipient = descriptor.receiver.age_recipient.parse().unwrap();
+    let bodies = [b"landed before".as_slice(), b"accepted before", b"new post"]
+        .map(|bytes| age::encrypt(&receiver, bytes).unwrap());
+    failpoints::set("dropbox.before_landing", Action::Error);
+    for (n, bytes) in bodies[..2].iter().enumerate() {
+        if n == 1 {
+            failpoints::set("dropbox.after_redemption", Action::Error);
+        }
+        let reached = async {
+            loop {
+                a.client.drive_deposits().await.unwrap();
+                if a.client
+                    .link_get(space, link, origin.clone())
+                    .await
+                    .unwrap()
+                    .redemptions
+                    == n as u32 + 1
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        };
+        tokio::select! {
+            result = e.post_deposit(link, bytes.clone(), &network) => panic!("premature answer {result:?}"),
+            waited = tokio::time::timeout(sdk::WAIT, reached) => waited.unwrap(),
+        }
+    }
+    failpoints::remove("dropbox.before_landing");
+    failpoints::remove("dropbox.after_redemption");
+    let external = |items: Vec<rtk_sdk::HistoryEntry>| {
+        items
+            .into_iter()
+            .filter(|item| item.kind == rtk_types::Kind::External)
+            .map(|item| item.message)
+            .collect::<Vec<_>>()
+    };
+    let original = external(e.history(space).await.unwrap());
+    assert_eq!(original.len(), 1);
+    a.client.read_through(space, sdk::WAIT).await.unwrap();
+    a.client.synchronize_evidence(space).await.unwrap();
+    a.client.stop().await.unwrap();
+    // Complete the signed audit pass before stopping the original service.
+    assert!(
+        !first
+            .audit_records(Scope::Space(space), 1)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    first.shutdown().await;
+    let proposal = world.propose(space, SECOND).await.unwrap();
+    let vote = a.vote(&proposal).await;
+    let decision = Appointment {
+        continuity: None,
+        statement: vote.statement.decision.clone(),
+        votes: vec![vote],
+    };
+    let second = world.start(SECOND, Some(decision.clone())).await.unwrap();
+    e.adopt_succession(proposal, decision, second.installed(space).await.unwrap())
+        .await
+        .unwrap();
+    a.connect(&world, space, second.local_addr()).await;
+    a.client.refresh_authority().await.unwrap();
+    let mut landed = Vec::new();
+    let repeat = bodies[2].clone();
+    for (i, bytes) in bodies.into_iter().enumerate() {
+        if i == 2 {
+            // Home is gone. After its heads age, the third post still
+            // reaches the old box but no new box can be created.
+            world.clock.set(6 * 60 * 1000);
+            a.client.refresh_authority().await.unwrap();
+            // Repeating the original intent retrieves its durable result.
+            let same = e
+                .prepare_link(input.clone(), origin.clone(), None)
+                .await
+                .unwrap();
+            assert_eq!(same.link, link);
+            let mut another = input.clone();
+            another.expiry = e.now().saturating_add(rtk_types::DurationMs::from_hours(1));
+            let Err(error) = e.prepare_link(another, origin.clone(), None).await else {
+                panic!("a new box requires home authority");
+            };
+            assert_eq!(error.outcome(), Outcome::PolicyInputStale);
+        }
+        let summary = a
+            .client
+            .link_get(space, link, origin.clone())
+            .await
+            .unwrap();
+        assert_eq!(summary.redemptions, 2);
+        assert_eq!(summary.state, rtk_links::machine::State::Live);
+        let drive = async {
+            loop {
+                a.client.drive_deposits().await.unwrap();
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        };
+        let annotation = tokio::select! {
+            result = e.post_deposit(link, bytes, &network) => result.unwrap_or_else(|error| panic!("deposit {i}: {error}")),
+            () = drive => unreachable!(),
+        };
+        landed.push(annotation.statement.message_ref());
+    }
+    assert_eq!(landed[0], original[0]);
+    // A bearer can make the same post but cannot confer a new server
+    // pin. Only the member has verified this appointment.
+    assert!(matches!(
+        outside
+            .post_deposit(link, repeat, &network)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::OutcomeUnknown { .. }
+    ));
+    assert_eq!(landed, external(e.history(space).await.unwrap()));
+    assert_eq!(
+        a.client
+            .link_get(space, link, origin)
+            .await
+            .unwrap()
+            .redemptions,
+        3
+    );
+    a.client.stop().await.unwrap();
+    second.shutdown().await;
+}
+
+async fn agree_to_roster(
+    endpoint: &rtk_sdk::Endpoint,
+    draft: impl Into<rtk_sdk::FreshDraft>,
+) -> rtk_proto::Signed<rtk_sdk::RecoveryAgreement> {
+    let draft = draft.into();
+    let id = match endpoint.agree_draft(draft.clone()).await.unwrap().1 {
+        Ok(signed) => return signed,
+        Err(id) => id,
+    };
+    let pending = endpoint.proposal(id).await.unwrap();
+    let yes = endpoint
+        .confirm_proposal(
+            pending.proposal,
+            CeremonyDecision::Confirm,
+            CeremonyChannel::SeparateDevice,
+        )
+        .await
+        .unwrap();
+    endpoint.confirm_membership(id, yes).await.unwrap();
+    endpoint.agree_draft(draft).await.unwrap().1.unwrap()
+}
+
+/// The endpoint can check intact signed history on both sides of the
+/// in-memory sender-chain cache boundary (§§7.7, 9.1, 18.4).
+async fn long_tail(controls: bool) {
+    let world = World::new().await;
+    let broker = world.start(world.env.seed, None).await.unwrap();
+    let a = Seat::new(&world.env, &world.pki, &broker, 9290).await;
+    let mut b = Seat::new(&world.env, &world.pki, &broker, 9291).await;
+    sdk::introduce(&a.member, &b.member).await;
+    let owner = &a.member.endpoint;
+    let space = owner
+        .create_space(
+            world.pki.template(rtk_policy::SpaceTemplate::Direct),
+            SpaceKind::Direct {
+                peer: b.member.principal,
+            },
+        )
+        .await
+        .unwrap();
+    owner.publish_space(&a.client, space).await.unwrap();
+    joins(&a, &b, space).await;
+    name_successor(&a, space).await;
+    let agreed = a.say(space, "last common message").await;
+    b.sees(space, agreed, &["last common message"]).await;
+    b.client.stop().await.unwrap();
+    if controls {
+        let before = owner.space_info(space).await.unwrap();
+        let subscription = owner
+            .set_subscription(space, before.main_thread, true)
+            .await
+            .unwrap();
+        a.client
+            .wait_accepted(subscription, sdk::WAIT)
+            .await
+            .unwrap();
+        // Introducing the second member already recorded the later KT head.
+        let comparison = owner.send_checkpoint(space).await.unwrap();
+        a.client.wait_accepted(comparison, sdk::WAIT).await.unwrap();
+        let discard = a.say(space, "temporary").await;
+        sdk::eventually(owner, || async {
+            owner.space_info(space).await.unwrap().cursor == discard
+        })
+        .await;
+        let target = owner
+            .history(space)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|m| m.message.seq == discard)
+            .unwrap()
+            .message;
+        a.client
+            .burn(owner.request_burn(target).await.unwrap())
+            .await
+            .unwrap();
+        sdk::eventually(owner, || async {
+            owner.space_info(space).await.unwrap().epoch == before.epoch + 1
+        })
+        .await;
+        let proposal = world.propose(space, SECOND).await.unwrap();
+        let offer = rtk_proto::Signed::sign(
+            rtk_broker::succession::Offer {
+                files: None,
+                checked_at: world.pki.now(),
+                epoch: before.epoch + 1,
+                generations: Default::default(),
+                proposal,
+            },
+            &signer(&SECOND),
+        )
+        .unwrap();
+        let reports = vec![
+            owner.succession_history(offer.clone()).await.unwrap(),
+            b.member
+                .endpoint
+                .succession_history(offer.clone())
+                .await
+                .unwrap(),
+        ];
+        let draft = rtk_sdk::FreshDraft {
+            offer,
+            reports,
+            members: None,
+        };
+        for e in [owner, &b.member.endpoint] {
+            let plan = e.draft_fresh(draft.clone()).await.unwrap();
+            assert_eq!(plan.statement.anchor.seq, agreed);
+        }
+        a.client.close().await;
+        broker.shutdown().await;
+        return;
+    }
+    for count in 1..=256 {
+        let seq = a.say(space, "after the checkpoint").await;
+        if count < 255 {
+            continue;
+        }
+        assert_eq!(seq.0, agreed.0 + count);
+        sdk::eventually(owner, || async {
+            owner.space_info(space).await.unwrap().cursor == seq
+        })
+        .await;
+        // Compare at both lengths. Commit the decision only at the final tip.
+        let proposal = world.propose(space, SECOND).await.unwrap();
+        let offer = rtk_proto::Signed::sign(
+            rtk_broker::succession::Offer {
+                files: None,
+                checked_at: world.pki.now(),
+                epoch: 1,
+                generations: Default::default(),
+                proposal,
+            },
+            &signer(&SECOND),
+        )
+        .unwrap();
+        let reports = vec![
+            owner.succession_history(offer.clone()).await.unwrap(),
+            b.member
+                .endpoint
+                .succession_history(offer.clone())
+                .await
+                .unwrap(),
+        ];
+        let draft = rtk_sdk::FreshDraft {
+            offer: offer.clone(),
+            reports: reports.clone(),
+            members: None,
+        };
+        let left = owner.draft_fresh(draft.clone()).await.unwrap();
+        let right = b.member.endpoint.draft_fresh(draft.clone()).await.unwrap();
+        assert_eq!(left, right);
+        assert_eq!(left.statement.anchor.seq, agreed);
+        assert_eq!(left.end, seq);
+        if count == 256 {
+            use rtk_broker::succession::fresh::Certificate;
+            let people = [owner, &b.member.endpoint];
+            let mut ballots = vec![];
+            let mut agreements = vec![];
+            for e in people {
+                agreements.push(agree_to_roster(e, draft.clone()).await);
+            }
+            for e in people {
+                let id = e
+                    .appoint_fresh(draft.clone(), agreements.clone())
+                    .await
+                    .unwrap()
+                    .1
+                    .unwrap_err();
+                let pending = e.proposal(id).await.unwrap();
+                let yes = e
+                    .confirm_proposal(
+                        pending.proposal,
+                        CeremonyDecision::Confirm,
+                        CeremonyChannel::SeparateDevice,
+                    )
+                    .await
+                    .unwrap();
+                e.confirm_fresh(id, yes).await.unwrap();
+                ballots.push(
+                    e.appoint_fresh(draft.clone(), agreements.clone())
+                        .await
+                        .unwrap()
+                        .1
+                        .unwrap(),
+                );
+            }
+            // The original broker still has the first omitted message. Its
+            // real signed delivery must not change the shorter voter's report.
+            let late = Seq(agreed.0 + 1);
+            let row = world
+                .primary
+                .read_space_from(space, late, 1)
+                .await
+                .unwrap()
+                .pop()
+                .unwrap();
+            let rtk_broker::wire::LogRecord::Message(item) =
+                rtk_broker::wire::LogRecord::decode(&row.ciphertext).unwrap()
+            else {
+                panic!("expected the first omitted message")
+            };
+            let annotation = reports[0]
+                .statement
+                .records
+                .iter()
+                .find(|r| r.statement.seq == late)
+                .unwrap()
+                .clone();
+            let peer = &b.member.endpoint;
+            let received = peer
+                .process_delivery(rtk_proto::Deliver {
+                    annotation,
+                    header: item.header,
+                    mls: item.mls,
+                })
+                .await
+                .unwrap();
+            assert_eq!(peer.space_info(space).await.unwrap().cursor, agreed);
+            assert!(received.is_empty());
+            let mut certificate = Certificate { offer, ballots };
+            for late in [false, true] {
+                if late {
+                    b.member.reopen(&world.pki).await;
+                    world.clock.set(61 * 60 * 1000);
+                    let mut inspection = certificate.offer.statement.clone();
+                    inspection.checked_at = world.pki.now();
+                    certificate.offer =
+                        rtk_proto::Signed::sign(inspection, &signer(&SECOND)).unwrap();
+                }
+                let people = [owner, &b.member.endpoint];
+                let mut approvals = Vec::new();
+                for e in people {
+                    approvals.push(agree_to_roster(e, certificate.clone()).await);
+                }
+                // Bob's process stops before assembly. When he resumes,
+                // both sides can use renewed agreements to the same plan.
+                for e in people.into_iter().take(if late { 2 } else { 1 }) {
+                    let prepared = e
+                        .assemble_fresh(certificate.clone(), approvals.clone())
+                        .await
+                        .unwrap();
+                    assert_eq!(prepared, left);
+                }
+            }
+            // A consent waiting for a controller must not be renewed from
+            // the archive alone. The absent person can return on day three
+            // without changing the appointment or asking the others again.
+            use rtk_proto::{
+                ConsentAction, ConsentDecision, ConsentRule, ConsentScope, ConsentSubject,
+            };
+            b.member
+                .narrow_consent(
+                    &world.pki,
+                    vec![
+                        ConsentRule::new(
+                            ConsentSubject::Anyone,
+                            ConsentAction::Contact,
+                            ConsentDecision::Ask,
+                            None,
+                            ConsentScope::Global,
+                            Some(
+                                world
+                                    .pki
+                                    .now()
+                                    .saturating_add(rtk_types::DurationMs::from_days(29)),
+                            ),
+                            false,
+                            None,
+                            None,
+                        )
+                        .unwrap(),
+                    ],
+                    &[
+                        ConsentAction::Admission,
+                        ConsentAction::Dispatch,
+                        ConsentAction::Wake,
+                    ],
+                )
+                .await;
+            let letters = owner.fresh_invitations(left.destination).await.unwrap();
+            assert_eq!(letters.len(), 1);
+            assert_eq!(letters[0].0, b.member.principal);
+            let letter = &letters[0].1;
+            let first = b
+                .member
+                .endpoint
+                .consent_fresh(letter.clone())
+                .await
+                .unwrap();
+            world.clock.set(3 * 24 * 60 * 60 * 1000);
+            b.member.reopen(&world.pki).await;
+            let returned = &b.member.endpoint;
+            assert!(first.consent.statement.expiry < world.pki.now());
+            assert_eq!(
+                returned
+                    .consent_fresh(letter.clone())
+                    .await
+                    .unwrap_err()
+                    .outcome(),
+                Outcome::CeremonyRequired
+            );
+            let mut inspection = certificate.offer.statement.clone();
+            inspection.checked_at = world.pki.now();
+            certificate.offer = rtk_proto::Signed::sign(inspection, &signer(&SECOND)).unwrap();
+            let renewal = agree_to_roster(returned, certificate).await;
+            assert_eq!(renewal.statement.plan, left.agreement_id().unwrap());
+            let second = returned.consent_fresh(letter.clone()).await.unwrap();
+            assert_eq!(second.consent.statement.space, left.destination);
+            assert!(second.consent.statement.expiry > world.pki.now());
+            assert_ne!(
+                first.consent.statement.key_package_ref,
+                second.consent.statement.key_package_ref
+            );
+            assert_eq!(
+                second,
+                returned.consent_fresh(letter.clone()).await.unwrap()
+            );
+        }
+    }
+    a.client.stop().await.unwrap();
+    broker.shutdown().await;
+}
+
+/// §18.4 counts administrators at the fenced decision. Expiry on
+/// opposite sides of that lock must give opposite answers on restart.
+async fn temporary_administrator(expire_before_transfer: bool) {
+    let world = World::new().await;
+    let first = world.start(world.env.seed, None).await.unwrap();
+    let a = Seat::new(&world.env, &world.pki, &first, 9241).await;
+    let b = Seat::new(&world.env, &world.pki, &first, 9242).await;
+    sdk::introduce(&a.member, &b.member).await;
+    let owner = &a.member.endpoint;
+    let space = owner
+        .create_space(
+            world.pki.template(rtk_policy::SpaceTemplate::Team),
+            SpaceKind::Group,
+        )
+        .await
+        .unwrap();
+    owner.publish_space(&a.client, space).await.unwrap();
+    joins(&a, &b, space).await;
+    let end = owner
+        .now()
+        .saturating_add(rtk_types::DurationMs::from_mins(10));
+    let role = rtk_sdk::RoleWrite {
+        role: "deputy".into(),
+        expected: Generation(0),
+        rights: [rtk_policy::Right::new("space:admin").unwrap()].into(),
+        constraints: Default::default(),
+        holders: [b.member.principal].into(),
+        parents: Vec::new(),
+        expires: Some(end),
+        reason: "temporary administrator".into(),
+        stop: Default::default(),
+    };
+    let id = owner
+        .write_role(space, role, rtk_sdk::RoleMutation::Create)
+        .await
+        .unwrap();
+    let seq = a.client.wait_accepted(id, sdk::WAIT).await.unwrap();
+    a.sees(space, seq, &[]).await;
+    name_successor(&a, space).await;
+    let tip = a.say(space, "before the deadline").await;
+    b.sees(space, tip, &["before the deadline"]).await;
+    a.client.stop().await.unwrap();
+    b.client.stop().await.unwrap();
+    // Complete the signed audit pass before stopping the original service.
+    assert!(
+        !first
+            .audit_records(Scope::Space(space), 1)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    first.shutdown().await;
+    let proposal = world.propose(space, SECOND).await.unwrap();
+    if expire_before_transfer {
+        // Even a second administrator attesting to the same current rules
+        // cannot justify discarding the role change that established them.
+        let offer = rtk_proto::Signed::sign(
+            rtk_broker::succession::Offer {
+                files: None,
+                checked_at: world.pki.now(),
+                epoch: owner.space_info(space).await.unwrap().epoch,
+                generations: Default::default(),
+                proposal: proposal.clone(),
+            },
+            &signer(&SECOND),
+        )
+        .unwrap();
+        let full = owner.succession_history(offer.clone()).await.unwrap();
+        let mut shorter = b
+            .member
+            .endpoint
+            .succession_history(offer.clone())
+            .await
+            .unwrap()
+            .statement;
+        shorter.records.retain(|row| row.statement.seq < seq);
+        let key = b
+            .member
+            .keystore
+            .signing_key(rtk_sdk::DEVICE_KEY)
+            .unwrap()
+            .unwrap();
+        let draft = rtk_sdk::FreshDraft {
+            offer,
+            reports: vec![full, rtk_proto::Signed::sign(shorter, &key).unwrap()],
+            members: None,
+        };
+        assert!(matches!(
+            owner.draft_fresh(draft).await,
+            Err(SdkError::SuccessionHistory(rtk_broker::succession::HistoryGap::Governance { position })) if position == seq.0
+        ));
+    }
+    let votes = vec![a.vote(&proposal).await, b.vote(&proposal).await];
+    let decision = Appointment {
+        continuity: None,
+        statement: votes[0].statement.decision.clone(),
+        votes,
+    };
+    if expire_before_transfer {
+        world.clock.set(660_000);
+        let refused = world.start(SECOND, Some(decision)).await;
+        let refusal = refused.err().unwrap();
+        assert_eq!(refusal.outcome(), Outcome::PolicyDenied, "{refusal:?}");
+        let lease = SequencerLease::new(proposal.authority.generation, proposal.previous);
+        drop(world.primary.sequenced(space, lease).await.unwrap());
+        return;
+    }
+    failpoints::set("succession.after_primary", Action::Error);
+    let interrupted = world.start(SECOND, Some(decision.clone())).await;
+    failpoints::remove("succession.after_primary");
+    assert!(matches!(
+        interrupted,
+        Err(rtk_broker::BrokerError::Refused(Outcome::Fenced))
+    ));
+    world.clock.set(660_000);
+    let second = world.start(SECOND, None).await.unwrap();
+    let installed = second.installed(space).await.unwrap();
+    assert!(installed.statement.1 < end);
+    assert!(owner.now() >= end);
+    for seat in [&a, &b] {
+        seat.member
+            .endpoint
+            .adopt_succession(proposal.clone(), decision.clone(), installed.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            seat.member.endpoint.sequencer_key(space).await.unwrap(),
+            second.verifying_key()
+        );
+    }
+    second.shutdown().await;
+}
+
+async fn postgres_journey(lose_quorum: bool) {
+    if let Some(world) = postgres_world().await {
+        journey(world, lose_quorum).await;
+    }
+}
+
+async fn postgres_world()
+-> Option<World<rtk_store_pg::PostgresPrimaryStore, rtk_store_pg::PostgresJournalStore>> {
+    let env = Env::new(Backend::Postgres).await?;
+    let pg = env.pg.as_ref().unwrap();
+    let primary = rtk_store_pg::PostgresPrimaryStore::from_pool(pg.pool(&pg.primary, 16))
+        .await
+        .unwrap();
+    let authority =
+        rtk_store_pg::PostgresJournalStore::from_pool(pg.pool(&pg.authority, 8), &primary)
+            .await
+            .unwrap();
+    let evidence =
+        rtk_store_pg::PostgresJournalStore::from_pool(pg.pool(&pg.evidence, 8), &primary)
+            .await
+            .unwrap();
+    Some(World::with_stores(primary, authority, evidence, env))
+}
+
+// A genuine signature and a self-consistent chain are insufficient. A new
+// replay must extend both the endpoint's records and the quorum's checkpoint.
+async fn rejected_replay(
+    member: &sdk::Member,
+    pki: &sdk::Pki,
+    key: &SigningKey,
+    space: SpaceId,
+    generation: Generation,
+    entries: Vec<rtk_proto::JournalEntry>,
+) {
+    let endpoint = &member.endpoint;
+    let nonce = endpoint.begin_evidence_replay(space).await.unwrap();
+    let mut head = endpoint.replay_evidence(space, entries).await.unwrap();
+    head.generation = generation;
+    let proof = rtk_proto::Signed::sign(
+        rtk_sdk::EvidenceHead {
+            space,
+            nonce,
+            head,
+            at: pki.now(),
+            gaps: Default::default(),
+            claims: Default::default(),
+        },
+        key,
+    )
+    .unwrap();
+    assert_eq!(
+        endpoint
+            .finish_evidence_replay(proof, None)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::OutcomeUnknown {
+            reason: Some(rtk_types::UnknownReason::EvidenceGap)
+        }
+    );
+}
+
+// Keep the folder through startup sweeps too. The early exit when
+// PostgreSQL loses its quorum must also lift this process-wide fault.
+struct PendingUnlink;
+
+impl PendingUnlink {
+    const POINT: &'static str = "blob.after_inventory_delete";
+
+    fn interrupt() -> Self {
+        failpoints::set(Self::POINT, Action::Error);
+        Self
+    }
+}
+
+impl Drop for PendingUnlink {
+    fn drop(&mut self) {
+        failpoints::remove(Self::POINT);
+    }
+}
+
+/// Both files of the first message still open, and nothing was reported lost.
+async fn files_stay(seat: &Seat, space: SpaceId, message: rtk_types::MessageRef) -> bool {
+    let endpoint = &seat.member.endpoint;
+    for (index, text) in [b"before the move".as_slice(), b"still here"]
+        .iter()
+        .enumerate()
+    {
+        let read = endpoint
+            .read_attachment(message, index, 4096, &seat.client)
+            .await;
+        assert_eq!(read.unwrap().as_slice(), *text);
+    }
+    endpoint.lost_files(space).await.unwrap().is_none()
+}
+
+async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 'static>(
+    world: World<P, J>,
+    lose_quorum: bool,
+) {
+    let World {
+        listen: _,
+        replacements: _,
+        push,
+        clock,
+        env,
+        pki,
+        primary,
+        authority,
+        evidence,
+    } = &world;
+    let first = world.start(env.seed, None).await.unwrap();
+    assert_eq!(first.verifying_key(), pki.broker.verifying_key());
+    let mut a = Seat::new(env, pki, &first, 9201).await;
+    let mut b = Seat::new(env, pki, &first, 9202).await;
+    sdk::introduce(&a.member, &b.member).await;
+    let owner = &a.member.endpoint;
+    let platform = rtk_sdk::PushPlatform::Apns;
+    b.member
+        .endpoint
+        .register_push(platform, vec![38; 32])
+        .await
+        .unwrap();
+    sdk::eventually(&b.member.endpoint, || async {
+        b.member.endpoint.push_status().await.unwrap() == rtk_sdk::PushStatus::Registered(platform)
+    })
+    .await;
+    let space = owner
+        .create_space(
+            pki.template(rtk_policy::SpaceTemplate::Direct),
+            SpaceKind::Direct {
+                peer: b.member.principal,
+            },
+        )
+        .await
+        .unwrap();
+    let scope = Scope::Space(space);
+    owner.publish_space(&a.client, space).await.unwrap();
+    a.client.flush();
+    joins(&a, &b, space).await;
+    assert_eq!(
+        world.propose(space, SECOND).await.unwrap_err().outcome(),
+        Outcome::PolicyDenied
+    );
+    let successors = [SECOND, THIRD, FOURTH].map(|seed| {
+        BrokerKeys::from_seed(&seed, "rtk.broker.kt")
+            .unwrap()
+            .broker_id()
+    });
+    let generation = owner.space_info(space).await.unwrap().policy_generation;
+    // Naming a replacement cannot grant general policy administration.
+    assert_eq!(
+        owner
+            .change_space_policy(
+                space,
+                generation,
+                rtk_sdk::space_management::PolicyChange {
+                    successors: Some(successors.into()),
+                    approval_threshold: Some(2),
+                    ..Default::default()
+                }
+            )
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    let (change, _) = owner
+        .change_space_policy(
+            space,
+            generation,
+            rtk_sdk::space_management::PolicyChange {
+                successors: Some(successors.into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    a.client.flush();
+    a.client.wait_accepted(change, sdk::WAIT).await.unwrap();
+    // Publication can stop on either side of the atomic name change.
+    // A retry must find either no file or the complete projection.
+    if env.backend == Backend::Sqlite {
+        for (point, published) in [
+            ("succession.before_feed_write", false),
+            ("succession.after_feed_publish", true),
+        ] {
+            failpoints::set(point, Action::Error);
+            let result = owner.publish_managed_policy(&a.client, space).await;
+            failpoints::remove(point);
+            assert!(result.is_err(), "{point}");
+            assert_eq!(env.path("first/member-feed.key").exists(), published);
+        }
+    }
+    owner
+        .publish_managed_policy(&a.client, space)
+        .await
+        .unwrap();
+    // A previously authorized drop box. Direct chat does not confer a
+    // general right to create links, so use the signed broker fixture.
+    let identity = owner.identity().await.unwrap();
+    let voter = common::Identity {
+        principal: a.member.principal,
+        device: a.member.device,
+        key: a
+            .member
+            .keystore
+            .signing_key(rtk_sdk::DEVICE_KEY)
+            .unwrap()
+            .unwrap(),
+        certificate: identity.certificate,
+        credential: identity.credential,
+    };
+    let (creation, declaration, _) =
+        live_links::make_box(evidence, space, &voter, first.broker_id(), false).await;
+    let link = declaration.link;
+    a.client
+        .domain_request(
+            rtk_links::endpoint::capability(rtk_links::LinkLevel::L1)
+                .parse()
+                .unwrap(),
+            rtk_links::endpoint::CREATE.into(),
+            creation.statement,
+        )
+        .await
+        .unwrap();
+    assert!(
+        a.client
+            .link_inventory(space)
+            .await
+            .unwrap()
+            .contains_key(&link)
+    );
+    a.client.synchronize_evidence(space).await.unwrap();
+    let known = evidence.head(scope).await.unwrap();
+    assert_eq!(known.position, 1);
+    let (other_creation, other, _) =
+        live_links::make_box(evidence, space, &voter, first.broker_id(), false).await;
+    a.client
+        .domain_request(
+            rtk_links::endpoint::capability(rtk_links::LinkLevel::L1)
+                .parse()
+                .unwrap(),
+            rtk_links::endpoint::CREATE.into(),
+            other_creation.statement,
+        )
+        .await
+        .unwrap();
+    let entries = evidence.read_from(scope, 1, 128).await.unwrap();
+    assert_eq!(entries.len(), 2);
+    a.client.synchronize_evidence(space).await.unwrap();
+    // Two authorized ends survive the restart. Neither is evidence of data loss.
+    for expire in [true, false] {
+        let attachment = owner
+            .prepare_attachment(
+                space,
+                std::io::Cursor::new(vec![u8::from(expire); 16]),
+                "temporary.bin".into(),
+                "application/octet-stream".into(),
+                4096,
+                &a.client,
+            )
+            .await
+            .unwrap();
+        let blob = attachment.info().ciphertext_hash;
+        let _: rtk_broker::wire::Accepted = if expire {
+            a.client
+                .request(
+                    &rtk_broker::blob::BlobExpire {
+                        space,
+                        blob,
+                        until: pki.now(),
+                    },
+                    sdk::WAIT,
+                )
+                .await
+                .unwrap()
+        } else {
+            a.client
+                .request(&rtk_broker::blob::BlobDelete { space, blob }, sdk::WAIT)
+                .await
+                .unwrap()
+        };
+        let gone: rtk_sdk::Result<rtk_broker::blob::BlobChunk> = a
+            .client
+            .request(
+                &rtk_broker::blob::BlobGet {
+                    space,
+                    blob,
+                    index: 0,
+                },
+                sdk::WAIT,
+            )
+            .await;
+        assert_eq!(gone.unwrap_err().outcome(), Outcome::NotFound);
+    }
+    let file = owner
+        .prepare_attachment(
+            space,
+            std::io::Cursor::new(b"before the move".to_vec()),
+            "before.txt".into(),
+            "text/plain".into(),
+            4096,
+            &a.client,
+        )
+        .await
+        .unwrap();
+    let mut compose = rtk_sdk::Compose::new(
+        space,
+        owner.space_info(space).await.unwrap().main_thread,
+        rtk_proto::Payload::Text(rtk_proto::TextPayload {
+            text: "one".into(),
+            supersedes: None,
+        }),
+    );
+    compose.attachments.push(file);
+    compose.attachments.push(
+        owner
+            .prepare_attachment(
+                space,
+                std::io::Cursor::new(b"still here".to_vec()),
+                "second.txt".into(),
+                "text/plain".into(),
+                4096,
+                &a.client,
+            )
+            .await
+            .unwrap(),
+    );
+    // The draft's own time is still in the future after the takeover.
+    // Its deletion must win while the folder survives a stop.
+    let deadline = pki
+        .now()
+        .saturating_add(rtk_types::DurationMs::from_days(1));
+    let retiring = owner
+        .prepare_attachment(
+            space,
+            std::io::Cursor::new(b"retired before the move".to_vec()),
+            "retired.txt".into(),
+            "text/plain".into(),
+            4096,
+            &a.client,
+        )
+        .await
+        .unwrap();
+    let retired = retiring.info().ciphertext_hash;
+    let _: rtk_broker::wire::Accepted = a
+        .client
+        .request(
+            &rtk_broker::blob::BlobExpire {
+                space,
+                blob: retired,
+                until: deadline,
+            },
+            sdk::WAIT,
+        )
+        .await
+        .unwrap();
+    let id = owner.send(compose).await.unwrap();
+    let one = a.client.wait_accepted(id, sdk::WAIT).await.unwrap();
+    let attached = owner.sent_ref(id).await.unwrap();
+    b.sees(space, one, &["one"]).await;
+    let tip = b.say(space, "two").await;
+    a.sees(space, tip, &["one", "two"]).await;
+    a.client.synchronize_burns().await.unwrap();
+    assert_eq!(
+        a.member.endpoint.space_info(space).await.unwrap().state,
+        rtk_sdk::SpaceState::Active
+    );
+    let deletion = rtk_broker::blob::BlobDelete {
+        space,
+        blob: retired,
+    };
+    let read = rtk_broker::blob::BlobGet {
+        space,
+        blob: retired,
+        index: 0,
+    };
+    let chunk = env
+        .path("first/blobs")
+        .join(data_encoding::HEXLOWER.encode(space.as_bytes()))
+        .join(data_encoding::HEXLOWER.encode(&retired))
+        .join("0");
+    let _: rtk_broker::blob::BlobChunk = a.client.request(&read, sdk::WAIT).await.unwrap();
+    let interrupted = PendingUnlink::interrupt();
+    let reply: rtk_sdk::Result<rtk_broker::wire::Accepted> =
+        a.client.request(&deletion, sdk::WAIT).await;
+    assert!(reply.is_err());
+    let ended: rtk_sdk::Result<rtk_broker::blob::BlobChunk> =
+        a.client.request(&read, sdk::WAIT).await;
+    assert_eq!(ended.unwrap_err().outcome(), Outcome::NotFound);
+    assert!(chunk.is_file());
+    a.client.stop().await.unwrap();
+    b.client.stop().await.unwrap();
+    let audit = first.audit_records(scope, 1).await.unwrap();
+    assert!(!audit.is_empty());
+    for row in &audit {
+        row.verify(&first.verifying_key()).unwrap();
+    }
+    first.shutdown().await;
+    // The low-level link fixture appends its attempts directly. Before losing
+    // the old process permanently, let the ordinary restart replay them.
+    let replay = world.start(env.seed, None).await.unwrap();
+    replay.shutdown().await;
+    assert!(chunk.is_file());
+    let applied = primary
+        .applied_head(JournalKind::Evidence, scope)
+        .await
+        .unwrap();
+    let durable = evidence.head(scope).await.unwrap();
+    assert!(durable.position >= 2);
+    assert_eq!(
+        (applied.position, applied.hash),
+        (durable.position, durable.hash)
+    );
+    let last = primary
+        .read_space_from(space, tip, 1)
+        .await
+        .unwrap()
+        .remove(0);
+    assert_eq!(last.seq, tip);
+    // Two successive losses before writing any new item. First only the
+    // primary advanced. Then the primary and the authority journal did.
+    let holder = first.broker_id();
+    let first_acquisition = Leases::single(holder)
+        .acquire(scope, authority.head(scope).await.unwrap().generation)
+        .await
+        .unwrap();
+    primary
+        .advance_generation(space, first_acquisition.generation, holder)
+        .await
+        .unwrap();
+    // An earlier ballot arrives during an interrupted old lease acquisition.
+    // A refusal must not even finish the old lease on the two journals.
+    let before = (
+        authority.head(scope).await.unwrap(),
+        evidence.head(scope).await.unwrap(),
+    );
+    let obsolete = rtk_delivery::SuccessionStatement {
+        selection: None,
+        space,
+        new_broker: successors[0],
+        generation: first_acquisition.generation,
+        anchor: rtk_delivery::Anchor {
+            seq: Seq(tip.0 - 1),
+            hash: [61; 32],
+        },
+    };
+    let old_vote = rtk_proto::Signed::sign(
+        rtk_delivery::BindingVote {
+            retirement: None,
+            device: a.member.device,
+            decision: obsolete.clone(),
+        },
+        &voter.key,
+    )
+    .unwrap();
+    let refused = world
+        .start(
+            SECOND,
+            Some(Appointment {
+                continuity: None,
+                statement: obsolete,
+                votes: vec![old_vote],
+            }),
+        )
+        .await;
+    let error = refused.err().unwrap();
+    assert_eq!(error.outcome(), Outcome::Fenced);
+    assert!(
+        error
+            .explanation()
+            .unwrap()
+            .contains(&format!("positions {} through {}", tip.0, tip.0))
+    );
+    assert_eq!(
+        (
+            authority.head(scope).await.unwrap(),
+            evidence.head(scope).await.unwrap()
+        ),
+        before
+    );
+    drop(primary.sequenced(space, first_acquisition).await.unwrap());
+    let kept = primary.read_space_from(space, tip, 1).await.unwrap();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].ciphertext, last.ciphertext);
+    let repaired = world.propose(space, SECOND).await.unwrap();
+    assert_eq!(repaired.authority.generation, first_acquisition.generation);
+    assert_eq!(repaired.evidence.generation, first_acquisition.generation);
+    let old = Leases::single(holder)
+        .acquire(scope, first_acquisition.generation)
+        .await
+        .unwrap();
+    primary
+        .advance_generation(space, old.generation, holder)
+        .await
+        .unwrap();
+    authority
+        .advance_generation(scope, old.generation, holder)
+        .await
+        .unwrap();
+    assert_eq!(
+        evidence.head(scope).await.unwrap().generation,
+        first_acquisition.generation
+    );
+    let proposal = world.propose(space, SECOND).await.unwrap();
+    assert_eq!(proposal.history.len() as u64, tip.0);
+    let inspection = rtk_broker::succession::Offer {
+        files: None,
+        epoch: 1,
+        generations: Default::default(),
+        checked_at: pki
+            .now()
+            .checked_sub(rtk_types::DurationMs::from_mins(6))
+            .unwrap(),
+        proposal: proposal.clone(),
+    };
+    let stale = rtk_proto::Signed::sign(inspection.clone(), &signer(&SECOND)).unwrap();
+    assert_eq!(
+        owner.inspect_succession(stale).await.unwrap_err().outcome(),
+        Outcome::PolicyStaleSyncRequired
+    );
+    let untrusted = rtk_proto::Signed::sign(inspection, &pki.broker).unwrap();
+    assert_eq!(
+        owner
+            .inspect_succession(untrusted)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::SignatureInvalid
+    );
+    assert_eq!(
+        world.propose(space, [93; 32]).await.unwrap_err().outcome(),
+        Outcome::PolicyDenied
+    );
+    // Even with every message present, this would silently lose evidence.
+    for prefix in [true, false] {
+        let mut wrong = proposal.clone();
+        if prefix {
+            wrong.evidence.position = known.position;
+            wrong.evidence.hash = known.hash;
+        } else {
+            wrong.evidence.hash.0[0] ^= 1;
+        }
+        let error = owner.approve_succession(wrong, None).await.unwrap_err();
+        assert_eq!(error.outcome(), Outcome::Fenced);
+        assert!(error.explanation().unwrap().contains("execution evidence"));
+        assert!(owner.succession_vote(space).await.unwrap().is_none());
+    }
+    // A shorter report, a local gap, and a disagreement inside the
+    // overlap are distinct. Neither side can choose a convenient prefix.
+    let mut short = proposal.clone();
+    short.history.truncate(usize::try_from(tip.0 - 2).unwrap());
+    let mut long = proposal.clone();
+    long.history.extend([[91; 32], [92; 32]]);
+    let mut different = short.clone();
+    different.history[0][0] ^= 1;
+    for (wrong, expected, detail) in [
+        (
+            short,
+            Outcome::Fenced,
+            format!("leave out positions {} through {}", tip.0 - 1, tip.0),
+        ),
+        (
+            long,
+            Outcome::Fenced,
+            format!("missing positions {} through {}", tip.0 + 1, tip.0 + 2),
+        ),
+        (
+            different,
+            Outcome::HeaderMismatch,
+            "differ at position 1".to_owned(),
+        ),
+    ] {
+        let error = owner.approve_succession(wrong, None).await.unwrap_err();
+        assert_eq!(error.outcome(), expected);
+        assert!(error.explanation().unwrap().contains(&detail), "{error}");
+        assert!(owner.succession_vote(space).await.unwrap().is_none());
+        assert!(owner.succession_routes().await.unwrap().is_empty());
+        assert_eq!(owner.space_info(space).await.unwrap().cursor, tip);
+    }
+    // Verification of one inspection does not extend to a confirmation
+    // after it expired, or to the ordering-only proposal for another server.
+    let third_proposal = world.propose(space, THIRD).await.unwrap();
+    let at = pki
+        .now()
+        .checked_sub(rtk_types::DurationMs::from_mins(4))
+        .unwrap();
+    let report = rtk_broker::succession::Offer {
+        files: None,
+        checked_at: at,
+        epoch: 1,
+        generations: Default::default(),
+        proposal: third_proposal.clone(),
+    };
+    owner
+        .inspect_succession(rtk_proto::Signed::sign(report, &signer(&THIRD)).unwrap())
+        .await
+        .unwrap();
+    let Err(SdkError::CeremonyRequired(review)) =
+        owner.approve_succession(third_proposal, None).await
+    else {
+        panic!("review required")
+    };
+    let displayed = owner.proposal(review).await.unwrap();
+    assert!(displayed.text.contains(&at.rfc3339()));
+    let approval = owner
+        .confirm_proposal(
+            displayed.proposal,
+            CeremonyDecision::Confirm,
+            CeremonyChannel::SeparateDevice,
+        )
+        .await
+        .unwrap();
+    clock.set(120_000);
+    assert_eq!(
+        owner
+            .confirm_succession(review, approval)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyStaleSyncRequired
+    );
+    clock.set(0);
+    assert!(owner.succession_vote(space).await.unwrap().is_none());
+    let vote = a.vote(&proposal).await;
+    let retry = owner
+        .approve_succession(proposal.clone(), None)
+        .await
+        .unwrap();
+    assert_eq!(retry, vote);
+    assert_eq!(
+        vote.statement.decision.generation,
+        Generation(old.generation.0 + 1)
+    );
+    let new = SequencerLease::new(vote.statement.decision.generation, successors[0]);
+    let mut appointment = Appointment {
+        continuity: None,
+        statement: vote.statement.decision.clone(),
+        votes: vec![vote.clone()],
+    };
+    assert!(
+        world
+            .start(SECOND, Some(appointment.clone()))
+            .await
+            .is_err()
+    );
+    appointment.votes.push(vote);
+    assert!(
+        world
+            .start(SECOND, Some(appointment.clone()))
+            .await
+            .is_err()
+    );
+    let competing = world.propose(space, THIRD).await.unwrap();
+    assert_eq!(
+        owner
+            .approve_succession(competing, None)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::CasConflict
+    );
+    appointment.votes[1] = b.vote(&proposal).await;
+    // Even both signatures do not establish a source space in empty stores.
+    let empty = World::new().await;
+    // Supply even the original projection file. It cannot establish membership.
+    std::fs::create_dir_all(empty.env.path("first")).unwrap();
+    std::fs::copy(
+        env.path("first/member-feed.key"),
+        empty.env.path("first/member-feed.key"),
+    )
+    .unwrap();
+    let absent = empty.start(SECOND, Some(appointment.clone())).await;
+    assert_eq!(absent.err().unwrap().outcome(), Outcome::PolicyDenied);
+    assert_eq!(empty.authority.head(scope).await.unwrap().position, 0);
+    drop(empty);
+    // A vote replayed with the other member's device ID contributes no signature.
+    let mut invented = appointment.clone();
+    invented.votes[1].signature = invented.votes[0].signature;
+    assert!(world.start(SECOND, Some(invented)).await.is_err());
+    let mut stale = appointment.clone();
+    stale.statement.generation = old.generation;
+    assert!(world.start(SECOND, Some(stale)).await.is_err());
+    assert!(world.start(THIRD, Some(appointment.clone())).await.is_err());
+    assert_eq!(authority.head(scope).await.unwrap(), proposal.authority);
+    drop(primary.sequenced(space, old).await.unwrap());
+
+    // Simulate an unreadable row in the surviving storage, then restore access.
+    let missing = async |flag: bool| {
+        if let Some(pg) = &env.pg {
+            let conn = pg.pool(&pg.primary, 1).get().await.unwrap();
+            assert_eq!(
+                conn.execute(
+                    "UPDATE space_log SET burned=$1 WHERE space_id=$2 AND seq=1",
+                    &[&flag, &space.as_bytes().as_slice()]
+                )
+                .await
+                .unwrap(),
+                1
+            );
+            return;
+        }
+        let db = rusqlite::Connection::open(env.path(&Stores::main(env).primary)).unwrap();
+        assert_eq!(
+            db.execute(
+                "UPDATE space_log SET burned=?1 WHERE space_id=?2 AND seq=1",
+                rusqlite::params![flag, space.as_bytes()]
+            )
+            .unwrap(),
+            1
+        );
+    };
+    missing(true).await;
+    assert!(
+        world
+            .start(SECOND, Some(appointment.clone()))
+            .await
+            .is_err()
+    );
+    missing(false).await;
+    drop(primary.sequenced(space, old).await.unwrap());
+    for (point, auth, proof) in [
+        ("succession.after_primary", old, old),
+        ("succession.after_authority_fence", new, old),
+        ("succession.after_evidence_fence", new, new),
+        ("journal.after_domain_write", new, new),
+    ] {
+        failpoints::set(point, Action::Error);
+        let failed = world.start(SECOND, Some(appointment.clone())).await;
+        failpoints::remove(point);
+        assert!(failed.is_err(), "{point}");
+        if lose_quorum && point == "succession.after_primary" {
+            let pg = env.pg.as_ref().unwrap();
+            // Disposable cluster. A physical slot without synchronous standbys
+            // makes this primary async-only. No replica promotion is simulated.
+            pg.execute(
+                &pg.primary,
+                "SELECT pg_create_physical_replication_slot('succession_async')",
+            )
+            .await;
+            assert_eq!(
+                primary.primary_durability().await.unwrap(),
+                rtk_store::Durability::AsyncOnly
+            );
+            let before = authority.head(scope).await.unwrap();
+            let retry = world.start(SECOND, Some(appointment.clone())).await;
+            let after = authority.head(scope).await.unwrap();
+            if let Ok(server) = &retry {
+                server.shutdown().await;
+            }
+            assert_eq!(after, before, "advanced the journal while async-only");
+            assert_eq!(retry.err().unwrap().outcome(), Outcome::CapabilityAbsent);
+            // This probe ends with an intentionally unavailable quorum.
+            return;
+        }
+        if point != "journal.after_domain_write" {
+            let returned = world.start(env.seed, None).await;
+            assert_eq!(returned.err().unwrap().outcome(), Outcome::Fenced);
+        }
+        world.fenced(space, old, new).await;
+        let head = authority.head(scope).await.unwrap();
+        assert_eq!(head.generation, auth.generation);
+        assert_eq!(
+            evidence.head(scope).await.unwrap().generation,
+            proof.generation
+        );
+        assert_eq!(
+            head.position,
+            proposal.authority.position + u64::from(point == "journal.after_domain_write")
+        );
+        assert_eq!(
+            primary
+                .applied_head(JournalKind::Authority, scope)
+                .await
+                .unwrap()
+                .position,
+            proposal.authority.position
+        );
+    }
+    let second = world.start(SECOND, None).await.unwrap();
+    let installed = second.installed(space).await.unwrap();
+    assert_eq!(installed.statement.0, appointment.statement);
+    let mut short = appointment.clone();
+    short.votes.pop();
+    assert!(
+        owner
+            .adopt_succession(proposal.clone(), short, installed.clone())
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        owner.sequencer_key(space).await.unwrap(),
+        first.verifying_key()
+    );
+    let head = authority.head(scope).await.unwrap();
+    assert_eq!(head.position, proposal.authority.position + 1);
+    assert_eq!(
+        primary
+            .applied_head(JournalKind::Authority, scope)
+            .await
+            .unwrap(),
+        head
+    );
+    for seat in [&mut a, &mut b] {
+        seat.member
+            .endpoint
+            .adopt_succession(proposal.clone(), appointment.clone(), installed.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            seat.member.endpoint.sequencer_key(space).await.unwrap(),
+            second.verifying_key()
+        );
+        seat.connect(&world, space, second.local_addr()).await;
+        seat.client.synchronize_burns().await.unwrap();
+        assert_eq!(
+            seat.member.endpoint.space_info(space).await.unwrap().state,
+            rtk_sdk::SpaceState::Active
+        );
+        seat.client.refresh_authority().await.unwrap();
+        assert_eq!(
+            seat.member.endpoint.space_info(space).await.unwrap().state,
+            rtk_sdk::SpaceState::Active
+        );
+    }
+    // Read over the replacement connection, not the recipient's cache.
+    assert!(pki.now() < deadline);
+    let ended: rtk_sdk::Result<rtk_broker::blob::BlobChunk> =
+        a.client.request(&read, sdk::WAIT).await;
+    assert_eq!(ended.unwrap_err().outcome(), Outcome::NotFound);
+    assert!(chunk.is_file());
+    drop(interrupted);
+    let _: rtk_broker::wire::Accepted = a.client.request(&deletion, sdk::WAIT).await.unwrap();
+    assert!(!chunk.exists());
+    // The other endpoint had no independent replay of these attempts.
+    // Its very first replay still has to include the voted journal.
+    rejected_replay(
+        &b.member,
+        pki,
+        &signer(&SECOND),
+        space,
+        appointment.statement.generation,
+        vec![entries[0].clone()],
+    )
+    .await;
+    b.client.synchronize_evidence(space).await.unwrap();
+    // Live explanations check the voted prefix from the disposable replay.
+    // The durable staging rows have already been cleared.
+    b.member
+        .endpoint
+        .diagnose_message(attached, false, None, Some(&b.client))
+        .await
+        .unwrap();
+    // A longer, freshly signed replay also has to extend the appointment.
+    // Two real attempts presented in reverse order, then one more.
+    let mut previous = rtk_proto::JournalHead::genesis(scope);
+    let mut other_order = Vec::new();
+    for event in entries.iter().rev() {
+        let next = rtk_proto::JournalEntry::after(
+            &previous,
+            event.generation(),
+            event.dedup_key(),
+            event.body().to_vec(),
+        )
+        .unwrap();
+        previous = next.head();
+        other_order.push(next);
+    }
+    let extra = live_links::make(
+        evidence,
+        space,
+        &voter,
+        second.broker_id(),
+        rtk_links::LinkLevel::L1,
+        rtk_links::RetrievalMode::Repeatable,
+        false,
+    )
+    .await;
+    let extra = rtk_proto::EvidenceEvent::Attempt(Box::new(extra.creation.statement.attempt));
+    let generation = evidence.head(scope).await.unwrap().generation;
+    other_order.push(
+        rtk_proto::JournalEntry::after(
+            &previous,
+            generation,
+            extra.dedup_key().unwrap(),
+            extra.to_body().unwrap(),
+        )
+        .unwrap(),
+    );
+    rejected_replay(
+        &b.member,
+        pki,
+        &signer(&SECOND),
+        space,
+        generation,
+        other_order,
+    )
+    .await;
+    b.client.synchronize_evidence(space).await.unwrap();
+    let former = rtk_kt::sign_operator_statement(
+        rtk_broker::operator_statement(&common::operator()),
+        &pki.broker,
+    )
+    .unwrap();
+    assert_eq!(
+        a.member
+            .endpoint
+            .record_successor_operator(space, former, "https://localhost".into())
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::SignatureInvalid
+    );
+    let preserved = second.audit_records(scope, 1).await.unwrap();
+    assert!(preserved.starts_with(&audit));
+    // The recipient has never fetched these bytes. Ask the replacement now.
+    assert_eq!(
+        b.member
+            .endpoint
+            .read_attachment(attached, 0, 4096, &b.client)
+            .await
+            .unwrap()
+            .as_slice(),
+        b"before the move"
+    );
+    assert_eq!(
+        b.member
+            .endpoint
+            .read_attachment(attached, 1, 4096, &b.client)
+            .await
+            .unwrap()
+            .as_slice(),
+        b"still here"
+    );
+    assert!(
+        b.client
+            .link_inventory(space)
+            .await
+            .unwrap()
+            .contains_key(&link)
+    );
+    // The same signed invalidation as the background worker (§13.8), routed
+    // through both the endpoint and server's per-space session gates.
+    assert!(
+        b.client
+            .link_inventory(space)
+            .await
+            .unwrap()
+            .contains_key(&other.link)
+    );
+    a.client
+        .domain_request(
+            rtk_links::endpoint::capability(rtk_links::LinkLevel::L1)
+                .parse()
+                .unwrap(),
+            rtk_links::endpoint::INVALIDATE.into(),
+            rtk_links::wire::InvalidateLink {
+                link: other.link,
+                space,
+                device: voter.device,
+                cause: rtk_links::wire::InvalidationCause::CreatorAuthorityLost,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        !b.client
+            .link_inventory(space)
+            .await
+            .unwrap()
+            .contains_key(&other.link)
+    );
+    let listed = a
+        .client
+        .link_list(space, None, 32, "https://localhost".into())
+        .await
+        .unwrap();
+    // Inventory advertises live links. The creator's list retains ended links too.
+    use rtk_links::machine::State;
+    assert_eq!(listed.len(), 2);
+    assert!(
+        listed
+            .iter()
+            .any(|l| l.declaration.link == link && l.state == State::Live)
+    );
+    assert!(
+        listed
+            .iter()
+            .any(|l| l.declaration.link == other.link && l.state == State::ServingRevoked)
+    );
+    // Control requests about other spaces cannot use this connection.
+    let outside = SpaceId::from_bytes([188; 16]);
+    let refused: rtk_sdk::Result<rtk_proto::CursorEnd> = a
+        .client
+        .request(
+            &rtk_proto::CursorRead {
+                space: outside,
+                after: Seq(0),
+                max: 1,
+            },
+            sdk::WAIT,
+        )
+        .await;
+    assert_eq!(refused.unwrap_err().outcome(), Outcome::Fenced);
+    // Even a claimed jump in generation gives the retired key no new position.
+    let notice = rtk_broker::wire::Notice::Policy(Box::new(rtk_broker::SpacePolicy::new_private(
+        a.member.principal,
+    )));
+    let late = rtk_proto::Signed::sign(
+        rtk_proto::DeliveryAnnotation {
+            claim_exhausted: false,
+            readmitted: None,
+            proven_parent: None,
+            request_hop_limit: None,
+            wake_window: None,
+            space,
+            seq: Seq(tip.0 + 1),
+            generation: Generation(999),
+            delivered_at: pki.now(),
+            wake_granted: rtk_types::WakeLevel::None,
+            header_digest: notice.digest().unwrap(),
+            epoch: 1,
+            franking_tag: rtk_crypto::FrankingTag([0; 32]),
+        },
+        &pki.broker,
+    )
+    .unwrap();
+    assert_eq!(
+        a.member
+            .endpoint
+            .apply_initial_broker_notice(rtk_broker::wire::NoticeDeliver::new(late, notice, None))
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::SignatureInvalid
+    );
+    sdk::eventually(&b.member.endpoint, || async {
+        b.member.endpoint.push_status_for(space).await.unwrap()
+            == rtk_sdk::PushStatus::Registered(platform)
+    })
+    .await;
+    b.client.stop().await.unwrap();
+    let mut wake = rtk_sdk::Compose::new(
+        space,
+        a.member
+            .endpoint
+            .space_info(space)
+            .await
+            .unwrap()
+            .main_thread,
+        rtk_proto::Payload::Text(rtk_proto::TextPayload {
+            text: "three".into(),
+            supersedes: None,
+        }),
+    );
+    wake.wake = rtk_types::WakeLevel::Normal;
+    wake.wake_targets.insert(b.member.principal);
+    let sent = a.member.endpoint.send(wake).await.unwrap();
+    let next = a.client.wait_accepted(sent, sdk::WAIT).await.unwrap();
+    tokio::time::timeout(sdk::WAIT, async {
+        while !push.pings().iter().any(|ping| {
+            ping.device == (b.member.principal, b.member.device)
+                && ping.broker == second.broker_id()
+                && ping.platform == platform
+        }) {
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the replacement woke the sleeping recipient");
+    b.connect(&world, space, second.local_addr()).await;
+    assert_eq!(
+        b.client.receive_push_ping(sdk::WAIT).await.unwrap(),
+        rtk_sdk::PingDecision::Fetch
+    );
+    assert_eq!(next, Seq(tip.0 + 1));
+    b.sees(space, next, &["one", "two", "three"]).await;
+    b.member.endpoint.withdraw_push().await.unwrap();
+    let ping = *push.pings().last().unwrap();
+    tokio::time::timeout(sdk::WAIT, async {
+        while rtk_broker::PushDispatcher::ping(&**push, ping)
+            .await
+            .is_ok()
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the replacement forgot the registration");
+    let fourth = b.say(space, "four").await;
+    a.sees(space, fourth, &["one", "two", "three", "four"])
+        .await;
+    a.client.stop().await.unwrap();
+    b.client.stop().await.unwrap();
+    // The signed link invalidation after appointment is itself a
+    // journaled decision. A restart cannot append either event again.
+    let before_restart = authority.head(scope).await.unwrap();
+    assert_eq!(before_restart.position, head.position + 1);
+    second.shutdown().await;
+    assert!(world.start(env.seed, None).await.is_err());
+    let second = world.start(SECOND, Some(appointment)).await.unwrap();
+    let resumed = authority.head(scope).await.unwrap();
+    assert_eq!(
+        (resumed.position, resumed.hash),
+        (before_restart.position, before_restart.hash)
+    );
+    assert_eq!(second.installed(space).await.unwrap(), installed);
+    a.connect(&world, space, second.local_addr()).await;
+    assert!(files_stay(&a, space, attached).await);
+    let again = a.say(space, "five").await;
+    assert_eq!(again, Seq(fourth.0 + 1));
+    sdk::eventually(&a.member.endpoint, || async {
+        a.member.endpoint.space_info(space).await.unwrap().cursor == again
+    })
+    .await;
+    // If the second broker stopped now, a and b still know exactly
+    // which records the first and second servers signed. Inspect only.
+    // Reopening a writer can advance its lease without appending any
+    // events. The next appointment follows the live journal generation.
+    let at_inspection = authority.head(scope).await.unwrap();
+    assert_eq!(
+        at_inspection.generation,
+        evidence.head(scope).await.unwrap().generation
+    );
+    let replacement = world.propose(space, THIRD).await.unwrap();
+    let inspection = rtk_proto::Signed::sign(
+        rtk_broker::succession::Offer {
+            files: None,
+            checked_at: world.pki.now(),
+            epoch: a.member.endpoint.space_info(space).await.unwrap().epoch,
+            generations: Default::default(),
+            proposal: replacement,
+        },
+        &signer(&THIRD),
+    )
+    .unwrap();
+    let reports = vec![
+        a.member
+            .endpoint
+            .succession_history(inspection.clone())
+            .await
+            .unwrap(),
+        b.member
+            .endpoint
+            .succession_history(inspection.clone())
+            .await
+            .unwrap(),
+    ];
+    for e in [&a.member.endpoint, &b.member.endpoint] {
+        let plan = e
+            .draft_fresh(rtk_sdk::FreshDraft {
+                offer: inspection.clone(),
+                reports: reports.clone(),
+                members: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(plan.statement.anchor.seq, fourth);
+        assert_eq!(plan.previous, second.broker_id());
+        assert_eq!(plan.statement.generation.0, at_inspection.generation.0 + 1);
+    }
+    // The intact transfer still works after inspection and catch-up.
+    b.connect(&world, space, second.local_addr()).await;
+    b.sees(space, again, &["one", "two", "three", "four", "five"])
+        .await;
+    a.client.stop().await.unwrap();
+    b.client.stop().await.unwrap();
+    second.shutdown().await;
+
+    // Lose the reply after applying a second appointment. Retrying must not
+    // consume a second journal position or require the former server to sign.
+    let proposal = world.propose(space, THIRD).await.unwrap();
+    assert_eq!(proposal.previous, second.broker_id());
+    let votes = vec![a.vote(&proposal).await, b.vote(&proposal).await];
+    let later = Appointment {
+        continuity: None,
+        statement: votes[0].statement.decision.clone(),
+        votes,
+    };
+    failpoints::set("succession.after_apply", Action::Error);
+    let lost = world.start(THIRD, Some(later.clone())).await;
+    failpoints::remove("succession.after_apply");
+    assert!(lost.is_err());
+    let committed = authority.head(scope).await.unwrap();
+    assert_eq!(committed.position, proposal.authority.position + 1);
+    assert_eq!(committed.generation, later.statement.generation);
+    let third = world.start(THIRD, Some(later.clone())).await.unwrap();
+    assert_eq!(
+        authority.head(scope).await.unwrap().position,
+        committed.position
+    );
+    let installed = third.installed(space).await.unwrap();
+    for seat in [&mut a, &mut b] {
+        seat.member
+            .endpoint
+            .adopt_succession(proposal.clone(), later.clone(), installed.clone())
+            .await
+            .unwrap();
+        seat.connect(&world, space, third.local_addr()).await;
+    }
+    let earlier = installed;
+    let last = b.say(space, "six").await;
+    assert_eq!(last, Seq(again.0 + 1));
+    a.sees(space, last, &["one", "two", "three", "four", "five", "six"])
+        .await;
+    // Both people already read this message under the first broker.
+    let burn = a.member.endpoint.request_burn(attached).await.unwrap();
+    let notice = a.client.burn(burn).await.unwrap();
+    assert!(notice.statement.seq > last);
+    b.client.read_through(space, sdk::WAIT).await.unwrap();
+    for seat in [&a, &b] {
+        assert!(
+            seat.member
+                .endpoint
+                .body(attached)
+                .await
+                .is_err_and(|e| e.outcome() == Outcome::TargetBurned)
+        );
+    }
+    a.client.revoke_link(space, link).await.unwrap();
+    assert!(
+        !b.client
+            .link_inventory(space)
+            .await
+            .unwrap()
+            .contains_key(&link)
+    );
+    // A second burn commits before the predecessor stops. Its notice
+    // has not reached the log, so inspection must use the journal itself.
+    for seat in [&a, &b] {
+        // A burn can force an epoch update and reconnect. Resume the
+        // read from the applied cursor without issuing another burn.
+        sdk::eventually(&seat.member.endpoint, || async {
+            match seat.client.read_through(space, sdk::WAIT).await {
+                Ok(()) => true,
+                Err(e) if e.outcome() == Outcome::TargetUnavailable => false,
+                Err(e) => panic!("reading the final positions: {e}"),
+            }
+        })
+        .await;
+    }
+    let target = b
+        .member
+        .endpoint
+        .history(space)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|item| item.message.seq == last)
+        .unwrap()
+        .message;
+    let request = b.member.endpoint.request_burn(target).await.unwrap();
+    a.client.stop().await.unwrap();
+    let before = world.propose(space, FOURTH).await.unwrap();
+    assert!(before.history.starts_with(&proposal.history));
+    let count = async || {
+        world
+            .primary
+            .read_space_from(space, last, 64)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|row| {
+                matches!(rtk_broker::wire::LogRecord::decode(&row.ciphertext).unwrap(),
+                rtk_broker::wire::LogRecord::Notice(n) if matches!(&n.notice,
+                rtk_broker::wire::Notice::Burn(b) if b.seq == last))
+            })
+            .count()
+    };
+    // A background sync must not race the simulated stop and repair it.
+    failpoints::set("broker.before_burn_notice", Action::Error);
+    failpoints::set("broker.after_authority_commit", Action::Error);
+    let lost = b.client.burn(request).await;
+    third.shutdown().await;
+    failpoints::remove("broker.after_authority_commit");
+    failpoints::remove("broker.before_burn_notice");
+    assert!(lost.is_err());
+    b.client.stop().await.unwrap();
+    assert_eq!(count().await, 0);
+    let committed = authority.head(scope).await.unwrap();
+    assert_eq!(committed.position, before.authority.position + 1);
+    for erased in [attached.seq, last] {
+        assert!(
+            primary
+                .read_space_from(space, erased, 1)
+                .await
+                .unwrap()
+                .iter()
+                .all(|row| row.seq != erased)
+        );
+    }
+    let after = world.propose(space, FOURTH).await.unwrap();
+    assert_eq!(after.history, before.history);
+    assert_eq!(after.authority, committed);
+    let votes = vec![a.vote(&after).await, b.vote(&after).await];
+    let next = Appointment {
+        continuity: None,
+        statement: votes[0].statement.decision.clone(),
+        votes,
+    };
+    let fourth = world.start(FOURTH, Some(next.clone())).await.unwrap();
+    let installed = fourth.installed(space).await.unwrap();
+    for seat in [&mut a, &mut b] {
+        seat.member
+            .endpoint
+            .adopt_succession(after.clone(), next.clone(), installed.clone())
+            .await
+            .unwrap();
+        seat.connect(&world, space, fourth.local_addr()).await;
+        seat.client.read_through(space, sdk::WAIT).await.unwrap();
+        sdk::eventually(&seat.member.endpoint, || async {
+            seat.member
+                .endpoint
+                .body(target)
+                .await
+                .is_err_and(|e| e.outcome() == Outcome::TargetBurned)
+        })
+        .await;
+    }
+    assert_eq!(count().await, 1);
+    a.client.close().await;
+    b.client.close().await;
+    fourth.shutdown().await;
+    let fourth = world.start(FOURTH, Some(next)).await.unwrap();
+    assert_eq!(fourth.installed(space).await.unwrap(), installed);
+    assert_eq!(count().await, 1);
+    fourth.shutdown().await;
+    // Read the stored pin before a fresh process has compared startup state.
+    let db = rtk_store::EndpointStore::open(&a.member.db).unwrap();
+    let config = pki.config(a.member.keystore.clone(), 12001);
+    drop(a.member.endpoint);
+    let reopened = rtk_sdk::Endpoint::open(db, config).await.unwrap();
+    assert_eq!(
+        reopened.sequencer_key(space).await.unwrap(),
+        fourth.verifying_key()
+    );
+    reopened
+        .compare_installation(earlier.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        reopened.space_info(space).await.unwrap().state,
+        rtk_sdk::SpaceState::Active
+    );
+    // An unrelated server cannot stop the space. Two different eligible
+    // signers stop it without proving either one individually equivocated.
+    let peer = &b.member.endpoint;
+    for (seed, expected) in [
+        ([99; 32], rtk_sdk::SpaceState::Active),
+        (FOURTH, rtk_sdk::SpaceState::Contradicted),
+    ] {
+        let key = signer(&seed);
+        let mut other = earlier.statement.clone();
+        other.2 = key.verifying_key();
+        other.0.new_broker = rtk_proto::BrokerId::from_key(&other.2);
+        let proof = rtk_proto::Signed::sign(other, &key).unwrap();
+        assert!(peer.compare_installation(proof).await.is_err());
+        assert_eq!(peer.space_info(space).await.unwrap().state, expected);
+    }
+    let trouble = peer.trouble(space).await.unwrap();
+    let fork = trouble.contradiction.unwrap().0;
+    assert_eq!(fork.kind, "conflicting-succession");
+    assert!(fork.response.is_none());
+    let mut conflicting = earlier.statement;
+    conflicting.0.anchor.hash[0] ^= 1;
+    let proof = rtk_proto::Signed::sign(conflicting, &signer(&THIRD)).unwrap();
+    assert_eq!(
+        reopened
+            .compare_installation(proof)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::Fenced
+    );
+    assert!(
+        matches!(reopened.fork_response(space).await.unwrap(), rtk_sdk::ForkResponse::BrokerSuccession { broker, .. } if broker == signer(&THIRD).verifying_key())
+    );
+}

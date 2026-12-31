@@ -524,10 +524,30 @@ pub enum DisclosedObject {
     Space,
 }
 
+/// The kind of service enlisted (§3.5). Its identity stays in the sealed declaration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum HostService {
+    /// An I-2 webhook endpoint.
+    Ingest,
+    /// A proxy authorized to handle credentials.
+    CredentialProxy,
+    /// A host-operated secret custodian.
+    Custodian,
+    /// A gateway and its operator.
+    Gateway,
+    /// A summarizer with access to plaintext.
+    Summarizer,
+}
+
 /// The path an object left by (§7.10).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum DisclosurePath {
+    /// A service was enlisted. This alone says nothing about any particular message.
+    HostEnlistment(HostService),
+    /// An inbound payload verified at the host (§17.3 I-2).
+    HostIngest,
     /// A link and its level.
     Link(rtk_types::LinkLevel),
     /// An egress webhook delivery.
@@ -575,11 +595,23 @@ pub enum RecipientClass {
     Gateway,
 }
 
+/// The signed record of the exact outgoing bytes (§17.3). The URL stays sealed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebhookEvidence {
+    /// SHA-256 of the final body, including any encryption.
+    pub payload_digest: [u8; 32],
+    /// The approved destination required an operator exception.
+    pub internal_exception: bool,
+}
+
 /// A disclosure-ledger intent (§7.10), signed by the endpoint making the exposure and journaled
 /// together with its attempt record. Sink identities and URLs are not here: they live in the
 /// sealed ledger entry in the space, subject to detail retention.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DisclosureIntent {
+    /// Present for egress webhooks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webhook: Option<WebhookEvidence>,
     /// The ledger entry; the attempt record's `disclosure_ref`.
     pub ledger_id: LedgerId,
     /// The attempt making the exposure.
@@ -634,6 +666,51 @@ pub struct AttemptEvent {
 }
 
 impl AttemptEvent {
+    /// §7.10. A disclosure without a claimed operation cannot choose a request or
+    /// attempt belonging to another operation. Both IDs are specific to its issuer.
+    pub fn disclosure_ids(
+        space: SpaceId,
+        actor: DeviceId,
+        ledger: LedgerId,
+    ) -> Result<(RequestId, AttemptId), ProtoError> {
+        let digest = tagged_digest("ratatoskr.disclosure.ids/1", &(space, actor, ledger))?;
+        let mut request = [0; 16];
+        let mut attempt = [0; 16];
+        request.copy_from_slice(&digest[..16]);
+        attempt.copy_from_slice(&digest[16..]);
+        Ok((
+            RequestId::from_bytes(request),
+            AttemptId::from_bytes(attempt),
+        ))
+    }
+
+    /// This evidence records only an exposure. It cannot spend approvals or
+    /// authorize execution under somebody else's claim.
+    pub fn standalone_disclosure(&self) -> bool {
+        let Some(intent) = self.disclosure() else {
+            return false;
+        };
+        let d = &intent.statement;
+        let r = &self.record().statement;
+        r.effect_class == EffectClass::E1
+            && r.claim_generation == Generation(0)
+            && self.approvals().is_empty()
+            && r.time == d.time
+            && matches!(
+                d.path,
+                DisclosurePath::GatewayRead
+                    | DisclosurePath::Backup
+                    | DisclosurePath::Archive
+                    | DisclosurePath::Projection
+                    | DisclosurePath::CallForwarding(_)
+                    | DisclosurePath::SecretCarry
+                    | DisclosurePath::HostIngest
+                    | DisclosurePath::HostEnlistment(_)
+            )
+            && Self::disclosure_ids(d.space, d.actor, d.ledger_id)
+                .is_ok_and(|ids| ids == (r.request_id, r.attempt_id))
+    }
+
     /// One append for `record`, its disclosure intent, and the approvals it consumes. Refused
     /// unless the record and the intent reference each other, or neither exists.
     pub fn new(
@@ -690,6 +767,22 @@ impl TryFrom<RawAttemptEvent> for AttemptEvent {
 
     fn try_from(raw: RawAttemptEvent) -> Result<Self, Self::Error> {
         AttemptEvent::new(raw.record, raw.disclosure, raw.approvals)
+    }
+}
+
+/// Proof of a durable attempt append (§7.11, §10.3). The event digest covers
+/// the signed attempt, any disclosure intent and every consumed approval.
+/// Deduplication does not change the committed fact.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttemptCommit {
+    pub space: SpaceId,
+    pub position: u64,
+    pub event: crate::DedupKey,
+}
+
+impl Statement for AttemptCommit {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new("ratatoskr.attempt.commit", rtk_crypto::KeyClass::Broker)
     }
 }
 

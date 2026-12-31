@@ -110,6 +110,7 @@ pub(crate) fn takes_away(payload: &Payload) -> bool {
         .contains(&name.as_str())
         || name == crate::derivation::WIDENING_CONTROL
             && crate::derivation::widening_takes_away(body)
+        || name == crate::coordination::CONTROL && crate::coordination::takes_away(body)
         || is_call_control(name) && call_takes_away(body)
 }
 /// Whether whoever never read `payload` may be behind the members: it is of the space's state, or takes
@@ -225,11 +226,25 @@ pub(crate) fn is_for_all(audience: &Audience, roster: &[DeviceCertificate]) -> b
     }
 }
 
+/// The broker cannot distinguish a tightening inside a sealed document, so every
+/// version takes the journal path. Role edits have their own journaled marker for audit (§19).
+pub(crate) fn journaled(payload: &Payload) -> bool {
+    matches!(
+        of(payload),
+        Some((
+            crate::authority::CONTROL | crate::governance::GRANT_REVOKE_CONTROL,
+            _
+        ))
+    )
+}
+
 /// Whether `payload` takes something away and `header` does not say it. The sequencer orders commits
 /// against such controls by their headers (`rtk_broker::wire::CommitBasis`), and a member that never reads
 /// one learns from its header that it lacks it.
 pub(crate) fn hides_what_it_takes(header: &rtk_proto::PublicHeader, payload: &Payload) -> bool {
-    takes_away(payload) && header.op_class != rtk_types::OpClass::Control
+    (takes_away(payload) && header.op_class != rtk_types::OpClass::Control)
+        || journaled(payload)
+            != (header.claimed_state_change == Some(rtk_proto::StateChange::AuthorityChange))
 }
 
 /// Role contents stay sealed. The broker sees the type of change for its audit (§9.3).
