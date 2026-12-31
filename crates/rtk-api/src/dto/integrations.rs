@@ -1301,7 +1301,12 @@ pub struct CallStartRequest {
     pub space: SpaceId,
     #[schemars(with = "Via<ThreadId>")]
     pub thread: ThreadId,
-    pub hidden_speaking: bool,
+    /// `true` hides from the forwarder who speaks: everybody sends without a pause and receives
+    /// every voice. `false` shows it and saves bandwidth, where an administrator chose that for the
+    /// space with `call.set_speaking_mode`. Left out, the space's own choice counts, and without one
+    /// it is hidden.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hidden_speaking: Option<bool>,
     /// The wake the announcement asks for (§11.1); the caller's wake rights and each recipient's
     /// own policy decide what is granted.
     #[serde(default)]

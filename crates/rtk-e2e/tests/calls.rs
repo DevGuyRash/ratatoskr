@@ -141,7 +141,7 @@ impl World {
         CallStartRequest {
             space: self.ids.space,
             thread: self.ids.thread,
-            hidden_speaking: true,
+            hidden_speaking: Some(true),
             wake: Default::default(),
             wake_targets: vec![],
         }

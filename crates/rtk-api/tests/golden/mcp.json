@@ -32373,7 +32373,11 @@
           "description": "Start a call in a space; production availability is governed by call.sframe.",
           "properties": {
             "hidden_speaking": {
-              "type": "boolean"
+              "description": "`true` hides from the forwarder who speaks: everybody sends without a pause and receives\nevery voice. `false` shows it and saves bandwidth, where an administrator chose that for the\nspace with `call.set_speaking_mode`. Left out, the space's own choice counts, and without one\nit is hidden.",
+              "type": [
+                "boolean",
+                "null"
+              ]
             },
             "space": {
               "$ref": "#/$defs/SpaceId"
@@ -32397,8 +32401,7 @@
           },
           "required": [
             "space",
-            "thread",
-            "hidden_speaking"
+            "thread"
           ],
           "type": "object"
         },
@@ -32430,7 +32433,11 @@
       "description": "Start a call in a space; production availability is governed by call.sframe.",
       "properties": {
         "hidden_speaking": {
-          "type": "boolean"
+          "description": "`true` hides from the forwarder who speaks: everybody sends without a pause and receives\nevery voice. `false` shows it and saves bandwidth, where an administrator chose that for the\nspace with `call.set_speaking_mode`. Left out, the space's own choice counts, and without one\nit is hidden.",
+          "type": [
+            "boolean",
+            "null"
+          ]
         },
         "space": {
           "$ref": "#/$defs/SpaceId"
@@ -32454,8 +32461,7 @@
       },
       "required": [
         "space",
-        "thread",
-        "hidden_speaking"
+        "thread"
       ],
       "type": "object"
     },
