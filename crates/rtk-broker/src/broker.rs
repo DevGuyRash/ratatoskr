@@ -440,7 +440,7 @@ where
                     let retained: crate::WitnessedHeads = decode(&bytes)?;
                     if retained.policy != configuration.policy
                         || retained.origin != configuration.origin
-                        || retained.log_key != self.keys.kt_log().public_key()
+                        || retained.log_key != self.keys.retained_log(&bytes, false)
                     {
                         return Err(BrokerError::Config(
                             "retained journal witness trust changed".into(),
@@ -634,6 +634,7 @@ where
             self.witnessing.as_ref(),
             storage,
         )?)?;
+        self.keys.audit_history(&mut audit);
         let (appointed, archive) = crate::succession::start(
             &journals,
             &self.leases,
@@ -650,8 +651,8 @@ where
         }
         let audit_check = audit.clone();
         let audit_configuration = self.witnessing.clone();
-        let audit_key = self.keys.verifying_key();
-        let audit_log_key = self.keys.transparency_key();
+        let keys = Arc::new(self.keys);
+        let audit_keys = keys.clone();
         let audit_now = self.clock.now();
         journals
             .compute()
@@ -659,8 +660,7 @@ where
                 crate::witnessing::verify_audit(
                     &audit_check,
                     audit_configuration.as_ref(),
-                    audit_key,
-                    audit_log_key,
+                    &audit_keys,
                     audit_now,
                 )
             })?
@@ -672,23 +672,23 @@ where
                     config,
                     &self.state_dir,
                     self.clock.clone(),
-                    self.keys.transparency_key(),
+                    &keys,
                 )
                 .map(Arc::new)
             })
             .transpose()?;
         let statement: SignedOperatorStatement =
-            rtk_kt::sign_operator_statement(self.operator, self.keys.signing())?;
+            rtk_kt::sign_operator_statement(self.operator, keys.signing())?;
         let operator = crate::operator::Publication::open(
             &self.state_dir,
-            &self.keys,
+            &keys,
             &statement,
             self.inclusion,
             publisher.is_some(),
             self.clock.now(),
         )?;
         let own_statement = crate::wire::Forwarder {
-            key: self.keys.signing().verifying_key(),
+            key: keys.signing().verifying_key(),
             statement,
         };
         let statement = Bytes::from(rtk_codec::to_vec(&own_statement.statement)?);
@@ -714,7 +714,7 @@ where
         let router = Arc::new(routes);
         let federation = match self.federation {
             Some(settings) => {
-                let id = self.keys.broker_id();
+                let id = keys.broker_id();
                 let clock = self.clock.clone();
                 let sessions = sessions.clone();
                 let router = router.clone();
@@ -763,7 +763,7 @@ where
                 .transpose()?,
             moderators: self.moderators,
             journals,
-            keys: Arc::new(self.keys),
+            keys,
             limits: self.limits,
             rates: self.rates,
             leases: self.leases,

@@ -377,7 +377,7 @@ impl WitnessedHeads {
         }
         self.check_positions(Some(old), now)
     }
-    fn check_positions(&self, old: Option<&Self>, now: Timestamp) -> BrokerResult<()> {
+    pub(crate) fn check_positions(&self, old: Option<&Self>, now: Timestamp) -> BrokerResult<()> {
         for (kind, current, previous) in [
             (
                 rtk_kt::JournalKind::Authority,
@@ -415,7 +415,7 @@ impl WitnessedHeads {
                     &next.journal_head,
                     &self.policy,
                     old.map_or(&self.origin, |prior| &prior.origin),
-                    &self.log_key,
+                    old.map_or(&self.log_key, |prior| &prior.log_key),
                     now,
                 )?;
             }

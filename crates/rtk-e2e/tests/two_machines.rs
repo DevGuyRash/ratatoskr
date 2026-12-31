@@ -2923,3 +2923,116 @@ fn monitoring_witness_key_is_the_key_used_in_the_signed_declaration() {
     record.verify_declaration().unwrap();
     assert_eq!(record.public_key, public);
 }
+
+/// The same agents and the same independent witnesses continue without a
+/// second enrollment, including after publication was interrupted (§7.6).
+#[test]
+fn members_and_witnesses_follow_a_server_key_change() {
+    let mut server = Server::set_up(rtk_testkit::free_port());
+    let watching = watched(&mut server);
+    let service = server.run();
+    let (ada, first, ada_id) = server.enroll_agent();
+    let (bob, second, bob_id) = server.enroll_agent();
+    let space = open_direct(&ada, &bob_id);
+    say(&ada, &space, "before rotation");
+    hears(&bob, "before rotation");
+    let heads = server.directory.join("witnessed/heads.rce");
+    let deadline = Instant::now() + Duration::from_secs(130);
+    while !heads.exists() {
+        assert!(Instant::now() < deadline, "missing witness snapshot");
+        std::thread::sleep(Duration::from_secs(2));
+    }
+    for daemon in [first, second, service] {
+        daemon.stop();
+    }
+    let parties: Vec<_> = watching
+        .into_iter()
+        .map(|(party, service)| {
+            service.stop();
+            party
+        })
+        .collect();
+    let rotate = |resume: bool| {
+        let mut command = server.machine.command(rtkd());
+        command
+            .args(["server", "rotate-keys", "--dir"])
+            .arg(&server.directory);
+        if resume {
+            command.arg("--resume");
+        }
+        let result = command.output().unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    };
+    rotate(false);
+    let change = server.directory.join("server-keys.rce");
+    let bytes = std::fs::read(&change).unwrap();
+    std::fs::remove_file(&change).unwrap();
+    rotate(true);
+    assert_eq!(std::fs::read(&change).unwrap(), bytes);
+    let follow = |machine: &Machine, witness: bool, valid: bool| {
+        let path = machine.receive(&change, "change.rce");
+        if !valid {
+            let mut forged = bytes.clone();
+            let middle = forged.len() / 2;
+            forged[middle] ^= 1;
+            std::fs::write(&path, forged).unwrap();
+        }
+        let mut command = machine.command(rtkd());
+        command.args(["server", "follow-keys", "--change", &path, "--state-dir"]);
+        if witness {
+            command
+                .arg(machine.disk.path().join("witness"))
+                .arg("--witness");
+        } else {
+            command.arg(&machine.state);
+        }
+        let result = command.output().unwrap();
+        assert_eq!(
+            result.status.success(),
+            valid,
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    };
+    follow(&ada, false, false);
+    for machine in [&ada, &bob] {
+        follow(machine, false, true);
+    }
+    let mut witnesses = Vec::new();
+    for party in &parties {
+        follow(party, true, false);
+        follow(party, true, true);
+        witnesses.push(Service(
+            party
+                .command(rtkd())
+                .args(["witness", "--state-dir"])
+                .arg(party.disk.path().join("witness"))
+                .stdin(Stdio::null())
+                .spawn()
+                .unwrap(),
+        ));
+    }
+    let file = server.directory.join("connection.toml");
+    let shown = Machine::new().rtk(&["connect", file.to_str().unwrap()]);
+    let fingerprint = shown["connection"]["fingerprint"].as_str().unwrap();
+    assert_ne!(fingerprint, server.fingerprint);
+    server.fingerprint = fingerprint.to_owned();
+    let running = server.run();
+    let (first, still_ada) = ada.up();
+    let (second, still_bob) = bob.up();
+    assert_eq!((still_ada, still_bob), (ada_id, bob_id));
+    say(&ada, &space, "after rotation");
+    hears(&bob, "after rotation");
+    hears(&bob, "before rotation");
+    server.enroll_agent().1.stop();
+    for daemon in [first, second, running] {
+        daemon.stop();
+    }
+    for witness in witnesses {
+        witness.stop();
+    }
+}

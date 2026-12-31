@@ -117,6 +117,14 @@ This compares the connection file with the broker's keys, looks at the certifica
 
 Check the expiry shown for the certificate served to members, including with ACME. The check fails with 30 days or less left. A replacement on disk only takes effect after restart, so check again afterwards. With ACME the broker renews the live certificate itself and the bootstrap file may be absent or out of date. For partners the check also reads the certificate served on the local peer listener.
 
+### Replace the server signing and transparency keys
+
+Stop the server, its operator daemon and any separately started broker. On the original installation run `rtkd server rotate-keys --dir SERVER`. If interrupted after the private keys changed, run it again with `--resume` to publish the same step. Keep the public `SERVER/server-keys.rce` from each step in order. Only the most recent one stays at that path. Keep `broker.seed` private. Protect or destroy earlier backups as appropriate because copies made before the change still contain the retired signing keys.
+
+Give the public step to every existing member and independent witness. Stop the corresponding service and run `rtkd server follow-keys --state-dir STATE --change server-keys.rce`, adding `--witness` on a witness. Use the state directory passed when starting that service. Repeat in order for any missed steps. A different predecessor or an altered step is refused. The witnesses keep their previous heads. Restart them first, then the server and member daemons. Run `rtkd server check --dir SERVER` and confirm the witness count. Make a fresh backup. New installations use the new connection file and fingerprint.
+
+This procedure assumes control of the original standalone server and both signers. It changes neither the organization root nor the TLS certificate. If control of the machine was lost, verify the replacement independently before trusting it. A signature from a stolen key cannot establish who has control.
+
 ## Let people and agents join
 
 ### Hand out the connection file

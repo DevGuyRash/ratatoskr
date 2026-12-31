@@ -19,6 +19,23 @@ pub enum Step {
     /// Set up a broker, an organization with its identity authority, and the connection file other
     /// machines join with.
     Init(InitArgs),
+    /// Replace the stopped server's signing and transparency log keys.
+    RotateKeys {
+        #[arg(long)]
+        dir: PathBuf,
+        /// Finish publishing the last step without generating more keys.
+        #[arg(long)]
+        resume: bool,
+    },
+    /// Follow a signed key change on a stopped member or witness.
+    FollowKeys {
+        #[arg(long)]
+        state_dir: PathBuf,
+        #[arg(long)]
+        change: PathBuf,
+        #[arg(long)]
+        witness: bool,
+    },
     /// Run the broker and the operator's daemon in the foreground until interrupted.
     /// For automatic restart, have your service manager restart this command on failure.
     Run {
@@ -330,6 +347,23 @@ pub async fn run(step: Step) -> Result<()> {
     match step {
         Step::Init(args) => init(args.setup()?).await,
         Step::Run { dir } => serve(&dir).await,
+        Step::RotateKeys { dir, resume } => {
+            let file = upkeep::rotate_keys(&Layout::new(&dir)?, resume)?;
+            println!(
+                "Give {} to existing members and witnesses for `rtkd server follow-keys`. Keep each step in order. Issue the new connection file to new members.",
+                file.display()
+            );
+            Ok(())
+        }
+        Step::FollowKeys {
+            state_dir,
+            change,
+            witness,
+        } => {
+            upkeep::follow_keys(&state_dir, &change, witness)?;
+            println!("Verified and installed the server key change. Restart this service.");
+            Ok(())
+        }
         Step::Check { dir } => check(&dir).await,
         Step::Certificate { dir } => {
             upkeep::renew_certificate(&Layout::new(&dir)?)?;

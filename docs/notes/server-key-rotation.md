@@ -1,0 +1,7 @@
+# Broker and log signer replacement (§7.6, §23.4)
+
+Checked 2026-12-30 against [C2SP tlog-checkpoint v1.1.0](https://c2sp.org/tlog-checkpoint@v1.1.0) and [C2SP tlog-witness v1.1.0](https://c2sp.org/tlog-witness@v1.1.0). The existing checkpoint signs an origin, tree size and root. A witness checks consistency from its own stored size. The following use of those interfaces is specific to Ratatoskr and awaits review.
+
+Each transition has a separate single-leaf origin ending in the SHA-256 digest of its canonical record. Both log keys sign this tree through `RecordLog`. Both broker keys sign the same record as broker statements. The record names both pairs of keys and the unchanged VRF key. Members verify continuity against their installed pins. Witnesses verify continuity against their registered log key. Their last signed head remains the starting point for consistency even when it was issued before the change. New checkpoint submissions require the replacement key.
+
+The private file retains the derived keys for data already on disk and replaces the seed from which both retired signers could be recovered. It also retains the audit heads and the exact digests of witnessed snapshots at each cut. This protects continuity on restart, including when no new checkpoint has been published. As before, the original private file and any backup containing it require protection against disclosure and rollback.

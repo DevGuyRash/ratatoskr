@@ -186,7 +186,6 @@ What was only shown against stand-ins is in the [release notes](RELEASE-NOTES.md
 
 - **PKCS#11 root interoperability** (§4.11). The [offline founder procedure](operations.md#keep-a-founders-root-offline) needs an operator-provisioned Ed25519 token and the signing machine’s OpenSSL provider. Physical login and token removal still need a hardware run. Provider unavailability returns `target-unavailable`.
 
-- **A founded broker cannot replace its own signing and log keys.** Giving the organization another root does not replace the broker keys kept on the same machine.
 - **Authority backup hardware checks** (§4.11). The authority retires each old journal key on replacement or removal. Snapshots that include the old key can still open the record. The passkey change journey uses a software authenticator. PIN, touch and swapping physical keys remain to be checked.
 - **Bridge web sessions** (OPAQUE; PRD §4.11). Sign-in, lookup and sign-out were tested. What a person then does on a live platform was not.
 

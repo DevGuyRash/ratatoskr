@@ -338,7 +338,7 @@ pub(crate) fn scope(keys: &BrokerKeys) -> BrokerResult<Scope> {
     if keys.cluster {
         return Ok(KtLog::CLUSTER_SCOPE);
     }
-    let digest = rtk_proto::tagged_digest("ratatoskr.broker.kt-log", &keys.transparency_key())?;
+    let digest = rtk_proto::tagged_digest("ratatoskr.broker.kt-log", &keys.original_log())?;
     let mut id = [0; 16];
     id.copy_from_slice(&digest[..16]);
     Ok(Scope::Org(OrgId::from_bytes(id)))

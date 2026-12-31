@@ -543,3 +543,62 @@ async fn policy() -> Response {
         Err(_) => http::StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }
+
+/// Change all registrations made under the outgoing key together. The
+/// witness's heads and consistency checks stay in place (§7.6).
+pub(crate) fn follow_server_keys(state: &FsPath, change: &rtk_broker::KeyChange) -> Result<()> {
+    let directory = state.join("witness");
+    let path = directory.join("configuration.rce");
+    if std::fs::symlink_metadata(&path)?.len() > 256 * 1024 {
+        return Err(Error::malformed("witness configuration file"));
+    }
+    let mut config: WitnessConfiguration =
+        rtk_codec::from_slice(&std::fs::read(path)?).map_err(domain)?;
+    config.record.verify_declaration().map_err(domain)?;
+    let (_hold, key) = signer(&directory, &config.record.name)?;
+    if key.public_key() != config.record.public_key || change.log.name() != rtk_broker::KT_KEY_NAME
+    {
+        return Err(Error::denied("witness or broker log key mismatch"));
+    }
+    let old = rtk_codec::to_vec(&change.previous_log).map_err(domain)?;
+    let new = rtk_codec::to_vec(&change.log).map_err(domain)?;
+    let registry = EndpointStore::open(directory.join("registrations.db")).map_err(domain)?;
+    let initial = config.initial_log.key == change.previous_log;
+    registry
+        .with_txn(|tx| {
+            tx.execute(
+                "UPDATE endpoint_kv SET value=?1 WHERE value=?2",
+                [new.as_slice(), old.as_slice()],
+            )
+            .map_err(sql)?;
+            let matched: bool = if initial {
+                tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM endpoint_kv WHERE key=?1 AND value=?2)",
+                    [config.initial_log.origin.as_bytes(), new.as_slice()],
+                    |row| row.get(0),
+                )
+                .map_err(sql)
+            } else {
+                tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM endpoint_kv WHERE value=?1)",
+                    [new.as_slice()],
+                    |row| row.get(0),
+                )
+                .map_err(sql)
+            }?;
+            if !matched {
+                return Err(StoreError::Refused(Outcome::PolicyDenied));
+            }
+            Ok(())
+        })
+        .map_err(domain)?;
+    if initial {
+        config.initial_log.key = change.log.clone();
+        crate::connection::replace(
+            &directory,
+            "configuration.rce",
+            &rtk_codec::to_vec(&config).map_err(domain)?,
+        )?;
+    }
+    Ok(())
+}

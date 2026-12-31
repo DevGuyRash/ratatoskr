@@ -88,16 +88,18 @@ impl JournalWitnessing {
 pub(crate) fn verify_audit(
     audit: &crate::audit::AuditStore,
     configuration: Option<&JournalWitnessing>,
-    broker: rtk_crypto::VerifyingKey,
-    log_key: rtk_kt::TransparencyPublicKey,
+    keys: &crate::BrokerKeys,
     now: rtk_types::Timestamp,
 ) -> BrokerResult<()> {
-    audit.verify(&broker, &audit_anchors(configuration, log_key, now)?)
+    audit.verify(
+        &keys.verifying_key(),
+        &audit_anchors(configuration, keys, now)?,
+    )
 }
 
 fn audit_anchors(
     configuration: Option<&JournalWitnessing>,
-    log_key: rtk_kt::TransparencyPublicKey,
+    keys: &crate::BrokerKeys,
     now: rtk_types::Timestamp,
 ) -> BrokerResult<Vec<rtk_proto::JournalHead>> {
     let mut heads = Vec::new();
@@ -105,6 +107,7 @@ fn audit_anchors(
         let path = configuration.retained_heads.with_extension("audit.rce");
         match std::fs::read(&path) {
             Ok(bytes) => {
+                let log_key = keys.retained_log(&bytes, true);
                 let retained: Vec<WitnessedJournalHead> = crate::wire::decode(&bytes)?;
                 for witnessed in retained {
                     rtk_kt::check_journal_mirror(
@@ -183,8 +186,18 @@ where
                 let Ok(note) = CheckpointNote::from_note(response.body.to_vec()) else {
                     continue;
                 };
+                // The last head may predate a key change. The witness's
+                // own signature suffices to identify its consistency point.
+                // Only the live log key can sign the checkpoint we submit.
                 if note.head().origin != checkpoint.head().origin
-                    || note.verify_log_signature(log_key).is_err()
+                    || (note.verify_log_signature(log_key).is_err()
+                        && witness
+                            .timely_signature(
+                                &note,
+                                now(),
+                                rtk_types::DurationMs::from_millis(u64::MAX),
+                            )
+                            .is_none())
                 {
                     continue;
                 }
@@ -294,7 +307,7 @@ impl Publisher {
         config: JournalWitnessing,
         state: &std::path::Path,
         clock: Arc<dyn rtk_env::Clock>,
-        log_key: rtk_kt::TransparencyPublicKey,
+        keys: &crate::BrokerKeys,
     ) -> BrokerResult<Self> {
         config.policy.validate()?;
         let state = state
@@ -334,25 +347,33 @@ impl Publisher {
         let log = RecordLog::open(config.origin.clone(), SqliteStore::open(&path)?)?;
         let mut anchors = Vec::new();
         if config.retained_heads.exists() {
-            let old: crate::WitnessedHeads = crate::wire::decode(
-                &std::fs::read(&config.retained_heads)
-                    .map_err(|e| BrokerError::Config(e.to_string()))?,
-            )?;
+            let bytes = std::fs::read(&config.retained_heads)
+                .map_err(|e| BrokerError::Config(e.to_string()))?;
+            let log_key = keys.retained_log(&bytes, false);
+            let old: crate::WitnessedHeads = crate::wire::decode(&bytes)?;
             anchors.extend(
                 old.authority
                     .into_iter()
-                    .map(|h| (JournalKind::Authority, h)),
+                    .map(|h| (JournalKind::Authority, h, log_key.clone())),
             );
-            anchors.extend(old.evidence.into_iter().map(|h| (JournalKind::Evidence, h)));
+            anchors.extend(
+                old.evidence
+                    .into_iter()
+                    .map(|h| (JournalKind::Evidence, h, log_key.clone())),
+            );
         }
         let audit_path = config.retained_heads.with_extension("audit.rce");
         if audit_path.exists() {
-            let old: Vec<WitnessedJournalHead> = crate::wire::decode(
-                &std::fs::read(audit_path).map_err(|e| BrokerError::Config(e.to_string()))?,
-            )?;
-            anchors.extend(old.into_iter().map(|h| (JournalKind::Audit, h)));
+            let bytes =
+                std::fs::read(audit_path).map_err(|e| BrokerError::Config(e.to_string()))?;
+            let log_key = keys.retained_log(&bytes, true);
+            let old: Vec<WitnessedJournalHead> = crate::wire::decode(&bytes)?;
+            anchors.extend(
+                old.into_iter()
+                    .map(|h| (JournalKind::Audit, h, log_key.clone())),
+            );
         }
-        for (kind, anchor) in anchors {
+        for (kind, anchor, log_key) in anchors {
             rtk_kt::check_journal_mirror(
                 kind,
                 &anchor,
@@ -435,7 +456,7 @@ impl Publisher {
         crate::space::run_compute(shared, move || {
             audit.verify_anchors(
                 &keys.verifying_key(),
-                &audit_anchors(Some(&configuration), keys.transparency_key(), now)?,
+                &audit_anchors(Some(&configuration), &keys, now)?,
             )
         })
         .await?;
@@ -527,12 +548,19 @@ impl Publisher {
         let audit_bytes = rtk_codec::to_vec(&audit_proofs)?;
         let candidate = retained.clone();
         let now = shared.now();
+        let keys = shared.keys.clone();
         let changed = crate::space::run_compute(shared, move || {
             if path.exists() {
-                let old: crate::WitnessedHeads = crate::wire::decode(
-                    &std::fs::read(&path).map_err(|e| BrokerError::Config(e.to_string()))?,
-                )?;
-                candidate.check_extension(Some(&old), now)?;
+                let previous =
+                    std::fs::read(&path).map_err(|e| BrokerError::Config(e.to_string()))?;
+                let old: crate::WitnessedHeads = crate::wire::decode(&previous)?;
+                if old.log_key != keys.retained_log(&previous, false)
+                    || candidate.origin != old.origin
+                    || candidate.policy != old.policy
+                {
+                    return Err(BrokerError::refused(Outcome::PolicyDenied));
+                }
+                candidate.check_positions(Some(&old), now)?;
                 let same_journals = [&old.authority, &old.evidence]
                     .into_iter()
                     .zip([&candidate.authority, &candidate.evidence])
@@ -545,6 +573,7 @@ impl Publisher {
                     &std::fs::read(&audit_path).map_err(|e| BrokerError::Config(e.to_string()))?,
                 )?;
                 if same_journals
+                    && candidate.log_key == old.log_key
                     && old_audit
                         .iter()
                         .map(|h| h.journal_head)
