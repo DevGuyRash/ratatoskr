@@ -206,3 +206,37 @@ fn inspection_rejects_and_rolls_back_even_a_successful_write() {
         .unwrap();
     assert_eq!(count, 0);
 }
+
+/// §21.5: a preflight reads the endpoint's store through `inspect` alone. A write in there is refused,
+/// one in `simulate` is taken back, and neither leaves a trace.
+#[test]
+fn looking_at_an_endpoint_store_changes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = EndpointStore::open(dir.path().join("endpoint.db")).unwrap();
+    let write = |tx: &rusqlite::Transaction<'_>| {
+        tx.execute(
+            "INSERT INTO endpoint_kv(key, value) VALUES (?1, ?2)",
+            rusqlite::params![b"looked".as_slice(), b"at".as_slice()],
+        )
+        .unwrap();
+        Ok(())
+    };
+    let held = |store: &EndpointStore| {
+        store
+            .inspect(|tx| {
+                Ok(tx
+                    .query_row("SELECT count(*) FROM endpoint_kv", [], |row| {
+                        row.get::<_, i64>(0)
+                    })
+                    .unwrap())
+            })
+            .unwrap()
+    };
+    let before = held(&store);
+    assert!(store.inspect(write).is_err());
+    assert_eq!(held(&store), before);
+    store.simulate(write).unwrap();
+    assert_eq!(held(&store), before);
+    store.with_txn(write).unwrap();
+    assert_eq!(held(&store), before + 1);
+}
