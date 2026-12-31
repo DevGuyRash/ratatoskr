@@ -86,6 +86,7 @@ ct-merkle.workspace = true
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 rtkd-core = { workspace = true, features = ["egress-proxy"] }
+russh.workspace = true
 
 [[test]]
 name = "late_approval"

@@ -15,6 +15,9 @@ mod release;
 #[cfg(target_os = "linux")]
 #[path = "support/secret.rs"]
 mod secret;
+#[cfg(target_os = "linux")]
+#[path = "support/ssh_host.rs"]
+mod ssh_host;
 mod support;
 use rtk_api::{dto::*, ops};
 use rtk_testkit::canary::{Canary, CanaryScanner};
@@ -359,6 +362,15 @@ async fn run_secret(backend: common::Backend) {
     let trace = explained.secret.unwrap();
     assert_eq!(trace.handle.decode().unwrap().id(), handle);
     assert_eq!(trace.uses.len(), 1, "the use is in the explanation");
+    assert_eq!(trace.spending, 1);
+    // Ten a minute at the one custodian that holds it, and no opacity for a pass-through use.
+    let detail = &explained.detail.as_ref().unwrap()["composed"];
+    let report = detail.to_string();
+    assert!(
+        report.contains(r#""aggregate_rate":{"per":60000,"uses":10}"#),
+        "{report}"
+    );
+    assert!(report.contains("secrets-opacity-pass-through"), "{report}");
     assert!(explained.mermaid.is_some());
     // The second use spends the slice's last unit. The third is refused by the custodian and
     // the run reports that exact outcome, not a generic failure (§7.11 partitioned budgets).
@@ -1913,6 +1925,122 @@ async fn a_typed_bound_use_signs_in_custody_sqlite() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_typed_bound_use_signs_in_custody_postgres() {
     typed_bound_use(common::Backend::Postgres).await;
+}
+
+/// §7.11, §25 E1: a person stores an SSH key and lets an agent run commands of its choice on one
+/// host. They are told first that this is authority over the host, the agent's tool gets the output
+/// and never the key, and another account or no pinned host key is refused.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agent_runs_a_command_of_its_choice_over_ssh_without_the_key() {
+    let mut half = [0; 16];
+    rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut half);
+    let seed: [u8; 32] = data_encoding::HEXLOWER
+        .encode(&half)
+        .into_bytes()
+        .try_into()
+        .unwrap();
+    let scanner = CanaryScanner::new([Canary::new(seed.to_vec()).unwrap()]).unwrap();
+    let host = ssh_host::SshHost::start("deploy", seed, "42% used by ").await;
+    let canary = Canary::generate(&mut rand_core::OsRng);
+    let mut fixture =
+        secret::Fixture::with_features(common::Backend::Sqlite, &canary, &["adapter-ssh"]).await;
+    let file = fixture.daemon.state.path().join("custodian-network.rce");
+    let mut network: rtkd_core::custody::NetworkProvision =
+        rtk_codec::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    network
+        .destinations
+        .push(rtkd_core::custody::PinnedDestination {
+            origin: host.origin(),
+            addresses: vec!["127.0.0.1".parse().unwrap()],
+            spki: [0; 32],
+        });
+    std::fs::write(&file, rtk_codec::to_vec(&network).unwrap()).unwrap();
+    fixture.restart(None).await;
+    let one = |value: &str| serde_json::json!({"kind": "enumeration", "values": [value]});
+    let shell = |metadata: &mut serde_json::Value, pin: Option<&str>| {
+        metadata["kind"] = "ssh-key".into();
+        metadata["policy"]["contained_uses"] = serde_json::json!([]);
+        metadata["policy"]["bound_uses"] = serde_json::json!([{
+            "adapter": "ssh",
+            "operation": "host_exec",
+            "parameters": {
+                "username": one("deploy"),
+                "command": {"kind": "text", "max_bytes": 256},
+            },
+            "charged": false,
+            "twin": null,
+            "destination": {"kind": "origin", "origin": host.origin()},
+            "rate": {"uses": 10, "per": 60_000},
+        }]);
+        if let Some(pin) = pin {
+            metadata["policy"]["bound_uses"][0]["parameters"]["identity_pin"] = one(pin);
+        }
+    };
+    let (_, unpinned) = fixture
+        .submit(&seed, |metadata| shell(metadata, None))
+        .await;
+    assert_eq!(unpinned["reply"]["outcome"], "policy-denied", "{unpinned}");
+
+    let (handle, proposal) = fixture
+        .import_value(&seed, |metadata| shell(metadata, Some(host.pin())))
+        .await;
+    let grants = fixture.grants(&proposal);
+    let (shown, _) = rtkd_core::ops::secret::render_activation(&proposal, &grants).unwrap();
+    assert!(shown.contains("host authority"), "{shown}");
+    let mount = format!("HOST={handle}@ssh");
+    let run = async |account: &str, command: &str| {
+        let body = serde_json::json!({
+            "use": "bound:ssh:host_exec",
+            "parameters": {"username": account, "command": command},
+        })
+        .to_string();
+        let tool = "curl --fail --silent --show-error --data \"$1\" \"$HOST\"";
+        let arguments = [
+            "run",
+            "--secret",
+            &mount,
+            "--",
+            "/usr/bin/sh",
+            "-c",
+            tool,
+            "tool",
+            &body,
+        ];
+        fixture.daemon.cli(&arguments, None).await.1
+    };
+    let command = "df -h /srv | tail -n 1";
+    let early = run("deploy", command).await;
+    assert_eq!(early["reply"]["outcome"], "ceremony-required", "{early}");
+    assert!(host.ran().is_empty(), "nothing runs before the grant");
+
+    let confirmation = fixture.confirm(&proposal).await;
+    completed(fixture.daemon.call::<ops::Confirm>(&confirmation).await);
+    let response = run("deploy", command).await;
+    let result: RunResult = serde_json::from_value(response["reply"]["result"].clone())
+        .unwrap_or_else(|_| panic!("SSH run: {response}"));
+    let projection: serde_json::Value = serde_json::from_str(&result.output)
+        .unwrap_or_else(|_| panic!("the adapter's projection: {}", result.output));
+    assert_eq!(projection["status"], 0);
+    assert_eq!(
+        data_encoding::BASE64
+            .decode(projection["stdout_base64"].as_str().unwrap().as_bytes())
+            .unwrap(),
+        b"42% used by [sealed credential]"
+    );
+    assert_eq!(host.ran(), [command]);
+    let other = run("root", command).await;
+    assert_eq!(
+        other["reply"]["outcome"], "secret-use-denied: outside adapter",
+        "{other}"
+    );
+    assert_eq!(host.ran(), [command], "another account reaches no host");
+    assert!(scanner.scan(result.output.as_bytes()).is_empty());
+    secret::scan_endpoint(
+        &scanner,
+        fixture.daemon.process.as_ref().unwrap().child.id(),
+    );
+    fixture.stop().await;
 }
 
 /// A creator policy allowing one typed JWT signing use of a signing key, to an executable.

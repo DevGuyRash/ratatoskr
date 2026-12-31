@@ -462,6 +462,17 @@ pub(crate) fn decrypt_check(
     }
 }
 
+/// What the person confirming a bound use of a key reads: what may be done with it, and as whom.
+pub fn authority_of(clause: &UseClause) -> Option<(String, String)> {
+    let rtk_secrets::policy::UseForm::Bound {
+        adapter, domain, ..
+    } = &clause.form
+    else {
+        return None;
+    };
+    signing_authority(built(adapter)?, domain, clause)
+}
+
 /// The authority statement a key adapter's handle shows.
 #[cfg_attr(not(feature = "adapter-crypto"), allow(unused_variables))]
 pub(crate) fn signing_authority(

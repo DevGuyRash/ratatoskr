@@ -2048,8 +2048,14 @@ fn bound_clause(
         && matches!(input.parameters.get("hosting"),
         Some(rtk_api::dto::SecretParameterRule::Enumeration {values})
         if values.len() == 1 && values.iter().any(|mode| mode == "shared-operator"));
-    // The host key of an SSH server, whose operator may pin it instead (§7.11).
-    let pinned = shared || (manifest.id == "ssh" && input.parameters.contains_key("identity_pin"));
+    // No authority vouches for the key of an SSH server, so the policy names it (§7.11).
+    let pinned = shared || manifest.id == "ssh";
+    if manifest.id == "ssh" && !input.parameters.contains_key("identity_pin") {
+        return Err(Error::refused(
+            Outcome::PolicyDenied,
+            "an SSH use names its server's key: `identity_pin`, the SHA-256 of the public key in lower-case hexadecimal",
+        ));
+    }
     let mut identity_pin = [0; 32];
     if pinned {
         let Some(rtk_api::dto::SecretParameterRule::Enumeration { values }) =
@@ -2630,6 +2636,9 @@ pub fn render_activation(
             );
         }
     }
+    if let Some(readers) = rtk_secrets::labels::readable(policy.reveal) {
+        let _ = writeln!(text, "{readers}");
+    }
     if shared(&policy) || policy.relay.is_some() {
         let _ = writeln!(
             text,
@@ -2646,6 +2655,24 @@ pub fn render_activation(
         );
         if let Some(said) = rtk_custodian::adapter::slack_sockets::said_of(clause) {
             let _ = writeln!(text, "For {:?}, {said}.", clause.name);
+        }
+        if let Some((authority, whose)) = rtk_custodian::adapter::authority_of(clause) {
+            let _ = writeln!(
+                text,
+                "{:?} lets whoever may use it have {authority}, as {whose}.",
+                clause.name
+            );
+        }
+        if let Some(rate) = clause.rate {
+            let custodians = policy.recipients.len();
+            let _ = writeln!(
+                text,
+                "At most {} uses of {:?} in {} minutes at each custodian, {} at all {custodians} together.",
+                rate.count,
+                clause.name,
+                rate.per.as_millis() as f64 / 60_000.0,
+                rate.aggregate(custodians).map_err(domain)?.count,
+            );
         }
         if clause.class == UseClass::Mediated(MraClass::Mra4) {
             text.push_str("Authorize pass-through only with the creator controller's signed grant: reveal-equivalent if your agent tries; scrubbing is advisory.\n");
@@ -3336,13 +3363,14 @@ pub fn render_reveal(
     use std::fmt::Write;
     let policy = &decision.policy;
     let mut text = format!(
-        "Reveal secret {} (policy generation {}, reveal {:?}) to principal {} on device {}, sealed to its reveal key {}. Once shown, the value is readable (S3): rotate the credential at its source afterwards.\n",
+        "Reveal secret {} (policy generation {}, reveal {:?}) to principal {} on device {}, sealed to its reveal key {}. Once shown, the value is readable (S3). {} \"Directed not to read it\" is an instruction, not a control. Rotate the credential at its source afterwards.\n",
         policy.handle,
         policy.generation.0,
         policy.reveal,
         decision.recipient,
         device,
         data_encoding::HEXLOWER.encode(&decision.reveal_key.to_bytes()),
+        rtk_secrets::labels::carry_assurance(rtk_secrets::custody::CarryMode::S3),
     );
     for grant in grants {
         let grant = &grant.statement;
