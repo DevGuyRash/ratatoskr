@@ -248,6 +248,7 @@ impl RecoveryRoleUse {
         bindings: &[ExternalRoleBinding],
         now: Timestamp,
         head: Timestamp,
+        bounds: &rtk_types::SecurityBounds,
     ) -> Result<(), IdentityError> {
         let m = &self.mandate;
         let key = self.key()?;
@@ -263,10 +264,10 @@ impl RecoveryRoleUse {
                 && matches!(
                     b.state(
                         now,
-                        defaults::EXTERNAL_KEY_STATUS_POLLING,
+                        bounds.external_key_status_polling(),
                         now,
                         head,
-                        defaults::KT_MAX_STALENESS
+                        bounds.kt_max_staleness()
                     )?,
                     BindingState::Live | BindingState::ExternalStatusStale
                 )

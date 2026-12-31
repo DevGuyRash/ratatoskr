@@ -157,6 +157,7 @@ fn checked(
             &crate::identity_bindings::live(ctx, facts.principal())?,
             ctx.now,
             head,
+            &ctx.bounds()?,
         )?;
         role.mandate.delegate
     } else {
@@ -697,6 +698,7 @@ impl Endpoint {
                         &crate::identity_bindings::live(ctx, principal)?,
                         ctx.now,
                         head,
+                        &ctx.bounds()?,
                     )?;
                 }
                 settlement.check(&set, &code)?;

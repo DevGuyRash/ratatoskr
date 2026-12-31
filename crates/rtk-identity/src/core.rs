@@ -1030,7 +1030,7 @@ impl DeviceSet {
         crate::known::verify(&signed, signer)?;
         let removal = signed.statement.clone();
         if let Some(role) = &removal.role {
-            role.live(bindings, at, head)?;
+            role.live(bindings, at, head, &rtk_types::SecurityBounds::default())?;
         }
         let expected = match &removal.role {
             Some(role) => {

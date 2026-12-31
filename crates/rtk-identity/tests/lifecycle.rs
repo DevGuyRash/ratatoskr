@@ -1932,6 +1932,19 @@ fn independent_recovery_role_can_remove_only_while_live_and_only_its_named_devic
         )
         .is_err()
     );
+    let mut bounds = rtk_types::SecurityBounds::default();
+    bounds
+        .set(
+            rtk_types::Param::KtMaxStaleness,
+            rtk_types::defaults::Value::Duration(DurationMs::from_secs(1)),
+        )
+        .unwrap();
+    let bindings = std::slice::from_ref(&binding);
+    role.live(bindings, at(1002), at(2), &bounds).unwrap();
+    assert_eq!(
+        role.live(bindings, at(1003), at(2), &bounds),
+        Err(IdentityError::PolicyInputStale)
+    );
     let removal = Signed::sign(
         DeviceSetRecoveryRemoval {
             principal: principal_id(),
