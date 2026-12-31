@@ -468,6 +468,7 @@ impl Recoveries {
         principal: rtk_types::PrincipalId,
         at: rtk_types::Timestamp,
         listed: &[rtk_proto::DeviceCertificate],
+        directory: Option<&rtk_kt::KtEntry>,
     ) -> BrokerResult<(
         &'a Signed<rtk_proto::DeviceCertificate>,
         &'a rtk_identity::SpentCode,
@@ -486,7 +487,8 @@ impl Recoveries {
         {
             return Err(BrokerError::refused(Outcome::DeviceDuplicate));
         }
-        if self.unusable
+        let rotation = &code.rotation.statement;
+        if (self.unusable && rotation.role.is_none())
             || self
                 .checked
                 .as_ref()
@@ -495,14 +497,22 @@ impl Recoveries {
             return Err(BrokerError::refused(Outcome::PolicyInputStale));
         }
         // Older directory publications left the first code to the authority.
-        let in_force = match self.codes.current() {
-            Some(held) => held == code.signer,
-            None => !self
-                .changes
-                .iter()
-                .any(|change| made_with(change, &code.signer)),
+        let in_force = if let Some(role) = &rotation.role {
+            // A role is independent of the code. Its temporary delegate never becomes
+            // the code in force and may be used only for this exact announcement.
+            let action = rtk_identity::RecoveryAction::Admit(certificate.statement.clone());
+            self.checked.is_some()
+                && directory.and_then(|entry| recovery_delegate(entry, role, &action, at))
+                    == Some(code.signer)
+        } else {
+            match self.codes.current() {
+                Some(held) => held == code.signer,
+                None => !self
+                    .changes
+                    .iter()
+                    .any(|change| made_with(change, &code.signer)),
+            }
         };
-        let rotation = &code.rotation.statement;
         if in_force
             && rotation.old_key.is_none_or(|old| old == code.signer)
             && rotation.new_key != code.signer
@@ -1289,6 +1299,19 @@ where
     Ok(vec![IdentityLogEntry { receipt, event }])
 }
 
+fn recovery_delegate(
+    entry: &rtk_kt::KtEntry,
+    role: &rtk_identity::RecoveryRoleUse,
+    action: &rtk_identity::RecoveryAction,
+    at: rtk_types::Timestamp,
+) -> Option<rtk_crypto::VerifyingKey> {
+    let initial = entry.credentials.first()?.controller_set.as_ref()?;
+    let grant = role
+        .required_role(entry.principal, action, at, initial)
+        .ok()?;
+    entry.holds_role(&grant).then_some(role.mandate.delegate)
+}
+
 /// The devices of `principal` that the log or its journal names and nobody removed, where `record`, about
 /// to be journaled `at`, announces a recovery by code: they are the ones that may object (§4.6). The log
 /// follows the journal, so a device let in just before is in the journal alone, among them one that
@@ -1306,13 +1329,16 @@ where
     // Only a complete log can establish that the proposed key has never been listed.
     crate::kt::refresh(shared).await?;
     shared.kt.require_complete()?;
-    let listed = shared
-        .kt
-        .entry(principal)?
-        .map(|entry| entry.devices)
-        .unwrap_or_default();
+    let directory = shared.kt.entry(principal)?;
     let known = recoveries(shared, principal).await?;
-    known.recovery(record, principal, at, &shared.kt.device_history(principal)?)?;
+    known.recovery(
+        record,
+        principal,
+        at,
+        &shared.kt.device_history(principal)?,
+        directory.as_ref(),
+    )?;
+    let listed = directory.map(|entry| entry.devices).unwrap_or_default();
     let mut present: Vec<rtk_proto::DeviceCertificate> = Vec::new();
     let legacy = listed.iter().filter(|_| known.checked.is_none());
     for held in legacy.chain(&known.admitted) {
@@ -1414,12 +1440,9 @@ where
                 crate::space::run_compute(shared, move || {
                     let signer = if let Some(role) = veto.statement.role.as_ref() {
                         entry.as_ref().and_then(|entry| {
-                            let initial = entry.credentials.first()?.controller_set.as_ref()?;
                             let action =
                                 rtk_identity::RecoveryAction::Object(veto.statement.change);
-                            let grant =
-                                role.required_role(principal, &action, now, initial).ok()?;
-                            entry.holds_role(&grant).then_some(role.mandate.delegate)
+                            recovery_delegate(entry, role, &action, now)
                         })
                     } else {
                         key
