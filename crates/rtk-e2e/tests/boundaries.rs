@@ -153,7 +153,7 @@ async fn run_secret(backend: common::Backend) {
     use rtk_types::*;
     let canary = Canary::generate(&mut rand_core::OsRng);
     let scanner = CanaryScanner::new([Canary::new(canary.value().to_vec()).unwrap()]).unwrap();
-    let mut fixture = secret::Fixture::new(backend, &canary).await;
+    let fixture = secret::Fixture::new(backend, &canary).await;
     let endpoint_pid = fixture.daemon.process.as_ref().unwrap().child.id();
     secret::scan_endpoint(&scanner, endpoint_pid);
     let ceremony = fixture
