@@ -10,6 +10,8 @@ mod live_links;
 mod provisioned;
 #[path = "support/replacement.rs"]
 mod replacement;
+#[path = "support/secret_box.rs"]
+mod secret_box;
 #[path = "support/succession_signer.rs"]
 mod succession_signer;
 mod support;
@@ -787,6 +789,7 @@ async fn group_journey(env: Env) {
         true
     })
     .await;
+    let secret_url = secret_box::create(group, &a, owner.principal, 1).await;
     let url = created["share_url"].as_str().unwrap();
     let link = serde_json::from_value(created["link"].clone()).unwrap();
     let opened = rtk_links::urls::OpenUrl::parse(url).unwrap();
@@ -1107,6 +1110,21 @@ async fn group_journey(env: Env) {
         received[0].text.as_deref(),
         Some("delivered after takeover")
     );
+    // The depositor and the creator both followed the vote. Only the
+    // replacement can redeem this box and sequence the custodian's notice.
+    let value = data_encoding::HEXLOWER.encode(&rtk_crypto::sha256(b"held after the vote"));
+    let state_dir = b.state.path().to_str().unwrap();
+    let post = ["--state-dir", state_dir, "link", "post", &secret_url];
+    let (status, answer) = b.cli(&post, Some(value.as_bytes())).await;
+    assert!(status.success(), "{answer}");
+    let notices = dropbox::search(&b, group, "custodian").await;
+    assert_eq!(notices.len(), 1);
+    let text = notices[0].text.as_deref().unwrap();
+    assert!(!text.contains(&value));
+    let other = data_encoding::HEXLOWER.encode(&rtk_crypto::sha256(b"past the limit"));
+    let (status, answer) = b.cli(&post, Some(other.as_bytes())).await;
+    assert!(!status.success());
+    assert!(answer.to_string().contains("not-found"), "{answer}");
     c.restart().await;
     replacement::receipt(&poster, &certificate, url, link, &c, &d, group).await;
     // The administrator's daemon dies after queuing the first Remove.

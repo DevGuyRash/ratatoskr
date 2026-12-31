@@ -181,9 +181,32 @@ async fn take_deposits(
     context: &Arc<DispatchContext>,
     endpoint: &Arc<EndpointRuntime>,
 ) -> Result<()> {
-    let client = endpoint.sequencer().await?;
+    // The SDK scopes both new and resumed deposits to their current sequencer.
+    // A missing home must not stop the receiver on an appointed space.
+    let mut clients = endpoint.appointed_clients().await;
+    if let Ok(home) = endpoint.sequencer().await {
+        clients.push(home);
+    }
+    for client in clients {
+        if let Err(error) = collect(context, endpoint, &client).await {
+            note!(
+                Warn,
+                Step::Custodian,
+                "secret box collection deferred on one route; will retry",
+                outcome = error.outcome()
+            );
+        }
+    }
+    Ok(())
+}
+
+async fn collect(
+    context: &Arc<DispatchContext>,
+    endpoint: &Arc<EndpointRuntime>,
+    client: &rtk_sdk::BrokerClient,
+) -> Result<()> {
     for deposit in client.secret_deposits().await.map_err(domain)? {
-        if let Err(error) = import(context, endpoint, deposit).await {
+        if let Err(error) = import(context, endpoint, client, deposit).await {
             tracing::debug!(outcome = %error.outcome(), "secret deposit deferred");
         }
     }
@@ -219,9 +242,9 @@ fn deposit_handle(endpoint: &EndpointRuntime, deposit: &DepositRef) -> Result<Se
 async fn import(
     context: &Arc<DispatchContext>,
     endpoint: &Arc<EndpointRuntime>,
+    client: &rtk_sdk::BrokerClient,
     deposit: SecretDeposit,
 ) -> Result<()> {
-    let client = endpoint.sequencer().await?;
     let task = &deposit.task;
     let link = task.declaration.link;
     let intake: Intake = match std::fs::read(intake_path(context, link)) {
@@ -282,10 +305,18 @@ async fn import(
         }
     }
     rtk_env::failpoint!("secret.deposit.imported").map_err(domain)?;
+    let space = task.declaration.space;
     client
         .take_secret_deposit(deposit, name, proposal)
         .await
-        .map_err(domain)
+        .map_err(domain)?;
+    note!(
+        Wait,
+        Step::Custodian,
+        "custodian holds the deposit; waiting for redemption on the space's sequencer",
+        space = space
+    );
+    Ok(())
 }
 
 /// Remove what the custodian and this daemon hold of a deposit that is nobody's: its link ended
