@@ -1,6 +1,6 @@
 //! A gateway as its operator runs it: the shipped `rtk-gateway`, a configuration file of paths and
 //! names, and what the organization handed out. Nothing is written into its state directory.
-use crate::support::binary;
+use crate::support::{EvidenceCase, released_binary};
 use rtk_types::{PrincipalId, RequestId, SpaceId};
 use serde_json::{Value, json};
 use std::{
@@ -23,7 +23,7 @@ pub struct GatewayService {
 impl GatewayService {
     /// Write the configuration of a new gateway that trusts what `connection` says.
     pub async fn new(connection: &Path, ca: &rtk_testkit::TestCa) -> Self {
-        let program = binary("rtk-gateway", "rtk-gateway").await;
+        let program = released_binary("rtk-gateway", "rtk-gateway").await;
         let dir = tempfile::tempdir().unwrap();
         let certificate = ca.issue_localhost();
         std::fs::write(dir.path().join("tls.crt"), certificate.cert_pem()).unwrap();
@@ -55,6 +55,18 @@ impl GatewayService {
 
     pub fn program(&self) -> &Path {
         &self.program
+    }
+
+    /// A result for this very gateway, with the broker and the endpoint it runs against (§25 B2).
+    /// Outside the release job it describes a build of the test profile, which no release ships.
+    pub fn evidence_case(&self, case: &str, capabilities: &[&str]) -> EvidenceCase {
+        let base = match std::env::var_os("RTK_RELEASE_PLATFORM") {
+            Some(_) => xtask::evidence::release_envelope(),
+            None => format!("test-profile;{}", std::env::consts::OS),
+        };
+        let build = rtk_crypto::sha256(&std::fs::read(&self.program).unwrap());
+        let configuration = xtask::evidence::release_configuration(&base, &self.program).unwrap();
+        EvidenceCase::begin(build, &configuration, case, capabilities)
     }
 
     /// Have the gateway serve the L3 link `created` from its next start: its operator keeps what

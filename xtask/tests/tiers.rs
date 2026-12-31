@@ -45,7 +45,9 @@ fn lower_tiers_and_earlier_crates_of_the_same_tier_are_allowed() {
     assert_eq!(
         violations(&[
             ("rtk-codec", "rtk-types", Normal, false),
-            ("rtk-policy", "rtk-identity", Normal, false),
+            ("rtk-secrets", "rtk-policy", Normal, false),
+            ("rtk-explain", "rtk-delivery", Normal, false),
+            ("rtk-api", "rtk-ipc", Normal, false),
             ("rtk-policy", "rtk-types", Normal, false),
             ("rtk-broker", "rtk-store-pg", Normal, true),
             ("rtkd", "rtkd-core", Normal, false),
@@ -54,6 +56,15 @@ fn lower_tiers_and_earlier_crates_of_the_same_tier_are_allowed() {
         ]),
         Vec::<String>::new()
     );
+}
+
+/// docs/ARCHITECTURE.md §2: a decision machine takes another's decision as an input, and an
+/// adapter defines the trait it needs, so the order of the list alone permits nothing there.
+#[test]
+fn a_decision_machine_or_an_adapter_does_not_call_its_neighbour() {
+    for (from, to) in [("rtk-policy", "rtk-identity"), ("rtk-mls", "rtk-net")] {
+        assert_eq!(violations(&[(from, to, Normal, false)]).len(), 1, "{from}");
+    }
 }
 
 #[test]

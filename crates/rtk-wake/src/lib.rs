@@ -18,7 +18,7 @@
 
 use rtk_types::{
     DurationMs, Generation, HasOutcome, HeaderDigest, MessageRef, Outcome, PrincipalId, Seq,
-    SpaceId, Timestamp, WakeLevel, WakeReason,
+    SpaceId, ThreadId, Timestamp, WakeLevel, WakeReason,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque, btree_map::Entry};
@@ -1825,6 +1825,23 @@ impl MentionRateLimiter {
             role_budget: budget,
         }
     }
+}
+
+/// What a gateway delegate or a bridge-asserted identity learns about a principal (§6.8). It gets
+/// no roster: a member that has not appeared in a thread it may read resolves as an outsider does.
+pub fn resolve_scoped_mention<E>(
+    member: bool,
+    readable: &BTreeSet<ThreadId>,
+    mut appeared: impl FnMut(&ThreadId) -> Result<bool, E>,
+) -> Result<MentionResult, E> {
+    if member {
+        for thread in readable {
+            if appeared(thread)? {
+                return Ok(MentionResult::Valid);
+            }
+        }
+    }
+    Ok(MentionResult::Unresolved)
 }
 
 pub fn resolve_mention(

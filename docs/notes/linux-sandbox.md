@@ -15,7 +15,7 @@ Scope: the `rtkd sandbox` re-exec helper (spec 14 §17.5 table rows Linux-system
 
 | Crate | Version (locked) | Features needed | License |
 |---|---|---|---|
-| `nix` | **0.30.1** (0.31.3 also present in registry; stay on 0.30 per workspace) | `user, sched, socket, process, signal, fs, mount, hostname` (+ `ptrace`, `uio` only if you call them) | MIT |
+| `nix` | **0.30.1** when this was read; the workspace uses 0.31.3 since 2026-12-31, and its changelog names no change to the calls below | `user, sched, socket, process, signal, fs, mount, hostname` (+ `ptrace`, `uio` only if you call them) | MIT |
 | `landlock` | **0.4.7** | default | `MIT OR Apache-2.0`, MSRV 1.71 |
 | `seccompiler` | **0.5.0** | default (no `json` unless you load filters from JSON) | `Apache-2.0 OR BSD-3-Clause` |
 | `libc` | 0.2.x | — (needed directly for `ioctl`/`SIOC*` to bring `lo` up; nix has no safe wrapper for interface flags) | `MIT OR Apache-2.0` |

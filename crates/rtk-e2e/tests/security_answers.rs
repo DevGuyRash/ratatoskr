@@ -7,7 +7,7 @@ mod support;
 use rtk_api::{dto::*, ops};
 use rtk_labels::ux::*;
 use rtk_labels::{QuestionId, SecurityAnswer, TypedAnswer};
-use rtk_types::{DurationMs, RequestId, SpaceId, WakeLevel};
+use rtk_types::{DurationMs, Outcome, RequestId, SpaceId, WakeLevel};
 use support::{Daemon, completed};
 
 struct Asked {
@@ -602,4 +602,56 @@ async fn every_security_question_has_a_typed_answer_from_the_cli_and_the_local_a
     asked.seen.sort();
     asked.seen.dedup();
     assert_eq!(asked.seen.len(), 16);
+}
+
+fn refused_with(response: Response<RehearseResult>) -> Outcome {
+    match response.reply {
+        Reply::Reported { outcome, .. } => outcome,
+        Reply::Completed { result } => panic!("the rehearsal ran: {result:?}"),
+    }
+}
+
+/// PRD §2 P15, §17.2: what `rtk rehearse` does, a client of the local API can ask for as well.
+/// The daemon carries no scenario and runs the `rtk` of its package.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_client_of_the_local_api_rehearses_as_the_command_does() {
+    let mut daemon = Daemon::start().await;
+    let ask = |scenario: &str| RehearseRequest {
+        scenario: scenario.into(),
+        seed: 7,
+        runs: 2,
+        backend: RehearsalBackend::Sqlite,
+    };
+    // The test's own build of `rtkd` has no `rtk` beside it.
+    let refused = daemon.call::<ops::Rehearse>(&ask("H-RPL-12")).await;
+    assert_eq!(refused_with(refused), Outcome::TargetUnavailable);
+
+    let programs = tempfile::tempdir().unwrap();
+    daemon.restart_as_installed(programs.path()).await;
+    let by_api = completed(daemon.call::<ops::Rehearse>(&ask("H-RPL-12")).await);
+    assert!(by_api.passed);
+    let rows: Vec<_> = by_api
+        .scenarios
+        .iter()
+        .map(|row| (row.scenario.as_str(), row.seed, row.passed))
+        .collect();
+    assert_eq!(rows, [("H-RPL-12", 7, true), ("H-RPL-12", 8, true)]);
+    let command = [
+        "rehearse",
+        "--scenario",
+        "H-RPL-12",
+        "--seed",
+        "7",
+        "--seeds",
+        "2",
+    ];
+    let (status, reply) = daemon.cli(&command, None).await;
+    assert!(status.success(), "{reply}");
+    let by_cli: RehearseResult = completed(serde_json::from_value(reply).unwrap());
+    assert_eq!(by_cli, by_api);
+    // A name cannot carry another option to the program.
+    for scenario in ["H-NONE-1", "--help"] {
+        let refused = daemon.call::<ops::Rehearse>(&ask(scenario)).await;
+        assert_eq!(refused_with(refused), Outcome::NotFound, "{scenario}");
+    }
 }

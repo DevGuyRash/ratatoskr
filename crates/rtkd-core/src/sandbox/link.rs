@@ -110,16 +110,29 @@ pub(super) async fn read(input: &mut (impl AsyncRead + Unpin)) -> Result<Frame> 
 
 /// This end's side of one channel, as [`Link::dispatch`] feeds it.
 struct Channel {
-    arrived: mpsc::UnboundedSender<Option<Vec<u8>>>,
+    arrived: mpsc::Sender<Option<Vec<u8>>>,
     waiting: Arc<AtomicUsize>,
     credit: Arc<Semaphore>,
     over: CancellationToken,
 }
 
+impl Channel {
+    /// Frames without content take nothing from the window, so their number has a limit of its own.
+    /// What arrives for a stream that has ended is dropped.
+    fn arrive(&self, content: Option<Vec<u8>>) -> Result<()> {
+        match self.arrived.try_send(content) {
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                Err(Error::malformed("machine channel window"))
+            }
+            Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => Ok(()),
+        }
+    }
+}
+
 /// What [`Link::carry`] needs of a channel it joins to a stream.
 pub(super) struct Attached {
     id: u32,
-    arrived: mpsc::UnboundedReceiver<Option<Vec<u8>>>,
+    arrived: mpsc::Receiver<Option<Vec<u8>>>,
     waiting: Arc<AtomicUsize>,
     credit: Arc<Semaphore>,
     over: CancellationToken,
@@ -154,7 +167,8 @@ impl Link {
             .map_err(|_| Error::refused(Outcome::Failed, "the machine's connection has ended"))
     }
     pub fn attach(&self, id: u32) -> Attached {
-        let (arrived, receiver) = mpsc::unbounded_channel();
+        // The window in bytes also bounds how many frames it takes, plus the one that ends it.
+        let (arrived, receiver) = mpsc::channel(WINDOW + 1);
         let (waiting, over) = (Arc::default(), CancellationToken::new());
         let credit = Arc::new(Semaphore::new(WINDOW));
         self.locked().insert(
@@ -194,10 +208,10 @@ impl Link {
                 if channel.waiting.fetch_add(size, Ordering::AcqRel) + size > WINDOW {
                     return Err(Error::malformed("machine channel window"));
                 }
-                let _ = channel.arrived.send(Some(frame.payload));
+                channel.arrive(Some(frame.payload))?;
             }
             Kind::End => {
-                let _ = channel.arrived.send(None);
+                channel.arrive(None)?;
             }
             Kind::Credit => {
                 let taken = <[u8; 4]>::try_from(frame.payload.as_slice())
@@ -268,6 +282,7 @@ impl Link {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
 
     /// Two links joined to each other, each with a task that dispatches what arrives.
     fn pair() -> (Link, Link) {
@@ -335,5 +350,53 @@ mod tests {
         assert!(link.dispatch(chunk()).is_err());
         let credit = Frame::new(Kind::Credit, 1, 1_u32.to_be_bytes().to_vec());
         assert!(link.dispatch(credit).is_err(), "credit that was never used");
+    }
+
+    proptest! {
+        /// §22.8: the machine's own system writes these bytes. Whatever they are, reading them
+        /// ends, no frame exceeds its limit and no channel holds more than its window.
+        #[test]
+        fn what_a_machine_writes_never_panics_or_exceeds_the_limits(
+            frames in prop::collection::vec(
+                (0_u8..8, 0_u32..4, prop::collection::vec(any::<u8>(), 0..64)),
+                0..32,
+            ),
+            raw in prop::collection::vec(any::<u8>(), 0..64),
+        ) {
+            let mut written: Vec<u8> = frames
+                .iter()
+                .flat_map(|(kind, channel, payload)| {
+                    let length = (payload.len() as u32).to_be_bytes();
+                    [&[*kind][..], &channel.to_be_bytes(), &length, payload].concat()
+                })
+                .collect();
+            written.extend(raw);
+            let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+            runtime.block_on(async {
+                let (link, _) = Link::new(tokio::io::sink());
+                let channel = link.attach(1);
+                let mut input = &written[..];
+                while let Ok(frame) = read(&mut input).await {
+                    prop_assert!(frame.payload.len() <= MAX_FRAME);
+                    let _ = frame.read_setup::<serde_json::Value>();
+                    if link.dispatch(frame).is_err() {
+                        break;
+                    }
+                }
+                prop_assert!(channel.credit.available_permits() <= WINDOW);
+                Ok(())
+            })?;
+        }
+    }
+
+    #[tokio::test]
+    async fn frames_without_content_are_limited_too() {
+        for kind in [Kind::Data, Kind::End] {
+            let (link, _) = Link::new(tokio::io::sink());
+            let _channel = link.attach(1);
+            let refused =
+                (0..=2 * WINDOW).any(|_| link.dispatch(Frame::new(kind, 1, Vec::new())).is_err());
+            assert!(refused, "{kind:?}");
+        }
     }
 }

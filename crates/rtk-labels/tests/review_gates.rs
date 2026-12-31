@@ -104,6 +104,7 @@ fn reporting_and_runtime_gates_stay_unproven_without_records() {
         "identity.key-material-binding",
         "extension.endpoint",
         "extension.broker",
+        rtk_types::capabilities::FILE_USE,
     ] {
         assert!(REVIEW_GATED.contains(&id));
         assert!(require_capability(id, None).is_err());

@@ -29,7 +29,7 @@ An endpoint the Rust host provisioned itself has no installation, so registry re
 
 ## Other languages
 
-`cargo run -p rtk-ffi --example bindings -- DIRECTORY` writes bindings for Python (`ctypes`), Swift (with a module map) and Kotlin (JNA), with one method for every operation, and the header they need. They are generated from the registry and aren't kept in the repository. No release ships the library or its bindings yet.
+`cargo run -p rtk-ffi --example bindings -- DIRECTORY` writes bindings for Python (`ctypes`), Swift (with a module map) and Kotlin (JNA), with one method for every operation, and the header they need. They are generated from the registry and aren't kept in the repository. A release carries them with the library and the header in the package `ratatoskr-library`: `usr/lib`, `usr/include` and `usr/share/ratatoskr/bindings`.
 
 ## Calls and outcomes
 

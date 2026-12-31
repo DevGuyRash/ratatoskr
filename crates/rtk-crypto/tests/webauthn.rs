@@ -287,3 +287,79 @@ fn a_relying_party_is_a_domain_with_an_exact_origin_on_it() {
     WebAuthnRelyingParty::new("example.org", "https://login.example.org:8443").unwrap();
     WebAuthnRelyingParty::new("localhost", "http://localhost:8080").unwrap();
 }
+
+/// Bytes near a valid input: some replaced, then cut or lengthened.
+fn mutated(valid: Vec<u8>) -> impl proptest::strategy::Strategy<Value = Vec<u8>> {
+    use proptest::prelude::*;
+    let length = valid.len();
+    (
+        proptest::collection::vec((0..length, any::<u8>()), 0..6),
+        0..=length,
+        proptest::collection::vec(any::<u8>(), 0..24),
+        any::<bool>(),
+    )
+        .prop_map(move |(edits, cut, tail, shorten)| {
+            let mut bytes = valid.clone();
+            for (position, byte) in edits {
+                bytes[position] = byte;
+            }
+            if shorten {
+                bytes.truncate(cut);
+            }
+            bytes.extend(tail);
+            bytes
+        })
+}
+
+proptest::proptest! {
+    /// §22.8: what a browser sends is untrusted. Nothing panics, and only the unchanged assertion
+    /// verifies.
+    #[test]
+    fn arbitrary_and_mutated_assertions_never_panic_or_verify(
+        data in mutated(packed_es256().authenticator_data),
+        client in mutated(packed_es256().client_data_json),
+        signature in mutated(packed_es256().signature),
+        key in mutated(packed_es256().cose_key),
+        noise in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..512),
+        field in 0..8,
+    ) {
+        let party = example_org();
+        let valid = packed_es256();
+        let mut sent = packed_es256();
+        match field {
+            0 => sent.authenticator_data = data,
+            1 => sent.client_data_json = client,
+            2 => sent.signature = signature,
+            3 => sent.cose_key = key,
+            4 => sent.authenticator_data = noise,
+            5 => sent.client_data_json = noise,
+            6 => sent.signature = noise,
+            _ => sent.cose_key = noise,
+        }
+        let unchanged = sent.authenticator_data == valid.authenticator_data
+            && sent.client_data_json == valid.client_data_json
+            && sent.signature == valid.signature
+            && sent.cose_key == valid.cose_key;
+        proptest::prop_assert_eq!(sent.verify(&party).is_ok(), unchanged);
+    }
+
+    /// The same for what registers a passkey.
+    #[test]
+    fn arbitrary_registrations_never_panic_or_register(
+        attestation in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..512),
+        client in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..512),
+        id in "[A-Za-z0-9_-]{0,64}",
+        raw in ".{0,64}",
+    ) {
+        let party = example_org();
+        let (_, registration) = party.start_registration(b"user", "name");
+        let encode = |bytes: &[u8]| data_encoding::BASE64URL_NOPAD.encode(bytes);
+        for attestation in [encode(&attestation), raw] {
+            proptest::prop_assert!(
+                party
+                    .finish_registration(&registration, &id, &attestation, &encode(&client))
+                    .is_err()
+            );
+        }
+    }
+}

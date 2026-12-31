@@ -1,6 +1,6 @@
 # Local use of registered capabilities
 
-PRD §23.4. The registry is in `rtk-types/src/capabilities`. The release signers are those the daemon's configuration names under `trust.release_signers`. A signer's statement reaches an endpoint through `capability.withdraw` or a sealed withdrawal control. Both enter `rtk-sdk/src/withdrawal.rs::apply`. The persistent set and the permanent registry withdrawals meet in `rtk-policy/src/withdrawal.rs::Withdrawals::check`. A refused use reports `capability-withdrawn:<id>`. A device can still inspect state and ask to end service.
+PRD §23.4. The registry is in `rtk-types/src/capabilities`. The release signers are those the daemon's configuration names under `trust.release_signers`. Where it names none, they are those in force in the release channel that installed the daemon. A signer's statement reaches an endpoint through `capability.withdraw` or a sealed withdrawal control. Both enter `rtk-sdk/src/withdrawal.rs::apply`. The persistent set and the permanent registry withdrawals meet in `rtk-policy/src/withdrawal.rs::Withdrawals::check`. A refused use reports `capability-withdrawn:<id>`. A device can still inspect state and ask to end service.
 
 Paths below are relative to each crate's `src`. The SDK is `rtk-sdk`, the daemon is `rtkd-core`, and the broker is `rtk-broker`.
 
@@ -20,6 +20,9 @@ Paths below are relative to each crate's `src`. The SDK is `rtk-sdk`, the daemon
 | `secret.s2.bound`, `secret.s2.contained`, `secret.budget.partitioned`, `secret.budget.sequenced` | Daemon `bound_use::require_path` checks the clause, bound adapter (`secret.adapter.<id>`) and budget through `ops/withdrawal::use_mechanisms`. Direct uses, mounted uses and transport workers meet there. `ops/withdrawal::local` checks sequenced reservation. |
 | `cli.json.inbox` | Daemon `ops/message::inbox_page` checks each JSON page, including long-poll rereads and watch updates. An SDK inbox is still available to local processing. |
 | `ceremony.cli`, `identity.device-code` | Daemon `ops/withdrawal::local` checks confirmation, bridge confirmation and headless enrollment start and poll wherever a local endpoint holds policy. A new installation with no endpoint has no applied statements. |
+| `ceremony.frontend` | SDK `conformance::require_conforming_client`, before a frontend that links the library signs a confirmation. |
+| `identity.recovery` | SDK `identity_recovery`: the new device's part (`prepare_recovery_admission`) and the authority's admission (`admit_recovered_device`). A new device knows a withdrawal only once a statement has reached it, so the authority's check is the one that holds. A new recovery code can still be made, and objections still count. |
+| `store.restore`, `store.succession`, `tls.renewal` | Procedures of a server's operator, named so that evidence can cover them. No session offers them and no endpoint selects them, so an endpoint has nothing to refuse. A repaired release takes a broken one's place. |
 | `store.postgres.fenced`, `store.e1` | Broker storage capabilities. SDK `withdrawal::offered_capabilities` filters the session offer and `client` checks proof requirements. Broker `session` checks selection and live primary durability. The endpoint does not select a database for individual operations. |
 | `space.controls/1`, `bridge.notify`, `bridge.email.relay-sealed`, `secret.s2` | Permanently withdrawn in the registry. `check_required` and `Withdrawals::check` reject them without a local statement. |
 

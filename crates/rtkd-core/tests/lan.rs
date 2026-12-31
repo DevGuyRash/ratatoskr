@@ -107,3 +107,35 @@ fn shutdown_withdraws_the_announcement_from_a_real_peer() {
     assert!(resolved, "independent peer must first see the service");
     assert!(removed, "graceful shutdown must send the mDNS goodbye");
 }
+
+/// PRD §5.1: what anybody on the network multicasts is untrusted. This truncated host-information
+/// record ended the discovery thread of `mdns-sd` 0.13.
+#[test]
+fn a_truncated_packet_from_the_network_does_not_end_discovery() {
+    let browser = LanDiscovery::new().unwrap();
+    let mut advertiser = LanDiscovery::announcer().unwrap();
+    // An answer with one record: name `a.local`, type HINFO, class IN, no data.
+    let mut packet = vec![0, 0, 0x84, 0, 0, 0, 0, 1, 0, 0, 0, 0];
+    packet.extend(b"\x01a\x05local\0");
+    packet.extend([0, 13, 0, 1, 0, 0, 0, 120, 0, 0]);
+    assert_eq!(packet.len(), 31);
+    let sender = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+    sender.set_multicast_loop_v4(true).unwrap();
+    for _ in 0..3 {
+        sender.send_to(&packet, "224.0.0.251:5353").unwrap();
+    }
+    std::thread::sleep(Duration::from_secs(1));
+    let announcement = LanAnnouncement::new(44995, &mut rand_core::OsRng).unwrap();
+    advertiser.announce(&announcement).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut found = false;
+    while !found && Instant::now() < deadline {
+        found = browser
+            .next(Duration::from_millis(500))
+            .unwrap()
+            .is_some_and(|service| service.fullname == announcement.fullname());
+    }
+    let _ = browser.shutdown();
+    let _ = advertiser.shutdown();
+    assert!(found);
+}

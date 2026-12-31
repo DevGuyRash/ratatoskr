@@ -11,12 +11,16 @@ rtk-custodian v0.1.0 (/w/crates/rtk-custodian)|adapter-http,default
 rtk-store-pg v0.1.0 (/w/crates/rtk-store-pg)|
 tokio-postgres v0.7.18|default,runtime
 rtk-net v0.1.0 (/w/crates/rtk-net)|acme (*)
+rtk-crypto v0.1.0 (/w/crates/rtk-crypto)|default,opaque
+opaque-ke v3.0.0|
 ";
     assert_eq!(
         check_tree(tree),
         [
+            "minimal rtkd build contains optional-surface crate opaque-ke",
             "minimal rtkd build contains optional-surface crate rtk-store-pg",
             "minimal rtkd build contains optional-surface crate tokio-postgres",
+            "minimal rtkd build enables optional-surface feature rtk-crypto/opaque",
             "minimal rtkd build enables optional-surface feature rtk-custodian/adapter-http",
             "minimal rtkd build enables optional-surface feature rtk-net/acme",
         ]

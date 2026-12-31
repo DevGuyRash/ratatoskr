@@ -846,15 +846,10 @@ pub fn operation(id: &str) -> Result<&'static OperationSpec, ApiError> {
     Ok(id.parse::<OperationId>()?.spec())
 }
 
-pub(crate) fn mcp_operations() -> impl Iterator<Item = &'static OperationSpec> {
-    operations()
-        .iter()
-        .filter(|spec| spec.id != OperationId::Rehearse)
-}
-
 /// Resolve exactly the name emitted by `mcp_tools`, including IDs containing hyphens.
 pub fn operation_for_tool(name: &str) -> Result<&'static OperationSpec, ApiError> {
-    mcp_operations()
+    operations()
+        .iter()
         .find(|spec| spec.mcp_name() == name)
         .ok_or_else(|| ApiError::new(ErrorKind::UnknownOperation))
 }
@@ -1004,7 +999,7 @@ catalogue! {
     Explain: "explain", 9, ExplainRequest => ExplainResult, Read, false, "Explain an authorized item and optionally render Mermaid locally.";
     SecurityAnswer: "security.answer", 5, SecurityQuestion => rtk_labels::SecurityAnswer, Read, false, "Answer one security question of PRD §20 from the endpoint's real state: a typed decision, its normative wording and whatever could not be established.";
     Preflight: "preflight", 20, PreflightRequest => PreflightResult, Read, false, "Evaluate a proposed action on a named snapshot without consuming state.";
-    Rehearse: "rehearse", 5, RehearseRequest => RehearseResult, Read, false, "Run deterministic scenarios locally with rtk rehearse. The daemon returns target-unavailable.";
+    Rehearse: "rehearse", 5, RehearseRequest => RehearseResult, Read, false, "Run deterministic scenarios on this machine with the rtk program of this installation, one request at a time.";
     RoleList: "role.list", 4, PageRequest => Page<RoleView>, Read, false, "List visible role documents.";
     RoleGet: "role.get", 4, RoleRequest => RoleView, Read, false, "Read a role, its version and holders.";
     RoleCreate: "role.create", 5, RoleWriteRequest => RoleView, Identity, false, "Create a sequenced role document naming its rights, holders and reason.";

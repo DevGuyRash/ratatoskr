@@ -19992,6 +19992,87 @@
     }
   },
   {
+    "name": "rehearse",
+    "description": "Run deterministic scenarios on this machine with the rtk program of this installation, one request at a time.",
+    "inputSchema": {
+      "$defs": {
+        "RehearsalBackend": {
+          "enum": [
+            "sqlite",
+            "postgres",
+            "both"
+          ],
+          "type": "string"
+        },
+        "RehearseRequest": {
+          "additionalProperties": false,
+          "description": "Ask the harness for deterministic scenarios; execution belongs to rtk-harness.",
+          "properties": {
+            "backend": {
+              "$ref": "#/$defs/RehearsalBackend"
+            },
+            "runs": {
+              "format": "uint32",
+              "maximum": 4294967295,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "scenario": {
+              "type": "string"
+            },
+            "seed": {
+              "format": "uint64",
+              "maximum": 18446744073709551615,
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "scenario",
+            "seed",
+            "runs",
+            "backend"
+          ],
+          "type": "object"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.rehearse/5:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "description": "Ask the harness for deterministic scenarios; execution belongs to rtk-harness.",
+      "properties": {
+        "backend": {
+          "$ref": "#/$defs/RehearsalBackend"
+        },
+        "runs": {
+          "format": "uint32",
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "scenario": {
+          "type": "string"
+        },
+        "seed": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "scenario",
+        "seed",
+        "runs",
+        "backend"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false
+    }
+  },
+  {
     "name": "role_list",
     "description": "List visible role documents.",
     "inputSchema": {

@@ -17,7 +17,7 @@ pub use authority::{
     call_local_authority, verifier_declaration,
 };
 pub use witness::{
-    WitnessConfiguration, WitnessDeclaration, WitnessLogRegistration, configure_witness, witness,
-    witness_public_key,
+    StoppedLog, WitnessConfiguration, WitnessDeclaration, WitnessLogRegistration, WitnessStatement,
+    configure_witness, stop_witnessing, witness, witness_public_key, witness_statement,
 };
 pub(crate) use witness::{follow_server_keys, note_signer};

@@ -337,39 +337,68 @@ pub(crate) fn accepted_cell_init(state: &Path) -> Result<[u8; 32]> {
         .ok_or_else(|| Error::refused(Outcome::NotFound, "an installed cell init"))
 }
 
-/// Refresh the release channel (§7.8) into `destination`. When that is the executable of the
-/// service registered for `state`, the service runs the accepted release afterwards. Another
-/// update of the same installation is refused until then.
+/// Refresh the release channel (§7.8) into `destination`. When that is the daemon of the user
+/// install at `state`, its other programs follow, each from the channel file beside `channel`, and
+/// the service runs the accepted releases afterwards. Everything is fetched and checked before the
+/// service stops, and another update of the same installation is refused until it runs again.
 pub async fn update(
     state: &Path,
     channel: &Path,
     destination: &Path,
-) -> Result<crate::release::Verified> {
+) -> Result<Vec<crate::release::Verified>> {
     let held = crate::release::hold(state)?;
     let service = UserService::new(state)?;
-    let runs = destination.canonicalize().is_ok_and(|path| {
+    let daemon = destination.canonicalize().is_ok_and(|path| {
         service
             .executable()
             .canonicalize()
             .is_ok_and(|own| own == path)
     });
-    if !runs || !service.token_file().try_exists()? {
-        return crate::release::refresh(&held, channel, destination).await;
+    let release = crate::release::prepare(&held, channel, destination).await?;
+    if !daemon {
+        return Ok(vec![release.put().await?]);
     }
+    let mut prepared = Vec::new();
+    for line in lines(state).into_iter().filter(|line| line.name != "rtkd") {
+        let offered = channel.with_file_name(format!("{}.rce", line.name));
+        if !offered.is_file() {
+            if line.program.try_exists()? {
+                rtk_env::log::note!(
+                    Warn,
+                    rtk_env::log::Step::Process,
+                    "a program that comes with rtkd keeps its version: no channel file for it"
+                );
+            }
+            continue;
+        }
+        rtk_ipc::ensure_secure_socket_dir(&line.records)?;
+        let held = crate::release::hold(&line.records)?;
+        prepared.push(crate::release::prepare(&held, &offered, &line.program).await?);
+    }
+    // The daemon last: it starts the others and may need what they bring.
+    prepared.push(release);
+    let runs = service.token_file().try_exists()?;
     // Windows does not replace the file of a running program.
-    if cfg!(windows) {
+    if cfg!(windows) && runs {
         service.stop().await?;
     }
-    let accepted = crate::release::refresh(&held, channel, destination).await;
-    let restarted = if accepted.is_ok() {
-        service.restart().await
-    } else {
-        // Whatever is installed serves on.
-        service.start().await
-    };
-    let accepted = accepted?;
-    restarted?;
-    Ok(accepted)
+    let placed = async {
+        let mut verified = Vec::new();
+        for release in prepared {
+            verified.push(release.put().await?);
+        }
+        Ok(verified)
+    }
+    .await;
+    if runs {
+        if placed.is_ok() {
+            service.restart().await?;
+        } else {
+            // Whatever is installed serves on. The failure to replace it is what the caller reads.
+            let _ = service.start().await;
+        }
+    }
+    placed
 }
 
 /// The seed in a private file, as `rtkd run --token-file` reads it.

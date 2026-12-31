@@ -809,3 +809,54 @@ fn a_platform_exclusion_is_distinct_from_a_missing_drill() {
         RunOutcome::Skipped
     );
 }
+
+/// §25 B2 and B4: the reader of a release learns which component shows what, on which build.
+#[test]
+fn each_component_lists_its_own_version_programs_and_runs() {
+    let room = tempfile::tempdir().unwrap();
+    let binaries = room.path().join("binaries");
+    std::fs::create_dir(&binaries).unwrap();
+    let place = |name: &str| {
+        let path = binaries.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+        std::fs::write(&path, name).unwrap();
+        path
+    };
+    let programs = ["rtkd", "rtk-gateway"].map(place);
+    let configuration =
+        evidence::release_configuration(&evidence::release_envelope(), &programs[1]).unwrap();
+    let endpoint = xtask::supply::digest(b"rtkd");
+    assert!(configuration.contains(&format!("broker=rtkd:{endpoint}")));
+    assert!(configuration.contains(&format!("endpoint=rtkd:{endpoint}")));
+
+    evidence::publish_builds(
+        &programs,
+        &evidence::release_envelope(),
+        room.path(),
+        Ok(()),
+    )
+    .unwrap();
+    let graph = xtask::inventory::metadata(&xtask::workspace::root()).unwrap();
+    evidence::components::publish(&graph, &programs, room.path()).unwrap();
+    let read = |name: &str| -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(room.path().join(name)).unwrap()).unwrap()
+    };
+    let file = programs[1].file_name().unwrap().to_str().unwrap();
+    let manifest = read(&format!("{file}-evidence.json"));
+    assert_eq!(manifest["manifest"]["configuration"], configuration);
+    let components = read("components-evidence.json");
+    let of = |name: &str| {
+        let all = components.as_array().unwrap();
+        all.iter().find(|c| c["name"] == name).unwrap().clone()
+    };
+    assert_eq!(
+        of("ratatoskr-gateway")["covers"],
+        serde_json::json!(["reach.r1"])
+    );
+    assert_eq!(
+        of("ratatoskr-gateway")["programs"][0]["configuration"],
+        configuration
+    );
+    let core = of("ratatoskr")["covers"].as_array().unwrap().clone();
+    assert!(core.contains(&"reach.r0".into()) && core.contains(&"reach.r2".into()));
+    assert!(!core.contains(&"reach.r1".into()) && !core.contains(&"call.sframe".into()));
+}

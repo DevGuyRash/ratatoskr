@@ -21,12 +21,19 @@ pub struct Program {
     /// Features beyond the package's defaults.
     pub features: &'static [&'static str],
     pub linux_only: bool,
+    /// A C library instead of a program: its package carries the header and the generated bindings.
+    pub library: bool,
     /// Whether `rtk install`, `rtkd release-update` or `rtk gateway install` takes this
     /// program alone, so that it needs a release line of its own.
     pub released_alone: bool,
 }
 pub struct Component {
     pub name: &'static str,
+    /// The crate whose version its release line has (§25 B2, B4). Lines count on their own.
+    pub versioned_by: &'static str,
+    /// The capabilities whose evidence belongs to this component. Empty for the core, whose
+    /// components serve everything that no other one names.
+    pub capabilities: &'static [&'static str],
     /// The trust files it carries: a release channel for each package or program that is updated
     /// from it, and `release-trust`, which a system install pins.
     pub channels: &'static [&'static str],
@@ -42,6 +49,7 @@ pub const fn program(name: &'static str, package: &'static str) -> Program {
         package,
         features: &[],
         linux_only: false,
+        library: false,
         released_alone: false,
     }
 }
@@ -49,6 +57,8 @@ pub const fn program(name: &'static str, package: &'static str) -> Program {
 pub const COMPONENTS: &[Component] = &[
     Component {
         name: "ratatoskr",
+        versioned_by: "rtkd",
+        capabilities: &[],
         channels: &["ratatoskr", "rtkd", "rtk-gateway", "release-trust"],
         linux_channels: &["rtk-cell-init"],
         programs: &[
@@ -84,6 +94,8 @@ pub const COMPONENTS: &[Component] = &[
     },
     Component {
         name: "ratatoskr-broker",
+        versioned_by: "rtk-broker",
+        capabilities: &[],
         channels: &["ratatoskr-broker"],
         linux_channels: &[],
         programs: &[program("rtk-broker", "rtk-broker")],
@@ -91,6 +103,8 @@ pub const COMPONENTS: &[Component] = &[
     },
     Component {
         name: "ratatoskr-gateway",
+        versioned_by: "rtk-gateway",
+        capabilities: &["reach.r1"],
         channels: &["ratatoskr-gateway"],
         linux_channels: &[],
         programs: &[Program {
@@ -101,6 +115,8 @@ pub const COMPONENTS: &[Component] = &[
     },
     Component {
         name: "ratatoskr-calls",
+        versioned_by: "rtk-calls",
+        capabilities: &["call.sframe"],
         channels: &["ratatoskr-calls"],
         linux_channels: &[],
         programs: &[
@@ -108,6 +124,18 @@ pub const COMPONENTS: &[Component] = &[
             program("rtk-forwarder", "rtk-calls"),
         ],
         summary: "call media process and forwarder for Ratatoskr",
+    },
+    Component {
+        name: "ratatoskr-library",
+        versioned_by: "rtk-ffi",
+        capabilities: &[],
+        channels: &["ratatoskr-library"],
+        linux_channels: &[],
+        programs: &[Program {
+            library: true,
+            ..program("rtk_ffi", "rtk-ffi")
+        }],
+        summary: "C library of Ratatoskr with its bindings for other languages",
     },
 ];
 
@@ -154,6 +182,10 @@ pub fn programs() -> Vec<&'static Program> {
 }
 impl Program {
     pub fn file_name(&self) -> String {
+        if self.library {
+            use std::env::consts::{DLL_PREFIX, DLL_SUFFIX};
+            return format!("{DLL_PREFIX}{}{DLL_SUFFIX}", self.name);
+        }
         format!("{}{}", self.name, std::env::consts::EXE_SUFFIX)
     }
 }
@@ -251,41 +283,56 @@ pub fn release_number(version: &str) -> Result<u64, String> {
     }
 }
 
+/// The version of `component`'s own release line.
+pub fn version<'a>(metadata: &'a Metadata, component: &Component) -> Result<&'a str, String> {
+    metadata
+        .packages
+        .iter()
+        .find(|package| package.source.is_none() && package.name == component.versioned_by)
+        .map(|package| package.version.as_str())
+        .ok_or_else(|| format!("no crate {} in the workspace", component.versioned_by))
+}
+
 /// Package `components` from the programs in `binaries`, and list the results in
-/// `packages.json`. `channels` holds each release line's `<name>.rce`; a public release needs them.
+/// `packages.json`. `bindings` holds what `rtk-ffi`'s generator wrote. `channels` holds each release line's `<name>.rce`; a public release needs them.
 pub fn all(
     root: &Path,
     metadata: &Metadata,
     components: &[Component],
     binaries: &Path,
+    bindings: &Path,
     channels: Option<&Path>,
     output: &Path,
 ) -> Result<Packages, String> {
-    let version = env!("CARGO_PKG_VERSION");
-    let number = release_number(version)?;
     let platform = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
     std::fs::create_dir_all(output).map_err(|e| e.to_string())?;
     let documents = tempfile::tempdir_in(output).map_err(|e| e.to_string())?;
     license::stage(root, &workspace::packages()?, documents.path())?;
     notices::write(root, metadata, documents.path())?;
     let provenance = Provenance::of(root)?;
-    std::fs::write(
-        documents.path().join(PROVENANCE),
+    let provenance_of = |component: &Component, version: &str| {
         format!(
-            "Ratatoskr {version}\nCommit: {}\nCompiler: {}\nCargo.lock SHA-256: {}\n\n\
+            "{} {version}\nCommit: {}\nCompiler: {}\nCargo.lock SHA-256: {}\n\n\
              Each program carries the list of its dependencies: cargo audit bin PROGRAM reads it.\n",
-            provenance.commit, provenance.compiler, provenance.lock_sha256
-        ),
-    )
-    .map_err(|e| e.to_string())?;
+            component.name, provenance.commit, provenance.compiler, provenance.lock_sha256
+        )
+    };
 
     let mut packaged = Vec::new();
     for component in components {
+        let version = version(metadata, component)?;
+        let number = release_number(version)?;
+        std::fs::write(
+            documents.path().join(PROVENANCE),
+            provenance_of(component, version),
+        )
+        .map_err(|e| e.to_string())?;
         let staging = tempfile::tempdir_in(output).map_err(|e| e.to_string())?;
         let programs = stage(
             component,
             binaries,
             documents.path(),
+            bindings,
             channels,
             staging.path(),
         )?;
@@ -348,6 +395,7 @@ fn stage(
     component: &Component,
     binaries: &Path,
     documents: &Path,
+    bindings: &Path,
     channels: Option<&Path>,
     staging: &Path,
 ) -> Result<Vec<PathBuf>, String> {
@@ -357,11 +405,26 @@ fn stage(
             .map_err(|e| format!("cannot stage {}: {e}", from.display()))
     };
     let mut staged = Vec::new();
-    for program in component.programs() {
-        let program = program.file_name();
-        let target = staging.join("usr/bin").join(&program);
+    for shipped in component.programs() {
+        let program = shipped.file_name();
+        let place = if shipped.library {
+            "usr/lib"
+        } else {
+            "usr/bin"
+        };
+        let target = staging.join(place).join(&program);
         copy(&binaries.join(&program), &target)?;
-        crate::logging::release_binary(&std::fs::read(&target).map_err(|e| e.to_string())?)?;
+        let bytes = std::fs::read(&target).map_err(|e| e.to_string())?;
+        crate::logging::release_binary(&bytes)?;
+        // §25 B1: the package's notices do not travel with a program that is fetched alone.
+        if shipped.released_alone && !contains(&bytes, notices::TITLE.as_bytes()) {
+            return Err(format!(
+                "{program} carries no notices; build it with cargo xtask auditable"
+            ));
+        }
+        if shipped.library {
+            stage_library(&program, binaries, bindings, staging, &copy)?;
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -380,6 +443,17 @@ fn stage(
     ] {
         copy(&documents.join(name), &directory.join(name))?;
     }
+    // The recipe of the image for confined agents belongs to the daemon that starts them.
+    if component
+        .programs
+        .iter()
+        .any(|program| program.name == "rtkd")
+    {
+        copy(
+            &workspace::root().join("packaging/agent-image/Containerfile"),
+            &staging.join("usr/share/ratatoskr/agent-image/Containerfile"),
+        )?;
+    }
     if let Some(channels) = channels {
         for line in component.channels() {
             let name = format!("{line}.rce");
@@ -390,6 +464,36 @@ fn stage(
         }
     }
     Ok(staged)
+}
+
+/// What a program in C or another language needs beside the library (§17.5, "Library").
+fn stage_library(
+    library: &str,
+    binaries: &Path,
+    bindings: &Path,
+    staging: &Path,
+    copy: &dyn Fn(&Path, &Path) -> Result<u64, String>,
+) -> Result<(), String> {
+    copy(&bindings.join("rtk.h"), &staging.join("usr/include/rtk.h"))?;
+    let kept = staging.join("usr/share/ratatoskr/bindings");
+    let entries = std::fs::read_dir(bindings).map_err(|e| e.to_string())?;
+    for entry in entries {
+        let entry = entry.map_err(|e| e.to_string())?;
+        copy(&entry.path(), &kept.join(entry.file_name()))?;
+    }
+    // A linker on Windows reads the import library, never the library itself.
+    if cfg!(windows) {
+        let import = format!("{library}.lib");
+        copy(
+            &binaries.join(&import),
+            &staging.join("usr/lib").join(&import),
+        )?;
+    }
+    Ok(())
+}
+
+fn contains(bytes: &[u8], text: &[u8]) -> bool {
+    bytes.windows(text.len()).any(|window| window == text)
 }
 
 /// The Debian control archive. The C library is the only dependency: everything else is linked in.

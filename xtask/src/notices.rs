@@ -7,7 +7,7 @@ use crate::inventory::{Metadata, Package};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// The generated file's name in every artifact.
 pub const FILE: &str = "THIRD-PARTY-NOTICES.txt";
@@ -120,7 +120,7 @@ pub fn render(metadata: &Metadata, supplement: &Path) -> Result<String, String> 
         ));
     }
     Ok(format!(
-        "Third-party software in Ratatoskr\n\n\
+        "{TITLE}\n\n\
          This lists every external package that Ratatoskr's lockfile pins, for all supported\n\
          platforms and features; one program contains some of them. Each keeps its own license.\n\
          The unmodified source of each, including those under the MPL-2.0, is at the address\n\
@@ -145,6 +145,30 @@ pub fn write(root: &Path, metadata: &Metadata, destination: &Path) -> Result<(),
         std::fs::read(&standard).map_err(|e| format!("{}: {e}", standard.display()))?;
     std::fs::write(destination.join(STANDARD_LIBRARY_FILE), standard_text)
         .map_err(|e| e.to_string())
+}
+
+/// The first line of the notice set.
+pub const TITLE: &str = "Third-party software in Ratatoskr";
+
+/// Both licenses and the whole notice set as one text in `target`, for the programs that a release
+/// ships alone (§25 B1): `rtk-env` builds it in, and they print it with `notices`.
+pub fn alone(root: &Path, target: &Path) -> Result<PathBuf, String> {
+    let directory = target.join("notices");
+    write(root, &crate::inventory::metadata(root)?, &directory)?;
+    let mut text = Vec::new();
+    for from in [
+        root.join("LICENSE-APACHE"),
+        root.join("LICENSE-MIT"),
+        directory.join(FILE),
+        directory.join(STANDARD_LIBRARY_FILE),
+    ] {
+        text.extend(std::fs::read(&from).map_err(|e| format!("{}: {e}", from.display()))?);
+        text.extend_from_slice(b"\n\n");
+    }
+    let file = directory.join("ALL.txt");
+    std::fs::write(&file, text).map_err(|e| format!("{}: {e}", file.display()))?;
+    // Cargo runs build scripts elsewhere.
+    file.canonicalize().map_err(|e| e.to_string())
 }
 
 /// Collect every license and notice file below `directory`, in a stable order; the result is

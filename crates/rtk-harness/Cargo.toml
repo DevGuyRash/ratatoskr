@@ -66,6 +66,10 @@ tokio-tungstenite.workspace = true
 rtk-authority.workspace = true
 rtk-testkit.workspace = true
 rtk-calls = { workspace = true, features = ["test-support"] }
+# Every bound-use adapter is a capability of the enumerated set (§23.3), so the pairs need all of
+# them compiled. The harness itself, which the CLI can carry, has the reference adapter only.
+rtk-custodian = { workspace = true, features = ["adapter-reference", "adapter-aws", "adapter-ci", "adapter-cloud", "adapter-crypto", "adapter-decrypt", "adapter-git", "adapter-llm", "adapter-platform", "adapter-postgres", "adapter-registry", "adapter-ssh"] }
+rtk-net = { workspace = true, features = ["acme"] }
 tokio-postgres.workspace = true
 deadpool-postgres.workspace = true
 rustls.workspace = true

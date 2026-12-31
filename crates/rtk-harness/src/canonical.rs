@@ -57,6 +57,13 @@ struct EffectSpec {
     key: EffectKey,
     args: Arguments,
 }
+impl EffectSpec {
+    fn commitment(&self, key: &EffectKey, args: &Arguments) -> Result<[u8; 32], Error> {
+        Ok(rtk_crypto::args_commitment(
+            key, OP, args, &TARGET, &self.id,
+        )?)
+    }
+}
 struct Fixtures {
     actors: [Actor; 2],
     effects: [EffectSpec; 2],
@@ -270,15 +277,9 @@ impl<B: PrimaryFixture> World<B> {
             .current_claim(self.fixtures.effects[index].request)?
             .ok_or(Error::Malformed)?;
         let mut checks = Checks::allowed(claim, Timestamp::from_millis(1_000_000_000));
-        // The mid-run revocation targets executor B's principal.
-        let principal = if claim.holder == self.fixtures.actors[1].device {
-            self.fixtures.revoked
-        } else {
-            self.fixtures.principal
-        };
         checks.authority = self
             .store
-            .authorize_principal(principal)
+            .authorize_principal(self.fixtures.principal)
             .err()
             .map(|e| e.outcome());
         checks.broker_regressed = self.broker_regressed;
@@ -777,9 +778,7 @@ impl<B: PrimaryFixture> World<B> {
             executor: self.fixtures.actors[actor].device,
             time: self.clock.now(),
             disclosure_ref: disclosure.as_ref().map(|d| d.statement.ledger_id),
-            args_commitment: ArgsCommitment(rtk_crypto::args_commitment(
-                &e.key, OP, &e.args, &TARGET, &e.id,
-            )?),
+            args_commitment: ArgsCommitment(e.commitment(&e.key, &e.args)?),
         };
         Ok(AttemptEvent::new(
             Signed::sign(attempt, &self.fixtures.actors[actor].key)?,
@@ -1524,8 +1523,14 @@ impl<B: PrimaryFixture> World<B> {
     fn fence_probes(&mut self) -> Result<(), Error> {
         let index = 1;
         let mut valid = self.checks(index)?;
-        let revoked = valid.clone();
-        // Before revocation the same holder was authorized. Outcomes still need only its fence.
+        // An executor whose own principal the mid-run revocation names, with all else in order.
+        let mut revoked = valid.clone();
+        revoked.authority = self
+            .store
+            .authorize_principal(self.fixtures.revoked)
+            .err()
+            .map(|e| e.outcome());
+        // Whatever the restore schedule left behind, these probes ask about the claim alone.
         valid.authority = None;
         self.initialize_effect(index)?;
         let mut stale = valid.clone();
@@ -1716,38 +1721,55 @@ impl<B: PrimaryFixture> World<B> {
         );
         Ok(())
     }
+    /// What a broker can learn from the captured journal itself, knowing the operation, its target,
+    /// the effect and every value the arguments can have, but no effect key.
     fn opacity(&mut self) -> Result<(), Error> {
-        let entries = self
+        let journals: Vec<_> = self
             .captures
             .iter()
             .filter(|c| c.sink == "evidence-journal")
-            .flat_map(|c| c.bytes.iter().copied())
-            .collect::<Vec<_>>();
+            .map(|c| c.bytes.clone())
+            .collect();
+        let mut attempts = Vec::new();
+        for journal in &journals {
+            for entry in rtk_codec::from_slice::<Vec<rtk_store::JournalEntry>>(journal)? {
+                if let EvidenceEvent::Attempt(attempt) = EvidenceEvent::from_body(entry.body())? {
+                    attempts.push(attempt.record().statement.clone());
+                }
+            }
+        }
         for index in 0..2 {
             let e = &self.fixtures.effects[index];
-            let expected = rtk_crypto::args_commitment(&e.key, OP, &e.args, &TARGET, &e.id)?;
-            let mut no_guess = true;
+            let mut guesses = Vec::new();
             for enabled in [false, true] {
                 let args = Arguments {
                     enabled,
                     ..e.args.clone()
                 };
+                let raw = rtk_codec::to_vec(&args)?;
                 let canonical = rtk_codec::to_vec(&(OP, &args, &TARGET, &e.id.as_bytes()[..]))?;
-                let digest = rtk_crypto::sha256(&canonical);
-                let guess = rtk_crypto::args_commitment(
-                    &EffectKey::from_bytes([0; 32]),
-                    OP,
-                    &args,
-                    &TARGET,
-                    &e.id,
-                )?;
-                no_guess &= expected != digest && expected != guess;
+                guesses.extend([
+                    rtk_crypto::sha256(&raw).to_vec(),
+                    raw,
+                    rtk_crypto::sha256(&canonical).to_vec(),
+                    canonical,
+                    e.commitment(&EffectKey::from_bytes([0; 32]), &args)?
+                        .to_vec(),
+                ]);
             }
-            let raw_args = rtk_codec::to_vec(&e.args)?;
-            let absent = !entries.windows(raw_args.len()).any(|w| w == raw_args);
+            let found = journals.iter().any(|journal| {
+                guesses
+                    .iter()
+                    .any(|guess| journal.windows(guess.len()).any(|w| w == guess))
+            });
+            let expected = ArgsCommitment(e.commitment(&e.key, &e.args)?);
+            let mut journaled = attempts.iter().filter(|a| a.effect_id == e.id).peekable();
+            // An effect that crashed before its first attempt has one from the takeover.
+            let committed =
+                journaled.peek().is_some() && journaled.all(|a| a.args_commitment == expected);
             self.check(
                 "broker arguments resist keyless enumeration",
-                no_guess && absent,
+                committed && !found,
             );
         }
         Ok(())
@@ -1813,6 +1835,9 @@ impl<B: PrimaryFixture> World<B> {
         if boundary == PersistenceBoundary::Pb5 {
             self.results(0, false)?;
         }
+        // §21.3: the broker crashes inside the revocation, and only then does B take over. So all
+        // of B's work below runs against the replayed revocation.
+        self.revocation()?;
         self.clock
             .advance(LEASE.saturating_add(DurationMs::from_millis(1)));
         for request in [
@@ -1822,6 +1847,18 @@ impl<B: PrimaryFixture> World<B> {
         ] {
             self.acquire(request, 1)?;
         }
+        self.check(
+            "takeover starts under the replayed revocation",
+            self.store.revocations()?.len() == 1
+                && self
+                    .store
+                    .authorize_principal(self.fixtures.revoked)
+                    .is_err()
+                && self
+                    .store
+                    .authorize_principal(self.fixtures.principal)
+                    .is_ok(),
+        );
         let preserved = self.custody.reload()?;
         self.check("takeover reloads committed custodian stamps", preserved);
         self.issue_handle(1)?;
@@ -1923,7 +1960,6 @@ impl<B: PrimaryFixture> World<B> {
             );
         }
         self.capture("persisted-effect-results", &results)?;
-        self.revocation()?;
         self.fence_probes()?;
         self.broker_restore(&backup)?;
         if self.schedule.stance == E3Stance::AtMostOnce

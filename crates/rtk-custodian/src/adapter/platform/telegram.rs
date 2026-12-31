@@ -261,3 +261,30 @@ impl Custodian {
         Ok((if gone { 404 } else { status }, body))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        /// §22.8: Telegram's refusal is untrusted. Only a number names the group's new place.
+        #[test]
+        fn only_a_number_moves_a_group(
+            chat in any::<i64>(),
+            text in ".{0,32}",
+            raw in prop::collection::vec(any::<u8>(), 0..256),
+            status in 100_u16..600,
+        ) {
+            let answer = |chat: Value| {
+                json!({"ok": false, "parameters": {"migrate_to_chat_id": chat}}).to_string()
+            };
+            prop_assert_eq!(moved(400, answer(json!(chat)).as_bytes()), Some(chat.to_string()));
+            prop_assert_eq!(moved(400, answer(json!(text)).as_bytes()), None);
+            if status != 400 {
+                prop_assert_eq!(moved(status, answer(json!(chat)).as_bytes()), None);
+            }
+            let _ = moved(400, &raw);
+        }
+    }
+}

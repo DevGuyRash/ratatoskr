@@ -258,8 +258,7 @@ pub fn check_case_trace(case: &CaseReport) -> Result<crate::TraceCheck, Error> {
     canonical::check_case(case)
 }
 
-/// Thousands of independent sampled schedules. Uses at most the available CPU count (capped at
-/// 32), joins every worker even on failure, and returns SQLite runs in input-seed order.
+/// Thousands of independent sampled schedules, in parallel and returned in input-seed order.
 /// `canonical_scenario` separately runs the exhaustive boundary matrix.
 pub fn run_seeds(seeds: impl IntoIterator<Item = u64>) -> Result<Vec<Report>, Error> {
     let seeds: Vec<_> = seeds.into_iter().collect();
@@ -267,6 +266,10 @@ pub fn run_seeds(seeds: impl IntoIterator<Item = u64>) -> Result<Vec<Report>, Er
         report(seed, [FaultSchedule::for_seed(seed)], canonical::sqlite)
     })
 }
+
+/// What a worker may put on its stack. The catalogue drives nested service futures on a
+/// current-thread runtime, so callers get the same room whatever their own thread has.
+const WORKER_STACK: usize = 16 * 1024 * 1024;
 
 pub(crate) fn cpus() -> usize {
     std::thread::available_parallelism().map_or(1, usize::from)
@@ -287,6 +290,7 @@ pub(crate) fn in_parallel<T: Send>(
             let (next, run) = (&next, &run);
             match std::thread::Builder::new()
                 .name("rtk-rehearse".into())
+                .stack_size(WORKER_STACK)
                 .spawn_scoped(scope, move || {
                     let mut completed = Vec::new();
                     loop {
@@ -316,7 +320,7 @@ pub(crate) fn in_parallel<T: Send>(
             return Err(Error::Worker);
         }
         completed.sort_by_key(|(index, _)| *index);
-        Ok(completed.into_iter().map(|(_, report)| report).collect())
+        Ok(completed.into_iter().map(|(_, made)| made).collect())
     })
 }
 

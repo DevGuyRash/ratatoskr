@@ -50,6 +50,22 @@ impl CuratedPoolMember {
     fn verify(&self, pool: &WitnessPool, now: Timestamp) -> Result<(), KtError> {
         pool.release_signers
             .verify(CURATION, &self.digest()?, &self.signatures)?;
+        self.check(
+            &pool.release_signers.keys,
+            &pool.release_origin,
+            &pool.log_key,
+            now,
+        )
+    }
+    /// Everything a program can check about this review, whoever signed it so far. A signer calls
+    /// this before signing.
+    pub fn check(
+        &self,
+        release_signers: &[VerifyingKey],
+        release_origin: &str,
+        log_key: &TransparencyPublicKey,
+        now: Timestamp,
+    ) -> Result<(), KtError> {
         self.witness.verify_declaration()?;
         let statement = self.operator_statement.verify(&self.operator_key)?;
         if self.identity_review_record.trim().is_empty()
@@ -64,21 +80,21 @@ impl CuratedPoolMember {
                     || key == self.operator_key
                     || key == self.witness.declaration_key
                     || key.to_bytes() == self.witness.public_key.to_bytes()
-                    || key.to_bytes() == pool.log_key.to_bytes()
-                    || pool.release_signers.keys.contains(&key)
+                    || key.to_bytes() == log_key.to_bytes()
+                    || release_signers.contains(&key)
             })
             || statement.roles.contains(&OperatorRole::ReleaseSigner)
             || statement.roles.contains(&OperatorRole::ReleaseLogOperator)
-            || self.witness.public_key.to_bytes() == pool.log_key.to_bytes()
-            || pool.release_signers.keys.contains(&self.operator_key)
+            || self.witness.public_key.to_bytes() == log_key.to_bytes()
+            || release_signers.contains(&self.operator_key)
         {
             return Err(KtError::PoolRegistrationDenied);
         }
         for note in &self.release_history {
-            if note.head().origin != pool.release_origin {
+            if note.head().origin != release_origin {
                 return Err(KtError::PoolRegistrationDenied);
             }
-            note.verify_log_signature(&pool.log_key)?;
+            note.verify_log_signature(log_key)?;
         }
         verify_consistency(
             self.release_history[0].head(),

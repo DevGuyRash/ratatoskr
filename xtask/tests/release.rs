@@ -248,21 +248,38 @@ fn packages_carry_their_programs_notices_and_channel_and_repeat_exactly() {
     std::fs::create_dir(&programs).unwrap();
     std::fs::create_dir(&channels).unwrap();
     for program in package::programs() {
-        let bytes = format!("{} GLIBC_2.2.5\0GLIBC_2.39\0GLIBC_PRIVATE\0", program.name);
+        let bytes = format!(
+            "{} GLIBC_2.2.5\0GLIBC_2.39\0GLIBC_PRIVATE\0{}\0",
+            program.name,
+            notices::TITLE
+        );
         std::fs::write(programs.join(program.file_name()), bytes).unwrap();
+    }
+    let bindings = dir.path().join("bindings");
+    std::fs::create_dir(&bindings).unwrap();
+    for name in ["rtk.h", "ratatoskr.py"] {
+        std::fs::write(bindings.join(name), name).unwrap();
     }
     for component in package::COMPONENTS {
         for line in component.channels() {
             std::fs::write(channels.join(format!("{line}.rce")), line).unwrap();
         }
     }
-    let graph = xtask::inventory::metadata(&workspace::root()).unwrap();
+    // §25 B2: a fix of the gateway raises the gateway's number alone.
+    let mut graph = xtask::inventory::metadata(&workspace::root()).unwrap();
+    let gateway = graph
+        .packages
+        .iter_mut()
+        .find(|p| p.name == "rtk-gateway")
+        .unwrap();
+    gateway.version = "7.8.9".into();
     let build = |output: &str| {
         package::all(
             &workspace::root(),
             &graph,
             package::COMPONENTS,
             &programs,
+            &bindings,
             Some(&channels),
             &dir.path().join(output),
         )
@@ -276,19 +293,23 @@ fn packages_carry_their_programs_notices_and_channel_and_repeat_exactly() {
     };
     assert_eq!(digests(&first), digests(&build("second").unwrap().packages));
 
-    let deb = first
-        .iter()
-        .find(|package| package.name == "ratatoskr")
-        .unwrap();
-    let shell = |script: &str| {
+    for package in &first {
+        let gateway = package.name.ends_with("gateway");
+        assert_eq!(package.version == 7_008_009, gateway, "{}", package.file);
+        assert_eq!(package.file.contains("7.8.9"), gateway, "{}", package.file);
+    }
+
+    let deb = |name: &str| first.iter().find(|package| package.name == name).unwrap();
+    let shell_in = |name: &str, script: &str| {
         let output = Command::new("sh")
             .args(["-euc", script, "sh"])
-            .arg(dir.path().join("first").join(&deb.file))
+            .arg(dir.path().join("first").join(&deb(name).file))
             .output()
             .unwrap();
         assert!(output.status.success(), "{output:?}");
         String::from_utf8(output.stdout).unwrap()
     };
+    let shell = |script: &str| shell_in("ratatoskr", script);
     let control = shell("ar p \"$1\" control.tar.gz | tar -xzO ./control");
     assert!(control.contains("Depends: libc6 (>= 2.39)"), "{control}");
     let listing = shell("ar p \"$1\" data.tar.gz | tar -tzv");
@@ -299,6 +320,7 @@ fn packages_carry_their_programs_notices_and_channel_and_repeat_exactly() {
         "./usr/share/doc/ratatoskr/RUST-STANDARD-LIBRARY-NOTICES.html",
         "./usr/share/doc/ratatoskr/LICENSE-MIT",
         "./usr/share/doc/ratatoskr/PROVENANCE.txt",
+        "./usr/share/ratatoskr/agent-image/Containerfile",
         "./usr/share/ratatoskr/channels/ratatoskr.rce",
         "./usr/share/ratatoskr/channels/rtk-gateway.rce",
         "./usr/share/ratatoskr/channels/rtkd.rce",
@@ -314,6 +336,17 @@ fn packages_carry_their_programs_notices_and_channel_and_repeat_exactly() {
         "{listing}"
     );
 
+    // §17.5, "Library": what another language needs comes with the library.
+    let library = shell_in("ratatoskr-library", "ar p \"$1\" data.tar.gz | tar -tz");
+    for path in [
+        "./usr/lib/librtk_ffi.so",
+        "./usr/include/rtk.h",
+        "./usr/share/ratatoskr/bindings/ratatoskr.py",
+        "./usr/share/doc/ratatoskr-library/THIRD-PARTY-NOTICES.txt",
+    ] {
+        assert!(library.contains(path), "{path}: {library}");
+    }
+
     let list: serde_json::Value =
         serde_json::from_slice(&std::fs::read(dir.path().join("first/packages.json")).unwrap())
             .unwrap();
@@ -327,6 +360,9 @@ fn packages_carry_their_programs_notices_and_channel_and_repeat_exactly() {
         std::fs::read(programs.join("rtkd")).unwrap()
     );
 
+    // §25 B1: a program that is fetched alone carries its notices itself.
+    std::fs::write(programs.join("rtkd"), "no notices GLIBC_2.39\0").unwrap();
+    assert!(build("silent").unwrap_err().contains("no notices"));
     std::fs::remove_file(programs.join("rtkd")).unwrap();
     assert!(build("third").unwrap_err().contains("rtkd"));
 }
@@ -360,6 +396,7 @@ fn a_program_does_not_depend_on_where_it_was_built() {
             &source,
             &source.join("output"),
             &[&program("place", "place")],
+            None,
         )
         .unwrap();
         assert_eq!(built.len(), 1);
@@ -370,6 +407,9 @@ fn a_program_does_not_depend_on_where_it_was_built() {
         first == build("another/and/longer/place"),
         "the two builds differ"
     );
+    // §22.2: what was compiled is the checked vendor tree, which stays for a comparison.
+    let vendored = dir.path().join("a/output/vendor/itoa-1.0.18/src/lib.rs");
+    assert!(vendored.is_file());
     let here = dir.path().to_str().unwrap().as_bytes();
     assert!(!first.windows(here.len()).any(|window| window == here));
 }

@@ -6,7 +6,7 @@ use clap::{Parser, Subcommand};
 use rtk_env::log::{self, Program, Step};
 use rtk_types::{HasOutcome, Outcome};
 use rtkd_core::{Error, Result, process::ProcessRole, service::Service};
-use std::{io::Read, path::PathBuf, sync::Arc};
+use std::{io::Read, path::PathBuf, sync::Arc, time::Duration};
 
 #[cfg(any(unix, windows))]
 mod release;
@@ -701,6 +701,8 @@ enum RemoteStep {
 }
 #[derive(Subcommand)]
 enum Command {
+    /// Print the licenses and notices of this program and everything in it.
+    Notices,
     /// Keep this daemon's secrets with a custodian on another machine (SC-1, §17.5).
     #[cfg(feature = "remote-custodian")]
     RemoteCustodian {
@@ -1008,6 +1010,29 @@ enum Command {
         /// The TLS certificate chain in DER, the server's own first.
         #[arg(long = "certificate", required = true)]
         certificates: Vec<PathBuf>,
+    },
+    /// Sign this witness operator's statement for the release signers' review, and print it.
+    #[cfg(any(unix, windows))]
+    WitnessStatement {
+        #[arg(long)]
+        state_dir: PathBuf,
+        /// JSON: jurisdiction, retention, roles and the declaration's operator and independence.
+        #[arg(long)]
+        statement: PathBuf,
+    },
+    /// Stop signing for one log, for a reason that everybody can read. The other logs go on.
+    #[cfg(any(unix, windows))]
+    WitnessStop {
+        #[arg(long)]
+        state_dir: PathBuf,
+        #[arg(long)]
+        log_origin: String,
+        /// Published in the witness's policy.
+        #[arg(long, required_unless_present = "resume")]
+        reason: Option<String>,
+        /// Sign for it again, from the last head on.
+        #[arg(long, conflicts_with = "reason")]
+        resume: bool,
     },
     /// Provision an encrypted witness role key and print its public C2SP key.
     #[cfg(any(unix, windows))]
@@ -1374,6 +1399,10 @@ fn execute(cli: Cli) -> Result<()> {
     };
     rtk_crypto::log::init(program, state);
     match cli.command {
+        Command::Notices => {
+            println!("{}", rtk_env::notices());
+            Ok(())
+        }
         #[cfg(all(any(unix, windows), feature = "broker"))]
         Command::Server { step } => runtime()?.block_on(server::run(*step)),
         #[cfg(any(unix, windows))]
@@ -1736,7 +1765,23 @@ fn execute(cli: Cli) -> Result<()> {
             )?;
             let mut role = supervisor.role(ProcessRole::Witness)?;
             let result = async {
-                role.wait_running().await?;
+                // It has ten minutes at each of its tries. Whoever started it reads so meanwhile.
+                const REMINDER: Duration = Duration::from_secs(30);
+                let mut waited = Duration::ZERO;
+                loop {
+                    if let Ok(state) = tokio::time::timeout(REMINDER, role.wait_running()).await {
+                        state?;
+                        break;
+                    }
+                    waited += REMINDER;
+                    log::note!(
+                        Warn,
+                        Step::Supervisor,
+                        "the witness has not started yet",
+                        seconds = waited.as_secs()
+                    );
+                }
+                log::note!(Info, Step::Supervisor, "the witness is running");
                 shutdown_signal().await.map_err(Error::from)
             }
             .await;
@@ -1806,9 +1851,14 @@ fn execute(cli: Cli) -> Result<()> {
                 &state_dir, &channel, &install,
             ))?;
             let now = rtk_env::Clock::now(&rtk_env::SystemClock);
-            eprintln!("{}", accepted.describe(now));
-            serde_json::to_writer(std::io::stdout().lock(), &accepted)
-                .map_err(|_| Error::refused(Outcome::Failed, "release acceptance output"))
+            // One line for each program: an update of a user install brings all of them.
+            for accepted in accepted {
+                eprintln!("{}", accepted.describe(now));
+                let line = serde_json::to_string(&accepted)
+                    .map_err(|_| Error::refused(Outcome::Failed, "release acceptance output"))?;
+                println!("{line}");
+            }
+            Ok(())
         }
         #[cfg(windows)]
         Command::StartService { state_dir } => {
@@ -1923,6 +1973,26 @@ fn execute(cli: Cli) -> Result<()> {
                 release::files(&certificates)?,
             )?)
         }
+        #[cfg(any(unix, windows))]
+        Command::WitnessStatement {
+            state_dir,
+            statement,
+        } => release::print(&rtkd_core::roles::witness_statement(
+            &state_dir,
+            release::read(&statement)?,
+        )?),
+        #[cfg(any(unix, windows))]
+        Command::WitnessStop {
+            state_dir,
+            log_origin,
+            reason,
+            resume: _,
+        } => rtkd_core::roles::stop_witnessing(
+            &state_dir,
+            &log_origin,
+            reason,
+            rtk_env::Clock::now(&rtk_env::SystemClock),
+        ),
         #[cfg(any(unix, windows))]
         Command::WitnessKey { state_dir, name } => {
             let key =
@@ -3121,6 +3191,14 @@ async fn run(
         // Without a separated custodian; `current_classes` adds what one earns now. No cell runs
         // beside a remote one (§7.11 T-CELL).
         let (changes, _) = tokio::sync::watch::channel(0);
+        let release_signers = config.release_signers(&state_dir)?;
+        log::note!(
+            Info,
+            Step::Process,
+            "who vouches for this build here",
+            signers = release_signers.keys.len(),
+            threshold = release_signers.threshold
+        );
         let config_store = rtkd_core::config::ConfigStore::open(
             state_dir.join("daemon.toml"),
             config.clone(),
@@ -3131,7 +3209,8 @@ async fn run(
                 )
                 .map_err(|error| Error::refused(error.outcome(), "configuration compute pool"))?,
             ),
-        )?;
+        )?
+        .with_release_signers(release_signers.clone());
         #[cfg(feature = "notify")]
         let enroll = match &bridge {
             Some(role) => role.enroll_as()?,
@@ -3200,7 +3279,7 @@ async fn run(
             .map_err(service_error)?;
         endpoint
             .endpoint()
-            .configure_release_signers(config.release_signers().to_vec())
+            .configure_release_signers(release_signers.keys.clone())
             .await
             .map_err(service_error)?;
         rtkd_core::consent::apply(&endpoint, &endpoint, config.consent()).await?;
@@ -3234,7 +3313,7 @@ async fn run(
             .configure_security_bounds(config.security_bounds()?)
             .await?;
         agents
-            .configure_release_signers(config.release_signers())
+            .configure_release_signers(&release_signers.keys)
             .await?;
         let delegates = rtkd_core::delegates::Delegates::default();
         delegates.open(&state_dir, &endpoint, &agents).await?;

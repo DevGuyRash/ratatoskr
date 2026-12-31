@@ -8,7 +8,7 @@ use std::process::ExitCode;
 
 use xtask::ci::{ALL_FEATURES_PACKAGES, Part, Share};
 use xtask::{
-    ci, claims, contracts, deps, evidence, forbid_unsafe, installer, inventory, layouts, license,
+    ci, claims, contracts, deps, evidence, forbid_unsafe, fuzz, installer, inventory, layouts, license,
     minimal, notices, package, provenance, reproduce, results, sans_io, secrets, supply, tiers,
     workspace,
 };
@@ -58,7 +58,10 @@ commands:
            scanners flag, PEM private keys)
   contracts [commit]  check operation revisions against main or a specified commit
   layouts  what the last release stored or signed is still read: no type changed its encoding
-  minimal  rtkd --no-default-features builds and carries no optional surface";
+  minimal  rtkd --no-default-features builds and carries no optional surface
+  fuzz [<target> [<minutes>]]
+           list the parser targets, or run a campaign with coverage feedback against one
+           (cargo-afl required; docs/FUZZING.md)";
 
 type Step = Result<(), String>;
 
@@ -84,6 +87,10 @@ fn main() -> ExitCode {
         (Some("deps"), None) => check_deps(),
         (Some("secrets"), None) => check_secrets(),
         (Some("minimal"), None) => check_minimal(),
+        (Some("fuzz"), target) => match (args.next(), args.next()) {
+            (minutes, None) => fuzz::run(target.as_deref(), minutes.as_deref()),
+            _ => Err(USAGE.to_owned()),
+        },
         (Some("license"), None) => check_license(),
         (Some("dco"), Some(baseline)) if args.next().is_none() => check_dco(&baseline),
         (Some("sans-io"), None) => check_sans_io(),
@@ -339,14 +346,12 @@ fn conclude(parts: &[Part], results: &std::path::Path, failures: Vec<String>) ->
         }
         binaries.push(binary);
     }
-    let configuration = format!(
-        "release;{}-{}",
-        std::env::consts::ARCH,
-        std::env::consts::OS
-    );
+    let configuration = evidence::release_envelope();
     // Only the capability-bound cases actually run can contribute implementation evidence.
     // Publish backend gaps even after failed tests, preserving the primary test error.
     evidence::publish_builds(&binaries, &configuration, results, judged)?;
+    let metadata = inventory::metadata(&workspace::root())?;
+    evidence::components::publish(&metadata, &binaries, results)?;
     report(
         "claims",
         claims::check_published(&workspace::root(), results, &binaries)?,
@@ -401,11 +406,28 @@ fn release_packages(programs: &str, output: &str, channels: Option<String>) -> S
     if channels.is_none() {
         println!("xtask package: no channels given, so these packages pin no release channel");
     }
+    // The bindings are generated from the registry and kept nowhere (§17.5, "Library").
+    let bindings = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let directory = bindings
+        .path()
+        .to_str()
+        .ok_or("a temporary path is no UTF-8")?;
+    cargo(&[
+        "run",
+        "--locked",
+        "--package",
+        "rtk-ffi",
+        "--example",
+        "bindings",
+        "--",
+        directory,
+    ])?;
     let made = package::all(
         &root,
         &inventory::metadata(&root)?,
         package::COMPONENTS,
         programs.as_ref(),
+        bindings.path(),
         channels.as_deref().map(std::path::Path::new),
         output.as_ref(),
     )?;

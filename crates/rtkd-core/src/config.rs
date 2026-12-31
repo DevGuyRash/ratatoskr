@@ -336,6 +336,16 @@ impl CallConfig {
 #[serde(default, deny_unknown_fields)]
 struct TrustConfig {
     release_signers: Vec<rtk_crypto::VerifyingKey>,
+    /// How many of them have to sign what a build claims to have proven. More than half when absent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    release_threshold: Option<usize>,
+}
+/// Whose word about this program counts here (PRD §7.8): the release signers, and how many of them
+/// an evidence manifest needs.
+#[derive(Clone, Debug, Default)]
+pub struct ReleaseSigners {
+    pub keys: Vec<rtk_crypto::VerifyingKey>,
+    pub threshold: usize,
 }
 /// How wakes reach one local agent (PRD §11.7, §17.1). Only the operator writes it: the
 /// configuration is refused to an agent's own credential, and nothing in a message can name a
@@ -758,8 +768,28 @@ impl DaemonConfig {
         }
         Ok(chosen)
     }
-    pub fn release_signers(&self) -> &[rtk_crypto::VerifyingKey] {
-        &self.0.trust.release_signers
+    fn pinned_release_signers(&self) -> Option<ReleaseSigners> {
+        let trust = &self.0.trust;
+        let keys = trust.release_signers.clone();
+        let threshold = trust.release_threshold.unwrap_or(keys.len() / 2 + 1);
+        (!keys.is_empty()).then_some(ReleaseSigners { keys, threshold })
+    }
+    /// The signers the operator pinned. Where none are pinned, those of the channel that installed
+    /// this program count, with its threshold: they are who vouched for what runs here.
+    pub fn release_signers(&self, state: &Path) -> Result<ReleaseSigners> {
+        if let Some(pinned) = self.pinned_release_signers() {
+            return Ok(pinned);
+        }
+        let installed = match crate::service::monitor_channel(state)? {
+            Some(channel) => channel.signers().map_err(crate::ops::domain)?,
+            None => None,
+        };
+        Ok(
+            installed.map_or_else(ReleaseSigners::default, |set| ReleaseSigners {
+                threshold: usize::from(set.threshold),
+                keys: set.keys,
+            }),
+        )
     }
     /// The WebAuthn relying party passkey assertions are verified for, when one is configured
     /// (§4.2, §4.11): without one, this daemon enrolls no human, and a passkey's controller role
@@ -815,6 +845,16 @@ impl DaemonConfig {
                 != self.0.trust.release_signers.len()
         {
             return Err(Error::malformed("release signer pins"));
+        }
+        // One of several signers alone is never believed.
+        let pinned = self.0.trust.release_signers.len();
+        if self
+            .0
+            .trust
+            .release_threshold
+            .is_some_and(|threshold| threshold > pinned || threshold < pinned.clamp(1, 2))
+        {
+            return Err(Error::malformed("release signer threshold"));
         }
         if let Some(custodian) = &self.0.custodian {
             custodian
@@ -959,7 +999,7 @@ pub struct ConfigStore {
     active: String,
     active_operational: rtk_types::OperationalDefaults,
     active_bounds: rtk_types::SecurityBounds,
-    active_release_signers: Vec<rtk_crypto::VerifyingKey>,
+    active_release_signers: ReleaseSigners,
     active_consent: ConsentConfig,
     current: std::sync::Arc<std::sync::Mutex<Current>>,
     pool: std::sync::Arc<rtk_crypto::ComputePool>,
@@ -986,11 +1026,16 @@ impl ConfigStore {
             active: active.to_toml()?,
             active_operational: active.operational().clone(),
             active_bounds: active.security_bounds()?,
-            active_release_signers: active.release_signers().to_vec(),
+            active_release_signers: active.pinned_release_signers().unwrap_or_default(),
             active_consent: active.consent().clone(),
             current: std::sync::Arc::new(std::sync::Mutex::new(Current { config, file })),
             pool,
         })
+    }
+    /// Use the signers of [`DaemonConfig::release_signers`], which also knows the installation's.
+    pub fn with_release_signers(mut self, signers: ReleaseSigners) -> Self {
+        self.active_release_signers = signers;
+        self
     }
     /// The configuration this daemon runs with. A replacement waits for the next start.
     pub fn active(&self) -> Result<DaemonConfig> {
@@ -1025,7 +1070,7 @@ impl ConfigStore {
         &self.active_operational
     }
     /// The release signers in force for this running daemon and its agents.
-    pub fn active_release_signers(&self) -> &[rtk_crypto::VerifyingKey] {
+    pub fn active_release_signers(&self) -> &ReleaseSigners {
         &self.active_release_signers
     }
     /// The security bounds in force for this running daemon and its agents.
@@ -1125,7 +1170,7 @@ impl ConfigStore {
         &self,
         state_dir: &Path,
     ) -> Result<Option<rtk_labels::VerifiedManifest>> {
-        let active = self.active.clone();
+        let signers = self.active_release_signers.clone();
         let configuration = self.evidence_configuration();
         let pool = self.pool.clone();
         let artifact = state_dir.join("evidence-manifest.json");
@@ -1151,7 +1196,6 @@ impl ConfigStore {
             }
             let published: Published = serde_json::from_slice(&bytes)
                 .map_err(|_| Error::malformed("evidence artifact"))?;
-            let active = DaemonConfig::from_toml(&active)?;
             if published.manifest.build_hash != build
                 || published.manifest.configuration != configuration
             {
@@ -1160,14 +1204,13 @@ impl ConfigStore {
                     "evidence build or active configuration mismatch",
                 ));
             }
-            let verified = active
-                .release_signers()
-                .iter()
-                .find_map(|key| published.manifest.verify(key, &build, &configuration).ok())
-                .ok_or_else(|| {
+            let verified = published
+                .manifest
+                .verify_threshold(&signers.keys, signers.threshold, &build, &configuration)
+                .map_err(|e| {
                     Error::refused(
-                        rtk_types::Outcome::SignatureInvalid,
-                        "evidence release signer",
+                        rtk_types::HasOutcome::outcome(&e),
+                        "evidence release signers",
                     )
                 })?;
             Ok(Some(verified))

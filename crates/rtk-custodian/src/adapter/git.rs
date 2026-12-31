@@ -513,3 +513,45 @@ impl crate::Custodian {
         git_http::project(plan.operation, &result)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn packet(payload: &[u8]) -> Vec<u8> {
+        [format!("{:04x}", payload.len() + 4).as_bytes(), payload].concat()
+    }
+
+    proptest! {
+        /// §22.8: a git server's answer is untrusted. What it lists comes back sorted, once each,
+        /// and in the grammar it was read by.
+        #[test]
+        fn a_servers_answer_never_panics_and_reads_the_same_again(
+            packets in prop::collection::vec(
+                prop_oneof![
+                    prop::collection::vec(any::<u8>(), 0..64),
+                    "[0-9a-f]{40} refs/heads/[a-z]{1,8}\n".prop_map(String::into_bytes),
+                    prop::collection::vec(any::<u8>(), 0..64)
+                        .prop_map(|data| [&b"\x01PACK"[..], &data].concat()),
+                ],
+                0..8,
+            ),
+            raw in prop::collection::vec(any::<u8>(), 0..512),
+        ) {
+            let framed: Vec<u8> = packets.iter().flat_map(|payload| packet(payload)).collect();
+            for body in [&framed, &raw] {
+                if let Ok(listed) = refs(body) {
+                    let again: Vec<u8> = listed
+                        .split_inclusive('\n')
+                        .flat_map(|line| packet(line.as_bytes()))
+                        .collect();
+                    prop_assert_eq!(refs(&again).unwrap(), listed);
+                }
+                if let Ok(objects) = pack(body) {
+                    prop_assert!(objects.starts_with(b"PACK"));
+                }
+            }
+        }
+    }
+}

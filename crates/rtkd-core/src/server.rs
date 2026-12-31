@@ -124,13 +124,13 @@ impl Layout {
     pub fn connection(&self) -> PathBuf {
         self.root.join(CONNECTION)
     }
-    /// Refuse a directory whose name leaves no room for the daemon's socket in it, before anything
+    /// Refuse a directory whose path leaves no room for the daemon's socket in it, before anything
     /// is made there: a Unix socket's path has at most 107 bytes.
     pub(crate) fn require_short(&self) -> Result<()> {
         if self.operator().join("api/rtkd.sock").as_os_str().len() > 107 {
             return Err(Error::refused(
                 Outcome::PolicyDenied,
-                "the name of this directory is too long for the daemon's socket in it: use one of at most 80 bytes",
+                "the path of this directory is too long for the daemon's socket in it: use one of at most 84 bytes",
             ));
         }
         Ok(())

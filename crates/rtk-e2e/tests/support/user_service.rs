@@ -227,6 +227,8 @@ fn unpack(user: &User, channels: &[(&str, Vec<u8>)]) -> PathBuf {
         &xtask::inventory::metadata(&root).unwrap(),
         &xtask::package::COMPONENTS[..1],
         &programs,
+        // Only the library has bindings.
+        &programs,
         Some(&trust),
         &room.join("packages"),
     )

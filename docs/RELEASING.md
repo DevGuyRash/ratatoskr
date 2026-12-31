@@ -27,8 +27,9 @@ Each `--state-dir` is private to its party. The keys in it are encrypted for tha
 | `ratatoskr-broker` | `rtk-broker` |
 | `ratatoskr-gateway` | `rtk-gateway` |
 | `ratatoskr-calls` | `rtk-calls-media`, `rtk-forwarder` |
+| `ratatoskr-library` | none: the C library, `rtk.h`, and [bindings](../crates/rtk-ffi/README.md#other-languages) for Python, Swift and Kotlin |
 
-Each package contains the programs, both Ratatoskr licenses, `THIRD-PARTY-NOTICES.txt`, the notices of the Rust standard library, `PROVENANCE.txt` with the commit and compiler, and its trust files in `share/ratatoskr/channels`. The `ratatoskr` package carries the channels of the programs that `rtk install` and `rtk gateway install` fetch as well, and `release-trust.rce`, which a system install pins. The sources of every dependency, including those under the MPL-2.0, are published beside the packages as `ratatoskr-third-party-sources.tar`.
+Each package contains the programs, both Ratatoskr licenses, `THIRD-PARTY-NOTICES.txt`, the notices of the Rust standard library, `PROVENANCE.txt` with the commit and compiler, and its trust files in `share/ratatoskr/channels`. The programs that are fetched alone carry both licenses and all notices themselves and print them with `notices` (`rtkd notices`). The `ratatoskr` package also has the [recipe of the image for confined agents](notes/agent-machines.md#the-image). It carries the channels of the programs that `rtk install` and `rtk gateway install` fetch as well, and `release-trust.rce`, which a system install pins. The sources of every dependency, including those under the MPL-2.0, are published beside the packages as `ratatoskr-third-party-sources.tar`.
 
 **Every file in `packages.json` is a line of its own, with its own log.** A release signature names the log, the generation of the signers, the version and the digest. The log's name keeps the lines apart: nobody, the log's operator included, can offer the gateway as an update of the daemon. The generation keeps a change of signers from being hidden. Name them `HOST/NAME/PLATFORM` after the name in `packages.json`, with the program's own name for the single programs, for example `releases.example.org/ratatoskr/linux-x86_64`.
 
@@ -86,7 +87,7 @@ Do this for every line, that is, for every name in `packages.json`:
 1. For another log, make the key in a new state directory: `rtkd release log-key --state-dir NEWLOG --origin NEWORIGIN --copy FILE`. The new log needs a new name, for example the old one with `/2` behind it, because releases are signed for the name. If only witnesses change, keep the log, its key and its name.
 2. The log operator writes the new channel file with `rtkd release channel`, with the **same first `signers.json`** as before, and for `rtkd` also `release-trust.rce`. Leave the address it is served at as it was: installations keep the address of the file they have.
 3. **Each signer reads both files** with `rtkd release show --channel FILE`, and compares every new key with the party it belongs to, by voice or in person. Whoever is wrongly named here can take part in what installations accept. A signed change cannot be taken back, only followed by another, so sign one draft and not two.
-4. At least the threshold of the signers each run `rtkd release sign-trust --state-dir DIR --current OLD.rce --next NEW.rce > NAME.trust`, with `--signers` and the set in force once the signers were rotated. For each new or changed witness record add `--review MEMBER.json`, using the same files in the same order for every signer. Each file holds one `rtk_kt::CuratedPoolMember` signed by the release threshold in force. It must show 30 days of co-signing on the previous line by the time the old quorum witnesses the change. A change of log alone needs no reviews for unchanged records.
+4. At least the threshold of the signers each run `rtkd release sign-trust --state-dir DIR --current OLD.rce --next NEW.rce > NAME.trust`, with `--signers` and the set in force once the signers were rotated. For each new or changed witness record add `--review MEMBER.json`, using the same files in the same order for every signer. Each file is a review that the release threshold in force signed with [`review-witness` and `sign-review`](#before-the-first-signed-release). It must show 30 days of co-signing on the previous line by the time the old quorum witnesses the change. A change of log alone needs no reviews for unchanged records.
 5. The log operator runs `rtkd release change-trust --state-dir NEWLOG --previous-state-dir OLDLOG --signature A.trust --signature B.trust`. `OLDLOG` only has to hold the `release-lines` of the old log, and is left out where the log stays. If the command finds too few witnesses, run it again.
 6. The signers sign the next release, or the current one once more, with the new channel file, and the log operator publishes it from `NEWLOG` ([steps](#release-a-version)). From then on use only the new channel files. Every published package carries the change.
 7. Serve the new `package.rce` at the old address, for as long as installations may still have to follow.
@@ -136,7 +137,7 @@ An installation remembers its trust and the newest version in three files: `rele
 | Party | Alone |
 |---|---|
 | Download server | Withhold an update for at most 24 hours. Then the check fails visibly |
-| One signer | Make somebody believe that a build proved something it did not, if that person's `daemon.toml` names the signer's key in `[trust] release_signers` |
+| One signer | Nothing, unless somebody pinned that signer alone in `[trust] release_signers`. Then they can make that person believe that a build proved something it did not |
 | One witness | Nothing. With one of three missing, it could also hold up a change of trust, but not make one |
 | Log operator, or a thief of the log key | Stop every update. Bring back a signed release that a later one replaced, for installations that have not seen the later one. An installation that has is safe, also after a downgrade, and so is one that has taken on another log |
 | Log operator with one of three witnesses, where two are required | Show one victim a log of their own and keep them on an older signed release, with fresh confirmations. The victim never gets anything the signers did not release |
@@ -170,8 +171,8 @@ Two of three is the default of the PRD (§3.9). `rtkd release channel` refuses f
 
 ## Release a version
 
-1. **Check that this version opens the data of the one before it.** This has to be prepared before the first update: [every stored type needs a version](FOLLOWUPS.md#compatibility). Then set the version in the root `Cargo.toml`.
-2. The log operator writes each line's channel file into `release/channels/PLATFORM/NAME.rce` with `rtkd release channel`. `--package-version` is the version as one number: 1.2.3 is 1002003. The package then accepts nothing older than itself. The files are public and are committed. There is one file for every name in `packages.json`: `ratatoskr`, `ratatoskr-broker`, `ratatoskr-gateway`, `ratatoskr-calls`, `rtkd`, `rtk-gateway` and, on Linux, `rtk-cell-init`. On every platform the command for `rtkd` also writes `release-trust.rce` with `--trust-output`: the same trust without the download address, for system installs. The packages carry all of them. No trust file is made after the build.
+1. **Check that this version opens the data of the one before it.** This has to be prepared before the first update: [every stored type needs a version](FOLLOWUPS.md#compatibility). Then raise the version of what is released. Each component counts on its own (PRD §25 B2, B4): `ratatoskr`, `ratatoskr-broker` and `ratatoskr-library` have the version in the root `Cargo.toml`, `ratatoskr-gateway` the one in `crates/rtk-gateway/Cargo.toml`, and `ratatoskr-calls` the one in `crates/rtk-calls/Cargo.toml`. `packages.json` lists the resulting number of every file.
+2. The log operator writes each line's channel file into `release/channels/PLATFORM/NAME.rce` with `rtkd release channel`. `--package-version` is the version as one number: 1.2.3 is 1002003. The package then accepts nothing older than itself. The files are public and are committed. There is one file for every name in `packages.json`: `ratatoskr`, `ratatoskr-broker`, `ratatoskr-gateway`, `ratatoskr-calls`, `ratatoskr-library`, `rtkd`, `rtk-gateway` and, on Linux, `rtk-cell-init`. On every platform the command for `rtkd` also writes `release-trust.rce` with `--trust-output`: the same trust without the download address, for system installs. The packages carry all of them. No trust file is made after the build.
 3. **Each signer reads every channel file** with `rtkd release show --channel FILE` and compares it, line by line, with the copy they kept from the last release. They read `release-trust.rce` with `rtkd release show --trust FILE`; it must be the first part of the text for `rtkd`. Only the line that names the version may differ. A channel file decides whom new installations trust, and the packages carry it, so a wrong one that everybody signs hands them over. For the first release, the signers compare the keys and witnesses by voice or in person with the parties they belong to.
 4. Commit everything, tag that commit, and tell the signers its full hash. Each checks that `git rev-parse HEAD` prints that hash and that it contains the files they read. A tag alone can be moved.
 5. Run the release workflow for the tag. It runs `cargo xtask ci release` on every tag, including replacements of MLS, persistence or the WASM runtime. Missing provider tests, skipped PostgreSQL runs and missing applicable registered cases stop packaging. A platform exclusion such as the Unix controller suite on Windows stays unproven and cannot count toward a claim. Test executables prove nothing about a different binary. The workflow runs every gate, builds the programs, rebuilds them from a copy elsewhere, compares, and keeps the packages for 30 days. The repository is public, so anybody signed in to GitHub can download them meanwhile. They are unsigned results for the signers to compare and no release. Say so wherever you link to them.
@@ -186,7 +187,7 @@ Two of three is the default of the PRD (§3.9). `rtkd release channel` refuses f
    On macOS and Windows the holder of the platform's certificate then [signs the programs and makes the installers](#sign-for-macos-and-windows). The signers check those against their own build and sign them in place of the archives.
 7. For SC-2 on Linux, **each signer runs the `system_install` proof** on the exact `rtkd` they built ([how](../crates/rtk-e2e/tests/system_install.rs)). The record names the first signer's proof. That signer runs `rtkd release sign-conformance --state-dir DIR --program RTKD --proof PROOF --cell-init CELL-INIT` and shares the proof and the output. The others add `--own-proof` with their own result and the first one's `--issued-at`. A result copied from somebody else proves nothing to you. Anyone joins the parts with `rtkd release conformance`. Without this record the build reports SC-3. The proof lists under `not_covered` what it does not show; a release claims nothing of that. Of bridges it shows Slack's alone, against a stand-in. For SC-1 with a custodian on another machine the proof is [`remote_custodian`](../crates/rtk-e2e/tests/remote_custodian.rs), which writes `target/remote-custodian-proof.json`, and its record is a second one, signed the same way without `--cell-init`. For an ordinary Linux install that confines every agent the proof is [`user_install`](../crates/rtk-e2e/tests/user_install.rs), run outside a container, which writes `target/user-install-proof.json`; its record is signed the same way too, and step 8 publishes it with `--conformance FILE`. For [containers](../crates/rtkd-core/README.md#containers) the proof is [`containers`](../crates/rtk-e2e/tests/containers.rs), run once with Docker and once with Podman, and its record goes beside the release files as `conformance.rce` when the image is built.
 8. The log operator publishes each package and single program: `rtkd release publish --state-dir LOG --channel CHANNEL --artifact FILE --signature A.sig --signature B.sig --output SERVED`. It refuses anything the threshold did not sign, before logging it. It writes `package.rce`, which installations fetch, and `release.rce`, the record for a package handed over as a file.
-9. The log operator publishes `packages.json`, `inventory.json`, the evidence manifest of each program and the source archive beside the packages. They say what a release was built from and what is proven about it. A release may not be described without its evidence manifests (PRD §23.2).
+9. The log operator publishes `packages.json`, `inventory.json`, `components-evidence.json`, the evidence manifest of each program and the source archive beside the packages. `components-evidence.json` says for each component which programs, version and manifests belong to it and which cases ran on which build. The gateway's manifest names the broker and endpoint build it was rehearsed against, in its configuration. They say what a release was built from and what is proven about it. A release may not be described without its evidence manifests (PRD §23.2).
 10. The log operator serves `package.rce` at the channel's endpoint. The server needs no trust: it can only withhold an update for as long as the last witnessed head is accepted, at most 24 hours. After that every check fails and says so.
 11. Provide an independent authenticated copy of the public channel file to [first-time installers](#before-the-first-installation). Keep the fresh `release.rce` beside each download.
 
@@ -239,7 +240,7 @@ Install only the file this command creates. For macOS choose an output name endi
 **Use it.** As the user who will run it:
 
 ```sh
-sudo apt install ./ratatoskr_1.2.3_amd64.deb
+sudo apt install ./verified.deb
 rtk install
 rtk up
 ```
@@ -276,7 +277,7 @@ rtkd release-update --state-dir STATE \
   --channel /usr/share/ratatoskr/channels/rtkd.rce --install STATE/bin/rtkd
 ```
 
-The command says which signers signed, which witnesses confirmed the log and how long ago that was at most. It fails when the offered release is not the newest entry of its log, or when the witnesses last confirmed the log too long ago, even if that release is already installed. Do not give it the name of the package you installed first: it refuses to replace a file it did not write.
+The command says which signers signed, which witnesses confirmed the log and how long ago that was at most. It fails when the offered release is not the newest entry of its log, or when the witnesses last confirmed the log too long ago, even if that release is already installed. It refuses to replace a file that no update wrote, so do not give it the name of the package you installed first. Everything is fetched and checked while the installed version runs. On Linux the same command also brings the `rtk-cell-init` of the install from the channel file beside `rtkd.rce`, and prints one line for each program.
 
 Keep the files in that state directory. They remember the newest version seen, and refuse to go back.
 
@@ -311,9 +312,17 @@ This is the one list of what needs a person, an account or a machine that this r
 
 The witnesses take longest, so start with them.
 
-3. **Three witness operators** that meet the §25 A2 terms: verified identity, no common control, a signed statement of jurisdiction, address retention and roles, and durable state that cannot be rolled back. Each must have co-signed this log for **30 days** before the first release. To start it, publish a private build to the log and keep that day's `release.rce`: its witnessed head is the evidence. For each public line give `rtkd release channel` the additional argument `--genesis genesis.json`. The file holds `list` (the version-zero `rtk_kt::WitnessList` with no predecessor, exactly the channel's witnesses and quorum) and `members` (one `rtk_kt::CuratedPoolMember` per witness). The release threshold must sign each review and the list using `sign_pool_curation` and `sign_witness_list`. Include the signed operator statements, identity and durable-state review references, two co-signed checkpoints at least 30 days apart and their consistency proof. The channel command checks and embeds the evidence. Read it back with `rtkd release show --channel FILE`. The software checks the attestations. The reviewers must establish the real-world facts. Private builds can omit genesis while gathering history.
+3. **Three witness operators** that meet the §25 A2 terms: verified identity, no common control, a signed statement of jurisdiction, address retention and roles, and durable state that cannot be rolled back. Each must have co-signed this log for **30 days** before the first release. To start it, publish a private build to the log and keep that day's `release.rce`: its witnessed head is the evidence. Then make the evidence that every public channel carries:
 
-   A pool operator offering a verifier also signs the `verifier` role in its operator statement. Include the separate public key from `rtkd verifier-key` as `verifier_key` in the curated member before collecting release signatures. Confirm its independence facts and availability commitment. Inspect the binding with `rtkd release show --channel FILE`.
+   1. Each witness operator writes a statement and signs it with `rtkd witness-statement --state-dir DIR --statement FILE > NAME.statement.json`. It is the JSON of an [operator statement](#the-statement-of-a-witness-operator), with the role `kt-witness` and no role of a release.
+   2. The release signers check the operator's identity, the common control and the durable state themselves, and keep a record of each. The program cannot check those facts. One of them puts the review together: `rtkd release review-witness --channel PRIVATE.rce --witness NAME.json --statement NAME.statement.json --identity-review WHERE --state-review WHERE --first OLD/release.rce --latest TODAY/release.rce > NAME.review.json`. It refuses fewer than 30 days between the two co-signed heads.
+   3. The signers pass that file from hand to hand. Each reads it and adds a signature with `rtkd release sign-review --state-dir DIR --channel PRIVATE.rce --review NAME.review.json > NAME.next.json`, until the threshold is reached.
+   4. `rtkd release genesis --review A.json --review B.json --review C.json > genesis.json` makes the first list, with the witnesses in the order of the channel and `--required-witnesses` like it. The signers add their signatures in the same way, with `rtkd release sign-genesis --state-dir DIR --genesis genesis.json`.
+   5. For each public line give `rtkd release channel` the additional argument `--genesis genesis.json`. It checks and embeds the evidence. Read it back with `rtkd release show --channel FILE`.
+
+   Private builds can omit genesis while gathering history.
+
+   A pool operator offering a verifier also signs the `verifier` role in its operator statement. Give `review-witness` the separate public key from `rtkd verifier-key` with `--verifier-key`, before collecting release signatures. Confirm its independence facts and availability commitment. Inspect the binding with `rtkd release show --channel FILE`.
 4. **Release signers and their keys.** At least three people, each with their own machine, none of whom operates a broker for others or a witness. A threshold of two survives the loss of one. They alone make their keys, with `rtkd release signer-key`. The same people sign when the log or a witness is replaced. That was only tried with test keys, so rehearse it once with the real parties on a line that nobody uses.
 5. **A log operator** with the log key, a server for the packages, a domain for the origins, and the CA certificate of that server.
 6. **One official place for downloads** and an independent trusted source for the verifier and [channel pins](#before-the-first-installation).
@@ -322,6 +331,38 @@ The witnesses take longest, so start with them.
 9. **Platform signatures.** An Apple Developer ID for an installer that macOS opens, an Authenticode certificate for Windows, and a signing key for the APT repository that serves the `.deb` files. `cargo xtask installer` makes the macOS and Windows installers and signs nothing ([steps](#sign-for-macos-and-windows)). It has not run yet, because it needs those systems. For macOS that takes a paid membership in Apple's Developer Program, a certificate "Developer ID Application" to sign `rtk`, `rtkd` and `rtk-mcp` with Apple's hardened runtime, one "Developer ID Installer" for the package, and a key for Apple's notary service, which has to accept each release. Until then macOS stops programs that were downloaded with a browser, and only the [archive](#before-the-first-installation) can be offered.
 10. **Independent reviewers** (§22.4) of the designed protocols. Until then every release calls every capability "unproven in this build". [COMPONENTS.md](COMPONENTS.md#what-follows-from-it) suggests the order.
 11. **A maintainer contact** for the Debian packages. They name "Ratatoskr maintainers" without an address.
+
+### The statement of a witness operator
+
+`operator` and `independence` repeat the declaration. The other fields say what the operator keeps and which other roles they hold. A field about a service they do not run says so. The signed statement becomes part of the public channel.
+
+```json
+{
+  "operator": "Example Networks",
+  "jurisdiction": "Norway",
+  "independence": {
+    "controlling_entity": "Example Networks AS",
+    "administrators": ["ops@example.net"],
+    "hosting_account": "none, own hardware",
+    "state_backend": "disk of witness-1",
+    "infrastructure": ["example-oslo-1"]
+  },
+  "client_ip_retention": "7 days in the reverse proxy",
+  "session_log_retention": "no such service",
+  "audit_log_retention": "no such service",
+  "delivery_record_retention": "no such service",
+  "link_webhook_log_retention": "no such service",
+  "join_request_retention": "no such service",
+  "call_metadata_retention": "no such service",
+  "roles": ["kt-witness"],
+  "encryption_layer": "volume",
+  "at_rest_encryption": "LUKS2",
+  "backup_retention_ms": 0,
+  "legal_demand_policy": "https://example.net/legal",
+  "transparency_report_cadence": "yearly",
+  "gateway_configs": []
+}
+```
 
 ### To replace stand-ins by the real thing
 
@@ -339,9 +380,9 @@ On each endpoint open, call `Endpoint::verify_client_release` with the installed
 
 ### Installing and renewing daemon evidence
 
-Run `rtk evidence` on the target installation with its release signer already pinned. Record the build hash and active `daemon-config-sha256:…` configuration. Use the matching scoped collector output from the release artifacts, or run `cargo xtask evidence BINARY CONFIGURATION RESULTS collector.json` on the rebuilt daemon and its exact directory of RCE case results. A platform-wide file or a run against a test executable cannot establish deployment claims. If no cases have run for these bytes and settings, use an empty results directory to publish the uncovered obligations.
+Run `rtk evidence` on the target installation with its release signers already pinned. Record the build hash and active `daemon-config-sha256:…` configuration. Use the matching scoped collector output from the release artifacts, or run `cargo xtask evidence BINARY CONFIGURATION RESULTS collector.json` on the rebuilt daemon and its exact directory of RCE case results. A platform-wide file or a run against a test executable cannot establish deployment claims. If no cases have run for these bytes and settings, use an empty results directory to publish the uncovered obligations.
 
-On the offline signer, inspect the cases and skipped backends against the trusted run and record the SHA-256 of that checked file independently. Run `rtkd release sign-evidence --state-dir SIGNER --binary BINARY --configuration CONFIGURATION --collector collector.json --sha256 DIGEST > signed.json`. Install the successful output as `evidence-manifest.json` in the daemon state directory by atomic replacement and check `rtk evidence` again. Repeat after any binary change or restart with changed settings. A different digest, build or configuration requires a fresh check. The collector key alone carries no release authority.
+On each offline signer, inspect the cases and skipped backends against the trusted run and record the SHA-256 of that checked file independently. Run `rtkd release sign-evidence --state-dir SIGNER --binary BINARY --configuration CONFIGURATION --collector collector.json --sha256 DIGEST > SIGNER.json`. Every signer uses the same collector and review files, because only equal manifests can be joined. Then anyone runs `rtkd release evidence --signers signers.json --part A.json --part B.json > evidence-manifest.json`, which refuses fewer signers than the threshold. Install the successful output as `evidence-manifest.json` in the daemon state directory by atomic replacement and check `rtk evidence` again. A daemon believes the signers in `[trust] release_signers`, and as many of them as `release_threshold` says, or else more than half. Without pins it believes those of the release channel that installed it, with their threshold. Repeat after any binary change or restart with changed settings. A different digest, build or configuration requires a fresh check. The collector key alone carries no release authority.
 
 For independent reviews, commit a JSON array of `rtk_labels::evidence::EvidenceRun` records of kind `IndependentReview`, including failed and skipped reviews. Authenticate the file digest directly with the independent reviewer. Pass `--reviews FILE --reviews-sha256 DIGEST` to the signer above. These records must name the exact build and configuration. The signed result includes the review file digest in each source reference. The signer remains responsible for checking independence and scope.
 
@@ -357,6 +398,6 @@ For completeness claims the runtime trace must include a passing case named `det
 
 ### Interoperability records
 
-The manifest lists all twelve §21.4 protocols under `interop.*`. For each actual peer run, supply an `Interoperability` case with one observed implementation and an empty `required_implementations` set. The stock age and curl exercises produce observations for their test programs. Keep protocol versions and the TLS backend used by curl with the run. In the independently authenticated review file supply one inventory per protocol with empty `implementations` and all required peers in `required_implementations`. Check the peer inventory anew for every release. Missing inventories, incomplete coverage, failed cases and a run declaring its own requirements confer no interoperability credit. An extension engine comparison remains a separate obligation.
+The manifest lists all twelve §21.4 protocols under `interop.*`. For each actual peer run, supply an `Interoperability` case with one observed implementation and an empty `required_implementations` set. The exercises with stock age, curl, OpenSSH and GnuPG, and the published vectors of WebAuthn and Standard Webhooks, produce observations for their test programs. GnuPG opens the sealed part and leaves the protected headers to the mail program, so a mail program that implements header protection is a peer of its own. No test runs a peer for MLS, Biscuit, KT, OPAQUE, SFrame or Oblivious HTTP. Keep protocol versions and the TLS backend used by curl with the run. In the independently authenticated review file supply one inventory per protocol with empty `implementations` and all required peers in `required_implementations`. Check the peer inventory anew for every release. Missing inventories, incomplete coverage, failed cases and a run declaring its own requirements confer no interoperability credit. An extension engine comparison remains a separate obligation.
 
 In the package matrix, `RTK_RELEASE_PLATFORM` binds the two-agent `rtk up` check to the actual OS and architecture. On Unix the label and bundle cases launch the audited `rtkd` with the channel's initial public signer pins. Their scoped manifests are additional to the platform summary. Only an exact configuration match can reuse a run.

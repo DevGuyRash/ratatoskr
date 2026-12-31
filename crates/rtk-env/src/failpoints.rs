@@ -11,7 +11,7 @@
 //! - `sleep(ms)`: block the calling thread for `ms` milliseconds, or until the entry is changed
 //!   or removed, then continue.
 //!
-//! Example: `RTK_FAILPOINTS=executor.after_journal=crash,journal.append=sleep(250)`.
+//! Example: `RTK_FAILPOINTS=executor.pb2=crash,journal.before_append=sleep(250)`.
 //! A malformed `RTK_FAILPOINTS` aborts the process at first use with a message, so a typo
 //! in a fault-injection run is never mistaken for a pass.
 //!

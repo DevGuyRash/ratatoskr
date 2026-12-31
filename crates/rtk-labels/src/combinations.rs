@@ -68,7 +68,7 @@ pub const PROHIBITED: &[Rule] = &[
     },
     Rule {
         id: "PC-12",
-        description: "An acceptance contract requiring reproducible evidence, with evidence that burns before dispute closure",
+        description: "An acceptance contract requiring reproducible evidence, with required evidence (including a file) that becomes unavailable before dispute closure",
     },
     Rule {
         id: "PC-13",

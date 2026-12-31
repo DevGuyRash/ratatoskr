@@ -38,29 +38,72 @@ pub struct ScenarioResult {
     pub checks: Vec<(String, bool)>,
     pub missing: Vec<String>,
 }
+/// The scenarios that the sampled crash schedules of [`crate::run_case`] add checks to.
+const CRASHED: &[&str] = &[
+    "H-ADV-7", "H-CNT-1", "H-RACE-3", "H-RACE-4", "H-REST-2", "H-REST-3", "H-REST-7",
+];
+/// Of those, the ones that nothing else adds checks to.
+const ONLY_CRASHED: &[&str] = &["H-ADV-7", "H-CNT-1", "H-REST-2"];
+
+/// One seed's run of the catalogue: its results, or what stopped it.
+#[derive(Debug)]
+pub struct SeedRun {
+    pub seed: u64,
+    pub results: Result<Vec<ScenarioResult>, Error>,
+}
+
 /// Run the permanent catalogue. Missing, extra or empty scenarios fail the meta check.
 pub fn run_scenarios(seed: u64) -> Result<Vec<ScenarioResult>, Error> {
-    // The catalogue drives nested service futures on a current-thread runtime.
-    // Give libtest and CLI callers the same stack regardless of their own thread.
-    std::thread::Builder::new()
-        .name("standing-rehearsal".into())
-        .stack_size(16 * 1024 * 1024)
-        .spawn(move || catalogue(seed))
-        .map_err(|_| Error::Worker)?
-        .join()
-        .map_err(|_| Error::Worker)?
+    run_catalogue(&[seed], None)?
+        .pop()
+        .ok_or(Error::Worker)?
+        .results
 }
 
-/// The catalogue for each of `seeds`, side by side (PRD §15.1), with the results in the order of
-/// `seeds`. Each runs whole services, so at most eight run at once.
-pub fn run_catalogues(seeds: &[u64]) -> Result<Vec<Vec<ScenarioResult>>, Error> {
-    crate::scenario::in_parallel(seeds, crate::scenario::cpus().min(8), run_scenarios)?
-        .into_iter()
-        .collect()
+/// Rehearse with several seeds in parallel (§15.1), all of the catalogue or one scenario. One
+/// scenario runs only the parts that add checks to it, so that a fault elsewhere, such as in the
+/// services that listen on a loopback address, cannot stop it. Its checks are those of the same
+/// seed's whole run. An unknown scenario is refused before anything runs.
+pub fn run_catalogue(seeds: &[u64], scenario: Option<&str>) -> Result<Vec<SeedRun>, Error> {
+    let only = match scenario {
+        None => None,
+        Some(name) => Some(
+            *SCENARIO_IDS
+                .iter()
+                .find(|id| **id == name)
+                .ok_or(Error::Refused(rtk_types::Outcome::NotFound))?,
+        ),
+    };
+    // Each seed can run whole services. Limit those to eight at once.
+    crate::scenario::in_parallel(seeds, crate::scenario::cpus().min(8), |seed| SeedRun {
+        seed,
+        results: catalogue(seed, only),
+    })
 }
 
-fn catalogue(seed: u64) -> Result<Vec<ScenarioResult>, Error> {
-    let mut results = crate::suite::run(seed)?;
+fn catalogue(seed: u64, only: Option<&'static str>) -> Result<Vec<ScenarioResult>, Error> {
+    // The meta scenario speaks of all others.
+    let part = only.filter(|id| *id != "H-META-1");
+    let mut results = if part.is_some_and(|id| ONLY_CRASHED.contains(&id)) {
+        crate::suite::Results::new()
+    } else {
+        crate::suite::run(seed, part.is_none_or(crate::suite::served))?
+    };
+    if part.is_none_or(|id| CRASHED.contains(&id)) {
+        crashes(seed, &mut results)?;
+    }
+    if part.is_none() {
+        meta(&mut results);
+    }
+    Ok(SCENARIO_IDS
+        .iter()
+        .filter(|id| only.is_none_or(|only| only == **id))
+        .map(|&id| ScenarioResult::from_checks(id, results.remove(id).unwrap_or_default()))
+        .collect())
+}
+
+/// The sampled crash schedules of one seed.
+fn crashes(seed: u64, results: &mut crate::suite::Results) -> Result<(), Error> {
     use CommitFault::{AfterAppend, AfterApply, BeforeAppend, DuringApply};
     use E3Stance::{AtLeastOnce, AtMostOnce};
     use PersistenceBoundary::{Pb1, Pb2, Pb3, Pb4, Pb5};
@@ -179,6 +222,11 @@ fn catalogue(seed: u64) -> Result<Vec<ScenarioResult>, Error> {
             );
         }
     }
+    Ok(())
+}
+
+/// Every registered scenario ran, and nothing else did.
+fn meta(results: &mut crate::suite::Results) {
     let expected: std::collections::BTreeSet<_> = SCENARIO_IDS.iter().copied().collect();
     let exact = expected.len() == SCENARIO_IDS.len()
         && expected.contains("H-META-1")
@@ -204,10 +252,6 @@ fn catalogue(seed: u64) -> Result<Vec<ScenarioResult>, Error> {
             ),
         ],
     );
-    Ok(SCENARIO_IDS
-        .iter()
-        .map(|&id| ScenarioResult::from_checks(id, results.remove(id).unwrap_or_default()))
-        .collect())
 }
 
 impl ScenarioResult {
@@ -244,5 +288,37 @@ impl ScenarioResult {
             self.missing.push(format!("Failed check: {name}"));
         }
         self.checks.push((name, passed));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A selected scenario leaves out only parts that add nothing to it, so its checks are the
+    /// same as in the whole run of its seed.
+    #[test]
+    fn a_selected_scenario_leaves_out_only_what_adds_nothing_to_it() {
+        std::thread::Builder::new()
+            .stack_size(32 * 1024 * 1024)
+            .spawn(|| {
+                let seed = 31;
+                let mut crashed = crate::suite::Results::new();
+                crashes(seed, &mut crashed).unwrap();
+                assert!(crashed.keys().copied().eq(CRASHED.iter().copied()));
+                let whole = crate::suite::run(seed, true).unwrap();
+                let unserved = crate::suite::run(seed, false).unwrap();
+                for id in SCENARIO_IDS.iter().copied().filter(|id| *id != "H-META-1") {
+                    assert_eq!(whole.contains_key(id), !ONLY_CRASHED.contains(&id), "{id}");
+                    assert_eq!(
+                        whole.get(id) == unserved.get(id),
+                        !crate::suite::served(id),
+                        "{id}"
+                    );
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 }

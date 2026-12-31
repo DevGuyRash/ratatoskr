@@ -38,6 +38,7 @@ Every external entry of the root `[workspace.dependencies]` has one section here
 - **Versions and licenses.** A probe crate depending on every entry, with the features declared in the root `Cargo.toml`, was resolved on 2026-10-06 and checked with `cargo deny check licenses bans sources` under this repository's `deny.toml`; all three passed for the whole tree (596 crates). The license shown is the crate's SPDX expression; `cargo-deny` accepted each one under §22.1 (dual-licensed crates pass on an allowed alternative). Re-verify at integration: §22.6 says none of these is a settled fact.
 - **Crates beneath it** counts the distinct crates reachable through normal and build edges on `x86_64-unknown-linux-gnu` in that unified graph. It is the "publisher count" input of §22.2, not a risk metric, and it is inflated where other entries enable extra features of shared crates.
 - **`unsafe` sites** counts `unsafe {`, `unsafe fn`, `unsafe impl`, `unsafe trait` and `unsafe extern` in the crate's own `src/` at that version. It is an indicator for review, not an audit.
+- **The packages beneath these** have no section, because nobody here chose them. `cargo xtask inventory` measures every one of them and names what needs it, its license, repository and authors, its `unsafe` sites, and whether it has native code, a build script or a macro. Each release publishes the result as `inventory.json`. A new one also needs an entry in `xtask/supply-chain`, so it can't enter unseen.
 - **Maintenance and ownership** are assessments of the upstream project as of these versions; no §22.4 vetting record exists yet for any security component, so none is "vetted".
 
 ## Policy notes
@@ -222,11 +223,11 @@ The pinned provider forces duplicate crate versions that cannot converge within 
 
 ### `argon2`
 
-- **Version · license:** 0.5.3 · `MIT OR Apache-2.0`
+- **Version · license:** 0.6.0 · `MIT OR Apache-2.0`
 - **Why:** Argon2id for passphrase wraps within the §3.9 bounds (default 256 MiB, 3 passes; at least 64 MiB and 3 passes) and the key-file KeyStore (SP-3).
 - **Alternatives considered:** `rust-argon2` (less maintained); scrypt/bcrypt (bcrypt is excluded by SP-3).
-- **Attack surface:** privileged position — derives keys from passphrases, with parameters read from wrapped key files that callers must bound to §3.9 before use; unsafe/native — 2 `unsafe` sites; reachable code — memory-hard loop sized by parameters; publishers — 25 crates beneath it; maintenance — active; ownership — RustCrypto organization.
-- **Features:** `default-features = false`; `zeroize`. `rtk-crypto` hashes with `hash_password_into_with_memory` in its own zeroized block buffer, so the default `alloc`, `password-hash` and `rand` are unused.
+- **Attack surface:** privileged position — derives keys from passphrases, with parameters read from wrapped key files that callers must bound to §3.9 before use; unsafe/native — 13 `unsafe` sites, in its block memory and its AVX2 path; reachable code — memory-hard loop sized by parameters; publishers — 25 crates beneath it; maintenance — active; ownership — RustCrypto organization.
+- **Features:** `default-features = false`; `zeroize`. `rtk-crypto` hashes with `hash_password_into_with_memory` in its own zeroized block buffer, so the default `alloc`, `password-hash` and `getrandom` are unused.
 
 ### `zeroize`
 
@@ -643,12 +644,12 @@ At the upgrade in docs/FOLLOWUPS.md, which removes both versions and with them t
 
 ### `mdns-sd`
 
-- **Version · license:** 0.13.11 · `Apache-2.0 OR MIT`
+- **Version · license:** 0.21.5 · `Apache-2.0 OR MIT`
 - **Why:** mDNS LAN discovery (`rtkd-core` feature `lan`, on by default in `rtkd`).
 - **Alternatives considered:** `libmdns` (responder only); system Avahi/Bonjour over D-Bus or FFI (platform-specific, native).
 - **Attack surface:** privileged position — parses multicast DNS packets from anyone on the LAN; unsafe/native — none in its own source (`#![forbid(unsafe_code)]`); reachable code — DNS message parsing; publishers — 12 crates beneath it; maintenance — active, single main maintainer; ownership — keepsimple1.
 - **Features:** `default-features = false`; synchronous, bounded discovery channels only. `rtkd-core` owns the daemon shutdown acknowledgment; multicast announcements carry an opaque fresh hostname and the fixed `rtk/1` protocol marker.
-- **Version convergence:** the reviewed `mdns-sd` 0.13.11 requires `socket2` 0.5 (resolved to 0.5.10) and `if-addrs` 0.13 (resolved to 0.13.4), which respectively require `windows-sys` 0.52.0 and 0.59.0. Tokio and hyper-util require `socket2` 0.6, and the current network stack uses `windows-sys` 0.61.2. These upstream requirements cannot unify within the adopted versions; `deny.toml` records only the three exact older versions, so additional duplicates still fail the policy. The Windows bindings are target-specific; the socket dependency is used by the optional LAN feature.
+- **Why 0.21.5:** a single short multicast packet from anybody on the network ended the discovery of 0.13.11 ([what was measured](notes/misc-protocols.md#6-mdns-lan-discovery-mdns-sd-0215-not-013)). `if-addrs`, `socket2` and `windows-sys` are the versions the rest of the build uses. `socket-pktinfo` 0.4.1 is new beneath it: it asks the system which interface a packet came in on, with `unsafe` calls of the socket interface.
 
 ## Storage
 
@@ -741,10 +742,10 @@ MIT or Apache-2.0, 1.5.0, defaults off, development only. Assertion macros used 
 
 ### `nix`
 
-- **Version · license:** 0.30.1 · `MIT`
+- **Version · license:** 0.31.3 · `MIT`
 - **Why:** safe wrappers for user/mount/PID/network namespaces, signals, sockets and process control in the supervisor and sandbox (`rtkd-core`), and for the peer credentials (`SO_PEERCRED`, `getpeereid`) and effective-uid checks `rtk-ipc` authenticates local peers with, so first-party code stays `#![forbid(unsafe_code)]`; the standard library does not yet expose peer credentials on the pinned toolchain (`docs/notes/linux-sandbox.md`). Unix private-file readers use the existing no-follow and nonblocking open flags to check the same descriptor they read.
 - **Alternatives considered:** `rustix` (no namespace and mount coverage comparable for this use); `libc` directly (would need `unsafe`).
-- **Attack surface:** privileged position — performs privileged process and namespace operations; unsafe/native — 1,033 `unsafe` sites (it is the FFI layer) and a build script; reachable code — only the wrappers called; publishers — 6 crates beneath it; maintenance — active; ownership — nix-rust organization.
+- **Attack surface:** privileged position — performs privileged process and namespace operations; unsafe/native — 878 `unsafe` sites (it is the FFI layer) and a build script; reachable code — only the wrappers called; publishers — 6 crates beneath it; maintenance — active; ownership — nix-rust organization.
 - **Features:** `default-features = false` (its defaults are empty); `user` and `socket`, the two `rtk-ipc` uses. `rtk-adapters` uses `user` for directory ownership and adds `fs` in its own manifest for no-follow opens and per-directory writer locking, and `signal` for the process group of an activated agent. `rtkd-core` adds `sched`, `process`, `signal`, `fs`, `mount` and `resource` on supported targets; `ptrace` and `uio` are test-only probes. Its namespace keeper creates PID 1 with a second safe `Command` re-exec, never a first-party unsafe fork. `/usr/bin/ip` (iproute2) is the documented external helper for bringing loopback up before confinement; no veth or default route is created.
 - **T-CELL:** `rtk-custodian`'s `cell-hypervisor` feature adds `sched`, to keep each veiled cell's QEMU process on the hardware threads of one reserved physical core, and `term`, for the cell init (`rtk-cell-init`) to put its serial channel in raw mode inside the virtual machine.
 - **Gateway process ownership:** Tokio's owned pipe receiver sets the custodian's inherited parent pipe nonblocking, observes EOF and stops the custodian if the gateway dies. This avoids a detached blocking stdin reader or first-party unsafe descriptor handling; it does not claim process isolation above SC-3.
@@ -777,7 +778,7 @@ MIT or Apache-2.0, 1.5.0, defaults off, development only. Assertion macros used 
 
 - **Version · license:** 1.11.0 · `MIT OR Apache-2.0`
 - **Why:** property tests for every parser of untrusted input (architecture §3.1 rule 8, ED-12), including `rtk-net`'s destination, certificate and OHTTP parsers; dev-dependency only.
-- **Alternatives considered:** `quickcheck` (weaker shrinking); `arbitrary` with `cargo-fuzz` (complements it for fuzzing; not a replacement for in-suite properties).
+- **Alternatives considered:** `quickcheck` (weaker shrinking); `arbitrary` with `cargo-fuzz` (needs a nightly toolchain and links libFuzzer, whose NCSA license the project does not allow; campaigns use AFL++ from outside instead, see `docs/FUZZING.md`).
 - **Attack surface:** privileged position — none (tests only, never in a shipped binary); unsafe/native — 7 `unsafe` sites; reachable code — test-time only; publishers — 27 crates beneath it; maintenance — active; ownership — proptest-rs organization.
 - **Features:** `default-features = false`; `std` (strategies from regular expressions). The default `fork`, `timeout` and `bit-set` are unused.
 

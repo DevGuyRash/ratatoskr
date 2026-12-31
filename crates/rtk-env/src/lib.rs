@@ -9,7 +9,7 @@
 //! - [`Clock`] (`now() -> Timestamp`), with [`SystemClock`] for real drivers and
 //!   [`ManualClock`] (shareable, `advance`, `set`) for tests and the harness. Decision code
 //!   never reads a clock; drivers pass `clock.now()` in.
-//! - [`failpoint!`] at every persistence boundary: `rtk_env::failpoint!("executor.after_journal")?`
+//! - [`failpoint!`] at every persistence boundary: `rtk_env::failpoint!("journal.after_append")?`
 //!   returns `Result<(), FailpointError>`. Inert unless `RTK_FAILPOINTS` (or
 //!   [`failpoints::set`]) configures `crash`, `error`, or `sleep(ms)` for that name.
 //! - [`TraceSink`] and [`TraceRecord`] (`machine`, `input_digest`, `input`, `decision`,
@@ -32,6 +32,18 @@ pub use failpoints::FailpointError;
 pub use trace::{
     JsonLinesSink, MemorySink, TraceError, TraceRecord, TraceSink, parse_line, read_json_lines,
 };
+
+/// The licenses and notices of this program and everything in it (PRD §25 B1), which a release puts
+/// into the programs it ships alone. Each prints them with `notices`.
+pub fn notices() -> &'static str {
+    match include_str!(concat!(env!("OUT_DIR"), "/notices.txt")) {
+        "" => {
+            "This build carries no notices, because no release made it. \
+               `cargo xtask auditable` puts them in."
+        }
+        text => text,
+    }
+}
 
 /// The executable whose evidence a peer should look up (§23.2). Hash once per
 /// process, using the running inode on Linux even after an atomic upgrade.
