@@ -307,6 +307,15 @@ async fn admission<P: JournalApplier, J: JournalStore>(
     result: rtk_authority::EnrollmentResult,
     status: Option<Signed<rtk_identity::PrincipalStatus>>,
 ) -> Result<(AuthorityResponse, Option<Secret>), AuthorityFailure> {
+    // Whoever somebody on probation let in begins on it too (§13.3).
+    let status = match status {
+        Some(status) => Some(status),
+        None => {
+            service
+                .link_status(result.credential.statement.principal_id)
+                .await?
+        }
+    };
     let result = Box::new(result);
     // The archived approval survives restarts and can outlive the device's membership.
     let cert = &result.certificate.statement;

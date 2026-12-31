@@ -110,6 +110,9 @@ enum DeviceStep {
         service: String,
         #[arg(long)]
         member: rtk_types::PrincipalId,
+        /// With all agents that came in through it.
+        #[arg(long)]
+        with_agents: bool,
     },
     /// On the daemon's machine, as root: object to a recovery of an installed service's principal,
     /// within its 72 hours. The person's own device does that with `rtkd recovery object`.
@@ -340,6 +343,19 @@ enum OrgRootStep {
         #[arg(long)]
         key_dir: PathBuf,
     },
+    /// End the probation of a member that came in through an invitation link, at the local
+    /// authority service.
+    EndProbation {
+        #[arg(long)]
+        state_dir: PathBuf,
+        #[arg(long)]
+        key_dir: PathBuf,
+        #[arg(long)]
+        principal: rtk_types::PrincipalId,
+        /// And that of all agents that came in through it.
+        #[arg(long)]
+        with_agents: bool,
+    },
     /// End a membership, or revoke just one device, at the local authority service.
     Revoke {
         #[arg(long)]
@@ -350,6 +366,13 @@ enum OrgRootStep {
         principal: rtk_types::PrincipalId,
         #[arg(long)]
         device: Option<rtk_types::DeviceId>,
+        /// With all agents that came in through it.
+        #[arg(long)]
+        with_agents: bool,
+        /// It was stolen at most this long ago (`3d`, `12h`): with the agents that came in through
+        /// it since then.
+        #[arg(long, value_name = "TIME", value_parser = |text: &str| rtk_types::defaults::duration(text).ok_or("a number with s, m, h or d"), conflicts_with = "with_agents")]
+        stolen_within: Option<rtk_types::DurationMs>,
     },
     /// Make an org root, or with `--signer` one of the org's signer keys, in a directory of its
     /// own, and print its public key.
@@ -1470,8 +1493,13 @@ fn execute(cli: Cli) -> Result<()> {
                     target_os = "freebsd",
                     windows
                 ))]
-                DeviceStep::Expel { service, member } => {
-                    second_device::expel_as_root(Service::parse(&service)?, member).await
+                DeviceStep::Expel {
+                    service,
+                    member,
+                    with_agents,
+                } => {
+                    let service = Service::parse(&service)?;
+                    second_device::expel_as_root(service, member, with_agents).await
                 }
                 #[cfg(any(
                     target_os = "linux",
@@ -1607,13 +1635,38 @@ fn execute(cli: Cli) -> Result<()> {
                 OrgRootStep::Members { state_dir, key_dir } => {
                     rtkd_core::org_operator::members(&state_dir, &key_dir).await
                 }
+                OrgRootStep::EndProbation {
+                    state_dir,
+                    key_dir,
+                    principal,
+                    with_agents,
+                } => {
+                    rtkd_core::org_operator::end_probation(
+                        &state_dir,
+                        &key_dir,
+                        principal,
+                        with_agents,
+                    )
+                    .await
+                }
                 OrgRootStep::OperatorKey { key_dir } => rtkd_core::org_operator::create(&key_dir),
                 OrgRootStep::Revoke {
                     state_dir,
                     key_dir,
                     principal,
                     device,
-                } => rtkd_core::org_operator::revoke(&state_dir, &key_dir, principal, device).await,
+                    with_agents,
+                    stolen_within,
+                } => {
+                    let agents = rtkd_core::org_operator::AgentsToo {
+                        all: with_agents,
+                        stolen_within,
+                    };
+                    rtkd_core::org_operator::revoke(
+                        &state_dir, &key_dir, principal, device, agents,
+                    )
+                    .await
+                }
                 OrgRootStep::Create { key_dir, signer } => org_root::create(&key_dir, signer),
                 OrgRootStep::Certify {
                     key_dir,
@@ -3280,6 +3333,11 @@ async fn run(
         endpoint
             .endpoint()
             .configure_release_signers(release_signers.keys.clone())
+            .await
+            .map_err(service_error)?;
+        endpoint
+            .endpoint()
+            .configure_agent_tickets(config.agent_tickets())
             .await
             .map_err(service_error)?;
         rtkd_core::consent::apply(&endpoint, &endpoint, config.consent()).await?;

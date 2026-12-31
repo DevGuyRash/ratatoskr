@@ -669,7 +669,19 @@ pub(super) async fn dispatch(
                 requests = sdk.join_requests(input.space).await.map_err(domain)?;
             }
             let items = requests.into_iter().map(join_request_view).collect();
-            crate::api::completed(operation, super::thread::page(items, &input)?)
+            let page = super::thread::page(items, &input)?;
+            let unread = sdk
+                .unread_join_requests(input.space)
+                .await
+                .map_err(domain)?;
+            crate::api::completed(
+                operation,
+                rtk_api::dto::JoinRequestPage {
+                    items: page.items,
+                    next_cursor: page.next_cursor,
+                    unread,
+                },
+            )
         }
         (OperationId::JoinGet, Request::JoinGet(input)) => {
             let request = endpoint

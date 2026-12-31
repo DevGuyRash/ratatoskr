@@ -31,6 +31,9 @@ pub enum SdkError {
         outcome: Outcome,
         reason: &'static str,
     },
+    /// This principal is on probation, which this needs the end of (§13.3).
+    #[error("{0}")]
+    OnProbation(crate::OwnProbation),
     /// A ballot or installation would omit or skip positions (§18.4).
     #[error(transparent)]
     SuccessionHistory(#[from] rtk_broker::succession::HistoryGap),
@@ -225,7 +228,7 @@ pub const DATED_AHEAD: &str = "the clock of the machine that asks is a little ah
 pub enum Withheld {
     /// The recovery is not in the journal yet, so the time to object has not begun.
     #[error(
-        "The recovery that brought this device is not announced yet. Until it is, and for 72 hours after that, no device of yours has a high-risk right: none can invite or admit anybody, declassify, share a secret or spend."
+        "The recovery that brought this device is not announced yet. Until it is, and until the time to object to it is over after that (72 hours unless your organization chose another), no device of yours has a high-risk right: none can invite or admit anybody, declassify, share a secret or spend."
     )]
     Unannounced,
     /// The time to object is over then.
@@ -327,6 +330,7 @@ impl HasOutcome for SdkError {
     fn outcome(&self) -> Outcome {
         match self {
             SdkError::CardsPending => Outcome::TargetUnavailable,
+            SdkError::OnProbation(_) => Outcome::PolicyDenied,
             SdkError::RecoveryStep { outcome, .. } => outcome.clone(),
             SdkError::OriginalUnknown(_) => Outcome::OutcomeUnknown { reason: None },
             SdkError::RetiredSigner { .. } => Outcome::DependencyMissing,
@@ -386,7 +390,7 @@ impl HasOutcome for SdkError {
                 Some("This space excludes devices running code served by the host. Join from a native client.".into()),
             Self::Kt(rtk_kt::KtError::NoQuorum | rtk_kt::KtError::Stale) =>
                 Some("Check the configured independent witnesses and refresh the key log. Retry with a fresh checkpoint signed by the required witnesses.".into()),
-            SdkError::OriginalUnknown(_) | SdkError::RecoveryStep { .. } | SdkError::AudienceChanged(..) | SdkError::CardsPending => Some(self.to_string()),
+            SdkError::OriginalUnknown(_) | SdkError::RecoveryStep { .. } | SdkError::AudienceChanged(..) | SdkError::CardsPending | SdkError::OnProbation(_) => Some(self.to_string()),
             SdkError::RetiredSigner { .. } => Some(self.to_string()),
             SdkError::SuccessionHistory(gap) => gap.explanation(),
             SdkError::ReplacementEnrolled(_) | SdkError::IncompatibleInstallation | SdkError::HandlingBegun | SdkError::EnrollmentUnresolved | SdkError::TemplateGrantRequired(_) => Some(self.to_string()),

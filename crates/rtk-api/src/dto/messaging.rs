@@ -97,6 +97,10 @@ pub struct MemberClassView {
     pub comparison: Option<VerificationView>,
     #[schemars(with = "Via<PrincipalId>")]
     pub principal: PrincipalId,
+    /// The member that added this agent (§4.2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Via<PrincipalId>>")]
+    pub agent_of: Option<PrincipalId>,
     #[schemars(with = "Via<DeviceId>")]
     pub device: DeviceId,
     /// Established by MLS membership for this endpoint alone, never for its delegates.

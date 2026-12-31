@@ -4032,6 +4032,8 @@ fn standalone(
     rotation: Signed<RecoveryKeyRotation>,
 ) -> Result<DeviceSet, IdentityError> {
     let credential = PrincipalCredential {
+        agent_of: None,
+        may_add_agents: false,
         principal_id: p.id,
         kind: PrincipalKind::Human,
         org: p.org,

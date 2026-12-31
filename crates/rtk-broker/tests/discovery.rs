@@ -374,6 +374,18 @@ async fn directory(env: Env) {
 }
 
 async fn card_limits(env: Env) {
+    // One answer is bounded, and a searcher reads on from its end.
+    let listed = rtk_broker::Directory::default();
+    for _ in 0..rtk_broker::DIRECTORY_BATCH + 3 {
+        let id = env.org.identity();
+        let card = principal_card(&id, 1, WakeTier::B, "reviewer");
+        listed.set(CardSubject::Principal(id.principal), Some(card));
+    }
+    let first = listed.search("review", 0);
+    let rest = listed.search("review", first.len());
+    assert_eq!((first.len(), rest.len()), (rtk_broker::DIRECTORY_BATCH, 3));
+    assert!(rest.iter().all(|card| !first.contains(card)));
+
     let other = Org::new(false);
     let broker = env
         .start(Start {
@@ -735,6 +747,24 @@ async fn principal_probation(env: Env) {
                 .await
         ),
         Outcome::PolicyInputStale
+    );
+    // The audit log says when it began and when it ended.
+    let scope = rtk_proto::Scope::Principal(linked_id.principal);
+    let mut chain = rtk_retention::audit::AuditLog::new(scope);
+    let mut said = Vec::new();
+    for record in broker.running.audit_records(scope).await.unwrap() {
+        said.push(chain.apply(&record, &broker.key).unwrap().kind);
+    }
+    use rtk_retention::audit::AuditKind;
+    said.retain(|kind| {
+        matches!(
+            kind,
+            AuditKind::ProbationStarted | AuditKind::ProbationEnded
+        )
+    });
+    assert_eq!(
+        said,
+        [AuditKind::ProbationStarted, AuditKind::ProbationEnded]
     );
     linked.close().await;
     issuer.close().await;

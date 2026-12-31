@@ -32373,7 +32373,11 @@
           "description": "Start a call in a space; production availability is governed by call.sframe.",
           "properties": {
             "hidden_speaking": {
-              "type": "boolean"
+              "description": "`true` hides from the forwarder who speaks: everybody sends without a pause and receives\nevery voice. `false` shows it and saves bandwidth, where an administrator chose that for the\nspace with `call.set_speaking_mode`. Left out, the space's own choice counts, and without one\nit is hidden.",
+              "type": [
+                "boolean",
+                "null"
+              ]
             },
             "space": {
               "$ref": "#/$defs/SpaceId"
@@ -32397,8 +32401,7 @@
           },
           "required": [
             "space",
-            "thread",
-            "hidden_speaking"
+            "thread"
           ],
           "type": "object"
         },
@@ -32430,7 +32433,11 @@
       "description": "Start a call in a space; production availability is governed by call.sframe.",
       "properties": {
         "hidden_speaking": {
-          "type": "boolean"
+          "description": "`true` hides from the forwarder who speaks: everybody sends without a pause and receives\nevery voice. `false` shows it and saves bandwidth, where an administrator chose that for the\nspace with `call.set_speaking_mode`. Left out, the space's own choice counts, and without one\nit is hidden.",
+          "type": [
+            "boolean",
+            "null"
+          ]
         },
         "space": {
           "$ref": "#/$defs/SpaceId"
@@ -32454,8 +32461,7 @@
       },
       "required": [
         "space",
-        "thread",
-        "hidden_speaking"
+        "thread"
       ],
       "type": "object"
     },
@@ -34721,12 +34727,53 @@
               "additionalProperties": false,
               "description": "At the org's identity authority: expel a principal it certified (§4.1, §4.7). Its sessions\nend, nothing it sends is taken any more, and its credential is not renewed. What it already\nreceived stays with it.",
               "properties": {
+                "keep_principal": {
+                  "description": "Expel these agents only. The principal stays, because its owner recovered it.",
+                  "type": "boolean"
+                },
                 "principal": {
                   "$ref": "#/$defs/PrincipalId"
                 },
                 "step": {
                   "const": "expel",
                   "type": "string"
+                },
+                "stolen_since": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/Timestamp"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "When the principal was stolen. The agents that came in through it since are expelled too."
+                },
+                "with_agents": {
+                  "description": "With all agents that came in through it, over all generations.",
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "step",
+                "principal"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "At the org's identity authority: end the probation of a member that came in through an\ninvitation link, or was added by one that did (§13.3).",
+              "properties": {
+                "principal": {
+                  "$ref": "#/$defs/PrincipalId"
+                },
+                "step": {
+                  "const": "end-probation",
+                  "type": "string"
+                },
+                "with_agents": {
+                  "description": "And that of all agents that came in through it, over all generations.",
+                  "type": "boolean"
                 }
               },
               "required": [
@@ -34806,6 +34853,10 @@
                     }
                   ],
                   "description": "How long the ticket can be redeemed: 24 hours unless given, at most seven days."
+                },
+                "may_add_agents": {
+                  "description": "For an agent: whether it may add agents of its own later (§4.2).",
+                  "type": "boolean"
                 },
                 "principal": {
                   "$ref": "#/$defs/TicketPrincipal",
@@ -35361,6 +35412,12 @@
               "type": "object"
             }
           ]
+        },
+        "Timestamp": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
         },
         "TransferId": {
           "description": "Caller-owned staging transfer, distinct from a message request's idempotency key.",

@@ -1088,7 +1088,12 @@ where
         return not_found();
     }
     let query = percent_decode(query);
-    let mut cards = shared.directory.search(&query);
+    let from = match query_value(request.uri(), "from").map(str::parse) {
+        None => 0,
+        Some(Ok(from)) => from,
+        Some(Err(_)) => return not_found(),
+    };
+    let mut cards = shared.directory.search(&query, from);
     if let Some(policy) = &shared.metadata {
         policy.rank(&mut cards).await;
     }
@@ -1442,7 +1447,7 @@ where
     };
     let answered = crate::identity::appeal(shared, appeal).await;
     if let (Some(principal), Ok(_)) = (changed, &answered) {
-        crate::identity::followed(shared, principal).await;
+        crate::identity::followed(shared, None, principal).await;
     }
     match answered {
         Ok(entries) => match rtk_codec::to_vec(&entries) {
@@ -1752,7 +1757,7 @@ where
     let Some(principal) = reply.unread else {
         return Ok(reply);
     };
-    crate::identity::follow(shared, principal).await?;
+    crate::identity::follow(shared, None, principal).await?;
     let reply = service.exchange(ip, step).await?;
     match reply.unread {
         None => Ok(reply),

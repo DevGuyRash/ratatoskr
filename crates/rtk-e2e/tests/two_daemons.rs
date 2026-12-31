@@ -322,7 +322,7 @@ async fn a_person_admitted_during_a_call_finds_it_and_is_heard_in_it() {
     let start = CallStartRequest {
         space: pair.space,
         thread: threads.items[0].thread,
-        hidden_speaking: true,
+        hidden_speaking: Some(true),
         wake: Default::default(),
         wake_targets: vec![],
     };
@@ -464,7 +464,7 @@ async fn a_call_is_forwarded_by_somebody_who_is_not_in_it() {
     let start = CallStartRequest {
         space: pair.space,
         thread: threads.items[0].thread,
-        hidden_speaking: false,
+        hidden_speaking: Some(false),
         wake: Default::default(),
         wake_targets: vec![],
     };

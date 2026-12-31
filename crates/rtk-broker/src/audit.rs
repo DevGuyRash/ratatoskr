@@ -632,6 +632,29 @@ where
                     }
                     continue;
                 }
+                if let Ok(record) =
+                    crate::wire::decode::<crate::wire::PrincipalStatusSubmit>(entry.body())
+                {
+                    let status = record.status.statement;
+                    events.push(SourceEvent {
+                        source: rtk_proto::tagged_digest(
+                            "ratatoskr.audit.probation",
+                            &(status.principal, status.org, status.version),
+                        )?,
+                        event: AuditEvent {
+                            kind: if status.probationary {
+                                K::ProbationStarted
+                            } else {
+                                K::ProbationEnded
+                            },
+                            subject: S::Principal(status.principal),
+                            actor: None,
+                            at: status.issued_at,
+                        },
+                        generation: entry.generation(),
+                    });
+                    continue;
+                }
                 let Some(mut said) = crate::journal::recorded_event(entry.body())? else {
                     continue;
                 };

@@ -410,7 +410,11 @@ impl rtk_broker::DeviceCodeService for DeviceCodeService {
                 entries: page.entries,
             };
             match self.ask(&step).await {
-                Ok(AuthorityResponse::Followed { through, news }) => {
+                Ok(AuthorityResponse::Followed {
+                    through,
+                    status,
+                    news,
+                }) => {
                     let news = news.map(|news| rtk_broker::News {
                         authority: news.authority,
                         entry: news.entry,
@@ -418,7 +422,11 @@ impl rtk_broker::DeviceCodeService for DeviceCodeService {
                         declarations: news.declarations,
                         expelled: news.expelled,
                     });
-                    Ok(Some(rtk_broker::Followed { through, news }))
+                    Ok(Some(rtk_broker::Followed {
+                        through,
+                        news,
+                        status: status.map(|status| *status),
+                    }))
                 }
                 Err(BrokerError::Refused(Outcome::NotAdmitted | Outcome::NotFound)) => Ok(None),
                 Err(error) => Err(error),

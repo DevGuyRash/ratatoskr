@@ -1129,6 +1129,9 @@ impl BrokerClient {
                 }
                 asked.taken = true;
                 let judged_at = asked.at;
+                if let Some(status) = asked.status.clone() {
+                    crate::probation::began(ctx, status, true)?;
+                }
                 ctx.tx.put(WAITING, link.as_bytes(), &held)?;
                 if !taken {
                     ctx.tx.delete(PROBLEM, link.as_bytes())?;

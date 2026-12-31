@@ -4,14 +4,26 @@ use crate::endpoint::Ctx;
 use crate::{Endpoint, OutboxId, Result, SdkError};
 use rtk_crypto::{HpkeEnvelope, KeyClass, StatementClass, X25519Public, X25519Secret};
 use rtk_proto::{ControlPayload, Payload, Signed, Statement};
-use rtk_types::{DeviceId, Generation, Outcome, PrincipalId, SpaceId, Timestamp};
+use rtk_types::{DeviceId, DurationMs, Generation, Outcome, PrincipalId, SpaceId, Timestamp};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use zeroize::Zeroizing;
 const RECEIVER: &str = "admission-receiver";
 const KEY: &str = "admission-shared-key";
 pub(crate) const RECEIVER_CONTROL: &str = "rtk-sdk.admission-receiver";
 pub(crate) const KEY_CONTROL: &str = "rtk-sdk.admission-key";
+/// The public key that a holder's device was removed under. The broker takes no request sealed to it
+/// from then on, whether or not that device ever got the key.
+const LEFT: &str = "admission-key-left";
+/// When this device's receiving key was sequenced.
+const ASKED: &str = "admission-receiver-asked";
+/// How long a holder without the key waits for one that has it before it makes a new one: whoever
+/// has it is not to be reached then.
+const UNANSWERED: DurationMs = DurationMs::from_hours(1);
+/// The requests that wait, for a holder that could not read them when they came.
+pub(crate) const REQUESTS_CONTROL: &str = "rtk-sdk.admission-requests";
+/// The most requests one such control carries: each has a note of up to 4 KiB and a card.
+const HANDED_ON: usize = 8;
 /// The admission-key control this endpoint queued last for a space and has yet to see sequenced.
 const MAINTENANCE: &str = "admission-key-maintenance";
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,6 +50,17 @@ struct Distribution {
     holders: [u8; 32],
     issuer: DeviceId,
     shares: BTreeMap<DeviceId, HpkeEnvelope>,
+    /// The receiving keys it was sealed to, for a holder that came after they were published and
+    /// has to make the next one.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    receivers: BTreeMap<DeviceId, Signed<AdmissionReceiver>>,
+}
+/// Requests to join, sealed again to the key they follow.
+#[derive(Serialize, Deserialize)]
+struct Handover {
+    requests: Vec<crate::join::SealedJoinRequest>,
+    /// Whether that is all that waits, as far as whoever made the key knows.
+    complete: bool,
 }
 impl Statement for Distribution {
     fn statement_class(&self) -> StatementClass {
@@ -96,6 +119,180 @@ fn holder_digest(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<[u8; 32]> {
         &holders(ctx, space)?,
     )?)
 }
+/// Whether nobody but a current holder has the key of `distribution`.
+fn only_holders(ctx: &mut Ctx<'_>, space: SpaceId, distribution: &Distribution) -> Result<bool> {
+    let holders = holders(ctx, space)?;
+    Ok(distribution
+        .shares
+        .keys()
+        .all(|device| holders.contains_key(device)))
+}
+/// `principal`'s device was removed from the space. Asks what the broker asks, so that both take the
+/// key for withdrawn, or neither.
+pub(crate) fn left(
+    ctx: &mut Ctx<'_>,
+    record: &crate::space::SpaceRecord,
+    principal: PrincipalId,
+) -> Result<()> {
+    let space = record.space;
+    let Some(shared) = ctx.tx.get::<Signed<Distribution>>(KEY, space.as_bytes())? else {
+        return Ok(());
+    };
+    let broker = ctx
+        .tx
+        .get::<rtk_broker::SpacePolicy>(crate::join::BROKER_POLICY, space.as_bytes())?;
+    let held = broker.is_some_and(|policy| {
+        let rights = policy.rights_of(principal);
+        ["admit", "invite"]
+            .iter()
+            .any(|right| rtk_broker::policy::holds(&rights, right))
+    });
+    if held || holds(ctx, record, principal) {
+        ctx.tx
+            .put(LEFT, space.as_bytes(), &shared.statement.public.public)?;
+    }
+    Ok(())
+}
+/// The devices a new key goes to: the holders whose receiving key this device knows. The others
+/// get theirs once they were online. `None` where that would leave out a holder that has the key,
+/// or may have it because it was here before this device, and that can still be waited for.
+fn recipients(
+    ctx: &mut Ctx<'_>,
+    record: &crate::space::SpaceRecord,
+) -> Result<Option<BTreeSet<DeviceId>>> {
+    let space = record.space;
+    let mut waiting: BTreeSet<_> = holders(ctx, space)?.into_keys().collect();
+    let mut known = BTreeSet::new();
+    for device in &waiting {
+        if ctx.tx.exists(RECEIVER, &receiver_key(space, *device))? {
+            known.insert(*device);
+        }
+    }
+    waiting.retain(|device| !known.contains(device));
+    let shared: Option<Signed<Distribution>> = ctx.tx.get(KEY, space.as_bytes())?;
+    let complete = match shared {
+        Some(old) => waiting
+            .iter()
+            .all(|device| !old.statement.shares.contains_key(device)),
+        // Its creator was there before anybody published a receiving key.
+        None => waiting.is_empty() || record.policy.creator == ctx.principal()?,
+    };
+    let unanswered = ctx
+        .tx
+        .get::<Timestamp>(ASKED, space.as_bytes())?
+        .is_some_and(|asked| ctx.now.saturating_since(asked) >= UNANSWERED);
+    Ok(((complete || unanswered) && !known.is_empty()).then_some(known))
+}
+/// The devices that have the key this device last heard of, and whether it is one of them.
+pub(crate) fn readers(ctx: &Ctx<'_>, space: SpaceId) -> Result<(BTreeSet<DeviceId>, bool)> {
+    let shared: Option<Signed<Distribution>> = ctx.tx.get(KEY, space.as_bytes())?;
+    let have: BTreeSet<_> = shared
+        .map(|shared| shared.statement.shares.into_keys().collect())
+        .unwrap_or_default();
+    let mine = have.contains(&ctx.inner.device);
+    Ok((have, mine))
+}
+/// Queue the undecided requests this device can read for `to`, which could not read them when they
+/// came and have the key `public` now (§13.9). With `all`, `to` also learns whether nothing else
+/// waits.
+fn hand_on(
+    ctx: &mut Ctx<'_>,
+    record: &crate::space::SpaceRecord,
+    public: &AdmissionPublicKey,
+    to: &BTreeSet<DeviceId>,
+    all: bool,
+) -> Result<()> {
+    let to: BTreeSet<PrincipalId> = holders(ctx, record.space)?
+        .into_iter()
+        .filter(|(device, _)| to.contains(device))
+        .map(|(_, principal)| principal)
+        .collect();
+    let mut complete = all && !crate::join::unread_in(ctx, record.space)?;
+    let mut requests = Vec::new();
+    for asked in crate::join::undecided(ctx, record.space)? {
+        let Some(signed) = asked.signed else {
+            complete = false;
+            continue;
+        };
+        let aad = rtk_codec::to_vec(&(public.clone(), asked.requester, asked.device))?;
+        let envelope = rtk_crypto::hpke_seal(
+            &public.public,
+            b"ratatoskr.join-request",
+            &aad,
+            &rtk_codec::to_vec(&signed)?,
+        )?;
+        requests.push(crate::join::SealedJoinRequest {
+            request: asked.request,
+            sealed: EncryptedJoinRequest {
+                key: public.clone(),
+                requester: asked.requester,
+                device: asked.device,
+                envelope,
+            },
+            intent: asked.intent,
+        });
+    }
+    if to.is_empty() || (requests.is_empty() && !complete) {
+        return Ok(());
+    }
+    // The first one says whether that is all, also where nothing waits.
+    loop {
+        let rest = requests.split_off(requests.len().min(HANDED_ON));
+        let mut compose = crate::Compose::new(
+            record.space,
+            record.main_thread,
+            Payload::Control(ControlPayload::Domain {
+                name: REQUESTS_CONTROL.into(),
+                body: rtk_codec::to_vec(&Handover { requests, complete })?,
+            }),
+        );
+        compose.audience = rtk_proto::Audience::Principals(to.clone());
+        crate::outbox::queue(ctx, compose)?;
+        if rest.is_empty() {
+            return Ok(());
+        }
+        requests = rest;
+        complete = false;
+    }
+}
+/// Take the requests a holder hands on with a new key. Everybody else in the space leaves them.
+pub(crate) fn receive_requests(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    sender: PrincipalId,
+    bytes: &[u8],
+) -> Result<()> {
+    let record = crate::space::load(ctx.tx, space)?;
+    let handover: Handover = rtk_codec::from_slice(bytes)?;
+    if handover.requests.len() > HANDED_ON {
+        return Err(Outcome::Malformed.into());
+    }
+    if !holds(ctx, &record, sender) {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    if !holds(ctx, &record, ctx.principal()?) || !readers(ctx, space)?.1 {
+        return Ok(());
+    }
+    if handover.complete {
+        crate::join::forget_unread(ctx, space, None)?;
+    }
+    for asked in handover.requests {
+        if asked.sealed.key.space != space || asked.sealed.device == ctx.inner.device {
+            continue;
+        }
+        let stored = crate::join::open_and_store_join_request(ctx, asked);
+        if let Err(outcome) = crate::receive::verdict(stored)? {
+            rtk_env::log::note!(
+                Refused,
+                rtk_env::log::Step::Admission,
+                "a join request that was handed on does not count here",
+                space,
+                outcome
+            );
+        }
+    }
+    Ok(())
+}
 pub(crate) fn apply(
     ctx: &mut Ctx<'_>,
     space: SpaceId,
@@ -128,6 +325,9 @@ pub(crate) fn apply(
                 return Err(Outcome::PolicyDenied.into());
             }
         }
+        if r.device == ctx.inner.device && !ctx.tx.exists(ASKED, space.as_bytes())? {
+            ctx.tx.put(ASKED, space.as_bytes(), &ctx.now)?;
+        }
         return ctx.tx.put(RECEIVER, &key, &receiver);
     }
     let distribution: Signed<Distribution> = rtk_codec::from_slice(bytes)?;
@@ -136,8 +336,8 @@ pub(crate) fn apply(
     if d.public.space != space
         || d.holders != holder_digest(ctx, space)?
         || d.shares.len() > 64
-        || d.shares.keys().copied().collect::<Vec<_>>()
-            != holders(ctx, space)?.keys().copied().collect::<Vec<_>>()
+        || !d.shares.contains_key(&d.issuer)
+        || !only_holders(ctx, space, d)?
     {
         return Err(Outcome::PolicyInputStale.into());
     }
@@ -157,6 +357,21 @@ pub(crate) fn apply(
         old.statement.public.generation >= d.public.generation && old != &distribution
     }) {
         return Err(Outcome::PolicyInputStale.into());
+    }
+    let owners = holders(ctx, space)?;
+    for (device, receiver) in &d.receivers {
+        let key = receiver_key(space, *device);
+        let named = &receiver.statement;
+        if owners.get(device) != Some(&named.principal)
+            || (named.space, named.device) != (space, *device)
+            || ctx.tx.exists(RECEIVER, &key)?
+        {
+            continue;
+        }
+        let checked = crate::facts::sent(ctx, named.principal, *device, receiver).map(drop);
+        if crate::receive::verdict(checked)?.is_ok() {
+            ctx.tx.put(RECEIVER, &key, receiver)?;
+        }
     }
     let mut secret = None;
     if let Some(envelope) = d.shares.get(&ctx.inner.device) {
@@ -193,7 +408,19 @@ pub(crate) fn apply(
         space.as_bytes(),
         &distribution,
         secret.as_deref().map(|s| s.as_slice()),
-    )
+    )?;
+    // Somebody without the last key made this one, and cannot hand on what came under that. One of
+    // those who had it does.
+    let before = old.map(|old| old.statement.shares).unwrap_or_default();
+    let first = before.keys().find(|device| d.shares.contains_key(device));
+    if !before.contains_key(&d.issuer) && first == Some(&ctx.inner.device) {
+        let mut to: BTreeSet<_> = d.shares.keys().copied().collect();
+        to.retain(|device| !before.contains_key(device));
+        let handed = hand_on(ctx, &record, &d.public, &to, false);
+        // The key counts all the same.
+        crate::receive::verdict(handed)?.ok();
+    }
+    Ok(())
 }
 fn current(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<AdmissionPublicKey> {
     if let Some(key) = current_key(ctx, space)? {
@@ -240,14 +467,14 @@ fn publish_receiver(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<OutboxId> {
     )
 }
 
-/// Queue a new admission key shared with exactly the current holders' devices.
+/// Queue a new admission key shared with the current holders' devices ([`recipients`]).
 fn rotate(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<OutboxId> {
     crate::facts::require_fresh_in(ctx, space)?;
     let record = crate::space::load(ctx.tx, space)?;
     if !holds(ctx, &record, ctx.principal()?) {
         return Err(Outcome::PolicyDenied.into());
     }
-    let owners = holders(ctx, space)?;
+    let owners = recipients(ctx, &record)?.ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
     if owners.len() > 64 {
         return Err(Outcome::Overloaded.into());
     }
@@ -263,11 +490,15 @@ fn rotate(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<OutboxId> {
         )
         .map_err(|_| crate::store::corrupt("admission key"))?;
     }
-    let generation = Generation(
-        old.map_or(0, |d| d.statement.public.generation.0)
+    let had = readers(ctx, space)?;
+    let generation = Generation(match &old {
+        Some(old) => (old.statement.public.generation.0)
             .checked_add(1)
             .ok_or(SdkError::Outcome(Outcome::Malformed))?,
-    );
+        None if record.policy.creator == ctx.principal()? => 1,
+        // There may have been keys before this device came, each made at a lower position.
+        None => record.cursor.0.saturating_add(1),
+    });
     let seed = Zeroizing::new(ctx.random());
     let key = crate::keys::agreement_from_seed(&seed);
     let public = AdmissionPublicKey {
@@ -277,7 +508,8 @@ fn rotate(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<OutboxId> {
     };
     let aad = rtk_codec::to_vec(&public)?;
     let mut shares = BTreeMap::new();
-    for device in owners.keys() {
+    let mut receivers = BTreeMap::new();
+    for device in &owners {
         let receiver: Signed<AdmissionReceiver> = ctx
             .tx
             .get(RECEIVER, &receiver_key(space, *device))?
@@ -299,6 +531,7 @@ fn rotate(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<OutboxId> {
                 seed.as_slice(),
             )?,
         );
+        receivers.insert(*device, receiver);
     }
     let signed = Signed::sign(
         Distribution {
@@ -306,10 +539,11 @@ fn rotate(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<OutboxId> {
             holders: holder_digest(ctx, space)?,
             issuer: ctx.inner.device,
             shares,
+            receivers,
         },
         ctx.inner.keys().signing(),
     )?;
-    crate::outbox::queue(
+    let id = crate::outbox::queue(
         ctx,
         crate::Compose::new(
             space,
@@ -319,11 +553,22 @@ fn rotate(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<OutboxId> {
                 body: rtk_codec::to_vec(&signed)?,
             }),
         ),
-    )
+    )?;
+    // Whoever had no key could not read what came under the last one. Where this device had none
+    // itself, its requests are older, and nobody else may have them.
+    let (before, mine) = had;
+    let mut to = owners;
+    to.remove(&ctx.inner.device);
+    if mine {
+        to.retain(|device| !before.contains(device));
+    }
+    hand_on(ctx, &record, &signed.statement.public, &to, mine)?;
+    Ok(id)
 }
 
-/// The current public admission key, without clearing anything: `None` while no distribution
-/// matches the space's current holders (§13.9: the service then fails closed).
+/// The current public admission key, without clearing anything: `None` once a holder left or lost
+/// the right (§13.9: the service then fails closed). A new holder that has yet to get
+/// it closes nothing: it may be away for weeks.
 pub(crate) fn current_key(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Option<AdmissionPublicKey>> {
     let Some(value) = ctx.tx.get::<Signed<Distribution>>(KEY, space.as_bytes())? else {
         return Ok(None);
@@ -338,7 +583,10 @@ pub(crate) fn current_key(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Option<Ad
             .map_err(|_| crate::store::corrupt("admission key signer"))?,
         )
         .map_err(|_| crate::store::corrupt("admission key"))?;
-    Ok((value.statement.holders == holder_digest(ctx, space)?).then_some(value.statement.public))
+    let left = ctx.tx.get::<X25519Public>(LEFT, space.as_bytes())?;
+    let stands =
+        left != Some(value.statement.public.public) && only_holders(ctx, space, &value.statement)?;
+    Ok(stands.then_some(value.statement.public))
 }
 
 /// The next admission-key step for one space (§13.9).
@@ -352,7 +600,7 @@ pub(crate) enum Step {
     Applied(OutboxId),
     /// Publish this device's receiving key.
     Receiver,
-    /// Share a new key with exactly the current holders' devices.
+    /// Share a new key with the current holders' devices.
     Rotate,
     /// Bring the broker's card in line with the current key (or withdraw it while none is).
     Card,
@@ -396,11 +644,12 @@ fn step(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Step> {
     {
         return Ok(Step::Applied(id));
     }
-    if let Some(key) = current_key(ctx, space)? {
+    let current = current_key(ctx, space)?;
+    if let Some(key) = &current {
         if let Some(broker) = &published
             && (broker.visibility != visibility
                 || match &broker.card {
-                    Some(card) => !crate::join::card_current(ctx, card, &record, &key)?,
+                    Some(card) => !crate::join::card_current(ctx, card, &record, key)?,
                     None => true,
                 })
         {
@@ -412,29 +661,36 @@ fn step(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Step> {
         // Withdraw the old key even if this publisher lost the last admission right. One that
         // joined after the key was shared has not read it, and cannot tell that it is old.
         return Ok(Step::Card);
-    } else if holder {
-        if !ctx
-            .tx
-            .exists(RECEIVER, &receiver_key(space, ctx.inner.device))?
-        {
-            return Ok(Step::Receiver);
-        }
-        for device in holders(ctx, space)?.keys() {
-            if !ctx.tx.exists(RECEIVER, &receiver_key(space, *device))? {
-                return Ok(Step::Idle);
-            }
-        }
-        return Ok(Step::Rotate);
     }
-    Ok(nothing)
+    if !holder {
+        return Ok(nothing);
+    }
+    if !ctx
+        .tx
+        .exists(RECEIVER, &receiver_key(space, ctx.inner.device))?
+    {
+        return Ok(Step::Receiver);
+    }
+    let have: Option<BTreeSet<_>> = match current {
+        Some(_) => ctx
+            .tx
+            .get::<Signed<Distribution>>(KEY, space.as_bytes())?
+            .map(|shared| shared.statement.shares.into_keys().collect()),
+        None => None,
+    };
+    Ok(match recipients(ctx, &record)? {
+        Some(next) if have.as_ref() != Some(&next) => Step::Rotate,
+        None if have.is_none() => Step::Idle,
+        _ => nothing,
+    })
 }
 
 impl Endpoint {
     /// Keep every space's admission key in step with the `admit`/`invite` holders (§13.9): this
     /// device publishes its receiving key when it becomes a holder of a Listed or Unlisted space,
-    /// a holder shares a new key with exactly the current holders whenever that set changes (a
-    /// removed holder gets nothing new), and a holder of `list` withdraws the card while no key
-    /// is shared and republishes it with the new key once every current holder has it. One space's
+    /// a holder shares a new key whenever one leaves (who gets nothing new) or another can get it,
+    /// and a holder of `list` withdraws the card while somebody has its key who is no holder, and
+    /// republishes it with the new one. One space's
     /// fault never stops the others; the first fault is returned after the pass.
     pub async fn maintain_admission_keys(&self, client: &crate::BrokerClient) -> Result<()> {
         let mut failure = None;
@@ -488,8 +744,8 @@ impl Endpoint {
         self.run_changed(move |ctx| publish_receiver(ctx, space))
             .await
     }
-    /// Rotation is sequenced. Any holder-set change makes the old public key unavailable
-    /// immediately; until current holders publish receiving keys the service fails closed.
+    /// Rotation is sequenced. The key of a holder that left is unavailable at once, and the service
+    /// fails closed until the next one is shared.
     pub async fn rotate_admission_key(&self, space: SpaceId) -> Result<OutboxId> {
         self.run_changed(move |ctx| rotate(ctx, space)).await
     }
@@ -524,6 +780,7 @@ impl Endpoint {
     ) -> Result<JoinRequestData> {
         self.run_changed(move |ctx| {
             Ok(open_join_request_ctx(ctx, request)
+                .map(|signed| signed.statement)
                 .map_err(|_| SdkError::Outcome(Outcome::NotAdmitted)))
         })
         .await?
@@ -536,7 +793,7 @@ impl Endpoint {
 pub(crate) fn open_join_request_ctx(
     ctx: &mut Ctx<'_>,
     request: EncryptedJoinRequest,
-) -> Result<JoinRequestData> {
+) -> Result<Signed<JoinRequestData>> {
     crate::facts::require_fresh_in(ctx, request.key.space)?;
     let record = crate::space::load(ctx.tx, request.key.space)?;
     if !holds(ctx, &record, ctx.principal()?) {
@@ -577,7 +834,7 @@ pub(crate) fn open_join_request_ctx(
         request.requester,
         request.device,
     )?)?;
-    let data = value.statement;
+    let data = &value.statement;
     if let Some(declared) = &data.egress {
         let named = &declared.statement;
         if (named.member, named.device, named.space) != (data.requester, data.device, data.space)
@@ -602,7 +859,7 @@ pub(crate) fn open_join_request_ctx(
     {
         return Err(Outcome::NotAdmitted.into());
     }
-    Ok(data)
+    Ok(value)
 }
 
 /// The local window sets both the requested lifetime and the longest one we accept.

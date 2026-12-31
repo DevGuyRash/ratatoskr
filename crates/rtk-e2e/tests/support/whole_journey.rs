@@ -1365,7 +1365,7 @@ async fn an_extension_swap_preserves_a_live_two_way_call() {
             .call::<ops::CallStart>(&CallStartRequest {
                 space,
                 thread,
-                hidden_speaking: true,
+                hidden_speaking: Some(true),
                 wake: Default::default(),
                 wake_targets: vec![],
             })

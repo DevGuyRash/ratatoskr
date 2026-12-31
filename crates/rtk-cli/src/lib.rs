@@ -184,7 +184,7 @@ pub enum SurfaceError {
     #[error("this installation has no agent of that name: add one with `rtk up --agent NAME`")]
     NoAgent,
     #[error(
-        "this installation belongs to an organization somebody else runs, so it cannot add agents by itself: ask its operator for an invitation (`rtk enroll --issue-ticket`), then run `rtk up --agent NAME --ticket @INVITATION`"
+        "the organization, which somebody else runs, did not let this installation add an agent: repeat the command, or ask its operator for an invitation (`rtk enroll --issue-ticket`), then run `rtk up --agent NAME --ticket @INVITATION`"
     )]
     NotFounder,
     /// The daemon's words about directories that keep an agent from being reached or added.

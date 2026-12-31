@@ -1100,7 +1100,7 @@ impl Endpoint {
         &self,
         input: dto::ApprovalDecisionRequest,
     ) -> Result<crate::OutboxId> {
-        let (ask, controllers) = self
+        let ask = self
             .run_changed(move |ctx| {
                 let (message, ask) = crate::bridge_approval::read_question(ctx, input.message)?;
                 if ctx.inner.registry.resolve(&ask.op).ceremony_required
@@ -1113,20 +1113,16 @@ impl Endpoint {
                 {
                     return Err(Outcome::PolicyDenied.into());
                 }
-                let controllers = crate::approval::controller_required(ctx, &ask)?;
-                Ok((ask, controllers))
+                Ok(ask)
             })
             .await?;
         let decision = match input.decision {
             dto::ApprovalDecisionView::Approve => rtk_proto::ApprovalDecision::Approve,
             dto::ApprovalDecisionView::Reject => rtk_proto::ApprovalDecision::Reject,
         };
-        let mut until = self
+        let until = self
             .now()
             .saturating_add(rtk_types::DurationMs::from_mins(10));
-        if controllers && decision == rtk_proto::ApprovalDecision::Approve {
-            until = until.saturating_add(rtk_types::defaults::CONTROLLER_OBJECTION_WINDOW);
-        }
         self.approve(ask, decision, until).await
     }
 }

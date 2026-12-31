@@ -975,7 +975,24 @@ async fn partner_consent_uses_its_own_log_and_cannot_name_the_certifier() {
 async fn share(across: bool) {
     let env = Env::new();
     let now = env.now();
-    let custodian = env.open().await;
+    // Half of what `consent-freshness` allows where the deployment states nothing (§3.9).
+    let mut config = env.config();
+    config
+        .bounds
+        .set(
+            rtk_types::Param::ConsentFreshness,
+            rtk_types::defaults::Value::Duration(DurationMs::from_mins(30)),
+        )
+        .unwrap();
+    // A third of what `kt-max-staleness` allows.
+    config
+        .bounds
+        .set(
+            rtk_types::Param::KtMaxStaleness,
+            rtk_types::defaults::Value::Duration(DurationMs::from_mins(20)),
+        )
+        .unwrap();
+    let custodian = Custodian::open(config).await.unwrap();
     let creator = Creator::new(1);
     let other = principal(66);
     let phone = Device::new(3, None);
@@ -1052,8 +1069,8 @@ async fn share(across: bool) {
         IngestAnswer::PendingActivation { .. }
     ));
     let signed = creator.confirm_with_grants(&phone.key, &policy, &[], now);
-    let activate = async |acceptance| {
-        let mut recipient = (if across { &partner } else { &org }).names(other, &desk, &[], now);
+    let activate_at = async |acceptance, logged| {
+        let mut recipient = (if across { &partner } else { &org }).names(other, &desk, &[], logged);
         recipient.acceptance = acceptance;
         custodian
             .activate_named(
@@ -1063,14 +1080,28 @@ async fn share(across: bool) {
                 &phone.key.verifying_key(),
                 &[],
                 &[
-                    org.names(creator.principal, &phone, &[&controller], now),
+                    org.names(creator.principal, &phone, &[&controller], logged),
                     recipient,
                 ],
             )
             .await
     };
+    let activate = async |acceptance| activate_at(acceptance, now).await;
+    // The log's word was signed 25 minutes ago.
+    let logged = now.checked_sub(DurationMs::from_mins(25)).unwrap();
+    let accepted = Signed::sign(consent.clone(), &desk.key).unwrap();
+    assert_eq!(
+        activate_at(Some(accepted), logged).await,
+        IngestAnswer::Refused(Outcome::PolicyInputStale)
+    );
     assert_eq!(
         activate(None).await,
+        IngestAnswer::Refused(Outcome::PolicyInputStale)
+    );
+    let mut old = consent.clone();
+    old.at = now.checked_sub(DurationMs::from_mins(40)).unwrap();
+    assert_eq!(
+        activate(Some(Signed::sign(old, &desk.key).unwrap())).await,
         IngestAnswer::Refused(Outcome::PolicyInputStale)
     );
     let mut wrong_key = consent.clone();

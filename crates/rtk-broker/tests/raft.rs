@@ -215,6 +215,39 @@ async fn enrollment(env: Env) {
     let (reply, ()) = tokio::join!(post, authority);
     assert_eq!(reply.status, 200);
     assert_eq!(&reply.body[..], b"decision");
+
+    // What one node lists and unlists, every other shows and hides (§13.1, §13.9).
+    let card = principal_card(&owner, 1, rtk_types::WakeTier::B, "reviewer");
+    client
+        .call(&rtk_broker::wire::CardPublish { card })
+        .await
+        .open::<rtk_broker::wire::CardAck>()
+        .unwrap();
+    let shown = async |expected: usize| {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        loop {
+            let found = device
+                .request("GET", "/v1/directory?q=reviewer", Vec::new(), &[])
+                .await;
+            let found: Vec<rtk_proto::Signed<rtk_proto::Card>> =
+                rtk_codec::from_slice(&found.body).unwrap();
+            if found.len() == expected {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the other node never showed {expected} cards"
+            );
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    };
+    shown(1).await;
+    client
+        .call(&rtk_broker::wire::CardUnlist { version: 1 })
+        .await
+        .open::<rtk_broker::wire::CardAck>()
+        .unwrap();
+    shown(0).await;
     client.close().await;
     for broker in brokers {
         broker.stop().await;

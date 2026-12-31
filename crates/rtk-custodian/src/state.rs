@@ -36,6 +36,10 @@ pub(crate) struct Meta {
     /// Every sequenced count command since is salted with it: a winner proved before the
     /// restoration may already have been used, and authorizes nothing more.
     pub count_epoch: u64,
+    /// When the endpoint this custodian serves last found itself restored (§4.6 step 2), by that
+    /// endpoint's word. The slices held then were discarded, and later ones count again.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub endpoint_restored_at: Option<Timestamp>,
     /// Next use-ledger sequence number.
     pub ledger_seq: u64,
     /// Size and root of the newest log head a named key was accepted at ([`crate::KeyEvidence`]).
@@ -66,6 +70,8 @@ impl<'de> Deserialize<'de> for Meta {
             restored_at: Option<Timestamp>,
             #[serde(default)]
             count_epoch: u64,
+            #[serde(default)]
+            endpoint_restored_at: compat::Newer<Option<Timestamp>>,
             ledger_seq: u64,
             #[serde(default)]
             partner_heads: compat::Newer<PartnerHeads>,
@@ -84,6 +90,7 @@ impl<'de> Deserialize<'de> for Meta {
             certifier: fields.certifier.0,
             restored_at: fields.restored_at,
             count_epoch: fields.count_epoch,
+            endpoint_restored_at: fields.endpoint_restored_at.0,
             ledger_seq: fields.ledger_seq,
             log_head: fields.log_head.0,
             partner_heads: fields.partner_heads.0,
@@ -690,6 +697,7 @@ impl State {
                 custodian,
                 restored_at: None,
                 count_epoch: 0,
+                endpoint_restored_at: None,
                 ledger_seq: 0,
                 log_head: None,
                 partner_heads: Default::default(),

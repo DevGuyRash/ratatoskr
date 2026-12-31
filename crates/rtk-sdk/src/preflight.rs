@@ -580,7 +580,7 @@ fn evaluate_in(
         if session.is_some() && session != ctx.inner.live_key().map(|key| key.verifying_key()) {
             return Err(Outcome::PolicyDenied.into());
         }
-        Some(rtk_policy::verify_capability(
+        Some(rtk_policy::verify_capability_within(
             &ctx.inner.registry,
             &token,
             crate::capability::issuer(ctx, &record, &token)?.root,
@@ -595,6 +595,7 @@ fn evaluate_in(
                 .revocation
                 .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?
                 .1,
+            ctx.bounds()?.revocation_feed_freshness(),
         )?)
     } else {
         None

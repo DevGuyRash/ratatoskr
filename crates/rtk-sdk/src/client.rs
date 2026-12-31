@@ -1897,6 +1897,7 @@ async fn handshake<T: FrameTransport>(
         return Err(SdkError::Outcome(Outcome::SignatureInvalid));
     }
     proof_at.finish(None);
+    endpoint.note_probation(ready.probationary).await?;
     Ok(Ok(Session {
         transport,
         key: Arc::new(key),

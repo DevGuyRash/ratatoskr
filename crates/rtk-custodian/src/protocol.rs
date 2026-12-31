@@ -778,6 +778,9 @@ pub enum GateCall {
         space: rtk_types::SpaceId,
         moves: Vec<crate::follow::Moved>,
     },
+    /// The endpoint was restored from an earlier state, found at this time (§4.6 step 2): the
+    /// slices held until now are discarded.
+    EndpointRestored { at: Timestamp },
     /// Refresh a carried gift without granting access to its source journal.
     Standing(Box<Signed<rtk_proto::SecretProof>>),
     ApplyFeed {
@@ -991,6 +994,7 @@ impl GateCall {
                 | Self::RefreshFeed { .. }
                 | Self::ApplyFeed { .. }
                 | Self::Follow { .. }
+                | Self::EndpointRestored { .. }
                 | Self::FollowKeys(_)
                 | Self::Inventory { .. }
                 | Self::Explain { .. }

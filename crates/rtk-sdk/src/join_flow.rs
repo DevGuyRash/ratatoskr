@@ -298,6 +298,8 @@ pub(crate) fn apply_decision(
         return Err(Outcome::PolicyDenied.into());
     }
     if crate::join::find(ctx, Some(space), notice.request)?.is_none() {
+        // Without the request itself, its end is all that matters here.
+        crate::join::forget_unread(ctx, space, Some(notice.request))?;
         return Ok(());
     }
     ctx.tx.put(
@@ -352,6 +354,7 @@ pub(crate) fn running(ctx: &Ctx<'_>, request: RequestId) -> Result<bool> {
 /// `device` came into `space`, by whatever way and whoever let it in: what it still asks for
 /// there needs no decision any more.
 pub(crate) fn came_in(ctx: &Ctx<'_>, space: SpaceId, device: DeviceId) -> Result<()> {
+    crate::join::forget_unread_of(ctx, space, device)?;
     let asked = ctx.tx.scan::<crate::join::PendingJoinRequest>(
         crate::store::kind::JOIN_REQUEST,
         space.as_bytes(),

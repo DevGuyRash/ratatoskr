@@ -540,7 +540,7 @@ fn twice_attenuated_tokens_keep_holder_scope_and_lifetime_narrowing() {
 
 #[test]
 fn revocation_ancestor_expiry_and_audience_are_checked_at_use() {
-    let now = Timestamp::from_millis(110_000);
+    let now = Timestamp::from_millis(10_000_000);
     let issuer = CapabilityIssuer::from_bytes(&[103; 32]);
     let holder = public([104; 32]);
     let token = issuer
@@ -615,6 +615,26 @@ fn revocation_ancestor_expiry_and_audience_are_checked_at_use() {
         ),
         Err(PolicyError::PolicyInputStale)
     ));
+    // A deployment, or the policy of a secret, chooses within the bound how old they may be.
+    for (minutes, age, stands) in [(15, 10, true), (15, 16, false), (1, 2, false)] {
+        let checked = rtk_policy::verify_capability_within(
+            &OperationRegistry::core(),
+            &token,
+            issuer.root().unwrap(),
+            now,
+            &OperationRequest::new("send", vec![]),
+            "endpoint",
+            holder,
+            &[],
+            now.checked_sub(rtk_types::DurationMs::from_mins(age))
+                .unwrap(),
+            rtk_types::DurationMs::from_mins(minutes),
+        );
+        assert_eq!(checked.is_ok(), stands, "{minutes} {age}");
+        if !stands {
+            assert!(matches!(checked, Err(PolicyError::PolicyInputStale)));
+        }
+    }
     // News of revocations may be dated a minute ahead, and no more (§3.9).
     verify_capability(
         &OperationRegistry::core(),

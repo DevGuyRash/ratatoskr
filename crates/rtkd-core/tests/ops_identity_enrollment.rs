@@ -103,6 +103,7 @@ fn issue(
         recipient: native.public_key().to_bytes(),
         principal,
         lifetime,
+        may_add_agents: false,
     })
 }
 

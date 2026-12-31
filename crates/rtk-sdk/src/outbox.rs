@@ -1086,6 +1086,7 @@ pub(crate) fn carries_content(payload: &Payload) -> Result<bool> {
                     crate::openings::CONTROL,
                     crate::admission_key::RECEIVER_CONTROL,
                     crate::admission_key::KEY_CONTROL,
+                    crate::admission_key::REQUESTS_CONTROL,
                     crate::ops::LOCATOR_KEY_CONTROL,
                     crate::space_close::CONTROL,
                     crate::missed::QUESTION_CONTROL,
@@ -1317,6 +1318,7 @@ pub(crate) fn queue_checked(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<O
         for envelope in given.filter(|envelope| envelope.device != ctx.inner.device) {
             if let Some(recipient) = crate::facts::principal_of(ctx.tx, envelope.device)? {
                 crate::secret_consent::require_recipient(ctx, recipient)?;
+                crate::probation::require_no_stranger(ctx, recipient)?;
             }
         }
     }

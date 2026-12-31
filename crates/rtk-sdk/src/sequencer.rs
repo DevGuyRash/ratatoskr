@@ -27,7 +27,7 @@ use crate::store::Tx;
 use crate::{Result, SdkError};
 
 /// The partner that sequences a space, by space. Absent where the home broker does.
-const ELSEWHERE: &str = "space-sequencer";
+pub(crate) const ELSEWHERE: &str = "space-sequencer";
 
 /// A partner's broker, as the installed list named it when this endpoint joined.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

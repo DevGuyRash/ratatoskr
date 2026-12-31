@@ -134,7 +134,7 @@ pub use config::BrokerConfig;
 pub use context::Caller;
 /// Device identifiers are local to the enrolling principal (§4.4).
 pub type DeviceAddress = (rtk_types::PrincipalId, rtk_types::DeviceId);
-pub use directory::Directory;
+pub use directory::{Directory, MAX_RESULTS as DIRECTORY_BATCH};
 pub use error::{BrokerError, BrokerResult};
 pub use journal::{Acceptance, RestoreReport, SPACE_CLOSED, ServingMode, WitnessedHeads};
 pub use journal_move::move_journals;

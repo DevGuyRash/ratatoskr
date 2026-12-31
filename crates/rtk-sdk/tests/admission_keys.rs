@@ -128,23 +128,10 @@ where
         bob.endpoint.space_info(space).await.unwrap().cursor >= seq
     })
     .await;
+    // Bob was not online with his new right yet. The space can be asked meanwhile.
     assert_eq!(
-        alice
-            .endpoint
-            .admission_public_key(space)
-            .await
-            .unwrap_err()
-            .outcome(),
-        Outcome::PolicyInputStale
-    );
-    assert_eq!(
-        alice
-            .endpoint
-            .rotate_admission_key(space)
-            .await
-            .unwrap_err()
-            .outcome(),
-        Outcome::PolicyInputStale
+        alice.endpoint.admission_public_key(space).await.unwrap(),
+        first
     );
     let id = bob
         .endpoint

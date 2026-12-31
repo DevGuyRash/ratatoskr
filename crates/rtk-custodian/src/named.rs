@@ -20,7 +20,7 @@ use crate::custodian::Custodian;
 use crate::error::{Error, Result};
 use rtk_identity::{IdentityAuthorityKeyCertificate, NamedDevice, OrgRoot};
 use rtk_proto::{CustodianRecipient, Signed};
-use rtk_types::{HasOutcome, Outcome, PrincipalId, defaults};
+use rtk_types::{HasOutcome, Outcome, PrincipalId};
 use serde::{Deserialize, Serialize};
 
 /// Only the organization can attest the principal kind and current controller
@@ -349,9 +349,9 @@ impl Custodian {
                             ));
                         }
                     }
-                    None if pin
-                        .admitted_at
-                        .is_some_and(|at| at.is_fresh(self.now(), defaults::KT_MAX_STALENESS)) => {}
+                    None if pin.admitted_at.is_some_and(|at| {
+                        at.is_fresh(self.now(), self.inner.bounds.kt_max_staleness())
+                    }) => {}
                     None => {
                         return Err(Error::new(
                             Outcome::PolicyInputStale,
@@ -512,7 +512,10 @@ impl Custodian {
             let proof = acceptance
                 .verify(&named.key)
                 .map_err(|_| Error::from(Outcome::DeclinedByRecipientPolicy))?;
-            if !proof.at.is_fresh(self.now(), defaults::CONSENT_FRESHNESS) {
+            if !proof
+                .at
+                .is_fresh(self.now(), self.inner.bounds.consent_freshness())
+            {
                 return Err(missing());
             }
             let expected = if policy.carry_key.is_some() {

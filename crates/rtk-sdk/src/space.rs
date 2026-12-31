@@ -1781,6 +1781,8 @@ pub struct MemberClasses {
     /// This device's comparison with the listed peer. Absent on our own row.
     pub comparison: Option<rtk_kt::VerificationState>,
     pub principal: PrincipalId,
+    /// The member that added this agent (§4.2).
+    pub agent_of: Option<PrincipalId>,
     pub device: DeviceId,
     pub endpoint_reach: rtk_types::ReachClass,
     pub declared_enforcement: Option<rtk_types::EnforcementClass>,
@@ -1834,6 +1836,8 @@ fn member_classes(
         )?,
         comparison: crate::verification::member_view(ctx, record.space, epoch, member.device)?,
         principal: member.principal,
+        agent_of: crate::facts::load(ctx.tx, member.principal)?
+            .and_then(|facts| facts.credential.statement.agent_of),
         device: member.device,
         endpoint_reach: rtk_types::ReachClass::R3,
         declared_enforcement: declaration.as_ref().map(|d| d.enforcement),
@@ -2921,20 +2925,25 @@ fn growth_proposal(
     for device in &record.acknowledged_devices {
         known.extend(facts::principal_of(ctx.tx, *device)?);
     }
+    let added = added
+        .iter()
+        .map(|cert| {
+            Ok(crate::ceremony::AddedDevice {
+                device: cert.device,
+                principal: cert.principal,
+                new_principal: !known.contains(&cert.principal),
+                client_class: cert.client_class,
+                key_custody: cert.key_custody.clone(),
+                origin: crate::security_answers::origin(ctx, cert.principal, cert.device)?
+                    .map(|(event, _)| event),
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
     let decision =
         crate::ceremony::TypedDecision::DestinationGrowth(crate::ceremony::GrowthDecision {
             space: record.space,
             membership_generation: record.membership_generation,
-            added: added
-                .iter()
-                .map(|cert| crate::ceremony::AddedDevice {
-                    device: cert.device,
-                    principal: cert.principal,
-                    new_principal: !known.contains(&cert.principal),
-                    client_class: cert.client_class,
-                    key_custody: cert.key_custody.clone(),
-                })
-                .collect(),
+            added,
             removed: removed.to_vec(),
             public: crate::transparent::went_public(ctx, record.space)?,
         });
@@ -7007,7 +7016,11 @@ pub(crate) fn record_commit(
             crate::chain::start(ctx.tx, space, slot)?;
         }
     }
+    let readmitted = readmitted(summary);
     for removed in &summary.removes {
+        if !readmitted.contains(&removed.device) {
+            crate::admission_key::left(ctx, &record, removed.principal)?;
+        }
         crate::removal::departed(
             ctx.tx,
             space,

@@ -543,8 +543,57 @@ async fn an_enrollment_link_makes_a_new_machine_a_principal_of_the_org() {
         } else {
             assert_eq!(reply["outcome"], "overloaded", "{text}");
             assert!(reply["result"]["share_url"].is_null());
+            // The refusal says whether probation can be why, and who ends that.
+            let why = reply["reason"].as_str().unwrap_or_default();
+            assert_eq!(why.contains("is on probation"), text == "above probation");
         }
     }
+
+    // The new principal reads that it is on probation, and the operator reads who is.
+    let own = credential.principal_id.to_string();
+    let command = format!("rtk enroll --end-probation {own}");
+    let status = rtk(&machine, &["daemon", "status"]).await;
+    let note = status["probation"]["note"].as_str().unwrap();
+    assert!(note.contains(&command), "{note}");
+    let on_probation = async || {
+        let members = rtk(&host, &["org-root", "members"]).await;
+        let members = members["items"].as_array().unwrap().clone();
+        members
+            .into_iter()
+            .filter(|member| !member["probation"].is_null())
+            .map(|member| {
+                let note = member["probation"]["note"].as_str().unwrap().to_owned();
+                (member["principal"].as_str().unwrap().to_owned(), note)
+            })
+            .collect::<Vec<_>>()
+    };
+    let listed = on_probation().await;
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].0, own);
+    assert!(listed[0].1.contains(&command));
+
+    // The operator ends it in a ceremony, and the principal's own daemon hears of it.
+    let (_, asked) = host.cli(&["enroll", "--end-probation", &own], None).await;
+    assert_eq!(asked["reply"]["outcome"], "ceremony-required", "{asked}");
+    assert_eq!(on_probation().await.len(), 1, "nobody confirmed it yet");
+    let proposal: ProposalId =
+        serde_json::from_value(asked["reply"]["proposal_id"].clone()).unwrap();
+    let (_, text, confirmation) = confirmed(&host, &key, me.device, proposal).await;
+    assert!(text.contains(&own), "{text}");
+    let confirm = ConfirmRequest {
+        secret_grants: Vec::new(),
+        confirmation: Some(confirmation),
+        proposal,
+    };
+    let confirm = serde_json::to_string(&confirm).unwrap();
+    let (_, reply) = host.cli(&["confirm", "--args", &confirm], None).await;
+    assert_eq!(reply["reply"]["outcome"], "durably-queued", "{reply}");
+    assert_eq!(on_probation().await, []);
+    until("the principal hears that its probation ended", async || {
+        let status = rtk(&machine, &["daemon", "status"]).await;
+        status["probation"].is_null().then_some(())
+    })
+    .await;
 }
 
 /// A link for a person: their first device names its keys in a ceremony on the new machine, they

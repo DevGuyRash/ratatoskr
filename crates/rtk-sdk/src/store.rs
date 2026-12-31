@@ -609,6 +609,10 @@ impl Tx<'_> {
                 | "label-operator-parties"
                 | "standing-plaintext-path"
                 | "label-member-embedded"
+                | "label-successor-origin"
+                | crate::sequencer::ELSEWHERE
+                | crate::succession::MOVES
+                | crate::succession::fresh::ACTIVE
         ) || (kind == kind::SINGLETON
             && matches!(key, b"identity" | b"marks" | b"ceremony-client-release"));
         if relevant {
@@ -815,6 +819,29 @@ mod tests {
             assert_eq!(read("first", b"a")?, Some(17));
             tx.raw().execute_batch("ROLLBACK TO edit; RELEASE edit")?;
             assert_eq!(read("first", b"a")?, Some(7));
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// Who runs the server of a space decides who counts as its host (§3.4), so a label computed
+    /// before the space moved is not reused after it (§18.4).
+    #[test]
+    fn a_label_is_computed_anew_once_the_space_has_another_server() {
+        let db = Db::new(EndpointStore::in_memory().unwrap(), [23; 32]).unwrap();
+        db.txn(|tx| {
+            for kind in [
+                "label-successor-origin",
+                crate::sequencer::ELSEWHERE,
+                crate::succession::MOVES,
+                crate::succession::fresh::ACTIVE,
+            ] {
+                tx.put(LABEL_INPUT_CACHE, b"space", &1_u64)?;
+                tx.put("unrelated", b"space", &2_u64)?;
+                assert!(tx.exists(LABEL_INPUT_CACHE, b"space")?);
+                tx.put(kind, b"space", &2_u64)?;
+                assert!(!tx.exists(LABEL_INPUT_CACHE, b"space")?, "{kind}");
+            }
             Ok(())
         })
         .unwrap();

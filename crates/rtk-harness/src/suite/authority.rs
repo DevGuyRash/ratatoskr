@@ -444,14 +444,14 @@ fn privacy(
         )?;
         let unknown = uniform(lookup(subject), 0)?;
         directory.project(subject, Discoverability::Listed, Some(card.clone()));
-        let visible = directory.get(subject).is_some() && directory.search("listed").len() == 1;
+        let visible = directory.get(subject).is_some() && directory.search("listed", 0).len() == 1;
         for visibility in [Discoverability::Unlisted, Discoverability::Private] {
             directory.project(subject, visibility, Some(card.clone()));
             checks.push(check(
                 "unlisted space or principal returns the same timed refusal as absent",
                 unknown
                     && visible
-                    && directory.search("").is_empty()
+                    && directory.search("", 0).is_empty()
                     && uniform(lookup(subject), 9)?,
             ));
         }

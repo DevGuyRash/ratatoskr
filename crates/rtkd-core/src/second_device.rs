@@ -696,13 +696,19 @@ pub async fn revoke_as_root(
 pub async fn expel_as_root(
     service: crate::service::Service,
     member: rtk_types::PrincipalId,
+    with_agents: bool,
 ) -> Result<()> {
     let request = rtk_api::dto::EnrollRequest {
         new_device: false,
         principal: None,
         display_name: String::new(),
         org: None,
-        link: Some(rtk_api::dto::EnrollLink::Expel { principal: member }),
+        link: Some(rtk_api::dto::EnrollLink::Expel {
+            principal: member,
+            with_agents,
+            stolen_since: None,
+            keep_principal: false,
+        }),
     };
     let result = asked_as_root::<rtk_api::ops::Enroll>(service, &request).await?;
     print(&serde_json::json!({ "expelled": member, "note": result.note }))

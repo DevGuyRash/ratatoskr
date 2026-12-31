@@ -415,6 +415,18 @@ async fn status(operation: OperationId, context: &DispatchContext) -> Result<Val
     crate::api::completed(
         operation,
         rtk_api::dto::DaemonStatus {
+            probation: match &context.endpoint {
+                Some(runtime) => runtime
+                    .endpoint()
+                    .own_probation()
+                    .await
+                    .map_err(domain)?
+                    .map(|own| rtk_api::dto::Probation {
+                        since: own.since,
+                        note: own.to_string(),
+                    }),
+                None => None,
+            },
             device_checkpoint: match &context.endpoint {
                 Some(runtime) => {
                     let (local, broker, member, regressed) = runtime

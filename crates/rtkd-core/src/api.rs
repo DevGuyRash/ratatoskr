@@ -278,6 +278,23 @@ fn write_once(path: &FsPath, contents: &[u8]) -> Result<()> {
     file.sync_all()?;
     Ok(())
 }
+/// The ticket `owner` got as the parent of the agent that stopped halfway in `unfinished`, whose
+/// device may have used it already, or a new one.
+async fn parents_ticket(
+    owner: &crate::endpoint::EndpointRuntime,
+    unfinished: Option<&FsPath>,
+) -> Result<rtk_sdk::TicketHandoff> {
+    let held = match unfinished {
+        Some(directory) => {
+            zeroize::Zeroizing::new(std::fs::read_to_string(directory.join(UNFINISHED))?)
+        }
+        None => Default::default(),
+    };
+    if held.is_empty() {
+        return crate::parent_ticket::for_agent(owner).await;
+    }
+    rtk_sdk::TicketHandoff::parse(&held).map_err(crate::ops::domain)
+}
 /// Tell the installation what its person calls `agent`: when it asks them something, they read that
 /// name. Without it they read that it is an agent of theirs, and its ID.
 async fn named(
@@ -905,17 +922,26 @@ impl AgentDirectory {
             .installation
             .clone()
             .ok_or_else(|| Error::refused(Outcome::TargetUnavailable, "agent installation"))?;
-        // An invitation is the word of the org's own authority, wherever that is.
-        if ticket.is_none() {
-            crate::identity::require_founder(&owner).await?;
-        }
         let root = context.state_dir.join("agents");
         let earlier = name.and_then(|name| state.unfinished.get(name).cloned());
+        if earlier.is_none() {
+            state.may_add()?;
+        }
+        // An invitation is the word of the org's own authority, wherever that is. Without one, the
+        // installation that doesn't hold the authority asks it, before anything is made.
+        let (ticket, asked) = match ticket {
+            Some(ticket) => (Some(ticket), None),
+            None if crate::identity::org_authority(&owner).await.is_ok() => (None, None),
+            None => {
+                let ticket = parents_ticket(&owner, earlier.as_deref()).await?;
+                let text = ticket.to_text().map_err(crate::ops::domain)?;
+                (Some(ticket), Some(text))
+            }
+        };
         let begun = earlier.is_some();
         let directory = match earlier {
             Some(directory) => directory,
             None => {
-                state.may_add()?;
                 // The directory name is independent of registry IDs, which restart from one.
                 let mut random = [0; 16];
                 rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut random);
@@ -928,7 +954,17 @@ impl AgentDirectory {
         };
         // On disk before anything that makes it an agent, so that whatever stops the rest, the
         // name leads back here.
-        write_once(&directory.join(UNFINISHED), b"")?;
+        let marker = directory.join(UNFINISHED);
+        write_once(&marker, b"")?;
+        if let Some(asked) = &asked {
+            use std::io::Write;
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(&marker)?;
+            file.write_all(asked.as_bytes())?;
+            file.sync_all()?;
+        }
         write_once(
             &directory.join(AGENT_NAME),
             name.unwrap_or_default().as_bytes(),
@@ -939,6 +975,13 @@ impl AgentDirectory {
             state.unfinished.insert(name.to_owned(), directory.clone());
         }
         let made = Self::make(&directory, &owner, context, ticket).await;
+        // A ticket that lapsed unused makes way for a new one the next time.
+        if asked.is_some()
+            && let Err(error) = &made
+            && error.outcome() == Outcome::NotAdmitted
+        {
+            std::fs::write(&marker, b"")?;
+        }
         let (endpoint, token) = made.map_err(|error| match (name, error.outcome()) {
             // A power cut left a file of it half written. It has no identity to lose.
             (Some(name), Outcome::Malformed) if begun => Error::Agents(format!(

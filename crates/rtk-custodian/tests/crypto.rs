@@ -1401,6 +1401,46 @@ async fn a_restored_custodian_discards_its_slices_before_any_use() {
     );
 }
 
+/// §4.6 step 2 where the snapshot brought the custodian's counter back too: it sees nothing itself
+/// and discards its slices on the endpoint's word, once for each restoration.
+#[tokio::test]
+async fn an_endpoint_restored_from_a_snapshot_ends_its_custodians_slices() {
+    let env = Env::new();
+    let custodian = open(&env).await;
+    let creator = Creator::new(1);
+    let (policy, _) = generated_key(&env, &custodian, &creator, vec![jwt_clause()], Some(5)).await;
+    let cell = Cell::register(&custodian, env.now()).await;
+    done(
+        &custodian
+            .use_secret(jwt_call(&cell, &creator, &policy, 60, &env))
+            .await,
+    );
+
+    let found = env.now();
+    custodian.endpoint_restored(found).await.unwrap();
+    assert_eq!(
+        refusal(
+            &custodian
+                .use_secret(jwt_call(&cell, &creator, &policy, 60, &env))
+                .await
+        ),
+        Outcome::SecretBudgetExhausted
+    );
+
+    // What it is given afterwards counts, also when it hears of the same restoration again after
+    // a restart.
+    let (given, _) = generated_key(&env, &custodian, &creator, vec![jwt_clause()], Some(5)).await;
+    drop(custodian);
+    let custodian = open(&env).await;
+    custodian.endpoint_restored(found).await.unwrap();
+    let cell = Cell::register(&custodian, env.now()).await;
+    done(
+        &custodian
+            .use_secret(jwt_call(&cell, &creator, &given, 60, &env))
+            .await,
+    );
+}
+
 /// SEC-7.11-BUDGET-RESTORE with a sequenced budget: the register, not the custodian's state, is
 /// the authority. A winner proven before a snapshot and used after it looks unused in the
 /// restored state; once the custodian detects the restoration, neither that passport nor its

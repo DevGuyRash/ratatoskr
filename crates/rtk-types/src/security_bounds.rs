@@ -79,6 +79,7 @@ pub const CUSTODIAN_BOUNDS: &[Param] = &[
     Param::NTry,
     Param::NImport,
     Param::KtMaxStaleness,
+    Param::ConsentFreshness,
 ];
 
 impl SecurityBounds {
