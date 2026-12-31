@@ -35,7 +35,7 @@ impl Custodian {
         if size > MAX_STAGED || part.is_empty() || part.len() > size.saturating_sub(offset) {
             return Err(Outcome::Malformed.into());
         }
-        let mut held = self.held()?;
+        let mut held = self.staged_bodies()?;
         held.retain(|_, body| now.saturating_since(body.touched) < WAIT);
         if offset == 0 {
             if !held.contains_key(&digest) && held.len() >= HELD {
@@ -62,13 +62,16 @@ impl Custodian {
     }
     /// The whole body `digest` names, which is held no longer.
     pub(super) fn staged(&self, digest: &[u8; 32]) -> Result<Zeroizing<Vec<u8>>> {
-        let body = self.held()?.remove(digest).ok_or(Outcome::NotFound)?;
+        let body = self
+            .staged_bodies()?
+            .remove(digest)
+            .ok_or(Outcome::NotFound)?;
         if rtk_crypto::sha256(&body.bytes) != *digest {
             return Err(Outcome::Malformed.into());
         }
         Ok(body.bytes)
     }
-    fn held(&self) -> Result<std::sync::MutexGuard<'_, BTreeMap<[u8; 32], Body>>> {
+    fn staged_bodies(&self) -> Result<std::sync::MutexGuard<'_, BTreeMap<[u8; 32], Body>>> {
         let held = self.inner.platform_staged.0.lock();
         held.map_err(|_| Error::failed("staged bodies"))
     }
