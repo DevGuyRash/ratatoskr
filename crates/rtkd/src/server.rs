@@ -91,6 +91,20 @@ pub enum Step {
         #[arg(long)]
         to: PathBuf,
     },
+    /// Move the journals of a stopped server from its own disk into an object store, so that it can
+    /// come back after the disk is lost. Every entry is checked in the store before the server
+    /// uses it. Repeat the command if it was interrupted.
+    Journals {
+        #[arg(long)]
+        dir: PathBuf,
+        /// The file with the [journal.object_store] tables, as for `init --journals`.
+        #[arg(long)]
+        to: PathBuf,
+        /// How many days after deletion can a message remain in backups? Needed unless broker.toml
+        /// says it. The store's lock must last seven days longer.
+        #[arg(long)]
+        backup_retention_days: Option<u64>,
+    },
     /// Check the complete sealed journals held for a partner and optionally export them.
     Mirror {
         #[arg(long)]
@@ -112,8 +126,9 @@ pub enum Step {
         #[arg(long, value_name = "FILE")]
         tls_authority: Option<PathBuf>,
     },
-    /// Go on from a restored backup, after the server's disk was lost. That takes journals in an
-    /// object store, which the broker first shows to be complete.
+    /// Go on from a restored backup, after the server's disk was lost. Journals in an object store
+    /// show that nothing is missing. With journals on the server's own disk nothing can, and you
+    /// are shown what you would have to accept.
     Resume {
         #[arg(long)]
         dir: PathBuf,
@@ -127,6 +142,9 @@ pub enum Step {
         /// Use the sealed file returned by the partner's server mirror command.
         #[arg(long)]
         from_mirror: Option<PathBuf>,
+        /// Accept what the copy may miss, by the code that this command showed without it.
+        #[arg(long, value_name = "CODE")]
+        accept_loss: Option<String>,
     },
     /// Write the connection file of the broker inside one person's own installation (`rtk up`),
     /// for another program on the same machine, such as a gateway. It works nowhere else.
@@ -201,7 +219,7 @@ pub struct InitArgs {
     member_addresses: Vec<IpAddr>,
     /// Keep the journals in an object store, so that the server can come back after its disk is
     /// lost: a file with the [journal.object_store] tables, which name the file with the store's
-    /// credential. This can't be changed later.
+    /// credential. `rtkd server journals` does it later.
     #[arg(long, value_name = "FILE")]
     journals: Option<PathBuf>,
     /// Which layer encrypts stored metadata? Choose volume, storage-layer or none.
@@ -358,6 +376,21 @@ pub async fn run(step: Step) -> Result<()> {
             );
             Ok(())
         }
+        Step::Journals {
+            dir,
+            to,
+            backup_retention_days,
+        } => {
+            let layout = Layout::new(&dir)?;
+            let [authority, evidence] =
+                server::move_journals(&layout, &to, backup_retention_days).await?;
+            println!(
+                "The store holds the server's journals now: {authority} entries about people and rights, {evidence} about actions. The server uses them from its next start. {} is a copy of the store's credential: remove the file you made it from. Make a new backup (rtkd server backup) once the server runs: one from before does not know the store. The old journals in {} are not used any more and can be deleted after that.",
+                layout.broker().join("object-store.credentials").display(),
+                layout.broker().display(),
+            );
+            Ok(())
+        }
         Step::Mirror { dir, owner, to } => {
             use rtk_types::HasOutcome;
             let layout = Layout::new(&dir)?;
@@ -385,13 +418,14 @@ pub async fn run(step: Step) -> Result<()> {
             original_is_gone,
             from_peer,
             from_mirror,
+            accept_loss,
         } => {
             use rtk_broker::mirror::Source;
             let source = from_peer
                 .as_deref()
                 .map(Source::Partner)
                 .or_else(|| from_mirror.as_deref().map(Source::File));
-            resume(&dir, original_is_gone, source).await
+            resume(&dir, original_is_gone, source, accept_loss.as_deref()).await
         }
         Step::LocalConnection { state_dir, out } => local_connection(&state_dir, &out),
     }
@@ -419,7 +453,7 @@ async fn init(setup: Setup) -> Result<()> {
             ),
         ),
         None => (
-            "on this disk: if it is lost, the server is".into(),
+            "on this disk: if it is lost, nothing shows what happened since the last backup".into(),
             "This server belongs to this disk and this machine.".into(),
         ),
     };
@@ -441,7 +475,7 @@ async fn init(setup: Setup) -> Result<()> {
         for_good = if setup.journals.is_some() {
             " until you resume it"
         } else {
-            ", for good"
+            " until you accept what the copy may miss (rtkd server resume)"
         },
         domain = connection.domain().unwrap_or_default(),
         dir = setup.directory.display(),
@@ -616,7 +650,7 @@ fn restore(from: &Path, dir: &Path, witnessed: Option<&Path>) -> Result<()> {
         return Ok(());
     }
     println!(
-        "The copy is in {dir}. It may miss what happened after it was made, such as revocations.\n\n{why}Next: rtkd server run --dir {dir}. Members can read there and write nothing, unless the broker can prove from journals kept elsewhere that nothing is missing."
+        "The copy is in {dir}. It may miss what happened after it was made, such as revocations.\n\n{why}Next: rtkd server run --dir {dir}. Members can read there and write nothing. If the original is gone for good, rtkd server resume --dir {dir} --original-is-gone says what may be missing and makes this the server once you accept that."
     );
     Ok(())
 }
@@ -625,6 +659,7 @@ async fn resume(
     dir: &Path,
     original_is_gone: bool,
     source: Option<rtk_broker::mirror::Source<'_>>,
+    accept: Option<&str>,
 ) -> Result<()> {
     if !original_is_gone {
         return Err(Error::refused(
@@ -633,7 +668,7 @@ async fn resume(
         ));
     }
     let layout = Layout::new(dir)?;
-    let resumed = server::resume_with(&layout, source).await?;
+    let resumed = server::resume_with(&layout, source, accept).await?;
     let summary = layout.broker().join(rtk_broker::mirror::RETURN_REPORT);
     if summary.try_exists()? {
         println!("{}", std::fs::read_to_string(summary)?);
@@ -654,7 +689,7 @@ async fn resume(
     }
     println!(
         "This is the server now. It applied the journals through the verified heads.\n{files}\n\
-         \nNot brought back: messages, attachments and new spaces from after the backup.{closed}{unwitnessed}{unknown}\n\
+         \nNot brought back: messages and attachments from after the backup. A space made since has its members again.{closed}{unwitnessed}{unknown}\n\
          \nNext:\n\
          1. Start it: rtkd server run --dir {dir}. The address in the connection file has to lead here.\n\
          2. Compare the members and devices you removed, and what you revoked or deleted, burns included, in the last minutes before the loss with your own list, and repeat what is missing.\n\
@@ -678,6 +713,36 @@ async fn resume(
         },
     );
     Ok(())
+}
+
+/// `rtkd broker --accept-loss`: show what the operator would accept, or carry it out (§19 step 3).
+pub async fn accept_loss(
+    config: &rtk_broker::BrokerConfig,
+    restored: bool,
+    code: &str,
+) -> std::result::Result<(), rtk_broker::BrokerError> {
+    let report =
+        rtk_broker::accept_loss(config, restored, (!code.is_empty()).then_some(code)).await?;
+    if let Some(code) = &report.acceptance {
+        println!(
+            "{}\nNothing has changed yet. To accept this, repeat the command with --accept-loss {code}",
+            report.loss()
+        );
+        return Ok(());
+    }
+    if report.mode == rtk_broker::ServingMode::Serving {
+        println!(
+            "This is the server now. Start it as usual, and repeat what you removed, revoked or deleted after the copy was made."
+        );
+        return Ok(());
+    }
+    let mut reason = String::from(
+        "the journals show that something is missing, which nobody can accept. Fill them from a verified copy instead",
+    );
+    for (journal, scope, failure) in &report.failures {
+        reason.push_str(&format!("\n  {journal:?} journal, {scope:?}: {failure:?}"));
+    }
+    Err(rtk_broker::BrokerError::Config(reason))
 }
 
 /// The spaces that the backup is too old for, and what is possible with them.
@@ -924,6 +989,6 @@ pub fn restored(report: &rtk_broker::RestoreReport, why: &rtk_broker::place::Cop
         text.push('\n');
         text.push_str(server::WAY_BACK);
     }
-    text.push_str("\nThis ends by itself at a start that finds both journals complete, which only journals in an independent store can show. With journals on this machine, set up a new server and invite them again.");
+    text.push_str("\nThis ends by itself at a start that finds both journals complete, which only journals in an independent store can show. With journals on this machine, stop this and accept what may be missing: `rtkd server resume` for a server, and `rtkd broker --config FILE --accept-loss` for any other broker. Or set up a new server and invite them again.");
     text
 }

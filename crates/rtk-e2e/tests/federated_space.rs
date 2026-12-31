@@ -1774,17 +1774,12 @@ async fn own_space(world: &World, bob: &Seat) -> SpaceId {
     space
 }
 
-/// A's broker says that it saw a later state of Bob's device than he has. That may be so, or made up:
-/// here it holds a number nobody sent honestly. He starts anew in the space it sequences, and in no
-/// other, and his own count goes on where it was.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_partners_word_of_a_later_state_ends_no_space_at_home() {
+/// A number of a device's states that no device reaches.
+const MADE_UP: u64 = u64::MAX / 2;
+
+/// Bob's device starts again, and A's broker says that it saw a later state of it than he has.
+async fn starts_behind(world: &World, alice: &Seat, mut bob: Seat, space: SpaceId) -> Seat {
     use rtk_crypto::KeyStore;
-    const MADE_UP: u64 = u64::MAX / 2;
-    logged();
-    let world = World::peered().await;
-    let (alice, mut bob, space) = together(&world, true).await;
-    let home = own_space(&world, &bob).await;
     let epoch = alice.member.endpoint.space_info(space).await.unwrap().epoch;
     bob.client.close().await;
 
@@ -1812,6 +1807,71 @@ async fn a_partners_word_of_a_later_state_ends_no_space_at_home() {
     bob.client = client(&world.env, &world.b_pki, &bob.member, world.bobs().addr);
     bob.client.connected(sdk::WAIT).await.unwrap();
     bob.client.follow_partners().await.unwrap();
+    bob
+}
+
+/// He comes back to that space while a round with A's broker is under way that had read its feeds
+/// before. They say nothing of the space, so the hold on effects there ends only once they were
+/// read again (§4.6 step 5).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_partners_space_that_comes_back_waits_for_feeds_that_cover_it() {
+    logged();
+    let world = World::peered().await;
+    let (alice, bob, space) = together(&world, true).await;
+    let bob = starts_behind(&world, &alice, bob, space).await;
+    let endpoint = &bob.member.endpoint;
+
+    let (entered, there) = tokio::sync::oneshot::channel();
+    let (go, held) = tokio::sync::oneshot::channel::<()>();
+    rtk_env::failpoints::pause_once("partner.feeds_read", async move {
+        let _ = entered.send(());
+        let _ = held.await;
+    });
+    let mut early = Box::pin(bob.client.follow_partners());
+    tokio::select! {
+        done = &mut early => panic!("the round ended: {done:?}"),
+        entered = there => entered.unwrap(),
+    }
+    let returns = async {
+        while endpoint.space_info(space).await.unwrap().state != rtk_sdk::SpaceState::Active {
+            let _ = bob.client.follow_partners().await;
+            let _ = alice
+                .member
+                .endpoint
+                .drive_readmissions(&alice.client)
+                .await;
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    };
+    tokio::time::timeout(sdk::WAIT * 6, returns).await.unwrap();
+    assert!(!endpoint.has_read_lately(space).await.unwrap());
+    go.send(()).unwrap();
+    let _ = early.await;
+    // As his daemon does: only while something is due.
+    let rounds = async {
+        while endpoint.partners_due().await.unwrap() {
+            let _ = bob.client.follow_partners().await;
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    };
+    tokio::time::timeout(sdk::WAIT, rounds).await.unwrap();
+    sdk::eventually(endpoint, || async {
+        endpoint.has_read_lately(space).await.unwrap()
+    })
+    .await;
+    world.close([alice, bob]).await;
+}
+
+/// A's broker says that it saw a later state of Bob's device than he has. That may be so, or made up:
+/// here it holds a number nobody sent honestly. He starts anew in the space it sequences, and in no
+/// other, and his own count goes on where it was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_partners_word_of_a_later_state_ends_no_space_at_home() {
+    logged();
+    let world = World::peered().await;
+    let (alice, bob, space) = together(&world, true).await;
+    let home = own_space(&world, &bob).await;
+    let bob = starts_behind(&world, &alice, bob, space).await;
     let endpoint = &bob.member.endpoint;
     let state = async |space| endpoint.space_info(space).await.unwrap().state;
     assert_eq!(state(space).await, rtk_sdk::SpaceState::Rejoining);

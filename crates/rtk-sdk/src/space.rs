@@ -6734,12 +6734,18 @@ pub(crate) fn contradict_after(
     evidence: &str,
     last: OutboxId,
 ) -> Result<()> {
+    suspend(ctx, space, evidence)?;
+    tracing::warn!(target: "rtk_sdk", evidence = ?last, "space contradicted; only the evidence is sent");
+    Ok(())
+}
+
+/// Move a space to `contradicted` while the group keeps following commits, so that this device is
+/// not behind when the space may go on.
+pub(crate) fn suspend(ctx: &mut Ctx<'_>, space: SpaceId, evidence: &str) -> Result<()> {
     note_contradiction(ctx, space, evidence)?;
     let mut record = load(ctx.tx, space)?;
     record.state = SpaceState::Contradicted;
-    store(ctx.tx, &record)?;
-    tracing::warn!(target: "rtk_sdk", evidence = ?last, "space contradicted; only the evidence is sent");
-    Ok(())
+    store(ctx.tx, &record)
 }
 
 fn note_contradiction(ctx: &Ctx<'_>, space: SpaceId, evidence: &str) -> Result<()> {

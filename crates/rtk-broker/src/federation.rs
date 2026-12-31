@@ -692,6 +692,9 @@ pub(crate) struct Federation {
     /// The other members of this broker's cluster. They share its store, so none has a space that it
     /// does not know.
     cluster: OnceLock<BTreeSet<BrokerId>>,
+    /// While a return from a partner waits for the majority: only the members of the own cluster
+    /// link, and nothing passes but their agreement (§18.3, §19 step 4).
+    members_only: std::sync::atomic::AtomicBool,
     enrollment_turn: AtomicU64,
 }
 
@@ -728,6 +731,14 @@ impl Federation {
     #[cfg(feature = "raft")]
     pub(crate) fn is_pinned(&self, peer: BrokerId) -> bool {
         self.peers.contains_key(&peer)
+    }
+
+    fn is_member(&self, peer: BrokerId) -> bool {
+        self.cluster.get().is_some_and(|all| all.contains(&peer))
+    }
+
+    fn members_only(&self) -> bool {
+        self.members_only.load(Ordering::Acquire)
     }
 
     /// Whether this broker peers with any other than the members of its own cluster.
@@ -854,6 +865,7 @@ impl Federation {
             forwarded: Mutex::new(HashMap::new()),
             seen: Mutex::new(Seen::default()),
             cluster: OnceLock::new(),
+            members_only: Default::default(),
             enrollment_turn: AtomicU64::new(0),
         })
     }
@@ -1879,9 +1891,9 @@ pub(crate) async fn bind(
     Ok((listener, local))
 }
 
-/// Serve the peer listener and start the dialers (this broker dials each peer with a higher
-/// ID).
-pub(crate) fn start<P, J>(shared: &Arc<Shared<P, J>>, listener: tokio::net::TcpListener)
+/// Link the members of the own cluster for their agreement alone, before this broker serves.
+/// [`start`] opens the links for everything else.
+pub(crate) fn link_members<P, J>(shared: &Arc<Shared<P, J>>, listener: tokio::net::TcpListener)
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
@@ -1889,7 +1901,53 @@ where
     let Some(federation) = shared.federation.clone() else {
         return;
     };
+    federation.members_only.store(true, Ordering::Release);
     shared.tracker.spawn(accept(shared.clone(), listener));
+    dial_higher(shared, &federation, |peer| federation.is_member(peer));
+}
+
+/// This broker dials each peer with a higher ID.
+fn dial_higher<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    federation: &Federation,
+    chosen: impl Fn(BrokerId) -> bool,
+) where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    for peer in federation.peers.keys() {
+        if federation.id < *peer && chosen(*peer) {
+            shared.tracker.spawn(dial(shared.clone(), *peer));
+        }
+    }
+}
+
+/// Serve the peer listener and start the dialers. No `listener`: [`link_members`] has it.
+pub(crate) fn start<P, J>(shared: &Arc<Shared<P, J>>, listener: Option<tokio::net::TcpListener>)
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let Some(federation) = shared.federation.clone() else {
+        return;
+    };
+    let linked = listener.is_none();
+    if let Some(listener) = listener {
+        shared.tracker.spawn(accept(shared.clone(), listener));
+    } else {
+        federation.members_only.store(false, Ordering::Release);
+        // What came meanwhile was passed over, so each link begins anew.
+        for (_, room) in federation
+            .rooms
+            .iter()
+            .filter(|(peer, _)| federation.is_member(**peer))
+        {
+            room.latest
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .cancel();
+        }
+    }
     for peer in federation.pinned() {
         shared.tracker.spawn(crate::unproven::run(
             shared.clone(),
@@ -1906,11 +1964,9 @@ where
             network.clone(),
         ));
     }
-    for peer in federation.peers.keys() {
-        if federation.id < *peer {
-            shared.tracker.spawn(dial(shared.clone(), *peer));
-        }
-    }
+    dial_higher(shared, &federation, |peer| {
+        !linked || !federation.is_member(peer)
+    });
 }
 
 /// Inbound connections the peer listener holds at once for each pinned peer: its link, plus
@@ -2057,6 +2113,9 @@ where
     };
     let peer = hello.statement.from;
     check_hello(&shared, &federation, &hello, exporter)?;
+    if federation.members_only() && (fetch || !federation.is_member(peer)) {
+        return Err(BrokerError::refused(Outcome::TargetUnavailable));
+    }
     let reply = PeerMessage::Hello(sign_hello(&shared, peer, exporter)?);
     if fetch {
         let room = federation
@@ -2696,6 +2755,19 @@ where
     tracing::info!(?peer, "peer link down");
 }
 
+/// Whether `message` belongs to the agreement of a cluster, or to the link that carries it.
+fn for_agreement(message: &PeerMessage) -> bool {
+    match message {
+        PeerMessage::Hello(_)
+        | PeerMessage::Ping
+        | PeerMessage::AuthoritySynced
+        | PeerMessage::AuthorityReady => true,
+        #[cfg(feature = "raft")]
+        PeerMessage::RaftRequest { .. } | PeerMessage::RaftAnswer { .. } => true,
+        _ => false,
+    }
+}
+
 /// Handle one incoming message; slow work runs in its own task, at most [`IN_FLIGHT`] at once.
 /// False when the link must be reset.
 async fn handle<P, J>(
@@ -2723,6 +2795,10 @@ where
         )
     {
         return false;
+    }
+    if federation.members_only() && !for_agreement(&message) {
+        // Unanswered. The link begins anew once this broker serves.
+        return true;
     }
     match message {
         PeerMessage::FetchJournals(_)

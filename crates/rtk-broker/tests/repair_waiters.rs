@@ -72,6 +72,67 @@ async fn claim_is_checked_at_the_final_fence() {
     assert_eq!(next.annotation.statement.seq, Seq(joined + 3));
 }
 
+/// The background check of what the journal has and the primary lacks (PRD §19) has four workers.
+/// When all of them wait for scopes that do not answer, each gives up after its time, and the scope
+/// behind them gets its turn without anybody's request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn four_scopes_that_do_not_answer_leave_a_turn_for_the_fifth() {
+    let _guard = SERIAL.lock().await;
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let (broker, primary, journal) = counting::start(&env, Start::default()).await;
+    let mut ids: Vec<_> = (0..5).map(|_| env.org.identity()).collect();
+    // The check goes through the scopes in the order of their encoding.
+    ids.sort_by_key(|id| rtk_codec::to_vec(&Scope::Principal(id.principal)).unwrap());
+    let mut members = Vec::new();
+    for id in &ids {
+        let mut member = Https::new(broker.addr, &env.ca);
+        member.establish(id).await.unwrap();
+        members.push(member);
+    }
+    // Nothing can be applied, by the check neither, until all five are behind and four are held.
+    failpoints::set("journal.after_domain_write", Action::Error);
+    for member in &members {
+        let choice = QuietHoursSubmit {
+            at: now(),
+            hours: None,
+            tighten: false,
+        };
+        let result = member.frames(vec![Frame::wrap(1, &choice).unwrap()]).await;
+        assert_eq!(refused(&result[0]), Outcome::JournalUnavailable);
+    }
+    // Whoever reads the head of one of these scopes now waits until it gives up.
+    let held: Vec<_> = ids[..4]
+        .iter()
+        .map(|id| journal.hold_head(Scope::Principal(id.principal)))
+        .collect();
+    failpoints::remove("journal.after_domain_write");
+    let last = Scope::Principal(ids[4].principal);
+    let behind = async || {
+        let applied = primary.applied_head(JournalKind::Authority, last);
+        applied.await.unwrap().position < journal.head(last).await.unwrap().position
+    };
+    let mut releases = Vec::new();
+    for (entered, release) in held {
+        tokio::time::timeout(WAIT, entered).await.unwrap().unwrap();
+        releases.push(release);
+    }
+    let caught_up = tokio::time::timeout(WAIT, async {
+        while behind().await {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    });
+    caught_up.await.expect("the fifth scope gets its turn");
+    // At least one of the four was given up and not answered.
+    assert!(
+        releases
+            .into_iter()
+            .filter(|release| release.is_closed())
+            .count()
+            > 0
+    );
+    broker.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn membership_rechecks_the_session_and_the_commit_basis_after_repair() {
     let _guard = SERIAL.lock().await;

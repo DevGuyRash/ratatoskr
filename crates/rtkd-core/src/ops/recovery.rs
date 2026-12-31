@@ -159,6 +159,9 @@ async fn status(
             if behind && matches!(fault, ForkFault::Unattributed) {
                 guidance = if only_inviter { BEHIND_ALONE } else { BEHIND }.into();
             }
+            if fork.kind == rtk_sdk::EVIDENCE_CONFLICT {
+                guidance = OTHER_EVIDENCE.into();
+            }
             ContradictionView {
                 evidence: fork.kind,
                 evidence_digest: data_encoding::HEXLOWER.encode(&fork.evidence),
@@ -212,6 +215,9 @@ const BEHIND: &str = "PRD §4.6, §7.7: this device never read something that wa
 
 /// The same where only this person may invite, on this device alone (§4.6 step 4).
 const BEHIND_ALONE: &str = "PRD §4.6, §7.7: this device never read something that was sent in this space, for example a changed role or an emergency stop, or was told a state of the space that another member contradicts. It stopped here so that it does not act on rights that may be gone. No other space is touched, and everything it holds stays readable. Only you may invite here, so nobody can let this device in again. What waited to be sent here is not sent. To go on, agree over another channel who goes on, and one of you runs `rtk space recover` with the step `propose` and names them in `members`: that starts a new space. If you give a second member `invite` there beforehand, this can't happen to you again. To give the space up instead, run `rtk space leave`.";
+
+/// Nothing else stopped the space than another record of its work (§4.6, §7.7).
+const OTHER_EVIDENCE: &str = "PRD §4.6, §7.7: the server's record of the work with outside effects in this space is not the one this device read before. After a restore from a backup that is honest: ask whoever runs the server, over another channel. Then run `rtk space recover` with the step `acknowledge-contradiction`. That takes the server's present record and the space goes on. Work that only the former record showed becomes `outcome-unknown: evidence-gap` and is not run again. Without a restore the server replaced the record, and the space needs a new one (§18.4). Until you decide, nothing is sent here, and what others write can be read.";
 
 /// Absence of attribution is distinct from failure to read the proof.
 async fn response(

@@ -225,7 +225,9 @@ pub enum SpaceRecoverRequest {
     Enter { receipt: String, welcome: String },
     /// Answer just this member's invitation with an ordinary signed admission offer.
     Consent { invitation: String },
-    /// Record that the human knows the space is contradicted. It stays stopped.
+    /// Record that the human knows the space is contradicted. It stays stopped, except where the
+    /// only evidence is `evidence-journal-conflict`: then this takes the server's present record
+    /// and the space goes on.
     AcknowledgeContradiction {
         #[schemars(with = "Via<SpaceId>")]
         space: SpaceId,

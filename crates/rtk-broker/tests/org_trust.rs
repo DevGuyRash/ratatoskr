@@ -26,6 +26,7 @@ use std::sync::{Arc, Mutex};
 on_both! {
     altered_copies_of_a_rotation_displace_nothing => altered_copies;
     a_broker_pinned_ahead_hands_on_the_rotations_before => pinned_ahead;
+    a_backup_from_before_a_rotation_follows_it_from_the_journal => restored_before_rotation;
     an_invented_past_of_a_root_stays_small => invented_past;
     a_clock_set_back_brings_no_retired_root_back => clock_set_back;
     a_broker_that_cannot_rebuild_its_trust_does_not_start => broken_succession;
@@ -253,6 +254,38 @@ async fn pinned_ahead(mut env: Env) {
     assert!(held.contains(&said(&first)));
     assert_eq!(held.last(), Some(&said(&second)));
     assert_eq!(held.len(), 5);
+    drop(client);
+    broker.stop().await;
+}
+
+/// §19: a backup from before the organization changed its root still pins the old one. The journal
+/// holds the signed rotation, so the restored broker stands on the new root before it serves.
+async fn restored_before_rotation(env: Env) {
+    let signers = signers();
+    let (first, _) = rotation(&env, &env.org.root, 1, &signers);
+    let broker = env.start(Start::default()).await;
+    let alice = env.org.identity();
+    Client::connect(broker.addr, &env.ca, &alice)
+        .await
+        .close()
+        .await;
+    broker.stop().await;
+    let backup = snapshot_primary(&env, "before_rotation").await;
+    let broker = env.start(Start::default()).await;
+    let mut client = Client::connect(broker.addr, &env.ca, &alice).await;
+    submit(&mut client, said(&first)).await.unwrap();
+    drop(client);
+    broker.stop().await;
+
+    let broker = env
+        .start_with(&backup, env.seed, Start::default(), None)
+        .await;
+    assert_eq!(broker.mode, rtk_broker::ServingMode::Serving);
+    let mut client = Client::connect(broker.addr, &env.ca, &alice).await;
+    let read = OrgRootRead { org: env.org.id };
+    let held: OrgRoots = open_or_refusal(&client.call(&read).await).unwrap();
+    assert_eq!(held.root, first.rotation.new_root);
+    assert_eq!(held.statements, vec![said(&first)]);
     drop(client);
     broker.stop().await;
 }

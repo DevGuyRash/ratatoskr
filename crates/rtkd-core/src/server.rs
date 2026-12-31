@@ -27,7 +27,7 @@ pub mod upkeep;
 pub use copies::{
     GOES_ON, Restored, Standing, WAY_BACK, back_up, hold_operator, require_original, restore,
 };
-pub use journals::copy_heads;
+pub use journals::{copy_heads, move_journals};
 pub use resume::{Resumed, resume, resume_with};
 
 /// What the broker pins of the organization.
@@ -174,22 +174,7 @@ pub async fn initialize(setup: &Setup) -> Result<Connection> {
     }
     // Before anything is made, because what is wrong with it is easily put right now.
     let journals = journals::Journals::read(setup.journals.as_deref())?;
-    if setup
-        .backup_retention_days
-        .is_some_and(|days| days > rtk_kt::StorageDeclaration::MAX_DAYS)
-    {
-        return Err(Error::malformed("backup retention in days"));
-    }
-    if let Some(limit) = journals.backup_limit()
-        && setup.backup_retention_days.is_none_or(|days| days > limit)
-    {
-        return Err(Error::Explained {
-            outcome: Outcome::Malformed,
-            reason: format!(
-                "With --journals, declare --backup-retention-days (at most {limit} for this lock)."
-            ),
-        });
-    }
+    journals.check_backups(setup.backup_retention_days)?;
     for directory in [&layout.root, &layout.broker()] {
         rtk_ipc::ensure_secure_socket_dir(directory)?;
     }
@@ -521,6 +506,14 @@ fn issue_as(
     Ok(root)
 }
 
+/// The line about how long backups are kept.
+fn backups(days: Option<u64>) -> String {
+    days.map_or_else(
+        || "# backup_retention_days = ...  # unknown until declared\n".to_owned(),
+        |days| format!("backup_retention_days = {days}\n"),
+    )
+}
+
 fn configuration(
     setup: &Setup,
     broker: &Path,
@@ -532,10 +525,7 @@ fn configuration(
     let layer = setup.encryption_layer.map_or_else(String::new, |v| {
         format!("encryption_layer = {}\n", quoted(v.name()))
     });
-    let backups = setup.backup_retention_days.map_or_else(
-        || "# backup_retention_days = ...  # unknown until declared\n".to_owned(),
-        |days| format!("backup_retention_days = {days}\n"),
-    );
+    let backups = backups(setup.backup_retention_days);
     let proxy = match &setup.proxy {
         Some(proxy) => format!(
             "# TLS ends at a reverse proxy. Its client certificate has to come from this authority.\n\

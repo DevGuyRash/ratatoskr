@@ -36333,7 +36333,7 @@
             },
             {
               "additionalProperties": false,
-              "description": "Record that the human knows the space is contradicted. It stays stopped.",
+              "description": "Record that the human knows the space is contradicted. It stays stopped, except where the only evidence is `evidence-journal-conflict`: then this takes the server's present record and the space goes on.",
               "properties": {
                 "space": {
                   "$ref": "#/$defs/SpaceId"
@@ -36853,7 +36853,7 @@
         },
         {
           "additionalProperties": false,
-          "description": "Record that the human knows the space is contradicted. It stays stopped.",
+          "description": "Record that the human knows the space is contradicted. It stays stopped, except where the only evidence is `evidence-journal-conflict`: then this takes the server's present record and the space goes on.",
           "properties": {
             "space": {
               "$ref": "#/$defs/SpaceId"

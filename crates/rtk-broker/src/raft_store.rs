@@ -148,31 +148,40 @@ impl Storage {
         .map_err(|_| crate::error::BrokerError::refused(rtk_types::Outcome::TargetUnavailable))
     }
 
+    /// Open the state at `path`. `None` when there is none and `create` does not allow a new one.
     // OpenRaft prescribes this error type; preserving the full pinned broker ID makes it large.
     #[allow(clippy::result_large_err)]
     pub(crate) async fn open(
         path: std::path::PathBuf,
         compute: Arc<rtk_crypto::ComputePool>,
-    ) -> Result<Self> {
+        create: bool,
+    ) -> Result<Option<Self>> {
         let database = compute
             .submit(move || {
                 let database = rtk_store::EndpointStore::open(path)?;
                 let initial = serde_json::to_vec(&State::default()).map_err(invalid)?;
-                database.with_txn(|tx| {
-                    tx.execute(
-                        "INSERT OR IGNORE INTO endpoint_kv(key,value) VALUES (?1,?2)",
-                        (STATE_KEY, initial),
+                let there = database.with_txn(|tx| {
+                    if create {
+                        tx.execute(
+                            "INSERT OR IGNORE INTO endpoint_kv(key,value) VALUES (?1,?2)",
+                            (STATE_KEY, initial),
+                        )
+                        .map_err(invalid)?;
+                    }
+                    tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM endpoint_kv WHERE key=?1)",
+                        [STATE_KEY],
+                        |row| row.get::<_, bool>(0),
                     )
-                    .map_err(invalid)?;
-                    Ok(())
+                    .map_err(invalid)
                 })?;
-                Ok::<_, rtk_store::StoreError>(database)
+                Ok::<_, rtk_store::StoreError>(there.then_some(database))
             })
             .map_err(io)?
             .await
             .map_err(io)?
             .map_err(io)?;
-        Ok(Self { database, compute })
+        Ok(database.map(|database| Self { database, compute }))
     }
 
     #[allow(clippy::result_large_err)] // Same prescribed error as the storage trait methods.

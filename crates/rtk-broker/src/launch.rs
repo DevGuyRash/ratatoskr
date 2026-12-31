@@ -261,6 +261,32 @@ pub async fn launch(config: &BrokerConfig, restored: bool) -> BrokerResult<Launc
     launch_with_enrollment(config, restored, None).await
 }
 
+/// Reconcile a restored broker whose journals lay beside its database (§19 step 3): nothing can show
+/// what happened after the copy was made, so a person has to take that loss. Without `code` nothing
+/// changes, and [`RestoreReport::acceptance`] is what the person repeats. With it, every request
+/// that may have had an effect is journaled as an evidence gap, the state becomes the server, and
+/// the next ordinary start serves. Journals that show that something is missing are never accepted.
+///
+/// Nobody reaches the broker meanwhile: it listens on a loopback port that nobody knows.
+pub async fn accept_loss(
+    config: &BrokerConfig,
+    restored: bool,
+    code: Option<&str>,
+) -> BrokerResult<RestoreReport> {
+    let mut config = config.clone();
+    config.server.listen = SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0));
+    config.acme = None;
+    config.federation = None;
+    config.state.acceptance = Some(match code {
+        Some(code) => crate::Acceptance::Code(code.to_owned()),
+        None => crate::Acceptance::Ask,
+    });
+    let launched = launch(&config, restored).await?;
+    let report = launched.report.clone();
+    launched.shutdown().await;
+    Ok(report)
+}
+
 /// Start the ordinary broker with an optional supervised device-code service (§4.2).
 pub async fn launch_with_enrollment(
     config: &BrokerConfig,
@@ -398,13 +424,20 @@ impl BrokerConfig {
     /// for, its version and its settings. Empty for a deployment without PostgreSQL.
     #[cfg(feature = "postgres")]
     pub async fn describe_postgres(&self) -> BrokerResult<Vec<PostgresEvidence>> {
-        let mut uses: std::collections::BTreeMap<(&str, &std::path::Path), Vec<&'static str>> =
-            Default::default();
-        let mut used = |conninfo, ca, what| {
-            uses.entry((conninfo, ca)).or_default().push(what);
+        let mut uses = std::collections::BTreeMap::new();
+        let mut used = |conninfo, ca, client, what| {
+            uses.entry((conninfo, ca, client))
+                .or_insert_with(Vec::new)
+                .push(what);
         };
-        if let StoreConfig::Postgres { conninfo, ca, .. } = &self.store {
-            used(conninfo, ca, "store");
+        if let StoreConfig::Postgres {
+            conninfo,
+            ca,
+            client,
+            ..
+        } = &self.store
+        {
+            used(conninfo, ca, client.as_ref(), "store");
         }
         if let JournalTargets::Separate {
             authority,
@@ -415,17 +448,28 @@ impl BrokerConfig {
                 (authority, "journal.authority"),
                 (evidence, "journal.evidence"),
             ] {
-                if let JournalTarget::Postgres { conninfo, ca } = target {
-                    used(conninfo, ca, what);
+                if let JournalTarget::Postgres {
+                    conninfo,
+                    ca,
+                    client,
+                } = target
+                {
+                    used(conninfo, ca, client.as_ref(), what);
                 }
             }
         }
-        if let LeaseConfig::Postgres { conninfo, ca, .. } = &self.lease {
-            used(conninfo, ca, "lease");
+        if let LeaseConfig::Postgres {
+            conninfo,
+            ca,
+            client,
+            ..
+        } = &self.lease
+        {
+            used(conninfo, ca, client.as_ref(), "lease");
         }
         let mut found = Vec::new();
-        for ((conninfo, ca), used_for) in uses {
-            let pool = crate::pg::pool(conninfo, &self.state_path(ca), 1)?;
+        for ((conninfo, ca, client), used_for) in uses {
+            let pool = crate::pg::open(&self.state.dir, conninfo, ca, client, 1).await?;
             found.push(PostgresEvidence {
                 used_for,
                 server: rtk_store_pg::describe_server(&pool).await?,
@@ -446,8 +490,14 @@ impl BrokerConfig {
                 }
             }
             #[cfg(feature = "postgres")]
-            StoreConfig::Postgres { conninfo, ca, .. } => {
-                let pool = crate::pg::pool(conninfo, &self.state_path(ca), 1)?;
+            StoreConfig::Postgres {
+                conninfo,
+                ca,
+                client,
+                ..
+            } => {
+                let pool =
+                    crate::pg::open(&self.state.dir, conninfo, ca, client.as_ref(), 1).await?;
                 rtk_store_pg::PostgresPrimaryStore::check_layout(&pool).await?;
             }
             #[cfg(not(feature = "postgres"))]
@@ -496,6 +546,35 @@ fn standing(config: &BrokerConfig, restored: bool) -> BrokerResult<Option<place:
             claim(directory)?;
             Ok(None)
         }
+    }
+}
+
+pub(crate) const NEEDS_POSTGRES: &str = "a SQLite primary keeps both journals in SQLite or in an \
+     object store: PostgreSQL journals need a PostgreSQL primary, whose cluster their independence \
+     is judged against";
+
+/// Why journals beside a PostgreSQL primary prove nothing after a restore (§19, §25 C3).
+#[cfg(feature = "postgres")]
+pub(crate) const NOT_INDEPENDENT: &str = "the journals need a second PostgreSQL cluster, never the \
+     one that holds the primary, with synchronous_commit = on and synchronous_standby_names = \
+     'ANY 1 (...)', or an object store";
+
+/// A server on PostgreSQL whose journals no restore could rely on still serves, as one on SQLite
+/// does. Its operator learns that at each start and not first from a restore.
+#[cfg(feature = "postgres")]
+fn warn_dependent<J: rtk_store::JournalStore>(journals: &[BrokerResult<J>; 2]) {
+    use rtk_env::log::{Step, note};
+    if journals
+        .iter()
+        .flatten()
+        .any(|journal| journal.qualification() == rtk_store::Qualification::LocalOnly)
+    {
+        note!(
+            Warn,
+            Step::Broker,
+            "a restore cannot rely on these journals: they need an object store or a second \
+             PostgreSQL cluster with a synchronous quorum"
+        );
     }
 }
 
@@ -761,12 +840,7 @@ async fn launch_stores(
                     let restored = copied.is_some();
                     open(config, primary, journals, false, restored, job).await
                 }
-                JournalTargets::Separate { .. } => Err(BrokerError::Config(
-                    "a SQLite primary keeps both journals in SQLite or in an object store: \
-                     PostgreSQL journals need a PostgreSQL primary, whose cluster their \
-                     independence is judged against"
-                        .into(),
-                )),
+                JournalTargets::Separate { .. } => Err(BrokerError::Config(NEEDS_POSTGRES.into())),
             }
         }
         #[cfg(feature = "postgres")]
@@ -774,27 +848,27 @@ async fn launch_stores(
             StoreConfig::Postgres {
                 conninfo,
                 ca,
+                client,
                 spaces,
             },
             targets,
         ) => {
             let restored = copied.is_some();
-            let pool = crate::pg::pool(conninfo, &config.state_path(ca), 16)?;
+            let pool = async |size| {
+                crate::pg::open(&config.state.dir, conninfo, ca, client.as_ref(), size).await
+            };
             let weights = spaces
                 .iter()
                 .map(|entry| (entry.space, entry.weight))
                 .collect();
-            let primary = rtk_store_pg::PostgresPrimaryStore::with_weights(pool, weights).await?;
+            let primary =
+                rtk_store_pg::PostgresPrimaryStore::with_weights(pool(16).await?, weights).await?;
             match targets {
                 JournalTargets::ObjectStore(store) => {
                     let journals = crate::object_store::serving_journals(
                         config,
                         store,
-                        Arc::new(rtk_store_pg::PostgresObjectIndex(crate::pg::pool(
-                            conninfo,
-                            &config.state_path(ca),
-                            4,
-                        )?)),
+                        Arc::new(rtk_store_pg::PostgresObjectIndex(pool(4).await?)),
                         restored,
                         Arc::new(SystemClock),
                     )
@@ -806,6 +880,7 @@ async fn launch_stores(
                     evidence: e @ JournalTarget::Postgres { .. },
                 } => {
                     let journals = pg_journals(config, [a, e], &primary).await?;
+                    warn_dependent(&journals);
                     open(config, primary, journals, true, restored, job).await
                 }
                 JournalTargets::Separate {
@@ -813,6 +888,7 @@ async fn launch_stores(
                     evidence: JournalTarget::Sqlite { path: e },
                 } => {
                     let journals = sqlite_journals(config, a, e, records, copied).await?;
+                    warn_dependent(&journals);
                     let restored = copied.is_some();
                     open(config, primary, journals, true, restored, job).await
                 }
@@ -988,20 +1064,23 @@ pub(crate) async fn pg_journals(
     targets: [&JournalTarget; 2],
     primary: &rtk_store_pg::PostgresPrimaryStore,
 ) -> BrokerResult<[BrokerResult<rtk_store_pg::PostgresJournalStore>; 2]> {
-    let pool = |target: &JournalTarget| {
-        let JournalTarget::Postgres { conninfo, ca } = target else {
+    let open = async |target: &JournalTarget| {
+        let JournalTarget::Postgres {
+            conninfo,
+            ca,
+            client,
+        } = target
+        else {
             return Err(BrokerError::Config(
                 "both journals must use the same backend".into(),
             ));
         };
-        crate::pg::pool(conninfo, &config.state_path(ca), 8)
-    };
-    let open = async |pool| {
+        let pool = crate::pg::open(&config.state.dir, conninfo, ca, client.as_ref(), 8).await?;
         rtk_store_pg::PostgresJournalStore::from_pool(pool, primary)
             .await
             .map_err(BrokerError::from)
     };
-    Ok([open(pool(targets[0])?).await, open(pool(targets[1])?).await])
+    Ok([open(targets[0]).await, open(targets[1]).await])
 }
 
 // The two optional services each come from a different assembler (enrollment, the header policy).
@@ -1059,7 +1138,7 @@ where
         tokio_util::task::TaskTracker::new(),
     );
     let (report, pending) = journals
-        .restore(false, false, &recovery, None, SystemClock.now())
+        .restore(false, false, None, &recovery, None, SystemClock.now())
         .await?;
     if report.mode != ServingMode::Serving || pending.is_some() {
         return Err(BrokerError::refused(rtk_types::Outcome::JournalUnavailable));
@@ -1226,25 +1305,47 @@ where
         #[cfg(feature = "raft")]
         LeaseConfig::Raft {
             members,
+            former,
             path,
             ttl_ms,
         } => {
-            let members = members
-                .iter()
-                .map(|id| {
-                    let bytes = data_encoding::HEXLOWER.decode(id.as_bytes()).map_err(|_| {
-                        BrokerError::Config("a Raft member ID must be 64 hex digits".into())
-                    })?;
-                    Ok(rtk_proto::BrokerId::from_bytes(bytes.try_into().map_err(
-                        |_| BrokerError::Config("a Raft member ID must be 64 hex digits".into()),
-                    )?))
-                })
-                .collect::<BrokerResult<_>>()?;
+            let ids = |listed: &[String]| {
+                listed
+                    .iter()
+                    .map(|id| {
+                        data_encoding::HEXLOWER
+                            .decode(id.as_bytes())
+                            .ok()
+                            .and_then(|bytes| bytes.try_into().ok())
+                            .map(rtk_proto::BrokerId::from_bytes)
+                            .ok_or_else(|| {
+                                BrokerError::Config("a Raft member ID must be 64 hex digits".into())
+                            })
+                    })
+                    .collect::<BrokerResult<std::collections::BTreeSet<_>>>()
+            };
+            let (members, former) = (ids(members)?, ids(former)?);
+            if !members.contains(&holder) {
+                return Err(BrokerError::Config(format!(
+                    "`members` of [lease] does not name this broker. Its member ID is {}, and its \
+                     key for `[[federation.peers]]` of the others is {}",
+                    data_encoding::HEXLOWER.encode(holder.as_bytes()),
+                    data_encoding::HEXLOWER.encode(&keys.verifying_key().to_bytes())
+                )));
+            }
+            if !members.is_disjoint(&former) {
+                return Err(BrokerError::Config(
+                    "`former` of [lease] names a broker that `members` names too".into(),
+                ));
+            }
             Leases::raft(
                 holder,
                 clock.clone(),
                 config.state_path(path),
-                members,
+                crate::raft::Members {
+                    now: members,
+                    former,
+                },
                 rtk_types::DurationMs::from_millis(*ttl_ms),
             )
         }
@@ -1256,9 +1357,10 @@ where
         LeaseConfig::Postgres {
             conninfo,
             ca,
+            client,
             ttl_ms,
         } => {
-            let pool = crate::pg::pool(conninfo, &config.state_path(ca), 4)?;
+            let pool = crate::pg::open(&config.state.dir, conninfo, ca, client.as_ref(), 4).await?;
             Leases::postgres(
                 holder,
                 clock.clone(),
@@ -1383,6 +1485,7 @@ where
     .kt_origin(KT_ORIGIN)
     .member_operated_log(config.state.member_operated_log)
     .restored(restored)
+    .acceptance(config.state.acceptance.clone())
     .embedded(config.state.embedded)
     .postgres(postgres)
     .enrollment(enrollment)

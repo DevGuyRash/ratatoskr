@@ -4449,10 +4449,18 @@
               "$ref": "#/components/schemas/ConsentLine"
             },
             "type": "array"
+          },
+          "told_before": {
+            "description": "Rules the host was given and that the manifest no longer has, in words: the host still\nknows them.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           }
         },
         "required": [
           "rules",
+          "told_before",
           "bridge_opt_ins"
         ],
         "type": "object"
@@ -36028,7 +36036,7 @@
           },
           {
             "additionalProperties": false,
-            "description": "Record that the human knows the space is contradicted. It stays stopped.",
+            "description": "Record that the human knows the space is contradicted. It stays stopped, except where the only evidence is `evidence-journal-conflict`: then this takes the server's present record and the space goes on.",
             "properties": {
               "space": {
                 "$ref": "#/components/schemas/SpaceId"

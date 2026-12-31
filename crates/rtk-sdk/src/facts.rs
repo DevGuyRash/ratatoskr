@@ -7,6 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use rtk_crypto::{KeyClass, StatementClass, VerifyingKey};
+use rtk_env::log::{Step, note};
 pub use rtk_identity::RecoveryBinding;
 use rtk_identity::{
     CommitterAdmission, DeviceSet, DeviceSetChange, IdentityAuthorityKeyCertificate,
@@ -1121,6 +1122,9 @@ pub(crate) struct Marks {
     pub kt_witnesses: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub observed: Vec<([u8; 32], Timestamp)>,
+    /// The furthest head the broker itself stated. `kt` can be behind it, because witnesses follow.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kt_stated: Option<KtTreeHead>,
 }
 
 /// The highest sequencer generation seen in a verified annotation of `space`: generations
@@ -1912,11 +1916,25 @@ pub(crate) fn apply_scoped_feeds(
     })
 }
 
+impl Marks {
+    pub(crate) fn check_heads(&self, kt: KtTreeHead) -> Result<()> {
+        check_log_head(self.kt, kt)?;
+        check_log_head(self.kt_stated, kt)
+    }
+}
+
 pub(crate) fn check_log_head(previous: Option<KtTreeHead>, kt: KtTreeHead) -> Result<()> {
     if let Some(old) = previous
         && (kt.tree_size < old.tree_size
             || (kt.tree_size == old.tree_size && kt.root_hash != old.root_hash))
     {
+        note!(
+            Refused,
+            Step::Journal,
+            "the server's log of keys went back behind a head it had stated",
+            stated = old.tree_size,
+            now = kt.tree_size
+        );
         return Err(SdkError::Outcome(Outcome::PolicyInputStale));
     }
     Ok(())
@@ -1984,7 +2002,8 @@ fn apply_heads(
         return Err(SdkError::Outcome(Outcome::Malformed));
     }
     if let Some(kt) = feeds.kt_head {
-        check_log_head(marks.kt, kt)?;
+        marks.check_heads(kt)?;
+        marks.kt_stated = Some(kt);
         // The broker alone states this head. It does not take the place of one that independent
         // witnesses cosigned while that one counts: the label of a space rests on them (§7.6), and
         // it would fall at every regular read of these feeds.

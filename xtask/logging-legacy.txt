@@ -26,7 +26,7 @@ crates/rtk-broker/src/peer_trust.rs 1
 crates/rtk-broker/src/ping_hook.rs 3
 crates/rtk-broker/src/place.rs 1
 crates/rtk-broker/src/push.rs 1
-crates/rtk-broker/src/raft.rs 1
+crates/rtk-broker/src/raft.rs 2
 crates/rtk-broker/src/retention.rs 4
 crates/rtk-broker/src/server.rs 4
 crates/rtk-broker/src/space.rs 11

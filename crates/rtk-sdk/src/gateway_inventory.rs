@@ -9,6 +9,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 pub(crate) const CONTROL: &str = "rtk-sdk.gateway-inventory";
 const RECORD: &str = "gateway-inventory";
+/// Per space: the declared recipients that keep plaintext on this disk, when nothing but them
+/// makes this device declare that it does.
+const PERSISTING: &str = "egress-persisting";
 /// What a gateway cannot control and therefore declares (§17.4).
 pub const GATEWAY_UNMEDIATED_PATH: &str =
     "delegate fetch/model providers and their logs are outside Ratatoskr control";
@@ -89,11 +92,17 @@ pub(crate) struct Draft {
     pub declaration: EgressDeclaration,
     pub host_parties: BTreeSet<OperatingParty>,
     pending: Option<OutboxId>,
+    /// See [`PERSISTING`].
+    persisting: BTreeSet<DestinationId>,
 }
 
 /// Read in the same transaction that queues the edit. Each control contains the
 /// whole list, so the last open one includes every preceding edit.
 pub(crate) fn draft(ctx: &Ctx<'_>, space: SpaceId) -> Result<Option<Draft>> {
+    let persisting = ctx
+        .tx
+        .get(PERSISTING, space.as_bytes())?
+        .unwrap_or_default();
     use crate::store::kind;
     for (key, ()) in ctx
         .tx
@@ -113,6 +122,7 @@ pub(crate) fn draft(ctx: &Ctx<'_>, space: SpaceId) -> Result<Option<Draft>> {
                 declaration: signed.statement.declaration.statement,
                 host_parties: signed.statement.host_parties,
                 pending: Some(entry.id),
+                persisting,
             }));
         }
     }
@@ -133,6 +143,7 @@ pub(crate) fn draft(ctx: &Ctx<'_>, space: SpaceId) -> Result<Option<Draft>> {
         declaration: own.declaration().clone(),
         host_parties,
         pending: None,
+        persisting,
     }))
 }
 
@@ -189,6 +200,7 @@ impl Draft {
                 },
                 host_parties: BTreeSet::new(),
                 pending: None,
+                persisting: BTreeSet::new(),
             },
         };
         draft.declaration.issued_at = ctx.now;
@@ -196,12 +208,21 @@ impl Draft {
         Ok(draft)
     }
 
+    /// `persisting` is the one of `added` that keeps plaintext on this disk. Once the last of
+    /// those is removed, this device declares again that nothing here does.
     fn replace(
         &mut self,
         removed: &[DestinationId],
         added: impl IntoIterator<Item = Destination>,
-        persists: bool,
+        persisting: Option<DestinationId>,
     ) {
+        let only_these =
+            !self.declaration.persists_plaintext_to_disk || !self.persisting.is_empty();
+        self.persisting.retain(|id| !removed.contains(id));
+        if only_these {
+            self.persisting.extend(persisting);
+            self.declaration.persists_plaintext_to_disk = !self.persisting.is_empty();
+        }
         let list = &mut self.declaration.destinations;
         list.retain(|d| !removed.contains(&d.id));
         for d in added {
@@ -209,12 +230,34 @@ impl Draft {
                 list.push(d);
             }
         }
-        self.declaration.persists_plaintext_to_disk |= persists;
     }
 
     pub(crate) fn queue(self, ctx: &mut Ctx<'_>) -> Result<OutboxId> {
+        ctx.tx.put(
+            PERSISTING,
+            self.declaration.space.as_bytes(),
+            &self.persisting,
+        )?;
         queue(ctx, self.declaration, self.host_parties, None)
     }
+}
+
+/// Queue a declaration its caller wrote whole. What it says of this disk then stands whatever
+/// recipient goes.
+pub(crate) fn queue_whole(
+    ctx: &mut Ctx<'_>,
+    declaration: EgressDeclaration,
+    host_parties: BTreeSet<OperatingParty>,
+    org_attestation: Option<Signed<rtk_labels::inventory::OrgEgressAttestation>>,
+) -> Result<OutboxId> {
+    persists_whatever_goes(ctx, declaration.space)?;
+    queue(ctx, declaration, host_parties, org_attestation)
+}
+
+/// This device's declaration no longer says that it keeps plaintext on account of its declared
+/// recipients alone.
+pub(crate) fn persists_whatever_goes(ctx: &Ctx<'_>, space: SpaceId) -> Result<()> {
+    ctx.tx.delete(PERSISTING, space.as_bytes())
 }
 
 /// Follow the moderator on admission, declaration, replacement and withdrawal.
@@ -237,7 +280,7 @@ pub(crate) fn follow_moderator(
         draft.declaration.destinations.retain(|d| d.id != id);
     }
     let next = route.as_ref().map(|d| d.id);
-    draft.replace(&[], route, false);
+    draft.replace(&[], route, None);
     draft.queue(ctx)?;
     if let Some(id) = next {
         ctx.tx.put("moderator-route", space.as_bytes(), &id)
@@ -246,7 +289,7 @@ pub(crate) fn follow_moderator(
     }
 }
 
-pub(crate) fn queue(
+fn queue(
     ctx: &mut Ctx<'_>,
     mut declaration: EgressDeclaration,
     host_parties: BTreeSet<OperatingParty>,
@@ -375,7 +418,7 @@ pub(crate) fn edit_delegate(
     {
         return Ok(draft.pending);
     }
-    draft.replace(&[destination.id], present.then_some(destination), false);
+    draft.replace(&[destination.id], present.then_some(destination), None);
     draft.queue(ctx).map(Some)
 }
 
@@ -417,10 +460,11 @@ impl Endpoint {
     ) -> Result<OutboxId> {
         self.change_disclosing(move |ctx| {
             let mut draft = Draft::for_edit(ctx, space)?;
+            let id = destination.id;
             draft.replace(
-                &[destination.id],
+                &[id],
                 (!removed).then_some(destination),
-                persists,
+                (persists && !removed).then_some(id),
             );
             draft.queue(ctx)
         })
@@ -428,17 +472,18 @@ impl Endpoint {
     }
 
     /// Apply a list edit to this device's latest declaration, including queued changes (§7.5).
+    /// `persisting` is the one of `added` that keeps plaintext on this disk.
     pub async fn update_egress_destinations(
         &self,
         space: SpaceId,
         removed: Vec<DestinationId>,
         added: Vec<Destination>,
-        persists: bool,
+        persisting: Option<DestinationId>,
     ) -> Result<OutboxId> {
         self.change_disclosing(move |ctx| {
             crate::facts::require_fresh_in(ctx, space)?;
             let mut draft = Draft::for_edit(ctx, space)?;
-            draft.replace(&removed, added, persists);
+            draft.replace(&removed, added, persisting);
             draft.queue(ctx)
         })
         .await
@@ -475,7 +520,7 @@ impl Endpoint {
                 path.id = path
                     .expected_id()
                     .map_err(|e| SdkError::from(e.outcome()))?;
-                draft.replace(&[], [path], false);
+                draft.replace(&[], [path], None);
             }
             draft.declaration.user_backup = true;
             draft.declaration.backup_includes_custodian_keys |= custodian_keys;
@@ -530,7 +575,7 @@ impl Endpoint {
                 unmediated_paths: vec![GATEWAY_UNMEDIATED_PATH.into()],
                 unknown_paths,
             };
-            queue(ctx, declaration, host_parties, None)
+            queue_whole(ctx, declaration, host_parties, None)
         })
         .await
     }

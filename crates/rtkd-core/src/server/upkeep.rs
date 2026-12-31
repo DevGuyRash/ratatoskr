@@ -514,7 +514,9 @@ pub(super) fn configure_witnesses(
     let connection_text = connection.to_toml().map_err(domain)?;
     // What the witnesses signed stays apart from the state it vouches for (§19).
     rtk_ipc::ensure_secure_socket_dir(layout.root.join(WITNESSED))?;
-    let (origin, retained_heads) = match layout.witnessing()? {
+    let held = layout.witnessing()?;
+    let from = held.as_ref().map(|held| held.origin.clone());
+    let (origin, retained_heads) = match held {
         Some(held) if held.policy == policy => (held.origin, held.retained_heads),
         // The heads that others signed say nothing about these witnesses.
         Some(held) => super::journals::next_log(&held)?,
@@ -530,24 +532,7 @@ pub(super) fn configure_witnesses(
     let text = if config.journal.witnessing.is_some() {
         text
     } else {
-        let lines: Vec<_> = super::journals::SECTIONS
-            .into_iter()
-            .filter(|line| text.contains(line))
-            .collect();
-        let line = lines.first().copied().unwrap_or_default();
-        if lines.len() != 1
-            || text.matches(line).count() != 1
-            || text.lines().any(|line| line.trim() == "[journal]")
-        {
-            return Err(Error::refused(
-                Outcome::PolicyDenied,
-                "broker.toml was rearranged: add `witnessing = \"witnessing.rce\"` under [journal] yourself and repeat this",
-            ));
-        }
-        text.replace(
-            line,
-            &format!("[journal]\nwitnessing = \"witnessing.rce\"\n\n{line}"),
-        )
+        super::journals::name_witnessing(&text)?
     };
     let config = rtk_broker::BrokerConfig::parse(&text).map_err(domain)?;
     let file = config.state_path(
@@ -563,6 +548,17 @@ pub(super) fn configure_witnesses(
             "broker.toml names a witnessing file of your own: change that one",
         ));
     }
+    // Before it takes effect, so that a backup from before it leads to the heads signed after it.
+    rtk_broker::mirror::record_change(
+        &layout.broker(),
+        &layout.root.join(WITNESSED),
+        rtk_broker::mirror::WitnessChange {
+            from,
+            to: witnessing.clone(),
+            connection: connection_text.clone(),
+        },
+    )
+    .map_err(domain)?;
     crate::connection::replace(
         &layout.broker(),
         super::journals::WITNESSING,

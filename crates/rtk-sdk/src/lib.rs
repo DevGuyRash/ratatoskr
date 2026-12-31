@@ -343,7 +343,7 @@ pub use client::{
     SessionStep,
 };
 pub use conformance::{ReleaseTrust, VerifiedRelease};
-pub use contradiction::{Acknowledge, Fork, Regression, Trouble};
+pub use contradiction::{Acknowledge, EVIDENCE_CONFLICT, Fork, Regression, Trouble};
 pub use contradiction_notice::{ContradictionNotice, StoppedSpace};
 pub use declaration::{DeviceKeys, IssuedPosture};
 pub use delegate::{

@@ -56,6 +56,8 @@ pub(crate) fn rejoin_state(tx: &Tx<'_>) -> Result<RejoinState> {
 /// Present from the return of a space of the own broker until the feeds are read again: what was read
 /// before it says nothing of that space, so it does not end the hold on E2/E3 work (§4.6 step 5).
 const FEEDS_OWED: &[u8] = b"rejoin-feeds-owed";
+/// The same for one space that a partner's broker sequences and that is held ([`PARTNER_HELD`]).
+const PARTNER_FEEDS_OWED: &str = "partner-space-feeds-owed";
 
 /// Record, with the Welcome's acceptance, that a rejoining space was readmitted. Its request is
 /// spent: a later restore asks again with a fresh KeyPackage. Under a hold, the feeds and every
@@ -64,7 +66,13 @@ const FEEDS_OWED: &[u8] = b"rejoin-feeds-owed";
 pub(crate) fn readmitted(tx: &Tx<'_>, space: SpaceId) -> Result<()> {
     tx.delete(FLOW, space.as_bytes())?;
     tx.delete(READMITTERS, space.as_bytes())?;
-    if !rejoin_state(tx)?.resync_pending || crate::sequencer::partner(tx, space)?.is_some() {
+    if crate::sequencer::partner(tx, space)?.is_some() {
+        if tx.exists(PARTNER_HELD, space.as_bytes())? {
+            tx.put(PARTNER_FEEDS_OWED, space.as_bytes(), &())?;
+        }
+        return Ok(());
+    }
+    if !rejoin_state(tx)?.resync_pending {
         return Ok(());
     }
     for space in resynced(tx)? {
@@ -73,10 +81,17 @@ pub(crate) fn readmitted(tx: &Tx<'_>, space: SpaceId) -> Result<()> {
     tx.put(kind::SINGLETON, FEEDS_OWED, &())
 }
 
-/// The own broker answered for both its feeds in every space there is now. Heads that come without the
-/// question, as over the local API, do not say which spaces they cover, and settle nothing.
-pub(crate) fn feeds_read(tx: &Tx<'_>) -> Result<()> {
-    tx.delete(kind::SINGLETON, FEEDS_OWED)
+/// A broker, the own one or a `partner`'s, answered for both its feeds in `spaces`, which are all it
+/// sequences now. Heads that come without the question, as over the local API, do not say which
+/// spaces they cover, and settle nothing.
+pub(crate) fn feeds_read(tx: &Tx<'_>, partner: Option<&Partner>, spaces: &[SpaceId]) -> Result<()> {
+    if partner.is_none() {
+        return tx.delete(kind::SINGLETON, FEEDS_OWED);
+    }
+    for space in spaces {
+        tx.delete(PARTNER_FEEDS_OWED, space.as_bytes())?;
+    }
+    Ok(())
 }
 
 /// Whether nobody is left to commit this device's fresh leaf: the restored state knows no other
@@ -912,12 +927,16 @@ impl Endpoint {
         space: SpaceId,
     ) -> Result<()> {
         // A device that stopped because it missed a control is not held, and comes back all the same.
-        let (held, owed, away) = self
+        let (held, owed, away, unfed) = self
             .run(move |ctx| {
                 Ok((
                     ctx.tx.exists(PARTNER_HELD, space.as_bytes())?,
                     crate::missed::evidence_owed(ctx.tx, space)?,
                     asks(ctx, &space::load(ctx.tx, space)?)?,
+                    match ctx.tx.exists(PARTNER_FEEDS_OWED, space.as_bytes())? {
+                        true => crate::sequencer::partner(ctx.tx, space)?,
+                        false => None,
+                    },
                 ))
             })
             .await?;
@@ -927,12 +946,18 @@ impl Endpoint {
         if !held && !owed {
             return Ok(());
         }
+        // It came back after this round had read the partner's feeds.
+        if unfed.is_some() {
+            crate::secret_gate::read_feeds_of(self, client, unfed).await?;
+        }
         client.synchronize_evidence(space).await?;
         if !held {
             return Ok(());
         }
         self.run(move |ctx| {
-            if crate::burn_sync::unread(ctx.tx, space)? {
+            if ctx.tx.exists(PARTNER_FEEDS_OWED, space.as_bytes())?
+                || crate::burn_sync::unread(ctx.tx, space)?
+            {
                 return Err(SdkError::Outcome(Outcome::PolicyInputStale));
             }
             if ctx.tx.get::<bool>(PARTNER_HELD, space.as_bytes())? == Some(true) {
@@ -965,6 +990,7 @@ impl Endpoint {
                 crate::contradiction::settled(ctx.tx, space)?;
             }
             record.state = SpaceState::Removed;
+            crate::contradiction::loss_over(ctx, space)?;
             crate::removal::forget(ctx.tx, space)?;
             crate::links::left(ctx, space)?;
             space::store(ctx.tx, &record)?;
@@ -997,6 +1023,14 @@ impl Endpoint {
                 .await
                 .is_ok_and(|answered| answered)
         {
+            return Ok(());
+        }
+        // The request takes a position in the log. While the broker's record is short, other members
+        // may hold something else there, and the space would stop at them (§4.6, §19).
+        if !self.compared(client, space).await? {
+            if let Some(flow) = flow.filter(|flow| flow.sent) {
+                self.answered(client, space, flow.request).await?;
+            }
             return Ok(());
         }
         let flow = match flow {
@@ -1057,6 +1091,33 @@ impl Endpoint {
         }
         self.answered(client, space, flow.request).await?;
         Ok(())
+    }
+
+    /// Whether the broker's record of `space` reaches as far as this device knows that it went. Asked
+    /// each time, so that a device that waits also learns when the record is whole again.
+    async fn compared(&self, client: &crate::BrokerClient, space: SpaceId) -> Result<bool> {
+        let signed = match client.synchronize_space_burns(space).await {
+            Ok(signed) => signed,
+            // A member removed this device meanwhile, so the broker tells it nothing about the
+            // space. It took that removal into the record it has now.
+            Err(error)
+                if matches!(
+                    error.outcome(),
+                    Outcome::NotFound | Outcome::NotAdmitted | Outcome::PolicyDenied
+                ) =>
+            {
+                return Ok(true);
+            }
+            Err(error) => {
+                // Only a loss that is known makes it wait for an answer.
+                let lost = self
+                    .run(move |ctx| crate::contradiction::lost(ctx.tx, space))
+                    .await?;
+                return if lost { Err(error) } else { Ok(true) };
+            }
+        };
+        self.run_changed(move |ctx| crate::contradiction::compared(ctx, space, signed))
+            .await
     }
 
     /// Join through the Welcome that answers `request`, if there is one. One that comes before this

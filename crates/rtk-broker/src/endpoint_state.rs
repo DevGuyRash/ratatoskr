@@ -113,7 +113,7 @@ where
     let scope = Scope::Principal(caller.principal);
     let lock = shared.scope_lock(scope);
     let guard = lock.lock().await;
-    let body = if matches!(frame.op.as_str(), "endpoint.register" | "gateway.register") {
+    let body = if frame.op == "endpoint.register" {
         let signed: Signed<DeviceState> = crate::wire::decode(&frame.body)?;
         let state = signed.verify(&caller.key)?;
         if state.device != caller.device || state.epochs.len() > 1024 {

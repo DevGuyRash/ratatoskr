@@ -1,5 +1,6 @@
 //! PRD §5.1 and §19. Moving, replacing and trying copies of a personal server.
-use super::{Backend, Env, personal};
+use super::*;
+use rtk_store::{JournalStore as _, SqliteJournalStore};
 
 /// A copy as `cp -a` makes it. The daemon rewrites broker.toml when it starts the copy.
 fn copy_installation(from: &std::path::Path, to: &std::path::Path) -> std::path::PathBuf {
@@ -82,7 +83,7 @@ async fn the_named_way_does_not_close_a_complete_replacement() {
     assert!(
         refusal.contains("move the original")
             && refusal.contains("--restored")
-            && refusal.contains("permanently")
+            && refusal.contains("--accept-loss")
             && refusal.contains("authority")
             && refusal.contains("E2/E3"),
         "{refusal}"
@@ -91,6 +92,91 @@ async fn the_named_way_does_not_close_a_complete_replacement() {
     assert_eq!(start(&other, false).await, "Serving");
     assert_eq!(start(&other, true).await, "EvidenceGap");
     assert_eq!(start(&other, false).await, "EvidenceGap");
+}
+
+/// PRD §19 step 3: a restored broker stays closed "until an operator reconciles". Its journals lay
+/// beside its database, so what the operator accepts is that they end with the copy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_operator_accepts_what_a_restored_copy_may_miss() {
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let root = env.path("personal");
+    let path = personal(&env, &root);
+    let config = rtk_broker::BrokerConfig::load(&path).unwrap();
+    let (alice_id, bob_id) = (env.org.identity(), env.org.identity());
+    let broker = rtk_broker::launch(&config, false).await.unwrap();
+    let mut alice = Client::connect(broker.local_addr, &env.ca, &alice_id).await;
+    let mut bob = Client::connect(broker.local_addr, &env.ca, &bob_id).await;
+    let (space, _) = space_with(&mut alice, &mut [&mut bob]).await;
+    let open = request_and_claim(&mut bob, space, EffectClass::E3).await;
+    alice.close().await;
+    bob.close().await;
+    broker.shutdown().await;
+
+    assert_eq!(start(&path, true).await, "EvidenceGap");
+    let shown = rtk_broker::accept_loss(&config, false, None).await.unwrap();
+    assert_eq!(shown.mode, ServingMode::FailClosed);
+    let old = shown.acceptance.clone().unwrap();
+    assert!(shown.loss().contains(&open.to_string()), "{}", shown.loss());
+    assert_eq!(
+        start(&path, false).await,
+        "EvidenceGap",
+        "asking changes nothing"
+    );
+    // That start took a generation, so this is no longer the state that was shown.
+    assert!(
+        rtk_broker::accept_loss(&config, false, Some(&old))
+            .await
+            .is_err()
+    );
+    let shown = rtk_broker::accept_loss(&config, false, None).await.unwrap();
+    let code = shown.acceptance.unwrap();
+    assert_ne!(code, old);
+    let accepted = rtk_broker::accept_loss(&config, false, Some(&code))
+        .await
+        .unwrap();
+    assert_eq!(accepted.mode, ServingMode::Serving);
+    assert_eq!(accepted.acceptance, None);
+
+    // An ordinary start from now on. It takes authority events, and the uncertain request stays so.
+    let broker = rtk_broker::launch(&config, false).await.unwrap();
+    assert_eq!(broker.mode(), ServingMode::Serving);
+    assert!(broker.copied.is_none());
+    let mut alice = Client::connect(broker.local_addr, &env.ca, &alice_id).await;
+    let mut bob = Client::connect(broker.local_addr, &env.ca, &bob_id).await;
+    create_space(&mut alice).await;
+    let reply = bob
+        .call(&attempt(
+            &bob_id,
+            space,
+            open,
+            Generation(1),
+            EffectClass::E3,
+        ))
+        .await;
+    assert_eq!(
+        refused(&reply),
+        Outcome::OutcomeUnknown {
+            reason: Some(UnknownReason::EvidenceGap)
+        }
+    );
+    alice.close().await;
+    bob.close().await;
+    broker.shutdown().await;
+    // The mark is in the journal, so it outlives another restore of the database alone.
+    let evidence = SqliteJournalStore::open(root.join("broker").join(&Stores::main(&env).evidence));
+    let entries = evidence
+        .unwrap()
+        .read_from(Scope::Space(space), 1, 128)
+        .await
+        .unwrap();
+    let named = open.as_bytes();
+    assert!(
+        entries.iter().any(
+            |entry| entry.body().windows(named.len()).any(|part| part == named)
+                && entry.position() == entries.last().unwrap().position()
+        ),
+        "the last entry names the request as an evidence gap"
+    );
 }
 
 /// README: "run `rtkd broker --config DIR/broker/broker.toml --restored` once with the
@@ -110,7 +196,7 @@ async fn the_documented_command_on_a_fresh_copy_spares_the_original() {
             && said.contains(&*copy.to_string_lossy())
             && said.contains("dir")
             && said.contains("move the original")
-            && said.contains("permanently"),
+            && said.contains("--accept-loss"),
         "{said}"
     );
     assert_eq!(start(&config, false).await, "Serving", "the original");

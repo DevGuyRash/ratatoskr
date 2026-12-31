@@ -793,6 +793,7 @@ impl Postgres {
                         name.await
                     ),
                     ca: authority,
+                    client: None,
                 }
             }
         };
