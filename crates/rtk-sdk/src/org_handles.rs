@@ -290,7 +290,10 @@ impl Endpoint {
             .ok_or(SdkError::Outcome(Outcome::TargetUnavailable))?;
         self.run(move |ctx| {
             let log = crate::partner::log_of(ctx.tx, &ctx.inner.trust, org)?;
-            let entry = log.principal_entry(ctx, principal, &proof)?;
+            if proof.lookup.identifier != rtk_kt::LookupIdentifier::Principal(principal) {
+                return Err(Outcome::SignatureInvalid.into());
+            }
+            let (entry, head) = log.lookup_with_head(ctx, &proof)?;
             let [credential] = entry.credentials.as_slice() else { return Err(Outcome::PolicyDenied.into()) };
             if credential.org != org || credential.expiry <= ctx.now || entry.devices.is_empty()
                 || !entry.attributes.iter().any(|a| matches!(a, rtk_kt::KtAttribute::Handle(b)
@@ -302,7 +305,7 @@ impl Endpoint {
                     rtk_kt::KtAttribute::ExternalKeyRole(binding) if binding.role == rtk_proto::BindingRole::Controller.kt_name() => Some(binding.clone()),
                     _ => None,
                 }).collect(),
-                size: proof.lookup.head.size,
+                head,
                 credential: rtk_proto::PrincipalCredential {
                 handle: Some(handle.as_str()),
                 controller_set: entry.controller_set.clone(),
@@ -314,9 +317,15 @@ impl Endpoint {
 
 /// Current controller set and role records read together from one verified principal lookup.
 pub struct SuccessorIdentity {
-    pub credential: rtk_proto::PrincipalCredential,
+    credential: rtk_proto::PrincipalCredential,
     roles: Vec<rtk_kt::ExternalKeyRoleBinding>,
-    size: u64,
+    head: rtk_kt::FreshHead,
+}
+
+impl SuccessorIdentity {
+    pub fn credential(&self) -> &rtk_proto::PrincipalCredential {
+        &self.credential
+    }
 }
 
 impl Endpoint {
@@ -327,6 +336,8 @@ impl Endpoint {
         to: &SuccessorIdentity,
     ) -> Result<bool> {
         let now = self.now();
+        from.head.require_current(now)?;
+        to.head.require_current(now)?;
         Ok(proof.complete_at_heads(
             &from.credential,
             &to.credential,
@@ -338,9 +349,9 @@ impl Endpoint {
                     to
                 };
                 side.roles.iter().any(|role| {
-                    role.key_fingerprint == id.as_bytes()
+                    role.key_fingerprint.as_slice() == id.as_bytes()
                         && role.expires_at.is_some()
-                        && rtk_kt::verify_role_binding(role, side.size, now).is_ok()
+                        && rtk_kt::verify_role_binding(role, side.head.head().size, now).is_ok()
                 })
             },
             self.inner.webauthn(),

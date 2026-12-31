@@ -298,7 +298,7 @@ async fn successor(
         .successor_identity(&kt, state, &input.to, input.to_principal, false)
         .await
         .map_err(domain)?;
-    let (old, new) = (&from.credential, &to.credential);
+    let (old, new) = (from.credential(), to.credential());
     let proof = input
         .proof
         .take()
