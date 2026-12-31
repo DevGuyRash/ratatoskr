@@ -1361,6 +1361,9 @@ pub struct OrgRootView {
     /// root is pinned by hand.
     #[schemars(with = "Option<Via<Timestamp>>")]
     pub compromised_since: Option<Timestamp>,
+    /// A signed rotation covered by the declaration and how to recover.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotation_warning: Option<String>,
     /// The signers a rotation needs beside the root, in hexadecimal.
     pub signers: Vec<String>,
     /// How many of them. None were pinned when this is 0, and the root changes only by hand.

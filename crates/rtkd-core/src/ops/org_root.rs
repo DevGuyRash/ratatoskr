@@ -88,32 +88,9 @@ pub(super) async fn dispatch(
                 .decode()
                 .map_err(|_| Error::malformed("org root statement"))?;
             let org = statement.org();
-            if let rtk_identity::OrgRootStatement::Rotation { rotation } = &statement {
-                let current = endpoint.org_root(org).await.map_err(domain)?;
-                let step = &rotation.rotation;
-                if let Some(since) = current.compromised_since()
-                    && current.generation().checked_add(1) == Some(step.generation)
-                    && step.issued_at >= since
-                    && rotation.verify(&current).is_ok()
-                {
-                    use rtk_env::log::{Step, note};
-                    note!(
-                        Warn,
-                        Step::Api,
-                        "root compromise covers the proposed rotation, independent pin required",
-                        org,
-                        outcome = Outcome::PolicyDenied
-                    );
-                    return Err(Error::Explained {
-                        outcome: Outcome::PolicyDenied,
-                        reason: format!(
-                            "The root compromise declaration for {org} begins at {} and covers the signed rotation to generation {} dated {}. Admissions stay stale. Compare the replacement fingerprint with the operator separately and run rtkd org-root repin.",
-                            since.rfc3339(),
-                            step.generation,
-                            step.issued_at.rfc3339()
-                        ),
-                    });
-                }
+            let current = endpoint.org_root(org).await.map_err(domain)?;
+            if let Some(covered) = current.covered_rotation(&statement, endpoint.now()) {
+                return Err(crate::org_root::covered(org, covered));
             }
             endpoint
                 .publish_org_root(&*runtime.sequencer().await?, statement)
@@ -132,6 +109,11 @@ pub(super) async fn dispatch(
             root: hex(&root.key()),
             generation: root.generation(),
             compromised_since: root.compromised_since(),
+            rotation_warning: endpoint
+                .covered_rotation(org)
+                .await
+                .map_err(domain)?
+                .map(|covered| crate::org_root::warning(org, covered)),
             signers: root
                 .signers()
                 .map(|signers| signers.keys.iter().map(hex).collect())

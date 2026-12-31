@@ -81,6 +81,38 @@ async fn a_rotated_root_is_relayed_and_a_compromised_one_makes_admissions_stale(
     let unsigned = rotation.clone();
     rotation.add_signer(&pki.authority).unwrap();
     let statement = OrgRootStatement::Rotation { rotation };
+    let late = Member::enroll(&pki, 9311, PrincipalKind::Human).await;
+    let declaration = Signed::sign(
+        RootCompromiseStatement {
+            org: pki.org,
+            root: pki.root.verifying_key(),
+            compromised_since: now,
+        },
+        &pki.root,
+    )
+    .unwrap();
+    late.endpoint
+        .relay_org_root(OrgRootStatement::Compromise(declaration))
+        .await
+        .unwrap();
+    assert!(
+        !late
+            .endpoint
+            .relay_org_root(statement.clone())
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        late.endpoint.covered_rotation(pki.org).await.unwrap(),
+        Some((now, 1, now))
+    );
+    assert!(
+        late.endpoint
+            .org_root(pki.org)
+            .await
+            .unwrap()
+            .is_compromised()
+    );
     // Without the org's signer it does not verify.
     let unsigned = OrgRootStatement::Rotation { rotation: unsigned };
     assert!(alice.endpoint.relay_org_root(unsigned).await.is_err());

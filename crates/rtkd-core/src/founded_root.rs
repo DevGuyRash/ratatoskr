@@ -254,6 +254,32 @@ pub async fn rotate(state: &Path, keys: Vec<VerifyingKey>, threshold: Option<u8>
     })
 }
 
+// The endpoint may already have followed the public step in a space.
+// In either order, never install a successor covered by a compromise.
+async fn successor(
+    runtime: &EndpointRuntime,
+    anchor: &TrustAnchor,
+    statement: &rtk_identity::OrgRootStatement,
+) -> Result<rtk_identity::OrgRoot> {
+    let observed = runtime
+        .endpoint()
+        .org_root(anchor.org)
+        .await
+        .map_err(domain)?;
+    let now = runtime.endpoint().now();
+    if let Some(covered) = observed.covered_rotation(statement, now) {
+        return Err(org_root::covered(anchor.org, covered));
+    }
+    let mut live = anchor.org_root().map_err(domain)?;
+    if !live.apply(statement, now).map_err(domain)?
+        || (observed.key() != anchor.root
+            && (observed.key() != live.key() || observed.is_compromised()))
+    {
+        return Err(Error::denied("the rotation does not follow this root"));
+    }
+    Ok(live)
+}
+
 /// Install only a complete successor to the local pin, preserving key custody.
 pub(crate) async fn install(state: &Path, input: &mut DeviceInput) -> Result<()> {
     let carried: org_root::Rotation =
@@ -268,18 +294,8 @@ pub(crate) async fn install(state: &Path, input: &mut DeviceInput) -> Result<()>
         else {
             return Err(Error::malformed("root rotation"));
         };
-        let observed = runtime
-            .endpoint()
-            .org_root(anchor.org)
-            .await
-            .map_err(domain)?;
-        let mut live = anchor.org_root().map_err(domain)?;
-        if observed.is_compromised()
-            || (observed.key() != anchor.root && observed.key() != signed.rotation.new_root)
-            || !live
-                .apply(&carried.statement, runtime.endpoint().now())
-                .map_err(domain)?
-            || signed.rotation.authorities.len() != 1
+        let live = successor(&runtime, &anchor, &carried.statement).await?;
+        if signed.rotation.authorities.len() != 1
             || signed.rotation.authorities[0].key != pin.authority()?.key
         {
             return Err(Error::denied("the rotation does not follow this root"));
@@ -835,19 +851,11 @@ impl Online {
             let next = carried.next.ok_or_else(|| {
                 Error::malformed("offline rotation needs its public configuration")
             })?;
-            let mut live = runtime
-                .endpoint()
-                .org_root(anchor.org)
-                .await
-                .map_err(domain)?;
+            let live = successor(&runtime, &anchor, &carried.statement).await?;
             let rtk_identity::OrgRootStatement::Rotation { rotation } = &carried.statement else {
                 return Err(Error::malformed("root rotation"));
             };
-            if live.key() != anchor.root
-                || !live
-                    .apply(&carried.statement, runtime.endpoint().now())
-                    .map_err(domain)?
-                || next.anchor.org != anchor.org
+            if next.anchor.org != anchor.org
                 || next.anchor.root != live.key()
                 || next.anchor.generation != live.generation()
                 || next.anchor.signers.as_ref() != live.signers()

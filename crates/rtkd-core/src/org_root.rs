@@ -1034,3 +1034,29 @@ pub(crate) async fn sign_destinations(
     write(out, &rtk_codec::to_vec(&signed).map_err(domain)?)?;
     print(&serde_json::json!({"organization": org, "generation": generation, "list": out}))
 }
+
+pub(crate) fn warning(
+    org: rtk_types::OrgId,
+    (since, generation, issued): (Timestamp, u64, Timestamp),
+) -> String {
+    format!(
+        "The root compromise declaration for {org} begins at {} and covers the signed rotation to generation {generation} dated {}. Admissions stay stale. Compare the replacement fingerprint with the operator separately and run rtkd org-root repin.",
+        since.rfc3339(),
+        issued.rfc3339()
+    )
+}
+
+pub(crate) fn covered(org: rtk_types::OrgId, dates: (Timestamp, u64, Timestamp)) -> Error {
+    use rtk_env::log::{Step, note};
+    note!(
+        Warn,
+        Step::Admission,
+        "root compromise covers the proposed rotation, independent pin required",
+        org,
+        outcome = Outcome::PolicyDenied
+    );
+    Error::Explained {
+        outcome: Outcome::PolicyDenied,
+        reason: warning(org, dates),
+    }
+}

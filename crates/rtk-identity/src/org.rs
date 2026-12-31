@@ -357,6 +357,27 @@ impl OrgRoot {
             && signed.complete().is_ok()
     }
 
+    /// Both statements are authentic, but the declared interval covers
+    /// this successor. Keep the current pin and explain the conflict (§18.6).
+    pub fn covered_rotation(
+        &self,
+        statement: &OrgRootStatement,
+        now: Timestamp,
+    ) -> Option<(Timestamp, u64, Timestamp)> {
+        let OrgRootStatement::Rotation { rotation } = statement else {
+            return None;
+        };
+        let since = self.compromised_since?;
+        let step = &rotation.rotation;
+        if step.issued_at < since {
+            return None;
+        }
+        let mut healthy = self.clone().for_history();
+        healthy.compromised_since = None;
+        healthy.apply_rotation(rotation, now).ok()?;
+        Some((since, step.generation, step.issued_at))
+    }
+
     /// Apply a relayed statement; `true` when it changed this root. A rotation already applied,
     /// or older than the state held, changes nothing.
     pub fn apply(
