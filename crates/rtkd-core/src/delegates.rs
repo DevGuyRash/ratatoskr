@@ -132,6 +132,22 @@ fn absolute(headers: &http::HeaderMap, path: &str) -> Result<http::Uri> {
         .map_err(|_| Error::malformed("request address"))
 }
 
+impl Live {
+    /// `context`, as what this delegate asks for is judged there: by the construction it runs in
+    /// (§12.5, §17.5), whatever its parent's is.
+    pub(crate) fn asking(&self, context: Arc<DispatchContext>) -> Arc<DispatchContext> {
+        let mut asked = (*context).clone();
+        if self.confined {
+            asked.classes.enforcement = rtk_types::EnforcementClass::X2;
+            asked.classes.custodian = rtk_types::CustodianClass::Sc2;
+        } else if asked.confined().is_some() {
+            asked.classes.enforcement = rtk_types::EnforcementClass::X0;
+            asked.classes.custodian = rtk_types::CustodianClass::Sc3;
+        }
+        Arc::new(asked)
+    }
+}
+
 /// A delegate that can act now.
 pub struct Live {
     pub delegate: LocalDelegate,

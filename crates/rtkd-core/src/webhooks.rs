@@ -519,7 +519,8 @@ pub(crate) async fn shared_secret(
 /// This endpoint uses a webhook's secret itself, and a custodian it can drive refuses every such
 /// use (§7.11, §17.5): say so before anyone is told of a webhook that could never work.
 pub(crate) async fn usable_custody(context: &DispatchContext) -> Result<()> {
-    let classes = context.current_classes().await;
+    // Whoever asks for the webhook, the daemon signs its deliveries.
+    let classes = context.own().current_classes().await;
     if classes.custodian == rtk_types::CustodianClass::Sc3
         || classes.enforcement == rtk_types::EnforcementClass::X0
     {

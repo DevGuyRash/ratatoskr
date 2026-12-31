@@ -6688,6 +6688,7 @@ dependencies = [
  "rand_core 0.6.4",
  "rcgen",
  "reqwest",
+ "rtk-adapters",
  "rtk-api",
  "rtk-authority",
  "rtk-bridges",

@@ -96,8 +96,8 @@ pub(crate) async fn require_member(
         })
 }
 
+#[derive(Clone)]
 struct Cell {
-    #[cfg_attr(not(feature = "notify"), expect(dead_code))]
     id: rtk_secrets::CellId,
     key: SigningKey,
     attestation: Vec<u8>,
@@ -108,8 +108,9 @@ struct Cell {
 /// handed the custodian. It holds nothing of the daemon, which every call is given.
 #[derive(Default)]
 pub(crate) struct BoundUses {
-    /// A cell is registered for one principal, whose uses alone it performs.
-    cells: tokio::sync::Mutex<BTreeMap<rtk_types::PrincipalId, Cell>>,
+    /// A cell is registered for one principal, whose uses alone it performs, and apart for its confined
+    /// agents and for everybody else.
+    cells: tokio::sync::Mutex<BTreeMap<(rtk_types::PrincipalId, bool), Cell>>,
     /// The generations the custodian was handed in this process; it keeps them across restarts.
     held: tokio::sync::Mutex<BTreeSet<(SecretHandleId, rtk_types::Generation)>>,
 }
@@ -122,6 +123,7 @@ impl BoundUses {
     /// uses and again after a restart.
     async fn hold(
         &self,
+        context: &DispatchContext,
         gate: &impl UseGate,
         handle: SecretHandleId,
         record: &secret_state::Usable,
@@ -135,6 +137,15 @@ impl BoundUses {
             .payload
             .clone()
             .ok_or_else(|| Error::refused(Outcome::CeremonyRequired, "credential activation"))?;
+        if let (Some(_), Some(peer)) = (context.confined(), &context.custodian) {
+            // An ordinary install takes S2 only for a cell of a confined agent.
+            let now = context.endpoint()?.endpoint().now();
+            let cell = self.cell(context, gate, now).await?;
+            peer.accept_in_cell(payload, record.facts.clone(), cell.id)
+                .await?;
+            held.insert(generation);
+            return Ok(());
+        }
         match gate
             .ask(GateCall::Accept {
                 payload,
@@ -154,23 +165,38 @@ impl BoundUses {
     }
 
     /// The endpoint's execution cell, registered with the custodian and renewed before it
-    /// lapses. An unconfined endpoint is not an isolated cell: the custodian rates its
-    /// custody accordingly (PRD §17.5).
+    /// lapses. The custodian rates it by who asks (PRD §17.5): one for an agent that the launcher
+    /// confined is isolated, and one for any other program is not.
     async fn cell(
         &self,
         context: &DispatchContext,
         gate: &impl UseGate,
         now: Timestamp,
-    ) -> Result<(SigningKey, Vec<u8>)> {
+    ) -> Result<Cell> {
         let principal = context.endpoint()?.principal();
+        let confined = context.confined();
+        let whose = (principal, confined.is_some());
         let mut cells = self.cells.lock().await;
-        if let Some(cell) = cells.get(&principal)
+        if let Some(cell) = cells.get(&whose)
             && now.saturating_add(DurationMs::from_mins(1)) < cell.valid_until
         {
-            return Ok((cell.key.clone(), cell.attestation.clone()));
+            return Ok(cell.clone());
         }
         let key = SigningKey::generate(&mut OsRng, KeyClass::Session);
         let valid_until = now.saturating_add(CELL_LIFETIME);
+        if let (Some(confined), Some(peer)) = (confined, &context.custodian) {
+            let (id, attestation) = peer
+                .isolated_cell(confined, principal, key.verifying_key(), valid_until)
+                .await?;
+            let cell = Cell {
+                id,
+                key,
+                attestation,
+                valid_until,
+            };
+            cells.insert(whose, cell.clone());
+            return Ok(cell);
+        }
         let answer = gate
             .ask(GateCall::RegisterCell {
                 kind: CellKind::Execution,
@@ -187,16 +213,14 @@ impl BoundUses {
                 _ => Error::malformed("execution cell reply"),
             });
         };
-        cells.insert(
-            principal,
-            Cell {
-                id: cell,
-                key: key.clone(),
-                attestation: attestation.clone(),
-                valid_until,
-            },
-        );
-        Ok((key, attestation))
+        let cell = Cell {
+            id: cell,
+            key,
+            attestation,
+            valid_until,
+        };
+        cells.insert(whose, cell.clone());
+        Ok(cell)
     }
 
     /// A direct use owns these cells until its last possible release. Their
@@ -226,7 +250,7 @@ impl BoundUses {
     ) -> Result<()> {
         let runtime = context.endpoint()?;
         let handle = record.policy.handle;
-        self.hold(gate, handle, record).await?;
+        self.hold(context, gate, handle, record).await?;
         rtk_sdk::secret_driver::bound::record_denial(
             runtime.endpoint(),
             &crate::secret_register::Transport(gate),
@@ -285,7 +309,7 @@ impl BoundUses {
             context.classes.enforcement,
         )
         .await?;
-        self.hold(gate, handle, &record).await?;
+        self.hold(context, gate, handle, &record).await?;
         let carried = crate::secret_reception::carry_feed(
             &runtime,
             gate,
@@ -310,7 +334,9 @@ impl BoundUses {
             .await
             .map_err(|error| Error::refused(error.outcome(), "credential gate facts"))?;
         let now = endpoint.now();
-        let (key, attestation) = self.cell(context, gate, now).await?;
+        let Cell {
+            key, attestation, ..
+        } = self.cell(context, gate, now).await?;
         let mut nonce = [0; 32];
         rand_core::RngCore::fill_bytes(&mut OsRng, &mut nonce);
         let (space, request_id) = space.unwrap_or_else(|| {

@@ -483,9 +483,11 @@ pub fn classify(host: &HostProbe, context: ClassContext<'_>) -> PlatformReport {
         _ => "local custodian separation is not built for this platform".into(),
     };
     let s2_guidance = (install == InstallType::User
-        && matches!(host.platform, Platform::MacOs | Platform::Windows | Platform::FreeBsd)
+        && (matches!(host.platform, Platform::MacOs | Platform::Windows | Platform::FreeBsd)
+            || host.platform == Platform::Linux && host.sandbox.failed_layer.is_none())
         && sc.class == CustodianClass::Sc3)
         .then_some(match host.platform {
+            Platform::Linux => "Agents that Ratatoskr confines use S2 secrets here at SC-2. Every other program of your account can reach your keys, so S2 is refused to it, and to what the daemon does by itself. Start the agent confined, or use a system install, which an administrator makes with rtk install --system, or a remote custodian (SC-1), set up on another machine with `rtkd remote-custodian`.",
             Platform::MacOs => "The programs of your account can reach your keys. S2 needs a system install, which an administrator makes with rtk install --system, or a remote custodian (SC-1), set up on another machine with `rtkd remote-custodian`.",
             Platform::Windows => "The programs of your account can reach your keys. S2 needs a system install for an account that does not administer this computer, which an administrator makes with rtk install --system, or a remote custodian (SC-1), set up on another machine with `rtkd remote-custodian`.",
             _ => "The programs of your account can reach your keys. S2 needs a system install, which an administrator makes with rtk install --system, or a remote custodian (SC-1), set up on another machine with `rtkd remote-custodian`.",

@@ -1187,7 +1187,7 @@ impl CustodianPeer {
     }
     pub async fn isolated_cell(
         &self,
-        _confined: &crate::sandbox::SandboxEvidence,
+        _confined: impl Into<Confined>,
         principal: PrincipalId,
         key: rtk_crypto::VerifyingKey,
         valid_until: rtk_types::Timestamp,
@@ -1611,6 +1611,24 @@ pub async fn connect_entry(state: &Path) -> Result<rtk_ipc::AuthenticatedStream>
     let seed = crate::user_service::read_token(&socket.with_extension("token"))?;
     let (_, token) = token_from_entropy(seed)?;
     Ok(rtk_ipc::connect_local(socket, &token).await?)
+}
+
+/// The launcher confined whom a cell acts for: it reaches neither this custodian nor the daemon,
+/// although both run as the same user (§17.5 "Linux, user install").
+#[derive(Clone, Copy, Debug)]
+pub struct Confined(());
+impl From<&crate::sandbox::SandboxEvidence> for Confined {
+    fn from(_: &crate::sandbox::SandboxEvidence) -> Self {
+        Self(())
+    }
+}
+impl Confined {
+    /// From the class that the launcher measured for whoever asks.
+    pub(crate) fn of(asker: &rtk_api::dto::ClassReport) -> Option<Self> {
+        (asker.enforcement == rtk_types::EnforcementClass::X2
+            && asker.custodian == CustodianClass::Sc2)
+            .then_some(Self(()))
+    }
 }
 
 /// A custodian that a stronger class than SC-3 is claimed for. The class is in force only once

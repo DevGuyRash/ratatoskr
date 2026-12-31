@@ -1293,6 +1293,39 @@ async fn agents_that_share_a_custodian_each_get_the_same_value_for_themselves() 
     }
     let (b_is, c_is) = (b.member.principal, c.member.principal);
 
+    // §17.5 "Linux, user install". The person's custodian runs as their own user. It is separate from an
+    // agent that the launcher confined, and from nobody else, the daemon's owner included.
+    let owner = &person.daemon.context;
+    assert_eq!(owner.current_classes().await.custodian, CustodianClass::Sc3);
+    let unknown = rtk_api::Request::SecretUse(SecretUseRequest {
+        space,
+        handle: rtk_types::SecretHandleId::from_bytes([77; 16]),
+        request: rtk_types::RequestId::from_bytes([78; 16]),
+        use_name: "contained-0".into(),
+        args: serde_json::json!({}),
+        deadline: person
+            .endpoint()
+            .now()
+            .saturating_add(DurationMs::from_mins(1)),
+    });
+    for (enforcement, custodian, separate) in [
+        (EnforcementClass::X0, CustodianClass::Sc3, false),
+        (EnforcementClass::X1, CustodianClass::Sc3, false),
+        (EnforcementClass::X2, CustodianClass::Sc2, true),
+    ] {
+        let class = rtk_adapters::activation::RunClass {
+            enforcement,
+            custodian,
+        };
+        let refused = owner.dispatch_as_run_at(class, unknown.clone()).await;
+        let outcome = refused.expect_err("nobody has this secret").outcome();
+        assert_eq!(
+            outcome != Outcome::UnsupportedForRecipient,
+            separate,
+            "{class:?}: {outcome:?}"
+        );
+    }
+
     let both = credential(space, VALUE_LEN, &[(b_is, 5), (c_is, 5)], &[]);
     assert_eq!(
         put(&person, both).await.err(),
