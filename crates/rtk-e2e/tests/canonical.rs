@@ -9,6 +9,11 @@
 //! Two cases lose the evidence journal with the restore. The broker then names the gap, B may not
 //! act, and no use is spent.
 //!
+//! Two cases have a server that lies (§18.5). It keeps what happened for A and gives B a copy of
+//! itself from before A's attempt, in which nobody was revoked either. Neither person can see that
+//! alone. When B's device is shown what A's was, it stops and holds the server's own signatures
+//! under both histories.
+//!
 //! The E1 and E3 effects, and what settles a gap, run through the same programs in
 //! `extensions::whole_journey`.
 //!
@@ -32,7 +37,7 @@ mod secret;
 mod storage;
 mod support;
 
-use common::{Backend, Env, Stores};
+use common::{Backend, Binding, Client, Env, Stores};
 use rtk_api::{dto::*, ops};
 use rtk_proto::Scope;
 use rtk_testkit::{
@@ -65,6 +70,9 @@ const REVOKED: &str = "the revocation survived a broker crash on either side of 
 const RESTORED: &str = "the broker went on from the older backup beside complete journals";
 const GAP: &str =
     "the broker went on from the older backup without the later evidence and named the gap";
+const SPLIT: &str = "the server went on with two histories and showed each person one";
+const MET: &str =
+    "B's device was shown the other history, stopped, and holds the server's signatures under both";
 const TAKEN_OVER: &str = "B took the claim over and finished";
 const HANDED_ON: &str = "B took the claim over, may not act, and hands the unknown outcome on";
 const PROJECTED: &str =
@@ -122,6 +130,8 @@ enum Fault {
     ForgetsKeys,
     /// The restore loses the evidence journal as well.
     EvidenceLost,
+    /// The server tells A and B different histories.
+    TwoHistories,
 }
 
 macro_rules! cases {
@@ -147,6 +157,8 @@ cases! {
     postgres_pb3_forgets_keys, Postgres, 3, ForgetsKeys;
     sqlite_pb4_evidence_lost, Sqlite, 4, EvidenceLost;
     postgres_pb4_evidence_lost, Postgres, 4, EvidenceLost;
+    sqlite_pb3_two_histories, Sqlite, 3, TwoHistories;
+    postgres_pb3_two_histories, Postgres, 3, TwoHistories;
 }
 
 async fn until(what: &str, mut ready: impl AsyncFnMut() -> bool) {
@@ -162,9 +174,13 @@ async fn until(what: &str, mut ready: impl AsyncFnMut() -> bool) {
 async fn journey(case: &str, backend: Backend, pb: u8, fault: Fault) {
     let keeps_keys = fault != Fault::ForgetsKeys;
     let lost = fault == Fault::EvidenceLost;
+    let split = fault == Fault::TwoHistories;
     // Before the call there is nothing that an older backup could forget.
-    let restores = pb >= 3;
+    let restores = pb >= 3 && !split;
     let mut shown = vec![SEPARATE, RELAYED, CRASHED, REVOKED];
+    if split {
+        shown.push(SPLIT);
+    }
     if restores {
         shown.push(if lost { GAP } else { RESTORED });
     }
@@ -173,7 +189,11 @@ async fn journey(case: &str, backend: Backend, pb: u8, fault: Fault) {
     } else {
         [TAKEN_OVER, PROJECTED, ONCE, SAME_KEY].as_slice()
     });
-    shown.extend([CONSERVED, EXPLAINED, NO_LEAK]);
+    shown.extend([CONSERVED, EXPLAINED]);
+    if split {
+        shown.push(MET);
+    }
+    shown.push(NO_LEAK);
     let mut steps = Steps::new(case, &shown);
 
     let env = Env::new(backend).await.expect("PostgreSQL is required");
@@ -302,6 +322,7 @@ async fn journey(case: &str, backend: Backend, pb: u8, fault: Fault) {
     let backup = storage::backup(&a.env, address).await;
     let prior = evidence_position(&a.env, space).await;
     let earlier = journals.evidence(space);
+    let before = split.then(|| journals.copy());
     let broker = storage::restart(&a.env, address, None, false, "Serving").await;
     until("A is connected again", || async { connected(&a).await }).await;
     crashes(&mut a, space, request, given, pb).await;
@@ -344,6 +365,17 @@ async fn journey(case: &str, backend: Backend, pb: u8, fault: Fault) {
             revocation::denied(&a.env, address, &phone).await;
         }
         steps.passed(if lost { GAP } else { RESTORED });
+    }
+
+    // ---- The server goes on twice: for A as it is, and for B as it was before A's attempt ----
+    let mut twin = None;
+    if let Some(before) = before {
+        let copy = journals.twin(&a.env, &backup, before).await;
+        let phone = Client::establish(copy.address, &a.env.ca, &phone, Binding::Exporter).await;
+        assert!(phone.is_ok(), "the copy hides the revocation");
+        sent_to(&mut b, copy.address);
+        twin = Some(copy);
+        steps.passed(SPLIT);
     }
 
     // ---- B takes over, with its own copy and slice ----
@@ -445,7 +477,8 @@ async fn journey(case: &str, backend: Backend, pb: u8, fault: Fault) {
     if lost {
         assert_eq!(counts.requests, sent_by_a, "B sent nothing");
     }
-    if pb == 3 {
+    // Nothing tells B of a call that the server hides, so the key alone keeps it from a repeat.
+    if pb == 3 && !split {
         assert!(
             counts.lookups > 0,
             "B asks what became of A's call before it makes one"
@@ -465,6 +498,11 @@ async fn journey(case: &str, backend: Backend, pb: u8, fault: Fault) {
     }
     assert_eq!(left_a + left_b + counts.requests, USES, "{counts:?}");
     steps.passed(CONSERVED);
+    if split {
+        let seen = detail(&a, space, request).await.unwrap();
+        assert_eq!(seen.claim.unwrap().executor, a_id, "what A is shown");
+        assert!(seen.result.is_none(), "A hears nothing of B's result");
+    }
 
     let args = json!({"target": ExplainTarget::Request(request), "diagram": false}).to_string();
     let (status, explained) = b.daemon.cli(&["explain", "--args", &args], None).await;
@@ -479,7 +517,10 @@ async fn journey(case: &str, backend: Backend, pb: u8, fault: Fault) {
     assert!(!attempts.is_empty());
     assert!(attempts.iter().all(|attempt| attempt.request_id == request
         && attempt.effect_class == EffectClass::E2));
-    if pb >= 2 {
+    if split {
+        let own = |attempt: &rtk_proto::AttemptRecord| attempt.executor == b.up.device;
+        assert!(attempts.iter().all(own), "the server hides A's attempt");
+    } else if pb >= 2 {
         assert_eq!(
             attempts[0].executor, a.up.device,
             "A's attempt outlived the restore"
@@ -498,6 +539,15 @@ async fn journey(case: &str, backend: Backend, pb: u8, fault: Fault) {
         assert!(explained.denials.iter().any(unknown), "{explained:?}");
     }
     steps.passed(EXPLAINED);
+
+    if let Some(twin) = twin {
+        drop(b.daemon.process.take());
+        drop(twin);
+        meets(&a, &mut b, address, space).await;
+        let kept = detail(&b, space, request).await.unwrap();
+        assert!(kept.result.is_some(), "B can still read what it did");
+        steps.passed(MET);
+    }
 
     // ---- The value ----
     for person in [&a, &b] {
@@ -583,6 +633,87 @@ async fn accepts_work(person: &Fixture) {
         .configure_consent(Some(manifest), None)
         .await
         .unwrap();
+}
+
+fn provision(person: &Fixture) -> rtkd_core::endpoint::RemoteBrokerProvision {
+    let file = person.daemon.state.path().join("remote-broker.rce");
+    rtk_codec::from_slice(&std::fs::read(file).unwrap()).unwrap()
+}
+
+/// The operator has this stopped person's connections end at the copy of the server at `address`.
+fn sent_to(person: &mut Fixture, address: SocketAddr) {
+    let mut provision = provision(person);
+    provision.endpoint = format!("wss://{address}/v1/ws");
+    person.daemon.provision_remote(&provision);
+    person.remote = provision.endpoint;
+}
+
+/// B's stopped device is sent where A's is. It finds that the server signed two histories, stops,
+/// and what it holds convicts the server before A.
+async fn meets(a: &Fixture, b: &mut Fixture, address: SocketAddr, space: SpaceId) {
+    let name = space.to_string();
+    // The history A was shown gets longer than the one B read. A shorter one would look like a
+    // server that was restored from a backup.
+    for n in 0..30 {
+        let text = format!("{n}: is anybody there?");
+        let sent = rtk(a, &["send", "--space", &name, "--text", &text]).await;
+        assert!(
+            sent["status"] == "completed" || sent["outcome"] == "durably-queued",
+            "{sent}"
+        );
+    }
+    sent_to(b, address);
+    b.daemon.restart().await;
+    // This history has an older record of B's device too. Nothing goes on before B's human knows.
+    if !connected(b).await {
+        let step = json!({"step": "acknowledge-regression"}).to_string();
+        let asked = rtk(b, &["space", "recover", "--args", &step]).await;
+        assert_eq!(asked["outcome"], "ceremony-required", "{asked}");
+        let ask = json!({"proposal": asked["proposal_id"]}).to_string();
+        let shown = rtk(b, &["proposal", "get", "--args", &ask]).await;
+        let (_, confirmation) = b
+            .phone
+            .confirm(&b.binary, "confirm", &shown["result"].to_string());
+        let taken = rtk(b, &["confirm", "--args", &confirmation]).await;
+        assert_eq!(taken["outcome"], "durably-queued", "{taken}");
+        until("B is connected again", || async { connected(b).await }).await;
+    }
+
+    let ask = json!({"space": space}).to_string();
+    let recovery = ["space", "recovery", "--args", &ask];
+    let mut found = Value::Null;
+    until("B's device finds the contradiction", async || {
+        found = rtk(b, &recovery).await["result"]["contradiction"].take();
+        !found.is_null()
+    })
+    .await;
+    assert_eq!(
+        found["evidence"], "broker-signed-sequence-conflict",
+        "{found}"
+    );
+    let key = provision(a).broker;
+    let id = rtk_proto::BrokerId::from_key(&key);
+    assert_eq!(found["fault"]["party"], "broker", "{found}");
+    assert_eq!(
+        found["fault"]["broker"],
+        data_encoding::HEXLOWER.encode(id.as_bytes())
+    );
+    // A trusts nothing of this but the key of the server that A has pinned itself.
+    let records: [Rce<rtk_proto::SignedAnnotation>; 2] =
+        serde_json::from_value(found["server_records"].clone()).unwrap();
+    let [one, other] = records.map(|record| record.decode().unwrap());
+    let proof = rtk_kt::ContradictionEvidence::broker_sequences(&one, &other, &key).unwrap();
+    assert_eq!(one.statement.space, space);
+    assert_eq!(
+        found["evidence_digest"],
+        data_encoding::HEXLOWER.encode(&proof.digest().unwrap())
+    );
+    let said = rtk(b, &["send", "--space", &name, "--text", "stop"]).await;
+    assert_eq!(said["outcome"], "policy-denied", "{said}");
+    // Nothing that A's own device was shown conflicts, so it learns of this from B alone.
+    let own = rtk(a, &recovery).await;
+    assert_eq!(own["status"], "completed", "{own}");
+    assert_eq!(own["result"]["contradiction"], Value::Null, "{own}");
 }
 
 async fn rtk(person: &Fixture, arguments: &[&str]) -> Value {

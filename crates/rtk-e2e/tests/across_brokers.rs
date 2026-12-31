@@ -18,6 +18,8 @@ mod org_commands;
 #[path = "support/provisioned.rs"]
 mod provisioned;
 mod support;
+#[path = "across_brokers/two_histories.rs"]
+mod two_histories;
 
 use common::peers::PeerCa;
 use common::{Backend, Env};
@@ -410,8 +412,11 @@ impl Site {
 
 /// Two ordinary deployments, whose operators then peer their brokers.
 async fn orgs() -> (Org, Org) {
+    orgs_on(Backend::Sqlite).await
+}
+async fn orgs_on(backend: Backend) -> (Org, Org) {
     let (mut orgs, _) = deployments(
-        Backend::Sqlite,
+        backend,
         &[("a.peers.test", true), ("b.peers.test", false)],
         None,
     )
@@ -734,7 +739,10 @@ async fn two_partners_postgres() {
 
 /// [`orgs`], where each trusts the other.
 async fn partners() -> (Org, Org) {
-    let (mut alice, mut bob) = orgs().await;
+    partners_on(Backend::Sqlite).await
+}
+async fn partners_on(backend: Backend) -> (Org, Org) {
+    let (mut alice, mut bob) = orgs_on(backend).await;
     let (a, b) = (alice.connection_file(), bob.connection_file());
     alice.trusts(&[&b]).await;
     bob.trusts(&[&a]).await;
