@@ -26,7 +26,8 @@ use crate::{Endpoint, Result, SdkError};
 use rtk_broker::wire::SecretRevocationAck;
 use rtk_proto::{SecretAuthority, SecretPayload};
 use rtk_types::{
-    DeviceId, Generation, MessageRef, Outcome, PrincipalId, SecretHandleId, Seq, SpaceId, Timestamp,
+    DeviceId, Generation, MessageRef, Outcome, PrincipalId, Received, SecretHandleId, Seq, SpaceId,
+    Timestamp,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -67,12 +68,12 @@ pub enum SecretStanding {
 /// Up to when this device has read a space's authority feed and its log.
 #[derive(Clone, Copy, Default, Serialize, Deserialize)]
 struct ReadThrough {
-    proven: Option<Timestamp>,
+    proven: Option<Received>,
     /// The time and the log's head of a feed snapshot whose log positions are not all applied.
-    pending: Option<(Timestamp, Seq)>,
+    pending: Option<(Received, Seq)>,
 }
 impl ReadThrough {
-    fn at(&self, cursor: Seq) -> Option<Timestamp> {
+    fn at(&self, cursor: Seq) -> Option<Received> {
         match self.pending {
             Some((at, head)) if head <= cursor => Some(at),
             _ => self.proven,
@@ -254,14 +255,26 @@ pub(crate) fn read_through(ctx: &Ctx<'_>, space: SpaceId, at: Timestamp, head: S
         space.as_bytes(),
         &ReadThrough {
             proven: read.at(record.cursor),
-            pending: Some((at, head)),
+            pending: Some((Received::new(at, ctx.clock, ctx.inner.clock.uptime()), head)),
         },
     )
 }
 
-/// Whether `at` is no older than a revocation may be when it is acted on (§3.9).
-fn recent(ctx: &Ctx<'_>, at: Timestamp) -> Result<bool> {
-    Ok(at.is_fresh(ctx.now, ctx.bounds()?.revocation_feed_freshness()))
+/// Whether `read` is no older than a revocation may be when it is acted on (§3.9). A clock that was
+/// set back makes nothing younger, and what was read before this machine started again is too old.
+fn recent(ctx: &Ctx<'_>, read: Received) -> Result<bool> {
+    let bound = ctx.bounds()?.revocation_feed_freshness();
+    Ok(read.is_fresh(ctx.now, ctx.inner.clock.uptime(), bound))
+}
+
+/// The time to judge a use in `space` by: this device's own, or later where more has passed since
+/// the space's feed was read.
+fn time(ctx: &Ctx<'_>, space: SpaceId) -> Result<Timestamp> {
+    let read: ReadThrough = ctx.tx.get(READ, space.as_bytes())?.unwrap_or_default();
+    Ok(read
+        .pending
+        .and_then(|(read, _)| read.time(ctx.now, ctx.inner.clock.uptime()))
+        .unwrap_or(ctx.now))
 }
 
 /// A complete, recent read, dated by the feed rather than the forwarding device.
@@ -274,7 +287,7 @@ pub(crate) fn read_at(ctx: &Ctx<'_>, space: SpaceId) -> Result<Option<Timestamp>
     }
     let read: ReadThrough = ctx.tx.get(READ, space.as_bytes())?.unwrap_or_default();
     match read.at(record.cursor) {
-        Some(at) if recent(ctx, at)? => Ok(Some(at)),
+        Some(read) if recent(ctx, read)? => Ok(Some(read.at())),
         _ => Ok(None),
     }
 }
@@ -286,7 +299,7 @@ pub(crate) fn read_lately(ctx: &Ctx<'_>, record: &SpaceRecord) -> Result<bool> {
         .get(READ, record.space.as_bytes())?
         .unwrap_or_default();
     match read.at(record.cursor) {
-        Some(at) => recent(ctx, at),
+        Some(read) => recent(ctx, read),
         None => Ok(false),
     }
 }
@@ -452,11 +465,11 @@ pub(crate) fn standing(ctx: &Ctx<'_>, gift: &SecretGift) -> Result<SecretStandin
         read.at(record.cursor)
     };
     Ok(match read_at {
-        Some(as_of)
-            if recent(ctx, as_of)?
+        Some(read)
+            if recent(ctx, read)?
                 && (gift.device == ctx.inner.device || crate::secret_word::vouched(ctx, gift)?) =>
         {
-            SecretStanding::Stands { as_of }
+            SecretStanding::Stands { as_of: read.at() }
         }
         _ => SecretStanding::Unknown,
     })
@@ -706,8 +719,10 @@ impl Endpoint {
     /// standing. The custodian still verifies the request and enforces the creator's policy.
     pub async fn secret_use_state(&self, gift: SecretGift) -> Result<crate::SecretGateState> {
         self.run(move |ctx| {
-            let as_of = require(ctx, &gift)?;
             let local = crate::secret_proof::local_space(ctx, &gift)?;
+            // Everything is judged by the time it is at least, also where the clock was set back.
+            ctx.now = time(ctx, local)?;
+            let as_of = require(ctx, &gift)?;
             let mut state = crate::secret_gate::gate_state(ctx, local, "secret:use")?;
             state.revocation_as_of = as_of;
             Ok(state)

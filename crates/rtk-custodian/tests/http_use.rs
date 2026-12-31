@@ -6097,6 +6097,69 @@ async fn a_carrier_cannot_renew_or_skip_the_custodians_revocation_feed() {
     );
 }
 
+/// §3.9, §7.11 "Offline". What was read of ended secrets ages by the time that passes. A clock that is
+/// set back makes it no younger, also for a custodian that was started again, and after a restart of
+/// the machine nobody can tell its age.
+#[cfg(feature = "remote-custodian")]
+#[tokio::test]
+async fn neither_a_clock_set_back_nor_a_restart_makes_a_read_feed_younger() {
+    let world = World::start(true).await;
+    let c = &world.custodian;
+    let clock = &world.env.clock;
+    let broker = SigningKey::generate(&mut OsRng, KeyClass::Broker);
+    let (policy, _) = world
+        .secret(vec![create_order(world.fake.destination())], Some(10))
+        .await;
+    let calls = |cell: &Cell| {
+        let call = cell.call(
+            &world.creator,
+            &policy,
+            "bound:acme-http:create_order",
+            &order(1),
+            journaled(),
+            None,
+            world.env.now(),
+        );
+        journaled_call(call, cell, &broker, world.env.now())
+    };
+    c.pin_feed(broker.verifying_key()).unwrap();
+    let cell = Cell::each_use(c, world.env.now()).await;
+    fixture_feed(c, policy.handle, &broker, world.env.now()).await;
+    done(&c.use_secret(calls(&cell)).await);
+
+    let past = |passes: bool| {
+        let read = clock.now();
+        if passes {
+            clock.advance(policy.revocation_freshness);
+            clock.advance(DurationMs::from_secs(1));
+        } else {
+            clock.restart();
+        }
+        clock.set(read);
+    };
+    for passes in [true, false] {
+        past(passes);
+        assert_eq!(
+            refusal(&c.use_secret(calls(&cell)).await),
+            Outcome::PolicyInputStale,
+            "time passed: {passes}"
+        );
+        fixture_feed(c, policy.handle, &broker, world.env.now()).await;
+        done(&c.use_secret(calls(&cell)).await);
+    }
+    assert_eq!(world.orders_sent(), 3);
+
+    drop(world.custodian);
+    let reopened = world.env.open().await;
+    reopened.pin_feed(broker.verifying_key()).unwrap();
+    let cell = Cell::each_use(&reopened, world.env.now()).await;
+    past(true);
+    assert_eq!(
+        refusal(&reopened.use_secret(calls(&cell)).await),
+        Outcome::PolicyInputStale
+    );
+}
+
 #[tokio::test]
 async fn a_carrier_cannot_choose_another_spaces_feed_at_delivery() {
     let world = World::start(true).await;

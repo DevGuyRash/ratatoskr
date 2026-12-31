@@ -741,10 +741,10 @@ MIT or Apache-2.0, 1.5.0, defaults off, development only. Assertion macros used 
 
 ### `rustix`
 
-- **Why:** Safe ownership of `SCM_RIGHTS` listener descriptors passed from a confined Linux network namespace to the custodian. The sandbox also uses `open` and `statx` to check the mount ID of a pinned directory or file before changing its mount flags.
+- **Why:** Safe ownership of `SCM_RIGHTS` listener descriptors passed from a confined Linux network namespace to the custodian. The sandbox also uses `open` and `statx` to check the mount ID of a pinned directory or file before changing its mount flags. `rtk-env` reads `CLOCK_BOOTTIME`, which nobody can set back, for how old an answer of the server is.
 - **Alternatives considered:** `nix` exposes received raw descriptors that require unsafe ownership conversion; a separate forwarding proxy would duplicate the custodian sidecar and its lifecycle.
 - **Attack surface:** Unix ancillary-message parsing and descriptor ownership, bounded to one loopback listener on authenticated local channels; upstream wraps OS calls and owns the unsafe implementation. Existing transitive version 1.1.5 is reused.
-- **Features:** `default-features = false` with `std`, `net` and `fs` on Linux in `rtkd-core`.
+- **Features:** `default-features = false` with `std`, `net` and `fs` on Linux in `rtkd-core`, and `time` on Linux in `rtk-env`.
 
 ### `nix`
 

@@ -5524,8 +5524,8 @@ async fn a_slice_is_spent_without_the_server_and_a_shared_count_is_not_sqlite() 
         secret::Fixture::with_features(common::Backend::Sqlite, &canary, TYPED_FEATURES).await;
     let mut keys = Vec::new();
     for budget in [
-        serde_json::json!({"mode": "partitioned", "uses": 2, "slices": [{"recipient": fixture.up.principal, "size": 2}]}),
-        serde_json::json!({"mode": "sequenced", "uses": 2}),
+        serde_json::json!({"mode": "partitioned", "uses": 3, "slices": [{"recipient": fixture.up.principal, "size": 3}]}),
+        serde_json::json!({"mode": "sequenced", "uses": 3}),
     ] {
         let (handle, proposal) = fixture
             .generate(
@@ -5554,14 +5554,23 @@ async fn a_slice_is_spent_without_the_server_and_a_shared_count_is_not_sqlite() 
         response["reply"]["outcome"], "secret-budget-unreachable",
         "{response}"
     );
-    // The slice is spent all the same.
+    // Started again without the server, the daemon knows of nothing that ended meanwhile (§4.6).
+    fixture.daemon.restart().await;
+    let mount = format!("JWT_GATE={}@jwt", keys[0]);
+    let arguments = ["run", "--secret", &mount, "--", "/usr/bin/true"];
+    let (_, response) = fixture.daemon.cli(&arguments, None).await;
+    assert_eq!(
+        response["reply"]["outcome"], "policy-input-stale",
+        "{response}"
+    );
+    // The slice was spent all the same, and the refused run took nothing.
     let view = completed(
         fixture
             .daemon
             .call::<ops::SecretGet>(&SecretRequest { handle: keys[0] })
             .await,
     );
-    assert_eq!(view.handle.decode().unwrap().budget_remaining(), Some(0));
+    assert_eq!(view.handle.decode().unwrap().budget_remaining(), Some(1));
     fixture.stop().await;
 }
 

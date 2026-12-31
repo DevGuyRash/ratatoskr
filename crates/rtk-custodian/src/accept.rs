@@ -335,7 +335,7 @@ impl Custodian {
             };
             if !restored {
                 let proof = facts.standing.as_deref().ok_or(Outcome::PolicyInputStale)?;
-                carried.observe(&policy, proof, self.now())?;
+                carried.observe(&policy, proof, (self.now(), self.uptime()))?;
                 // The signed original binds the source inside the HPKE seal.
                 // A transport key change requires the maker's signature on
                 // the new ciphertext for this exact delivery as well.
