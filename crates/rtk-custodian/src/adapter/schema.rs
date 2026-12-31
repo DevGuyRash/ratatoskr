@@ -292,6 +292,21 @@ pub struct AuthorityListing {
     /// The identifier field of each element.
     pub id: &'static str,
 }
+impl AuthorityListing {
+    /// The listing's request, with the credential.
+    pub(crate) fn request(&self) -> super::HttpPlan {
+        super::HttpPlan {
+            method: ::http::Method::GET,
+            path: self.path.to_owned(),
+            headers: vec![(
+                ::http::header::ACCEPT,
+                ::http::HeaderValue::from_static("application/json"),
+            )],
+            body: Vec::new(),
+            credential: true,
+        }
+    }
+}
 impl AdapterManifest {
     /// The operation named `name`, or `secret-use-denied: outside adapter`.
     pub fn operation(&self, name: &str) -> Result<&'static OperationManifest> {

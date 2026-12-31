@@ -2714,6 +2714,156 @@ async fn af5_reports_from_the_first_listing_what_the_gate_did_not_create() {
     }
 }
 
+/// §7.11 R-IND′: a replaced value whose issuer confirms nothing is tried where it was used, with
+/// the request it was last used for, until the destination has refused it without a break for the
+/// issuer's propagation bound. That evidence is provisional, and the handle says so.
+#[tokio::test]
+async fn a_replaced_value_refused_for_the_propagation_bound_is_probe_evidenced() {
+    use rtk_custodian::protocol::{GateAnswer, GateCall};
+    let world = World::start(true).await;
+    let tokens = [0, 1].map(|n| format!("acme_{n}{}", data_encoding::HEXLOWER.encode(&random16())));
+    world.acme.lock().unwrap().issued = tokens.to_vec();
+    let creator = &world.creator;
+    let first = policy(
+        creator,
+        world.key(),
+        SecretKind::Token,
+        vec![get_order(world.fake.destination(), MraClass::Mra3, None)],
+        None,
+        world.env.now(),
+    );
+    let mut second = first.clone();
+    second.generation = Generation(2);
+    second.lineage = rtk_types::LineageId::from_bytes(random16());
+    let put = async |policy: &UsePolicy, code: &str| {
+        let request = creator.request(
+            policy,
+            IngestOrigin::Exchange,
+            world.key(),
+            0,
+            world.env.now(),
+        );
+        let spec = ExchangeSpec {
+            token_url: format!("{}/token", world.fake.origin),
+            client_id: "ratatoskr".into(),
+            code: code.into(),
+            redirect_uri: "https://localhost/callback".into(),
+            code_verifier: None,
+            twin: None,
+            attempt_id: AttemptId::from_bytes(random16()),
+            ext_key: ExtKey(random32()),
+            settlement_url: None,
+        };
+        let answer = world
+            .custodian
+            .exchange(&creator.context(), request, spec)
+            .await;
+        world
+            .custodian
+            .accept(sealed(answer), creator.facts(IngestOrigin::Exchange))
+            .await
+            .unwrap();
+    };
+    put(&first, "c1").await;
+    let cell = Cell::register(&world.custodian, world.env.now()).await;
+    done(
+        &world
+            .custodian
+            .use_secret(cell.call(
+                creator,
+                &first,
+                "bound:acme-http:get_order",
+                &params(&[("order", text("o7"))]),
+                UseEffect::Internal,
+                None,
+                world.env.now(),
+            ))
+            .await,
+    );
+    put(&second, "c2").await;
+
+    let bound = rtk_types::DurationMs::from_mins(10);
+    let ask = async |principal, client_id: Option<String>| {
+        rtk_custodian::serve::answer_gate(
+            &world.custodian,
+            GateCall::RetireReplaced {
+                handle: first.handle,
+                generation: first.generation,
+                creator: principal,
+                client_id,
+                propagation: Some(bound),
+            },
+        )
+        .await
+    };
+    assert!(matches!(
+        ask(principal(7), None).await,
+        GateAnswer::Refused(_)
+    ));
+    assert!(matches!(
+        ask(creator.principal, Some("ratatoskr".into())).await,
+        GateAnswer::Refused(Outcome::Malformed)
+    ));
+    assert!(matches!(
+        ask(creator.principal, None).await,
+        GateAnswer::Done
+    ));
+    let probes = || {
+        world
+            .fake
+            .seen()
+            .iter()
+            .filter(|seen| {
+                seen.path == "/v1/orders/o7"
+                    && seen.authorization == Some(format!("Bearer {}", tokens[0]))
+            })
+            .count()
+            - 1
+    };
+    let evidenced = async || {
+        let shown = world.custodian.explain(first.handle).await.unwrap();
+        shown
+            .handle
+            .labels()
+            .iter()
+            .any(|label| label.contains("probe-evidenced, not issuer-confirmed"))
+    };
+    // Two probes are never further apart than half the bound.
+    let pass = async || {
+        let wait = rtk_types::DurationMs::from_mins(5);
+        world.env.clock.advance(
+            wait.checked_add(rtk_types::DurationMs::from_secs(1))
+                .unwrap(),
+        );
+        world.custodian.probe_replaced_values().await.unwrap();
+    };
+    world.custodian.probe_replaced_values().await.unwrap();
+    assert_eq!(probes(), 0, "the first probe waits too");
+    let revoke = || {
+        let mut acme = world.acme.lock().unwrap();
+        acme.keys.retain(|key| *key != tokens[0]);
+    };
+    pass().await;
+    assert_eq!(probes(), 1);
+    // The run of refusals starts again when the old value is taken once more.
+    revoke();
+    pass().await;
+    pass().await;
+    world.acme.lock().unwrap().keys.push(tokens[0].clone());
+    pass().await;
+    revoke();
+    pass().await;
+    pass().await;
+    assert_eq!(probes(), 6);
+    assert!(!evidenced().await, "refused for only half the bound");
+    pass().await;
+    assert!(evidenced().await);
+    pass().await;
+    assert_eq!(probes(), 7, "a value with evidence is tried no more");
+    // The new value was never sent in its place, and still works.
+    assert!(world.acme.lock().unwrap().keys.contains(&tokens[1]));
+}
+
 /// SEC-7.11-ORP-AF: without a record from acceptance (its listing failed), nothing the issuer
 /// lists counts as created by the gate: the first listing that succeeds reports every item.
 #[tokio::test]

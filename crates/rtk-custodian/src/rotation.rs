@@ -247,10 +247,14 @@ impl Custodian {
                 let old = keys.custodian_key();
                 let (mut handles, mut pending, mut issuance) = held;
                 // A burned secret has no envelope: there is nothing of it to carry over.
-                handles.retain(|_, record| record.envelope.is_some());
+                handles
+                    .retain(|_, record| record.envelope.is_some() || !record.replaced.is_empty());
                 for record in handles.values_mut() {
                     if let Some(envelope) = &mut record.envelope {
                         *envelope = reseal(keys, envelope, &record.bundle.policy, next)?;
+                    }
+                    for old in record.replaced.values_mut() {
+                        old.envelope = reseal(keys, &old.envelope, &old.policy, next)?;
                     }
                 }
                 for import in pending.values_mut() {

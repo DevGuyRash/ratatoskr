@@ -2243,6 +2243,17 @@ impl Custodian {
                     r.state.record_echo();
                     r.echoes += 1;
                 }
+                if output.is_ok()
+                    && request.effect == UseEffect::Internal
+                    && let Some(mut reads) = txn
+                        .handle(&request.handle)
+                        .filter(|held| held.version == record.version)
+                        .map(|held| held.reads.clone())
+                    && crate::probe::remember(&mut reads, request)
+                    && let Some(held) = txn.handle_mut(&request.handle)
+                {
+                    held.reads = reads;
+                }
                 let signed = txn.finalize_debit(
                     self,
                     debit_key(request)?,

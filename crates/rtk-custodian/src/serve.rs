@@ -458,7 +458,27 @@ pub async fn answer_gate(custodian: &Custodian, call: GateCall) -> GateAnswer {
             handle,
             generation,
             creator,
+            client_id: None,
+            propagation: Some(bound),
+        } => custodian
+            .probe_replaced(
+                creator,
+                handle,
+                crate::ingest::version_id(handle, generation),
+                bound,
+            )
+            .await
+            .map_or_else(refused, |()| GateAnswer::Done),
+        GateCall::RetireReplaced {
+            propagation: Some(_),
+            ..
+        } => GateAnswer::Refused(rtk_types::Outcome::Malformed),
+        GateCall::RetireReplaced {
+            handle,
+            generation,
+            creator,
             client_id,
+            propagation: None,
         } => custodian
             .retire_replaced(creator, handle, generation, client_id.as_deref())
             .await

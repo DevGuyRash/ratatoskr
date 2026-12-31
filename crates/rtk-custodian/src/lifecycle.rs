@@ -305,6 +305,7 @@ impl Custodian {
         let Some(record) = txn.handle_mut(&handle) else {
             return Ok(());
         };
+        record.replaced.clear();
         match event {
             LedgerEvent::Rotation => record.envelope = None,
             LedgerEvent::Burn => {

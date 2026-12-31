@@ -96,6 +96,7 @@ mod named;
 mod net;
 pub mod pair;
 pub use model::ModelReservation;
+mod probe;
 pub mod protocol;
 mod remote_config;
 pub use remote_config::{Ownership, Placement, REMOTE, RemoteConfig, host_mark};

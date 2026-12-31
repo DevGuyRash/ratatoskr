@@ -132,6 +132,12 @@ pub(crate) struct HandleRecord {
     pub relay_signers: Vec<(X25519Public, VerifyingKey)>,
     /// Revoked here.
     pub revoked: bool,
+    /// The last ordinary read under each use of this generation.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub reads: crate::probe::Reads,
+    /// Earlier values that independent ones replaced, until their death is evidenced.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub replaced: BTreeMap<VersionId, crate::probe::Replaced>,
 }
 
 /// A cell the custodian knows: an E cell running a tool or an agent under the sandbox

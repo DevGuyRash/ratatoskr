@@ -723,7 +723,15 @@ impl Custodian {
                             {
                                 // R-IND′: the old lineage is frozen; none of its versions is used again.
                                 l.freeze()?;
+                                crate::probe::keep(
+                                    &mut old.replaced,
+                                    old.version,
+                                    old.bundle.policy.clone(),
+                                    old.envelope.take(),
+                                    std::mem::take(&mut old.reads),
+                                );
                             }
+                            old.reads.clear();
                             old.display_name.clone_from(&display_name);
                             old.origin = facts.origin;
                             old.importer = policy.creator;
@@ -828,6 +836,8 @@ impl Custodian {
                             echoes: 0,
                             relay_signers: facts.relay_signers.clone(),
                             revoked: false,
+                            reads: Default::default(),
+                            replaced: Default::default(),
                         },
                     };
                     if txn

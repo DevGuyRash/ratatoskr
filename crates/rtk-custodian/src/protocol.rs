@@ -648,6 +648,9 @@ pub enum GateCall {
         generation: rtk_types::Generation,
         creator: rtk_types::PrincipalId,
         client_id: Option<String>,
+        /// Try the old value at every destination it had until all of them have refused it for
+        /// this long, the time the issuer says a revocation takes to spread.
+        propagation: Option<rtk_types::DurationMs>,
     },
     Recovery {
         handle: rtk_types::SecretHandleId,

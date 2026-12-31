@@ -22,7 +22,7 @@
 //! admits no more targets than it can list within the cadence when every listing takes its whole
 //! deadline. Listing is custodian-initiated cleanup: it releases nothing to any cell, is never
 //! charged, and is never blocked by an exhausted ledger. Detection, not prevention.
-use crate::adapter::{AuthorityListing, HttpPlan};
+use crate::adapter::AuthorityListing;
 use crate::custodian::Custodian;
 use crate::error::{Error, Result};
 use crate::state::{AuthorityWatch, HandleRecord, LedgerEvent, UseLedgerEntry};
@@ -185,20 +185,38 @@ impl Custodian {
 
     /// The AF5 owner (§7.11): every `TICK`, list every target that is due, so each one is listed
     /// at least every `orp-monitor-cadence`, until `stop`.
+    /// Beside it, probe the replaced values whose creator asked for that (R-IND′): on its own, so
+    /// that a slow destination delays no listing.
     pub async fn run_authority_monitor(&self, stop: impl Future<Output = ()>) {
-        tokio::pin!(stop);
-        loop {
-            if let Err(error) = self.discard_closed_issuance().await {
-                tracing::warn!(outcome = %error.outcome, "closed issuance cleanup deferred");
+        let stopped = tokio::sync::Notify::new();
+        let listings = async {
+            tokio::pin!(stop);
+            loop {
+                if let Err(error) = self.discard_closed_issuance().await {
+                    tracing::warn!(outcome = %error.outcome, "closed issuance cleanup deferred");
+                }
+                if let Err(error) = self.monitor_authority().await {
+                    tracing::warn!(outcome = %error.outcome, "AF5 authority pass did not run");
+                }
+                tokio::select! {
+                    _ = &mut stop => break,
+                    _ = tokio::time::sleep(TICK) => {}
+                }
             }
-            if let Err(error) = self.monitor_authority().await {
-                tracing::warn!(outcome = %error.outcome, "AF5 authority pass did not run");
+            stopped.notify_one();
+        };
+        let probes = async {
+            loop {
+                if let Err(error) = self.probe_replaced_values().await {
+                    tracing::warn!(outcome = %error.outcome, "probes of replaced values deferred");
+                }
+                tokio::select! {
+                    _ = stopped.notified() => return,
+                    _ = tokio::time::sleep(TICK) => {}
+                }
             }
-            tokio::select! {
-                _ = &mut stop => return,
-                _ = tokio::time::sleep(TICK) => {}
-            }
-        }
+        };
+        tokio::join!(listings, probes);
     }
 
     /// One AF5 pass: list every due target of every live credential, `CONCURRENT_LISTINGS` at a
@@ -268,16 +286,7 @@ impl Custodian {
             .adapters
             .get(&target.adapter)
             .ok_or_else(|| Error::denied("adapter not installed"))?;
-        let plan = HttpPlan {
-            method: ::http::Method::GET,
-            path: target.listing.path.to_owned(),
-            headers: vec![(
-                ::http::header::ACCEPT,
-                ::http::HeaderValue::from_static("application/json"),
-            )],
-            body: Vec::new(),
-            credential: true,
-        };
+        let plan = target.listing.request();
         // The listing goes only to the custodian: nothing of it reaches a cell.
         let received = crate::usepath::Received::new(crate::usepath::Check::Unchecked);
         let (status, body) = self

@@ -1054,7 +1054,7 @@ catalogue! {
     SecretForward: "secret.forward", 3, SecretForwardRequest => SecretForwardResult, Secret, false, "Forward a sealed secret message unchanged to another space (S1 carry); the carrier opens nothing, and the recipient can use it once the giver's device has confirmed that it stands.";
     SecretReserve: "secret.reserve", 3, SecretReserveRequest => Committed, Secret, false, "Reserve a sequenced secret-budget slice.";
     SecretPolicy: "secret.policy", 3, SecretPolicyRequest => Committed, Secret, false, "Change secret policy using a signed controller statement.";
-    SecretRetire: "secret.retire", 1, ReplacementRequest => ReplacementResult, Secret, false, "Record a claim about a replaced generation, or supply its public client ID to revoke it at the issuer.";
+    SecretRetire: "secret.retire", 1, ReplacementRequest => ReplacementResult, Secret, false, "Record a claim about a replaced generation, supply its public client ID to revoke it at the issuer, or have it tried until every destination refuses it.";
     SecretRevoke: "secret.revoke", 3, SecretRequest => SecretRevoked, Secret, false, "Revoke future secret use journal-first.";
     SecretBackup: "secret.backup", 2, SecretBackupRequest => SecretBackupView, Secret, false, "Opt in to back up the custodian keys and held secrets, sealed to the recovery key; partitioned slices are never included.";
     SecretRestore: "secret.restore", 2, SecretRestoreRequest => SecretIngestPlan, Secret, false, "Restore a custody backup into a custodian that holds no secret; the backup's key goes straight to the custodian.";

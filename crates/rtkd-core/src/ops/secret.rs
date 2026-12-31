@@ -117,13 +117,27 @@ pub(super) async fn dispatch(
                 ));
             }
             let custodian = peer(&context)?;
-            let confirmed = input.client_id.is_some();
+            let evidence = match (&input.client_id, input.propagation_seconds) {
+                (Some(_), Some(_)) => {
+                    return Err(Error::malformed(
+                        "name the client or the propagation time, not both",
+                    ));
+                }
+                (Some(_), None) => "issuer-confirmed revocation",
+                (None, Some(_)) => {
+                    "asked for; the old value is tried until every destination has refused it for that time, and the handle then shows \"probe-evidenced, not issuer-confirmed\""
+                }
+                (None, None) => "claimed revoked; this report retires nothing",
+            };
             match custodian
                 .gate(GateCall::RetireReplaced {
                     handle: input.handle,
                     generation: input.generation,
                     creator,
                     client_id: input.client_id,
+                    propagation: input
+                        .propagation_seconds
+                        .map(rtk_types::DurationMs::from_secs),
                 })
                 .await?
             {
@@ -133,9 +147,11 @@ pub(super) async fn dispatch(
                         operation,
                         outcome,
                         None,
-                        Some(
-                            "No new issuer confirmation. Check the generation and original exchange client ID.",
-                        ),
+                        Some(if input.propagation_seconds.is_some() {
+                            "The old value is not being tried. Its custodian must still hold it, and each of its destinations needs a read that the custodian can repeat."
+                        } else {
+                            "No new issuer confirmation. Check the generation and original exchange client ID."
+                        }),
                     );
                 }
                 _ => return Err(Error::malformed("replacement evidence")),
@@ -153,12 +169,7 @@ pub(super) async fn dispatch(
             crate::api::completed(
                 operation,
                 rtk_api::dto::ReplacementResult {
-                    evidence: if confirmed {
-                        "issuer-confirmed revocation"
-                    } else {
-                        "claimed revoked; this report retires nothing"
-                    }
-                    .into(),
+                    evidence: evidence.into(),
                     live_values: summary.live,
                 },
             )
