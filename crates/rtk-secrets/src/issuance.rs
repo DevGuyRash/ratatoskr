@@ -6,6 +6,9 @@ use crate::{AuthorityHandleId, Error, IssuanceId, Result};
 use rtk_types::{DurationMs, LineageId, Outcome, Param, Timestamp, defaults};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+/// How long after its start an exchange can still reach its issuer: a few calls of ten seconds.
+const ASKED: DurationMs = DurationMs::from_mins(1);
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IssuanceProtocol {
     pub issuer: String,
@@ -171,7 +174,7 @@ impl Instance {
         (!self.terminal && self.in_flight.is_some() && self.protocol.orphan_possible()).then(|| {
             self.protocol
                 .longest_lifetime
-                .map(|longest| self.started.saturating_add(longest))
+                .map(|longest| self.started.saturating_add(longest).saturating_add(ASKED))
         })
     }
     fn open(&self, now: Timestamp) -> bool {
@@ -452,8 +455,9 @@ impl IssuanceBook {
             }
             if (h.authority || h.declared_type.is_none())
                 && let Some(lifetime) = i.protocol.authority_lifetime
+                // Its life began at the latest with this answer, which came after the start.
                 && h.issuer_expires
-                    .is_none_or(|end| end <= now || end > i.started.saturating_add(lifetime))
+                    .is_none_or(|end| end <= now || end > now.saturating_add(lifetime))
             {
                 return Err(Error::denied("minted authority lifetime exceeds bound"));
             }
