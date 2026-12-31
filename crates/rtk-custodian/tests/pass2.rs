@@ -5830,6 +5830,57 @@ async fn installed_verifier_recovers_the_exact_internal_call_once() {
     verifier_outage(true).await;
 }
 
+/// A key store that can stop answering for keys, as a locked keyring does.
+struct Locking {
+    keys: Arc<dyn rtk_crypto::KeyStore>,
+    locked: Arc<std::sync::atomic::AtomicBool>,
+}
+impl Locking {
+    fn open(&self) -> Result<&dyn rtk_crypto::KeyStore, rtk_crypto::KeyStoreError> {
+        if self.locked.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(std::io::Error::other("locked").into());
+        }
+        Ok(self.keys.as_ref())
+    }
+}
+impl rtk_crypto::KeyStore for Locking {
+    fn signing_key(
+        &self,
+        name: &str,
+    ) -> Result<Option<rtk_crypto::SigningKey>, rtk_crypto::KeyStoreError> {
+        self.open()?.signing_key(name)
+    }
+    fn agreement_key(
+        &self,
+        name: &str,
+    ) -> Result<Option<rtk_crypto::X25519Secret>, rtk_crypto::KeyStoreError> {
+        self.open()?.agreement_key(name)
+    }
+    fn put_signing_key(
+        &self,
+        name: &str,
+        key: &rtk_crypto::SigningKey,
+    ) -> Result<(), rtk_crypto::KeyStoreError> {
+        self.open()?.put_signing_key(name, key)
+    }
+    fn put_agreement_key(
+        &self,
+        name: &str,
+        key: &rtk_crypto::X25519Secret,
+    ) -> Result<(), rtk_crypto::KeyStoreError> {
+        self.open()?.put_agreement_key(name, key)
+    }
+    fn remove(&self, name: &str) -> Result<bool, rtk_crypto::KeyStoreError> {
+        self.open()?.remove(name)
+    }
+    fn state_counter(&self) -> u64 {
+        self.keys.state_counter()
+    }
+    fn advance_state_counter(&self) -> Result<u64, rtk_crypto::KeyStoreError> {
+        self.keys.advance_state_counter()
+    }
+}
+
 async fn verifier_outage(installed: bool) {
     use rtk_custodian::verifier::{
         AuthorizeRequest, AuthorizeVote, VerifierConfig, VerifierEndpoint,
@@ -5886,8 +5937,13 @@ async fn verifier_outage(installed: bool) {
         threshold: 1,
         bootstrap: true,
     };
+    let locked = Arc::new(AtomicBool::new(false));
     let make_config = || {
         let mut config = env.config();
+        config.key_store = Arc::new(Locking {
+            keys: config.key_store.clone(),
+            locked: locked.clone(),
+        });
         let net = network(&ca, &[&fake.origin], env.clock.clone());
         let tls = rtk_net::tls::ClientTls::new(net.roots, None, None, net.clock).unwrap();
         config.verifier = Some(if installed {
@@ -5982,6 +6038,15 @@ async fn verifier_outage(installed: bool) {
             refusal(&c.use_secret(call.clone()).await),
             Outcome::OutcomeUnknown { .. }
         ));
+        // Another use finds the first one's write still waiting. It began nothing, and says so.
+        let mut other = call.clone();
+        let mut statement = other.passport.statement.clone();
+        statement.nonce = random32();
+        other.passport = Signed::sign(statement, &cell.key).unwrap();
+        let never_began = c.use_secret(other).await;
+        assert_eq!(refusal(&never_began), Outcome::SecretBudgetUnreachable);
+        assert!(never_began.before_call);
+        assert!(!never_began.in_doubt());
         drop(c);
         offline.store(false, Ordering::SeqCst);
         let reopened = Custodian::open(make_config()).await.unwrap();
@@ -6009,6 +6074,48 @@ async fn verifier_outage(installed: bool) {
                 .budget_remaining(),
             Some(0)
         );
+
+        // A new custodian key waits for the verifiers as well. They answer again while the key
+        // store does not: that passes, and stops the custodian for no longer than it lasts.
+        let desk =
+            rtk_crypto::SigningKey::generate(&mut rtk_crypto::OsRng, rtk_crypto::KeyClass::Device);
+        let device = rtk_types::DeviceId::from_bytes([9; 16]);
+        reopened
+            .provision_device(creator.principal, device, desk.verifying_key(), &[])
+            .await
+            .unwrap();
+        let old = reopened.identity().custodian_key;
+        let new = reopened.next_key().await.unwrap();
+        let certify = |custodian_key| {
+            Signed::sign(
+                rtk_proto::CustodianKeyCertificate {
+                    device,
+                    custodian_key,
+                    custodian_class: rtk_types::CustodianClass::Sc1,
+                    issued_at: env.now(),
+                },
+                &desk,
+            )
+            .unwrap()
+        };
+        let rotation = rtk_custodian::KeyRotation {
+            unopened: Vec::new(),
+            old: certify(old),
+            new: certify(new),
+            device_key: desk.verifying_key(),
+        };
+        offline.store(true, Ordering::SeqCst);
+        assert!(matches!(
+            reopened.rotate_key(&rotation).await.unwrap_err().outcome,
+            Outcome::OutcomeUnknown { .. }
+        ));
+        offline.store(false, Ordering::SeqCst);
+        locked.store(true, Ordering::SeqCst);
+        assert!(reopened.explain(p.handle).await.is_err());
+        assert_eq!(reopened.halted().await, None);
+        locked.store(false, Ordering::SeqCst);
+        reopened.explain(p.handle).await.unwrap();
+        assert_eq!(reopened.identity().custodian_key, new);
         return;
     }
     assert_eq!(refusal(&answer), Outcome::SecretBudgetUnreachable);

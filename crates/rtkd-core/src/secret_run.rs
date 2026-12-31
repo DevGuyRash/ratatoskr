@@ -61,7 +61,7 @@ pub(crate) mod implementation {
     use rtk_secrets::policy::{Destination, Parameter, UseClause, UseForm};
     use rtk_types::{DurationMs, EnforcementClass, HasOutcome, MraClass, RequestId, UseClass};
     use std::{
-        collections::BTreeMap,
+        collections::{BTreeMap, BTreeSet},
         sync::{
             Mutex, PoisonError,
             atomic::{AtomicBool, AtomicU64, Ordering},
@@ -87,26 +87,57 @@ pub(crate) mod implementation {
             .min(expires)
     }
 
-    type RetryKey = (Option<rtk_ipc::TokenId>, [u8; 32]);
-    type Pending = (RequestId, rtk_types::Timestamp);
-
-    /// A tool cannot supply the request ID on a new invocation. Only keep
-    /// requests that timed out before a claim, reservation or use.
+    /// The requests that a run of this process is waiting for an approval of, or using. A tool
+    /// cannot supply the request ID on a new invocation, so the endpoint keeps each request that
+    /// was asked for and not claimed (`bound::keep_asked`), and a repeated run takes it up where no
+    /// other run holds it.
     #[derive(Clone, Default)]
-    pub(crate) struct PendingApprovals(Arc<Mutex<BTreeMap<RetryKey, Pending>>>);
+    pub(crate) struct PendingApprovals(Arc<Mutex<BTreeSet<RequestId>>>);
 
     impl PendingApprovals {
-        fn take(&self, key: RetryKey, now: rtk_types::Timestamp) -> Option<Pending> {
-            let mut pending = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-            pending.retain(|_, (_, deadline)| *deadline > now);
-            pending.remove(&key)
-        }
-
-        fn defer(&self, key: RetryKey, id: RequestId, deadline: rtk_types::Timestamp) {
+        fn hold(&self, id: RequestId) -> Option<HeldApproval> {
             self.0
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .insert(key, (id, deadline));
+                .insert(id)
+                .then(|| HeldApproval {
+                    all: self.clone(),
+                    id,
+                })
+        }
+
+        /// A request that is kept for `purpose` and that nobody holds.
+        async fn take(
+            &self,
+            endpoint: &rtk_sdk::Endpoint,
+            purpose: [u8; 32],
+        ) -> Result<Option<(HeldApproval, rtk_types::Timestamp)>> {
+            use rtk_sdk::secret_driver::bound::asked;
+            for (id, deadline) in asked(endpoint, purpose).await.map_err(domain)? {
+                let Some(held) = self.hold(id) else {
+                    continue;
+                };
+                // Whoever held it a moment ago may have claimed it.
+                let kept = asked(endpoint, purpose).await.map_err(domain)?;
+                if kept.iter().any(|(kept, _)| *kept == id) {
+                    return Ok(Some((held, deadline)));
+                }
+            }
+            Ok(None)
+        }
+    }
+
+    struct HeldApproval {
+        all: PendingApprovals,
+        id: RequestId,
+    }
+    impl Drop for HeldApproval {
+        fn drop(&mut self) {
+            self.all
+                .0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&self.id);
         }
     }
 
@@ -122,14 +153,11 @@ pub(crate) mod implementation {
 
         let pending = PendingApprovals::default();
         let first = random_id();
-        let key = (None, [1; 32]);
-        let deadline = approval_deadline(now, expires);
-        pending.defer(key, first, deadline);
-        assert_eq!(pending.take((None, [2; 32]), after_wait), None);
-        assert_eq!(pending.take(key, after_wait), Some((first, deadline)));
-        assert_eq!(pending.take(key, after_wait), None);
-        pending.defer(key, first, deadline);
-        assert_eq!(pending.take(key, deadline), None);
+        let held = pending.hold(first).unwrap();
+        assert!(pending.hold(first).is_none(), "one run at a time");
+        assert!(pending.hold(random_id()).is_some());
+        drop(held);
+        assert!(pending.hold(first).is_some());
     }
 
     fn hex(bytes: &[u8]) -> String {
@@ -1086,17 +1114,44 @@ pub(crate) mod implementation {
             &(binding.invocation, &system.target, &content),
         )
         .map_err(domain)?;
-        let key = (binding.caller, intent);
-        let now = binding.endpoint.now();
-        let pending = binding.approvals.take(key, now);
-        let id = pending.map_or_else(random_id, |(id, _)| id);
+        let purpose = rtk_proto::tagged_digest(
+            "ratatoskr.daemon.approval-purpose/1",
+            &(binding.caller.map(rtk_ipc::TokenId::as_u64), intent),
+        )
+        .map_err(domain)?;
+        let pending = binding.approvals.take(&binding.endpoint, purpose).await?;
+        let kept = pending.is_some();
+        let (held, pending) = match pending {
+            Some((held, deadline)) => (held, Some(deadline)),
+            None => (
+                binding
+                    .approvals
+                    .hold(random_id())
+                    .ok_or_else(|| Error::malformed("request identity"))?,
+                None,
+            ),
+        };
+        let id = held.id;
         // Refresh delegated authority on a retry too, before using the approval.
         let delegate = binding.delegate(id).await?;
-        let deadline = if let Some((_, deadline)) = pending {
+        let deadline = if let Some(deadline) = pending {
             deadline
         } else {
             ask(binding, id, delegate, content, intent, client).await?
         };
+        let asks = kept
+            || rtk_sdk::secret_driver::bound::asks_approval(
+                &binding.endpoint,
+                binding.record.space,
+            )
+            .await
+            .map_err(domain)?;
+        if asks && !kept {
+            // Before the wait, which a cancelled run or a restart can cut short.
+            rtk_sdk::secret_driver::bound::keep_asked(&binding.endpoint, purpose, id, deadline)
+                .await
+                .map_err(domain)?;
+        }
         let approval = async {
             while !rtk_sdk::secret_driver::bound::approved(
                 &binding.endpoint,
@@ -1121,7 +1176,6 @@ pub(crate) mod implementation {
             Ok(())
         };
         tokio::time::timeout(WAIT, approval).await.map_err(|_| {
-            binding.approvals.defer(key, id, deadline);
             Error::refused(
                 Outcome::TimedOut,
                 "waiting for approval; repeat the same tool request after approval",
@@ -1132,6 +1186,11 @@ pub(crate) mod implementation {
                 .provider
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner) = Some(budget);
+        }
+        if asks {
+            rtk_sdk::secret_driver::bound::forget_asked(&binding.endpoint, purpose, id)
+                .await
+                .map_err(domain)?;
         }
         let runner = EffectRunner::new(binding.endpoint.clone());
         let claimed = runner

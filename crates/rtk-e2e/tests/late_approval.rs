@@ -110,7 +110,13 @@ async fn late_approval() {
     .unwrap();
     let mut role = supervisor.role(ProcessRole::Custodian).unwrap();
     role.wait_running().await.unwrap();
-    let mut owner = Party::resume(&world, maker, state, Some(CustodianPeer::Local(role))).await;
+    let mut owner = Party::resume(
+        &world,
+        maker,
+        state,
+        Some(CustodianPeer::Local(role.clone())),
+    )
+    .await;
     let mut signer = Party::start(&world, approver, None).await;
     sdk::introduce(&owner.member, &signer.member).await;
     eventually("the local custodian to be certified", || async {
@@ -175,6 +181,9 @@ r#"curl --fail --silent --show-error -H "Authorization: Bearer $CREDENTIAL" "$1/
         "{first:?}"
     );
     assert_eq!(api.authorized(), 0);
+    // The person answers while the daemon that asked is gone. The next one finds the answer.
+    let (member, state) = owner.stop().await;
+    let owner = Party::resume(&world, member, state, Some(CustodianPeer::Local(role))).await;
     let reviewer = signer.endpoint();
     let (message, request) = tokio::time::timeout(PATIENCE, async {
         loop {

@@ -530,6 +530,22 @@ async fn supervisor_deadlines_and_start_failures_are_visible() {
             .unwrap(),
         b"other"
     );
+    // Eight more such services leave places for others.
+    let mut slow = Vec::new();
+    for key in 10..18 {
+        let mut call = Box::pin(role.platform_call([key; 32], b"outside".to_vec()));
+        assert!(futures::poll!(&mut call).is_pending());
+        slow.push(call);
+    }
+    assert_eq!(
+        role.platform_call([4; 32], b"beside".to_vec())
+            .await
+            .unwrap(),
+        b"beside"
+    );
+    for call in slow {
+        assert_eq!(call.await.unwrap_err().outcome(), unknown);
+    }
     let mut queued = Box::pin(role.platform_call([1; 32], b"queued".to_vec()));
     assert!(futures::poll!(&mut queued).is_pending());
     for _ in 0..8 {
@@ -549,7 +565,8 @@ async fn supervisor_deadlines_and_start_failures_are_visible() {
     assert!(futures::poll!(&mut issuing).is_pending());
     assert_eq!(role.end_call(b"end".to_vec()).await.unwrap(), b"end");
     assert_eq!(issuing.await.unwrap(), b"issued");
-    assert_eq!(queued.await.unwrap_err().outcome(), unknown);
+    // It waited behind a call that was never answered, and was not sent itself.
+    assert_eq!(queued.await.unwrap_err().outcome(), Outcome::Overloaded);
     assert_eq!(role.call(b"cancel".to_vec()).await.unwrap(), b"cancelled");
     loop {
         match role.platform_call([1; 32], b"next".to_vec()).await {
@@ -1244,7 +1261,7 @@ async fn bounded_calls_and_shutdown() {
     let mut callers = tokio::task::JoinSet::new();
     // All admitted requests block until cancellation. A finite request queue must reject excess
     // work instead of admitting unlimited waiting callers; no timer establishes this ordering.
-    for _ in 0..32 {
+    for _ in 0..128 {
         let caller = handle.clone();
         callers.spawn(async move { caller.call(b"wait-for-stop".to_vec()).await });
     }

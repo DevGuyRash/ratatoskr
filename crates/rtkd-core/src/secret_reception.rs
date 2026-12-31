@@ -117,7 +117,7 @@ impl DispatchContext {
                 tokio::select! {
                     () = stop.cancelled() => break,
                     changed = changes.changed() => if changed.is_err() { break; },
-                    () = tokio::time::sleep(ROUND) => {}
+                    () = next_round(refreshed) => {}
                 }
             }
         };
@@ -159,7 +159,7 @@ impl DispatchContext {
                 tokio::select! {
                     () = stop.cancelled() => break,
                     changed = changes.changed() => if changed.is_err() { break; },
-                    () = tokio::time::sleep(ROUND) => {}
+                    () = next_round(refreshed) => {}
                 }
             }
         };
@@ -170,6 +170,13 @@ impl DispatchContext {
             () = feeds => {},
         }
     }
+}
+
+/// The end of the round that began at `at`. A change that wakes the loop in between moves it no
+/// further away.
+async fn next_round(at: Option<tokio::time::Instant>) {
+    let at = at.unwrap_or_else(tokio::time::Instant::now);
+    tokio::time::sleep_until(at + ROUND).await;
 }
 
 /// A lost reply leaves the same duty as a crash before enqueue. The signed

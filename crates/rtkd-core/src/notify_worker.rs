@@ -30,8 +30,9 @@ use rtk_webhooks::workers::{WorkerLimits, Workers};
 use std::{collections::BTreeMap, future::Future, sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
 
-/// All registrations belong to one principal. Admit no more than its transport limit.
-const PER_REGISTRANT: usize = crate::supervisor::PLATFORM_LIMIT;
+/// All registrations belong to one principal, whose notices leave most of the custodian's places
+/// for uses to others.
+const PER_REGISTRANT: usize = crate::supervisor::PLATFORM_LIMIT / 4;
 /// How often to look for more work when the previous scan has been admitted.
 const TICK: Duration = Duration::from_secs(5);
 const CLAUSE: &str = "bound:bridge-platform:";

@@ -1396,6 +1396,11 @@ fn adapter_request(request: &HttpUse) -> Result<Vec<u8>> {
                 | "x-amz-date"
                 | "x-amz-content-sha256"
                 | "x-amz-security-token"
+                // The custodian's own date is the one that counts, and these two only number the
+                // tool's attempts. Each run sends others, and an approval is of what stays.
+                | "date"
+                | "amz-sdk-invocation-id"
+                | "amz-sdk-request"
                 | "connection"
                 | "content-length"
                 | "transfer-encoding"
@@ -1416,6 +1421,31 @@ fn adapter_request(request: &HttpUse) -> Result<Vec<u8>> {
         headers,
         body: request.body.clone(),
     })?)
+}
+#[cfg(all(test, feature = "adapter-aws"))]
+#[test]
+fn a_repeated_request_that_is_signed_again_is_the_same_request() {
+    let sent = |date: &str, attempt: &str, body: &[u8]| {
+        adapter_request(&HttpUse {
+            origin: "https://storage.test".into(),
+            method: "PUT".into(),
+            path: "/bucket/object".into(),
+            headers: vec![
+                ("Date".into(), date.into()),
+                ("amz-sdk-invocation-id".into(), attempt.into()),
+                ("content-type".into(), "text/plain".into()),
+            ],
+            body: body.to_vec(),
+            placeholder: "placeholder-placeholder".into(),
+        })
+        .unwrap()
+    };
+    let first = sent("Thu, 01 Jan 2026 00:00:00 GMT", "one", b"text");
+    assert_eq!(first, sent("Thu, 01 Jan 2026 00:10:00 GMT", "two", b"text"));
+    assert_ne!(
+        first,
+        sent("Thu, 01 Jan 2026 00:00:00 GMT", "one", b"other")
+    );
 }
 #[cfg(not(feature = "adapter-aws"))]
 fn adapter_request(_: &HttpUse) -> Result<Vec<u8>> {

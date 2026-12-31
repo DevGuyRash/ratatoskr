@@ -362,9 +362,7 @@ async fn an_end_reaches_the_recipient_without_a_carrier() {
         )
         .await
         .unwrap();
-    p.world
-        .join(&p.creator, &p.creators, &p.user, direct)
-        .await;
+    p.world.join(&p.creator, &p.creators, &p.user, direct).await;
     let root = p.give(96).await;
     let (_, gift) = forward(p.carrier(0), root, p.delivery, &p.user).await;
     p.confirmed(0, gift).await;

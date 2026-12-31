@@ -329,6 +329,12 @@ fn map_read_error(error: std::io::Error) -> IpcError {
 /// A stable, non-secret identifier for one client token.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct TokenId(u64);
+impl TokenId {
+    /// The number itself, which a restored credential keeps.
+    pub const fn as_u64(self) -> u64 {
+        self.0
+    }
+}
 
 /// A token returned by [`TokenRegistry::mint`].
 ///

@@ -605,6 +605,9 @@ impl crate::Custodian {
     }
 }
 
+/// Why nothing can be decided while a prepared write waits for its verifiers.
+pub(crate) const AWAITING_VERIFIERS: &str = "prepared commit awaiting verifier quorum";
+
 /// The durable custodian: committed state, record digests, anchor and bootstrap V.
 pub(crate) struct Durable {
     pub state: State,
@@ -730,6 +733,38 @@ impl Durable {
             handover: self.handover,
             pending: None,
         }
+    }
+
+    /// Whether neither the committed state nor the write that still waits in `head` for the
+    /// verifiers holds anything of this use. Then no call was made for it, and none will be.
+    pub(crate) fn never_began(
+        &self,
+        keys: &CustodianKeys,
+        mut head: HeadRecord,
+        request: &rtk_proto::UseRequest,
+        attempt: Option<[u8; 32]>,
+    ) -> Result<bool> {
+        let pending = head.pending.take();
+        if head != self.head_record() {
+            return Ok(false);
+        }
+        let known = |state: &State| {
+            state.passports.holds(request)
+                || attempt.is_some_and(|key| state.attempts.contains_key(&key))
+        };
+        if known(&self.state) {
+            return Ok(false);
+        }
+        let Some(sealed) = pending else {
+            return Ok(true);
+        };
+        let (write, _): (Write, Signed<crate::verifier::AuthorizeRequest>) =
+            unseal(keys, INTENT, &sealed)?;
+        let mut next = self.state.clone();
+        for (name, sealed) in &write.puts {
+            Self::decode_into(keys, &mut next, name, sealed)?;
+        }
+        Ok(!known(&next))
     }
 
     /// A fresh custodian's first state: genesis head at sequence 0, fencing token 1.

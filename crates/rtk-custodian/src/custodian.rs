@@ -1098,7 +1098,11 @@ impl Custodian {
                 .clone()
                 .ok_or_else(|| Error::malformed("deployment head missing"))?;
             if let Err(error) = self.replace_snapshot(durable, counter, head.clone(), loaded) {
-                durable.halted = Some(error.outcome.clone());
+                // A key store that does not answer says nothing of the snapshot, which the next
+                // call reads again.
+                if error.reason != crate::error::KEY_STORE {
+                    durable.halted = Some(error.outcome.clone());
+                }
                 return Err(error);
             }
             if head.pending.is_none() {
@@ -1120,7 +1124,7 @@ impl Custodian {
                     }
                 }
                 Err(error) if error.outcome == Outcome::SecretBudgetUnreachable => {
-                    return Err(Error::unknown("prepared commit awaiting verifier quorum"));
+                    return Err(Error::unknown(crate::commit::AWAITING_VERIFIERS));
                 }
                 Err(error) => return Err(error),
             }
@@ -1177,8 +1181,8 @@ impl Custodian {
             {
                 return Err(Error::policy("rotated keys disagree with anchored state"));
             }
+            keys.destroy_replaced(self.key_store())?;
             self.keys().recover_recipient(&keys);
-            self.keys().destroy_replaced(self.key_store())?;
         }
         self.advance_key_store(fresh.counter);
         *durable = fresh;

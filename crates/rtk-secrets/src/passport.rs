@@ -31,6 +31,12 @@ impl VerifiedPassport<'_> {
     }
 }
 impl PassportBook {
+    /// Whether this passport was redeemed here before.
+    pub fn holds(&self, request: &UseRequest) -> bool {
+        self.used
+            .contains(&(request.cell_key.to_bytes(), request.nonce))
+    }
+
     /// This book is the authoritative nonce tombstone store, including rejected uses.
     /// Persist it even when admission fails; restore it only from the anchored custodian
     /// snapshot. UseState also prevents reuse of a borrowed VerifiedPassport in memory.

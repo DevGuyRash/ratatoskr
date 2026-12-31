@@ -345,7 +345,10 @@ impl Custodian {
             .await?;
         rtk_env::failpoint!("custodian.rotation.after_commit")?;
         keys.adopt(recipient);
-        keys.destroy_replaced(self.key_store())?;
+        // The new key is in force. The next start destroys what the key store kept of the old one.
+        if let Err(error) = keys.destroy_replaced(self.key_store()) {
+            tracing::warn!(outcome = %error.outcome, "replaced custodian key not destroyed");
+        }
         tracing::info!(
             held = count,
             pending = staged_count,
