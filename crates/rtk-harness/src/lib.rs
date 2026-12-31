@@ -35,6 +35,6 @@ pub use scenario::{
 mod canonical;
 pub mod registry;
 mod suite;
-pub use registry::{Coverage, ScenarioResult, run_scenarios};
+pub use registry::{Coverage, ScenarioResult, run_catalogues, run_scenarios};
 pub use registry::{SCENARIO_IDS, scenario_registry};
 pub mod coverage;
