@@ -31,6 +31,8 @@ const MOVES: &str = "succession-moves";
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Move {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub votes: Vec<SuccessionVote>,
     // Later policy edits must not authorize a signer for an earlier generation.
     pub eligible: std::collections::BTreeSet<rtk_proto::BrokerId>,
     pub previous: VerifyingKey,
@@ -40,6 +42,110 @@ pub(crate) struct Move {
 
 pub(crate) fn moves(tx: &Tx<'_>, space: SpaceId) -> Result<Vec<Move>> {
     Ok(tx.get(MOVES, space.as_bytes())?.unwrap_or_default())
+}
+
+/// A newcomer did not witness the old epochs. Require the actual votes
+/// under independently certified voter keys and the installed receipt
+/// for each generation. An invitation cannot itself name a new broker.
+pub(crate) fn invited_moves(ctx: &Ctx<'_>, letter: &space::Invitation) -> Result<Vec<Move>> {
+    use rtk_delivery::{SuccessionPolicy, SuccessionSigner, verify_succession};
+    if letter.appointments.is_empty() {
+        return Ok(Vec::new());
+    }
+    let plan = letter
+        .policy
+        .succession
+        .as_ref()
+        .ok_or(Outcome::NotAdmitted)?;
+    if plan.origin != ctx.inner.trust.broker || plan.pair.is_some() {
+        return Err(Outcome::NotAdmitted.into());
+    }
+    let quorum = plan
+        .quorum(&space::admission_lock(&letter.group))
+        .map_err(refused)?;
+    let (eligible, required) = quorum.required().map_err(|e| SdkError::from(e.outcome()))?;
+    let mut previous = plan.origin;
+    let mut generation = rtk_types::Generation(1);
+    let mut after = Seq(0);
+    let mut result = Vec::new();
+    for (installed, votes) in &letter.appointments {
+        let statement = Installed::verify(installed).map_err(refused)?;
+        if votes.len() != required
+            || statement.anchor.seq <= after
+            || previous == installed.statement.2
+        {
+            return Err(Outcome::Fenced.into());
+        }
+        let mut devices = std::collections::BTreeMap::new();
+        let selected = statement.selection.as_ref().ok_or(Outcome::NotAdmitted)?;
+        if !selected.voters.is_subset(&eligible) {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        for &principal in &selected.voters {
+            let facts = crate::facts::load(ctx.tx, principal)?.ok_or(Outcome::PolicyInputStale)?;
+            for vote in votes {
+                let device = vote.statement.device;
+                if let Some(key) = facts.keys_of(device).find(|key| vote.verify(key).is_ok()) {
+                    devices.insert(
+                        device,
+                        SuccessionSigner {
+                            principal,
+                            key: *key,
+                            verified_anchor: statement.anchor,
+                        },
+                    );
+                }
+            }
+        }
+        verify_succession(
+            statement,
+            votes,
+            &SuccessionPolicy {
+                space: letter.space,
+                generation,
+                eligible_brokers: plan.brokers.clone(),
+                quorum: quorum.clone(),
+                devices,
+            },
+        )
+        .map_err(|e| SdkError::from(e.outcome()))?;
+        result.push(Move {
+            votes: votes.clone(),
+            previous,
+            eligible: plan.brokers.clone(),
+            successor: installed.statement.2,
+            installed: installed.clone(),
+        });
+        previous = installed.statement.2;
+        generation = statement.generation;
+        after = statement.anchor.seq;
+    }
+    if Some(rtk_proto::BrokerId::from_key(&previous)) != letter.sequencer {
+        return Err(Outcome::Fenced.into());
+    }
+    Ok(result)
+}
+
+pub(crate) fn join_installed(ctx: &Ctx<'_>, letter: &space::Invitation) -> Result<()> {
+    let incoming = invited_moves(ctx, letter)?;
+    if incoming.is_empty() {
+        return Ok(());
+    }
+    let current = moves(ctx.tx, letter.space)?;
+    if current.len() > incoming.len()
+        || current
+            .iter()
+            .zip(&incoming)
+            .any(|(old, new)| old.installed != new.installed)
+    {
+        return Err(Outcome::Fenced.into());
+    }
+    for entry in &incoming {
+        retirement::remember(ctx.tx, entry.votes.iter())?;
+    }
+    ctx.tx.put(MOVES, letter.space.as_bytes(), &incoming)?;
+    ctx.inner.route_change.send_replace(());
+    Ok(())
 }
 
 pub(crate) fn current(tx: &Tx<'_>, space: SpaceId) -> Result<Option<VerifyingKey>> {
@@ -452,6 +558,13 @@ impl Endpoint {
                 routes.remove(&active.plan.statement.space);
                 routes.insert(active.plan.destination);
             }
+            for (_, entries) in ctx.tx.scan::<Vec<Move>>(MOVES, &[])? {
+                if let Some(entry) = entries.last()
+                    && !retired(ctx.tx, entry.installed.statement.0.space)?
+                {
+                    routes.insert(entry.installed.statement.0.space);
+                }
+            }
             routes.extend(crate::pair_service::space(ctx.tx)?);
             Ok(routes.into_iter().collect())
         })
@@ -606,6 +719,7 @@ impl Endpoint {
             }
             let previous = sequencer::key(ctx, space)?;
             moves.push(Move {
+                votes: decision.votes,
                 eligible: policy.succession.ok_or(Outcome::Fenced)?.brokers,
                 previous,
                 successor: proposal.successor,

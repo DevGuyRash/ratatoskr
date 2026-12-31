@@ -122,6 +122,7 @@ impl DropBox {
             .authorize(&depositor.certificate.statement, &depositor.key)
             .unwrap();
         rtk_codec::to_vec(&SecretDepositSubmission {
+            home: None,
             deposit,
             authorization,
             introduction: Default::default(),

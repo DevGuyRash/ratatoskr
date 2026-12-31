@@ -816,6 +816,7 @@ impl Endpoint {
             )?;
             let permission = Signed::sign(
                 rtk_broker::identity_admission::JournalPermission {
+                    home: crate::secret_gate::directory(ctx)?,
                     principal: cert.principal,
                     org: identity.credential.statement.org,
                     device: cert.device,

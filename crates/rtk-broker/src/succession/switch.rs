@@ -300,7 +300,7 @@ where
     let id = encode(&plan.agreement_id()?)?;
     if let Some(existing) = journals.primary.read_register(dest, origin_key()).await? {
         if existing != id
-            || tenures(journals, dest).await?.devices != cut.devices
+            || tenures(journals, dest).await?.current != Some(keys.verifying_key())
             || journals
                 .authority_state(scope, policy_key())
                 .await?
@@ -448,7 +448,10 @@ pub(crate) async fn admit<T: SequencedTxn>(
     let Some(bytes) = tx.get(StateTable::Registers, admissions_key()).await? else {
         return Ok(false);
     };
-    let mut waiting: Admissions = decode(&bytes)?;
+    let waiting: Admissions = decode(&bytes)?;
+    if waiting.remaining.is_empty() {
+        return Ok(false);
+    }
     let [cert] = commit.adds.as_slice() else {
         return Err(denied());
     };
@@ -458,7 +461,7 @@ pub(crate) async fn admit<T: SequencedTxn>(
         || device != waiting.issuer
         || commit.consents.len() != 1
         || commit.permissions.len() != 1
-        || waiting.remaining.remove(&candidate.device)
+        || waiting.remaining.get(&candidate.device).copied()
             != Some((candidate.principal, candidate.device_key))
     {
         return Err(BrokerError::refused(Outcome::NotAdmitted));
@@ -466,9 +469,57 @@ pub(crate) async fn admit<T: SequencedTxn>(
     // The ordinary commit path verifies the consent, KeyPackage reference,
     // journal permission, membership lock, removals and MLS epoch before
     // this transaction can commit.
-    tx.put(StateTable::Registers, admissions_key(), encode(&waiting)?)
-        .await?;
     Ok(true)
+}
+
+/// Consume the opening permission and change the session keys in the same
+/// transaction that applies the membership journal, including on replay.
+/// The staging transaction is discarded before the journal is written.
+pub(crate) async fn membership(
+    tx: &mut impl ApplyTxn,
+    change: &crate::membership::Change,
+) -> rtk_store::StoreResult<()> {
+    use crate::journal::{store_encode, store_invalid};
+    use StateTable::Registers;
+    let Some(bytes) = tx.get_sequenced(Registers, history_key()).await? else {
+        return Ok(());
+    };
+    let mut history: History = rtk_codec::from_slice(&bytes).map_err(store_invalid)?;
+    if history.current.is_none() {
+        return Ok(());
+    }
+    let mut waiting: Option<Admissions> = tx
+        .get_sequenced(Registers, admissions_key())
+        .await?
+        .map(|bytes| rtk_codec::from_slice(&bytes))
+        .transpose()
+        .map_err(store_invalid)?;
+    for device in change.departed.keys() {
+        history.devices.remove(device);
+    }
+    for (&slot, entry) in &change.members {
+        if let Some(waiting) = &mut waiting {
+            waiting.remaining.remove(&slot);
+        }
+        history.devices.insert(slot, (entry.principal, entry.key()));
+    }
+    if let Some(waiting) = waiting {
+        tx.put_sequenced(Registers, admissions_key(), store_encode(&waiting)?)
+            .await?;
+    }
+    tx.put_sequenced(Registers, history_key(), store_encode(&history)?)
+        .await
+}
+
+/// The original home signs only the caller's directory entry. An appointment
+/// never turns the replacement's local copy of that directory into a home.
+pub(crate) fn listed<'a, P, J>(
+    shared: &crate::context::Shared<P, J>,
+    proof: Option<&'a Signed<fresh::HomeCheck>>,
+    now: Timestamp,
+) -> Option<&'a rtk_proto::endpoint_feeds::DirectoryDevice> {
+    let origin = shared.audit.past.first()?.key;
+    proof?.verify(&origin).ok()?.listed(now)
 }
 
 /// PRD §§10.2–10.3, 18.4. The archive actor cannot settle work.

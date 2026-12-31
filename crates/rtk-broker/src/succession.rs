@@ -745,11 +745,7 @@ async fn source<T: ApplyTxn>(tx: &mut T) -> BrokerResult<Source> {
     let mut devices = Devices::new();
     for (&device, entry) in &roster.members {
         let cert = &entry.certificate.statement;
-        if device != cert.device
-            || entry.principal != cert.principal
-            || entry.guest.is_some()
-            || entry.rotated_from.is_some()
-        {
+        if device != cert.device || entry.principal != cert.principal || entry.guest.is_some() {
             return Err(denied());
         }
         devices.insert(device, (cert.principal, cert.device_key));
@@ -1824,8 +1820,8 @@ where
 
 #[derive(Default, Serialize, Deserialize)]
 struct History {
-    /// The exact map verified against the quorum's anchor under the transfer
-    /// fence. A later Add or key rotation cannot expand this appointment.
+    /// Starts with the keys verified against the anchor. Only application
+    /// of the membership journal changes these bindings thereafter.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     devices: Devices,
     #[serde(default)]
@@ -1858,7 +1854,13 @@ where
         );
         BrokerError::refused(Outcome::NotAdmitted)
     };
-    if history.devices.get(&cert.device) != Some(&(cert.principal, cert.device_key)) {
+    if ![
+        cert.device,
+        crate::wire::qualified_device(cert.principal, cert.device),
+    ]
+    .into_iter()
+    .any(|slot| history.devices.get(&slot) == Some(&(cert.principal, cert.device_key)))
+    {
         return Err(refused());
     }
     let entry = crate::space::listed(shared, (cert.principal, cert.device), space)

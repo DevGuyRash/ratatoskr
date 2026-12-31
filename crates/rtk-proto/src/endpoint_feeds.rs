@@ -96,7 +96,7 @@ pub struct FeedSnapshot {
     /// Signed heads, present only when every scope was read through its head. A partial
     /// snapshot claims no freshness: the endpoint persists its cursors and asks again.
     pub feeds: Option<Signed<AuthorityFeeds>>,
-    /// Portable confirmation of the home check for an empty space set (§18.4).
+    /// Portable confirmation of a current home check (§18.4).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub home: Option<Signed<HomeCheck>>,
     /// Secret revocations journaled after the cursors.
@@ -185,11 +185,21 @@ pub fn verified<'a>(
     Ok(snapshot)
 }
 
-/// A complete, non-space feed response for this device and agreement.
+/// A device listed at its independently pinned home (§4.3, §18.4).
+/// The signature covers the full certificate, including custody and issuer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectoryDevice {
+    pub org: rtk_types::OrgId,
+    pub certificate: crate::DeviceCertificate,
+}
+
+/// A complete home feed response for this device and challenge.
 /// It supplies no membership or signing authority. The receipt can be
 /// checked independently without exporting the home journal cursors.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HomeCheck {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directory: Option<DirectoryDevice>,
     pub agreement: [u8; 32],
     pub device: DeviceId,
     pub at: Timestamp,
@@ -201,6 +211,13 @@ impl Statement for HomeCheck {
 }
 
 impl HomeCheck {
+    /// A receipt for a different device or a superseded key cannot authorize a post or Add.
+    pub fn listed(&self, now: Timestamp) -> Option<&DirectoryDevice> {
+        let listed = self.directory.as_ref()?;
+        self.current(self.agreement, listed.certificate.device, now)
+            .then_some(listed)
+    }
+
     /// All three inputs came from the same observation.
     pub fn current(&self, agreement: [u8; 32], device: DeviceId, now: Timestamp) -> bool {
         use rtk_types::defaults::{

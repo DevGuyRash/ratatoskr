@@ -477,7 +477,9 @@ where
             else {
                 return Ok(LinkAnswer::NotFound);
             };
-            let stands = depositor_stands(&shared, &submission.authorization).await?;
+            let stands =
+                depositor_stands(&shared, &submission.authorization, submission.home.as_ref())
+                    .await?;
             let posting = Posting {
                 deposit: submission.deposit,
                 authorization: Some(submission.authorization),
@@ -563,6 +565,7 @@ pub(super) fn told(answer: BrokerResult<LinkAnswer>) -> LinkAnswer {
 async fn depositor_stands<P, J>(
     shared: &Arc<Shared<P, J>>,
     authorization: &Signed<DepositorAuthorization>,
+    home: Option<&Signed<rtk_proto::endpoint_feeds::HomeCheck>>,
 ) -> BrokerResult<bool>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
@@ -571,6 +574,23 @@ where
     let DepositorAuthorization {
         depositor, device, ..
     } = authorization.statement;
+    if shared.appointed.is_some() {
+        let signed =
+            crate::succession::switch::listed(shared, home, shared.now()).is_some_and(|listed| {
+                let cert = &listed.certificate;
+                cert.principal == depositor
+                    && cert.device == device
+                    && authorization.verify(&cert.device_key).is_ok()
+            });
+        if !signed {
+            rtk_env::log::note!(
+                Refused,
+                rtk_env::log::Step::Broker,
+                "secret deposit lacks a current home directory signature"
+            );
+        }
+        return Ok(signed && !shared.is_revoked(depositor, device).await?);
+    }
     crate::kt::refresh(shared).await?;
     let kt = shared.kt.clone();
     let authorization = authorization.clone();

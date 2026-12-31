@@ -1392,6 +1392,7 @@ async fn only_the_admitted_sequencer_can_refresh_a_partner_gift() {
         .unwrap();
         let permission = Signed::sign(
             JournalPermission {
+                home: None,
                 device,
                 principal,
                 org,

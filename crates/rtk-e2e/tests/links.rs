@@ -584,6 +584,7 @@ impl SecretBox {
                 .authorize(&self.depositor, &fixture.keys.confirming_device)
                 .unwrap();
             rtk_codec::to_vec(&rtk_links::deposits::SecretDepositSubmission {
+                home: None,
                 deposit,
                 authorization,
                 introduction: Default::default(),

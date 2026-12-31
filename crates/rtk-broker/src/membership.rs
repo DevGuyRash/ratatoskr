@@ -121,6 +121,7 @@ pub(crate) async fn apply(
         .transpose()
         .map_err(store_invalid)?
         .unwrap_or_default();
+    crate::succession::switch::membership(tx, &record.change).await?;
     record.change.apply(&mut roster);
     let mut next = record.next;
     if before.gap.is_none() {

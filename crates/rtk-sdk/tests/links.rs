@@ -1958,6 +1958,7 @@ fn forged(
     )
     .unwrap();
     rtk_codec::to_vec(&rtk_links::deposits::SecretDepositSubmission {
+        home: None,
         deposit,
         authorization,
         introduction: Default::default(),
@@ -2096,6 +2097,7 @@ async fn a_depositor_whose_introduction_proves_nothing_is_refused_for_good() {
     let key = rtk_crypto::KeyStore::signing_key(&*bob.keystore, rtk_sdk::DEVICE_KEY).unwrap();
     let authorization = deposit.authorize(&certificate, &key.unwrap()).unwrap();
     let body = rtk_codec::to_vec(&rtk_links::deposits::SecretDepositSubmission {
+        home: None,
         deposit,
         authorization,
         introduction: rtk_codec::to_vec(&card).unwrap().into(),

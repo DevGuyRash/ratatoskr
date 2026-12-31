@@ -210,6 +210,12 @@ On that device run `rtk space recover --args @FILE` with `{"step":"reconcile","s
 
 After activation, repeat the same command on the executor device to settle a positive observation. The replacement checks the executor and its continuing reconciliation rights, matches the exact old attempt in the appointed journal prefix and commits the signed resolution to the original evidence journal. A successful handover contains the replacement’s signed commit receipt. If the response is lost, retry with the original work report. This closes the original claim. It sends no new request, makes no new approval and grants no permission to run the action again. Where a human decision is required the item stays open.
 
+### Admission after a move
+
+Refresh the joining device at its original home before answering an invitation. Its signed journal permission carries the home’s recent directory entry. The replacement requires the same principal, organization, certificate and key, a live consent for the offered MLS KeyPackage and permission under the current policy. A secret deposit needs a current home signature on the depositor’s device too. An old directory on the replacement cannot supply it. The first agreed invitations of a fresh group use their separate signed agreement. The membership journal consumes those invitations and updates the session keys with the roster, including during recovery.
+
+An invitation following an intact move carries the signed quorum decisions and installation receipts. A new member needs independently certified voter keys and the original pinned home. The member verifies each generation before accepting the Welcome or following the replacement. The receipt alone gives nobody a vote or a place in the group.
+
 ### Limits of the new group
 
 After the agreed admissions, the administrators can name another replacement and use the intact transfer procedure on the active group. Keep the earlier archive, both journals and the audit database beside it. The new server verifies the original retirement and destination agreement. It installs the active appointment first, transfers the archive under its own fence and completes both journal fences and outstanding file duties before listening. An interruption requires restarting the same replacement with those stores. No source message after the agreed checkpoint becomes readable.

@@ -1272,6 +1272,11 @@ pub(crate) fn check_policy(
 /// consent manifest is evaluated against.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Invitation {
+    /// Quorum signatures and receipts for an already appointed space (§18.4).
+    pub appointments: Vec<(
+        Signed<rtk_broker::succession::Installed>,
+        Vec<rtk_delivery::SuccessionVote>,
+    )>,
     /// An ordinary direct open can yield to a crossing proposal (§6.11).
     /// Explicit new topics and invitations to existing spaces cannot.
     pub reuse_direct: bool,
@@ -1319,6 +1324,11 @@ pub struct Invitation {
 #[derive(Serialize, Deserialize)]
 #[serde(remote = "Invitation")]
 struct InvitationFieldsV2 {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    appointments: Vec<(
+        Signed<rtk_broker::succession::Installed>,
+        Vec<rtk_delivery::SuccessionVote>,
+    )>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     reuse_direct: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -3916,6 +3926,10 @@ fn invite_by(
         .get(LEGACY_LABELS, space.as_bytes())?
         .unwrap_or(label_snapshot);
     let invitation = Invitation {
+        appointments: crate::succession::moves(ctx.tx, space)?
+            .into_iter()
+            .map(|m| (m.installed, m.votes))
+            .collect(),
         reuse_direct: false,
         shared_with_partner: !crate::partner::orgs_in(ctx, space)?.is_empty(),
         label_snapshot,
@@ -3994,6 +4008,7 @@ pub(crate) fn invite_planned_on(
         .entry(invitee)
         .or_insert_with(|| expected_rights(&planned.policy, invitee));
     let invitation = Invitation {
+        appointments: Vec::new(),
         reuse_direct,
         shared_with_partner: false,
         label_snapshot: Default::default(),
@@ -4952,6 +4967,7 @@ pub(crate) fn journal_permission(
         .map(|sequencer| {
             Signed::sign(
                 rtk_broker::identity_admission::JournalPermission {
+                    home: crate::secret_gate::directory(ctx)?,
                     principal: identity.certificate.statement.principal,
                     org: identity.credential.statement.org,
                     device: ctx.inner.device,
@@ -6008,6 +6024,7 @@ fn accept_welcome_by(ctx: &mut Ctx<'_>, mut welcome: Welcome, asked: Asked) -> R
     // The position the invitee's history starts after: the Add commit's broker-signed
     // annotation over the inviting device's signed membership header (§4.3, §6.3).
     crate::pair_service::bind(ctx, statement.space, &statement.policy.kind)?;
+    crate::succession::join_installed(ctx, &statement)?;
     crate::sequencer::joined(ctx, statement.space, sequencer)?;
     let commit = crate::sequencer::verify_item(ctx, &welcome.commit)?.clone();
     crate::receive::dated(ctx.tx, &welcome.commit)?;
@@ -6643,7 +6660,12 @@ pub(crate) fn process_commit(
     record.policy.check_newcomers(
         roster
             .iter()
-            .filter(|m| !summary.removes.iter().any(|r| r.device == m.device && r.principal == m.principal))
+            .filter(|m| {
+                !summary
+                    .removes
+                    .iter()
+                    .any(|r| r.device == m.device && r.principal == m.principal)
+            })
             .map(|m| m.principal),
         summary.adds.iter().map(|a| a.certificate.principal),
     )?;

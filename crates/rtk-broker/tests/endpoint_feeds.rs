@@ -230,6 +230,31 @@ async fn same_number(env: Env) {
     let mut member = Client::connect(broker.addr, &env.ca, &owner).await;
     let space = create_space(&mut member).await;
     let mut stranger = Client::connect(broker.addr, &env.ca, &other).await;
+    broker
+        .running
+        .kt_append(
+            rtk_kt::LookupIdentifier::Principal(owner.principal),
+            kt_entry_of(owner.principal, &owner.credential, &[&owner.certificate]),
+        )
+        .await;
+    let page = feeds(&mut member, &broker.key, &[], &[]).await.unwrap();
+    let proof = page.home.unwrap();
+    let checked = proof.verify(&broker.key).unwrap();
+    assert_eq!(
+        checked.listed(checked.at).unwrap().certificate,
+        owner.certificate.statement
+    );
+    assert!(
+        checked
+            .listed(
+                checked
+                    .at
+                    .saturating_add(rtk_types::DurationMs::from_days(1))
+            )
+            .is_none()
+    );
+    let other_page = feeds(&mut stranger, &broker.key, &[], &[]).await.unwrap();
+    assert!(other_page.home.unwrap().statement.directory.is_none());
     assert_eq!(
         feeds(&mut stranger, &broker.key, &[space], &[]).await.err(),
         Some(Outcome::NotFound)

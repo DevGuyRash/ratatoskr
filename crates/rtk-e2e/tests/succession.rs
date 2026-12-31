@@ -47,6 +47,10 @@ async fn joins(owner: &Seat, newcomer: &Seat, space: SpaceId) {
     committed.await.unwrap();
     let welcome = a.welcome(pending).await.unwrap();
     b.accept_welcome(welcome).await.unwrap();
+    if b.has_successor(space).await.unwrap() {
+        owner.client.flush();
+        return;
+    }
     newcomer.client.flush();
     owner.client.flush();
     // They are in once they hold the key the committer sends right after the commit.
@@ -396,6 +400,43 @@ fn intact_refusals_show_the_fresh_recovery_entry_point() {
         );
         assert!(!text.contains("This version cannot"), "{text}");
     }
+}
+
+#[test]
+fn a_current_home_binding_and_the_quorum_allow_a_later_invitation() {
+    run_journey(|| async {
+        invite_after_move(World::new().await).await;
+        if let Some(world) = postgres_world().await {
+            invite_after_move(world).await;
+        }
+    });
+}
+
+async fn invite_after_move<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 'static>(world: World<P, J>) {
+    let first = world.start(world.env.seed, None).await.unwrap();
+    let mut a = Seat::new(&world.env, &world.pki, &first, 9301).await;
+    let mut b = Seat::new(&world.env, &world.pki, &first, 9302).await;
+    sdk::introduce(&a.member, &b.member).await;
+    let owner = &a.member.endpoint;
+    let space = owner.create_space(world.pki.template(rtk_policy::SpaceTemplate::Team), SpaceKind::Group).await.unwrap();
+    owner.publish_space(&a.client, space).await.unwrap();
+    name_successor(&a, space).await;
+    a.say(space, "before admission").await;
+    a.client.register_endpoint_state().await.unwrap();
+    b.client.refresh_authority().await.unwrap();
+    b.client.stop().await.unwrap();
+    a.client.stop().await.unwrap();
+    first.shutdown().await;
+    let second = moves(&world, &a, space, SECOND).await;
+    a.connect(&world, space, second.local_addr()).await;
+    a.client.refresh_authority().await.unwrap();
+    joins(&a, &b, space).await;
+    b.connect(&world, space, second.local_addr()).await;
+    let after = a.say(space, "after admission").await;
+    b.sees(space, after, &["after admission"]).await;
+    a.client.stop().await.unwrap();
+    b.client.stop().await.unwrap();
+    second.shutdown().await;
 }
 
 #[test]

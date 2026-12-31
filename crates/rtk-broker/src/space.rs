@@ -5496,6 +5496,11 @@ where
                 needs_home = true;
                 continue;
             }
+            // The appointed server has already checked the original home's
+            // signed binding. It cannot issue a home journal receipt itself.
+            if self.shared.appointed == Some(self.space) {
+                continue;
+            }
             if remote || self.shared.kt.entry(value.principal)?.is_some() {
                 validations.push(
                     self.validate_identity_permission(
@@ -5763,8 +5768,34 @@ where
             // for its Welcome (§12.2, §13.9). Anybody else takes `invite`.
             let agreed = shared.appointed == Some(self.space)
                 && crate::succession::switch::admit(&mut txn, caller.device, &commit).await?;
-            if agreed {
-                for added in &commit.adds {
+            if shared.appointed == Some(self.space) {
+                shared.journals.require_serving()?;
+                if commit.permissions.len() != commit.adds.len()
+                    || commit.consents.len() != commit.adds.len()
+                {
+                    return Err(BrokerError::refused(Outcome::NotAdmitted));
+                }
+                for (added, permission) in commit.adds.iter().zip(&commit.permissions) {
+                    if !agreed
+                        && crate::succession::switch::listed(
+                            &shared,
+                            permission.statement.home.as_ref(),
+                            now,
+                        )
+                        .is_none_or(|listed| {
+                            listed.certificate != added.statement
+                                || listed.org != permission.statement.org
+                        })
+                    {
+                        rtk_env::log::note!(
+                            Refused,
+                            rtk_env::log::Step::Admission,
+                            "the original home has not confirmed this admission key",
+                            space = self.space,
+                            principal = added.statement.principal
+                        );
+                        return Err(BrokerError::refused(Outcome::PolicyInputStale));
+                    }
                     if shared
                         .journal_revoked(
                             Some(&mut txn),

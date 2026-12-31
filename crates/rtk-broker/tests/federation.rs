@@ -3560,6 +3560,7 @@ async fn upgrade_after_the_answer(env: Env) {
             _ => rtk_types::DurationMs::from_hours(1),
         };
         let permission = rtk_broker::identity_admission::JournalPermission {
+            home: None,
             principal: bob.principal,
             org: f_org.id,
             device: bob.device,
@@ -4783,6 +4784,7 @@ async fn member_journal_reads(env: Env) {
     );
     let forged = Signed::sign(
         rtk_broker::identity_admission::JournalPermission {
+            home: None,
             principal: alice_id.principal,
             org: env.org.id,
             device: alice_id.device,
@@ -5595,6 +5597,7 @@ async fn captured_admission(env: Env) {
     // Home validation authenticates only the current KT device and the exact audience.
     // An unconsummated valid permission gets historical validation but no journal read.
     let base = rtk_broker::identity_admission::JournalPermission {
+        home: None,
         principal: alice_id.principal,
         org: env.org.id,
         device: alice_id.device,

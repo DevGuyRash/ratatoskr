@@ -775,6 +775,27 @@ pub(crate) async fn read_organizer_home(
     Err(Outcome::PolicyInputStale.into())
 }
 
+const DIRECTORY: &str = "home-directory-device";
+type DirectoryProof = rtk_proto::Signed<rtk_proto::endpoint_feeds::HomeCheck>;
+
+pub(crate) fn directory(ctx: &Ctx<'_>) -> Result<Option<DirectoryProof>> {
+    let Some(proof) = ctx
+        .tx
+        .get::<DirectoryProof>(DIRECTORY, ctx.inner.device.as_bytes())?
+    else {
+        return Ok(None);
+    };
+    let identity = ctx.identity()?;
+    Ok(proof
+        .verify(&ctx.inner.trust.broker)?
+        .listed(ctx.now)
+        .is_some_and(|entry| {
+            entry.org == identity.credential.statement.org
+                && entry.certificate == identity.certificate.statement
+        })
+        .then_some(proof))
+}
+
 /// Apply one broker-signed feed snapshot and persist its cursors in the same transaction.
 /// Revocations and burns journaled after the cursors are recorded; heads (and with them the
 /// freshness gate) advance only when the snapshot read every scope through its head.
@@ -835,6 +856,19 @@ fn apply_feed_snapshot(
         // Two commands read at the same time, and the later answer was applied first. This one is no
         // step back of the broker's, and what it says is older than what is held: ask again.
         let read_at = feeds.statement.revocation_head.map(|(_, at)| at);
+        if only.is_none() && at.is_none() {
+            let key = ctx.inner.device.as_bytes();
+            if let Some(home) = &snapshot.home
+                && home
+                    .verify(&sequencer)?
+                    .current(query.nonce, ctx.inner.device, ctx.now)
+                && home.statement.directory.is_some()
+            {
+                ctx.tx.put(DIRECTORY, key, home)?;
+            } else {
+                ctx.tx.delete(DIRECTORY, key)?;
+            }
+        }
         if let Some(dest) = organizer {
             let home = snapshot.home.as_ref().ok_or(Outcome::PolicyInputStale)?;
             crate::succession::record_home(
