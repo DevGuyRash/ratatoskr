@@ -2042,7 +2042,12 @@ async fn checked_client(pool: &Pool) -> StoreResult<Pooled> {
     }
     client
         .batch_execute(
-            "SET synchronous_commit=on; SET default_transaction_isolation='read committed'",
+            // §25 C3: a stuck transaction holds its space's row lock. The role's own limit counts;
+            // where it has none, this one does. An older server has no such setting and is refused
+            // for its version.
+            "SET synchronous_commit=on; SET default_transaction_isolation='read committed';
+             SELECT set_config('transaction_timeout', '10min', false)
+             WHERE current_setting('transaction_timeout', true) = '0'",
         )
         .await
         .map_err(pg_error)?;

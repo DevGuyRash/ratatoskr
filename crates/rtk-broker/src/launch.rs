@@ -359,13 +359,25 @@ impl BrokerConfig {
     /// for, its version and its settings. Empty for a deployment without PostgreSQL.
     #[cfg(feature = "postgres")]
     pub async fn describe_postgres(&self) -> BrokerResult<Vec<PostgresEvidence>> {
-        let mut uses: std::collections::BTreeMap<(&str, &std::path::Path), Vec<&'static str>> =
-            Default::default();
-        let mut used = |conninfo, ca, what| {
-            uses.entry((conninfo, ca)).or_default().push(what);
+        let mut uses: std::collections::BTreeMap<
+            (
+                &str,
+                &std::path::Path,
+                Option<&crate::config::DatabaseIdentity>,
+            ),
+            Vec<&'static str>,
+        > = Default::default();
+        let mut used = |conninfo, ca, client, what| {
+            uses.entry((conninfo, ca, client)).or_default().push(what);
         };
-        if let StoreConfig::Postgres { conninfo, ca, .. } = &self.store {
-            used(conninfo, ca, "store");
+        if let StoreConfig::Postgres {
+            conninfo,
+            ca,
+            client,
+            ..
+        } = &self.store
+        {
+            used(conninfo, ca, client.as_ref(), "store");
         }
         if let JournalTargets::Separate {
             authority,
@@ -376,17 +388,28 @@ impl BrokerConfig {
                 (authority, "journal.authority"),
                 (evidence, "journal.evidence"),
             ] {
-                if let JournalTarget::Postgres { conninfo, ca } = target {
-                    used(conninfo, ca, what);
+                if let JournalTarget::Postgres {
+                    conninfo,
+                    ca,
+                    client,
+                } = target
+                {
+                    used(conninfo, ca, client.as_ref(), what);
                 }
             }
         }
-        if let LeaseConfig::Postgres { conninfo, ca, .. } = &self.lease {
-            used(conninfo, ca, "lease");
+        if let LeaseConfig::Postgres {
+            conninfo,
+            ca,
+            client,
+            ..
+        } = &self.lease
+        {
+            used(conninfo, ca, client.as_ref(), "lease");
         }
         let mut found = Vec::new();
-        for ((conninfo, ca), used_for) in uses {
-            let pool = crate::pg::pool(conninfo, &self.state_path(ca), 1)?;
+        for ((conninfo, ca, client), used_for) in uses {
+            let pool = self.pool(conninfo, ca, client, 1)?;
             found.push(PostgresEvidence {
                 used_for,
                 server: rtk_store_pg::describe_server(&pool).await?,
@@ -407,8 +430,13 @@ impl BrokerConfig {
                 }
             }
             #[cfg(feature = "postgres")]
-            StoreConfig::Postgres { conninfo, ca, .. } => {
-                let pool = crate::pg::pool(conninfo, &self.state_path(ca), 1)?;
+            StoreConfig::Postgres {
+                conninfo,
+                ca,
+                client,
+                ..
+            } => {
+                let pool = self.pool(conninfo, ca, client.as_ref(), 1)?;
                 rtk_store_pg::PostgresPrimaryStore::check_layout(&pool).await?;
             }
             #[cfg(not(feature = "postgres"))]
@@ -540,12 +568,13 @@ async fn launch_stores(
             StoreConfig::Postgres {
                 conninfo,
                 ca,
+                client,
                 spaces,
             },
             targets,
         ) => {
             let restored = copied.is_some();
-            let pool = crate::pg::pool(conninfo, &config.state_path(ca), 16)?;
+            let pool = config.pool(conninfo, ca, client.as_ref(), 16)?;
             let weights = spaces
                 .iter()
                 .map(|entry| (entry.space, entry.weight))
@@ -556,9 +585,10 @@ async fn launch_stores(
                     let journals = crate::object_store::serving_journals(
                         config,
                         store,
-                        Arc::new(rtk_store_pg::PostgresObjectIndex(crate::pg::pool(
+                        Arc::new(rtk_store_pg::PostgresObjectIndex(config.pool(
                             conninfo,
-                            &config.state_path(ca),
+                            ca,
+                            client.as_ref(),
                             4,
                         )?)),
                         restored,
@@ -764,12 +794,17 @@ pub(crate) async fn pg_journals(
     primary: &rtk_store_pg::PostgresPrimaryStore,
 ) -> BrokerResult<[BrokerResult<rtk_store_pg::PostgresJournalStore>; 2]> {
     let pool = |target: &JournalTarget| {
-        let JournalTarget::Postgres { conninfo, ca } = target else {
+        let JournalTarget::Postgres {
+            conninfo,
+            ca,
+            client,
+        } = target
+        else {
             return Err(BrokerError::Config(
                 "both journals must use the same backend".into(),
             ));
         };
-        crate::pg::pool(conninfo, &config.state_path(ca), 8)
+        config.pool(conninfo, ca, client.as_ref(), 8)
     };
     let open = async |pool| {
         rtk_store_pg::PostgresJournalStore::from_pool(pool, primary)
@@ -832,9 +867,10 @@ where
         LeaseConfig::Postgres {
             conninfo,
             ca,
+            client,
             ttl_ms,
         } => {
-            let pool = crate::pg::pool(conninfo, &config.state_path(ca), 4)?;
+            let pool = config.pool(conninfo, ca, client.as_ref(), 4)?;
             Leases::postgres(
                 holder,
                 clock.clone(),

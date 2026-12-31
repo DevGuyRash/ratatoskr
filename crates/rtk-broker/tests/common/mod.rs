@@ -403,6 +403,7 @@ impl PgEnv {
         rtk_broker::pg::pool_with_roots(
             &self.conninfo(db),
             vec![rustls::pki_types::CertificateDer::from(self.root.clone())],
+            None,
             size,
         )
         .unwrap()

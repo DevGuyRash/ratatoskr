@@ -309,6 +309,17 @@ fn default_weight() -> std::num::NonZeroU16 {
     std::num::NonZeroU16::MIN
 }
 
+/// What the broker shows a PostgreSQL server, which maps the certificate's common name to a role
+/// (`cert` in its `pg_hba.conf`). Read when the broker starts.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DatabaseIdentity {
+    /// The certificate chain (PEM).
+    pub cert: PathBuf,
+    /// Its PKCS#8 private key (PEM).
+    pub key: PathBuf,
+}
+
 /// The primary store.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(tag = "backend", rename_all = "kebab-case", deny_unknown_fields)]
@@ -327,6 +338,10 @@ pub enum StoreConfig {
         conninfo: String,
         /// The CA certificate (PEM) the server's certificate must chain to.
         ca: PathBuf,
+        /// The client certificate the server knows the broker by; without one it has to know the
+        /// broker otherwise.
+        #[serde(default)]
+        client: Option<DatabaseIdentity>,
         /// Relative shares of sequenced writer admission (§15.2).
         #[serde(default)]
         spaces: Vec<SpaceStore>,
@@ -441,6 +456,10 @@ pub enum JournalTarget {
         conninfo: String,
         /// The CA certificate (PEM).
         ca: PathBuf,
+        /// The client certificate the server knows the broker by; without one it has to know the
+        /// broker otherwise.
+        #[serde(default)]
+        client: Option<DatabaseIdentity>,
     },
 }
 
@@ -474,6 +493,10 @@ pub enum LeaseConfig {
         conninfo: String,
         /// The CA certificate (PEM).
         ca: PathBuf,
+        /// The client certificate the server knows the broker by; without one it has to know the
+        /// broker otherwise.
+        #[serde(default)]
+        client: Option<DatabaseIdentity>,
         /// How long an unrenewed lease stays valid.
         #[serde(default = "default_lease_ttl")]
         ttl_ms: u64,

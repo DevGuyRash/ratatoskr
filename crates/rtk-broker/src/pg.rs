@@ -8,29 +8,57 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use deadpool_postgres::{Manager, Pool, Runtime};
-use rustls::pki_types::CertificateDer;
 use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio_postgres::tls::{ChannelBinding, MakeTlsConnect, TlsConnect, TlsStream};
 use tokio_postgres::{Config, Socket};
 
+use crate::config::{BrokerConfig, DatabaseIdentity};
 use crate::error::{BrokerError, BrokerResult};
 
-/// A pool of `size` connections for `conninfo`, verifying the server against the CA in `ca`.
-pub fn pool(conninfo: &str, ca: &Path, size: usize) -> BrokerResult<Pool> {
-    let pem = std::fs::read(ca)
-        .map_err(|e| BrokerError::Config(format!("cannot read {}: {e}", ca.display())))?;
-    let mut roots = Vec::new();
-    for cert in CertificateDer::pem_slice_iter(&pem) {
-        roots.push(cert.map_err(|_| BrokerError::Config("malformed CA certificate".into()))?);
+fn certificates(path: &Path) -> BrokerResult<Vec<CertificateDer<'static>>> {
+    let malformed = |_| BrokerError::Config(format!("malformed certificate in {}", path.display()));
+    let pem = std::fs::read(path)
+        .map_err(|e| BrokerError::Config(format!("cannot read {}: {e}", path.display())))?;
+    CertificateDer::pem_slice_iter(&pem)
+        .collect::<Result<_, _>>()
+        .map_err(malformed)
+}
+
+/// A pool of `size` connections for `conninfo`, verifying the server against the CA in `ca` and
+/// showing it `client`.
+pub fn pool(
+    conninfo: &str,
+    ca: &Path,
+    client: Option<&DatabaseIdentity>,
+    size: usize,
+) -> BrokerResult<Pool> {
+    pool_with_roots(conninfo, certificates(ca)?, client, size)
+}
+
+impl BrokerConfig {
+    /// [`pool`] with the paths of this configuration.
+    pub(crate) fn pool(
+        &self,
+        conninfo: &str,
+        ca: &Path,
+        client: Option<&DatabaseIdentity>,
+        size: usize,
+    ) -> BrokerResult<Pool> {
+        let client = client.map(|client| DatabaseIdentity {
+            cert: self.state_path(&client.cert),
+            key: self.state_path(&client.key),
+        });
+        pool(conninfo, &self.state_path(ca), client.as_ref(), size)
     }
-    pool_with_roots(conninfo, roots, size)
 }
 
 /// A pool trusting exactly `roots`.
 pub fn pool_with_roots(
     conninfo: &str,
     roots: Vec<CertificateDer<'static>>,
+    client: Option<&DatabaseIdentity>,
     size: usize,
 ) -> BrokerResult<Pool> {
     let mut config: Config = conninfo
@@ -51,8 +79,19 @@ pub fn pool_with_roots(
     ))
     .with_protocol_versions(&[&rustls::version::TLS13])
     .map_err(|_| BrokerError::Config("TLS 1.3 unavailable".into()))?
-    .with_root_certificates(store)
-    .with_no_client_auth();
+    .with_root_certificates(store);
+    let tls = match client {
+        Some(client) => {
+            let key = PrivateKeyDer::from_pem_file(&client.key).map_err(|_| {
+                BrokerError::Config(format!("no usable private key in {}", client.key.display()))
+            })?;
+            tls.with_client_auth_cert(certificates(&client.cert)?, key)
+                .map_err(|_| {
+                    BrokerError::Config("unusable client certificate for PostgreSQL".into())
+                })?
+        }
+        None => tls.with_no_client_auth(),
+    };
     Pool::builder(Manager::new(config, Connector(Arc::new(tls))))
         .max_size(size)
         .runtime(Runtime::Tokio1)

@@ -68,8 +68,8 @@ pub struct AuthorityRoleConfiguration {
     pub bounds: rtk_types::SecurityBounds,
 }
 
-/// Public routing data. The password is the PostgreSQL client's own private credential, never
-/// part of this file.
+/// Public routing data. The key the authority shows PostgreSQL stays in its own file, never in
+/// this one.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AuthorityPostgres {
@@ -82,6 +82,9 @@ pub struct AuthorityDatabase {
     pub connection: String,
     /// PEM certificate authority the server's certificate must chain to.
     pub ca: PathBuf,
+    /// The certificate and key the server knows the authority by, with absolute paths.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client: Option<rtk_broker::config::DatabaseIdentity>,
 }
 
 /// The public keys an operator certifies offline in the org's root-signed configuration.
@@ -261,7 +264,13 @@ fn pg_pool(database: &AuthorityDatabase) -> Result<deadpool_postgres::Pool> {
             "authority PostgreSQL password in configuration",
         ));
     }
-    rtk_broker::pg::pool(&database.connection, &database.ca, 4).map_err(domain)
+    rtk_broker::pg::pool(
+        &database.connection,
+        &database.ca,
+        database.client.as_ref(),
+        4,
+    )
+    .map_err(domain)
 }
 
 /// Run the configured service behind the supervisor's credential-authenticated channel.

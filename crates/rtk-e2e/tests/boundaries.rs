@@ -4876,10 +4876,11 @@ async fn custody_backup_restores_a_lost_custodian(backend: common::Backend) {
         &std::fs::read(fixture.daemon.state.path().join("custodian-network.rce")).unwrap(),
     )
     .unwrap();
-    if let Some(dsn) = &provision.postgres {
-        let (client, connection) = tokio_postgres::connect(dsn, tokio_postgres::NoTls)
-            .await
-            .unwrap();
+    if let Some(database) = &provision.postgres {
+        let (client, connection) =
+            tokio_postgres::connect(&database.connection, tokio_postgres::NoTls)
+                .await
+                .unwrap();
         tokio::spawn(connection);
         client
             .batch_execute(

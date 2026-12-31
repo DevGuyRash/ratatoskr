@@ -25,7 +25,7 @@ pub async fn child() -> bool {
     };
     let path = PathBuf::from(std::env::var_os("RTK_W7_ROOT").unwrap());
     let root = std::fs::read(&path).unwrap();
-    let pool = rtk_broker::pg::pool_with_roots(&conninfo, vec![root.into()], 1).unwrap();
+    let pool = rtk_broker::pg::pool_with_roots(&conninfo, vec![root.into()], None, 1).unwrap();
     let primary = PostgresPrimaryStore::from_pool(pool).await.unwrap();
     // Store construction takes schema locks. Finish it before the parent
     // opens its transaction, then wait for its writes to hold the row.

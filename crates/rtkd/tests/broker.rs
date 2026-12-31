@@ -102,6 +102,10 @@ async fn run_broker(
     })
     .await
     .unwrap();
+    #[cfg(feature = "postgres")]
+    if configuration["store"]["backend"] == "postgres" {
+        describes_its_servers(&executable, &file).await;
+    }
     let mut child = tokio::process::Command::new(executable)
         .args(["broker", "--config"])
         .arg(&file)
@@ -171,6 +175,38 @@ async fn run_broker(
     );
 }
 
+/// PRD §22.2: the operator's own record of the PostgreSQL servers a deployment runs on, which
+/// doesn't say where they are.
+#[cfg(feature = "postgres")]
+async fn describes_its_servers(executable: &Path, file: &Path) {
+    let output = tokio::process::Command::new(executable)
+        .args(["broker", "--config"])
+        .arg(file)
+        .arg("--describe-postgres")
+        .env_clear()
+        .stdin(std::process::Stdio::null())
+        .output()
+        .await
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let record: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let servers = record["postgres"].as_array().unwrap();
+    let uses = servers
+        .iter()
+        .flat_map(|found| found["used_for"].as_array().unwrap())
+        .map(|name| name.as_str().unwrap())
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(
+        uses,
+        ["journal.authority", "journal.evidence", "store"].into()
+    );
+    for found in servers {
+        assert_eq!(found["server"]["settings"]["ssl"], "on");
+        assert!(!found["server"]["version"].as_str().unwrap().is_empty());
+    }
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("hostaddr"));
+}
+
 #[tokio::test]
 async fn broker_role_serves_real_tls_with_sqlite() {
     run_broker(
@@ -194,20 +230,90 @@ async fn broker_role_uses_real_postgres_over_tls() {
         }
     };
     let certificate = ca.issue_localhost();
-    let path = cluster.primary().data_dir().to_path_buf();
-    cluster.stop("primary").await;
-    std::fs::write(path.join("server.crt"), certificate.cert_pem()).unwrap();
-    private_file(&path.join("server.key"), certificate.key_pem().as_bytes());
-    std::fs::OpenOptions::new()
-        .append(true)
-        .open(path.join("postgresql.conf"))
-        .unwrap()
-        .write_all(b"\nssl=on\nssl_min_protocol_version='TLSv1.3'\n")
-        .unwrap();
-    cluster.restart("primary").await;
+    let clients = TestCa::new();
+    cluster.require_certificates(&certificate, &clients).await;
     let primary = cluster.create_database().await;
     let authority = cluster.create_database().await;
     let evidence = cluster.create_database().await;
-    let store = |database: &str| json!({ "backend": "postgres", "conninfo": format!("host=localhost hostaddr=127.0.0.1 port={} user=postgres dbname={database} connect_timeout=10", cluster.primary().port()), "ca": "ca.pem" });
+    let shown = clients.issue_client("postgres");
+    let identity = tempfile::tempdir().unwrap();
+    let (cert, key) = (
+        identity.path().join("client.pem"),
+        identity.path().join("client-key.pem"),
+    );
+    std::fs::write(&cert, shown.cert_pem()).unwrap();
+    private_file(&key, shown.key_pem().as_bytes());
+    let store = |database: &str| json!({ "backend": "postgres", "client": { "cert": cert, "key": key }, "conninfo": format!("host=localhost hostaddr=127.0.0.1 port={} user=postgres dbname={database} connect_timeout=10", cluster.primary().port()), "ca": "ca.pem" });
     run_broker(&ca, store(&primary), store(&authority), store(&evidence)).await;
+}
+
+/// PRD §4.9: a member's client learns from the connection file, and from nothing on the way, that a
+/// proxy ends TLS in front of the broker. The file follows the server's own configuration.
+#[test]
+fn the_connection_file_says_whether_a_proxy_ends_tls() {
+    let place = tempfile::tempdir().unwrap();
+    let (clients, outside) = (TestCa::new(), TestCa::new());
+    let file = |name: &str, ca: &TestCa| {
+        let path = place.path().join(name);
+        std::fs::write(&path, ca.cert_pem()).unwrap();
+        path
+    };
+    let (clients, authority) = (file("clients.pem", &clients), file("outside.pem", &outside));
+    let directory = place.path().join("server");
+    let rtkd = |arguments: &[&std::ffi::OsStr]| {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_rtkd"))
+            .arg("server")
+            .args(arguments)
+            .env_clear()
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    };
+    let address = format!("127.0.0.1:{}", rtk_testkit::free_port());
+    let mut init: Vec<&std::ffi::OsStr> = Vec::new();
+    for word in [
+        "init",
+        "--domain",
+        "example.org",
+        "--address",
+        &address,
+        "--member-address",
+        "127.0.0.1",
+        "--operator",
+        "Example Org",
+        "--jurisdiction",
+        "NL",
+        "--infrastructure",
+        "Example Org rack",
+    ] {
+        init.push(word.as_ref());
+    }
+    for (option, path) in [
+        ("--dir", &directory),
+        ("--proxy-ca", &clients),
+        ("--proxy-authority", &authority),
+    ] {
+        init.extend([option.as_ref(), path.as_os_str()]);
+    }
+    rtkd(&init);
+    let connection = directory.join("connection.toml");
+    let read = || rtkd_core::connection::read(&connection).unwrap().broker;
+    let behind = read();
+    assert!(behind.behind_proxy);
+    assert_eq!(behind.ca, outside.cert_der().to_vec());
+
+    // The proxy goes away again: the operator takes it out of the configuration.
+    let configuration = rtkd_core::server::Layout::new(&directory)
+        .unwrap()
+        .broker_configuration();
+    let text = std::fs::read_to_string(&configuration).unwrap();
+    let direct = text
+        .lines()
+        .filter(|line| !line.starts_with("proxy_ca"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_ne!(text.trim_end(), direct.trim_end());
+    std::fs::write(&configuration, direct).unwrap();
+    rtkd(&["proxy".as_ref(), "--dir".as_ref(), directory.as_ref()]);
+    assert!(!read().behind_proxy);
 }

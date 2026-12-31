@@ -60,6 +60,40 @@ async fn startup_observes_durability_and_refuses_cleartext_or_same_cluster_indep
         .await
         .unwrap();
     assert_mode(&reopened, true).await;
+    // §25 C3: every transaction has a limit, the broker's where the database states none. The
+    // server itself notes the one that each succession ran under.
+    admin
+        .batch_execute(
+            "CREATE TABLE seen(at BIGSERIAL, value TEXT);
+             CREATE FUNCTION see() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+                 INSERT INTO seen(value) VALUES (current_setting('transaction_timeout'));
+                 RETURN NULL;
+             END $$;
+             CREATE TRIGGER see AFTER INSERT OR UPDATE ON sequencer
+                 FOR EACH ROW EXECUTE FUNCTION see();",
+        )
+        .await
+        .unwrap();
+    for (generation, stated) in [(2, "0"), (3, "'3min'")] {
+        admin
+            .batch_execute(&format!(
+                "ALTER DATABASE \"{db}\" SET transaction_timeout = {stated}"
+            ))
+            .await
+            .unwrap();
+        PostgresPrimaryStore::from_pool(tls.pool(cluster.config(&db), 2))
+            .await
+            .unwrap()
+            .advance_generation(space, Generation(generation), lease.holder)
+            .await
+            .unwrap();
+    }
+    let seen = admin
+        .query("SELECT value FROM seen ORDER BY at", &[])
+        .await
+        .unwrap();
+    let seen: Vec<String> = seen.iter().map(|row| row.get(0)).collect();
+    assert_eq!(seen, ["10min", "3min"]);
     let another_db = cluster.create_database().await;
     let journal =
         PostgresJournalStore::from_pool(tls.pool(cluster.config(&another_db), 2), &primary)

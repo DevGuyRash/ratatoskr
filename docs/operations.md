@@ -631,6 +631,33 @@ To move the operator after a node stops, stop its daemon, install the surviving 
 
 ### Record the PostgreSQL servers you run on
 
+### The PostgreSQL servers under a cluster
+
+The broker takes PostgreSQL 17 or newer, over TLS 1.3 and without a password in its configuration. It shows the server a client certificate instead. Name it beside `conninfo` and `ca`, wherever a PostgreSQL server is configured:
+
+```toml
+[store]
+backend = "postgres"
+conninfo = "host=pg1.example.org,pg2.example.org,pg3.example.org user=ratatoskr dbname=broker target_session_attrs=read-write"
+ca = "postgres-ca.pem"
+client = { cert = "postgres-client.pem", key = "postgres-client-key.pem" }
+```
+
+The certificate’s common name is the role’s name. On the server set `ssl_ca_file` to the authority of these certificates and allow the brokers with `hostssl … cert` in `pg_hba.conf`. A broker reads the two files when it starts, so restart it after renewing them. An organization’s authority that keeps its records in PostgreSQL has the same `client` beside `connection` and `ca` in its signed configuration, with absolute paths. Custodians that share a PostgreSQL database name it in their network file: `"postgres": { "connection": "…", "client": { "cert": "…", "key": "…" } }`. The server’s certificate must chain to the `ca` of that file, or to a `ca` of its own beside `connection`. Only a socket on the same machine is used without TLS.
+
+This layout keeps every acknowledged write when one machine is lost:
+
+- Three PostgreSQL nodes in three failure domains, one primary and two synchronous standbys, with data checksums on.
+- `synchronous_commit = on` and `synchronous_standby_names = 'ANY 1 (…)'`. Patroni 4 or newer keeps that list in strict quorum mode, with its watchdog on, over three etcd members. On Kubernetes CloudNativePG does the same with equivalent settings.
+- `transaction_timeout` on the broker's role. Where it has none, the broker ends a transaction after ten minutes, because a stuck one holds up its space.
+- Three brokers whose `conninfo` names all three nodes and `target_session_attrs=read-write`.
+- pgBackRest or an equal archive of the write-ahead log. Declare how long it is kept as `backup_retention_days`.
+- The two journals on another PostgreSQL cluster of the same kind, or in an object store. On the primary's own cluster they are no protection, and the server says so when it is restored.
+
+A managed service qualifies only if it acknowledges a write after it is durable in a second failure domain and never falls back to asynchronous replication. With asynchronous standbys alone the server runs, says “acknowledged writes may be lost on failover” and offers no exactly-once work. This layout is what the project's tests imitate with one primary and two standbys on one machine. Patroni, etcd, pgBackRest and CloudNativePG themselves have not been tested with it.
+
+A space that is much busier than the others gets its own share of the writer, see [hot spaces](../crates/rtk-broker/README.md#hot-spaces).
+
 `rtkd broker --config broker.toml --describe-postgres` starts nothing. It prints the version and settings of each PostgreSQL server the configuration names, as it runs at that moment. Keep the output with the deployment's records and make a new one after changing the server. Settings that can hold a password, such as `primary_conninfo` and `archive_command`, are named without their value. The inventory of a release describes the server its tests ran on, never yours.
 
 ### Several brokers over one PostgreSQL database
