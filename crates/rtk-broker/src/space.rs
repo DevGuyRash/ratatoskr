@@ -54,7 +54,10 @@ use crate::context::{Caller, Shared, Standing};
 use crate::error::{BrokerError, BrokerResult};
 use crate::hub::{LiveItem, Subscriber};
 use crate::identity_admission::Vouched;
-use crate::journal::{AuthorityChanges, SpaceState, policy_key, space_state_key};
+use crate::journal::{
+    AuthorityChanges, ControlEntry, SpaceState, control_key, next_control_key, policy_key,
+    space_state_key,
+};
 use crate::mls::{ContentType, Envelope};
 use crate::policy::{SpacePolicy, authorize, holds, rights, wake_rights};
 use crate::wire::{
@@ -78,7 +81,7 @@ pub(crate) enum Command {
     },
     Observe {
         at: Timestamp,
-        custody: Option<Reader>,
+        custody: Option<(Reader, Seq)>,
         reply: oneshot::Sender<BrokerResult<Observed>>,
     },
     SecretRevocation {
@@ -420,6 +423,65 @@ where
         .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))?
 }
 
+/// The most control messages one custody observation lists.
+const MAX_CONTROL_MARKS: usize = 256;
+
+/// The most control messages one custody observation walks back over to find where the grants end.
+const LOOK_BACK: usize = 1024;
+
+/// Where the controls behind a space's signed grants start.
+#[derive(Clone, Copy, Debug)]
+struct AfterGrants {
+    grants: Seq,
+    /// The earliest one found behind them, and whether none is before it.
+    first: Seq,
+    complete: bool,
+}
+
+/// Look for the first control behind the grants at `through`, on from what is `known`. `None` where
+/// there is none.
+async fn after_grants(
+    txn: &mut impl SequencedTxn,
+    through: Seq,
+    state: &SpaceState,
+    known: Option<AfterGrants>,
+) -> BrokerResult<Option<AfterGrants>> {
+    if known.is_some_and(|known| known.complete) {
+        return Ok(known);
+    }
+    let mut first = known.map(|known| known.first);
+    let mut before = match first {
+        Some(first) => control_entry(txn, first).await?.previous,
+        None => state.controls,
+    };
+    for _ in 0..LOOK_BACK {
+        let Some(seq) = before.filter(|seq| *seq > through) else {
+            break;
+        };
+        first = Some(seq);
+        before = control_entry(txn, seq).await?.previous;
+    }
+    Ok(first.map(|first| AfterGrants {
+        grants: through,
+        first,
+        complete: before.is_none_or(|seq| seq <= through),
+    }))
+}
+
+async fn control_entry(txn: &mut impl SequencedTxn, seq: Seq) -> BrokerResult<ControlEntry> {
+    decode(
+        &txn.get(StateTable::Registers, control_key(seq))
+            .await?
+            .ok_or(BrokerError::Failed("control chain broken"))?,
+    )
+}
+async fn next_control(txn: &mut impl SequencedTxn, seq: Seq) -> BrokerResult<Option<Seq>> {
+    txn.get(StateTable::Registers, next_control_key(seq))
+        .await?
+        .map(|bytes| decode(&bytes))
+        .transpose()
+}
+
 /// What this broker can say of a space's log.
 pub(crate) struct Observed {
     pub(crate) custody: Option<rtk_proto::custody::CustodyHead>,
@@ -434,7 +496,7 @@ pub(crate) async fn observe<P, J>(
     shared: &Arc<Shared<P, J>>,
     space: SpaceId,
     at: Timestamp,
-    custody: Option<Reader>,
+    custody: Option<(Reader, Seq)>,
 ) -> BrokerResult<Observed>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
@@ -1313,6 +1375,8 @@ struct Actor<P, J> {
     taken_over: bool,
     /// Decisions with a notice, committed since the last publication. The notices take the next positions.
     unpublished: u64,
+    /// Where the controls behind the policy's signed grants start, as far as that was looked for.
+    after_grants: Option<AfterGrants>,
     retention_next: Option<Timestamp>,
     retention_policy: Option<(Generation, rtk_types::RetentionClass)>,
     /// Set once a signed close statement is sequenced (§8.4).
@@ -1484,6 +1548,7 @@ where
             notices_pending: false,
             taken_over: false,
             unpublished: 0,
+            after_grants: None,
             retention_next,
             retention_policy,
             closure: crate::closure::load(&shared.journals.primary, space).await?,
@@ -1668,14 +1733,18 @@ where
         self.state.time(self.shared.now())
     }
 
-    async fn observe(&mut self, at: Timestamp, custody: Option<Reader>) -> BrokerResult<Observed> {
+    async fn observe(
+        &mut self,
+        at: Timestamp,
+        custody: Option<(Reader, Seq)>,
+    ) -> BrokerResult<Observed> {
         let lease = self.fence().await?;
         self.settle_takeover().await?;
         let mut tx = self.begin(lease).await?;
         let mut state = self.sync(&mut tx).await?;
         // Membership may have changed since the journal reader checked it.
         // Never disclose a later roster to a former member or rotated key.
-        let provide = if let Some(((principal, device), key)) = custody {
+        let provide = if let Some((((principal, device), key), _)) = custody {
             if self
                 .roster
                 .members
@@ -1690,6 +1759,44 @@ where
         } else {
             false
         };
+        let mut controls = Vec::new();
+        let mut more = false;
+        let mut looked = self.after_grants;
+        if let (Some((_, cursor)), Some(anchor)) = (custody, &self.policy.custody)
+            && provide
+        {
+            // A page at a time from where the custodian is, or from the grants on.
+            let mut next = if cursor == Seq(u64::MAX) {
+                let known = looked.filter(|known| known.grants == anchor.statement.through);
+                let found = after_grants(&mut tx, anchor.statement.through, &state, known).await?;
+                looked = found;
+                // A long way back is walked in steps. The custodian asks again.
+                more = found.is_some_and(|found| !found.complete);
+                found
+                    .filter(|found| found.complete)
+                    .map(|found| found.first)
+            } else {
+                let next = next_control(&mut tx, cursor).await?;
+                // Only a position this broker named is a cursor.
+                if next.is_none() && cursor != state.controls.unwrap_or(Seq(0)) {
+                    return Err(BrokerError::refused(Outcome::PolicyDenied));
+                }
+                next
+            };
+            while let Some(seq) = next {
+                if controls.len() == MAX_CONTROL_MARKS {
+                    more = true;
+                    break;
+                }
+                controls.push(control_entry(&mut tx, seq).await?.mark);
+                next = next_control(&mut tx, seq).await?;
+            }
+        }
+        let through = match controls.last() {
+            Some(mark) => mark.seq,
+            None if more => Seq(u64::MAX),
+            None => state.controls.unwrap_or(Seq(0)),
+        };
         let at = state.stamp(at);
         if state != self.state {
             tx.put(StateTable::Registers, space_state_key(), encode(&state)?)
@@ -1697,6 +1804,7 @@ where
             tx.commit().await?;
             self.state = state;
         }
+        self.after_grants = looked;
         let head = if provide && state.gap.is_none() {
             self.policy
                 .custody
@@ -1707,8 +1815,20 @@ where
                         .roster
                         .members
                         .iter()
-                        .map(|(id, entry)| (*id, (entry.principal, entry.key())))
+                        .map(|(id, entry)| {
+                            (
+                                *id,
+                                rtk_proto::custody::CustodyMember {
+                                    principal: entry.principal,
+                                    key: entry.key(),
+                                    since: entry.joined_at,
+                                },
+                            )
+                        })
                         .collect(),
+                    controls,
+                    through,
+                    more,
                 })
         } else {
             None
@@ -2878,6 +2998,7 @@ where
             policy_generation: policy.generation,
             noticed_through: 0,
             changes: None,
+            controls: None,
             last_at: None,
             wake_seq: None,
             retention_revision: None,
@@ -3694,6 +3815,13 @@ where
                 .await?;
             next.pending_floor = Some((acceptance.seq, raised));
         }
+        let control =
+            (header.op_class == OpClass::Control).then(|| rtk_proto::custody::ControlMark {
+                seq: acceptance.seq,
+                at: accepted_at,
+                sender: caller.principal,
+                header: message.header.clone(),
+            });
         let record = LogRecord::Message(MessageRecord {
             proven_parent: proven_parent.map(|parent| (parent.digest, parent.hop_count)),
             request_hop_limit: (header.kind == rtk_types::Kind::Request)
@@ -3768,6 +3896,26 @@ where
                     seq = acceptance.seq
                 );
             }
+        }
+        if let Some(mark) = control {
+            let last = state.controls.unwrap_or(Seq(0));
+            txn.put(
+                StateTable::Registers,
+                next_control_key(last),
+                encode(&acceptance.seq)?,
+            )
+            .await?;
+            let entry = ControlEntry {
+                mark,
+                previous: state.controls,
+            };
+            txn.put(
+                StateTable::Registers,
+                control_key(acceptance.seq),
+                encode(&entry)?,
+            )
+            .await?;
+            next.controls = Some(acceptance.seq);
         }
         txn.put(StateTable::Registers, space_state_key(), encode(&next)?)
             .await?;

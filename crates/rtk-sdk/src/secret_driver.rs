@@ -404,6 +404,7 @@ where
                     admission: page.admission,
                     handle,
                     snapshot: page.snapshot,
+                    openings: page.openings,
                 }
             }
             GateAnswer::Refused(Outcome::PolicyInputStale) if !raced => {

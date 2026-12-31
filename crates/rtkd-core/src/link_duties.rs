@@ -353,6 +353,15 @@ pub trait ShlinkUse: Send + Sync {
 
     fn clause(&self, operation: &'static str) -> impl Future<Output = Result<UseClause>> + Send;
 
+    /// What the attempt of [`Self::send`] commits to. None where no custodian compares it.
+    fn digest(
+        &self,
+        _clause: &UseClause,
+        _parameters: &BTreeMap<String, Parameter>,
+    ) -> Option<[u8; 32]> {
+        None
+    }
+
     fn send(
         &self,
         clause: &UseClause,
@@ -396,6 +405,14 @@ impl ShlinkUse for Custody<'_> {
             .clause(&format!("bound:shlink:{operation}"))
             .cloned()
             .map_err(domain)
+    }
+
+    fn digest(
+        &self,
+        clause: &UseClause,
+        parameters: &BTreeMap<String, Parameter>,
+    ) -> Option<[u8; 32]> {
+        rtk_sdk::secret_driver::bound::uses(self.credential, &clause.name, parameters)
     }
 
     async fn send(
@@ -538,24 +555,34 @@ impl<U: ShlinkUse> Shortener<U> {
     async fn use_key(
         &self,
         operation: &'static str,
-        mut parameters: BTreeMap<String, Parameter>,
+        parameters: BTreeMap<String, Parameter>,
         permit: &EffectPermit,
     ) -> Result<ShlinkAnswer> {
-        let clause = match self.uses.clause(operation).await {
-            Ok(clause) => clause,
-            Err(error) => return Ok(ShlinkAnswer::refused(error.outcome())),
-        };
+        match self.hosted(operation, parameters).await {
+            Ok((clause, parameters)) => self.uses.send(&clause, parameters, permit).await,
+            Err(error) => Ok(ShlinkAnswer::refused(error.outcome())),
+        }
+    }
+
+    /// The policy's clause for `operation`, and `parameters` with the hosting choice it names.
+    async fn hosted(
+        &self,
+        operation: &'static str,
+        mut parameters: BTreeMap<String, Parameter>,
+    ) -> Result<(UseClause, BTreeMap<String, Parameter>)> {
+        let clause = self.uses.clause(operation).await?;
+        let denied = || Error::refused(Outcome::PolicyDenied, "shortener hosting");
         let Some(rtk_secrets::policy::ParameterRule::Enumeration(modes)) =
             clause.parameters.get("hosting")
         else {
-            return Ok(ShlinkAnswer::refused(Outcome::PolicyDenied));
+            return Err(denied());
         };
         let Some(mode) = modes.first().filter(|_| modes.len() == 1) else {
-            return Ok(ShlinkAnswer::refused(Outcome::PolicyDenied));
+            return Err(denied());
         };
         if !matches!(&clause.destination, rtk_secrets::policy::Destination::Origin {origin, ..} if origin == &self.origin)
         {
-            return Ok(ShlinkAnswer::refused(Outcome::PolicyDenied));
+            return Err(denied());
         }
         if mode == "unlisted" {
             rtk_env::log::note!(
@@ -565,7 +592,7 @@ impl<U: ShlinkUse> Shortener<U> {
             );
         }
         parameters.insert("hosting".into(), Parameter::Text(mode.clone()));
-        self.uses.send(&clause, parameters, permit).await
+        Ok((clause, parameters))
     }
 
     // The custodian compares the supplied long URL inside the adapter. Its
@@ -600,7 +627,8 @@ impl<U: ShlinkUse> Shortener<U> {
         Ok(Some(found))
     }
 
-    async fn perform(&self, permit: &EffectPermit, op: &str, args: &[u8]) -> Result<CallResult> {
+    /// What the custodian is asked for with the arguments of `op`.
+    fn asked(op: &str, args: &[u8]) -> Result<(&'static str, BTreeMap<String, Parameter>)> {
         let text = Parameter::Text;
         let mut parameters = BTreeMap::new();
         let create = op == rtk_sdk::links::SHORTEN;
@@ -623,7 +651,12 @@ impl<U: ShlinkUse> Shortener<U> {
             let args: UnshortenArgs = rtk_codec::from_slice(args).map_err(domain)?;
             parameters.insert("short_url".into(), text(args.short_url));
         }
-        let operation = if create { "create" } else { "delete" };
+        Ok((if create { "create" } else { "delete" }, parameters))
+    }
+
+    async fn perform(&self, permit: &EffectPermit, op: &str, args: &[u8]) -> Result<CallResult> {
+        let create = op == rtk_sdk::links::SHORTEN;
+        let (operation, parameters) = Self::asked(op, args)?;
         let answer = self.use_key(operation, parameters, permit).await?;
         Ok(match answer.result {
             rtk_proto::UseResult::Done { output, .. } => {
@@ -681,6 +714,17 @@ impl<U: ShlinkUse> rtk_sdk::ExternalSystem for Shortener<U> {
 
     fn target(&self) -> &str {
         &self.origin
+    }
+
+    async fn uses(
+        &self,
+        _: Option<rtk_proto::LedgerId>,
+        op: &str,
+        args: &[u8],
+    ) -> Option<[u8; 32]> {
+        let (operation, parameters) = Self::asked(op, args).ok()?;
+        let (clause, parameters) = self.hosted(operation, parameters).await.ok()?;
+        self.uses.digest(&clause, &parameters)
     }
 
     async fn call(&self, permit: &EffectPermit, op: &str, args: &[u8]) -> CallResult {

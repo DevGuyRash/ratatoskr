@@ -740,8 +740,13 @@ fn apply_event(
             // Historical signatures and the authenticated journal survive content gaps.
             // Derivation can be cross-checked only when this endpoint knows the request.
             if crate::request::load(ctx.tx, space, record.statement.request_id)?.is_some()
-                && record.statement.effect_id
-                    != crate::outbound::effect_id(ctx.tx, space, record.statement.request_id)?
+                && !crate::effect::steps::belongs(
+                    ctx,
+                    space,
+                    record.statement.request_id,
+                    record.statement.attempt_id,
+                    record.statement.effect_id,
+                )?
             {
                 return Err(gap());
             }
@@ -770,8 +775,13 @@ fn apply_event(
                 &outcome,
             )?)?;
             if crate::request::load(ctx.tx, space, outcome.statement.request_id)?.is_some()
-                && outcome.statement.effect_id
-                    != crate::outbound::effect_id(ctx.tx, space, outcome.statement.request_id)?
+                && !crate::effect::steps::belongs(
+                    ctx,
+                    space,
+                    outcome.statement.request_id,
+                    outcome.statement.attempt_id,
+                    outcome.statement.effect_id,
+                )?
             {
                 return Err(gap());
             }

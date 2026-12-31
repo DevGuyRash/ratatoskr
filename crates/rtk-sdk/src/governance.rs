@@ -232,9 +232,7 @@ pub(crate) fn anticipate(policy: &mut SpacePolicy, name: &str, bytes: &[u8]) -> 
     Ok(())
 }
 
-pub(crate) const ROLE_CONTROL: &str = "rtk-sdk.role/3";
-pub(crate) const GRANT_CONTROL: &str = "rtk-sdk.grant/2";
-pub(crate) const GRANT_REVOKE_CONTROL: &str = "rtk-sdk.grant-revoke";
+pub(crate) use rtk_proto::custody::{GRANT_CONTROL, GRANT_REVOKE_CONTROL, ROLE_CONTROL};
 const ROLE_AUDIT: &str = "role-edit-audit";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1966,6 +1964,7 @@ pub(crate) fn continues(
         roles = left;
     }
     states[1].policy.departed = new.departed.clone();
+    states[1].policy.changes = new.changes.clone();
     if statement != last && statement != read {
         let device = statement.statement.creator_device;
         let later = statement.statement.generation > last.statement.generation;
@@ -2167,6 +2166,23 @@ impl SpacePolicy {
             &|role| self.lapsed(role, principal),
             now,
         )
+    }
+
+    /// What holding `role` confers at `now`, by itself and by its parents.
+    pub(crate) fn conferred_by(&self, role: &str, now: Timestamp) -> BTreeSet<Right> {
+        let mut rights = BTreeSet::new();
+        let mut seen = BTreeSet::new();
+        let mut pending = vec![role];
+        while let Some(name) = pending.pop() {
+            if let Some(edit) = self.roles.get(name).map(|signed| &signed.statement)
+                && edit.expires.is_none_or(|end| now < end)
+                && seen.insert(name)
+            {
+                rights.extend(edit.rights.iter().cloned());
+                pending.extend(edit.parents.iter().map(String::as_str));
+            }
+        }
+        rights
     }
 
     /// Whether `principal` left the space since `role`'s current version named it as a holder.

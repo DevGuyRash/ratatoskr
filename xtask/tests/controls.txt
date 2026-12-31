@@ -35,6 +35,7 @@ rtk-sdk.consent-openings/1
 rtk-sdk.contact-consent
 rtk-sdk.coordination
 rtk-sdk.copy-provenance
+rtk-sdk.custody-grants/1
 rtk-sdk.departure
 rtk-sdk.derivative-consent
 rtk-sdk.derivative-narrowing

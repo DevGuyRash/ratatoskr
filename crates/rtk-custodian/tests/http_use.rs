@@ -5,14 +5,20 @@
 mod common;
 
 use common::*;
+use rtk_crypto::{KeyClass, SigningKey, rand_core::OsRng};
+use rtk_custodian::adapter::ParamMap;
 use rtk_custodian::protocol::{
-    AttemptReport, ExchangeEnd, ExchangeSpec, IngestAnswer, TwinExchange, UseAnswer, UseCall,
+    AttemptReport, ExchangeEnd, ExchangeSpec, GateAnswer, GateCall, IngestAnswer, TwinExchange,
+    UseAnswer, UseCall,
 };
+use rtk_custodian::serve::answer_gate;
 use rtk_custodian::{Custodian, LedgerEvent};
-use rtk_proto::{ExtKey, ExternalClass, IngestOrigin, UseEffect, UseResult};
+use rtk_proto::custody::AndonScope;
+use rtk_proto::{ExtKey, ExternalClass, IngestOrigin, Signed, UseEffect, UseResult};
 use rtk_secrets::policy::{Destination, Parameter, ParameterRule, UseClause, UsePolicy};
 use rtk_types::{
-    AttemptId, DurationMs, EffectClass, Generation, MraClass, Outcome, SecretKind, UseClass,
+    AttemptId, DurationMs, EffectClass, Generation, MraClass, Outcome, RequestId, SecretKind,
+    Timestamp, UseClass,
 };
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
@@ -4770,57 +4776,500 @@ async fn a_rate_refusal_identifies_the_limit_and_keeps_the_next_ordinal() {
     assert_eq!(world.orders_sent(), 2);
 }
 
-/// §7.11 step 4. A cell can sign an arbitrary attempt ID. A current authority
-/// feed authenticates no attempt and grants the carrier no right to send it.
-#[tokio::test]
-async fn a_fresh_feed_and_passport_do_not_prove_a_journal_append() {
-    use rtk_crypto::{KeyClass, SigningKey, rand_core::OsRng};
-    use rtk_custodian::{
-        protocol::{GateAnswer, GateCall},
-        serve::answer_gate,
-    };
-
-    let world = World::start(true).await;
-    let c = &world.custodian;
-    let broker = SigningKey::generate(&mut OsRng, KeyClass::Broker);
-    let (policy, _) = world
-        .secret(vec![create_order(world.fake.destination())], Some(1))
-        .await;
-    let handle = policy.handle;
-    c.stand_apart();
-    c.pin_feed(broker.verifying_key()).unwrap();
-    let GateAnswer::Feed(query) = answer_gate(c, GateCall::Feed { handle }).await else {
-        panic!("expected custody challenge")
-    };
-    let snapshot = fixture_snapshot(query, &broker, world.env.now());
-    assert!(matches!(
-        answer_gate(
-            c,
-            GateCall::ApplyFeed {
-                admission: None,
-                handle,
-                snapshot,
+/// A custodian that has read one signed page of its secret's space. The secret has one external
+/// use, `create_order`, which the policy declares E3.
+struct Judged {
+    world: World,
+    policy: UsePolicy,
+    broker: SigningKey,
+    cell: Cell,
+}
+impl Judged {
+    async fn start(space: &SignedSpace) -> Self {
+        let judged = Self::unread().await;
+        judged.read(space).await;
+        judged
+    }
+    async fn unread() -> Self {
+        let world = World::start(true).await;
+        let broker = SigningKey::generate(&mut OsRng, KeyClass::Broker);
+        let (policy, _) = world
+            .secret(vec![create_order(world.fake.destination())], Some(100))
+            .await;
+        world.custodian.stand_apart();
+        world.custodian.pin_feed(broker.verifying_key()).unwrap();
+        let cell = Cell::register(&world.custodian, world.env.now()).await;
+        Self {
+            world,
+            policy,
+            broker,
+            cell,
+        }
+    }
+    async fn query(&self) -> rtk_proto::endpoint_feeds::FeedQuery {
+        let handle = self.policy.handle;
+        let GateAnswer::Feed(query) =
+            answer_gate(&self.world.custodian, GateCall::Feed { handle }).await
+        else {
+            panic!("expected custody challenge")
+        };
+        query
+    }
+    async fn apply(&self, page: GateCall) {
+        assert_eq!(
+            answer_gate(&self.world.custodian, page).await,
+            GateAnswer::Done
+        );
+    }
+    async fn read(&self, space: &SignedSpace) {
+        let mut query = self.query().await;
+        // The custodian asks for the rest, or from another place on.
+        for _ in 0..=space.controls.len() + 2 {
+            let page = space.page(self.policy.handle, query, &self.broker, self.now());
+            match answer_gate(&self.world.custodian, page).await {
+                GateAnswer::Feed(next) => query = next,
+                answer => return assert_eq!(answer, GateAnswer::Done),
             }
+        }
+        panic!("the custodian never has enough");
+    }
+    fn now(&self) -> Timestamp {
+        self.world.env.now()
+    }
+    /// A call whose cell only claims to have journaled an attempt.
+    fn claimed(&self) -> UseCall {
+        self.cell.call(
+            &self.world.creator,
+            &self.policy,
+            "bound:acme-http:create_order",
+            &order(1),
+            journaled(),
+            None,
+            self.now(),
         )
-        .await,
-        GateAnswer::Done
-    ));
-    let cell = Cell::register(c, world.env.now()).await;
-    let call = cell.call(
-        &world.creator,
-        &policy,
-        "bound:acme-http:create_order",
-        &order(1),
-        journaled(),
-        None,
-        world.env.now(),
-    );
-    let GateAnswer::Use(answer) = answer_gate(c, GateCall::Use(Box::new(call))).await else {
-        panic!("expected a recorded refusal")
+    }
+    fn proven(&self) -> UseCall {
+        journaled_call(self.claimed(), &self.cell, &self.broker, self.now())
+    }
+    /// A call whose attempt `edit` made wrong before it was signed.
+    fn with(&self, edit: impl FnOnce(&mut Attempt)) -> UseCall {
+        let call = self.claimed();
+        let mut attempt = Attempt::of(&call, self.now());
+        edit(&mut attempt);
+        attempt.shown(call, &self.cell, &self.broker)
+    }
+    /// The recorded answer the gate gets, and how many orders reached the destination by then.
+    async fn ask(&self, call: UseCall) -> (UseAnswer, usize) {
+        let GateAnswer::Use(answer) =
+            answer_gate(&self.world.custodian, GateCall::Use(Box::new(call))).await
+        else {
+            panic!("expected a recorded answer")
+        };
+        (answer, self.world.orders_sent())
+    }
+    async fn refused(&self, call: UseCall, why: Outcome) {
+        let before = self.world.orders_sent();
+        let (answer, sent) = self.ask(call).await;
+        assert_eq!(refusal(&answer), why);
+        assert_eq!(sent, before, "a refused use must not reach the destination");
+    }
+    async fn done(&self, call: UseCall) {
+        let before = self.world.orders_sent();
+        let (answer, sent) = self.ask(call).await;
+        done(&answer);
+        assert_eq!(sent, before + 1);
+    }
+}
+
+/// §7.11 step 4, §10.3. A cell can sign an arbitrary attempt ID, and the gate can say that it was
+/// journaled. Only the sequencer's receipt for exactly this use, by a device of the caller, counts.
+#[tokio::test]
+async fn only_the_journals_receipt_for_this_very_use_proves_its_attempt() {
+    let judged = Judged::start(&SignedSpace::default()).await;
+    let stale = judged
+        .policy
+        .revocation_freshness
+        .saturating_add(DurationMs::from_mins(5));
+
+    judged
+        .refused(judged.claimed(), Outcome::JournalUnavailable)
+        .await;
+    // Signed by somebody else than the sequencer this custodian knows.
+    let other = SigningKey::generate(&mut OsRng, KeyClass::Broker);
+    let forged = journaled_call(judged.claimed(), &judged.cell, &other, judged.now());
+    judged.refused(forged, Outcome::JournalUnavailable).await;
+    // The receipt of one attempt beside a passport that names another.
+    let mut moved = judged.claimed();
+    moved.attempt = judged.proven().attempt;
+    judged.refused(moved, Outcome::PolicyDenied).await;
+    // Real receipts for something else: another member's, another order, another secret or class.
+    let handle = rtk_types::SecretHandleId::from_bytes(random16());
+    let name = "bound:acme-http:create_order";
+    for call in [
+        judged.with(|a| a.executor = 3),
+        judged.with(|a| a.class = EffectClass::E2),
+        judged.with(|a| a.request = RequestId::from_bytes(random16())),
+        judged.with(|a| {
+            a.args = rtk_codec::to_vec(&(judged.policy.handle, name, order(2))).unwrap();
+        }),
+        judged.with(|a| a.args = rtk_codec::to_vec(&(handle, name, order(1))).unwrap()),
+        // A confined tool's request that no session of this custodian took in.
+        judged.with(|a| {
+            let content = Some([7u8; 32]);
+            let mounted = (judged.policy.handle, name, None::<ParamMap>, content);
+            a.args = rtk_codec::to_vec(&mounted).unwrap();
+        }),
+    ] {
+        judged.refused(call, Outcome::PolicyDenied).await;
+    }
+    // Another operation that uses a secret says in its arguments nothing of the use. Its attempt
+    // commits to the use all the same, and holds for no other.
+    let shorten = |attempt: &mut Attempt| {
+        attempt.op = "link.shorten".into();
+        attempt.args = b"https://example.test/long".to_vec();
     };
-    assert_eq!(world.orders_sent(), 0);
-    assert_eq!(refusal(&answer), Outcome::JournalUnavailable);
-    assert!(answer.ledger.is_some());
+    for uses in [
+        None,
+        Some(rtk_custodian::adapter::use_digest(judged.policy.handle, name, &order(2)).unwrap()),
+        Some(rtk_custodian::adapter::use_digest(handle, name, &order(1)).unwrap()),
+    ] {
+        let other = judged.with(|attempt| {
+            shorten(attempt);
+            attempt.uses = uses;
+        });
+        judged.refused(other, Outcome::PolicyDenied).await;
+    }
+    judged.done(judged.with(shorten)).await;
+    // What was opened is not what was committed.
+    let mut opened = judged.proven();
+    opened.attempt.as_mut().unwrap().opening.target.push('x');
+    judged.refused(opened, Outcome::PolicyDenied).await;
+    // One that lay about for longer than the space's rights are trusted.
+    let old = judged.proven();
+    judged.world.env.clock.advance(stale);
+    judged.read(&SignedSpace::default()).await;
+    let mut late = judged.claimed();
+    late.attempt = old.attempt;
+    late.passport.statement.request_id = old.passport.statement.request_id;
+    late.passport.statement.effect = old.passport.statement.effect;
+    late.passport = Signed::sign(late.passport.statement, &judged.cell.key).unwrap();
+    judged.refused(late, Outcome::PolicyInputStale).await;
+
+    judged.done(judged.proven()).await;
+}
+
+/// §7.11 step 3, §12.1. The gate says that the caller may, and that nothing is stopped. What the
+/// space's signed page says decides, and what the page names and the gate withholds refuses.
+#[tokio::test]
+async fn a_right_or_a_stop_counts_as_the_space_signed_it_and_not_as_the_gate_says() {
+    let judged = Judged::unread().await;
+    judged
+        .refused(judged.proven(), Outcome::PolicyInputStale)
+        .await;
+    let member = |n| principal(n);
+    let agent = AndonScope::Principal(member(AGENT));
+
+    let mut without = SignedSpace::default();
+    without.grants.users.remove(&member(AGENT));
+    let mut expired = SignedSpace::default();
+    expired
+        .grants
+        .users
+        .insert(member(AGENT), Some(judged.now()));
+    let mut left = SignedSpace::default();
+    left.members.remove(&device_of(AGENT));
+    let mut stopped = SignedSpace::default();
+    stopped.stop(OPERATOR, agent, true, judged.now());
+    let mut all_stopped = SignedSpace::default();
+    all_stopped.stop(OPERATOR, AndonScope::Space, true, judged.now());
+    let mut kept = stopped.clone();
+    // Somebody without the right cannot let it go on.
+    kept.stop(3, agent, false, judged.now());
+    for space in [&without, &expired, &left, &stopped, &all_stopped, &kept] {
+        // What another custodian saw is nothing to this one.
+        let judged = Judged::start(space).await;
+        judged.refused(judged.proven(), Outcome::PolicyDenied).await;
+    }
+
+    // Somebody else's stop, one by a member who may not, and one that was taken back.
+    let mut clear = SignedSpace::default();
+    clear.stop(
+        OPERATOR,
+        AndonScope::Principal(member(3)),
+        true,
+        judged.now(),
+    );
+    clear.stop(3, agent, true, judged.now());
+    clear.stop(OPERATOR, agent, true, judged.now());
+    clear.stop(OPERATOR, agent, false, judged.now());
+    judged.read(&clear).await;
+    judged.done(judged.proven()).await;
+}
+
+/// §7.11 step 3. The gate chooses what it shows beside the page, and only that.
+#[tokio::test]
+async fn a_gate_that_hides_a_stop_or_swaps_the_grants_gets_no_use() {
+    let judged = Judged::start(&SignedSpace::default()).await;
+    let handle = judged.policy.handle;
+    let mut stopped = SignedSpace::default();
+    stopped.stop(OPERATOR, AndonScope::Space, true, judged.now());
+
+    type Edit = fn(&mut Option<Box<rtk_proto::custody::Openings>>);
+    let hides: Edit = |shown| shown.as_mut().unwrap().controls.clear();
+    let lies: Edit = |shown| {
+        let mut other = SignedSpace::default();
+        other.control(OPERATOR, "rtk-sdk.nothing", vec![], START);
+        shown.as_mut().unwrap().controls = other.openings().controls;
+    };
+    let swaps: Edit = |shown| {
+        let users = &mut shown.as_mut().unwrap().grants.users;
+        users.insert(principal(99), None);
+    };
+    let withholds: Edit = |shown| *shown = None;
+    for edit in [hides, lies, swaps, withholds] {
+        let query = judged.query().await;
+        let mut page = stopped.page(handle, query, &judged.broker, judged.now());
+        let GateCall::ApplyFeed { openings, .. } = &mut page else {
+            unreachable!()
+        };
+        edit(openings);
+        // The page itself counts: its revocations must not wait for the grants.
+        judged.apply(page).await;
+        judged
+            .refused(judged.proven(), Outcome::PolicyInputStale)
+            .await;
+    }
+    // Grants that a former member signed, and that nobody here read while they were one.
+    let mut former = SignedSpace::default();
+    former.grants.users.remove(&principal(9));
+    former.members.remove(&device_of(OPERATOR));
+    judged.read(&former).await;
+    judged
+        .refused(judged.proven(), Outcome::PolicyInputStale)
+        .await;
+    // The stop was real, and only its end ends it.
+    stopped.stop(OPERATOR, AndonScope::Space, false, judged.now());
+    judged.read(&stopped).await;
+    judged.done(judged.proven()).await;
+}
+
+/// §7.11 step 3. Whoever signs new grants says what they like about the stops. One that this
+/// custodian saw goes on until the control that lifts it, by somebody who may.
+#[tokio::test]
+async fn new_grants_cannot_leave_out_a_stop_that_nobody_lifted() {
+    let agent = AndonScope::Principal(principal(AGENT));
+    let mut space = SignedSpace::default();
+    space.stop(OPERATOR, agent, true, START);
+    let judged = Judged::start(&space).await;
+    judged.refused(judged.proven(), Outcome::PolicyDenied).await;
+
+    // The new grants say nothing of it. Then their signer takes the right to stop from whoever did.
+    space.sign_again(BTreeMap::new());
+    judged.read(&space).await;
+    judged.refused(judged.proven(), Outcome::PolicyDenied).await;
+    space.grants.operators = [(principal(3), None)].into();
+    judged.read(&space).await;
+    judged.refused(judged.proven(), Outcome::PolicyDenied).await;
+    // Somebody who may not lift it.
+    space.stop(4, agent, false, judged.now());
+    judged.read(&space).await;
+    judged.refused(judged.proven(), Outcome::PolicyDenied).await;
+
+    // One that came and went between two pages is taken in from the controls before the grants.
+    space.stop(3, agent, false, judged.now());
+    judged.read(&space).await;
+    judged.done(judged.proven()).await;
+    space.stop(3, AndonScope::Space, true, judged.now());
+    space.sign_again(BTreeMap::new());
+    judged.read(&space).await;
+    judged.refused(judged.proven(), Outcome::PolicyDenied).await;
+
+    // A page that others follow admits nobody.
+    space.stop(3, AndonScope::Space, false, judged.now());
+    let last = space.controls.last().unwrap().0.seq;
+    space.control(4, "rtk-sdk.nothing", vec![], judged.now());
+    space.per_page = 1;
+    let query = judged.query().await;
+    let page = space.page(judged.policy.handle, query, &judged.broker, judged.now());
+    let GateAnswer::Feed(next) = answer_gate(&judged.world.custodian, page).await else {
+        panic!("the custodian did not ask for the rest")
+    };
+    assert_eq!(next.control_after, Some(last));
+    judged
+        .refused(judged.proven(), Outcome::PolicyInputStale)
+        .await;
+    judged.read(&space).await;
+    judged.done(judged.proven()).await;
+}
+
+/// §7.11 step 3. While no publisher's program runs, the controls behind the grants only grow. The
+/// custodian reads any number of them, a page at a time, and what an early one took stays taken.
+#[tokio::test]
+async fn any_number_of_controls_behind_the_grants_is_read_in_pages() {
+    const LEAVER: u8 = 3;
+    let mut space = SignedSpace {
+        per_page: 8,
+        ..SignedSpace::default()
+    };
+    space.role(OPERATOR, &[LEAVER], false, START);
+    for _ in 0..300 {
+        space.control(4, "rtk-sdk.nothing", vec![], START);
+    }
+    let judged = Judged::start(&SignedSpace::default()).await;
+    judged.read(&space).await;
+    judged.done(judged.proven()).await;
+
+    // What takes the caller's right is on the first of the new pages, and the last says nothing of it.
+    space.role(OPERATOR, &[AGENT], false, START);
+    for _ in 0..20 {
+        space.control(4, "rtk-sdk.nothing", vec![], START);
+    }
+    judged.read(&space).await;
+    judged.refused(judged.proven(), Outcome::PolicyDenied).await;
+    // Nor does it come back with a page that has nothing new.
+    judged.read(&space).await;
+    judged.refused(judged.proven(), Outcome::PolicyDenied).await;
+
+    // Grants from the middle of what was read already: everything behind them counts once more.
+    let mut middle = space.clone();
+    middle.anchored_at = rtk_types::Seq(200);
+    middle.grants.users.insert(principal(LEAVER), None);
+    judged.read(&middle).await;
+    judged.refused(judged.proven(), Outcome::PolicyDenied).await;
+    middle.sign_again(BTreeMap::new());
+    judged.read(&middle).await;
+    judged.done(judged.proven()).await;
+}
+
+/// §3.9, §7.11 step 3. A right that ends, and a member who leaves, stop that member's uses at once,
+/// and nobody else's, however long no publisher signs new grants.
+#[tokio::test]
+async fn what_is_taken_away_ends_at_once_and_everybody_else_works_on() {
+    const OTHER: u8 = 3;
+    // A role that others lose, something given, and the word of somebody who may take nothing.
+    let mut space = SignedSpace::default();
+    space.role(OPERATOR, &[OTHER], false, START);
+    space.role(4, &[AGENT], false, START);
+    space.role(OPERATOR, &[], true, START);
+    let mut without = space.clone();
+    without.role(OPERATOR, &[AGENT], false, START);
+    let judged = Judged::start(&space).await;
+    judged.done(judged.proven()).await;
+    judged
+        .world
+        .env
+        .clock
+        .advance(judged.policy.revocation_freshness);
+    judged.world.env.clock.advance(DurationMs::from_mins(5));
+    judged.read(&space).await;
+    judged.done(judged.proven()).await;
+    judged.read(&without).await;
+    judged.refused(judged.proven(), Outcome::PolicyDenied).await;
+    // New grants say what is left.
+    without.sign_again(BTreeMap::new());
+    judged.read(&without).await;
+    judged.done(judged.proven()).await;
+
+    // One that does not say whom it concerns may concern anybody.
+    let mut untold = SignedSpace::default();
+    untold.control(OPERATOR, rtk_proto::custody::ROLE_CONTROL, vec![1], START);
+    let judged = Judged::start(&untold).await;
+    judged
+        .refused(judged.proven(), Outcome::PolicyInputStale)
+        .await;
+    // Nor does its sender know whom somebody else gave something in the meantime.
+    let mut crossed = SignedSpace::default();
+    crossed.role(5, &[], true, START);
+    crossed.role(OPERATOR, &[OTHER], false, START);
+    crossed.grants.editors.insert(principal(5), None);
+    let judged = Judged::start(&crossed).await;
+    judged
+        .refused(judged.proven(), Outcome::PolicyInputStale)
+        .await;
+
+    // Somebody leaves: whoever signed the grants, somebody else, whoever gave the caller the right,
+    // and the caller, who came back since.
+    let judged = Judged::start(&SignedSpace::default()).await;
+    let mut left = SignedSpace::default();
+    left.members.remove(&device_of(OPERATOR));
+    left.members.remove(&device_of(OTHER));
+    judged.read(&left).await;
+    judged.done(judged.proven()).await;
+    let mut granted = SignedSpace::default();
+    granted.granted(AGENT, OTHER);
+    let mut returned = SignedSpace::default();
+    returned.members.insert(device_of(AGENT), member(AGENT, 6));
+    judged.read(&granted).await;
+    judged.done(judged.proven()).await;
+    granted.members.remove(&device_of(OTHER));
+    for space in [granted, returned] {
+        judged.read(&space).await;
+        judged.refused(judged.proven(), Outcome::PolicyDenied).await;
+    }
+}
+
+/// §6.9, §7.11 step 4. Where a space asks for approvals before an external effect, the custodian
+/// counts the signed ones the attempt consumed.
+#[tokio::test]
+async fn the_custodian_counts_the_approvals_an_attempt_consumed() {
+    let mut space = SignedSpace::default();
+    space.grants.approvals_on_e3 = true;
+    space.grants.threshold = 2;
+    for approver in [AGENT, 3, 4] {
+        space.grants.approvers.insert(principal(approver), None);
+    }
+    let judged = Judged::start(&space).await;
+    let now = judged.now();
+    let approved = |by: &[u8], op: &str| {
+        judged.with(|attempt| {
+            attempt.approvals = by
+                .iter()
+                .map(|member| {
+                    let approval = rtk_proto::Approval {
+                        space_id: common::space(),
+                        policy_generation: rtk_types::Generation(1),
+                        op_id: op.into(),
+                        op_digest: rtk_proto::operation_digest(op, &attempt.args).unwrap(),
+                        args_digest: rtk_proto::args_digest(&attempt.args).unwrap(),
+                        scope_digest: attempt.scope.digest().unwrap(),
+                        request_id: attempt.request,
+                        request_generation: rtk_types::Generation(1),
+                        approver_principal: principal(*member),
+                        decision: rtk_proto::ApprovalDecision::Approve,
+                        not_before: now,
+                        expiry: now.saturating_add(DurationMs::from_mins(5)),
+                    };
+                    Signed::sign(approval, &DEVICE).unwrap()
+                })
+                .collect();
+        })
+    };
+    // Whoever asked for it approves nothing, whichever member uses the secret, and the request that
+    // the gate shows is the one that was journaled.
+    let approved_for = |requester: u8, requested: Option<RequestId>, by: &[u8]| {
+        let mut call = approved(by, "secret.use");
+        let proof = call.attempt.as_mut().unwrap();
+        let mut request = proof.request.statement.clone();
+        request.sender_device = device_of(requester);
+        request.request_id = requested.unwrap_or(request.request_id);
+        proof.request = Signed::sign(request, &DEVICE).unwrap();
+        call
+    };
+    let other = Some(RequestId::from_bytes(random16()));
+    for lacking in [
+        approved_for(3, None, &[3, 4]),
+        approved_for(5, other, &[3, 4]),
+        approved(&[], "secret.use"),
+        approved(&[3], "secret.use"),
+        // The caller's own, one of a member who may not approve, and two of something else.
+        approved(&[AGENT, 3], "secret.use"),
+        approved(&[3, 5], "secret.use"),
+        approved(&[3, 4], "message.send"),
+    ] {
+        judged.refused(lacking, Outcome::PolicyDenied).await;
+    }
+    judged.done(approved(&[3, 4], "secret.use")).await;
+    judged.done(approved_for(5, None, &[3, 4])).await;
 }
 
 /// §3.9, §7.11. The gate always claims a current feed. Only a complete page
@@ -4844,7 +5293,7 @@ async fn a_carrier_cannot_renew_or_skip_the_custodians_revocation_feed() {
     let handle = policy.handle;
     let cell = Cell::register(c, world.env.now()).await;
     let call = || {
-        cell.call(
+        let call = cell.call(
             &world.creator,
             &policy,
             "bound:acme-http:create_order",
@@ -4852,7 +5301,8 @@ async fn a_carrier_cannot_renew_or_skip_the_custodians_revocation_feed() {
             journaled(),
             None,
             world.env.now(),
-        )
+        );
+        journaled_call(call, &cell, &broker, world.env.now())
     };
     let ask = async || {
         let GateAnswer::Feed(query) = answer_gate(c, GateCall::Feed { handle }).await else {
@@ -4870,7 +5320,7 @@ async fn a_carrier_cannot_renew_or_skip_the_custodians_revocation_feed() {
             };
             let at = world.env.now();
             let snapshot = FeedSnapshot {
-                custody: None,
+                custody: Some(SignedSpace::default().head(space(), q.control_after)),
                 home: None,
                 nonce: q.nonce,
                 device: q.device,
@@ -4902,6 +5352,7 @@ async fn a_carrier_cannot_renew_or_skip_the_custodians_revocation_feed() {
             GateCall::ApplyFeed {
                 admission: None,
                 handle,
+                openings: Some(SignedSpace::default().openings()),
                 snapshot: rtk_codec::to_vec(&Signed::sign(snapshot, signer).unwrap()).unwrap(),
             }
         };
@@ -5065,19 +5516,8 @@ async fn custody_refresh_requests_wait_for_half_the_signed_lifetime() {
                 GateAnswer::Done => continue,
                 GateAnswer::Feed(q) => {
                     requests += 1;
-                    let snapshot = fixture_snapshot(q, &broker, world.env.now());
-                    assert_eq!(
-                        answer_gate(
-                            c,
-                            GateCall::ApplyFeed {
-                                handle,
-                                snapshot,
-                                admission: None
-                            }
-                        )
-                        .await,
-                        GateAnswer::Done
-                    );
+                    let page = SignedSpace::default().page(handle, q, &broker, world.env.now());
+                    assert_eq!(answer_gate(c, page).await, GateAnswer::Done);
                 }
                 _ => panic!("scheduled feed refused"),
             }

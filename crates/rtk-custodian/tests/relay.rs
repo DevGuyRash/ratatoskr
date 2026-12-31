@@ -154,6 +154,8 @@ impl Party {
             facts: gate_facts(self.env.now()),
             content: None,
             register: None,
+            attempt: None,
+            taken_in: None,
         }
     }
     /// This party's relay of `policy` to `child`'s recipient.
@@ -1258,11 +1260,7 @@ async fn a_carried_gift_requires_the_makers_fresh_observation_even_with_a_live_l
         assert_eq!(
             answer_gate(
                 c,
-                GateCall::ApplyFeed {
-                    handle,
-                    snapshot: fixture_snapshot(query, &broker, b.env.now()),
-                    admission: None,
-                }
+                SignedSpace::default().page(handle, query, &broker, b.env.now())
             )
             .await,
             GateAnswer::Done

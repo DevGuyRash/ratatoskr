@@ -95,8 +95,7 @@ enum Given {
 struct Named {
     given: Given,
     budget: Option<rtk_delivery::BudgetId>,
-    /// The journaled arguments: the handle, the use and its parameters, a document or a request by
-    /// digest.
+    /// The handle, the use and its parameters, a document or a request by digest.
     arguments: Vec<u8>,
     /// Which call this is: another one may not take its request.
     intent: [u8; 32],
@@ -325,6 +324,13 @@ impl Asked {
         } else {
             let Destination::Origin { origin, .. } = &clause.destination else {
                 return Err(outside("the use's destination"));
+            };
+            // A request is journaled as the custodian gets it, so that it can compare the two.
+            let arguments = if clause.form.is_veiled() || built.is_some() {
+                arguments
+            } else {
+                rtk_codec::to_vec(&(input.handle, &input.use_name, wanted.parameters()))
+                    .map_err(domain)?
             };
             Some(Call {
                 generation: record.policy.generation,
@@ -822,6 +828,9 @@ impl ExternalSystem for Journaled<'_> {
     }
     fn private(&self) -> bool {
         true
+    }
+    async fn uses(&self, _: Option<rtk_proto::LedgerId>, _: &str, _: &[u8]) -> Option<[u8; 32]> {
+        self.wanted.digest(self.handle)
     }
     async fn call(&self, permit: &EffectPermit, op: &str, args: &[u8]) -> CallResult {
         if op != OPERATION || args != self.arguments {

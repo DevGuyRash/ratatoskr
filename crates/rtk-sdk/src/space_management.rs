@@ -13,7 +13,7 @@ use rtk_types::{
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub(crate) const CONTROL: &str = "rtk-sdk.space-policy";
+pub(crate) use rtk_proto::custody::POLICY_CONTROL as CONTROL;
 const PENDING: &str = "space-policy-pending";
 const THREAD_BURN: &str = "thread-default-burn";
 const THREAD_RETENTION: &str = "thread-retention-policy";
@@ -1112,6 +1112,7 @@ impl Endpoint {
                 policy.webhooks = record.policy.policy.webhooks_allowed;
                 policy.succession = record.policy.succession.clone();
                 let mut policy = crate::local_broker::project_rights(ctx, &record, &policy)?;
+                crate::custody_evidence::anchor(ctx, &record, &mut policy)?;
                 crate::join::apply_listing(ctx, &record, Some(&stored), &mut policy)?;
                 if snapshot.retention == Some(retention) && stored == policy {
                     ctx.tx.put(SETTLED, space.as_bytes(), &revision)?;
@@ -1453,6 +1454,12 @@ fn raised_floor(
         .then_some(rtk_proto::StateChange::RaiseRetentionFloor(floor)))
 }
 
+/// The policy that the change `body` makes of `current`.
+pub(crate) fn after(current: &SpacePolicy, body: &[u8]) -> Result<SpacePolicy> {
+    let change: Change = rtk_codec::from_slice(body)?;
+    Ok(keep_governance(current, change.policy))
+}
+
 pub(crate) fn apply(
     ctx: &mut Ctx<'_>,
     space: SpaceId,
@@ -1607,6 +1614,7 @@ fn keep_governance(
     next.departed = current.departed.clone();
     next.issuers = current.issuers.clone();
     next.reporting = current.reporting.clone();
+    next.changes = current.changes.clone();
     next
 }
 pub(crate) fn check_commit(

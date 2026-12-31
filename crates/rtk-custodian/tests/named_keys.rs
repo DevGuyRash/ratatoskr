@@ -1427,7 +1427,8 @@ async fn only_the_admitted_sequencer_can_refresh_a_partner_gift() {
     };
     let apply = |admission, signer: &SigningKey| GateCall::ApplyFeed {
         handle,
-        snapshot: fixture_snapshot(q.clone(), signer, env.now()),
+        snapshot: SignedSpace::default().snapshot(q.clone(), signer, env.now()),
+        openings: Some(SignedSpace::default().openings()),
         admission,
     };
     for invalid in [

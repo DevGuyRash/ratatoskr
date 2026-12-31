@@ -22,6 +22,16 @@ pub fn charges(operation: &OperationManifest) -> bool {
         .any(|param| param.name == "reservation_sha256")
 }
 
+/// What an attempt commits to when it uses `handle` this way ([`crate::ExternalSystem::uses`]).
+/// Parameters that have no encoding are refused by the use itself.
+pub fn uses(
+    handle: rtk_types::SecretHandleId,
+    name: &str,
+    parameters: &ParamMap,
+) -> Option<[u8; 32]> {
+    rtk_custodian::adapter::use_digest(handle, name, parameters).ok()
+}
+
 pub fn sign_content(parameters: &mut ParamMap, content: Option<&[u8]>) {
     if let Some(content) = content {
         parameters.insert(
@@ -67,6 +77,7 @@ pub fn signed_call(
     grant: Option<GrantFacts>,
     token: Vec<u8>,
     content: Option<Vec<u8>>,
+    attempt: Option<Box<rtk_proto::custody::AttemptProof>>,
 ) -> Result<UseCall> {
     let passport = Signed::sign(request, key).map_err(domain)?;
     Ok(UseCall {
@@ -85,6 +96,8 @@ pub fn signed_call(
         },
         content: content.map(Into::into),
         register: None,
+        attempt,
+        taken_in: None,
     })
 }
 
@@ -170,6 +183,18 @@ pub async fn approved(
         }
     }
     Ok(ready)
+}
+
+/// Whether every use in `space` needs an approval of its own (§6.9), and with it a request of its own.
+pub async fn asks_approval(endpoint: &Endpoint, space: SpaceId) -> Result<bool> {
+    endpoint
+        .run(move |ctx| {
+            Ok(crate::space::load(ctx.tx, space)?
+                .policy
+                .policy
+                .approvals_on_e3)
+        })
+        .await
 }
 
 /// Having lost contact with a running journal is never permission for a fresh call.

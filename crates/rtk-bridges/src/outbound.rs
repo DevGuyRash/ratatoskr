@@ -119,6 +119,11 @@ pub trait PlatformTransport: Send + Sync {
     fn origin(&self) -> &str;
     /// Select the credential-free grammar this custodian transport accepts.
     fn request(&self, delivery: &Delivery, registration: &Registration) -> Result<PlatformRequest>;
+    /// The exact use of `credential` that [`Self::send`] makes with `request`, for the attempt to
+    /// commit to. None where no custodian is asked.
+    fn uses(&self, _credential: SecretHandleId, _request: &PlatformRequest) -> Option<[u8; 32]> {
+        None
+    }
     fn send(
         &self,
         credential: SecretHandleId,
@@ -155,6 +160,9 @@ impl<T: PlatformTransport + ?Sized> PlatformTransport for Arc<T> {
     }
     fn request(&self, delivery: &Delivery, registration: &Registration) -> Result<PlatformRequest> {
         (**self).request(delivery, registration)
+    }
+    fn uses(&self, credential: SecretHandleId, request: &PlatformRequest) -> Option<[u8; 32]> {
+        (**self).uses(credential, request)
     }
     fn send(
         &self,
@@ -1391,6 +1399,14 @@ impl<T: PlatformTransport, G: BoundaryChecks> ExternalSystem for System<'_, T, G
     }
     async fn lookup(&self, _: &EffectPermit) -> LookupAnswer {
         LookupAnswer::Unknown
+    }
+    async fn uses(&self, _: Option<rtk_proto::LedgerId>, _: &str, _: &[u8]) -> Option<[u8; 32]> {
+        let request = self
+            .transport
+            .request(self.delivery, self.registration)
+            .ok()?;
+        self.transport
+            .uses(self.registration.config.credential?, &request)
     }
     async fn call(&self, permit: &EffectPermit, op: &str, args: &[u8]) -> CallResult {
         let failed = |o: Outcome| {

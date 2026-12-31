@@ -1645,6 +1645,8 @@ async fn relay_moves_uses_to_the_recipient_custodian_and_never_widens() {
         facts: gate_facts(env_b.now()),
         content: None,
         register: None,
+        attempt: None,
+        taken_in: None,
     };
     for _ in 0..4 {
         done(&b.use_secret(call()).await);

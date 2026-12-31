@@ -362,6 +362,7 @@ impl<G: Gate + Send> Use<'_, G> {
             .iter()
             .find(|g| g.grant.statement.use_name == self.name)
             .cloned();
+        let attempt = self.endpoint.attempt_proof(&request).await?;
         let call = bound::signed_call(
             key,
             request,
@@ -371,6 +372,7 @@ impl<G: Gate + Send> Use<'_, G> {
             grant,
             token,
             self.content.clone(),
+            attempt,
         )?;
         if self.delivery.policy.budget.mode == BudgetMode::Sequenced {
             let answer = self
@@ -415,6 +417,10 @@ impl<G: Gate + Send> ExternalSystem for Use<'_, G> {
     }
     fn private(&self) -> bool {
         true
+    }
+    async fn uses(&self, _: Option<rtk_proto::LedgerId>, _: &str, _: &[u8]) -> Option<[u8; 32]> {
+        let parameters = rtk_codec::from_slice(&self.parameters).ok()?;
+        bound::uses(self.delivery.gift.handle, &self.name, &parameters)
     }
     async fn call(&self, permit: &EffectPermit, op: &str, args: &[u8]) -> CallResult {
         if op != "secret.use" || args != self.arguments || permit.request != self.request {

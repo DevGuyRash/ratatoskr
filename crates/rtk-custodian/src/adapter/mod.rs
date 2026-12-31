@@ -51,7 +51,7 @@ pub use registry::{
 pub use schema::{
     AdapterKind, AdapterManifest, AuthorityListing, Charset, CredentialPlacement, FieldRuleSpec,
     FieldSpec, FieldType, HttpOperation, OperationManifest, ParamMap, ParamSpec, ParamType,
-    PredicateSpec, ProjectedValue, Projection, ReviewState,
+    PredicateSpec, ProjectedValue, Projection, ReviewState, use_digest,
 };
 
 /// A JWT over `header` and `claims`, signed with RS256: how an adapter proves to a provider that it

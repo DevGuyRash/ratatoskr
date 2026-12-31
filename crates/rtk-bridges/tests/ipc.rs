@@ -63,6 +63,8 @@ impl rtk_bridges::transport::BoundUseAuthorizer for Gate {
             },
             content: Some(request.encode().unwrap().into()),
             register: None,
+            attempt: None,
+            taken_in: None,
         })
     }
 }

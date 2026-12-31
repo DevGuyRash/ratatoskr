@@ -3231,8 +3231,20 @@ pub async fn feeds(
     spaces: &[SpaceId],
     cursors: &[rtk_broker::endpoint_feeds::FeedCursor],
 ) -> Result<rtk_broker::endpoint_feeds::FeedSnapshot, Outcome> {
+    feeds_with(client, broker, spaces, cursors, None).await
+}
+
+/// [`feeds`] as a custodian asks it (§7.11): with the space's signed grants and every control after
+/// them and `control_after`.
+pub async fn feeds_with(
+    client: &mut Client,
+    broker: &rtk_crypto::VerifyingKey,
+    spaces: &[SpaceId],
+    cursors: &[rtk_broker::endpoint_feeds::FeedCursor],
+    control_after: Option<rtk_types::Seq>,
+) -> Result<rtk_broker::endpoint_feeds::FeedSnapshot, Outcome> {
     let query = rtk_broker::endpoint_feeds::FeedQuery {
-        control_after: None,
+        control_after,
         nonce: [random16(), random16()].concat().try_into().unwrap(),
         device: client.id.device,
         spaces: spaces.to_vec(),

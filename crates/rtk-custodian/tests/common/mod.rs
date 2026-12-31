@@ -39,6 +39,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use zeroize::Zeroizing;
 
+mod evidence;
+pub use evidence::*;
+
 pub fn reviewed(adapter: &str) -> String {
     rtk_custodian::adapter::review_identity(adapter)
 }
@@ -642,6 +645,8 @@ impl Cell {
             facts: gate_facts(now),
             content: content.map(|c| serde_bytes::ByteBuf::from(c.to_vec())),
             register: None,
+            attempt: None,
+            taken_in: None,
         }
     }
 }
@@ -1229,61 +1234,6 @@ pub async fn fixture_feed(
     let GateAnswer::Feed(q) = answer_gate(c, GateCall::Feed { handle }).await else {
         panic!("expected feed challenge")
     };
-    let snapshot = fixture_snapshot(q, broker, now);
-    assert_eq!(
-        answer_gate(
-            c,
-            GateCall::ApplyFeed {
-                handle,
-                snapshot,
-                admission: None
-            }
-        )
-        .await,
-        GateAnswer::Done
-    );
-}
-
-pub fn fixture_snapshot(
-    q: rtk_proto::endpoint_feeds::FeedQuery,
-    broker: &SigningKey,
-    now: Timestamp,
-) -> Vec<u8> {
-    use rtk_proto::{EntryHash, FeedHead, Scope, Signed, endpoint_feeds::*};
-    let head = FeedHead {
-        position: 1,
-        hash: [4; 32],
-    };
-    let space = q.spaces[0];
-    let snapshot = FeedSnapshot {
-        custody: None,
-        home: None,
-        nonce: q.nonce,
-        device: q.device,
-        spaces: q.spaces,
-        after: q.cursors,
-        cursors: vec![FeedCursor {
-            scope: Scope::Space(space),
-            position: 1,
-            hash: EntryHash([3; 32]),
-        }],
-        feeds: Some(
-            Signed::sign(
-                AuthorityFeeds {
-                    revocation_head: Some((head, now)),
-                    burn_head: Some((head, now)),
-                    revoked_tokens: vec![],
-                    tombstones: vec![],
-                    kt_head: None,
-                    kt_at: None,
-                },
-                broker,
-            )
-            .unwrap(),
-        ),
-        revoked_secrets: vec![],
-        burns: vec![],
-        logs: vec![(space, rtk_types::Seq(5))],
-    };
-    rtk_codec::to_vec(&Signed::sign(snapshot, broker).unwrap()).unwrap()
+    let page = SignedSpace::default().page(handle, q, broker, now);
+    assert_eq!(answer_gate(c, page).await, GateAnswer::Done);
 }

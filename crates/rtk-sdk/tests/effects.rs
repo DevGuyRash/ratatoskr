@@ -8844,6 +8844,115 @@ where
     b.close().await;
 }
 
+/// §10.3: a run's uses are steps of its one request. After a crash each is known, unknown or
+/// decided by itself, and none is made again.
+#[cfg(feature = "secret-driver")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn each_step_of_a_request_is_settled_by_itself_after_a_crash() {
+    use rtk_sdk::{CallResult, secret_driver::bound};
+    let _serial = FAILPOINTS.lock().await;
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let mut owner = Member::enroll(&pki, 936, PrincipalKind::Human).await;
+    let a = BrokerClient::start(owner.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    let space = owner
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Solo), SpaceKind::Solo)
+        .await
+        .unwrap();
+    let request = RequestId::from_bytes([92; 16]);
+    let args = rtk_codec::to_vec(&"a run").unwrap();
+    let asked = bound::submit(
+        &owner.endpoint,
+        owner.principal,
+        None,
+        space,
+        owner.endpoint.space_info(space).await.unwrap().main_thread,
+        request,
+        owner
+            .endpoint
+            .now()
+            .saturating_add(DurationMs::from_mins(15)),
+        args.clone(),
+        rtk_crypto::sha256(&args),
+    )
+    .await
+    .unwrap();
+    a.wait_accepted(asked, WAIT).await.unwrap();
+    let ca = TestCa::new();
+    let fake = ExternalFake::start(&ca, ExternalMode::NonConforming).await;
+    let network = loopback_network(&ca, pki.clock.clone(), &[port_of(&fake.effect_url())]);
+    let system = HttpSystem::new(network, Limits::default(), e3_target(&fake));
+    let runner = EffectRunner::new(owner.endpoint.clone());
+    runner
+        .claim(&a, space, request, Generation(1))
+        .await
+        .unwrap();
+    let steps = runner.steps(space, request).await.unwrap();
+
+    let first = steps.step(&a, b"first", &system).await;
+    assert!(matches!(first.result, Ok(CallResult::Done(_))));
+    steps.settle(&a, first.unsettled.unwrap()).await.unwrap();
+    fake.queue(Disposition::FailAfter(503));
+    let second = steps.step(&a, b"second", &system).await;
+    assert!(matches!(second.result, Ok(CallResult::Ambiguous(_))));
+    steps.settle(&a, second.unsettled.unwrap()).await.unwrap();
+    // The third is in the journal, and the process ends before its call.
+    failpoints::set("executor.pb2", Action::Error);
+    let third = steps.step(&a, b"third", &system).await;
+    failpoints::remove("executor.pb2");
+    assert!(third.result.is_err());
+    drop(third);
+    assert_eq!(fake.counts().requests, 2);
+    a.close().await;
+    owner.reopen(&pki).await;
+    broker.replay_evidence(&owner.endpoint, space).await;
+    owner.endpoint.complete_resync().await.unwrap();
+    let a = BrokerClient::start(owner.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+
+    let runner = EffectRunner::new(owner.endpoint.clone());
+    let effects: BTreeSet<_> = runner
+        .attempt_records(space, request)
+        .await
+        .unwrap()
+        .iter()
+        .map(|record| record.statement.effect_id)
+        .collect();
+    assert_eq!(effects.len(), 3, "each step is an effect of its own");
+    let open = async || {
+        let inbox = owner.endpoint.unknown_effects(Some(space)).await.unwrap();
+        assert!(inbox.effects.iter().all(|effect| effect.request == request));
+        inbox
+            .effects
+            .iter()
+            .map(|effect| effect.attempt.unwrap())
+            .collect::<Vec<_>>()
+    };
+    let unknown = open().await;
+    assert_eq!(unknown.len(), 2, "the first one is known");
+    let permit = runner
+        .open_step(space, request, unknown[1])
+        .await
+        .unwrap()
+        .expect("nobody knows how it ended");
+    let shown = || rtk_sdk::Shown {
+        resolution: Resolution::ConfirmedNotDone,
+        response: None,
+        note: String::new(),
+    };
+    assert!(runner.settle_step(&a, &permit, shown()).await.unwrap());
+    assert!(!runner.settle_step(&a, &permit, shown()).await.unwrap());
+    assert_eq!(open().await, unknown[..1], "the other stays open");
+    reconcile(&owner, &a, space, request, Resolution::ConfirmedDone)
+        .await
+        .unwrap();
+    assert!(open().await.is_empty());
+    assert_eq!(fake.counts().requests, 2);
+    a.close().await;
+}
+
 #[cfg(feature = "secret-driver")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn secret_effect_approval_and_settlement_sqlite() {

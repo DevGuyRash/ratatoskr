@@ -514,6 +514,8 @@ impl SpacePolicy {
         let mut unchanged = assigned.clone();
         unchanged.generation = self.generation;
         unchanged.spend_through = self.spend_through;
+        // Whoever aligns the rights signs the grants a custodian judges by as well (§7.11).
+        unchanged.custody.clone_from(&self.custody);
         // Extending a deadline confers authority just as adding the right does.
         self.assigned() == unchanged
             && !self.clone().retain_wake_limits(current, at)

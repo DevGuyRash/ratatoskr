@@ -2292,6 +2292,9 @@ pub(crate) struct SpaceState {
     /// without any keeps the shape stored before.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) changes: Option<AuthorityChanges>,
+    /// The latest message whose header says `op_class: control` ([`ControlEntry`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) controls: Option<rtk_types::Seq>,
     /// The time of the latest item. Members judge an item by its time, so times never go back
     /// ([`Self::stamp`]).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2362,6 +2365,8 @@ impl<'de> Deserialize<'de> for SpaceState {
             #[serde(default)]
             changes: crate::wire::compat::Newer<Option<AuthorityChanges>>,
             #[serde(default)]
+            controls: crate::wire::compat::Newer<Option<rtk_types::Seq>>,
+            #[serde(default)]
             last_at: crate::wire::compat::Newer<Option<Timestamp>>,
             #[serde(default)]
             wake_seq: crate::wire::compat::Newer<Option<rtk_types::Seq>>,
@@ -2383,6 +2388,7 @@ impl<'de> Deserialize<'de> for SpaceState {
             policy_generation: fields.policy_generation,
             noticed_through: fields.noticed_through,
             changes: fields.changes.0,
+            controls: fields.controls.0,
             last_at: fields.last_at.0,
             wake_seq: fields.wake_seq.0,
             retention_revision: fields.retention_revision.0,
@@ -2391,6 +2397,24 @@ impl<'de> Deserialize<'de> for SpaceState {
             gap: fields.gap.0,
         })
     }
+}
+
+/// One message whose header says `op_class: control`, with the position of the one before it: the
+/// chain a custodian's feed page is read from, so that no stop can be left out of it (§7.11).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ControlEntry {
+    pub(crate) mark: rtk_proto::custody::ControlMark,
+    pub(crate) previous: Option<rtk_types::Seq>,
+}
+
+/// Where the chain's entry for `seq` is kept.
+pub(crate) fn control_key(seq: rtk_types::Seq) -> rtk_proto::DedupKey {
+    crate::wire::state_key("control-mark", &seq.0.to_be_bytes())
+}
+
+/// Where the position of the control after the one at `seq` is kept, and that of the first at 0.
+pub(crate) fn next_control_key(seq: rtk_types::Seq) -> rtk_proto::DedupKey {
+    crate::wire::state_key("control-next", &seq.0.to_be_bytes())
 }
 
 /// Where the latest control that may have changed authority was sequenced, and the latest one of any
@@ -2435,6 +2459,7 @@ impl Default for SpaceState {
             policy_generation: rtk_types::Generation(0),
             noticed_through: 0,
             changes: None,
+            controls: None,
             last_at: None,
             wake_seq: None,
             retention_revision: None,
@@ -3272,7 +3297,7 @@ pub(crate) async fn check_reconciliation<T: ApplyTxn>(
     // Whoever decided had not seen a later attempt. That one may have used the same outside key,
     // which this decision would change for everybody who looks for it (§10.2).
     let latest = tx
-        .get(state_key("latest-attempt", record.request_id.as_bytes()))
+        .get(state_key("latest-attempt", record.effect_id.as_bytes()))
         .await?;
     // A decision naming no attempt is stale as soon as the first one lands.
     // A named attempt may itself be missing after a restore (§19).
@@ -3305,7 +3330,7 @@ pub(crate) async fn check_reconciliation<T: ApplyTxn>(
         || tx
             .get(state_key(
                 "reconciliation-ended",
-                record.request_id.as_bytes(),
+                record.effect_id.as_bytes(),
             ))
             .await?
             .is_some()
@@ -3395,7 +3420,7 @@ fn evidence_with_slots<'a, T: ApplyTxn>(
                 )
                 .await?;
                 tx.put(
-                    state_key("latest-attempt", record.request_id.as_bytes()),
+                    state_key("latest-attempt", record.effect_id.as_bytes()),
                     record.attempt_id.as_bytes().to_vec(),
                 )
                 .await
@@ -3435,7 +3460,7 @@ fn evidence_with_slots<'a, T: ApplyTxn>(
                     || record.attempt_id == rtk_types::AttemptId::from_bytes([0; 16])
                 {
                     tx.put(
-                        state_key("reconciliation-ended", record.request_id.as_bytes()),
+                        state_key("reconciliation-ended", record.effect_id.as_bytes()),
                         Vec::new(),
                     )
                     .await?;

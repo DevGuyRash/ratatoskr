@@ -180,13 +180,16 @@ impl Custodian {
             let (credential, root) =
                 record.credential(call.token.clone(), cell.principal, &call.facts.revoked)?;
             let verified = credential.verify(root, &verification)?;
-            if verified.policy() != &record.bundle.policy
-                || !call.facts.authority_allowed
-                || !call.facts.approvals_satisfied
-                || !call.facts.andon_clear
-            {
+            if verified.policy() != &record.bundle.policy {
                 return Err(Outcome::PolicyDenied.into());
             }
+            self.admit_caller(
+                &record,
+                crate::evidence::Needed::Use,
+                cell.principal,
+                &call.facts,
+                now,
+            )?;
             let grant = verify(facts, &record.bundle.policy, now)?;
             if grant.grant().use_name != request.use_name
                 || grant.grant().recipient != cell.principal

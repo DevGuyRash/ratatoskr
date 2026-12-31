@@ -67,17 +67,7 @@ fn is_named(name: &str) -> bool {
 }
 /// Whether the control `name` may change what a member may do in the space or whom it may let in, and
 /// with it whether a commit counts.
-pub(crate) fn changes_authority(name: &str) -> bool {
-    [
-        crate::authority::CONTROL,
-        crate::governance::ROLE_CONTROL,
-        crate::governance::GRANT_CONTROL,
-        crate::governance::GRANT_REVOKE_CONTROL,
-        crate::space_management::CONTROL,
-        crate::permission::ENDED_CONTROL,
-    ]
-    .contains(&name)
-}
+pub(crate) use rtk_proto::custody::changes_authority;
 /// Whether `payload` may take something from somebody: a right, a permission, or work that was going
 /// on. The key that a member's grants are signed with, and a request to leave, count as that: whoever
 /// lacks the one takes a later stop for void, and whoever lacks the other the commit that follows it.
@@ -162,11 +152,29 @@ fn is_call_control(_: &str) -> bool {
     false
 }
 
-/// The name and body of the state control `payload` is, if it is one.
+/// The name and body of the state control `payload` is, if it is one. What a change of authority says
+/// to the custodians in front of its body is compared before it applies ([`crate::custody_evidence::check`]).
 pub(crate) fn of(payload: &Payload) -> Option<(&str, &[u8])> {
     match payload {
         Payload::Control(ControlPayload::Domain { name, body }) if is_named(name) => {
-            Some((name, body))
+            let own = match rtk_proto::custody::Shift::split(body) {
+                Ok((_, own)) if changes_authority(name) => own,
+                // One that is malformed is no body either, and is refused as that.
+                _ => body,
+            };
+            Some((name, own))
+        }
+        _ => None,
+    }
+}
+
+/// What the change of authority `payload` says to the custodians. `None` for anything else.
+fn says(payload: &Payload) -> Option<Option<rtk_proto::custody::Shift>> {
+    match payload {
+        Payload::Control(ControlPayload::Domain { name, body }) if changes_authority(name) => {
+            // One that is malformed is refused as a body.
+            let (shift, _) = rtk_proto::custody::Shift::split(body).ok()?;
+            Some(shift)
         }
         _ => None,
     }
@@ -345,6 +353,17 @@ pub(crate) fn apply(
         crate::permission::follow(ctx, space)?;
     }
     let before = crate::newcomer::state_size(ctx, space)?;
+    let place = (seq, author.device);
+    let gave = match says(&body.payload) {
+        Some(says) => Some(crate::custody_evidence::check(
+            ctx,
+            space,
+            (name, bytes),
+            says.as_ref(),
+            place,
+        )?),
+        None => None,
+    };
     let effect = match name {
         crate::andon::ANDON_CONTROL | crate::andon::LEGACY_ANDON_CONTROL => {
             let message = annotation.statement.message_ref();
@@ -411,6 +430,9 @@ pub(crate) fn apply(
         }
         _ => return Err(Outcome::Malformed.into()),
     };
+    if let Some(gave) = gave {
+        crate::custody_evidence::note(ctx, space, place, gave)?;
+    }
     if changes_rights {
         // A change that waited for its commit on an earlier generation waits in vain now.
         crate::space_management::drop_abandoned(ctx, space, &roster)?;

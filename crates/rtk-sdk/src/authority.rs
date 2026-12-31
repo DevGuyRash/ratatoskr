@@ -134,7 +134,7 @@ impl Statement for AuthoritySnapshot {
         StatementClass::new("ratatoskr.sdk.authority", KeyClass::Device)
     }
 }
-pub(crate) const CONTROL: &str = "rtk-sdk.authority/2";
+pub(crate) use rtk_proto::custody::AUTHORITY_CONTROL as CONTROL;
 
 pub(crate) fn verify(
     ctx: &Ctx<'_>,

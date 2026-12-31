@@ -68,6 +68,7 @@ crates/rtk-sdk/src/conformance.rs 1
 crates/rtk-sdk/src/contact.rs 5
 crates/rtk-sdk/src/contradiction_notice.rs 1
 crates/rtk-sdk/src/credential_renewal.rs 3
+crates/rtk-sdk/src/custody_evidence.rs 1
 crates/rtk-sdk/src/declaration.rs 1
 crates/rtk-sdk/src/delegate.rs 1
 crates/rtk-sdk/src/departure.rs 3
@@ -114,7 +115,7 @@ crates/rtk-sdk/src/secret_consent.rs 1
 crates/rtk-sdk/src/secret_delivery.rs 1
 crates/rtk-sdk/src/secret_driver/execution.rs 1
 crates/rtk-sdk/src/secret_driver/reception.rs 1
-crates/rtk-sdk/src/secret_gate.rs 1
+crates/rtk-sdk/src/secret_gate.rs 2
 crates/rtk-sdk/src/secret_proof.rs 2
 crates/rtk-sdk/src/secret_word.rs 2
 crates/rtk-sdk/src/space.rs 7
@@ -176,7 +177,7 @@ crates/rtkd-core/src/second_device.rs 1
 crates/rtkd-core/src/secret_ends.rs 1
 crates/rtkd-core/src/secret_proxy.rs 1
 crates/rtkd-core/src/secret_reception.rs 19
-crates/rtkd-core/src/secret_run.rs 1
+crates/rtkd-core/src/secret_run.rs 2
 crates/rtkd-core/src/secret_state.rs 1
 crates/rtkd-core/src/secret_use.rs 1
 crates/rtkd-core/src/server.rs 1

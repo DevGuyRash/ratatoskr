@@ -291,6 +291,8 @@ pub struct SpacePolicy {
     pub auto_admit: Option<crate::AutoAdmitRule>,
     /// Who was declared to receive reports (§9.4), once anybody or nobody was.
     pub reporting: Option<crate::ReportingPolicy>,
+    /// Where the latest changes of who may do what stand (§7.11).
+    pub changes: crate::AuthorityChanges,
     /// Previous separation and key count when the last change to these
     /// requirements lowered either of them (§25 F1). Covered by the policy signature.
     pub lowered_from: Option<(rtk_types::ControllerSeparation, u8)>,
@@ -385,6 +387,8 @@ struct SpacePolicyFieldsV2 {
     auto_admit: Option<crate::AutoAdmitRule>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reporting: Option<crate::ReportingPolicy>,
+    #[serde(default, skip_serializing_if = "crate::AuthorityChanges::is_empty")]
+    changes: crate::AuthorityChanges,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     lowered_from: Option<(rtk_types::ControllerSeparation, u8)>,
 }
@@ -459,7 +463,8 @@ impl<'de> Deserialize<'de> for SpacePolicy {
 
 impl SpacePolicy {
     /// Drop everything that changes only by its own sequenced controls and commits: who is a
-    /// member, authority, roles, grants, revocations, issuer keys and the moderator.
+    /// member, authority, roles, grants, revocations, issuer keys, the moderator and where it last
+    /// changed.
     pub(crate) fn clear_governance(&mut self) {
         self.rights.clear();
         self.authority.clear();
@@ -473,6 +478,7 @@ impl SpacePolicy {
         self.issuers.clear();
         self.join_links.clear();
         self.reporting = None;
+        self.changes = Default::default();
     }
 
     /// An agents-only space (`swarm`) admits no human principal (§6.15).
@@ -3138,6 +3144,7 @@ fn initial_policy(
         issuers: BTreeMap::new(),
         join_links: Default::default(),
         reporting: None,
+        changes: Default::default(),
         succession: None,
         lowered_from: None,
     };

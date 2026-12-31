@@ -406,7 +406,7 @@ pub(crate) fn ended_for(ctx: &Ctx<'_>, space: SpaceId) -> Result<()> {
 
 /// The sequenced control that ends what other devices permitted a person. The broker orders every Add
 /// after it, so one that was made without it is refused.
-pub(crate) const ENDED_CONTROL: &str = "rtk-sdk.admissions-ended/1";
+pub(crate) use rtk_proto::custody::ADMISSIONS_ENDED_CONTROL as ENDED_CONTROL;
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AdmissionsEnded {

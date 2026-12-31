@@ -687,6 +687,7 @@ impl Endpoint {
                     return Err(Outcome::PolicyInputStale.into());
                 };
                 let mut policy = project_rights(ctx, &record, &held)?;
+                crate::custody_evidence::anchor(ctx, &record, &mut policy)?;
                 if policy == held {
                     return Ok((None, false));
                 }
