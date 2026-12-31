@@ -136,6 +136,7 @@ impl Store {
                     let conn = conn
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    rtk_env::failpoint!("custodian.store.before_head")?;
                     optional_blob(&conn, "SELECT head FROM custodian_head WHERE id = 1")?
                         .map(|bytes| rtk_codec::from_slice(&bytes).map_err(Error::unreadable))
                         .transpose()
