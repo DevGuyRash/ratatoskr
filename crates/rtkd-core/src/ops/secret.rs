@@ -3620,7 +3620,7 @@ pub fn render_reveal(
     use std::fmt::Write;
     let policy = &decision.policy;
     let mut text = format!(
-        "Reveal secret {} (policy generation {}, reveal {:?}) to principal {} on device {}, sealed to its reveal key {}. Once shown, the value is readable (S3). {} \"Directed not to read it\" is an instruction, not a control. Rotate the credential at its source afterwards.\n",
+        "Reveal secret {} (policy generation {}, reveal {:?}) to principal {} on device {}, sealed to its reveal key {}. Once shown, the value is readable (S3). {} Rotate the credential at its source afterwards.\n",
         policy.handle,
         policy.generation.0,
         policy.reveal,

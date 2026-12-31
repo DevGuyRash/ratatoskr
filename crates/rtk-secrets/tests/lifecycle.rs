@@ -459,7 +459,7 @@ fn non_independent_rotation_and_appendix_g_exact_strings() {
     );
     assert_eq!(
         carry_assurance(custody::CarryMode::S3),
-        "Advisory, no bound."
+        "Advisory, no bound. \"Directed not to read it\" is an instruction, not a control."
     );
 }
 

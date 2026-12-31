@@ -412,6 +412,7 @@ impl Custodian {
             labels.push(crate::scrub::comparison_bound_label());
         }
         if state.registry.version(version).is_some_and(|issued| {
+        labels.extend(rtk_secrets::labels::readable(policy.reveal));
             issued.origin == rtk_proto::IngestOrigin::Exchange && issued.issuer_expires.is_none()
         }) {
             labels.push(LIVES_UNTIL_REVOKED.to_owned());

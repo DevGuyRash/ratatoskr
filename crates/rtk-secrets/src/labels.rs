@@ -41,7 +41,9 @@ pub fn carry_assurance(mode: CarryMode) -> &'static str {
         CarryMode::S2Contained => {
             "Containment; opacity none: reveal-equivalent against an agent that tries; unreviewed."
         }
-        CarryMode::S3 => "Advisory, no bound.",
+        CarryMode::S3 => {
+            "Advisory, no bound. \"Directed not to read it\" is an instruction, not a control."
+        }
     }
 }
 /// Who may have the value shown, where the policy lets anybody (§7.11, S3).

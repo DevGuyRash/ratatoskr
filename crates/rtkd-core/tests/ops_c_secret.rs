@@ -1037,10 +1037,13 @@ async fn secret_reveal_follows_the_signed_reveal_policy() {
         panic!("reveal proposal: {:?}", response.reply);
     };
     assert!(result.sealed.is_none());
-    assert_eq!(
-        result.proposal.decode().unwrap().class,
-        rtk_proto::CeremonyClass::SecretReveal
-    );
+    let proposal = result.proposal.decode().unwrap();
+    assert_eq!(proposal.class, rtk_proto::CeremonyClass::SecretReveal);
+    // Whoever confirms it reads what S3 promises, in the PRD's words (§7.11).
+    let device = DeviceId::from_bytes([68; 16]);
+    let (shown, _) = rtkd_core::ops::secret::render_reveal(&proposal, device, &[]).unwrap();
+    let words = "Advisory, no bound. \"Directed not to read it\" is an instruction, not a control.";
+    assert_eq!(shown.matches(words).count(), 1, "{shown}");
     daemon.stop().await;
 }
 
