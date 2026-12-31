@@ -449,10 +449,19 @@ async fn a_call_is_forwarded_by_somebody_who_is_not_in_it() {
         ..Default::default()
     };
     let threads = completed(pair.alice.call::<ops::ThreadList>(&page).await);
+    completed(
+        pair.alice
+            .call::<ops::CallSetSpeakingMode>(&SpeakingModeRequest {
+                space: pair.space,
+                if_generation: rtk_types::Generation(0),
+                hidden_speaking: false,
+            })
+            .await,
+    );
     let start = CallStartRequest {
         space: pair.space,
         thread: threads.items[0].thread,
-        hidden_speaking: true,
+        hidden_speaking: false,
         wake: Default::default(),
         wake_targets: vec![],
     };
@@ -480,12 +489,38 @@ async fn a_call_is_forwarded_by_somebody_who_is_not_in_it() {
     until("Bob is told who forwards it", || async {
         let (_, inbox) = pair.bob.cli(&["inbox"], None).await;
         inbox.to_string().contains(&told)
+            && inbox.to_string().contains("video stream sizes and times")
     })
     .await;
     completed(pair.alice.call::<ops::CallJoin>(&call).await);
     completed(pair.bob.call::<ops::CallJoin>(&call).await);
     heard(&pair.alice, alice_device, &pair.bob, &call).await;
     heard(&pair.bob, bob_device, &pair.alice, &call).await;
+    // No GUI or physical camera is needed to supply and render raw planes.
+    for (camera, viewer, device, luma) in [
+        (&pair.alice, &pair.bob, alice_device, 48u8),
+        (&pair.bob, &pair.alice, bob_device, 196u8),
+    ] {
+        let mut input = CallVideoInput {
+            announcement: call.announcement,
+            pixels: vec![128; 345_600],
+        };
+        input.pixels[..640 * 360].fill(luma);
+        until("the other camera is visible", || async {
+            completed(camera.call::<ops::CallVideoWrite>(&input).await);
+            let pictures = completed(viewer.call::<ops::CallVideoRead>(&call).await);
+            pictures.frames.iter().any(|frame| {
+                frame.sender == device
+                    && frame.pixels.len() == 345_600
+                    && frame.pixels[640 * 180].abs_diff(luma) < 10
+                    && frame.pixels[300_000].abs_diff(128) < 10
+            })
+        })
+        .await;
+        input.pixels.clear();
+        completed(camera.call::<ops::CallVideoWrite>(&input).await);
+    }
+    heard(&pair.alice, alice_device, &pair.bob, &call).await;
     // Nobody else forwards it: it ends with that program.
     service.end();
     for daemon in [&pair.alice, &pair.bob] {

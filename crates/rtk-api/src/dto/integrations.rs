@@ -1245,7 +1245,7 @@ pub struct CallView {
     #[schemars(with = "Via<DeviceId>")]
     pub starter: DeviceId,
     /// Who runs the forwarder if the starter's daemon does not, by the starter's word. They see
-    /// which devices join, their network addresses and when they send, and hear nothing.
+    /// which devices join, their network addresses and packet sizes and times, including visible video.
     pub forwarded_by: Option<String>,
     /// What the outside forwarder signs about packet metadata. Its promise is advisory.
     #[serde(default, skip_serializing_if = "Option::is_none")]

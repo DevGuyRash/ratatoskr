@@ -420,7 +420,14 @@ async fn call_rights_and_the_speaking_policy_are_enforced_through_the_api() {
 
     let picture = |call: &CallRequest| CallVideoInput {
         announcement: call.announcement,
-        pixels: (0..96 * 54).map(|n| (n % 251) as u8).collect(),
+        pixels: {
+            let mut data = vec![128; 345600];
+            for row in data[..640 * 360].chunks_exact_mut(640) {
+                row[..320].fill(42);
+                row[320..].fill(207);
+            }
+            data
+        },
     };
     assert!(reported(
         &a.call::<api_ops::CallVideoWrite>(&picture(&request)).await,
@@ -500,17 +507,27 @@ async fn call_rights_and_the_speaking_policy_are_enforced_through_the_api() {
             let _ = a.call::<api_ops::CallVideoWrite>(&input).await;
             tokio::time::sleep(Duration::from_millis(180)).await;
             let pictures = completed(b.call::<api_ops::CallVideoRead>(&again).await);
-            if pictures
-                .frames
-                .iter()
-                .any(|f| f.sender == t.a.device && f.pixels == input.pixels)
-            {
+            if pictures.frames.iter().any(|f| {
+                f.sender == t.a.device
+                    && f.pixels.len() == 345600
+                    && f.pixels[100].abs_diff(42) < 10
+                    && f.pixels[600].abs_diff(207) < 10
+                    && f.pixels[260000].abs_diff(128) < 10
+            }) {
                 break;
             }
         }
     })
     .await
     .expect("a complete picture crosses the forwarder");
+    let stopped = completed(
+        a.call::<api_ops::CallVideoWrite>(&CallVideoInput {
+            announcement: again.announcement,
+            pixels: vec![],
+        })
+        .await,
+    );
+    assert_eq!(stopped.voice, CallVoice::Sending);
     assert!(hears(&a, &b, &again, t.a.device).await);
     completed(a.call::<api_ops::CallEnd>(&again).await);
     a.close().await;
@@ -1008,6 +1025,13 @@ async fn a_call_runs_on_somebody_elses_forwarder_and_ends_with_it() {
             .as_ref()
             .unwrap()
             .contains("keeps no packet metadata")
+    );
+    assert!(
+        calls.items[0]
+            .forwarder_logging
+            .as_ref()
+            .unwrap()
+            .contains("video stream sizes and times")
     );
     completed(a.call::<api_ops::CallJoin>(&request).await);
     completed(b.call::<api_ops::CallJoin>(&request).await);

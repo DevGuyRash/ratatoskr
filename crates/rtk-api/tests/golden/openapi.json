@@ -3596,7 +3596,7 @@
         "type": "object"
       },
       "CallVideoBatch": {
-        "description": "Complete remote pictures since the last drain, bounded by the participant cap.",
+        "description": "At most two frames per read, keeping the latest picture per sender.",
         "properties": {
           "frames": {
             "items": {
@@ -3611,16 +3611,13 @@
         "type": "object"
       },
       "CallVideoFrame": {
-        "description": "One complete RGB332 picture at its first 48 kHz media timestamp.",
+        "description": "One 640 by 360 I420 frame (345600 bytes as padded base64) with a 90 kHz timestamp.",
         "properties": {
           "pixels": {
-            "items": {
-              "format": "uint8",
-              "maximum": 255,
-              "minimum": 0,
-              "type": "integer"
-            },
-            "type": "array"
+            "contentEncoding": "base64",
+            "maxLength": 5592408,
+            "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
+            "type": "string"
           },
           "sender": {
             "$ref": "#/components/schemas/DeviceId"
@@ -3641,21 +3638,16 @@
       },
       "CallVideoInput": {
         "additionalProperties": false,
-        "description": "One visible-mode picture, 96 by 54 RGB332 pixels in row-major order.",
+        "description": "One 640 by 360 I420 frame (345600 bytes as padded base64) from the camera chosen by the client after consent, or an empty string to stop.",
         "properties": {
           "announcement": {
             "$ref": "#/components/schemas/MessageRef"
           },
           "pixels": {
-            "items": {
-              "format": "uint8",
-              "maximum": 255,
-              "minimum": 0,
-              "type": "integer"
-            },
-            "maxItems": 5184,
-            "minItems": 5184,
-            "type": "array"
+            "contentEncoding": "base64",
+            "maxLength": 5592408,
+            "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
+            "type": "string"
           }
         },
         "required": [
@@ -3697,7 +3689,7 @@
             "description": "Set while this device has left, muted itself or stopped serving the call and the others\nhave not been told: why not yet. The device's own media has stopped or gone silent already."
           },
           "forwarded_by": {
-            "description": "Who runs the forwarder if the starter's daemon does not, by the starter's word. They see\nwhich devices join, their network addresses and when they send, and hear nothing.",
+            "description": "Who runs the forwarder if the starter's daemon does not, by the starter's word. They see\nwhich devices join, their network addresses and packet sizes and times, including visible video.",
             "type": [
               "string",
               "null"
@@ -46655,7 +46647,7 @@
             "description": "JSON envelope exceeds 8 MiB; operation not submitted."
           }
         },
-        "summary": "Drain complete RGB332 pictures from a visible call.",
+        "summary": "Read up to two recent I420 frames from a visible call.",
         "x-rtk-build-refusal": null,
         "x-rtk-json-capability": "cli.json.call.video_read/1",
         "x-rtk-outcome-families": [
@@ -46807,7 +46799,7 @@
             "description": "JSON envelope exceeds 8 MiB; operation not submitted."
           }
         },
-        "summary": "Queue a 96 by 54 RGB332 picture in a visible call. Voice mute and holds also suppress pictures.",
+        "summary": "Supply a visible call with a 640 by 360 I420 frame or stop the camera with an empty string. Voice mute and holds also suppress video.",
         "x-rtk-build-refusal": null,
         "x-rtk-json-capability": "cli.json.call.video_write/1",
         "x-rtk-outcome-families": [

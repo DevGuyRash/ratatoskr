@@ -422,7 +422,7 @@ pub const LABEL_REDUCING: &[Rule] = &[
     },
     Rule {
         id: "LR-17",
-        description: "calls with speaking activity visible to the forwarder",
+        description: "the call forwarder sees speaking activity and video stream sizes and times",
     },
     Rule {
         id: "LR-18",

@@ -214,7 +214,7 @@ pub fn requests() -> BTreeMap<String, Value> {
     );
     requests.insert(
         "call.video_write".into(),
-        json!({"announcement":example_message(),"pixels":vec![0;5184]}),
+        json!({"announcement":example_message(),"pixels":""}),
     );
     requests.insert(
         "call.speech_read".into(),

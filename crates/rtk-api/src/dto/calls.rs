@@ -1,5 +1,5 @@
 //! Local audio and media status of a call (PRD §6.14, §25 B4). No media key crosses this API.
-use super::CallView;
+use super::{CallView, base64_bytes};
 use crate::schema::Via;
 use rtk_types::{DeviceId, Generation, MessageRef, Outcome, ProposalId};
 use schemars::JsonSchema;
@@ -79,26 +79,29 @@ pub struct CallMediaView {
     pub recording_frames: u64,
 }
 
-/// One visible-mode picture, 96 by 54 RGB332 pixels in row-major order.
+/// One 640 by 360 I420 frame (345600 bytes as padded base64) from the camera chosen by the client after consent, or an empty string to stop.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CallVideoInput {
     #[schemars(with = "Via<MessageRef>")]
     pub announcement: MessageRef,
-    #[schemars(length(min = 5184, max = 5184))]
+    #[serde(with = "base64_bytes")]
+    #[schemars(schema_with = "base64_bytes::schema")]
     pub pixels: Vec<u8>,
 }
 
-/// One complete RGB332 picture at its first 48 kHz media timestamp.
+/// One 640 by 360 I420 frame (345600 bytes as padded base64) with a 90 kHz timestamp.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct CallVideoFrame {
     #[schemars(with = "Via<DeviceId>")]
     pub sender: DeviceId,
     pub timestamp: u64,
+    #[serde(with = "base64_bytes")]
+    #[schemars(schema_with = "base64_bytes::schema")]
     pub pixels: Vec<u8>,
 }
 
-/// Complete remote pictures since the last drain, bounded by the participant cap.
+/// At most two frames per read, keeping the latest picture per sender.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct CallVideoBatch {
     pub frames: Vec<CallVideoFrame>,
