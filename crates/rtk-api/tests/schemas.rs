@@ -337,6 +337,31 @@ fn openapi_is_valid_against_the_official_31_document_schema() {
 mod corpus;
 
 #[test]
+fn an_unsigned_key_binding_survives_forwarding_without_evidence() {
+    let fixture: KeyBindRequest =
+        serde_json::from_value(corpus::requests().remove("key.bind").unwrap()).unwrap();
+    let statement = fixture.statement.decode().unwrap().statement;
+    let asked = json!({"statement":{"principal":statement.principal, "body":statement.body}});
+    let spec = ops::KeyBind::spec();
+    let schema = jsonschema::validator_for(&spec.request_schema()).unwrap();
+    assert!(schema.is_valid(&asked));
+    let request = spec
+        .decode_request(&serde_json::to_vec(&asked).unwrap())
+        .unwrap();
+    let args = request.arguments_json().unwrap();
+    let forwarded: Value = serde_json::from_slice(&args).unwrap();
+    assert!(forwarded.get("evidence").is_none());
+    assert!(schema.is_valid(&forwarded));
+    assert_eq!(spec.decode_request(&args).unwrap(), request);
+    let mut invalid = asked;
+    invalid["evidence"] = json!("");
+    assert!(
+        spec.decode_request(&serde_json::to_vec(&invalid).unwrap())
+            .is_err()
+    );
+}
+
+#[test]
 fn independent_request_corpus_agrees_with_serde_http_and_mcp() {
     let fixtures = corpus::requests();
     let api = openapi();

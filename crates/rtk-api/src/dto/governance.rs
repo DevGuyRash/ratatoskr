@@ -1345,7 +1345,10 @@ pub struct KeyBindRequest {
     #[schemars(
         description = "Canonical RCE artifact: BindingEvidence: the controller's and the external key's attestation signatures. Verified by the executor. Leave it out only where the statement is not signed yet."
     )]
-    #[serde(default = "Rce::<rtk_identity::BindingEvidence>::absent")]
+    #[serde(
+        default = "Rce::<rtk_identity::BindingEvidence>::absent",
+        skip_serializing_if = "Rce::is_absent"
+    )]
     pub evidence: Rce<rtk_identity::BindingEvidence>,
 }
 

@@ -52,6 +52,9 @@ impl<T: Serialize + DeserializeOwned> Rce<T> {
     }
 }
 impl<T> Rce<T> {
+    pub(crate) fn is_absent(&self) -> bool {
+        self.bytes.is_empty()
+    }
     /// Stands for an artifact that a request left out. It decodes to nothing.
     pub(crate) fn absent() -> Self {
         Self {

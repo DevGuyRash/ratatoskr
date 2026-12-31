@@ -11837,7 +11837,6 @@
         "properties": {
           "evidence": {
             "$ref": "#/components/schemas/Rce",
-            "default": "",
             "description": "Canonical RCE artifact: BindingEvidence: the controller's and the external key's attestation signatures. Verified by the executor. Leave it out only where the statement is not signed yet."
           },
           "statement": {
