@@ -263,6 +263,10 @@ pub enum Step {
         /// What `sign-rotation` printed; once per signer that stays.
         #[arg(long = "rotation")]
         rotations: Vec<PathBuf>,
+        /// What `conformance` joined for this `rtkd` from proofs of `user_install`, so that ordinary
+        /// Linux installs that confine all their agents earn SC-2. Witnessing again keeps it.
+        #[arg(long)]
+        conformance: Option<PathBuf>,
         /// A CA certificate of the witnesses, in DER, where they use no public one.
         #[arg(long = "witness-ca")]
         witness_ca: Vec<PathBuf>,
@@ -496,6 +500,7 @@ pub fn run(step: Step) -> Result<()> {
             artifact,
             signatures,
             rotations,
+            conformance,
             witness_ca,
             witness_addresses,
             output,
@@ -510,6 +515,7 @@ pub fn run(step: Step) -> Result<()> {
                 network,
                 release,
                 read_all(&rotations)?,
+                conformance.map(|record| read(&record)).transpose()?,
                 &output,
             ))?)
         }

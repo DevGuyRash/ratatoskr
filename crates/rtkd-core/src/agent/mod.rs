@@ -421,7 +421,7 @@ impl AgentWorker {
 }
 
 /// Whether what confinement keeps away would come back in through the workspace (§17.5).
-fn overlaps(workspace: &Path, private: &Path) -> bool {
+pub(crate) fn overlaps(workspace: &Path, private: &Path) -> bool {
     let real = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_owned());
     let (workspace, private) = (real(workspace), real(private));
     private.starts_with(&workspace) || workspace.starts_with(&private)
@@ -434,6 +434,11 @@ async fn confinement<'a>(
     if !agents.any(|agent| agent.confined && agent.command.is_some()) {
         return Ok(());
     }
+    launcher_confines().await
+}
+
+/// Whether the launcher's whole construction works on this host: the layer that does not.
+pub(crate) async fn launcher_confines() -> std::result::Result<(), String> {
     #[cfg(target_os = "linux")]
     {
         let probed = tokio::task::spawn_blocking(|| {

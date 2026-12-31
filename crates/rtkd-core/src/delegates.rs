@@ -133,6 +133,11 @@ fn absolute(headers: &http::HeaderMap, path: &str) -> Result<http::Uri> {
 }
 
 impl Live {
+    /// Whether the launcher holds this delegate's program (§12.5, D1).
+    pub(crate) fn is_confined(&self) -> bool {
+        self.confined
+    }
+
     /// `context`, as what this delegate asks for is judged there: by the construction it runs in
     /// (§12.5, §17.5), whatever its parent's is.
     pub(crate) fn asking(&self, context: Arc<DispatchContext>) -> Arc<DispatchContext> {
@@ -140,7 +145,7 @@ impl Live {
         if self.confined {
             asked.classes.enforcement = rtk_types::EnforcementClass::X2;
             asked.classes.custodian = rtk_types::CustodianClass::Sc2;
-        } else if asked.confined().is_some() {
+        } else if crate::custody::Confined::of(&asked.classes).is_some() {
             asked.classes.enforcement = rtk_types::EnforcementClass::X0;
             asked.classes.custodian = rtk_types::CustodianClass::Sc3;
         }

@@ -202,9 +202,34 @@ async fn state_custodian(
     custodian: &CustodianPeer,
 ) -> bool {
     let stated = async {
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "freebsd",
+            windows
+        ))]
+        let confined = context.lifecycle.confinement.get();
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "freebsd",
+            windows
+        ))]
+        if let Some(peer) = confined
+            && context.agents.installation_of(endpoint).await.is_none()
+        {
+            return peer.certify(endpoint.endpoint()).await;
+        }
         let info = custodian.describe().await?;
         // What a remote one earns shows in its answer.
         let class = match custodian.published_class() {
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "freebsd",
+                windows
+            ))]
+            Some(_) if let Some(peer) = confined => peer.class().await,
             Some(class) => class,
             None if context.agents.installation_of(endpoint).await.is_none() => return Ok(()),
             None => context.current_classes().await.custodian,
@@ -237,9 +262,22 @@ use rtk_sdk::secret_driver::waits;
 /// When a carried gift was tried last, and whether its giver's word was there.
 type Tried = std::collections::BTreeMap<MessageRef, (tokio::time::Instant, bool)>;
 
+/// Whether what others sent waits for this custodian's class. An ordinary install that never stated
+/// one refuses instead, so that the sender learns it.
 async fn withheld(context: &DispatchContext, custodian: &CustodianPeer) -> bool {
-    !matches!(custodian, CustodianPeer::Local(_))
-        && context.current_classes().await.custodian == CustodianClass::Sc3
+    if matches!(custodian, CustodianPeer::Local(_)) {
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "freebsd",
+            windows
+        ))]
+        if let Some(peer) = context.lifecycle.confinement.get() {
+            return peer.awaits().await;
+        }
+        return false;
+    }
+    context.current_classes().await.custodian == CustodianClass::Sc3
 }
 
 /// Maintain order within a space without serializing independent partners.
@@ -616,7 +654,7 @@ async fn accept(
         secret_state::save_received(&context.state_dir, &received)?;
     }
     if !at_first_use(endpoint, custodian, gift.creator) {
-        match custodian.gate(GateCall::Accept { payload, facts }).await? {
+        match take_in(context, endpoint, custodian, payload, facts).await? {
             GateAnswer::Accepted(_) => {}
             GateAnswer::Refused(Outcome::DecryptFailed)
                 if custodian.describe().await?.identity.custodian_key != identity.custodian_key =>
@@ -642,6 +680,37 @@ async fn accept(
     received.facts.held_before = !at_first_use(endpoint, custodian, gift.creator);
     secret_state::save_received(&context.state_dir, &received)?;
     Ok(handle)
+}
+
+/// Hand a secret to `custodian`. One on an ordinary install takes S2 only in a cell that its keys are
+/// kept from, which this daemon has while every agent of the account is confined (§17.5).
+pub(crate) async fn take_in(
+    context: &DispatchContext,
+    endpoint: &EndpointRuntime,
+    custodian: &CustodianPeer,
+    payload: rtk_proto::SecretPayload,
+    facts: rtk_custodian::protocol::AcceptFacts,
+) -> Result<GateAnswer> {
+    let Some(confined) = context.confined().await else {
+        return custodian.gate(GateCall::Accept { payload, facts }).await;
+    };
+    let key =
+        rtk_crypto::SigningKey::generate(&mut rand_core::OsRng, rtk_crypto::KeyClass::Session);
+    let until = endpoint
+        .endpoint()
+        .now()
+        .saturating_add(rtk_types::DurationMs::from_mins(1));
+    let (cell, _) = custodian
+        .isolated_cell(confined, endpoint.principal(), key.verifying_key(), until)
+        .await?;
+    let taken = custodian.accept_in_cell(payload, facts, cell).await;
+    if let Err(error) = custodian.gate(GateCall::DestroyCell { cell }).await {
+        tracing::debug!(target: "rtk_service", %error, "the cell of a delivery ends by its time");
+    }
+    match taken {
+        Ok(handle) => Ok(GateAnswer::Accepted(handle)),
+        Err(error) => Ok(GateAnswer::Refused(error.outcome())),
+    }
 }
 
 /// Whether a secret of `creator`'s reaches this custodian only with its first use: one that runs as

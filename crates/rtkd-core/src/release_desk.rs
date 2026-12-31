@@ -612,6 +612,7 @@ pub async fn publish(
     network: WitnessNetwork,
     release: Option<(Vec<u8>, Vec<SignedRelease>)>,
     rotation: Vec<SignedRotation>,
+    conformance: Option<ConformanceRecord>,
     output: &Path,
 ) -> Result<Published> {
     let pool = crate::custody::pool()?;
@@ -619,6 +620,7 @@ pub async fn publish(
     let configuration: ReleaseConfiguration = read(configuration)?;
     let trust = configuration.trust.clone();
     let directory = line(state, &trust.origin)?;
+    let kept = directory.join(crate::release::CONFORMANCE);
     let now = clock.now();
     let (log, heads, checkpoint, index, current, history) = pool
         .submit({
@@ -684,7 +686,33 @@ pub async fn publish(
             crate::release::accept(&mut channel, &trust, &record, &current.bytes, now)?;
         }
 
+        // Witnessing the same release again keeps the record that came with it.
+        let conformance = match conformance {
+            Some(record) => {
+                record
+                    .check(
+                        rtk_custodian::CONFINEMENT,
+                        current.artifact.digest,
+                        &trust.signers,
+                    )
+                    .map_err(|_| {
+                        Error::denied(
+                            "the conformance record is not the signers' of this release on an ordinary Linux install",
+                        )
+                    })?;
+                write(
+                    &directory,
+                    crate::release::CONFORMANCE,
+                    &rtk_codec::to_vec(&record).map_err(domain)?,
+                )?;
+                Some(record)
+            }
+            None if kept.is_file() => Some(read::<ConformanceRecord>(&kept)?)
+                .filter(|record| record.conformance.sha256 == current.artifact.digest),
+            None => None,
+        };
         let package = rtk_codec::to_vec(&ReleasePackage {
+            conformance,
             update: record.update.clone(),
             rotations: record.rotations.clone(),
             trust_changes: record.trust_changes.clone(),

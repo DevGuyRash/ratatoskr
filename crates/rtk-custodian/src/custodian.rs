@@ -527,7 +527,7 @@ impl Custodian {
 
     /// The custody class and basis this custodian can honestly report now (§25 F2).
     pub fn custody(&self) -> Custody {
-        if self.conformance_withheld() {
+        if self.conformance_withheld() || self.inner.conformance.toward_confined_only() {
             return Custody {
                 class: rtk_types::CustodianClass::Sc3,
                 basis: rtk_secrets::custody::ClassBasis::Declared,
@@ -592,7 +592,8 @@ impl Custodian {
         {
             return true;
         }
-        self.inner.conformance.facts.claimed == rtk_types::CustodianClass::Sc3
+        (self.inner.conformance.facts.claimed == rtk_types::CustodianClass::Sc3
+            || self.inner.conformance.toward_confined_only())
             && !self.stands_apart()
     }
 

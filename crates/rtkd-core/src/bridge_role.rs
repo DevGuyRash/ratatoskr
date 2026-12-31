@@ -72,6 +72,10 @@ pub struct BridgeConfig {
     /// are read over a connection the bridge opens, and take no such section.
     #[serde(default)]
     pub inbound: Option<InboundConfig>,
+    /// On an ordinary Linux install: the state directory of the daemon that starts this account's
+    /// agents. The credential is used only while that daemon keeps all of them confined (§17.5).
+    #[serde(default)]
+    pub agents_of: Option<std::path::PathBuf>,
 }
 /// The bridge's own HTTPS endpoint for a platform's deliveries (PRD §17.3 I-1), and what
 /// authenticates them. Nothing here is secret.

@@ -468,11 +468,7 @@ pub(super) async fn relay(
     child.validate(sdk.now()).map_err(domain)?;
     // A creator's endpoint hands its own secret over here where no use did yet. For one the
     // custodian holds already this changes nothing.
-    match peer
-        .gate(GateCall::Accept {
-            payload,
-            facts: held.facts.clone(),
-        })
+    match crate::secret_reception::take_in(&context, &endpoint, peer, payload, held.facts.clone())
         .await?
     {
         GateAnswer::Accepted(_) => {}

@@ -120,7 +120,7 @@ mod value;
 pub mod verifier;
 
 pub use cells::{CellBackend, TCellStatus};
-pub use conformance::{ConformanceInput, ConformanceStatement};
+pub use conformance::{CONFINEMENT, ConformanceInput, ConformanceStatement};
 pub use custodian::{Custodian, CustodianConfig};
 pub use envelope::{LeakGrant, PolicyBundle};
 pub use error::{Error, Result};

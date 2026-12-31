@@ -2860,6 +2860,8 @@ async fn run(
     };
     let stopping = tokio::sync::Notify::new();
     let serve = async {
+        #[cfg(target_os = "linux")]
+        let mut confinement = None;
         let (custodian_peer, mut peers) = match &remote {
             #[cfg(any(
                 target_os = "linux",
@@ -2880,6 +2882,21 @@ async fn run(
             None => {
                 let custodian = supervised(ProcessRole::Custodian)?;
                 let peer = rtkd_core::custody::CustodianPeer::Local(custodian.clone());
+                #[cfg(target_os = "linux")]
+                {
+                    #[cfg(feature = "notify")]
+                    let beside = bridge
+                        .as_ref()
+                        .and_then(|role| role.config.agents_of.clone());
+                    #[cfg(not(feature = "notify"))]
+                    let beside = None;
+                    confinement = Some(Arc::new(rtkd_core::custody::ConfinedPeer::open(
+                        custodian.clone(),
+                        state_dir.clone(),
+                        bridge.is_some(),
+                        beside,
+                    )?));
+                }
                 (peer, vec![(ProcessRole::Custodian, custodian)])
             }
             #[cfg(feature = "remote-custodian")]
@@ -2966,6 +2983,13 @@ async fn run(
                 endpoint.with_custodian(rtkd_core::custody::Separated::Remote(remote.clone()))
             }
             _ => endpoint,
+        };
+        #[cfg(target_os = "linux")]
+        let endpoint = match &confinement {
+            Some(peer) => {
+                endpoint.with_custodian(rtkd_core::custody::Separated::Confined(peer.clone()))
+            }
+            None => endpoint,
         };
         endpoint
             .endpoint()
@@ -3071,6 +3095,15 @@ async fn run(
             caller: None,
             lifecycle,
         });
+        #[cfg(target_os = "linux")]
+        if let Some(peer) = confinement {
+            peer.watch(
+                endpoint.clone(),
+                context.agents.clone(),
+                context.config.clone(),
+            );
+            let _ = context.lifecycle.confinement.set(peer);
+        }
         context.agents.attach().await;
         context.resume_endpoints().await;
         context.resume_calls().await;

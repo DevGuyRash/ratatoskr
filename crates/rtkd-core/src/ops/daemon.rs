@@ -10,6 +10,14 @@ pub struct Lifecycle {
     veiled_available: Arc<AtomicBool>,
     custody_failure: Arc<std::sync::Mutex<Option<String>>>,
     pub shutdown: tokio_util::sync::CancellationToken,
+    /// What an ordinary install's custodian earns for the daemon's own work (§17.5).
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        windows
+    ))]
+    pub confinement: Arc<std::sync::OnceLock<Arc<crate::custody::ConfinedPeer>>>,
     pub(super) reminders: Arc<tokio::sync::Notify>,
     /// What each local agent's adapter is doing.
     pub(crate) adapters: Arc<crate::agent::Adapters>,
@@ -25,6 +33,13 @@ impl Default for Lifecycle {
             veiled_available: Default::default(),
             custody_failure: Default::default(),
             shutdown: Default::default(),
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "freebsd",
+                windows
+            ))]
+            confinement: Default::default(),
             reminders: Default::default(),
             adapters: Default::default(),
             introductions: Default::default(),

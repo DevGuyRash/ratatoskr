@@ -23,6 +23,13 @@ use serde::{Deserialize, Serialize};
     windows
 ))]
 mod administration;
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    windows
+))]
+mod confined;
 #[cfg(all(any(unix, windows), any(feature = "notify", feature = "egress-proxy")))]
 pub(crate) mod control;
 #[cfg(any(
@@ -39,6 +46,13 @@ mod service;
     windows
 ))]
 pub(crate) use administration::{pin_recovery, restore_installed};
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    windows
+))]
+pub use confined::ConfinedPeer;
 #[cfg(any(
     target_os = "linux",
     target_os = "macos",
@@ -1613,8 +1627,9 @@ pub async fn connect_entry(state: &Path) -> Result<rtk_ipc::AuthenticatedStream>
     Ok(rtk_ipc::connect_local(socket, &token).await?)
 }
 
-/// The launcher confined whom a cell acts for: it reaches neither this custodian nor the daemon,
-/// although both run as the same user (§17.5 "Linux, user install").
+/// Whoever a cell acts for is kept from this custodian and the daemon, although both run as the same
+/// user (§17.5 "Linux, user install"): an agent that the launcher confined, or the daemon itself while
+/// every agent of the account is ([`ConfinedPeer`]).
 #[derive(Clone, Copy, Debug)]
 pub struct Confined(());
 impl From<&crate::sandbox::SandboxEvidence> for Confined {
@@ -1650,6 +1665,13 @@ pub enum Separated {
         windows
     ))]
     Service(Arc<ServicePeer>),
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        windows
+    ))]
+    Confined(Arc<ConfinedPeer>),
     #[cfg(feature = "remote-custodian")]
     Remote(Arc<RemoteCustodian>),
 }
@@ -1670,6 +1692,13 @@ impl Separated {
                 windows
             ))]
             Self::Service(peer) => peer.carries(info.identity.custodian_key),
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "freebsd",
+                windows
+            ))]
+            Self::Confined(peer) => peer.carries(info.identity.custodian_key),
             #[cfg(feature = "remote-custodian")]
             Self::Remote(peer) => peer
                 .established()
@@ -1685,6 +1714,13 @@ impl Separated {
                 windows
             ))]
             Self::Service(peer) => peer.certify(endpoint).await,
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "freebsd",
+                windows
+            ))]
+            Self::Confined(peer) => peer.certify(endpoint).await,
             #[cfg(feature = "remote-custodian")]
             Self::Remote(remote) => remote.certify(endpoint).await,
         }
@@ -1699,6 +1735,13 @@ impl Separated {
                 windows
             ))]
             Self::Service(peer) => peer.publication(published),
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "freebsd",
+                windows
+            ))]
+            Self::Confined(peer) => peer.publication(published),
             #[cfg(feature = "remote-custodian")]
             Self::Remote(remote) => remote.publication(published),
         }
@@ -2705,7 +2748,23 @@ pub async fn run(mut context: RoleContext) -> Result<()> {
         &state,
         None,
         None,
-        |build| user_install(stated_at(&state, build), build),
+        |build| {
+            #[cfg(target_os = "linux")]
+            match confined::record(&state, build) {
+                Ok(record) => {
+                    return recorded(
+                        Ok(record),
+                        CustodianClass::Sc2,
+                        rtk_custodian::CONFINEMENT,
+                        build,
+                    );
+                }
+                Err(error) => {
+                    tracing::info!(target: "rtk_service", %error, "this custodian states SC-3");
+                }
+            }
+            user_install(stated_at(&state, build), build)
+        },
         context.cancellation.clone(),
     )
     .await?;

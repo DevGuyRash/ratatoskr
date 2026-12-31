@@ -69,6 +69,7 @@ pub fn package(
         checkpoint = checkpoint.with_signature(sig).unwrap();
     }
     ReleasePackage {
+        conformance: None,
         update: ReleaseUpdate {
             signatures: vec![
                 sign_release(&key(7, KeyClass::ReleaseSigner), ORIGIN, 0, &artifact).unwrap(),

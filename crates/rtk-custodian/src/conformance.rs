@@ -17,6 +17,10 @@ use serde::{Deserialize, Serialize};
 /// The conformance statement template version this build fills in.
 pub const TEMPLATE_VERSION: u32 = 1;
 
+/// §17.5 "Linux, user install": the custodian runs as its agents' own user, outside the namespaces
+/// in which the launcher holds each of them.
+pub const CONFINEMENT: &str = "linux-userns-landlock-seccomp";
+
 /// What the build and platform classifier supply.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConformanceInput {
@@ -29,6 +33,14 @@ pub struct ConformanceInput {
     pub build_digest: [u8; 32],
     /// The declared constructions, each named as its §17.5 row.
     pub constructions: Vec<String>,
+}
+
+impl ConformanceInput {
+    /// Whether the class is stated toward confined agents only (§17.5 "Linux, user install"). It then
+    /// holds in their isolated cells, and nowhere else in this custodian.
+    pub(crate) fn toward_confined_only(&self) -> bool {
+        self.constructions == [CONFINEMENT]
+    }
 }
 
 /// The signed conformance statement.

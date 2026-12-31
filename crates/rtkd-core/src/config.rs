@@ -983,6 +983,15 @@ impl ConfigStore {
     pub fn active(&self) -> Result<DaemonConfig> {
         DaemonConfig::from_toml(&self.active)
     }
+    /// The configuration as last written, which the next start runs with.
+    pub(crate) fn written(&self) -> Result<DaemonConfig> {
+        Ok(self
+            .current
+            .lock()
+            .map_err(|_| Error::refused(rtk_types::Outcome::Failed, "configuration lock"))?
+            .config
+            .clone())
+    }
     /// The webhook settings as last written. A new listener starts with the next daemon.
     #[cfg(all(any(unix, windows), feature = "notify"))]
     pub(crate) fn webhooks(&self) -> Result<WebhookConfig> {
