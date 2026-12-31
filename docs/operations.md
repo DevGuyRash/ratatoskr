@@ -283,7 +283,7 @@ When an organization-managed agent answers an E3 or high-authority question with
 
 Read `identity_alerts` in `rtk daemon status` or run `rtk device alerts`. Check unexpected devices, keys and changes with your other devices over a separate channel. Use `rtk device accept-alerts` only for changes you recognize. If the key log gave people different histories, compare the roots and alert the members and the organization outside this server.
 
-In the same status, a `statement-objection` entry in `expiring` gives the deadline for stopping a signed decision, such as a controller change, a role binding or a reveal. If you did not authorize it, follow the entry’s `rtk controller object` command on an active device of that principal in time for the server to record the objection before the deadline.
+In the same status, a `statement-objection` entry in `expiring` gives the deadline for stopping a signed decision, such as a controller change, a role binding or a reveal. If you did not authorize it, follow the entry’s `rtk controller object` command on an active device of that principal in time for the server to record the objection before the deadline. If the window has lapsed while the decision still appears pending, reconnect and check `rtk security controller`. This device has yet to learn whether the server recorded an objection in time.
 
 After a one-key controller change, reconnect each device to read the identity journal through the deadline. A device that has received only a broadcast cannot conclude that nobody objected. An objection sequenced before the deadline counts even if the notice reaches that device later. The `H-RACE-9` rehearsal checks the deadline and both sides of it.
 

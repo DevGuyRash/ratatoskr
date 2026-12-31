@@ -236,15 +236,27 @@ pub(crate) async fn waiting(runtime: &EndpointRuntime) -> Vec<rtk_api::dto::Expi
                 Body::Reveal { .. } | Body::RevealAllow { .. } => "showing a secret in plain",
                 _ => "a decision of this identity's controllers",
             };
+            let lapsed = runtime.endpoint().now() >= change.window_ends;
+            let proposal = rtk_sdk::proposal_id(&change.digest);
+            let remedy = if lapsed {
+                rtk_env::note!(
+                    Debug,
+                    rtk_env::log::Step::Journal,
+                    "objection deadline reached without a complete journal read, decision still unknown"
+                );
+                format!("whether {what} ({proposal}) took effect is unknown. Reconnect and check `rtk security controller`")
+            } else {
+                format!(
+                    "{what} is pending. If you did not decide that, object from an active device before {} with `rtk controller object --args '{{\"proposal\": \"{proposal}\"}}'`",
+                    change.window_ends.rfc3339()
+                )
+            };
             Some(rtk_api::dto::Expiring {
                 principal: change.principal,
                 what: rtk_api::dto::ExpiringThing::StatementObjection,
                 expires: change.window_ends,
-                lapsed: false,
-                remedy: format!(
-                    "{what} takes effect then. If you did not decide that, stop it from any device of yours: `rtk controller object --args '{{\"proposal\": \"{}\"}}'`",
-                    rtk_sdk::proposal_id(&change.digest)
-                ),
+                lapsed,
+                remedy,
             })
         })
         .collect()

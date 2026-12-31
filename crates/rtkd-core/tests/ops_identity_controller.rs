@@ -225,6 +225,8 @@ async fn a_linked_device_vetoes_a_broadcast_controller_change() {
         .collect();
     assert_eq!(told.len(), 1);
     assert_eq!(told[0].principal, principal);
+    assert!(!told[0].lapsed);
+    assert!(told[0].remedy.contains("controller object"));
     assert!(
         told[0].remedy.contains(&pending.to_string()),
         "{}",
@@ -828,6 +830,15 @@ async fn an_unvetoed_change_matures_after_its_window_and_is_published_through_kt
     // The default 72-hour window passes with no veto, measured from the sequencer's time.
     daemon.clock.advance(DurationMs::from_hours(72));
     daemon.clock.advance(DurationMs::from_mins(1));
+    // The clock alone cannot tell us whether another device objected.
+    let waiting = rtkd_core::renewal::overdue(&daemon.runtime).await;
+    let notice = waiting
+        .iter()
+        .find(|item| item.what == rtk_api::dto::ExpiringThing::StatementObjection)
+        .unwrap();
+    assert!(notice.lapsed);
+    assert!(notice.remedy.contains("unknown"));
+    assert!(!notice.remedy.contains("controller object"));
     let published = tokio::time::timeout(WAIT, async {
         loop {
             match rtkd_core::identity::maintain_with(
