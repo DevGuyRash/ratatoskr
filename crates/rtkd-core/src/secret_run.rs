@@ -1043,6 +1043,12 @@ pub(crate) mod implementation {
                 endpoint.principal(),
                 key.verifying_key(),
                 expires,
+                clauses
+                    .iter()
+                    .filter(|clause| clause.charged)
+                    .map(|clause| clause.response_alphabet.factor().next_power_of_two().ilog2())
+                    .max()
+                    .unwrap_or(0),
             )
             .await?;
         let run_id = random_id();

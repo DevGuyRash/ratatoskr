@@ -18,6 +18,7 @@ fn protocol() -> IssuanceProtocol {
         revocable_with_evidence: true,
         scope_confined: true,
         authority_lifetime: Some(defaults::GATE_MINTED_AUTHORITY_LIFETIME),
+        longest_lifetime: None,
     }
 }
 fn confinement() -> AuthorityConfinement {
@@ -66,20 +67,33 @@ fn admitted(n: u8) -> AdmittedUse {
         .unwrap()
 }
 fn start(book: &mut IssuanceBook, n: u8) {
+    start_with(book, n, |_| ());
+}
+fn start_with(
+    book: &mut IssuanceBook,
+    n: u8,
+    change: impl FnOnce(&mut IssuanceProtocol),
+) -> IssuanceId {
+    let instance = IssuanceId([n; 16]);
+    let mut protocol = protocol();
+    change(&mut protocol);
+    let mut confinement = confinement();
+    confinement.human_ceremony = protocol.orphan_possible();
     book.start(
         Intent {
-            instance: IssuanceId([n; 16]),
+            instance,
             issuer: "issuer".into(),
             idempotency_key: Some(format!("instance-{n}")),
             lineage: LineageId::from_bytes([1; 16]),
         },
-        protocol(),
+        protocol,
         &admitted(n),
-        &confinement(),
+        &confinement,
         policy().digest().unwrap(),
         now(),
     )
     .unwrap();
+    instance
 }
 fn handle(n: u8) -> EmittedHandle {
     EmittedHandle {
@@ -144,6 +158,46 @@ fn issuance_intent_unknown_outcome_and_quarantine_merge() {
     assert!(!b.closure_open(id, now()).unwrap());
     assert!(!b.closure_open(second, now()).unwrap());
     assert!(b.targets_closure(AuthorityHandleId([2; 32])));
+}
+/// Closure semantics 2: an exchange whose answer was lost, or that a crash interrupted, keeps its
+/// lineage "authority possibly live" until the issuer's own bound has passed, and an issuer that
+/// said no leaves nothing behind.
+#[test]
+fn an_orphan_ends_at_the_issuers_bound_and_a_rejection_leaves_none() {
+    let digest = policy().digest().unwrap();
+    let day = DurationMs::from_mins(24 * 60);
+    let later = now().saturating_add(day);
+    for lost in [false, true] {
+        for bound in [None, Some(day)] {
+            let mut b = IssuanceBook::default();
+            let id = start_with(&mut b, 1, |protocol| {
+                protocol.enumerable = false;
+                protocol.idempotency = false;
+                protocol.longest_lifetime = bound;
+            });
+            let lineage = b.intent(id).unwrap().lineage;
+            assert_eq!(b.orphan(lineage, now()), None);
+            b.step(id, "mint", PolicyStep::Fresh, digest).unwrap();
+            if lost {
+                b.unknown_outcome(id).unwrap();
+            }
+            assert_eq!(
+                b.orphan(lineage, now()),
+                Some(bound.map(|bound| now().saturating_add(bound)))
+            );
+            assert!(b.authority_possibly_live(lineage, now()));
+            assert_eq!(b.authority_possibly_live(lineage, later), bound.is_none());
+            assert_eq!(b.orphan(lineage, later).is_some(), bound.is_none());
+        }
+    }
+    let mut b = IssuanceBook::default();
+    start(&mut b, 1);
+    let id = IssuanceId([1; 16]);
+    let lineage = b.intent(id).unwrap().lineage;
+    assert!(b.rejected(id).is_err(), "nothing was asked yet");
+    b.step(id, "mint", PolicyStep::Fresh, digest).unwrap();
+    assert_eq!(b.rejected(id).unwrap(), Phase::Rejected);
+    assert!(!b.authority_possibly_live(lineage, now()));
 }
 #[test]
 fn authority_confinement_lifetime_abort_and_monitor_refusals() {

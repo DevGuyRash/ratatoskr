@@ -423,6 +423,13 @@ impl Custodian {
                     ));
                 }
             }
+            labels.extend(authority_ceiling(record, state.issuer_scopes.get(&record.version)));
+            if let Some(until) = state.issuance.book.orphan(record.lineage, self.now()) {
+                labels.push(match until {
+                    Some(until) => format!("orphan possible: an exchange ended without a known answer; what it may have issued is dead by {}", until.rfc3339()),
+                    None => "orphan possible: an exchange ended without a known answer".to_owned(),
+                });
+            }
             labels.extend(crate::adapter::slack_sockets::labels(&record.bundle.policy.uses));
             labels.push(crate::ingest::creation_label(record.origin, record.importer));
             if let OperatorGuarantee::Unavailable(_) = operator {
@@ -644,4 +651,42 @@ fn clear_staging(
             .retain(|_, row| row.policy.handle != handle || row.policy.generation > through);
     }
     staged
+}
+
+/// What a misclassified operation could at most do with this credential (PRD §7.11 "Authority
+/// ceiling"): the scope its issuer enforces, or the whole account where the issuer confirmed none
+/// narrower. Keys that open no account have none.
+fn authority_ceiling(
+    record: &HandleRecord,
+    issued: Option<&crate::state::IssuerScope>,
+) -> Option<String> {
+    use rtk_types::SecretKind;
+    let exchanges = record.bundle.policy.uses.iter().any(|clause| {
+        matches!(&clause.form, UseForm::Bound { adapter, .. } if adapter == "assertion-exchange")
+    });
+    if !exchanges
+        && !matches!(
+            record.bundle.policy.evidence.kind,
+            SecretKind::Token | SecretKind::Password | SecretKind::Login | SecretKind::SshKey
+        )
+    {
+        return None;
+    }
+    let mut label = match issued.filter(|scope| !scope.scopes.is_empty()) {
+        Some(scope) => format!(
+            "authority ceiling: {} at {}",
+            scope
+                .scopes
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join(" "),
+            scope.issuer
+        ),
+        None => "authority ceiling: account-wide".to_owned(),
+    };
+    if exchanges {
+        label.push_str("; its exchanges cannot be listed or looked up at the issuer: orphan possible");
+    }
+    Some(label)
 }

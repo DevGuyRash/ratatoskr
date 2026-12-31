@@ -110,6 +110,8 @@ struct Cell {
 pub(crate) struct BoundUses {
     /// A cell is registered for one principal, whose uses alone it performs.
     cells: tokio::sync::Mutex<BTreeMap<rtk_types::PrincipalId, Cell>>,
+    /// The cells of single uses whose answers nobody certified (CI-2).
+    apart: tokio::sync::Mutex<Vec<Cell>>,
     /// The generations the custodian was handed in this process; it keeps them across restarts.
     held: tokio::sync::Mutex<BTreeSet<(SecretHandleId, rtk_types::Generation)>>,
 }
@@ -156,19 +158,42 @@ impl BoundUses {
     /// The endpoint's execution cell, registered with the custodian and renewed before it
     /// lapses. An unconfined endpoint is not an isolated cell: the custodian rates its
     /// custody accordingly (PRD §17.5).
+    ///
+    /// An answer nobody certified gets a cell of its own: kept in the shared one, it would price
+    /// every byte a later use supplies (CI-1′, CI-2).
     async fn cell(
         &self,
         context: &DispatchContext,
         gate: &impl UseGate,
         now: Timestamp,
+        uncertified: bool,
     ) -> Result<(SigningKey, Vec<u8>)> {
         let principal = context.endpoint()?.principal();
+        if uncertified {
+            let cell = Self::register(gate, principal, now).await?;
+            let used = (cell.key.clone(), cell.attestation.clone());
+            let mut apart = self.apart.lock().await;
+            apart.retain(|cell| now < cell.valid_until);
+            apart.push(cell);
+            return Ok(used);
+        }
         let mut cells = self.cells.lock().await;
         if let Some(cell) = cells.get(&principal)
             && now.saturating_add(DurationMs::from_mins(1)) < cell.valid_until
         {
             return Ok((cell.key.clone(), cell.attestation.clone()));
         }
+        let cell = Self::register(gate, principal, now).await?;
+        let used = (cell.key.clone(), cell.attestation.clone());
+        cells.insert(principal, cell);
+        Ok(used)
+    }
+
+    async fn register(
+        gate: &impl UseGate,
+        principal: rtk_types::PrincipalId,
+        now: Timestamp,
+    ) -> Result<Cell> {
         let key = SigningKey::generate(&mut OsRng, KeyClass::Session);
         let valid_until = now.saturating_add(CELL_LIFETIME);
         let answer = gate
@@ -187,16 +212,12 @@ impl BoundUses {
                 _ => Error::malformed("execution cell reply"),
             });
         };
-        cells.insert(
-            principal,
-            Cell {
-                id: cell,
-                key: key.clone(),
-                attestation: attestation.clone(),
-                valid_until,
-            },
-        );
-        Ok((key, attestation))
+        Ok(Cell {
+            id: cell,
+            key,
+            attestation,
+            valid_until,
+        })
     }
 
     /// A direct use owns these cells until its last possible release. Their
@@ -204,7 +225,8 @@ impl BoundUses {
     #[cfg_attr(not(feature = "notify"), expect(dead_code))]
     pub(crate) async fn finish(&self, gate: &impl UseGate) {
         let cells = std::mem::take(&mut *self.cells.lock().await);
-        for cell in cells.into_values() {
+        let apart = std::mem::take(&mut *self.apart.lock().await);
+        for cell in cells.into_values().chain(apart) {
             if !matches!(
                 gate.ask(GateCall::DestroyCell { cell: cell.id }).await,
                 Ok(GateAnswer::Done)
@@ -310,7 +332,14 @@ impl BoundUses {
             .await
             .map_err(|error| Error::refused(error.outcome(), "credential gate facts"))?;
         let now = endpoint.now();
-        let (key, attestation) = self.cell(context, gate, now).await?;
+        let (key, attestation) = self
+            .cell(
+                context,
+                gate,
+                now,
+                clause.class == rtk_secrets::policy::UseClass::Mediated(rtk_types::MraClass::Mra3),
+            )
+            .await?;
         let mut nonce = [0; 32];
         rand_core::RngCore::fill_bytes(&mut OsRng, &mut nonce);
         let (space, request_id) = space.unwrap_or_else(|| {

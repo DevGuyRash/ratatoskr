@@ -711,6 +711,8 @@ enum Command {
         principal: PrincipalId,
         key: rtk_crypto::VerifyingKey,
         valid_until: rtk_types::Timestamp,
+        /// The bits its largest charged answer needs (CI-1′).
+        need_bits: u32,
     },
     AcceptInCell {
         payload: rtk_proto::SecretPayload,
@@ -1191,6 +1193,7 @@ impl CustodianPeer {
         principal: PrincipalId,
         key: rtk_crypto::VerifyingKey,
         valid_until: rtk_types::Timestamp,
+        need_bits: u32,
     ) -> Result<(rtk_secrets::CellId, Vec<u8>)> {
         match decode(
             &self
@@ -1198,6 +1201,7 @@ impl CustodianPeer {
                     principal,
                     key,
                     valid_until,
+                    need_bits,
                 })?)
                 .await?,
         )? {
@@ -2383,9 +2387,10 @@ impl Calls {
                 principal,
                 key,
                 valid_until,
+                need_bits,
             }) => Answer::Gate(Box::new(
                 self.custodian
-                    .register_isolated_execution(principal, key, valid_until, 0)
+                    .register_isolated_execution(principal, key, valid_until, need_bits)
                     .await
                     .map_or_else(
                         |error| GateAnswer::Refused(error.outcome()),

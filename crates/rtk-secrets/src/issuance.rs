@@ -22,6 +22,10 @@ pub struct IssuanceProtocol {
     pub revocable_with_evidence: bool,
     pub scope_confined: bool,
     pub authority_lifetime: Option<DurationMs>,
+    /// The longest any authority of this issuer lives, whatever was asked of it. An outcome that
+    /// nobody can reconcile is evidenced dead once it has passed.
+    #[serde(default)]
+    pub longest_lifetime: Option<DurationMs>,
 }
 impl IssuanceProtocol {
     pub fn validate(&self, ceremony: bool) -> Result<()> {
@@ -151,6 +155,21 @@ struct Instance {
     closure: IssuanceId,
     policy_digest: [u8; 32],
 }
+impl Instance {
+    /// When authority of a step without a known answer, a crashed one included, is dead at the
+    /// issuer. `None` while no such step is open; `Some(None)` where the issuer names no bound.
+    fn orphaned_until(&self) -> Option<Option<Timestamp>> {
+        (!self.terminal && self.in_flight.is_some() && self.protocol.orphan_possible()).then(|| {
+            self.protocol
+                .longest_lifetime
+                .map(|longest| self.started.saturating_add(longest))
+        })
+    }
+    fn open(&self, now: Timestamp) -> bool {
+        !self.terminal
+            && !matches!(self.orphaned_until(), Some(Some(dead)) if now >= dead)
+    }
+}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct EmittedHandle {
     pub id: AuthorityHandleId,
@@ -279,6 +298,18 @@ impl IssuanceBook {
         }
         i.unknown = true;
         Ok(())
+    }
+    /// The issuer answered that it issued nothing: the record ends with no authority in it.
+    pub fn rejected(&mut self, id: IssuanceId) -> Result<Phase> {
+        let i = self
+            .instances
+            .get_mut(&id)
+            .ok_or_else(|| Error::denied("unknown issuance"))?;
+        if i.in_flight.take().is_none() || i.unknown {
+            return Err(Error::denied("no answered issuance step"));
+        }
+        i.terminal = true;
+        Ok(Phase::Rejected)
     }
     pub fn reconcile(&mut self, id: IssuanceId, result: Reconciled) -> Result<IssuanceAction> {
         let i = self
@@ -518,7 +549,7 @@ impl IssuanceBook {
             .ok_or_else(|| Error::denied("missing closure"))?;
         Ok(c.records
             .iter()
-            .any(|id| self.instances.get(id).is_none_or(|i| !i.terminal))
+            .any(|id| self.instances.get(id).is_none_or(|i| i.open(now)))
             || c.handles.values().any(|h| {
                 (h.authority || h.declared_type.is_none())
                     && !h.confirmed_revoked
@@ -608,6 +639,15 @@ impl IssuanceBook {
     }
     pub fn targets_closure(&self, handle: AuthorityHandleId) -> bool {
         self.owners.contains_key(&handle)
+    }
+    /// Whether an exchange for this lineage may have left authority that nobody holds, and until
+    /// when at the latest, where the issuer's bound says.
+    pub fn orphan(&self, lineage: LineageId, now: Timestamp) -> Option<Option<Timestamp>> {
+        self.instances
+            .values()
+            .filter(|i| i.intent.lineage == lineage && i.open(now))
+            .filter_map(Instance::orphaned_until)
+            .max_by_key(|until| until.map_or(u64::MAX, Timestamp::as_millis))
     }
     pub fn orphan_possible(&self, id: IssuanceId) -> Result<bool> {
         self.instances

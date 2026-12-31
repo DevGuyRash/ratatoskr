@@ -6492,6 +6492,22 @@ async fn cloud_assertions_are_provider_bound_and_access_tokens_become_sealed_han
         };
         if profile == "gcp" {
             assert!(possibly_live(c.clone()).await);
+            let ceiling = |handle| {
+                let c = c.clone();
+                async move {
+                    let handle = c.explain(handle).await.unwrap().handle;
+                    let mut found = handle
+                        .labels()
+                        .iter()
+                        .filter(|label| label.starts_with("authority ceiling: "));
+                    let label = found.next().unwrap().clone();
+                    assert_eq!(found.next(), None);
+                    label
+                }
+            };
+            assert!(ceiling(p.handle).await.contains("account-wide"));
+            assert!(ceiling(p.handle).await.contains("orphan possible"));
+            assert!(ceiling(child.handle).await.ends_with(&issuer.origin));
             env.clock.advance(rtk_types::DurationMs::from_secs(3600));
             assert!(!possibly_live(c.clone()).await, "expired at the issuer");
         }

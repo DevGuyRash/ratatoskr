@@ -19,6 +19,18 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use zeroize::Zeroizing;
 
+/// The longest an access token of either provider lives: twelve hours where a Google Cloud policy
+/// extends it, 28 with Microsoft's continuous access evaluation
+/// (`docs/notes/cloud-token-issuers.md`).
+const LONGEST_TOKEN: DurationMs = DurationMs::from_mins(28 * 60);
+
+/// What the token endpoint answered.
+enum Issued {
+    Token(Zeroizing<Vec<u8>>, Timestamp),
+    /// It refused the assertion and issued nothing (RFC 6749 §5.2).
+    Rejected,
+}
+
 /// The creating principal signs the child's complete policy before exchange. No value or
 /// private signing bytes are part of this document. It is bound by content_sha256.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -231,6 +243,7 @@ impl Custodian {
             revocable_with_evidence: false,
             scope_confined: true,
             authority_lifetime: Some(lifetime),
+            longest_lifetime: Some(LONGEST_TOKEN),
         };
         // The creator-signed, named account and scope are authority inputs. A non-enumerable
         // issuer additionally requires a real controller ceremony, supplied by the gate.
@@ -270,7 +283,12 @@ impl Custodian {
         rtk_env::failpoint!("custodian.issuance.after_intent")?;
         let issued = self.assertion_token(plan, value, lifetime).await;
         let (token, expires) = match issued {
-            Ok(result) => result,
+            Ok(Issued::Token(token, expires)) => (token, expires),
+            Ok(Issued::Rejected) => {
+                return self
+                    .transact(|txn, _| txn.issuance_mut().book.rejected(id).map_err(Error::from))
+                    .await;
+            }
             Err(error) => {
                 self.transact(|txn, _| {
                     txn.issuance_mut()
@@ -333,14 +351,22 @@ impl Custodian {
                     crate::state::IssuerScope::new(destination.origin(), &plan.scope, None),
                 );
                 let state = txn.issuance_mut();
+                // A signing key that itself came out of an exchange joins the new token's closure.
+                let parent = crate::custodian::issued_authority(&record.bundle.policy.handle)?;
+                let consumed: Vec<_> = state
+                    .book
+                    .targets_closure(parent)
+                    .then_some(parent)
+                    .into_iter()
+                    .collect();
                 if aborted {
                     state
                         .book
                         .step(id, "exchange", PolicyStep::RevokedOrNarrowed, digest)?;
-                    state.book.seal_during_abort(id, emitted, &[], self.now())?;
+                    state.book.seal_during_abort(id, emitted, &consumed, self.now())?;
                     state.book.abort_completed(id, true)?;
                 } else {
-                    state.book.complete(id, emitted, &[], self.now())?;
+                    state.book.complete(id, emitted, &consumed, self.now())?;
                 }
                 state.pending.insert(
                     handle,
@@ -369,7 +395,7 @@ impl Custodian {
         plan: &AssertionPlan,
         value: &SecretValue,
         lifetime: DurationMs,
-    ) -> Result<(Zeroizing<Vec<u8>>, Timestamp)> {
+    ) -> Result<Issued> {
         let owned = SecretValue::new(Zeroizing::new(value.expose().to_vec()));
         let signed_plan = plan.clone();
         let nonce = self.random();
@@ -397,6 +423,12 @@ impl Custodian {
             .await
             .map_err(|_| Error::unknown("assertion exchange outcome"))?;
         rtk_env::failpoint!("custodian.issuance.after_call")?;
+        if matches!(
+            response.status,
+            http::StatusCode::BAD_REQUEST | http::StatusCode::UNAUTHORIZED
+        ) {
+            return Ok(Issued::Rejected);
+        }
         if !response.status.is_success() {
             return Err(fixed_error());
         }
@@ -419,6 +451,9 @@ impl Custodian {
             return Err(fixed_error());
         }
         let expires = plan.at.saturating_add(DurationMs::from_secs(expires_in));
-        Ok((Zeroizing::new(token.value.as_bytes().to_vec()), expires))
+        Ok(Issued::Token(
+            Zeroizing::new(token.value.as_bytes().to_vec()),
+            expires,
+        ))
     }
 }

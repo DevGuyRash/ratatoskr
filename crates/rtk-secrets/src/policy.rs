@@ -2,6 +2,7 @@
 //! `rtk-policy`; the audience commits to the canonical policy, including acknowledgments.
 use crate::budget::{BudgetPolicy, Rate};
 use crate::custody::CapabilityEvidence;
+use crate::ledger::Charge;
 use crate::{CustodianId, Error, Result, VersionId};
 use rtk_crypto::{KeyClass, Rng, StatementClass, VerifyingKey};
 use rtk_policy::{
