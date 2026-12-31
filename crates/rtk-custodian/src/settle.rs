@@ -14,6 +14,26 @@ use zeroize::Zeroizing;
 
 /// The use name an `exchange` is bound under.
 pub(crate) const EXCHANGE: &str = "exchange";
+/// The use that has a cloud provider issue a token (`adapter/cloud.rs`).
+const ISSUE: &str = "bound:assertion-exchange:exchange";
+
+/// What a completed [`ISSUE`] says where no sealed answer waits. The use shows only a phase.
+fn issued(output: &[u8]) -> AttemptReport {
+    let phase = crate::adapter::built("assertion-exchange")
+        .and_then(|manifest| manifest.operation("exchange").ok())
+        .and_then(|operation| operation.decode_charged(output).ok())
+        .and_then(|answer| match answer.get("phase") {
+            Some(crate::adapter::ProjectedValue::Text(phase)) => Some(phase.clone()),
+            _ => None,
+        });
+    match phase.as_deref() {
+        // The issuer issued nothing, or what it issued is sealed for nobody until it is dead.
+        Some("rejected" | "issuance-aborted") => AttemptReport::Refused(Outcome::PolicyDenied),
+        // The endpoint has fetched it and said so.
+        Some("ready") => AttemptReport::Done { created: None },
+        _ => AttemptReport::Unknown,
+    }
+}
 
 /// A same-process retry cannot overtake the owner between admission and the Calling write.
 /// The owned use task releases this guard on completion; the persisted stage governs later retries.
@@ -122,6 +142,16 @@ impl Custodian {
                 return Ok(AttemptReport::Unknown);
             };
             let exchange = binding.use_name == EXCHANGE;
+            if binding.use_name == ISSUE
+                && let Some(answer) = &binding.created
+            {
+                // Sealed before the use itself finished, so this holds after a crash as well.
+                return Ok(AttemptReport::Done {
+                    created: Some(Box::new(
+                        rtk_codec::from_slice(answer).map_err(Error::unreadable)?,
+                    )),
+                });
+            }
             Ok(match &binding.stage {
                 AttemptStage::Done {
                     output,
@@ -136,6 +166,7 @@ impl Custodian {
                         _ => AttemptReport::Unknown,
                     }
                 }
+                AttemptStage::Done { output, .. } if binding.use_name == ISSUE => issued(output),
                 AttemptStage::Done { output, .. } => AttemptReport::Done {
                     created: exchange
                         .then(|| rtk_codec::from_slice(output).ok().map(Box::new))
@@ -166,8 +197,18 @@ impl Custodian {
         self.transact(|txn, _| {
             let binding = txn
                 .attempt(&ext_key.0)
-                .filter(|b| b.caller == principal && b.handle == handle && b.use_name == EXCHANGE)
+                .filter(|b| b.caller == principal)
                 .ok_or_else(|| Error::denied("unknown exchange"))?;
+            if binding.use_name == ISSUE {
+                // The binding is the key's. Its envelopes go, and what the use answered stays.
+                if let Some(binding) = txn.attempt_mut(&ext_key.0) {
+                    binding.created = None;
+                }
+                return Ok(());
+            }
+            if binding.handle != handle || binding.use_name != EXCHANGE {
+                return Err(Error::denied("unknown exchange"));
+            }
             match binding.stage {
                 AttemptStage::Done { .. } => {
                     if let Some(binding) = txn.attempt_mut(&ext_key.0) {

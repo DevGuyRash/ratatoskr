@@ -86,7 +86,9 @@ pub struct AuthorityConfinement {
     pub sidecar_generated_authenticators: bool,
     pub authority_parameters_sidecar_bound: bool,
     pub external_principal_in_named_set: bool,
-    pub human_ceremony: bool,
+    /// The person's decision this one issuance rests on, by the digest of what they confirmed.
+    /// `None` where nobody was asked.
+    pub human_ceremony: Option<[u8; 32]>,
     pub issuer_scope_within_operation_set: bool,
 }
 impl AuthorityConfinement {
@@ -98,7 +100,7 @@ impl AuthorityConfinement {
         {
             return Err(Error::denied("AF1 AF2 AF4 or issuer scope refusal"));
         }
-        if !self.external_principal_in_named_set && !self.human_ceremony {
+        if !self.external_principal_in_named_set && self.human_ceremony.is_none() {
             return Err(Outcome::CeremonyRequired.into());
         }
         Ok(())
@@ -154,6 +156,10 @@ struct Instance {
     terminal: bool,
     closure: IssuanceId,
     policy_digest: [u8; 32],
+    /// What a person confirmed for it. It serves this instance alone, unless the issuer says that
+    /// it issued nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ceremony: Option<[u8; 32]>,
 }
 impl Instance {
     /// When authority of a step without a known answer, a crashed one included, is dead at the
@@ -202,14 +208,22 @@ impl IssuanceBook {
         now: Timestamp,
     ) -> Result<()> {
         confinement.validate()?;
-        protocol.validate(confinement.human_ceremony)?;
+        protocol.validate(confinement.human_ceremony.is_some())?;
+        if let Some(ceremony) = confinement.human_ceremony
+            && self
+                .instances
+                .values()
+                .any(|instance| instance.ceremony == Some(ceremony))
+        {
+            // One decision, one issuance (§7.11 AF5: a human ceremony per use).
+            return Err(Outcome::CeremonyRequired.into());
+        }
         if self.admissions.contains(&admitted.release)
             || admitted.lineage != intent.lineage
             || admitted.policy_digest != policy_digest
             || self.instances.contains_key(&intent.instance)
             || intent.issuer != protocol.issuer
             || protocol.idempotency && intent.idempotency_key.as_ref().is_none_or(|k| k.is_empty())
-            || admitted.reveal_equivalent
         {
             return Err(Error::denied("issuance intent binding"));
         }
@@ -228,6 +242,7 @@ impl IssuanceBook {
                 terminal: false,
                 closure: id,
                 policy_digest,
+                ceremony: confinement.human_ceremony,
             },
         );
         self.closures.insert(
@@ -308,6 +323,7 @@ impl IssuanceBook {
             return Err(Error::denied("no answered issuance step"));
         }
         i.terminal = true;
+        i.ceremony = None;
         Ok(Phase::Rejected)
     }
     pub fn reconcile(&mut self, id: IssuanceId, result: Reconciled) -> Result<IssuanceAction> {
@@ -609,6 +625,7 @@ impl IssuanceBook {
                 terminal: true,
                 closure: id,
                 policy_digest,
+                ceremony: None,
             },
         );
         self.closures.insert(

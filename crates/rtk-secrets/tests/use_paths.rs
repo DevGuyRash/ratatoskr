@@ -164,6 +164,7 @@ fn grant(p: &UsePolicy, kind: ControllerGrantKind) -> VerifiedControllerGrant {
             ControllerGrantKind::HighValueWrite => {
                 "write side effects: reviewed, not tested (T-ORP-CHANNEL)"
             }
+            ControllerGrantKind::Issue => ISSUE_ACKNOWLEDGMENT,
             ControllerGrantKind::Reveal => "reveal",
         }
         .into(),

@@ -210,6 +210,9 @@ pub(crate) struct AttemptBinding {
     pub settlement_client: Option<[u8; 32]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pair: Option<PairSettlement>,
+    /// The sealed answer of a use that issued a new secret, until its endpoint has it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created: Option<serde_bytes::ByteBuf>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -568,16 +571,14 @@ pub(crate) struct IssuanceState {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub relays:
         BTreeMap<(rtk_types::PrincipalId, rtk_types::RequestId), crate::protocol::RelayCopy>,
-    pub pending: BTreeMap<SecretHandleId, IssuedSecret>,
+    /// What an aborted issuance left: sealed, given to nobody, until its authority is dead.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub quarantined: BTreeMap<SecretHandleId, IssuedSecret>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct IssuedSecret {
     pub parent: SecretHandleId,
-    pub parent_policy: [u8; 32],
     pub payload: rtk_proto::SecretPayload,
-    pub creator_root: CapabilityRoot,
-    pub space: SpaceId,
-    pub aborted: bool,
 }
 
 /// AF5 (§7.11): each issuer-side authority target of a credential (an adapter that lists its

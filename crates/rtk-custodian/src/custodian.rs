@@ -401,7 +401,7 @@ impl Custodian {
             custodian.settle_open_releases().await?;
             custodian.settle_open_uses().await?;
             custodian.settle_pending_twins().await?;
-            Box::pin(custodian.recover_issued()).await?;
+            custodian.discard_closed_issuance().await?;
         }
         Ok(custodian)
     }
@@ -428,87 +428,18 @@ impl Custodian {
         self.transact(|txn, durable| {
             let state = &durable.state.issuance;
             let mut removed = 0;
-            for (handle, issued) in &state.pending {
-                if issued.aborted
-                    && state
-                        .book
-                        .closure_closed_for(issued_authority(handle)?, now)
+            for handle in state.quarantined.keys() {
+                if state
+                    .book
+                    .closure_closed_for(issued_authority(handle)?, now)
                 {
-                    txn.issuance_mut().pending.remove(handle);
+                    txn.issuance_mut().quarantined.remove(handle);
                     removed += 1;
                 }
             }
             Ok(removed)
         })
         .await
-    }
-
-    /// Finish local acceptance of a sealed issuer result after a crash. The issuance book
-    /// and envelope were committed together; quarantined/revoked results remain sealed.
-    pub(crate) async fn recover_issued(&self) -> Result<()> {
-        let pending = self
-            .read(|state, _| {
-                Ok(state
-                    .issuance
-                    .pending
-                    .values()
-                    .filter(|p| !p.aborted)
-                    .cloned()
-                    .collect::<Vec<_>>())
-            })
-            .await?;
-        for issued in pending {
-            let handle = issued.payload.handle.id();
-            let usable = self
-                .read(|state, _| {
-                    // A restored snapshot may predate acceptance and spending of this child.
-                    // Reaccepting it would create a fresh count slice; keep its sealed artifact
-                    // quarantined until authority recovery establishes an unspent allocation.
-                    Ok(state.meta.restored_at.is_none()
-                        && state.handles.get(&issued.parent).is_some_and(|p| {
-                            !p.revoked
-                                && p.bundle.policy.digest().ok() == Some(issued.parent_policy)
-                        })
-                        && crate::PolicyBundle::decode(&issued.payload.policy)?
-                            .policy
-                            .expires
-                            > self.now())
-                })
-                .await?;
-            if !usable {
-                self.transact(|txn, _| {
-                    if let Some(p) = txn.issuance_mut().pending.get_mut(&handle) {
-                        p.aborted = true;
-                    }
-                    Ok(())
-                })
-                .await?;
-                continue;
-            }
-            self.accept(
-                issued.payload,
-                crate::protocol::AcceptFacts {
-                    repair: None,
-                    standing: None,
-                    creator_root: issued.creator_root,
-                    space: issued.space,
-                    sequencer: None,
-                    origin: rtk_proto::IngestOrigin::Exchange,
-                    relay_signers: vec![],
-                    activation: None,
-                    recipient_root: None,
-                    held_before: false,
-                },
-            )
-            .await?;
-            self.transact(|txn, _| {
-                txn.issuance_mut().pending.remove(&handle);
-                Ok(())
-            })
-            .await?;
-        }
-        self.discard_closed_issuance().await?;
-        Ok(())
     }
 
     /// The custodian's public identity.

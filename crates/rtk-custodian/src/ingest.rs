@@ -155,7 +155,30 @@ impl Custodian {
         .unwrap_or_else(|e| IngestAnswer::Refused(e.outcome))
     }
 
-    async fn creation_targets(
+    /// The person's confirmation of exactly this creation, on a separate device (§20.1).
+    pub(crate) fn confirmed_creation<'a>(
+        &self,
+        creator: &CreatorContext,
+        policy: &rtk_secrets::policy::UsePolicy,
+        approval: &'a CreationApproval,
+    ) -> Result<&'a CeremonyConfirmation> {
+        let statement = approval
+            .confirmation
+            .verify(&approval.device_key)
+            .map_err(|_| Error::from(Outcome::SignatureInvalid))?;
+        if statement.class != rtk_proto::CeremonyClass::SecretActivation
+            || statement.channel != rtk_proto::CeremonyChannel::SeparateDevice
+            || statement.confirmed_at > self.now()
+            || !activates(statement, policy, &approval.grants)
+            || statement.rendered != activation_grant_digest(policy, &approval.grants)
+            || creator.principal != policy.creator
+        {
+            return Err(Outcome::CeremonyRequired.into());
+        }
+        Ok(statement)
+    }
+
+    pub(crate) async fn creation_targets(
         &self,
         creator: &CreatorContext,
         request: &IngestRequest,
@@ -176,19 +199,7 @@ impl Custodian {
             self.can_check_named_keys()?;
         }
         let approval = approval.ok_or_else(|| Error::from(Outcome::CeremonyRequired))?;
-        let statement = approval
-            .confirmation
-            .verify(&approval.device_key)
-            .map_err(|_| Error::from(Outcome::SignatureInvalid))?;
-        if statement.class != rtk_proto::CeremonyClass::SecretActivation
-            || statement.channel != rtk_proto::CeremonyChannel::SeparateDevice
-            || statement.confirmed_at > self.now()
-            || !activates(statement, &policy, &approval.grants)
-            || statement.rendered != activation_grant_digest(&policy, &approval.grants)
-            || creator.principal != policy.creator
-        {
-            return Err(Outcome::CeremonyRequired.into());
-        }
+        let statement = self.confirmed_creation(creator, &policy, approval)?;
         policy.validate(self.now())?;
         if local {
             return Ok(None);
@@ -420,6 +431,7 @@ impl Custodian {
                         handle,
                         use_name: crate::settle::EXCHANGE.to_owned(),
                         pair: spec.twin.as_ref().map(|_| Default::default()),
+                        created: None,
                         caller: creator.principal,
                         class: rtk_proto::ExternalClass::E3,
                         attempt: spec.attempt_id,
@@ -1258,7 +1270,7 @@ impl Custodian {
 
     /// Validate, register and seal one value (all creation paths).
     #[allow(clippy::too_many_arguments)]
-    async fn create_from(
+    pub(crate) async fn create_from(
         &self,
         creator: &CreatorContext,
         importer: rtk_types::PrincipalId,

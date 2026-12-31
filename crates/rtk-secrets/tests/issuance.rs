@@ -27,7 +27,7 @@ fn confinement() -> AuthorityConfinement {
         sidecar_generated_authenticators: true,
         authority_parameters_sidecar_bound: true,
         external_principal_in_named_set: true,
-        human_ceremony: false,
+        human_ceremony: None,
         issuer_scope_within_operation_set: true,
     }
 }
@@ -78,7 +78,7 @@ fn start_with(
     let mut protocol = protocol();
     change(&mut protocol);
     let mut confinement = confinement();
-    confinement.human_ceremony = protocol.orphan_possible();
+    confinement.human_ceremony = protocol.orphan_possible().then_some([n; 32]);
     book.start(
         Intent {
             instance,

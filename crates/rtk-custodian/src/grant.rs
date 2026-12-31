@@ -206,7 +206,10 @@ impl Custodian {
                         .record_high_value_write_grant(&verified, &grant, now)?;
                     false
                 }
-                ControllerGrantKind::Reveal => return Err(Outcome::PolicyDenied.into()),
+                // An issuance is granted inside its new secret's confirmation, which says all of it.
+                ControllerGrantKind::Issue | ControllerGrantKind::Reveal => {
+                    return Err(Outcome::PolicyDenied.into());
+                }
             };
             let entry = grant_entry(
                 record.space,

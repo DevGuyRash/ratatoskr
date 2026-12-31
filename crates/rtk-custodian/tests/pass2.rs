@@ -6157,8 +6157,18 @@ async fn separate_registry_publication_grants_send_the_provider_wire_format() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cloud_assertions_are_provider_bound_and_access_tokens_become_sealed_handles() {
     use rtk_custodian::adapter::cloud::Exchange;
+    use rtk_custodian::ingest::CreationApproval;
+    use rtk_custodian::protocol::{AttemptReport, CreatorContext};
     use std::process::{Command, Stdio};
-    for (profile, minting) in [("gcp", true), ("gcp", false), ("azure", false)] {
+    for (profile, minting, granted) in [
+        ("gcp", true, 3600),
+        ("gcp", false, 3599),
+        // What Microsoft may grant by default, and longer than an assertion may live.
+        ("gcp", false, 5400),
+        ("azure", false, 3600),
+        // The issuer refuses the assertion.
+        ("gcp", false, 0),
+    ] {
         let mut env = Env::new();
         if profile == "azure" {
             env.key_store = key_file(env.dir.path());
@@ -6221,7 +6231,10 @@ async fn cloud_assertions_are_provider_bound_and_access_tokens_become_sealed_han
                 std::fs::write(&message_path, format!("{}.{}", parts[0], parts[1])).unwrap();
                 std::fs::write(&signature_path, data_encoding::BASE64URL_NOPAD.decode(parts[2].as_bytes()).unwrap()).unwrap();
                 assert!(Command::new("/usr/bin/openssl").args(["dgst", "-sha256", "-verify"]).arg(&public_path).arg("-signature").arg(&signature_path).arg(&message_path).stdout(Stdio::null()).status().unwrap().success());
-                Reply::Json(200, json!({"access_token":token,"token_type":"Bearer","expires_in":3600,"scope":"read"}))
+                if granted == 0 {
+                    return Reply::Json(400, json!({"error":"invalid_grant"}));
+                }
+                Reply::Json(200, json!({"access_token":token,"token_type":"Bearer","expires_in":granted,"scope":"read"}))
             }
         }).await;
         *issuer_origin.lock().unwrap() = issuer.origin.clone();
@@ -6257,7 +6270,7 @@ async fn cloud_assertions_are_provider_bound_and_access_tokens_become_sealed_han
             .reviewed_adapters
             .extend([reviewed("assertion-exchange"), reviewed("acme-http")]);
         let mut c = Custodian::open(config).await.unwrap();
-        let creator = Creator::new(1);
+        let creator = Creator::new(AGENT);
         let cell = Cell::register(&c, env.now()).await;
         let mut child_clause = bound(
             "acme-http",
@@ -6281,16 +6294,6 @@ async fn cloud_assertions_are_provider_bound_and_access_tokens_become_sealed_han
         child.expires = env
             .now()
             .saturating_add(rtk_types::DurationMs::from_secs(1800));
-        let exchange = Exchange {
-            child: creator.request(
-                &child,
-                rtk_proto::IngestOrigin::Exchange,
-                c.identity().custodian_key,
-                0,
-                env.now(),
-            ),
-        };
-        let content = rtk_codec::to_vec(&exchange).unwrap();
         let mut clause = bound(
             "assertion-exchange",
             "exchange",
@@ -6314,61 +6317,113 @@ async fn cloud_assertions_are_provider_bound_and_access_tokens_become_sealed_han
             c.identity().custodian_key,
             SecretKind::SigningKey,
             vec![clause.clone()],
-            Some(1),
+            Some(2),
             env.now(),
         );
         import(&c, &creator, &p, &key, env.now()).await;
-        let mut gate = Gate::start(&env, c.clone(), &creator).await;
-        let params = content_params(
-            &content,
-            &[
-                ("profile", text(profile)),
-                ("token_path", text("/token")),
-                ("client_id", text("service-account")),
-                ("scope", text("read")),
-                ("kid", text("key1")),
-            ],
-        );
-        let mut call = cell.call(
-            &creator,
-            &p,
-            &clause.name,
-            &params,
-            effect(),
-            Some(&content),
-            env.now(),
-        );
-        let denied = gate.call(call.clone()).await;
-        assert_eq!(refusal(&denied), Outcome::CeremonyRequired);
-        assert!(issuer.seen().is_empty());
-        call.passport = cell.passport(p.handle, &clause.name, &params, effect());
         let controller = rtk_crypto::SigningKey::generate(
             &mut rtk_crypto::OsRng,
             rtk_crypto::KeyClass::Controller,
         );
-        call.facts.grant = Some(GrantFacts {
-            grant: Signed::sign(
-                ControllerGrant {
-                    kind: ControllerGrantKind::HighValueWrite,
-                    creator: creator.principal,
-                    handle: p.handle,
-                    generation: p.generation,
-                    recipient: principal(AGENT),
-                    destination: clause.destination.clone(),
-                    use_name: clause.name.clone(),
-                    expires: p.expires,
-                    acknowledgment: "write side effects: reviewed, not tested (T-ORP-CHANNEL)"
-                        .into(),
-                },
-                &controller,
+        let phone = device_key();
+        let approve = |of: &UsePolicy, kind: ControllerGrantKind| {
+            let acknowledgment = match kind {
+                ControllerGrantKind::Issue => rtk_secrets::policy::ISSUE_ACKNOWLEDGMENT,
+                _ => "write side effects: reviewed, not tested (T-ORP-CHANNEL)",
+            };
+            let grants = vec![
+                Signed::sign(
+                    ControllerGrant {
+                        kind,
+                        creator: creator.principal,
+                        handle: p.handle,
+                        generation: p.generation,
+                        recipient: creator.principal,
+                        destination: clause.destination.clone(),
+                        use_name: clause.name.clone(),
+                        expires: p.expires,
+                        acknowledgment: acknowledgment.into(),
+                    },
+                    &controller,
+                )
+                .unwrap(),
+            ];
+            let mut confirmed = creator
+                .confirm_with_grants(&phone, of, &grants, env.now())
+                .statement;
+            confirmed.class = rtk_proto::CeremonyClass::SecretActivation;
+            CreationApproval {
+                confirmation: Signed::sign(confirmed, &phone).unwrap(),
+                device_key: phone.verifying_key(),
+                grants,
+                delivery: Default::default(),
+            }
+        };
+        let document = |creating: CreatorContext, approval: Option<CreationApproval>| {
+            rtk_codec::to_vec(&Exchange {
+                child: creator.request(
+                    &child,
+                    rtk_proto::IngestOrigin::Exchange,
+                    c.identity().custodian_key,
+                    0,
+                    env.now(),
+                ),
+                creator: creating,
+                approval,
+                controllers: vec![controller.verifying_key()],
+            })
+            .unwrap()
+        };
+        let content = document(
+            creator.context(),
+            Some(approve(&child, ControllerGrantKind::Issue)),
+        );
+        let mut gate = Gate::start(&env, c.clone(), &creator).await;
+        let request = |content: &[u8]| {
+            let params = content_params(
+                content,
+                &[
+                    ("profile", text(profile)),
+                    ("token_path", text("/token")),
+                    ("client_id", text("service-account")),
+                    ("scope", text("read")),
+                    ("kid", text("key1")),
+                ],
+            );
+            cell.call(
+                &creator,
+                &p,
+                &clause.name,
+                &params,
+                effect(),
+                Some(content),
+                env.now(),
             )
-            .unwrap(),
-            key: controller.verifying_key(),
-            human: true,
-            separation: rtk_types::ControllerSeparation::Cc1,
-            user_verified: true,
-            ceremony_completed: true,
-        });
+        };
+        // Nobody was asked, a grant for something else, and a decision about another secret.
+        for approval in [
+            None,
+            Some(approve(&child, ControllerGrantKind::HighValueWrite)),
+            Some(approve(&p, ControllerGrantKind::Issue)),
+        ] {
+            let denied = gate
+                .call(request(&document(creator.context(), approval)))
+                .await;
+            assert_eq!(refusal(&denied), Outcome::CeremonyRequired);
+        }
+        // Somebody else's name on the new secret.
+        let denied = gate
+            .call(request(&document(
+                Creator::new(9).context(),
+                Some(approve(&child, ControllerGrantKind::Issue)),
+            )))
+            .await;
+        refusal(&denied);
+        assert!(issuer.seen().is_empty());
+        let mut call = request(&content);
+        let UseEffect::Journaled { ext_key, .. } = call.passport.statement.effect else {
+            panic!("an issuance is journaled")
+        };
         let phase = |answer: &UseAnswer| {
             rtk_custodian::adapter::harness::compiled("assertion-exchange")
                 .unwrap()
@@ -6380,11 +6435,12 @@ async fn cloud_assertions_are_provider_bound_and_access_tokens_become_sealed_han
         };
         if minting {
             let answer = gate.call(call).await;
-            // This charged channel exposes only the issuance phase, even on a policy error.
+            // This charged channel exposes only the issuance phase, even on a policy error. The
+            // issuer was never asked, so nothing is in doubt.
             assert_eq!(
                 phase(&answer).get("phase"),
                 Some(&rtk_custodian::adapter::ProjectedValue::Text(
-                    "pending".into()
+                    "rejected".into()
                 ))
             );
             assert!(
@@ -6392,8 +6448,32 @@ async fn cloud_assertions_are_provider_bound_and_access_tokens_become_sealed_han
                 "the child did not carry a minting floor"
             );
             assert_eq!(
+                c.attempt_report(creator.principal, ext_key).await.unwrap(),
+                AttemptReport::Refused(Outcome::PolicyDenied)
+            );
+            assert_eq!(
                 c.explain(child.handle).await.unwrap_err().outcome,
                 Outcome::NotFound
+            );
+            gate.close().await;
+            continue;
+        }
+        if granted == 0 {
+            // Nothing was issued, so the same decision still stands for a second try.
+            for asked in 1..=2 {
+                let refused = gate.call(call.clone()).await;
+                assert_eq!(
+                    phase(&refused).get("phase"),
+                    Some(&rtk_custodian::adapter::ProjectedValue::Text(
+                        "rejected".into()
+                    ))
+                );
+                assert_eq!(issuer.seen().len(), asked);
+                call = request(&content);
+            }
+            assert_eq!(
+                c.attempt_report(creator.principal, ext_key).await.unwrap(),
+                AttemptReport::Refused(Outcome::PolicyDenied)
             );
             gate.close().await;
             continue;
@@ -6411,16 +6491,6 @@ async fn cloud_assertions_are_provider_bound_and_access_tokens_become_sealed_han
                 "custodian.issuance.after_seal",
             )
             .await;
-            // Snapshot the acknowledged sealed artifact before local acceptance. The key
-            // store remains outside this backup and will record the later acceptance/spend.
-            let backup = env.dir.path().join("before-accept");
-            std::fs::create_dir(&backup).unwrap();
-            for name in ["custodian.db", "custodian.db-wal", "custodian.db-shm"] {
-                let source = env.dir.path().join(name);
-                if source.exists() {
-                    std::fs::copy(source, backup.join(name)).unwrap();
-                }
-            }
             env.key_store = key_file(env.dir.path());
             let mut config = env.config();
             config.network = Some(network(
@@ -6433,6 +6503,8 @@ async fn cloud_assertions_are_provider_bound_and_access_tokens_become_sealed_han
                 .extend([reviewed("assertion-exchange"), reviewed("acme-http")]);
             c = Custodian::open(config).await.unwrap();
             gate = Gate::start(&env, c.clone(), &creator).await;
+            let params: rtk_custodian::adapter::ParamMap =
+                rtk_codec::from_slice(&call.passport.statement.parameters).unwrap();
             call.passport = cell.passport(
                 p.handle,
                 &clause.name,
@@ -6458,6 +6530,56 @@ async fn cloud_assertions_are_provider_bound_and_access_tokens_become_sealed_han
         };
         no_value(&answer, token.as_bytes());
         no_value(&answer, &key);
+        // The token is held for its endpoint, which installs it like every other new secret.
+        assert_eq!(
+            c.explain(child.handle).await.unwrap_err().outcome,
+            Outcome::NotFound
+        );
+        assert_eq!(
+            c.attempt_report(principal(7), ext_key).await.unwrap(),
+            AttemptReport::Unknown,
+            "another caller learns nothing"
+        );
+        let AttemptReport::Done {
+            created: Some(created),
+        } = c.attempt_report(creator.principal, ext_key).await.unwrap()
+        else {
+            panic!("the sealed token is not there to fetch")
+        };
+        c.accept(
+            sealed(*created),
+            creator.facts(rtk_proto::IngestOrigin::Exchange),
+        )
+        .await
+        .unwrap();
+        for _ in 0..2 {
+            assert!(matches!(
+                rtk_custodian::serve::gate(
+                    &gate.path,
+                    &gate.token,
+                    &GateCall::RetireExchange {
+                        principal: creator.principal,
+                        handle: child.handle,
+                        ext_key,
+                    },
+                )
+                .await
+                .unwrap(),
+                GateAnswer::Done
+            ));
+        }
+        assert!(!matches!(
+            c.attempt_report(creator.principal, ext_key).await.unwrap(),
+            AttemptReport::Done { created: Some(_) }
+        ));
+        // One decision issues one token: the same one, asked for again, reaches nobody.
+        let again = gate.call(request(&content)).await;
+        assert_eq!(
+            phase(&again).get("phase"),
+            Some(&rtk_custodian::adapter::ProjectedValue::Text(
+                "rejected".into()
+            ))
+        );
         let used = gate
             .call(cell.call(
                 &creator,
@@ -6503,63 +6625,10 @@ async fn cloud_assertions_are_provider_bound_and_access_tokens_become_sealed_han
             assert!(ceiling(p.handle).await.contains("account-wide"));
             assert!(ceiling(p.handle).await.contains("orphan possible"));
             assert!(ceiling(child.handle).await.ends_with(&issuer.origin));
-            env.clock.advance(rtk_types::DurationMs::from_secs(3600));
+            env.clock.advance(rtk_types::DurationMs::from_secs(granted));
             assert!(!possibly_live(c.clone()).await, "expired at the issuer");
         }
         gate.close().await;
-        if profile == "azure" {
-            drop(c);
-            let backup = env.dir.path().join("before-accept");
-            for name in ["custodian.db", "custodian.db-wal", "custodian.db-shm"] {
-                let target = env.dir.path().join(name);
-                if target.exists() {
-                    std::fs::remove_file(&target).unwrap();
-                }
-                let source = backup.join(name);
-                if source.exists() {
-                    std::fs::copy(source, target).unwrap();
-                }
-            }
-            let restored = Custodian::open(env.config()).await.unwrap();
-            assert_eq!(
-                restored
-                    .explain(p.handle)
-                    .await
-                    .unwrap()
-                    .handle
-                    .budget_remaining(),
-                Some(0)
-            );
-            let used = restored
-                .use_secret(cell.call(
-                    &creator,
-                    &child,
-                    &child_clause.name,
-                    &common::params(&[("order", text("order1"))]),
-                    UseEffect::Internal,
-                    None,
-                    env.now(),
-                ))
-                .await;
-            assert_eq!(
-                refusal(&used),
-                Outcome::NotFound,
-                "a restored pending child must not regain its original count slice"
-            );
-            assert_eq!(resource.seen().len(), 1);
-            // The restored pending artifact is quarantined while its issuer-side
-            // authority can still be live, even though it cannot be accepted.
-            assert!(possibly_live(restored.clone()).await);
-            assert_eq!(restored.discard_closed_issuance().await.unwrap(), 0);
-            env.clock.advance(rtk_types::DurationMs::from_secs(3601));
-            assert_eq!(restored.discard_closed_issuance().await.unwrap(), 1);
-            assert!(!possibly_live(restored.clone()).await);
-            drop(restored);
-            let reopened = Custodian::open(env.config()).await.unwrap();
-            assert_eq!(reopened.discard_closed_issuance().await.unwrap(), 0);
-            assert!(reopened.explain(child.handle).await.is_err());
-            assert_eq!(issuer.seen().len(), 1);
-        }
     }
 }
 

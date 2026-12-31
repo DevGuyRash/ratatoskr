@@ -868,6 +868,17 @@ impl Custodian {
                 Err(error) => prepared.plan_error = Some(error),
             }
         }
+        // A person decides about each token before anything is spent on it.
+        #[cfg(feature = "adapter-cloud")]
+        if let Some(Plan::Assertion(plan)) = &mut prepared.plan {
+            match self
+                .issuance_ceremony(plan, record, principal, &prepared.clause, now)
+                .await
+            {
+                Ok(confirmed) => plan.ceremony = Some(confirmed),
+                Err(error) => prepared.plan_error = Some(error),
+            }
+        }
         if let (Some(Plan::Decrypt(ciphertext)), Some(envelope)) =
             (&prepared.plan, &record.envelope)
         {
@@ -1156,21 +1167,13 @@ impl Custodian {
                 )?),
                 None => None,
             };
-            if prepared
-                .adapter
-                .as_ref()
-                .is_some_and(|a| a.manifest().id == "assertion-exchange")
-                && !grant.as_ref().is_some_and(|g| {
-                    g.permits(
-                        rtk_secrets::policy::ControllerGrantKind::HighValueWrite,
-                        policy,
-                        cell.principal,
-                        &prepared.clause,
-                        now,
-                    )
-                })
-            {
-                return Err(Outcome::CeremonyRequired.into());
+            #[cfg(feature = "adapter-cloud")]
+            if matches!(&prepared.plan, Some(Plan::Assertion(plan)) if plan.ceremony.is_none()) {
+                // Refused before the use is counted: nobody decided about this token.
+                return Err(prepared.plan_error.as_ref().map_or_else(
+                    || Outcome::CeremonyRequired.into(),
+                    |error| Error::new(error.outcome.clone(), error.reason),
+                ));
             }
             let me = keys.named_in(policy);
             let count_slice = policy
@@ -1517,6 +1520,7 @@ impl Custodian {
                                 issued_versions: Vec::new(),
                                 settlement_client: None,
                                 pair: None,
+                                created: None,
                             },
                         );
                     }
@@ -1744,7 +1748,13 @@ impl Custodian {
                     {
                         return 1;
                     }
-                    let run = Box::pin(self.execute_assertion(plan, record, &admitted, &value));
+                    let run = Box::pin(self.execute_assertion(
+                        plan,
+                        record,
+                        &admitted,
+                        &value,
+                        attempt.map(|bound| bound.key),
+                    ));
                     let phase =
                         match tokio::time::timeout(std::time::Duration::from_millis(19_500), run)
                             .await
@@ -1766,8 +1776,6 @@ impl Custodian {
                     .unwrap_or(1)
                 })
                 .await?;
-            // Child handles become visible only after the fixed C3 observation slot.
-            Box::pin(self.recover_issued()).await?;
             return self
                 .finish_use(
                     record,

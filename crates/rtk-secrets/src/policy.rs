@@ -852,10 +852,18 @@ impl VerifiedPolicy<'_> {
     }
 }
 
+/// What a controller acknowledges with each [`ControllerGrantKind::Issue`].
+pub const ISSUE_ACKNOWLEDGMENT: &str =
+    "issues authority that nobody can list or revoke before it expires";
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ControllerGrantKind {
     PassThrough,
     HighValueWrite,
+    /// One issuance with a key whose issuer can neither list nor revoke what it issues (§7.11 AF5:
+    /// "only with a human ceremony per use"). It counts only inside the confirmation of the new
+    /// secret it is for.
+    Issue,
     Reveal,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -915,6 +923,7 @@ impl VerifiedControllerGrant {
             ControllerGrantKind::HighValueWrite => {
                 "write side effects: reviewed, not tested (T-ORP-CHANNEL)"
             }
+            ControllerGrantKind::Issue => ISSUE_ACKNOWLEDGMENT,
             ControllerGrantKind::Reveal => "reveal",
         };
         if grant.acknowledgment != ack {
