@@ -191,9 +191,26 @@ fn an_installer_holds_what_its_package_holds() {
     let programs = dir.path().join("programs");
     std::fs::create_dir(&programs).unwrap();
     for program in package::programs() {
-        std::fs::write(programs.join(program.file_name()), program.name).unwrap();
+        let content = format!("{} {}", program.name, notices::TITLE);
+        std::fs::write(programs.join(program.file_name()), content).unwrap();
+        if cfg!(windows) && program.library {
+            std::fs::write(
+                programs.join(format!("{}.lib", program.file_name())),
+                "import",
+            )
+            .unwrap();
+        }
     }
-    let graph = xtask::inventory::metadata(&workspace::root()).unwrap();
+    let bindings = dir.path().join("bindings");
+    std::fs::create_dir(&bindings).unwrap();
+    std::fs::write(bindings.join("rtk.h"), "header").unwrap();
+    let mut graph = xtask::inventory::metadata(&workspace::root()).unwrap();
+    graph
+        .packages
+        .iter_mut()
+        .find(|p| p.name == "rtk-gateway")
+        .unwrap()
+        .version = "7.8.9".into();
     let output = dir.path().join("packages");
     let components = package::COMPONENTS;
     package::all(
@@ -201,12 +218,22 @@ fn an_installer_holds_what_its_package_holds() {
         &graph,
         components,
         &programs,
+        &bindings,
         None,
         &output,
     )
     .unwrap();
     for component in components {
-        let made = installer::make(&output.join(component.archive()), &output).unwrap();
+        let version = package::version(&graph, component).unwrap();
+        let made =
+            installer::make(&graph, &output.join(component.archive(version)), &output).unwrap();
+        assert_eq!(
+            made.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .contains("7.8.9"),
+            component.name == "ratatoskr-gateway"
+        );
         let opened = dir.path().join(component.name);
         let (mut open, inside) = if cfg!(windows) {
             // An administrative installation only unpacks.
@@ -229,13 +256,22 @@ fn an_installer_holds_what_its_package_holds() {
                 .into_iter()
                 .find(|at| at.is_dir())
                 .unwrap_or_else(|| panic!("nothing unpacked for {}", component.name));
+            let place = if program.library {
+                assert_eq!(
+                    std::fs::read(held.join("include/rtk.h")).unwrap(),
+                    b"header"
+                );
+                "lib"
+            } else {
+                "bin"
+            };
             assert_eq!(
-                std::fs::read(held.join("bin").join(name)).unwrap(),
-                program.name.as_bytes()
+                std::fs::read(held.join(place).join(name)).unwrap(),
+                format!("{} {}", program.name, notices::TITLE).as_bytes()
             );
         }
     }
-    assert!(installer::make(&dir.path().join("other-1.0.0.tar.gz"), &output).is_err());
+    assert!(installer::make(&graph, &dir.path().join("other-1.0.0.tar.gz"), &output).is_err());
 }
 
 #[cfg(target_os = "linux")]

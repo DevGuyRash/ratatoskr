@@ -6,7 +6,7 @@
 //! Both put a component in a directory of its own that only an administrator can write to, with
 //! `bin` and `share` side by side as the programs expect, and put `bin` on everybody's path.
 //! Sources: `docs/notes/platform-installers.md`.
-use crate::{package, supply};
+use crate::{inventory::Metadata, package, supply};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -19,26 +19,29 @@ fn macos(component: &str) -> (String, String) {
 }
 
 /// The component of `archive`, if `package` made it on a machine like this one.
-fn component(archive: &Path) -> Result<&'static package::Component, String> {
+fn component<'a>(
+    graph: &'a Metadata,
+    archive: &Path,
+) -> Result<(&'static package::Component, &'a str), String> {
     let name = archive.file_name().and_then(|name| name.to_str());
-    package::COMPONENTS
-        .iter()
-        .find(|component| name == Some(component.archive().as_str()))
-        .ok_or_else(|| {
-            format!(
-                "{} is not a package of version {} for this system",
-                archive.display(),
-                env!("CARGO_PKG_VERSION")
-            )
-        })
+    for component in package::COMPONENTS {
+        let version = package::version(graph, component)?;
+        if name == Some(component.archive(version).as_str()) {
+            return Ok((component, version));
+        }
+    }
+    Err(format!(
+        "{} is not a current package for this system",
+        archive.display()
+    ))
 }
 
 /// Make the installer of the component in `archive`, and return its path in `output`.
-pub fn make(archive: &Path, output: &Path) -> Result<PathBuf, String> {
+pub fn make(graph: &Metadata, archive: &Path, output: &Path) -> Result<PathBuf, String> {
     if !cfg!(any(target_os = "macos", windows)) {
         return Err("an installer is made on macOS or on Windows".into());
     }
-    let component = component(archive)?;
+    let (component, version) = component(graph, archive)?;
     std::fs::create_dir_all(output).map_err(|e| e.to_string())?;
     let work = tempfile::tempdir_in(output).map_err(|e| e.to_string())?;
     let tree = work.path().join("tree");
@@ -50,13 +53,13 @@ pub fn make(archive: &Path, output: &Path) -> Result<PathBuf, String> {
             .current_dir(&tree)
             .args(["-xzpf", "-"]),
     )?;
-    let made = output.join(component.installer());
+    let made = output.join(component.installer(version));
     if cfg!(windows) {
-        supply::run(&mut wix(component.name, &tree.join("usr"), &made)?)?;
+        supply::run(&mut wix(component.name, version, &tree.join("usr"), &made)?)?;
     } else {
         let root = work.path().join("root");
         lay_out(component.name, &tree.join("usr"), &root)?;
-        supply::run(&mut pkgbuild(component.name, &root, &made))?;
+        supply::run(&mut pkgbuild(component.name, version, &root, &made))?;
     }
     Ok(made)
 }
@@ -94,19 +97,19 @@ pub fn lay_out(component: &str, usr: &Path, root: &Path) -> Result<(), String> {
 }
 
 /// Everything in it belongs to root, which is what `pkgbuild` recommends and does by itself.
-fn pkgbuild(component: &str, root: &Path, made: &Path) -> Command {
+fn pkgbuild(component: &str, version: &str, root: &Path, made: &Path) -> Command {
     let mut command = Command::new("/usr/bin/pkgbuild");
     command
         .arg("--root")
         .arg(root)
         .args(["--identifier", &format!("org.ratatoskr.{component}")])
-        .args(["--version", env!("CARGO_PKG_VERSION")])
+        .args(["--version", version])
         .args(["--install-location", "/"])
         .arg(made);
     command
 }
 
-fn wix(component: &str, usr: &Path, made: &Path) -> Result<Command, String> {
+fn wix(component: &str, version: &str, usr: &Path, made: &Path) -> Result<Command, String> {
     // By these Windows knows a later version as the same product, and the entry on the path as the
     // same part of it. They never change.
     let (product, path) = match component {
@@ -126,6 +129,10 @@ fn wix(component: &str, usr: &Path, made: &Path) -> Result<Command, String> {
             "ec537d93-8766-4edb-8dfb-c78e77cf318e",
             "bd66deed-1a50-423f-bc2a-e4bddf8734f7",
         ),
+        "ratatoskr-library" => (
+            "55f9aa7d-051b-4118-8d65-0e4372d303ff",
+            "e5e8889e-43be-48c6-aa68-04383b845649",
+        ),
         other => return Err(format!("{other} has no Windows product code")),
     };
     let architecture = match std::env::consts::ARCH {
@@ -137,7 +144,7 @@ fn wix(component: &str, usr: &Path, made: &Path) -> Result<Command, String> {
     command
         .args(["build", "-arch", architecture, "-pdbtype", "none"])
         .args(["-d", &format!("Component={component}")])
-        .args(["-d", &format!("Version={}", env!("CARGO_PKG_VERSION"))])
+        .args(["-d", &format!("Version={version}")])
         .args(["-d", &format!("Product={product}")])
         .args(["-d", &format!("Path={path}")])
         .arg("-bindpath")

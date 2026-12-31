@@ -141,22 +141,22 @@ pub const COMPONENTS: &[Component] = &[
 
 impl Component {
     /// Its archive for this system, where that is the package.
-    pub fn archive(&self) -> String {
-        format!("{}.tar.gz", self.named())
+    pub fn archive(&self, version: &str) -> String {
+        format!("{}.tar.gz", self.named(version))
     }
     /// Its installer for this system, which is made from the archive.
-    pub fn installer(&self) -> String {
+    pub fn installer(&self, version: &str) -> String {
         format!(
             "{}.{}",
-            self.named(),
+            self.named(version),
             if cfg!(windows) { "msi" } else { "pkg" }
         )
     }
-    fn named(&self) -> String {
+    fn named(&self, version: &str) -> String {
         format!(
             "{}-{}-{}-{}",
             self.name,
-            env!("CARGO_PKG_VERSION"),
+            version,
             std::env::consts::OS,
             std::env::consts::ARCH
         )
@@ -357,7 +357,7 @@ pub fn all(
                 ar(&members),
             )
         } else {
-            (component.archive(), tree)
+            (component.archive(version), tree)
         };
         let mut add = |name, file: String, bytes: Vec<u8>| -> Result<(), String> {
             std::fs::write(output.join(&file), &bytes).map_err(|e| format!("{file}: {e}"))?;
