@@ -51,7 +51,7 @@ fn verify(ctx: &mut Ctx<'_>, space: SpaceId, request: RequestId) -> Result<Verif
     if crate::safety::asked_before(ctx, held.message())? {
         return Err(Outcome::EpochStale.into());
     }
-    crate::safety::require_constraints(ctx, held.message())?;
+    crate::safety::require_current(ctx, &held)?;
     let message = held.message();
     let record = crate::space::load(ctx.tx, space)?;
     if crate::dispatch::automation_paused(ctx, &record)?

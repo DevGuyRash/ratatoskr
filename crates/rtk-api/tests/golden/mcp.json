@@ -2650,6 +2650,24 @@
                 "value"
               ],
               "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "Claim a direct child of this request in the same space.",
+              "properties": {
+                "kind": {
+                  "const": "children",
+                  "type": "string"
+                },
+                "value": {
+                  "$ref": "#/$defs/RequestId"
+                }
+              },
+              "required": [
+                "kind",
+                "value"
+              ],
+              "type": "object"
             }
           ]
         },

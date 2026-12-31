@@ -19,6 +19,7 @@ const LIFECYCLE: &str = "request-lifecycle";
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) enum Change {
     Accept(Signed<AcceptanceStatement>),
+    AcceptWithTerms(Signed<AcceptanceStatement>, Vec<crate::acceptance::Terms>),
     DisputeEvidence {
         request: RequestId,
         reason: String,
@@ -57,7 +58,7 @@ pub(crate) fn control_cites_locator(name: &str, body: &[u8]) -> bool {
 impl Change {
     fn cites_locator(&self) -> bool {
         match self {
-            Self::Accept(a) => cites_locator(&a.statement.evidence),
+            Self::Accept(a) | Self::AcceptWithTerms(a, _) => cites_locator(&a.statement.evidence),
             Self::DisputeEvidence { evidence, .. } => cites_locator(evidence),
             Self::Redrive { .. } | Self::DeadLetter { .. } => false,
         }
@@ -65,7 +66,7 @@ impl Change {
 
     fn request(&self) -> RequestId {
         match self {
-            Self::Accept(a) => a.statement.request,
+            Self::Accept(a) | Self::AcceptWithTerms(a, _) => a.statement.request,
             Self::DisputeEvidence { request, .. }
             | Self::DeadLetter { request, .. }
             | Self::Redrive { request, .. } => *request,
@@ -177,17 +178,32 @@ pub(crate) fn authorize(
     Ok(())
 }
 
+pub(crate) fn dispute_resolvers(
+    ctx: &Ctx<'_>,
+    held: &crate::request::RequestRecord,
+) -> Result<BTreeSet<PrincipalId>> {
+    if !crate::request_close::open_dispute(ctx.tx, held.space, held.request_id())? {
+        return Ok(BTreeSet::new());
+    }
+    let mut resolvers = BTreeSet::from([held.requester]);
+    resolvers.extend(appointed(ctx, held)?);
+    Ok(resolvers)
+}
+
+fn appointed(ctx: &Ctx<'_>, held: &crate::request::RequestRecord) -> Result<Option<PrincipalId>> {
+    ctx.tx.get(
+        "request-acceptance-authority",
+        &crate::request::key(held.space, held.request_id()),
+    )
+}
+
 /// Whether `principal` is the requester or the acceptance authority that the request names (§6.5).
 fn may_judge(
     ctx: &Ctx<'_>,
     held: &crate::request::RequestRecord,
     principal: PrincipalId,
 ) -> Result<bool> {
-    Ok(held.requester == principal
-        || ctx.tx.get::<PrincipalId>(
-            "request-acceptance-authority",
-            &crate::request::key(held.space, held.request_id()),
-        )? == Some(principal))
+    Ok(held.requester == principal || appointed(ctx, held)? == Some(principal))
 }
 
 // A verified resolution can settle a header-only dispute even when the
@@ -247,7 +263,10 @@ pub(crate) fn receive(
             )?;
         }
         Change::Accept(statement) => {
-            return crate::acceptance::record(ctx, space, sender, device, statement, at);
+            return crate::acceptance::record(ctx, space, sender, device, statement, at, &[]);
+        }
+        Change::AcceptWithTerms(statement, terms) => {
+            return crate::acceptance::record(ctx, space, sender, device, statement, at, &terms);
         }
         Change::DeadLetter { reason, .. } => {
             lifecycle.apply(
@@ -435,14 +454,16 @@ pub(crate) fn queue(ctx: &mut Ctx<'_>, space: SpaceId, change: Change) -> Result
     }
     let mut lifecycle = load(ctx, &held)?;
     let preview_at = ctx.now.max(lifecycle.observed_at());
+    let mut terms = Vec::new();
     match &change {
         Change::Redrive { .. } => {
             if lifecycle.state() != rtk_delivery::RequestState::Submitted {
                 lifecycle.redrive(preview_at)?;
             }
         }
-        Change::Accept(a) => {
-            crate::acceptance::check_evidence(ctx, &held, &a.statement.evidence, preview_at, true)?;
+        Change::Accept(a) | Change::AcceptWithTerms(a, _) => {
+            terms =
+                crate::acceptance::check_evidence(ctx, &held, &a.statement.evidence, preview_at)?;
             lifecycle.accept(
                 a.clone(),
                 &ctx.inner.keys().signing().verifying_key(),
@@ -474,6 +495,10 @@ pub(crate) fn queue(ctx: &mut Ctx<'_>, space: SpaceId, change: Change) -> Result
             lifecycle.apply(event, Ok(()))?;
         }
     }
+    let change = match change {
+        Change::Accept(signed) if !terms.is_empty() => Change::AcceptWithTerms(signed, terms),
+        other => other,
+    };
     let mut compose = Compose::new(
         space,
         held.header.statement.thread,
@@ -486,7 +511,9 @@ pub(crate) fn queue(ctx: &mut Ctx<'_>, space: SpaceId, change: Change) -> Result
     // The header states the change, so that the sequencer burns what the request's closure
     // burns (§8.4).
     let stated = match &change {
-        Change::Accept(_) => Some((StateChange::Accept, Generation(0))),
+        Change::Accept(_) | Change::AcceptWithTerms(_, _) => {
+            Some((StateChange::Accept, Generation(0)))
+        }
         Change::DisputeEvidence { resolve: false, .. } => {
             Some((StateChange::Dispute, Generation(0)))
         }

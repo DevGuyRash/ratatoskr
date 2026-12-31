@@ -403,7 +403,11 @@ pub(crate) fn apply(
             let device = header.statement.sender_device;
             let said = crate::governance::Said::Decision;
             crate::governance::consent_said(ctx.tx, message, author.principal, device, said)?;
-            Effect::Bounded
+            if name == crate::derivation::WIDENING_CONTROL {
+                Effect::Added
+            } else {
+                Effect::Bounded
+            }
         }
         _ => return Err(Outcome::Malformed.into()),
     };

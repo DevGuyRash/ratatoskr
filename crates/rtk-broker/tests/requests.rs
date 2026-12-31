@@ -1001,6 +1001,10 @@ async fn wakes(env: Env) {
         let spec = Spec::text().wake(WakeLevel::Urgent, [reader_id.principal]);
         let accepted: SendAccepted =
             open_or_refusal(&send(&mut owner, space, &spec, &[i]).await).unwrap();
+        assert_eq!(
+            accepted.annotation.statement.wake_granted,
+            WakeLevel::Urgent
+        );
         outcomes.push(accepted.wake.clone());
         last = accepted.annotation.statement.seq.0;
     }
@@ -1716,6 +1720,28 @@ async fn quorums(env: Env) {
     open_or_refusal::<SendAccepted>(&send(&mut owner, space, &request, b"work").await).unwrap();
     let claimed = watch(3, QuorumTarget::Request(request.request), 1);
     let unclaimed = watch(4, QuorumTarget::Request(request.request), 2);
+    let siblings = watch(5, QuorumTarget::Children(request.request), 2);
+    let mut first = Client::connect(broker.addr, &env.ca, &ids[1]).await;
+    let mut arrived = BTreeSet::new();
+    for client in [&mut first, &mut second] {
+        let mut child = Spec::request(EffectClass::E1);
+        child.parent = Some((
+            request.request,
+            rtk_proto::AncestryDigest::root(&space, &request.request),
+            0,
+        ));
+        open_or_refusal::<SendAccepted>(&send(&mut owner, space, &child, b"part").await).unwrap();
+        let take = Spec::claim(child.request, StateChange::Claim, Generation(1));
+        open_or_refusal::<SendAccepted>(&send(client, space, &take, b"mine").await).unwrap();
+        arrived.insert(client.id.principal);
+        assert_eq!(state(&mut owner, &siblings).await.unwrap().arrived, arrived);
+    }
+    // Both child leases are still live. Neither one counts as a claim of the parent.
+    assert_eq!(
+        state(&mut owner, &siblings).await.unwrap().decision,
+        QuorumDecision::Fired
+    );
+    first.close().await;
     for watch in [&claimed, &unclaimed] {
         assert_eq!(
             state(&mut second, watch).await.unwrap().decision,

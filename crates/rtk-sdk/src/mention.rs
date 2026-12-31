@@ -479,21 +479,57 @@ pub(crate) fn record_report(
     Ok(())
 }
 
-pub(crate) fn may_pull(
-    tx: &Tx<'_>,
-    now: rtk_types::Timestamp,
-    space: SpaceId,
-    sender: PrincipalId,
-) -> Result<bool> {
-    let key = rtk_codec::to_vec(&(space, sender))?;
-    Ok(pull_expiry(tx, now, &key)?.is_some())
+type Stop = (SpaceId, PrincipalId, rtk_types::DeviceId, u64);
+const STOPS: &str = "mention-pull-stops";
+
+pub(crate) fn stops(ctx: &Ctx<'_>) -> Result<Vec<Stop>> {
+    ctx.tx
+        .scan::<u64>(STOPS, &[])?
+        .into_iter()
+        .map(|(key, count)| {
+            let (space, sender, device) = rtk_codec::from_slice(&key)?;
+            Ok((space, sender, device, count))
+        })
+        .collect()
 }
 
-fn pull_expiry(
-    tx: &Tx<'_>,
-    now: rtk_types::Timestamp,
-    key: &[u8],
-) -> Result<Option<rtk_types::Timestamp>> {
+pub(crate) fn hear_stop(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    sender: PrincipalId,
+    device: rtk_types::DeviceId,
+    count: u64,
+) -> Result<bool> {
+    let mark = rtk_codec::to_vec(&(space, sender, device))?;
+    if count <= ctx.tx.get::<u64>(STOPS, &mark)?.unwrap_or(0) {
+        return Ok(false);
+    }
+    let key = rtk_codec::to_vec(&(space, sender))?;
+    let generation = ctx.tx.get::<u64>(PULL_GENERATION, &key)?.unwrap_or(0);
+    let next = generation.checked_add(1).ok_or(Outcome::PolicyDenied)?;
+    ctx.tx.put(STOPS, &mark, &count)?;
+    ctx.tx.put(PULL, &key, &false)?;
+    ctx.tx.delete(PULL_APPROVAL, &key)?;
+    ctx.tx.delete(PULL_DECISION, &key)?;
+    ctx.tx.put(PULL_GENERATION, &key, &next)?;
+    rtk_env::log::note!(
+        Change,
+        rtk_env::log::Step::Consent,
+        "withdrawal invalidated mention pull and pending approvals",
+        from = generation,
+        to = next,
+        space
+    );
+    Ok(true)
+}
+
+pub(crate) fn may_pull(ctx: &Ctx<'_>, space: SpaceId, sender: PrincipalId) -> Result<bool> {
+    let key = rtk_codec::to_vec(&(space, sender))?;
+    Ok(pull_expiry(ctx, &key)?.is_some())
+}
+
+fn pull_expiry(ctx: &Ctx<'_>, key: &[u8]) -> Result<Option<rtk_types::Timestamp>> {
+    let tx = ctx.tx;
     if !tx.get::<bool>(PULL, key)?.unwrap_or(false) {
         return Ok(None);
     }
@@ -501,12 +537,34 @@ fn pull_expiry(
         rtk_types::Timestamp,
         rtk_proto::Signed<rtk_proto::CeremonyConfirmation>,
     )> = tx.get(PULL_APPROVAL, key)?;
+    if let Some((expires, approval)) = approval
+        && expires > ctx.now
+    {
+        let Some(facts) = crate::facts::load(tx, ctx.principal()?)? else {
+            return Ok(None);
+        };
+        let devices = facts.device_set_with_trust(tx, ctx.now, &ctx.inner.trust)?;
+        if devices
+            .device(approval.statement.device)
+            .is_some_and(|d| d.is_active() && approval.verify(&d.current_key()).is_ok())
+        {
+            return Ok(Some(expires));
+        }
+    }
     let decision: Option<(rtk_types::Timestamp, SignedControllerStatement)> =
         tx.get(PULL_DECISION, key)?;
-    let ends = approval
-        .map(|(expires, _)| expires)
-        .max(decision.map(|(expires, _)| expires));
-    Ok(ends.filter(|ends| now < *ends))
+    if let Some((expires, decision)) = decision
+        && expires > ctx.now
+        && crate::governance::counts_at_once(ctx, &decision)?
+    {
+        return Ok(Some(expires));
+    }
+    rtk_env::log::note!(
+        Debug,
+        rtk_env::log::Step::Consent,
+        "mention pull lacks a live approval from current keys"
+    );
+    Ok(None)
 }
 
 /// A live permission for one sender's mentions to reach this device in one space (§12.9).
@@ -524,7 +582,7 @@ impl Endpoint {
         self.run(|ctx| {
             let mut pulls = Vec::new();
             for (key, _) in ctx.tx.scan::<bool>(PULL, &[])? {
-                if let Some(expiry) = pull_expiry(ctx.tx, ctx.now, &key)? {
+                if let Some(expiry) = pull_expiry(ctx, &key)? {
                     let (space, sender) = rtk_codec::from_slice(&key)?;
                     pulls.push(MentionPullAllowance {
                         space,
@@ -602,13 +660,13 @@ impl Endpoint {
             if allow && ctx.identity()?.credential.statement.kind != rtk_proto::PrincipalKind::Human
             {
                 // Only an agent's controllers loosen its consent (§12.9).
-                if may_pull(ctx.tx, ctx.now, space, sender)? {
+                if may_pull(ctx, space, sender)? {
                     return Ok(Ok(()));
                 }
                 return Err(Outcome::SeparationRequired.into());
             }
             if allow {
-                if may_pull(ctx.tx, ctx.now, space, sender)? {
+                if may_pull(ctx, space, sender)? {
                     return Ok(Ok(()));
                 }
                 let decision = crate::TypedDecision::MentionPull {
@@ -623,16 +681,14 @@ impl Endpoint {
                     rtk_types::DurationMs::from_mins(10),
                 )?));
             }
-            ctx.tx.put(PULL, &key, &false)?;
-            ctx.tx.delete(PULL_APPROVAL, &key)?;
-            ctx.tx.delete(PULL_DECISION, &key)?;
-            ctx.tx.put(
-                PULL_GENERATION,
-                &key,
-                &generation
-                    .checked_add(1)
-                    .ok_or(SdkError::Outcome(Outcome::PolicyDenied))?,
+            hear_stop(
+                ctx,
+                space,
+                sender,
+                ctx.inner.device,
+                generation.checked_add(1).ok_or(Outcome::PolicyDenied)?,
             )?;
+            crate::blocks::tell(ctx, None)?;
             Ok(Ok(()))
         })
         .await?

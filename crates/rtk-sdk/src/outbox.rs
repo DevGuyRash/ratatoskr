@@ -1004,6 +1004,7 @@ pub(crate) fn carries_content(payload: &Payload) -> Result<bool> {
                     crate::safety::CONTROL,
                     crate::secret_word::CONTROL,
                     crate::blocks::CONTROL,
+                    crate::blocks::CHANGES_CONTROL,
                     crate::openings::CONTROL,
                     crate::admission_key::RECEIVER_CONTROL,
                     crate::admission_key::KEY_CONTROL,
@@ -1662,6 +1663,7 @@ fn takes_back(ctx: &Ctx<'_>, entry: &OutboxEntry, payload: &Payload) -> Result<b
             if name == crate::bridge_approval::DETACHED_CONTROL
                 || name == crate::secret_word::CONTROL
                 || name == crate::blocks::CONTROL
+                || name == crate::blocks::CHANGES_CONTROL
                 || name == crate::openings::CONTROL =>
         {
             Ok(true)
@@ -2727,6 +2729,32 @@ pub(crate) fn for_release(
         && let Some(bytes) = body(ctx.tx, &entry)?
     {
         let mut body = crate::store::stored_body(&bytes)?;
+        if matches!(&body.payload, Payload::Control(rtk_proto::ControlPayload::Domain {name, ..}) if name == crate::derivation::CONSENT_CONTROL)
+            && !can_unlink(ctx, &entry)?
+            && (!crate::consent::usable(ctx)?
+                || verdict(crate::derivation::send_check(ctx, entry.id, &body.payload))?.is_err())
+        {
+            // Like a burned draft, an obsolete disclosure grant must never be sent
+            // again. Only the sequenced log can settle a copy already handed over.
+            let retire = match &body.payload {
+                Payload::Control(rtk_proto::ControlPayload::Domain { name, body }) => {
+                    crate::consent::usable(ctx)? || crate::derivation::grants_consent(name, body)?
+                }
+                _ => false,
+            };
+            if retire {
+                crate::derivation::given_up(ctx, entry.space, entry.id, &body.payload)?;
+                unlink_refused(ctx, &entry)?;
+                rtk_env::log::note!(
+                    Warn,
+                    rtk_env::log::Step::Consent,
+                    "withheld obsolete publication pending sequenced evidence",
+                    space = entry.space
+                );
+                fail_burned(ctx, entry, Outcome::PolicyDenied)?;
+                return Ok(None);
+            }
+        }
         if crate::derivation::strip_withdrawn_bridges(ctx, &mut body.payload)? {
             // Preserve the outbox id and generation. Never replace a signature
             // while the broker could still accept the original.
@@ -2774,6 +2802,11 @@ pub(crate) fn for_release(
                             header: held.header,
                             annotation: held.annotation,
                         }));
+                    } else if matches!(body.payload, Payload::Request(_))
+                        && let Some(parent) = entry.meta.parent_request
+                    {
+                        let held = crate::request::require(ctx.tx, entry.space, parent)?;
+                        crate::safety::require_current(ctx, &held)?;
                     }
                     send_audit(ctx, entry.space, &body.payload)
                 },
@@ -3035,6 +3068,7 @@ fn sendable<T>(
     if crate::contradiction::device_lost(ctx.tx)? {
         return Ok(Vec::new());
     }
+    crate::safety::forward_changes(ctx)?;
     let mut out = Vec::new();
     let rotating = crate::device_rotation::under_way(ctx.tx)?;
     let mut spaces = space::all(ctx.tx)?;

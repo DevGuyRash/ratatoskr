@@ -1379,6 +1379,56 @@ async fn a_partner_request_follows_a_parent_on_the_home_broker() {
         .authorize_tool(message, "send".into(), Vec::new())
         .await
         .unwrap();
+    let narrower = rtk_policy::Constraint::Operation("progress.send".into());
+    let change = endpoint
+        .add_request_constraints(home, parent, [narrower.clone()].into())
+        .await
+        .unwrap();
+    bob.client.wait_accepted(change, sdk::WAIT).await.unwrap();
+    sdk::eventually(recipient, || async {
+        recipient
+            .inherited_constraints(space, child)
+            .await
+            .unwrap()
+            .as_set()
+            .contains(&narrower)
+    })
+    .await;
+    assert!(
+        recipient
+            .authorize_tool(message, "send".into(), Vec::new())
+            .await
+            .is_err()
+    );
+    let cancel = endpoint
+        .safety_control(
+            home,
+            rtk_delivery::SafetyCommand::Cancel {
+                request: parent,
+                cleanup: vec![],
+                reason: "parent stopped".into(),
+            },
+        )
+        .await
+        .unwrap();
+    bob.client.wait_accepted(cancel, sdk::WAIT).await.unwrap();
+    sdk::eventually(recipient, || async {
+        recipient
+            .cancellation(space, child)
+            .await
+            .unwrap()
+            .is_some()
+    })
+    .await;
+    let parent = submit(home, None, false).await;
+    let restriction = endpoint
+        .add_request_constraints(home, parent, [limit.clone()].into())
+        .await
+        .unwrap();
+    bob.client
+        .wait_accepted(restriction, sdk::WAIT)
+        .await
+        .unwrap();
     bob.client.stop().await.unwrap();
     let after = endpoint.space_info(space).await.unwrap().cursor;
     let carried = submit(space, Some(parent), true).await;

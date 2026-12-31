@@ -284,7 +284,7 @@ pub(crate) fn apply(
                 Some((ResultStatus::Failed(outcome), _)) => Some(outcome),
                 None => return Err(Outcome::DependencyMissing.into()),
             };
-            let outcome = outcome.map(|outcome| crate::request::became(ctx, &held, outcome));
+            let outcome = outcome.map(|outcome| crate::request::became(&held, outcome));
             if actual != outcome {
                 return Err(Outcome::HeaderMismatch.into());
             }
@@ -457,6 +457,9 @@ impl Endpoint {
                     return Err(Outcome::PolicyDenied.into());
                 }
                 let held = crate::request::require(ctx.tx, space, request)?;
+                if !resume {
+                    crate::safety::require_current(ctx, &held)?;
+                }
                 let work = if resume {
                     crate::dispatch::revalidate_execution(ctx, &record, held.message())?
                 } else if crate::safety::asked_before(ctx, held.message())? {
@@ -464,7 +467,6 @@ impl Endpoint {
                 } else if !wait_gate(ctx, held.message())? {
                     Err(Outcome::DependencyMissing)
                 } else {
-                    crate::safety::require_constraints(ctx, held.message())?;
                     crate::dispatch::revalidated(ctx, &record, held.message())?
                 };
                 work.map_err(SdkError::Outcome)?;

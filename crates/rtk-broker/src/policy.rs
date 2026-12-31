@@ -164,6 +164,9 @@ pub struct SpacePolicy {
     pub max_hops: u32,
     /// Monetary slices. A signed header budget claim reserves its maximum before acceptance.
     pub budgets: BTreeMap<String, crate::budget::BudgetSlice>,
+    /// Position through which the publisher applied sealed spending restrictions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spend_through: Option<rtk_types::Seq>,
     /// Whether the space allows webhooks (§17.3). Where it does not, no role grants one.
     #[serde(default = "allowed", skip_serializing_if = "is_allowed")]
     pub webhooks: bool,
@@ -255,6 +258,7 @@ impl SpacePolicy {
             card: None,
             max_hops: crate::config::DEFAULT_MAX_HOPS,
             budgets: BTreeMap::new(),
+            spend_through: None,
             webhooks: true,
             only_thread: None,
             awaiting_card: false,
@@ -505,6 +509,7 @@ impl SpacePolicy {
         let assigned = current.assigned();
         let mut unchanged = assigned.clone();
         unchanged.generation = self.generation;
+        unchanged.spend_through = self.spend_through;
         // Extending a deadline confers authority just as adding the right does.
         self.assigned() == unchanged
             && !self.clone().retain_wake_limits(current, at)

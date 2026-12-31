@@ -949,6 +949,9 @@ impl Endpoint {
                 .as_ref()
                 .map(|p| p.bridge_attachments.clone())
                 .unwrap_or_default();
+            if !crate::consent::usable(ctx)? {
+                return crate::derivation::publish_withdrawal(ctx, &record);
+            }
             let waits = crate::derivation::renewable_projection(ctx, space, me)?.is_none();
             let aged = old.as_ref().is_some_and(|old| {
                 !waits
@@ -969,7 +972,7 @@ impl Endpoint {
                 bridge_attachments: named,
                 published_at: ctx.now,
             };
-            crate::derivation::queue_projection(ctx, record.main_thread, &projection).map(Some)
+            crate::derivation::queue_bridges(ctx, record.main_thread, &projection, &held).map(Some)
         })
         .await
     }

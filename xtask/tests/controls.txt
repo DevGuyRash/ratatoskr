@@ -60,6 +60,7 @@ rtk-sdk.missed-copy/1
 rtk-sdk.observation/1
 rtk-sdk.on-behalf-of
 rtk-sdk.org-root
+rtk-sdk.private-consent
 rtk-sdk.reconciliation
 rtk-sdk.reconciliation-note
 rtk-sdk.report-offer/1

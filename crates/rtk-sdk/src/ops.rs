@@ -364,6 +364,8 @@ pub struct RequestSnapshot {
     pub deadline: Timestamp,
     pub state: rtk_delivery::RequestState,
     pub accepted: bool,
+    /// While evidence is held by an open dispute, the principals who may resolve it.
+    pub dispute_resolvers: BTreeSet<PrincipalId>,
     pub outcome: Option<Outcome>,
     pub result: Option<(ResultStatus, MessageRef)>,
     pub claim: Option<(DeviceId, Generation, Timestamp)>,
@@ -811,6 +813,16 @@ pub(crate) fn apply_sequenced(
 ) -> Result<Option<Outcome>> {
     let message = annotation.statement.message_ref();
     let at = annotation.statement.delivered_at;
+    if matches!(
+        header.statement.claimed_state_change,
+        Some(StateChange::RoleChange | StateChange::AuthorityChange)
+    ) {
+        let key = message.space.as_bytes();
+        let kind = crate::local_broker::SPENDING_CHANGE;
+        if ctx.tx.get::<Seq>(kind, key)? < Some(message.seq) {
+            ctx.tx.put(kind, key, &message.seq)?;
+        }
+    }
     // Of the space's own state this is judged where that is. A close counts by its header alone.
     if crate::state_control::lasts(&body.payload)
         && crate::state_control::of(&body.payload).is_none()
@@ -980,15 +992,21 @@ pub(crate) fn apply_sequenced(
                 }
             }
             crate::consent::PUBLISHED_CONTROL => {
-                // Only a newer projection can replace the one already held.
-                rtk_env::log::note!(
-                    Debug,
-                    rtk_env::log::Step::Consent,
-                    "checking contact publication in sequence",
-                    message,
-                    history_only
-                );
-                crate::consent::apply_published(ctx, record.space, sender, bytes)?;
+                if let Err(outcome) = receive::verdict(crate::consent::apply_published(
+                    ctx,
+                    record.space,
+                    sender,
+                    bytes,
+                ))? {
+                    rtk_env::log::note!(
+                        Warn,
+                        rtk_env::log::Step::Consent,
+                        "ignored invalid or superseded contact rules",
+                        sender,
+                        outcome
+                    );
+                    return Ok(Some(outcome));
+                }
             }
             crate::approval::REVOKE_CONTROL
             | crate::safety::CONTROL
@@ -1270,8 +1288,8 @@ pub(crate) fn apply_sequenced(
                 }
             }
             // Also from a stale bundle: the later decision holds, whichever arrives first.
-            crate::blocks::CONTROL if !own => {
-                let heard = crate::blocks::receive(ctx, record, sender, bytes);
+            crate::blocks::CONTROL | crate::blocks::CHANGES_CONTROL if !own => {
+                let heard = crate::blocks::receive(ctx, record, sender, name, bytes);
                 if let Err(outcome) = receive::verdict(heard)? {
                     tracing::info!(target: "rtk_sdk", %outcome, "ignored a word on blocks");
                 }
@@ -2080,11 +2098,12 @@ impl Endpoint {
                 {
                     return Err(Outcome::SeparationRequired.into());
                 }
-                if let Some(old) = &old {
-                    rtk_policy::validate_narrowing(old, new)?;
-                    crate::identity_bindings::retain_manifest(ctx, old)?;
+                if old.is_some() {
+                    crate::governance::install_narrowing(ctx, new)?;
+                    crate::blocks::tell(ctx, None)?;
+                } else {
+                    ctx.tx.put(kind::SINGLETON, CONSENT, new)?;
                 }
-                ctx.tx.put(kind::SINGLETON, CONSENT, new)?;
             }
             if let Some(policy) = &policy {
                 ctx.tx.put(kind::SINGLETON, AGENT_POLICY, policy)?;
@@ -4173,7 +4192,7 @@ pub(crate) fn snapshot(
                 .or(outcome);
         }
     }
-    let outcome = outcome.map(|outcome| crate::request::became(ctx, &record, outcome));
+    let outcome = outcome.map(|outcome| crate::request::became(&record, outcome));
     Ok(RequestSnapshot {
         space: record.space,
         message: Some(record.message()),
@@ -4182,6 +4201,7 @@ pub(crate) fn snapshot(
         deadline: record.deadline,
         state: lifecycle.state(),
         accepted: lifecycle.accepted(),
+        dispute_resolvers: crate::request_lifecycle::dispute_resolvers(ctx, &record)?,
         last_generation,
         outcome,
         result: record.result,
@@ -4231,6 +4251,7 @@ pub(crate) fn queued_request(
         message: None,
         state: lifecycle.state(),
         accepted: false,
+        dispute_resolvers: BTreeSet::new(),
         result: None,
         claim: None,
         last_generation: Generation(0),
@@ -4240,40 +4261,48 @@ pub(crate) fn queued_request(
 
 pub(crate) const FOREIGN_PARENT: &str = "outbox-parent-space";
 
-/// Same-space parents take precedence. A scoped delegate may not search other spaces.
-/// Resolve a remote request only from readable, authenticated history (§6.4).
+/// The target broker resolves a local parent first. Else require one
+/// authenticated, readable origin. A delegate never borrows the host's read
+/// authority, and an inaccessible origin looks just like an absent one.
 pub(crate) fn parent_record(
     ctx: &Ctx<'_>,
     space: SpaceId,
     parent: RequestId,
 ) -> Result<crate::request::RequestRecord> {
-    if let Some(record) = crate::request::load(ctx.tx, space, parent)? {
-        crate::safety::require_constraints(ctx, record.message())?;
-        return Ok(record);
-    }
-    let mut found = None;
-    if ctx.delegate.is_none() {
+    let held = if let Some(local) = crate::request::load(ctx.tx, space, parent)? {
+        local
+    } else {
         let me = ctx.principal()?;
-        for origin in crate::space::all(ctx.tx)? {
-            if origin.space == space
-                || !origin.policy.holds_at(me, "read", ctx.now)
-                || !origin.is_operational()
-                || crate::sequencer::id(ctx, origin.space)? == crate::sequencer::id(ctx, space)?
-            {
+        let mut found = None;
+        for origin in crate::request::origins(ctx.tx, parent)? {
+            let Some(record) = crate::space::find(ctx.tx, origin)? else {
+                continue;
+            };
+            if !record.policy.holds_at(me, "read", ctx.now) || !record.is_operational() {
                 continue;
             }
-            if let Some(held) = crate::request::load(ctx.tx, origin.space, parent)?
-                && !held.history_only
-                && found.replace(held).is_some()
-            {
+            let held = crate::request::require(ctx.tx, origin, parent)?;
+            if held.history_only || crate::request::refused(ctx.tx, &held)? {
+                continue;
+            }
+            if ctx.delegate.is_some() {
+                let read = rtk_policy::OperationRequest {
+                    space: Some(origin),
+                    thread: Some(held.header.statement.thread),
+                    ..rtk_policy::OperationRequest::new(crate::GATEWAY_READ, Vec::new())
+                };
+                if crate::receive::verdict(crate::delegate::require(ctx, &read))?.is_err() {
+                    continue;
+                }
+            }
+            crate::sequencer::verify_item(ctx, &held.annotation)?;
+            if found.replace(held).is_some() {
                 return Err(Outcome::TargetMismatch.into());
             }
         }
-    }
-    let held = found.ok_or(Outcome::DependencyMissing)?;
-    crate::sequencer::verify_item(ctx, &held.annotation)?;
-    crate::safety::boundary(ctx, held.space, parent)?;
-    crate::safety::require_constraints(ctx, held.message())?;
+        found.ok_or(Outcome::DependencyMissing)?
+    };
+    crate::safety::require_current(ctx, &held)?;
     Ok(held)
 }
 

@@ -16980,6 +16980,24 @@
               "value"
             ],
             "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Claim a direct child of this request in the same space.",
+            "properties": {
+              "kind": {
+                "const": "children",
+                "type": "string"
+              },
+              "value": {
+                "$ref": "#/components/schemas/RequestId"
+              }
+            },
+            "required": [
+              "kind",
+              "value"
+            ],
+            "type": "object"
           }
         ]
       },

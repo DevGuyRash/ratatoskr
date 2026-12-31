@@ -106,6 +106,9 @@ fn graph_cap_fails_closed_and_expired_edges_free_capacity() {
         cycles.record_edge(t(0), p(2), p(3)),
         Ok(CycleDecision::Allowed)
     );
+    assert!(cycles.can_track(t(0), p(1), p(2)));
+    assert!(!cycles.can_track(t(0), p(3), p(4)));
+    assert!(cycles.can_track(t(10), p(3), p(4)));
     assert_eq!(
         cycles.record_edge(t(0), p(3), p(4)),
         Err(WakeError::Overloaded)

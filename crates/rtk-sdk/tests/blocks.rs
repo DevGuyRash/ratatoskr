@@ -68,7 +68,11 @@ async fn a_block_holds_on_every_device_of_the_person() {
         ConsentAction::Dispatch,
         ConsentAction::Wake,
     ];
-    phone.narrow_consent(&pki, vec![asks], &keep).await;
+    phone.narrow_consent(&pki, vec![asks.clone()], &keep).await;
+    eventually(&desk.endpoint, || async {
+        common::consent::manifest(&desk).await.rules.contains(&asks)
+    })
+    .await;
     let template = pki.template(SpaceTemplate::Team);
     let team = bob.endpoint.create_space(template, SpaceKind::Group).await;
     let team = team.unwrap();
@@ -384,4 +388,80 @@ async fn a_newer_backup_keeps_a_second_block_after_an_old_lift() {
     for client in [d, t] {
         client.close().await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_clear_and_a_pull_stop_reach_the_other_device() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let mut desk = Member::enroll(&pki, 8_271, PrincipalKind::Human).await;
+    let phone = desk.link_device(&pki, 8_272).await;
+    introduce(&desk, &phone).await;
+    let (d, p) = (online(&broker, &desk).await, online(&broker, &phone).await);
+    let space = note_to_self(&pki, &desk, &d, &phone).await;
+    let hours = Some(rtk_types::QuietHours {
+        from_minute: 30,
+        until_minute: 60,
+        utc_offset_minutes: 0,
+        ceiling: rtk_types::WakeLevel::None,
+    });
+    desk.endpoint
+        .set_and_publish_quiet_hours(&d, hours)
+        .await
+        .unwrap();
+    eventually(&phone.endpoint, || async {
+        phone.endpoint.quiet_hours().await.unwrap().hours == hours
+    })
+    .await;
+    let who = PrincipalId::from_bytes([29; 16]);
+    let Err(rtk_sdk::SdkError::CeremonyRequired(proposal)) =
+        desk.endpoint.allow_mention_pull(space, who, true).await
+    else {
+        panic!("missing pull decision");
+    };
+    desk.endpoint
+        .verify_client_release(
+            common::release::reviewed(1),
+            common::release::update(1, pki.now(), &[1, 2]),
+            0,
+        )
+        .await
+        .unwrap();
+    let proposal = desk.endpoint.proposal(proposal).await.unwrap();
+    let approval = desk
+        .endpoint
+        .confirm_proposal(
+            proposal.proposal,
+            rtk_proto::CeremonyDecision::Confirm,
+            rtk_proto::CeremonyChannel::SeparateDevice,
+        )
+        .await
+        .unwrap();
+    desk.endpoint.confirm_mention_pull(approval).await.unwrap();
+    assert_eq!(
+        desk.endpoint.mention_pull_allowances().await.unwrap().len(),
+        1
+    );
+    phone
+        .endpoint
+        .allow_mention_pull(space, who, false)
+        .await
+        .unwrap();
+    phone
+        .endpoint
+        .set_and_publish_quiet_hours(&p, None)
+        .await
+        .unwrap();
+    eventually(&desk.endpoint, || async {
+        desk.endpoint.quiet_hours().await.unwrap().hours.is_none()
+            && desk
+                .endpoint
+                .mention_pull_allowances()
+                .await
+                .unwrap()
+                .is_empty()
+    })
+    .await;
+    d.close().await;
+    p.close().await;
 }

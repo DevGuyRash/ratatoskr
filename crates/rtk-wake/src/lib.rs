@@ -906,6 +906,15 @@ pub fn grant_wake(input: WakeGrantInput<'_>) -> Result<WakeGrant, WakeError> {
         });
     }
 
+    if !cycles.can_track(now, sender, recipient) {
+        return Ok(WakeGrant {
+            requested,
+            granted: WakeLevel::None,
+            reason: Some(WakeReason::RateLimit),
+            coalesced: false,
+            coalesced_level: None,
+        });
+    }
     let duration = rights.role_window();
     let window = DispatchWindow::current(budgets.role_charges.get(&sender), now, duration);
     let used = window.used;
@@ -1482,6 +1491,22 @@ impl WakeCycleDetector {
             max_edges,
             min_traversals,
         }
+    }
+
+    /// Admission before charging a wake. Saturation leaves existing senders
+    /// running and new edges inbox-only until the first inactive edge expires.
+    pub fn can_track(&self, now: Timestamp, sender: PrincipalId, recipient: PrincipalId) -> bool {
+        sender == recipient
+            || self
+                .edges
+                .get(&sender)
+                .is_some_and(|out| out.contains_key(&recipient))
+            || self.edges.values().map(BTreeMap::len).sum::<usize>() < self.max_edges
+            || self
+                .edges
+                .values()
+                .flat_map(BTreeMap::values)
+                .any(|(last, _)| now.saturating_since(*last) >= self.window)
     }
 
     pub fn record_edge(
