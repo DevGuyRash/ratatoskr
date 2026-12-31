@@ -483,7 +483,6 @@ Open:
 
 - **Installed bridges to anything but Slack** were not tried.
 - **A real host.** The guest is one kernel and one systemd version, without a security module, package manager, desktop or network.
-- **A bridge that is an organization of its own** cannot enter its operator's spaces. With a custodian on another machine the workers of bridges and notices have no path either.
 - **Two versions with different stores.** No two released versions exist, so going back was shown with files in place of a store.
 
 ## macOS system install
@@ -541,7 +540,6 @@ The daemon creates, lists, revokes and explains handles (L0), snapshots and past
 - **No bridge has met a real provider.** The journeys (`rtkd-core/tests/bridge_platforms.rs`) run the shipped code inside the test against stand-ins for Slack, GitHub, Discord, SMS, Teams, Matrix and Telegram. [The milestones](../crates/rtkd-core/bridge-milestones.json) say what each was tested with.
 - **An ordinary install cannot run one,** because its custodian is SC-3. The journeys declare SC-2. On an installed service only Slack was tried, in the [system install](#linux-system-install)'s guest.
 - **The operator creates a bridge's credential in a space only the bridge belongs to** (PRD §17.3, §17.5): `up`, then `secret put` through the bridge's own API. Sealing it from a space of the operator's own has no journey.
-- **Remote custodian role** (PRD §17.5). Local and installed bridge custodians accept bound uses only. The remote custodian host has no separate bridge enrollment mode.
 - **A bridge's old drop box for secrets can wait for ever.** One made before the rule above, whose deposits are to have a contained use, takes deposits that the bridge then cannot import. It tries again each round and says so only in its debug log ("secret deposit deferred", `rtkd-core/src/link_duties.rs`). *By hand:* end the link and make one with bound uses.
 - **The preflight of a use by a tool in a bridge** does not foretell that the use is refused (by reading, not tried; `rtkd-core/src/ops/diagnostics.rs`). The refusal itself comes before anybody is asked to confirm.
 - **A bridge can try once more to admit somebody whom the broker just refused** (PRD §17.6; by reading, not tried; `under_way` in `rtk-bridges/src/dialogue.rs`). When the daemon's maintenance hears the refusal first, the bridge finds nothing under way and uses the same consent again while that is good, an hour at most. A withdrawn invitation or a no from the person still ends it.

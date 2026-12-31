@@ -35,7 +35,7 @@ Discovery is the `lan` feature, which is on by default. An announcement carries 
 `rtk install --system` (or `rtkd install --system`) run as root installs the PRD §17.5 system construction, whose custodian earns SC-2. Nothing elevates: another user is refused before anything changes. A first installation names the existing account that operates the services, the executable with its release record, and the release trust to pin:
 
 ```sh
-rtk install --system --operator alice --release-trust release-trust.rce --executable ./rtkd --release release.rce --conformance conformance.rce [--cell-init rtk-cell-init] [--bridge slack=bridge.toml] [--network SERVICE=FILE] [--broker SERVICE=FILE] [--kt-trust SERVICE=FILE]
+rtk install --system --operator alice --release-trust release-trust.rce --executable ./rtkd --release release.rce --conformance conformance.rce [--cell-init rtk-cell-init] [--bridge slack=bridge.toml] [--network SERVICE=FILE] [--broker SERVICE=connection.toml]
 ```
 
 This first command runs as root whatever `rtk` and `rtkd` are, before anything has checked them. Take both from the signed distribution into a directory only root can write to, check them there, and run them by that path. A copy on your own `PATH` is one your agents can replace.
@@ -51,7 +51,7 @@ What may be installed is decided by `release`, the rule every signed update foll
 
 Each endpoint and bridge service (`endpoint`, and one `bridge-<platform>` per bridge) runs as its own user, `rtk-endpoint` or `rtk-bridge-<platform>`. Each has a custodian of its own, which runs as a user of its own too, `rtk-custodian-<service>`. No other account can list its state under `/var/lib/rtk-custodian-<service>`, also not another custodian. A custodian's control socket admits one client: the user of the service it was installed for, by `SO_PEERCRED`, holding a seed that systemd hands to those two units alone (`LoadCredential=`). The binary is `/opt/ratatoskr/rtkd`. Each service runs a link to it, `/opt/ratatoskr/<service>/rtkd`, beside the record of what that build earns, so that one service can stay at the version before or be removed alone. Configuration and the receipt are in `/etc/ratatoskr`. All of it is root's. The operator's account, under which their agents also run, reaches a service only through its local API at `/run/rtk-<service>/rtkd.sock`; `rtk --service endpoint …` and `rtkd token --service endpoint` use it with the operator's own credential.
 
-For a gateway, supply `--broker gateway=FILE --kt-trust gateway=TRUST_FILE` with the RCE-encoded `RemoteBrokerProvision` and matching `KtTrust` from its enrollment. For private destinations, use `--network gateway=NETWORK_FILE` to provision the gateway custodian.
+`--broker SERVICE=FILE` takes the connection file that the broker’s operator hands out. Compare its fingerprint first: `rtk connect FILE` without `--fingerprint` shows it and changes nothing. For pins without the log’s trust, such as the RCE-encoded `RemoteBrokerProvision` of a gateway’s enrollment, add `--kt-trust SERVICE=TRUST_FILE` with the matching `KtTrust`. For private destinations, use `--network gateway=NETWORK_FILE` to provision the gateway custodian.
 
 On Linux and macOS the same installer can add a [separately released gateway](../rtk-gateway/README.md#same-machine-custody). Its supervisor and program run as `rtk-gateway` and its custodian runs as `rtk-custodian-gateway`. Only the service account has the gateway management socket. Agents reach its REST interface with their own delegate credentials. The installation gives the gateway no operator API token.
 
@@ -172,7 +172,15 @@ The controller class follows from signed evidence in the principal's identity jo
 
 ## A bridge in an organization
 
-A bridge without a configured broker is an organization of its own. To enroll one in an organization that runs its own identity authority, give the installer that organization's broker and key-transparency trust (`--broker bridge-slack=FILE --kt-trust bridge-slack=FILE`). The operator then runs `rtk --service bridge-slack enroll`, and a person of the organization approves the code on their own device with a plan whose kind is `Service` and whose key custody names the operator in the bridge's configuration; any other is refused. After `rtk --service bridge-slack enroll --poll-device-code TICKET` and `up`, the organization's authority declares the bridge and publishes its custodian, which earns SC-2 as above.
+A bridge without a configured broker is an organization of its own, and its conversations reach nobody else’s spaces. One identity belongs to one organization, so say where a bridge belongs when you install it, before its first `up`. One that already founded its own is [removed](#linux-system-install) with `--remove` and installed again. There are three places for it:
+
+- **The organization your installed endpoint founded** with `rtk up`. Its broker serves this machine alone and keeps its connection file in its state: `sudo /opt/ratatoskr/rtkd install --system --bridge slack=bridge.toml --broker bridge-slack=/var/lib/rtk-endpoint/broker/connection.toml` (on Windows `C:\ProgramData\Ratatoskr\services\rtk-endpoint\state\broker\connection.toml`). Then `rtk --service endpoint enroll --issue-ticket --operated-by "NAME"` prints an invitation, with the operator that the bridge’s configuration names, and `rtk --service bridge-slack enroll --ticket @invitation` uses it.
+- **The organization of a server** you or somebody else runs: the same with the server’s `connection.toml` and an invitation from its operator.
+- **A partner organization**, whose spaces reach yours over a [partnership](../../docs/operations.md#share-spaces-with-another-organizations-server): give the bridge that organization’s connection and `--partner-orgs bridge-slack=LIST`.
+
+In every case the endpoint then invites the bridge’s principal into the space and attaches it.
+
+To enroll a bridge in an organization that runs its own identity authority without an invitation, the operator runs `rtk --service bridge-slack enroll`, and a person of the organization approves the code on their own device with a plan whose kind is `Service` and whose key custody names the operator in the bridge's configuration; any other is refused. After `rtk --service bridge-slack enroll --poll-device-code TICKET` and `up`, the organization's authority declares the bridge and publishes its custodian, which earns SC-2 as above.
 
 ## Recovering after losing every device
 
@@ -349,6 +357,8 @@ rtkd remote-custodian connect --state-dir STATE --owner PUBLIC_KEY --code CODE <
 ```
 
 For each input copy the preceding step’s `handover` text. The infrastructure authority keeps its signing key in its own protected directory and gives both operators its public key through a separate trusted channel. Use canonical lowercase physical controller identifiers, including any parent hypervisor or container host. Never sign for a guest under the daemon’s control. Re-admit and repeat the check on a change of machine, owner or client key. Stop service before a transfer. The signature, distinct declared controllers, custodian installation and paired keys are checked. Actual ownership is declared and requires independent operational review.
+
+For an **installed service** the choice is the administrator’s. Install the service first. Then, as administrator, run `request` and `connect` with a private directory of your own as `STATE`, and give that directory to the installer: `sudo /opt/ratatoskr/rtkd install --system --remote-custodian endpoint=DIR`. From its next start the service uses that custodian, and its own stays installed and idle. The installer keeps the client key sealed for that service. Delete the directory afterwards. After a new `connect` name it again. `--remote-custodian endpoint=` with nothing after the equals sign gives the service its own custodian back. A bridge needs a custodian that was made with `init --bridge`, which takes secrets with bound uses only. That cannot be changed later.
 
 `connect` writes the `[custodian]` table of `daemon.toml` and says whether it reached the custodian. From its next start the daemon runs no custodian of its own, and secrets that its own custodian held are not moved. `serve` runs in the foreground: let that machine's service manager keep it running, under an account of its own. Only an explicit custody backup preserves this custodian’s keys. Keep the means to replace each credential separately.
 

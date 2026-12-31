@@ -15,7 +15,7 @@ use std::{
         fs::{MetadataExt, PermissionsExt},
         process::CommandExt,
     },
-    path::Path,
+    path::{Path, PathBuf},
     process::Command,
 };
 
@@ -113,6 +113,7 @@ fn named(name: &str) -> SystemInstaller {
         bridges: Default::default(),
         networks: Default::default(),
         brokers: Default::default(),
+        remote_custodians: Default::default(),
         kt_trust: Default::default(),
         partner_orgs: Default::default(),
         backup_keys: Default::default(),
@@ -195,6 +196,10 @@ fn image() {
         installer.operator = operator.map(str::to_owned);
         refused(installer.apply(), outcome);
     }
+    // A service is paired with a custodian on another machine once it stands, not before.
+    let mut early = first.clone();
+    early.remote_custodians = [(Service::Endpoint, PathBuf::new())].into();
+    refused(early.apply(), Outcome::NotFound);
     assert!(!at("etc/ratatoskr").exists() && !at("opt").exists());
     // An account of that name that the installer did not make is never adopted.
     let accounts = std::fs::read(at("etc/passwd")).unwrap();
@@ -239,6 +244,16 @@ fn image() {
             .symlink_metadata()
             .is_ok()
     );
+
+    // Which custodian on another machine a service uses is kept like its other configuration, and
+    // an upgrade that does not name it leaves it.
+    let mut chosen = first.clone();
+    chosen.remote_custodians = [(Service::Endpoint, PathBuf::new())].into();
+    chosen.apply().unwrap();
+    let kept = "etc/ratatoskr/remote-custodian-endpoint.rce";
+    assert_eq!(owner(kept), (0, 0o644));
+    first.apply().unwrap();
+    assert_eq!(owner(kept), (0, 0o644));
 
     // Another account can hold a lock on whatever it can open, and that is nothing of the
     // installer's (finding 5).

@@ -49,6 +49,9 @@ pub struct RemoteConfig {
     /// Independently pinned infrastructure declaration (canonical base64), absent at SC-3.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ownership: Option<String>,
+    /// It was set up for a bridge and takes bound uses only (§17.5, §17.6).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bridge: bool,
 }
 impl RemoteConfig {
     pub fn validate(&self) -> Result<()> {

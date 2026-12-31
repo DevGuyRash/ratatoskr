@@ -941,6 +941,7 @@ fn a_system_installation_requires_root_before_mutation() {
         bridges: Default::default(),
         networks: Default::default(),
         brokers: Default::default(),
+        remote_custodians: Default::default(),
         kt_trust: Default::default(),
         partner_orgs: Default::default(),
         backup_keys: Default::default(),

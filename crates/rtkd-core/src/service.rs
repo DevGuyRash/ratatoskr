@@ -18,6 +18,20 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    windows
+))]
+mod elsewhere;
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    windows
+))]
+pub use elsewhere::remote_custodian;
 #[cfg(target_os = "freebsd")]
 mod freebsd;
 mod launchd;
@@ -499,6 +513,41 @@ pub(crate) fn backup_key(
     configuration(service, "backup-key")?
         .map(|bytes| rtk_codec::from_slice(&bytes).map_err(|_| Error::malformed("backup key")))
         .transpose()
+}
+
+/// What an installer keeps of a broker file: the broker's pins, and the trust in its log where the
+/// file is the connection file that the broker's operator hands out. Such a file names both.
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    windows
+))]
+fn given_broker(bytes: Vec<u8>) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
+    let Some(connection) = std::str::from_utf8(&bytes)
+        .ok()
+        .and_then(|text| rtk_sdk::provision::Connection::from_toml(text).ok())
+    else {
+        crate::endpoint::decode_remote_provision(&bytes)?;
+        return Ok((bytes, None));
+    };
+    Ok((
+        rtk_codec::to_vec(&connection.broker).map_err(crate::ops::domain)?,
+        Some(rtk_codec::to_vec(&connection.kt).map_err(crate::ops::domain)?),
+    ))
+}
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    windows
+))]
+fn not_installed_yet() -> Error {
+    Error::refused(
+        rtk_types::Outcome::NotFound,
+        "install this service first, then pair it with a custodian on another machine",
+    )
 }
 
 /// What an installer keeps of the text `rtkd recovery backup-key` printed, after it told the

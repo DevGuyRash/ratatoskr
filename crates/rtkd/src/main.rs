@@ -548,6 +548,9 @@ enum RemoteStep {
         /// Neither external source alone earns SC-1 or attests the hardware.
         #[arg(long, value_name = "NAME")]
         secret_service: Option<String>,
+        /// The daemon it serves is a bridge: it takes secrets with bound uses only.
+        #[arg(long)]
+        bridge: bool,
     },
     /// On the custodian's machine, after each update of this program: take the release signers'
     /// conformance record for the new build. A running custodian states its class with it when it
@@ -1100,11 +1103,18 @@ struct InstallArgs {
     /// The destinations a service's custodian may reach, when they are not public.
     #[arg(long = "network", value_name = "SERVICE=FILE")]
     networks: Vec<String>,
-    /// A service's remote broker and its pinned trust.
+    /// A service's broker: the connection file its operator hands out, compared by its fingerprint,
+    /// or the pins alone.
     #[arg(long = "broker", value_name = "SERVICE=FILE")]
     brokers: Vec<String>,
-    /// The key-transparency log a service's remote broker hosts. Name it with every `--broker`: a
-    /// service without it can be introduced to nobody there.
+    /// The custodian on another machine that an installed service uses in place of its own: the
+    /// directory in which `rtkd remote-custodian request` and `connect` paired it. `SERVICE=`
+    /// gives the service its own one back.
+    #[cfg(feature = "remote-custodian")]
+    #[arg(long = "remote-custodian", value_name = "SERVICE=DIR")]
+    remote_custodians: Vec<String>,
+    /// The key-transparency log a service's remote broker hosts, where `--broker` names the pins
+    /// alone: a service without it can be introduced to nobody there.
     #[arg(long = "kt-trust", value_name = "SERVICE=FILE")]
     kt_trust: Vec<String>,
     /// The partner organizations a service trusts, as `rtkd org-root partners` signed them.
@@ -2523,6 +2533,10 @@ fn install(args: InstallArgs) -> Result<()> {
             bridges,
             networks: named(args.networks, Service::parse)?,
             brokers: named(args.brokers, Service::parse)?,
+            #[cfg(feature = "remote-custodian")]
+            remote_custodians: named(args.remote_custodians, Service::parse)?,
+            #[cfg(not(feature = "remote-custodian"))]
+            remote_custodians: Default::default(),
             kt_trust: named(args.kt_trust, Service::parse)?,
             partner_orgs: named(args.partner_orgs, Service::parse)?,
             backup_keys: named(args.backup_keys, Service::parse)?,
@@ -2583,6 +2597,7 @@ async fn remote_custodian(step: RemoteStep) -> Result<()> {
             pkcs11_token,
             pkcs11_id,
             secret_service,
+            bridge,
         } => {
             use remote_host::KeySource;
             let source = match (pkcs11_module, pkcs11_token, pkcs11_id, secret_service) {
@@ -2606,6 +2621,7 @@ async fn remote_custodian(step: RemoteStep) -> Result<()> {
                 release_trust.as_deref(),
                 conformance.as_deref(),
                 source,
+                bridge,
             )
             .await
         }
@@ -2867,7 +2883,33 @@ async fn run(
     }
     // A configured remote custodian (§17.5, SC-1) replaces the custodian child: no local
     // custodian runs, and every gate call goes to its use API.
-    let remote = config.remote_custodian().cloned();
+    // An installed service takes that choice from its administrator alone.
+    let remote = match &installed {
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "freebsd",
+            windows
+        ))]
+        Some((service, _)) => rtkd_core::service::remote_custodian(*service)?,
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "freebsd",
+            windows
+        )))]
+        Some(never) => match *never {},
+        None => config.remote_custodian().cloned(),
+    };
+    if let Some(remote) = &remote
+        && bridge.is_some()
+        && !remote.bridge
+    {
+        return Err(Error::refused(
+            Outcome::PolicyDenied,
+            "a bridge's custodian lets a secret into bound uses only; set that machine's up with `rtkd remote-custodian init --bridge`",
+        ));
+    }
     // The authority is supervised where the operator provisioned its root-signed configuration.
     // It serves enrollment and status monitoring and nothing the endpoint needs, so neither a
     // configuration that authorizes nothing nor a role that cannot start stops the daemon:

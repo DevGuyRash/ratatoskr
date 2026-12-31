@@ -75,6 +75,9 @@ pub struct SystemInstaller {
     pub bridges: BTreeMap<BridgePlatform, PathBuf>,
     pub networks: BTreeMap<Service, PathBuf>,
     pub brokers: BTreeMap<Service, PathBuf>,
+    /// The directory in which a service was paired with a custodian on another machine. An empty
+    /// one gives the service its own custodian back.
+    pub remote_custodians: BTreeMap<Service, PathBuf>,
     pub kt_trust: BTreeMap<Service, PathBuf>,
     pub partner_orgs: BTreeMap<Service, PathBuf>,
     pub backup_keys: BTreeMap<Service, PathBuf>,
@@ -1032,8 +1035,10 @@ impl SystemInstaller {
         }
         let mut anchors = BTreeMap::new();
         for (service, path) in &self.brokers {
-            let bytes = source(path, MAX_FILE)?;
-            crate::endpoint::decode_remote_provision(&bytes)?;
+            let (bytes, log) = super::given_broker(source(path, MAX_FILE)?)?;
+            if let Some(log) = log {
+                files.insert(service.configured("kt-trust", "rce"), log);
+            }
             if self.partner_orgs.contains_key(service) {
                 anchors.insert(*service, bytes.clone());
             }
@@ -1054,6 +1059,20 @@ impl SystemInstaller {
             let previous = held(&service.configured("partner-orgs", "rce"))?;
             crate::partners::check_service(broker.as_deref(), &bytes, previous.as_deref())?;
             files.insert(service.configured("partner-orgs", "rce"), bytes);
+        }
+        for (service, directory) in &self.remote_custodians {
+            // Its seed is there: a service has to stand before it is paired with another machine.
+            let held = optional(fs::read(credential_file(*service, "link")).map_err(Error::Io))?
+                .map(Zeroizing::new)
+                .ok_or_else(super::not_installed_yet)?;
+            let seed = Zeroizing::new(
+                <[u8; 32]>::try_from(held.as_slice())
+                    .map_err(|_| Error::malformed("installed service credential"))?,
+            );
+            files.insert(
+                service.configured(super::elsewhere::KIND, "rce"),
+                super::elsewhere::given(*service, directory, &seed)?,
+            );
         }
         for (service, path) in &self.backup_keys {
             let bytes = source(path, MAX_FILE)?;
@@ -1137,6 +1156,7 @@ impl SystemInstaller {
             .chain(self.kt_trust.keys())
             .chain(self.partner_orgs.keys())
             .chain(self.backup_keys.keys())
+            .chain(self.remote_custodians.keys())
             .any(|service| !services.contains(service))
         {
             return Err(Error::refused(Outcome::NotFound, "installed service"));

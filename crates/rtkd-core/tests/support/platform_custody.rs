@@ -231,6 +231,7 @@ impl Custody {
             ],
             custodian_key: hex(&identity.custodian_key.to_bytes()),
             statement_key: hex(&identity.statement_key.to_bytes()),
+            bridge: false,
             ownership: Some(
                 rtk_custodian::Ownership::sign(
                     rtk_custodian::Placement::at(

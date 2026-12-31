@@ -914,6 +914,71 @@ async fn base(report: &mut Report, personal: bool) {
                     .ok_or_else(|| format!("{name}: {up}"))
             });
         }
+        // ---- Another bridge joins the organization that the endpoint founded (§17.6) ----
+        // Its administrator hands the bridge the connection of the endpoint's own broker, before
+        // the bridge has an identity.
+        let another = env.path("discord.toml");
+        fs::write(
+            &another,
+            "operator = \"Acme Bridges\"\nspaces = []\nworkspace = \"guild\"\ntarget = \"mirror\"\n",
+        )
+        .unwrap();
+        installed(&with(
+            release.options(&rtkd, true),
+            &[
+                "--bridge",
+                &format!("discord={}", another.display()),
+                "--broker",
+                &format!(
+                    "bridge-discord={}",
+                    endpoint_state.join("broker/connection.toml").display()
+                ),
+            ],
+        ));
+        let endpoint =
+            |words: &[&str]| rtk(OPERATOR, &[&["--service", "endpoint"], words].concat(), b"");
+        let ticket = result(endpoint(&[
+            "enroll",
+            "--issue-ticket",
+            "--operated-by",
+            "Acme Bridges",
+        ]));
+        let ticket = ticket["handoff"].as_str().unwrap();
+        let bridge = |words: &[&str]| {
+            rtk(
+                OPERATOR,
+                &[&["--service", "bridge-discord"], words].concat(),
+                b"",
+            )
+        };
+        let joined = result(bridge(&["enroll", "--ticket", ticket]));
+        assert!(joined["credential"].is_string(), "{joined}");
+        eventually("the bridge serves in the endpoint's organization", || {
+            let up = bridge(&["up"]);
+            (up["reply"]["status"] == "completed"
+                || up["reply"]["outcome"] == "separation-required")
+                .then_some(())
+                .ok_or_else(|| up.to_string())
+        });
+        assert!(
+            !Service::parse("bridge-discord")
+                .unwrap()
+                .state()
+                .join("broker")
+                .exists()
+        );
+        let organization = |state: &Path| {
+            let own: rtkd_core::endpoint::PublicBootstrap =
+                rtk_codec::from_slice(&fs::read(state.join("endpoint-bootstrap.rce")).unwrap())
+                    .unwrap();
+            own.identity.credential.statement.org
+        };
+        assert_eq!(
+            organization(&Service::parse("bridge-discord").unwrap().state()),
+            organization(&endpoint_state)
+        );
+        assert_ne!(organization(&slack.state()), organization(&endpoint_state));
+        report.step("a bridge installed with the endpoint's own connection file joins the organization that the endpoint founded");
         full_parent(&env).await;
         report.step("a full parent leaves the writable volume usable and incorrect counter ownership is reported before serving");
         report.step("the endpoint and bridge run their own brokers under ProtectSystem=strict, with counters in their writable state directories");

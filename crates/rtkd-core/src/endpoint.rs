@@ -1976,6 +1976,15 @@ impl EndpointRuntime {
         rtk_sdk::local_broker::provision_endpoint(&directory, &self.endpoint)
             .await
             .map_err(|error| assembly(error, "embedded broker identity"))?;
+        // For another program of this machine: an administrator gives it to an installed bridge,
+        // which then joins this organization (§17.6). The broker serves without it too.
+        let kept = crate::server::local_connection(&self.state_dir).and_then(|connection| {
+            let text = connection.to_toml().map_err(domain)?;
+            crate::connection::replace(&directory, "connection.toml", text.as_bytes())
+        });
+        if let Err(error) = kept {
+            rtk_env::log::failure(rtk_env::log::Step::Broker, &error.outcome());
+        }
         let connector = rtk_sdk::local_broker::connector(&directory, port, self.endpoint.clock())
             .map_err(|error| assembly(error, "embedded broker connector"))?;
         drop(listener);

@@ -105,6 +105,9 @@ pub struct SystemInstaller {
     pub networks: BTreeMap<Service, PathBuf>,
     /// A service's remote broker and its pinned trust (`RemoteBrokerProvision`).
     pub brokers: BTreeMap<Service, PathBuf>,
+    /// The directory in which a service was paired with a custodian on another machine. An empty
+    /// one gives the service its own custodian back.
+    pub remote_custodians: BTreeMap<Service, PathBuf>,
     /// The key-transparency log a service's remote broker hosts (`KtTrust`). Without it a service
     /// believes only the log it makes for itself, and can be introduced to nobody there.
     pub kt_trust: BTreeMap<Service, PathBuf>,
@@ -279,6 +282,7 @@ fn configured(path: &Path) -> bool {
             "kt-trust-",
             "partner-orgs-",
             "backup-key-",
+            "remote-custodian-",
         ]
         .iter()
         .any(|kind| {
@@ -517,8 +521,10 @@ impl SystemInstaller {
         }
         let mut anchors = BTreeMap::new();
         for (service, path) in &self.brokers {
-            let bytes = source(path, MAX_FILE)?;
-            crate::endpoint::decode_remote_provision(&bytes)?;
+            let (bytes, log) = super::given_broker(source(path, MAX_FILE)?)?;
+            if let Some(log) = log {
+                put_for(Some(*service), service.configured("kt-trust", "rce"), log);
+            }
             if self.partner_orgs.contains_key(service) {
                 anchors.insert(*service, bytes.clone());
             }
@@ -542,6 +548,15 @@ impl SystemInstaller {
                 Some(*service),
                 service.configured("partner-orgs", "rce"),
                 bytes,
+            );
+        }
+        for (service, directory) in &self.remote_custodians {
+            // Its seed is there: a service has to stand before it is paired with another machine.
+            let seed = held_seed(root, *service)?;
+            put_for(
+                Some(*service),
+                service.configured(super::elsewhere::KIND, "rce"),
+                super::elsewhere::given(*service, directory, &seed)?,
             );
         }
         for (service, path) in &self.backup_keys {
@@ -643,6 +658,7 @@ impl SystemInstaller {
             .chain(self.kt_trust.keys())
             .chain(self.partner_orgs.keys())
             .chain(self.backup_keys.keys())
+            .chain(self.remote_custodians.keys())
             .any(|service| !services.contains(service))
         {
             return Err(Error::refused(Outcome::NotFound, "installed service"));
@@ -1422,6 +1438,21 @@ fn seed(root: &Path, service: Service, name: &str) -> Result<Zeroizing<[u8; 32]>
         .map_err(|_| Error::refused(Outcome::Failed, "service credential entropy"))?;
     replace(&path, &*seed, 0o600, 0)?;
     Ok(seed)
+}
+
+/// The seed that `service` shares with its custodian, which an earlier run made.
+fn held_seed(root: &Path, service: Service) -> Result<Zeroizing<[u8; 32]>> {
+    let path = within(root, &credential_file(service, "link"));
+    match read_root_owned(&path, 32).map(Zeroizing::new) {
+        Ok(held) => Ok(Zeroizing::new(
+            <[u8; 32]>::try_from(held.as_slice())
+                .map_err(|_| Error::malformed("installed service credential"))?,
+        )),
+        Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+            Err(super::not_installed_yet())
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// Delete one service's accounts and state, after its units stopped.

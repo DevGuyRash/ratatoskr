@@ -91,6 +91,7 @@ impl Remote {
             endpoint: format!("https://{addr}"),
             addresses: vec![addr.ip()],
             ca: files.path().join("ca.der"),
+            bridge: false,
             ownership: Some(
                 custodian::Ownership::sign(
                     custodian::Placement::at(

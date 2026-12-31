@@ -10,8 +10,8 @@
 //! marker goes last, so a start that was cut off begins again and never opens half a store. The
 //! daemon certifies the new keys, and its next entry in the log carries them in place of the old
 //! ones: from then on nobody seals a secret to those.
-use super::{RESTORE_FILE, Replaced, Restores, remove_if_present};
-use crate::{Error, Result, domain};
+use super::{RESTORE_FILE, Replaced, Restores, domain, remove_if_present};
+use crate::{Error, Result};
 use rtk_crypto::log::{self, Step};
 use rtk_custodian::{Custodian, StoreConfig, backup::HeldSecret};
 use rtk_types::Outcome;
