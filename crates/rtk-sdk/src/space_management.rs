@@ -263,7 +263,7 @@ fn require_admin(ctx: &Ctx<'_>, record: &SpaceRecord) -> Result<()> {
     if !administers(&record.policy, ctx.principal()?, ctx.now) {
         return Err(Outcome::PolicyDenied.into());
     }
-    crate::recovery_evidence::require_ready(ctx)
+    crate::succession::require_ready(ctx, record.space)
 }
 /// The join mode of a space being listed without one being chosen: request-to-join (§13.2),
 /// where the space so far only took invitations.
@@ -671,7 +671,7 @@ impl Endpoint {
             }
             let mut record = space::load(ctx.tx, space)?;
             space::require_sendable(&record)?;
-            crate::recovery_evidence::require_ready(ctx)?;
+            crate::succession::require_ready(ctx, space)?;
             let me = ctx.principal()?;
             if record.policy.generation != base {
                 return Err(Outcome::PolicyInputStale.into());

@@ -15,6 +15,10 @@ pub(crate) fn origin_key() -> DedupKey {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Cut {
+    /// Only maintenance follows the live group's later appointments. The
+    /// original retirement, checkpoint, electorate and agreement never change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    maintenance: Option<SequencerLease>,
     pub(super) selection: rtk_delivery::VoterSelection,
     opening: Signed<fresh::Opening>,
     inspection: [u8; 32],
@@ -26,6 +30,21 @@ pub(super) struct Cut {
 }
 
 impl Cut {
+    fn lease(&self) -> SequencerLease {
+        self.maintenance.unwrap_or_else(|| SequencerLease::new(
+            self.plan.statement.generation, self.plan.statement.new_broker,
+        ))
+    }
+
+    pub(super) async fn verify_origin<P: PrimaryStore>(&self, primary: &P, dest: SpaceId) -> BrokerResult<()> {
+        if dest != self.plan.destination
+            || primary.read_register(dest, origin_key()).await? != Some(encode(&self.plan.agreement_id()?)?)
+        {
+            return Err(fenced());
+        }
+        Ok(())
+    }
+
     pub(super) async fn retire<T: SequencedTxn>(
         &self,
         tx: &mut T,
@@ -182,6 +201,7 @@ where
         first.consent = None;
         first.journal_admission = None;
         let cut = Cut {
+            maintenance: None,
             selection: offer.proposal.selection.clone(),
             opening,
             inspection,
@@ -342,6 +362,7 @@ where
         }
     }
     rtk_env::failpoint!("succession.fresh_policy").map_err(|_| fenced())?;
+    let past = tenures(journals, source).await?.past;
     let mut tx = journals.primary.sequenced(dest, lease).await?;
     tx.require_e1().await?;
     if tx
@@ -363,6 +384,9 @@ where
     };
     let history = History {
         current: Some(keys.verifying_key()),
+        // The audit database belongs to the deployment. Earlier signers
+        // count in it, never as message signers of this new group.
+        past,
         devices: cut.devices.clone(),
         ..Default::default()
     };
@@ -469,7 +493,8 @@ where
     check_removal(journals, caller.principal, caller.device).await?;
     let cut = held(&journals.primary, space).await?.ok_or_else(fenced)?;
     if cut.plan.destination != dest
-        || cut.plan.statement.new_broker != shared.broker_id()
+        || shared.archive_for(space).is_none_or(|a| a.lease != cut.lease())
+        || cut.lease().holder != shared.broker_id()
         || request.agreement != cut.plan.agreement_id()?
         || cut.devices.get(&caller.device) != Some(&(caller.principal, caller.key))
         || journals.is_revoked(caller.principal, caller.device).await?
@@ -508,7 +533,7 @@ where
     {
         return Err(denied());
     }
-    let lease = SequencerLease::new(cut.plan.statement.generation, shared.broker_id());
+    let lease = cut.lease();
     let event = rtk_proto::EvidenceEvent::Reconciliation(request.record.clone());
     let decision = record.clone();
     let clock = shared.clock.clone();
@@ -550,5 +575,82 @@ where
 /// Earlier resolutions can also be replayed after retirement.
 pub(crate) fn is_settlement(bytes: &[u8], generation: Generation) -> rtk_store::StoreResult<bool> {
     let cut: Cut = rtk_codec::from_slice(bytes).map_err(crate::journal::store_invalid)?;
-    Ok(cut.plan.statement.generation == generation)
+    Ok((cut.plan.statement.generation..=cut.lease().generation).contains(&generation))
+}
+
+/// Complete the archive half of an intact appointment, before listening.
+/// Only a decision already installed on the agreed destination can move
+/// maintenance. Repeating the same move finishes its pending fences.
+pub(super) async fn carry<P, J>(
+    journals: &Journals<P, J>,
+    keys: &crate::BrokerKeys,
+    mut cut: Cut,
+    files: &Files<'_>,
+    now: Timestamp,
+) -> BrokerResult<Archive>
+where
+    P: JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let primary = &journals.primary;
+    let dest = cut.plan.destination;
+    let space = cut.plan.statement.space;
+    let scope = Scope::Space(space);
+    let table = StateTable::Registers;
+    cut.verify_origin(primary, dest).await?;
+    check_projection(primary, space, keys).await?;
+    let retirement: Appointment = decode(&journals.authority_state(scope, current_key()).await?.ok_or_else(fenced)?)?;
+    let group: Appointment = decode(&journals.authority_state(Scope::Space(dest), current_key()).await?.ok_or_else(fenced)?)?;
+    if retirement.statement != cut.plan.statement || group.statement.space != dest
+        || group.statement.new_broker != keys.broker_id()
+        || primary.read_register(dest, pending_transfer()).await?.is_some()
+    {
+        return Err(fenced());
+    }
+    let former = cut.lease();
+    let through = cut.plan.statement.anchor.seq;
+    let decision = encode(&group)?;
+    if former.holder != keys.broker_id() {
+        let history = tenures(journals, dest).await?;
+        if history.past.last().is_none_or(|term| BrokerId::from_key(&term.key) != former.holder) {
+            return Err(fenced());
+        }
+        let successor = SequencerLease::new(former.generation.next().ok_or_else(fenced)?, keys.broker_id());
+        let mut tx = primary.sequenced(space, former).await?;
+        tx.require_e1().await?;
+        if tx.get(table, cut_key()).await? != Some(encode(&cut)?) {
+            return Err(fenced());
+        }
+        let state: SpaceState = decode(&tx.get(table, space_state_key()).await?.ok_or_else(fenced)?)?;
+        files.hand_over(&mut tx, crate::blob::succession::Appointment {
+            space, former, successor, through, anchor: group.statement.anchor.hash,
+        }, now).await?;
+        crate::projection::hand_over(&mut tx, files.predecessor(former.holder)?.as_ref(),
+            space, keys.verifying_key(), successor.generation).await?;
+        cut.maintenance = Some(successor);
+        tx.put(table, cut_key(), encode(&cut)?).await?;
+        tx.transfer_space(successor.holder, state.next_seq, decision.clone()).await?;
+        rtk_env::failpoint!("succession.archive_primary").map_err(|_| fenced())?;
+    }
+    let lease = cut.lease();
+    if let Some(pending) = primary.read_register(space, pending_transfer()).await? {
+        if pending != decision { return Err(fenced()); }
+        primary.confirm_transfer(space, lease, decision.clone()).await?;
+        journals.authority.advance_generation(scope, lease.generation, lease.holder).await?;
+        journals.evidence.advance_generation(scope, lease.generation, lease.holder).await?;
+        let mut tx = primary.begin_apply(JournalKind::Authority, scope, Some(lease)).await?;
+        tx.require_e1().await?;
+        if tx.get_sequenced(table, pending_transfer()).await? != Some(decision) {
+            return Err(fenced());
+        }
+        tx.delete_sequenced(table, pending_transfer()).await?;
+        tx.commit().await?;
+        rtk_env::log::note!(Info, rtk_env::log::Step::Broker, "archive fences advanced with the appointed group", space, through);
+    }
+    if journals.authority.head(scope).await?.generation != lease.generation
+        || journals.evidence.head(scope).await?.generation != lease.generation {
+        return Err(fenced());
+    }
+    files.settle(journals, space, now).await?;
+    Ok(Archive { space, through, lease })
 }

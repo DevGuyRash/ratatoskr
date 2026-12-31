@@ -650,7 +650,7 @@ pub(crate) fn archive(
     if active.plan.statement.space != source || active.plan.destination != dest {
         return Err(Outcome::Fenced.into());
     }
-    Ok(Some((dest, active.plan.statement.anchor.seq, active.key)))
+    Ok(Some((dest, active.plan.statement.anchor.seq, current(tx, dest)?.ok_or(Outcome::Fenced)?)))
 }
 
 pub(crate) fn retention_key(ctx: &Ctx<'_>, space: SpaceId) -> Result<VerifyingKey> {
@@ -887,8 +887,8 @@ pub(crate) fn is_fresh_group(tx: &Tx<'_>, space: SpaceId) -> Result<bool> {
 }
 
 pub(crate) fn require_naming(tx: &Tx<'_>, space: SpaceId) -> Result<()> {
-    if is_fresh_group(tx, space)? {
-        return Err(HistoryGap::FreshSource.into());
+    if retired(tx, space)? || frozen(tx, space)? {
+        return Err(Outcome::Fenced.into());
     }
     Ok(())
 }

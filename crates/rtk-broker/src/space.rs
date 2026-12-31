@@ -6884,16 +6884,6 @@ where
         let current = self.policy.clone();
         let policy = change.policy;
         policy.validate(self.space)?;
-        if policy.succession.is_some()
-            && shared
-                .journals
-                .primary
-                .read_register(self.space, crate::succession::switch::origin_key())
-                .await?
-                .is_some()
-        {
-            return Err(crate::succession::HistoryGap::FreshSource.into());
-        }
         if policy.succession != current.succession
             && matches!(
                 current.lock,

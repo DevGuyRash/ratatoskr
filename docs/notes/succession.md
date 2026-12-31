@@ -212,7 +212,7 @@ After activation, repeat the same command on the executor device to settle a pos
 
 ### Limits of the new group
 
-A fresh group refuses to name successors. A second transfer would have to preserve both its live history and the earlier archive. Keep both stores and both journals.
+After the agreed admissions, the administrators can name another replacement and use the intact transfer procedure on the active group. Keep the earlier archive, both journals and the audit database beside it. The new server verifies the original retirement and destination agreement. It installs the active appointment first, transfers the archive under its own fence and completes both journal fences and outstanding file duties before listening. An interruption requires restarting the same replacement with those stores. No source message after the agreed checkpoint becomes readable.
 
 Ordinary member recovery carries at most 64 selected messages and creates a template policy with a new administrator. It cannot stand for the existing governance. The serving group must preserve the verified name, lock, roles, settings and restrictions, with individual consent to this exact checkpoint and roster. Keep readable history under the original references and retention gates. Preserve link, block, counted view, burn, attachment and drop-box obligations on the old ID. Close outside ingress and disclose what remains unconfirmed. A fresh namespace avoids reusing an old position. It does not erase any obligation.
 

@@ -2788,6 +2788,7 @@ async fn fresh_journey(env: Env, loss: Loss) {
         proof.0.anchor.hash[0] ^= 1;
         check_installation_conflict(&mut b, dest, proof, &writer).await;
     }
+    let mut serving_id = id.to_owned();
     if different {
         let query = rtk_api::dto::AuthorityRequest {
             space: dest.parse().unwrap(),
@@ -2798,21 +2799,49 @@ async fn fresh_journey(env: Env, loss: Loss) {
         let rights = completed(a.call::<ops::AuthorityGet>(&query).await).rights;
         assert!(!rights.iter().any(|r| r.as_str() == "invite"));
         assert!(rights.iter().any(|r| r.as_str() == "space:admin"));
-        let (_, reply) = a
-            .cli(
-                &["space", "successors", dest, "--name", &"ab".repeat(32)],
-                None,
-            )
-            .await;
-        assert_eq!(reply["reply"]["outcome"], "policy-denied", "{reply}");
-        assert!(
-            reply["reply"]["reason"].as_str().unwrap().contains("fresh"),
-            "{reply}"
-        );
-        assert_eq!(
-            done(&a, &["space", "successors", dest]).await["successors"],
-            json!([])
-        );
+        // Appoint a third server for the fresh group. It must also
+        // carry the first archive, including the obligation to erase.
+        fs::write(&alternate, fs::read_to_string(config).unwrap()
+            .replace("successor = 2", "successor = 3")).unwrap();
+        let third = alternate.to_str().unwrap();
+        let (_, candidate) = a.cli(&["operator", "succession", "--config", third], None).await;
+        serving_id = candidate["broker"].as_str().unwrap().to_owned();
+        done(&a, &["space", "successors", dest, "--name", &serving_id]).await;
+        until("the second voter sees the next server", async || {
+            let (_, answer) = b.cli(&["space", "successors", dest], None).await;
+            answer["reply"]["result"]["successors"][0]["broker"] == serving_id.as_str()
+        }).await;
+        succession::wait_for_audit(&state, dest.parse().unwrap()).await;
+        drop(_serving);
+        let (_, offer) = a.cli(&["operator", "succession", "--config", third, "--space", dest], None).await;
+        assert_eq!(offer["broker"], serving_id, "{offer}");
+        let path = env.path("next-offer.json");
+        fs::write(&path, serde_json::to_vec(&offer).unwrap()).unwrap();
+        let file = path.to_str().unwrap();
+        let left = approve(&a, &ka, alice.device, dest, file, &offer).await;
+        let right = approve(&b, &kb, bob.device, dest, file, &offer).await;
+        let first = env.path("next-left.json");
+        let second = env.path("next-right.json");
+        fs::write(&first, serde_json::to_vec(&left).unwrap()).unwrap();
+        fs::write(&second, serde_json::to_vec(&right).unwrap()).unwrap();
+        let (_, result) = a.cli(&["operator", "succession", "--config", third,
+            "--vote", first.to_str().unwrap(), "--vote", second.to_str().unwrap()], None).await;
+        assert_eq!(result["installed"], true, "{result}");
+        (_serving, _, _) = Process::broker(&alternate, &env.path("captures"), None, false).await;
+        until("both members accept the second appointment", async || {
+            for person in [&a, &b] {
+                let (_, view) = person.cli(&["space", "successors", dest], None).await;
+                if view["reply"]["result"]["current"] != serving_id.as_str() { return false; }
+            }
+            true
+        }).await;
+        succession::send_once(&a, dest, "after two appointments").await;
+        receives(&b, "after two appointments").await;
+        done(&a, &["burn", "--args", &json!({"message":agreed}).to_string()]).await;
+        let search = json!({"space":space,"query":"agreed stretch","page":{"limit":8}}).to_string();
+        until("an archive deletion follows the new holder", async || {
+            done(&b, &["message", "search", "--args", &search]).await["items"] == json!([])
+        }).await;
     }
     // The protocol client continues the daemon's sender chain in this group.
     let checkpoint = if different {
@@ -2851,7 +2880,7 @@ async fn fresh_journey(env: Env, loss: Loss) {
         drop(b.process.take());
         let broker = rtk_proto::BrokerId::from_bytes(
             data_encoding::HEXLOWER
-                .decode(id.as_bytes())
+                .decode(serving_id.as_bytes())
                 .unwrap()
                 .try_into()
                 .unwrap(),

@@ -1482,7 +1482,7 @@ impl EffectRunner {
         request: RequestId,
     ) -> Result<Signed<rtk_proto::ReconciliationCommit>> {
         let _guard = self.lock(space, request).await;
-        let (plan, cert) = self.endpoint.appointed_space(space).await?;
+        let (plan, _) = self.endpoint.appointed_space(space).await?;
         if self.endpoint.retired_destination(space).await? != Some(plan.destination)
             || client.successor_space != Some(plan.destination)
         {
@@ -1529,7 +1529,8 @@ impl EffectRunner {
             )
             .await?;
         let receipt: Signed<rtk_proto::ReconciliationCommit> = rtk_codec::from_slice(&reply.body)?;
-        let proof = receipt.verify(&cert.offer.statement.proposal.successor)?;
+        let signer = self.endpoint.run(move |ctx| crate::succession::retention_key(ctx, space)).await?;
+        let proof = receipt.verify(&signer)?;
         if proof.space != space || proof.event != event {
             return Err(Outcome::Fenced.into());
         }

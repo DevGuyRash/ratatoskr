@@ -48,10 +48,6 @@ pub enum HistoryGap {
     )]
     PartnerReturn,
     #[error(
-        "A fresh space cannot name another successor. This version cannot transfer its earlier archive and the active group together. Keep both stores and their journals."
-    )]
-    FreshSource,
-    #[error(
         "The declared auditor is missing. Include the auditor and obtain their agreement. The members cannot drop an audit requirement during recovery."
     )]
     Auditor,
@@ -113,7 +109,7 @@ impl rtk_types::HasOutcome for HistoryGap {
     fn outcome(&self) -> Outcome {
         match self {
             Self::PartnerReturn => Outcome::JournalUnavailable,
-            Self::Guest | Self::RevokedMember | Self::Auditor | Self::FreshSource => {
+            Self::Guest | Self::RevokedMember | Self::Auditor => {
                 Outcome::PolicyDenied
             }
             Self::Prepared => Outcome::CapabilityAbsent,
@@ -1055,7 +1051,8 @@ async fn checkpoint<P: JournalApplier, J: JournalStore>(
 }
 
 // An ordinary daemon also publishes its private notebook. It stays on its
-// old route. No second conversation, group or bridge may come along.
+// old route. Only a verified retirement can associate an archive with
+// the appointed group.
 async fn check_companions<
     P: JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
@@ -1071,11 +1068,19 @@ async fn check_companions<
         .transpose()?
         .and_then(|policy| policy.succession)
         .is_some_and(|plan| plan.pair.is_some());
+    let mut origin = journals.primary.read_register(target, switch::origin_key()).await?;
     for scope in journals.authority.scopes().await? {
         if let Scope::Space(id) = scope
             && id != target
             && Some(id) != destination
         {
+            if let Some(cut) = switch::held(&journals.primary, id).await?
+                && cut.plan.destination == target
+            {
+                if origin.take().is_none() || cut.plan.statement.space != id { return Err(fenced()); }
+                cut.verify_origin(&journals.primary, target).await?;
+                continue;
+            }
             let policy: SpacePolicy = decode(
                 &journals
                     .authority_state(scope, policy_key())
@@ -1087,6 +1092,7 @@ async fn check_companions<
             }
         }
     }
+    if origin.is_some() { return Err(fenced()); }
     Ok(())
 }
 
@@ -1157,6 +1163,7 @@ pub(crate) async fn inspect<
         previous: past
             .past
             .iter()
+            .filter(|tenure| tenure.authority.is_none_or(|head| head.scope == Scope::Space(space)))
             .map(|tenure| (tenure.through, tenure.key))
             .collect(),
     };
@@ -1288,6 +1295,7 @@ where
     let scopes = journals.authority.scopes().await?;
     let mut restricted = None;
     let mut archive = None;
+    let mut accompanying = None;
     let mut found = false;
     for scope in scopes {
         let Scope::Space(space) = scope else { continue };
@@ -1304,9 +1312,16 @@ where
             .transpose()?;
         let cut = switch::held(&journals.primary, space).await?;
         if let Some(saved) = &cut
-            && (saved.plan.statement.new_broker != broker
-                || request.is_some()
-                || saved.plan.statement.space != space)
+            && saved.plan.statement.new_broker != broker
+        {
+            if request.is_some() || saved.plan.statement.space != space || accompanying.is_some() {
+                return Err(fenced());
+            }
+            accompanying = cut;
+            continue;
+        }
+        if let Some(saved) = &cut
+            && (request.is_some() || saved.plan.statement.space != space)
         {
             return Err(fenced());
         }
@@ -1403,6 +1418,12 @@ where
     }
     if requested.is_some() && !found {
         return Err(denied());
+    }
+    if let Some(cut) = accompanying {
+        if archive.is_some() || restricted != Some(cut.plan.destination) {
+            return Err(fenced());
+        }
+        archive = Some(switch::carry(journals, keys, cut, files, clock.now()).await?);
     }
     Ok((restricted, archive))
 }
