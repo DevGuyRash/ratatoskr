@@ -1081,7 +1081,7 @@ impl Endpoint {
         &self,
         input: dto::ApprovalDecisionRequest,
     ) -> Result<crate::OutboxId> {
-        let (ask, controllers) = self
+        let ask = self
             .run_changed(move |ctx| {
                 let (message, ask) = crate::bridge_approval::read_question(ctx, input.message)?;
                 if ctx.inner.registry.resolve(&ask.op).ceremony_required
