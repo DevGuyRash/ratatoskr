@@ -1328,6 +1328,24 @@ impl Endpoint {
         .await
     }
 
+    /// The creator's committed declaration (§20). A draft or another member's
+    /// announcement cannot establish creation. Even a commit says nothing about serving now.
+    pub async fn committed_link_declaration(&self, link: LinkId) -> Result<Option<Declaration>> {
+        self.run(move |ctx| {
+            let Some(state) = ctx.tx.get::<Saved>(RECORD, link.as_bytes())? else {
+                return Ok(None);
+            };
+            if !state.committed || state.draft.creator != ctx.principal()? {
+                return Ok(None);
+            }
+            if state.draft.link != link || state.draft.space != state.input.space {
+                return Err(Outcome::TargetMismatch.into());
+            }
+            Ok(Some(state.draft))
+        })
+        .await
+    }
+
     /// The space of a link this endpoint created, imported, listed or saw declared, so that
     /// an administrator can inspect and revoke another member's link (§13.8).
     pub async fn link_scope(&self, link: LinkId) -> Result<Option<SpaceId>> {

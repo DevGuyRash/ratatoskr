@@ -12303,7 +12303,10 @@
             "format": "uint64",
             "maximum": 18446744073709551615,
             "minimum": 0,
-            "type": "integer"
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "host_proof_paths": {
             "description": "The opening paths on which the host cannot read it; empty when there is none.",
@@ -12319,8 +12322,11 @@
             "type": "string"
           },
           "live": {
-            "description": "Whether it serves anything now: neither revoked nor expired.",
-            "type": "boolean"
+            "description": "Whether the link is served now. If unknown, someone may still be able to open it.",
+            "type": [
+              "boolean",
+              "null"
+            ]
           },
           "readers": {
             "description": "Who can read what it opens.",
@@ -12330,7 +12336,10 @@
             "format": "uint64",
             "maximum": 18446744073709551615,
             "minimum": 0,
-            "type": "integer"
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "retrieval_mode": {
             "type": "string"
@@ -12360,9 +12369,6 @@
           "verb",
           "retrieval_mode",
           "expiry",
-          "live",
-          "redemptions",
-          "fetches",
           "readers",
           "host_proof_paths"
         ],

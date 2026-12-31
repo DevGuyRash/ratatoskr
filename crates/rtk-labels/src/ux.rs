@@ -461,11 +461,11 @@ pub struct LinkAnswer {
     pub retrieval_mode: String,
     #[schemars(with = "u64")]
     pub expiry: Timestamp,
-    /// Whether it serves anything now: neither revoked nor expired.
-    pub live: bool,
+    /// Whether the link is served now. If unknown, someone may still be able to open it.
+    pub live: Option<bool>,
     pub uses_allowed: Option<u32>,
-    pub redemptions: u64,
-    pub fetches: u64,
+    pub redemptions: Option<u64>,
+    pub fetches: Option<u64>,
     pub shortener_sees_clicks: Option<String>,
     /// Who can read what it opens.
     pub readers: String,
@@ -1073,17 +1073,20 @@ impl SecurityAnswer {
             answer.level,
             answer.verb,
             answer.retrieval_mode,
-            if answer.live {
-                "live"
-            } else {
-                "no longer served"
+            match answer.live {
+                Some(true) => "live",
+                Some(false) => "no longer served",
+                None => "current status unknown. Someone may still be able to open this link",
             },
             when(answer.expiry),
-            answer.redemptions,
-            answer
-                .uses_allowed
-                .map(|allowed| format!(" of {allowed} times"))
-                .unwrap_or_else(|| " times, without a limit".into()),
+            answer.redemptions.map_or_else(
+                || "an unknown number of times".to_owned(),
+                |n| format!("{n} times")
+            ),
+            answer.uses_allowed.map_or_else(
+                || ", without a limit".to_owned(),
+                |limit| format!(", limit {limit}")
+            ),
             answer.readers,
             if answer.host_proof_paths.is_empty() {
                 "no opening path".into()

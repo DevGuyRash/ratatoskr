@@ -151,7 +151,7 @@ async fn every_security_question_has_a_typed_answer_from_the_cli_and_the_local_a
     creation.messages.clear();
     creation.verb = rtk_policy::LinkVerb::Post;
     creation.uses = Some(3);
-    completed(daemon.call::<ops::LinkCreate>(&creation).await);
+    let inbound = completed(daemon.call::<ops::LinkCreate>(&creation).await).link;
     let devices = completed(
         daemon
             .call::<ops::DeviceList>(&PrincipalPageRequest {
@@ -310,7 +310,7 @@ async fn every_security_question_has_a_typed_answer_from_the_cli_and_the_local_a
     let TypedAnswer::Link(answer) = panel.answer() else {
         panic!("UX-7")
     };
-    assert_eq!((answer.level.as_str(), answer.live), ("L1", true));
+    assert_eq!((answer.level.as_str(), answer.live), ("L1", Some(true)));
     assert!(!answer.host_proof_paths.is_empty());
 
     // The reference manifest (Appendix F3) says nothing about waking or requests, which the defaults
@@ -667,6 +667,36 @@ async fn every_security_question_has_a_typed_answer_from_the_cli_and_the_local_a
     asked.seen.sort();
     asked.seen.dedup();
     assert_eq!(asked.seen.len(), 16);
+
+    // A restart with an unreadable primary leaves the endpoint and its own
+    // committed declarations available. Nobody here knows if the link still works.
+    use std::os::unix::fs::PermissionsExt;
+    drop(asked.daemon.process.take());
+    let primary = asked.daemon.state.path().join("broker/primary.db");
+    std::fs::set_permissions(&primary, std::fs::Permissions::from_mode(0o000)).unwrap();
+    asked.daemon.restart().await;
+    let offline = asked
+        .ask(
+            &["security", "link", &inbound.to_string()],
+            SecurityQuestion::Link { link: inbound },
+        )
+        .await;
+    std::fs::set_permissions(primary, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let TypedAnswer::Link(panel) = offline.answer() else {
+        panic!("UX-7 offline")
+    };
+    assert_eq!(panel.uses_allowed, Some(3));
+    assert_eq!(
+        (panel.live, panel.fetches, panel.redemptions),
+        (None, None, None)
+    );
+    assert!(offline.text().contains("may still be able to open"));
+    assert!(
+        offline
+            .not_established()
+            .iter()
+            .any(|line| line.contains("sequencer"))
+    );
 }
 
 fn refused_with(response: Response<RehearseResult>) -> Outcome {

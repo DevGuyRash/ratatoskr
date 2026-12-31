@@ -361,7 +361,51 @@ pub(super) fn kebab(value: &impl serde::Serialize) -> Result<String> {
 }
 
 async fn link_panel(runtime: &EndpointRuntime, link: rtk_types::LinkId) -> Result<SecurityAnswer> {
-    let (observed, declaration) = diagnostics::observed_link(runtime, link).await?;
+    let current = async {
+        let (observed, declaration) = diagnostics::observed_link(runtime, link).await?;
+        let live = runtime
+            .sequencer_for(declaration.space)
+            .await?
+            .link_inventory(declaration.space)
+            .await
+            .map_err(domain)?
+            .contains_key(&link);
+        Ok::<_, Error>((declaration, live, observed.redemptions, observed.fetches))
+    }
+    .await;
+    let mut unknown = vec!["who holds the link: whoever was given it can pass it on".to_owned()];
+    let (declaration, live, redemptions, fetches) = match current {
+        Ok((declaration, live, uses, fetches)) => {
+            (declaration, Some(live), Some(uses), Some(fetches))
+        }
+        Err(error)
+            if matches!(
+                error.outcome(),
+                Outcome::TargetUnavailable | Outcome::TimedOut
+            ) =>
+        {
+            let Some(declaration) = runtime
+                .endpoint()
+                .committed_link_declaration(link)
+                .await
+                .map_err(domain)?
+            else {
+                return Err(error);
+            };
+            rtk_env::note!(
+                Warn,
+                rtk_env::log::Step::Disclosure,
+                "the sequencer did not answer, showing only the creator's committed link declaration",
+                outcome = error.outcome()
+            );
+            unknown.push(format!(
+                "whether the link still works and how often it was used or fetched. The sequencer did not answer ({}). Somebody may still be able to open it.",
+                error.outcome()
+            ));
+            (declaration, None, None, None)
+        }
+        Err(error) => return Err(error),
+    };
     // §13.5: a fragment is safe only where no page or redirect of an operator can read it.
     let native = match declaration.level {
         rtk_types::LinkLevel::L1 | rtk_types::LinkLevel::L2 => vec![
@@ -376,21 +420,15 @@ async fn link_panel(runtime: &EndpointRuntime, link: rtk_types::LinkId) -> Resul
         verb: kebab(&declaration.verb)?,
         retrieval_mode: kebab(&declaration.mode)?,
         expiry: declaration.expiry,
-        live: runtime
-            .sequencer()
-            .await?
-            .link_inventory(declaration.space)
-            .await
-            .map_err(|_| Error::refused(Outcome::PolicyInputStale, "current link status unknown"))?
-            .contains_key(&link),
+        live,
         uses_allowed: declaration.uses,
-        redemptions: observed.redemptions,
-        fetches: observed.fetches,
+        redemptions,
+        fetches,
         shortener_sees_clicks: declaration.shortener_disclosure(),
         readers: declaration.audience().into(),
         host_proof_paths: native,
     })
-    .without(["who holds the link: whoever was given it can pass it on".to_owned()]))
+    .without(unknown))
 }
 
 async fn secret(

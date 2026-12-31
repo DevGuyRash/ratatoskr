@@ -409,7 +409,21 @@ async fn a_snapshot_link_is_journaled_declared_served_opened_and_revoked() {
     assert_eq!(again.link, prepared.link);
     assert_eq!(again.request, prepared.request);
 
+    assert!(
+        endpoint
+            .committed_link_declaration(prepared.link)
+            .await
+            .unwrap()
+            .is_none()
+    );
     let created = world.client.create_link(prepared.link).await.unwrap();
+    let local = endpoint
+        .committed_link_declaration(prepared.link)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(local.link, prepared.link);
+    assert_eq!(local.expiry, created.summary.declaration.expiry);
     assert_eq!(created.summary.declaration.link, prepared.link);
     assert_eq!(created.summary.state, State::Live);
     assert!(created.summary.public_url.contains("/l/"));
@@ -1579,6 +1593,13 @@ async fn a_member_learns_a_declared_link_and_only_those_who_may_can_revoke_it() 
         bob.endpoint.link_scope(boxed.link).await.unwrap() == Some(space)
     })
     .await;
+    assert!(
+        bob.endpoint
+            .committed_link_declaration(boxed.link)
+            .await
+            .unwrap()
+            .is_none()
+    );
     // A member who neither made the link nor holds its right cannot end it.
     assert_eq!(
         bob_client
