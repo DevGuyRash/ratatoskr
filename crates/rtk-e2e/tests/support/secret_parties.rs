@@ -506,8 +506,7 @@ pub async fn confer(owner: &Party, party: &Party, space: SpaceId, rights: &[&str
 
 /// The first controller key the test identities give `principal`.
 pub fn controller_key(principal: PrincipalId) -> rtk_crypto::SigningKey {
-    let mut rng = rtk_crypto::SeededRng::from_seed(rtk_crypto::sha256(principal.as_bytes()));
-    rtk_crypto::SigningKey::generate(&mut rng, rtk_crypto::KeyClass::Controller)
+    sdk::controller_key(principal)
 }
 
 /// What a person's `rtk secret put` says of a credential for `recipients`, each with its uses.
@@ -656,6 +655,16 @@ pub async fn confirm(
     phone: &sdk::Member,
     proposal: rtk_types::ProposalId,
 ) -> (SecretHandleId, Reply<Committed>) {
+    let controller = controller_key(person.member.principal);
+    confirm_with(person, phone, proposal, &[controller]).await
+}
+/// As [`confirm`], with these of the person's controllers at hand. The first grants the uses.
+pub async fn confirm_with(
+    person: &Party,
+    phone: &sdk::Member,
+    proposal: rtk_types::ProposalId,
+    controllers: &[rtk_crypto::SigningKey],
+) -> (SecretHandleId, Reply<Committed>) {
     let Reply::Completed { result } = person
         .daemon
         .call::<ops::ProposalGet>(&ProposalRequest { proposal })
@@ -668,7 +677,6 @@ pub async fn confirm(
     let (policy, _) = rtkd_core::ops::secret::activation_decision(&proposal.decision).unwrap();
     // Each recipient, and whoever the policy lets it be relayed to by name, needs the grant of
     // the person's controllers for a use that places the value in a tool (§25 D4).
-    let controller = controller_key(policy.creator);
     let relayed = policy.relay.iter().flat_map(|relay| &relay.targets);
     let grants: Vec<_> = policy
         .recipients
@@ -692,10 +700,15 @@ pub async fn confirm(
                     expires: policy.expires,
                     acknowledgment: "acknowledged: reveal-equivalent".into(),
                 },
-                &controller,
+                &controllers[0],
             )
             .unwrap()
         })
+        .chain(ControllerGrant::top_up(&policy).iter().flat_map(|top_up| {
+            controllers
+                .iter()
+                .map(|controller| Signed::sign(top_up.clone(), controller).unwrap())
+        }))
         .collect();
     let (shown, digest) = rtkd_core::ops::secret::render_activation(&proposal, &grants).unwrap();
     if let Some(relay) = &policy.relay {

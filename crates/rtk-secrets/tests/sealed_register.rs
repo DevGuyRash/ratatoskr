@@ -110,6 +110,7 @@ fn setup() -> (
         count: Some(1),
         slices: Vec::new(),
         carry: None,
+        grown: None,
     };
     let signer = SigningKey::generate(&mut OsRng, KeyClass::Device);
     let broker = SigningKey::generate(&mut OsRng, KeyClass::Broker);

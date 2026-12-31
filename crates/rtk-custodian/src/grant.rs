@@ -209,8 +209,10 @@ impl Custodian {
                         .record_high_value_write_grant(&verified, &grant, now)?;
                     false
                 }
-                // An issuance is granted inside its new secret's confirmation, which says all of it.
-                ControllerGrantKind::Issue | ControllerGrantKind::Reveal => {
+                // An issuance or a top-up is granted inside the confirmation, which says all of it.
+                ControllerGrantKind::Issue
+                | ControllerGrantKind::TopUp
+                | ControllerGrantKind::Reveal => {
                     return Err(Outcome::PolicyDenied.into());
                 }
             };

@@ -63,6 +63,7 @@ pub fn policy() -> UsePolicy {
         depth: 0,
         budget: BudgetPolicy {
             carry: None,
+            grown: None,
             mode: BudgetMode::Partitioned,
             count: Some(100),
             slices: vec![SliceGrant {

@@ -350,7 +350,13 @@ pub struct SecretUseRate {
 #[serde(tag = "mode", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum SecretBudgetInput {
     /// Keep the previous partitioned allocation and debit all prior spending.
-    Carry {},
+    Carry {
+        /// More uses for these recipients. More than the secret was first given, counted since the
+        /// last addition with two signatures, need a second one (§7.11): another controller's of
+        /// yours, or that of somebody who may share secrets in the space, who is asked.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        add: Vec<SecretBudgetSlice>,
+    },
     None {},
     Sequenced {
         uses: u64,
@@ -371,7 +377,10 @@ impl<'de> Deserialize<'de> for SecretBudgetInput {
             deny_unknown_fields
         )]
         enum Fields {
-            Carry {},
+            Carry {
+                #[serde(default)]
+                add: Vec<SecretBudgetSlice>,
+            },
             None {},
             Sequenced {
                 uses: u64,

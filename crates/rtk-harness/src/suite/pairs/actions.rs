@@ -156,6 +156,7 @@ pub(super) fn budget(partitioned: bool, digest: [u8; 32]) -> Result<(), Error> {
                     size: 1,
                 }],
                 carry: None,
+                grown: None,
             },
             [custodian].into(),
         )?;

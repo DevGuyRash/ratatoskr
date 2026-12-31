@@ -1020,6 +1020,45 @@ async fn giving_and_ending() {
     })
     .await;
 
+    // ---- More uses for the same recipient: beyond as many as it first got, on two signatures ----
+    let metadata = |add: u64| {
+        let mut metadata = credential(space, VALUE_LEN, &[(who(&b), 4)], &[]);
+        if add != 0 {
+            metadata["policy"]["budget"] = serde_json::json!({
+                "mode": "carry", "add": [{"recipient": who(&b), "size": add}],
+            });
+        }
+        metadata
+    };
+    let plan = put(&person, metadata(0)).await.unwrap();
+    let topped = give(&person, &phone, plan, &fresh()).await;
+    eventually("the first four uses", || async {
+        b.remaining(topped).await == Some(4)
+    })
+    .await;
+    let plan = replace(&person, metadata(4), Some(topped)).await.unwrap();
+    give(&person, &phone, plan, &fresh()).await;
+    eventually("four more on one signature", || async {
+        b.remaining(topped).await == Some(8)
+    })
+    .await;
+    let plan = replace(&person, metadata(1), Some(topped)).await.unwrap();
+    staged(&plan, &fresh()).await;
+    let (_, alone) = confirm(&person, &phone, plan.proposal.unwrap()).await;
+    assert_eq!(alone.outcome(), Some(&Outcome::PolicyDenied), "{alone:?}");
+    assert_eq!(b.remaining(topped).await, Some(8));
+    let both = sdk::controller_keys(who(&person));
+    let (_, seconded) = confirm_with(&person, &phone, plan.proposal.unwrap(), &both).await;
+    assert!(matches!(seconded, Reply::Completed { .. }), "{seconded:?}");
+    eventually("the ninth use on two signatures", || async {
+        b.remaining(topped).await == Some(9)
+    })
+    .await;
+    assert!(matches!(
+        revoke(&person, topped).await,
+        Reply::Completed { .. }
+    ));
+
     // ---- The policy names who approves a relay (§6.9): the person does, on their other device ----
     confer(&person, &person, space, &["approval:sign"]).await;
     let mut metadata = credential(space, VALUE_LEN, &[(who(&b), 8)], &[who(&d)]);

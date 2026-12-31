@@ -276,6 +276,7 @@ async fn seal(
         depth: 0,
         budget: BudgetPolicy {
             carry: None,
+            grown: None,
             mode: BudgetMode::Partitioned,
             count: Some(uses),
             slices: vec![SliceGrant {

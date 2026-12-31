@@ -289,6 +289,7 @@ impl Custody {
     ) -> SecretHandleId {
         let budget = BudgetPolicy {
             carry: None,
+            grown: None,
             mode: BudgetMode::None,
             count: None,
             slices: vec![],

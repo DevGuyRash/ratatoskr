@@ -173,6 +173,7 @@ async fn run_agent(
         };
         let mount = SecretMount {
             environment_name: "SERVICE".to_owned(),
+            placement: Default::default(),
             handle: agent.handle,
             destination,
         };
@@ -471,6 +472,7 @@ async fn a_bound_tool_disconnected_before_the_permit_is_unavailable() {
         command: command(&program, Form::Bound, now_us(), 1, fixture.api.origin()),
         secrets: vec![SecretMount {
             environment_name: "SERVICE".into(),
+            placement: Default::default(),
             handle,
             destination: "acme-http".into(),
         }],

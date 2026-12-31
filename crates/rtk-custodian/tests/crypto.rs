@@ -1414,6 +1414,7 @@ async fn a_restored_custodian_never_reuses_a_sequenced_winner() {
     );
     policy.budget = BudgetPolicy {
         carry: None,
+        grown: None,
         mode: BudgetMode::Sequenced,
         count: Some(1),
         slices: vec![],
@@ -1519,6 +1520,7 @@ async fn relay_moves_uses_to_the_recipient_custodian_and_never_widens() {
     }];
     child.budget = BudgetPolicy {
         carry: None,
+        grown: None,
         mode: BudgetMode::Partitioned,
         count: Some(4),
         slices: vec![SliceGrant {
@@ -1681,6 +1683,7 @@ async fn sequenced_uses_wait_for_a_winning_spend_register_slot() {
     );
     policy.budget = BudgetPolicy {
         carry: None,
+        grown: None,
         mode: BudgetMode::Sequenced,
         count: Some(2),
         slices: vec![],
@@ -1850,6 +1853,7 @@ async fn the_last_sequenced_slot_goes_to_the_first_sequenced_reservation() {
     );
     policy.budget = BudgetPolicy {
         carry: None,
+        grown: None,
         mode: BudgetMode::Sequenced,
         count: Some(1),
         slices: vec![],

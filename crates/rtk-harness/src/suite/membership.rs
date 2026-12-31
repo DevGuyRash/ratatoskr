@@ -515,6 +515,7 @@ fn recovery(results: &mut Results) -> Result<(), Error> {
     let mut budget = CountBudget::new(
         &BudgetPolicy {
             carry: None,
+            grown: None,
             mode: BudgetMode::Partitioned,
             count: Some(6),
             slices: vec![

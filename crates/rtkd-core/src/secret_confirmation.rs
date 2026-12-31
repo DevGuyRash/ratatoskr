@@ -387,6 +387,12 @@ pub async fn confirm_device(state: &Path, reveal: bool) -> Result<()> {
             );
         }
     }
+    // With two of the owner's controllers here, nobody else has to sign.
+    if let Some(top_up) = ControllerGrant::top_up(&policy) {
+        for controller in &controller_keys(endpoint, keys.as_ref()).await? {
+            grants.push(Signed::sign(top_up.clone(), controller).map_err(super::custody::domain)?);
+        }
+    }
     let (mut text, digest) = crate::ops::secret::render_activation(&proposal, &grants)?;
     // Only the deciding device supplies names. Keep each signed ID visible
     // even when the local credential has a familiar handle.

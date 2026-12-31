@@ -505,6 +505,7 @@ mod tests {
                 depth: 0,
                 budget: BudgetPolicy {
                     carry: None,
+                    grown: None,
                     mode: BudgetMode::None,
                     count: None,
                     slices: Vec::new(),

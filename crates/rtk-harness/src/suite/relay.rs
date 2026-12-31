@@ -304,6 +304,7 @@ pub(super) fn run(
         mode: BudgetMode::Partitioned,
         count: Some(1),
         carry: None,
+        grown: None,
         slices: vec![grant.clone()],
     };
     let input = RelayContext {

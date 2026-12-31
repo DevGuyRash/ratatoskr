@@ -203,6 +203,7 @@ fn slice(custodian: CustodianId, size: u64) -> SliceGrant {
 fn partitioned(slices: Vec<SliceGrant>) -> BudgetPolicy {
     BudgetPolicy {
         carry: None,
+        grown: None,
         mode: BudgetMode::Partitioned,
         count: Some(slices.iter().map(|slice| slice.size).sum()),
         slices,
@@ -648,6 +649,66 @@ async fn relays_move_uses_along_a_chain_and_stop_at_its_depth() {
     ));
 }
 
+/// §7.11 `sequenced`, AT-T42-3: two recipients with a custodian and a store of their own share one
+/// count. Both reserve the last use; the space's order decides, and each learns it from its own
+/// replay.
+#[tokio::test]
+async fn two_custodians_race_for_the_last_use_of_one_count() {
+    let creator = Creator::new(1);
+    let (b, c) = (Party::new(3).await, Party::new(4).await);
+    let sequencer = SigningKey::generate(&mut OsRng, KeyClass::Broker);
+    let mut policy = policy_for(&creator, &[(&b, 1), (&c, 1)], &[], 0);
+    policy.budget = BudgetPolicy {
+        carry: None,
+        grown: None,
+        mode: BudgetMode::Sequenced,
+        count: Some(1),
+        slices: vec![],
+    };
+    let payload = seal(&creator, &policy, &[&b, &c]).await;
+    let mut calls = Vec::new();
+    let mut proposals = Vec::new();
+    for (party, other) in [(&b, &c), (&c, &b)] {
+        let mut facts = party.facts(&creator, &[other]);
+        facts.sequencer = Some(sequencer.verifying_key());
+        party
+            .custodian
+            .accept(payload.clone(), facts)
+            .await
+            .unwrap();
+        let cell = party.cell().await;
+        let call = party.call(&cell, &policy);
+        let asked = party.custodian.preflight_reserve(call.clone()).await;
+        assert!(asked.unwrap().and_then(|answer| answer.reserve).is_some());
+        let proposal = party.custodian.prepare_reserve(&call.passport).await;
+        proposals.push(proposal.unwrap());
+        calls.push(call);
+    }
+    let same = |at: usize| (proposals[at].statement.slot, proposals[at].statement.if_seq);
+    assert_eq!(same(0), same(1), "both want the same free slot");
+    let now = b.env.now();
+    let page = [
+        reserve_message(&proposals[1], &sequencer, 1, now),
+        reserve_message(&proposals[0], &sequencer, 2, now),
+    ];
+    for (party, call, wins) in [(&b, &calls[0], false), (&c, &calls[1], true)] {
+        let progress = party
+            .custodian
+            .replay_reserve(&call.passport, Seq(2), &page)
+            .await
+            .unwrap();
+        assert_eq!((progress.through, progress.winner.is_some()), (Seq(2), wins));
+        let answer = party.custodian.use_secret(call.clone()).await;
+        if wins {
+            done(&answer);
+        } else {
+            assert_eq!(refusal(&answer), Outcome::SecretBudgetUnreachable);
+        }
+        let again = party.custodian.prepare_reserve(&call.passport).await;
+        assert!(again.is_err(), "the shared count is spent for both");
+    }
+}
+
 /// §7.11 `sequenced`: a relay of a sequenced secret first wins the transferred uses in the
 /// creating space's register, then hands on a partitioned slice of that size.
 #[tokio::test]
@@ -658,6 +719,7 @@ async fn a_sequenced_relay_transfers_only_what_the_register_granted() {
     let mut policy = policy_for(&creator, &[(&b, 5)], &[&c], 1);
     policy.budget = BudgetPolicy {
         carry: None,
+        grown: None,
         mode: BudgetMode::Sequenced,
         count: Some(5),
         slices: vec![],
@@ -1046,6 +1108,7 @@ async fn a_secret_handed_over_again_after_a_loss_brings_no_budget_back() {
     let mut uncounted = policy_for(&creator, &[(&b, 1)], &[], 0);
     uncounted.budget = BudgetPolicy {
         carry: None,
+        grown: None,
         mode: BudgetMode::None,
         count: None,
         slices: Vec::new(),

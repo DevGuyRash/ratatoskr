@@ -214,7 +214,8 @@ pub(super) async fn dispatch(
             )
         }
         // §7.11 changes a secret's policy only by rotation (a new generation with a new value)
-        // or by a relay's narrowing; the controller statements that concern a secret are its
+        // or by a relay's narrowing; uses are added by a rotation that carries the count (`add`). The
+        // controller statements that concern a secret are its
         // reveal (§12.9). No in-place controller policy edit is built.
         Request::SecretPolicy(_) => {
             context.endpoint()?;
@@ -222,7 +223,9 @@ pub(super) async fn dispatch(
                 operation,
                 Outcome::CapabilityAbsent,
                 None,
-                Some("a secret's policy changes by rotation or by a relay's narrowing"),
+                Some(
+                    "a secret's policy changes by rotation, which can add uses to a count it carries, or by a relay's narrowing",
+                ),
             )
         }
         _ => Err(Error::malformed("secret operation mismatch")),
@@ -932,6 +935,24 @@ async fn prepare_put(
     )
     .await?;
     let (policy, proposal) = (record.policy.clone(), record.proposal.clone());
+    if rtk_secrets::policy::ControllerGrant::top_up(&policy).is_some() {
+        let own = endpoint.endpoint().controller_set().await.map_err(domain)?;
+        let another = endpoint
+            .endpoint()
+            .can_second_top_up(record.space, endpoint.principal())
+            .await
+            .map_err(domain)?;
+        if own.keys().len() < 2 && !another {
+            return Err(Error::refused(
+                Outcome::PolicyDenied,
+                "this many more uses need a second signature, and there is nobody to give it: put a new secret instead",
+            ));
+        }
+        if another {
+            // Asked now, so that the answer can be there when the owner confirms.
+            second_top_up(&endpoint, &policy, &proposal, record.space).await?;
+        }
+    }
     let creator = record.creator.clone();
     let custodian = context
         .custodian
@@ -1836,7 +1857,7 @@ async fn policy_from_input(
     let handle = slot.handle;
     let uses = use_clauses(&input.policy, Some(slot.generation))?;
     let budget = match &input.policy.budget {
-        rtk_api::dto::SecretBudgetInput::Carry {} => {
+        rtk_api::dto::SecretBudgetInput::Carry { add } => {
             let old = previous.filter(|p| p.budget.mode == BudgetMode::Partitioned
                 && p.recipients.len() == recipients.len()
                 && p.recipients.iter().all(|r| recipients.contains(r)))
@@ -1846,6 +1867,29 @@ async fn policy_from_input(
             // The entire previous allocation fits under the unchanged ceiling,
             // including spends made while this proposal awaits confirmation.
             budget.carry = Some(budget.slices.iter().map(|s| (s.id, s.size)).collect());
+            let overflow = || Error::malformed("added uses");
+            let mut added = 0u64;
+            for more in add {
+                let custodian = recipients
+                    .iter()
+                    .find(|recipient| recipient.principal == more.recipient)
+                    .map(|recipient| recipient.custodian)
+                    .ok_or_else(|| {
+                        Error::refused(Outcome::NotAdmitted, "slice recipient custodian")
+                    })?;
+                let slice = budget
+                    .slices
+                    .iter_mut()
+                    .find(|slice| slice.custodian == custodian)
+                    .ok_or_else(overflow)?;
+                slice.size = slice.size.checked_add(more.size).ok_or_else(overflow)?;
+                added = added.checked_add(more.size).ok_or_else(overflow)?;
+            }
+            budget.grown = old.budget.grow(added).map_err(domain)?;
+            budget.count = budget
+                .count
+                .map(|count| count.checked_add(added).ok_or_else(overflow))
+                .transpose()?;
             budget
         }
         rtk_api::dto::SecretBudgetInput::None {} => BudgetPolicy {
@@ -1853,12 +1897,14 @@ async fn policy_from_input(
             count: None,
             slices: Vec::new(),
             carry: None,
+            grown: None,
         },
         rtk_api::dto::SecretBudgetInput::Sequenced { uses } => BudgetPolicy {
             mode: BudgetMode::Sequenced,
             count: Some(*uses),
             slices: Vec::new(),
             carry: None,
+            grown: None,
         },
         rtk_api::dto::SecretBudgetInput::Partitioned { uses, slices } => BudgetPolicy {
             mode: BudgetMode::Partitioned,
@@ -1891,6 +1937,7 @@ async fn policy_from_input(
                 })
                 .collect::<Result<_>>()?,
             carry: None,
+            grown: None,
         },
     };
     let reveal = match input.policy.reveal {
@@ -2587,6 +2634,22 @@ pub fn render_activation(
     use std::fmt::Write;
     if policy.budget.carry.is_some() {
         text.push_str("Keep the previous use limits. Earlier uses and transfers still count.\n");
+        if let Some(grown) = policy.budget.grown {
+            let _ = writeln!(
+                text,
+                "The secret was first given {} uses. With this it may be used {} times in all, earlier uses included. Added on one signature since the last addition with two: {}.",
+                grown.first,
+                policy.budget.count.unwrap_or(0),
+                grown.alone,
+            );
+            if grown.seconded != 0 {
+                let _ = writeln!(
+                    text,
+                    "This adds {} uses, more than one signature is enough for. It needs a second one: another controller's of yours, or that of somebody who may share secrets in the space.",
+                    grown.seconded
+                );
+            }
+        }
     }
     if policy.acknowledgments.accept_unevidenced_recovery {
         let shown = policy
@@ -2927,6 +2990,8 @@ async fn ceremony_inner(
         _ => None,
     };
     let mut issuers = std::collections::BTreeSet::new();
+    let top_up = rtk_secrets::policy::ControllerGrant::top_up(&record.policy);
+    let mut topping_up = std::collections::BTreeSet::new();
     let mut bound: BTreeMap<
         (String, rtk_types::PrincipalId),
         (
@@ -2975,6 +3040,10 @@ async fn ceremony_inner(
                 ));
             }
             issuers.insert(rtk_proto::KeyMaterial::Ed25519(key).id().map_err(domain)?);
+            continue;
+        }
+        if top_up.as_ref() == Some(&grant.statement) {
+            topping_up.insert(rtk_proto::KeyMaterial::Ed25519(key).id().map_err(domain)?);
             continue;
         }
         let clause = record
@@ -3047,6 +3116,16 @@ async fn ceremony_inner(
         ));
     }
     crate::secret_ends::require_givable(&context, &endpoint, &record).await?;
+    if top_up.is_some()
+        && topping_up.len() < 2
+        && second_top_up(&endpoint, &record.policy, &record.proposal, record.space).await?
+            == rtk_sdk::SecretApproval::Asked
+    {
+        return Err(Error::refused(
+            Outcome::PolicyDenied,
+            "this many more uses need a second signature. Whoever may share secrets in the space was asked: send the same confirmation again once one of them approved",
+        ));
+    }
     endpoint
         .endpoint()
         .secret_burn(record.space, record.policy.expires)
@@ -3184,6 +3263,47 @@ async fn install(
     }
     let message = crate::secret_ends::deliver(context, endpoint, &mut record).await?;
     Ok((record, message))
+}
+
+/// The second signature under the uses `policy` adds, from somebody else who may share secrets in
+/// `space` (§7.11): spent on this proposal, or asked for.
+async fn second_top_up(
+    endpoint: &crate::endpoint::EndpointRuntime,
+    policy: &UsePolicy,
+    proposal: &rtk_proto::Proposal,
+    space: rtk_types::SpaceId,
+) -> Result<rtk_sdk::SecretApproval> {
+    let grown = policy
+        .budget
+        .grown
+        .ok_or_else(|| Error::malformed("added uses"))?;
+    let ask = rtk_sdk::SecretTopUpAsk {
+        handle: policy.handle,
+        generation: policy.generation,
+        creator: policy.creator,
+        first: grown.first,
+        added: grown.seconded,
+        count: policy.budget.count.unwrap_or(0),
+        proposal: proposal.id,
+        expires: proposal.expiry,
+    };
+    if !endpoint
+        .endpoint()
+        .can_second_top_up(space, policy.creator)
+        .await
+        .map_err(domain)?
+    {
+        return Err(Error::refused(
+            Outcome::PolicyDenied,
+            "this many more uses need a second signature, and only another controller of yours can give it: confirm with two of them, or put a new secret instead",
+        ));
+    }
+    let client = endpoint.sequencer().await?;
+    endpoint
+        .endpoint()
+        .secret_top_up_approval(&client, space, ask, relay::ACCEPTANCE)
+        .await
+        .map_err(domain)
 }
 
 /// Controller grants one activation carries: a use, for a recipient, from a key.

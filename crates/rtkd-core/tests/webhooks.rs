@@ -4563,6 +4563,7 @@ async fn uses_of_every_form() {
     let made = async |space: SpaceId, clauses: Vec<UseClause>, counted: Option<u64>| {
         let budget = BudgetPolicy {
             carry: None,
+            grown: None,
             mode: counted.map_or(BudgetMode::None, |_| BudgetMode::Sequenced),
             count: counted,
             slices: vec![],

@@ -525,11 +525,11 @@ pub async fn answer_gate(custodian: &Custodian, call: GateCall) -> GateAnswer {
         GateCall::Explain { handle } => custodian
             .explain_page(handle, None)
             .await
-            .map_or_else(refused, GateAnswer::Explained),
+            .map_or_else(refused, |held| GateAnswer::Explained(Box::new(held))),
         GateCall::ExplainPage { handle, after } => custodian
             .explain_page(handle, Some(after))
             .await
-            .map_or_else(refused, GateAnswer::Explained),
+            .map_or_else(refused, |held| GateAnswer::Explained(Box::new(held))),
         GateCall::Classify { uses, mut evidence } => {
             crate::adapter::registry::observe_operations(&uses, &mut evidence);
             custodian.inner.designations.classify(&uses, &mut evidence);

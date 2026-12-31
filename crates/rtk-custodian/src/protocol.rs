@@ -990,7 +990,7 @@ pub enum GateAnswer {
         ledger: Signed<UseLedgerEntry>,
     },
     /// What `rtk explain secret` shows.
-    Explained(crate::lifecycle::Explanation),
+    Explained(Box<crate::lifecycle::Explanation>),
     /// Use-ledger entries.
     Ledger(Vec<Signed<UseLedgerEntry>>),
     /// The conformance statement.

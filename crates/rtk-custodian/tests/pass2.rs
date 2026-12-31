@@ -298,6 +298,7 @@ async fn a_one_use_sequenced_aws_budget_reaches_its_destination_once_across_a_re
     p.acknowledgments.reveal_equivalent = true;
     p.budget = rtk_secrets::budget::BudgetPolicy {
         carry: None,
+        grown: None,
         mode: rtk_secrets::budget::BudgetMode::Sequenced,
         count: Some(1),
         slices: vec![],
@@ -3589,6 +3590,7 @@ async fn a_detected_restore_ends_tier_l_comparisons() {
         pass_through_policy(&custodian, &creator, fake.destination(), 100, env.now());
     p.budget = rtk_secrets::budget::BudgetPolicy {
         carry: None,
+        grown: None,
         mode: rtk_secrets::budget::BudgetMode::None,
         count: None,
         slices: Vec::new(),
@@ -3666,6 +3668,7 @@ async fn a_restored_custodian_registers_nothing_again() {
         pass_through_policy(&custodian, &creator, fake.destination(), 100, env.now());
     p.budget = rtk_secrets::budget::BudgetPolicy {
         carry: None,
+        grown: None,
         mode: rtk_secrets::budget::BudgetMode::None,
         count: None,
         slices: Vec::new(),

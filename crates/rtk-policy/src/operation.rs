@@ -369,6 +369,15 @@ const CORE_SPECS: &[CoreSpec] = &[
         approval: true,
         ceremony: true,
     },
+    // §7.11: the second signature under a large top-up of uses.
+    CoreSpec {
+        op: "secret:top-up-approval",
+        rights: &["secret:share"],
+        class: OpClass::Act,
+        effect: EffectClass::E1,
+        approval: true,
+        ceremony: true,
+    },
     CoreSpec {
         op: "declassify",
         rights: &["declassify"],

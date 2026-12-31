@@ -31,7 +31,8 @@ impl SecretGateState {
 }
 
 /// Whether every core operation that `right` authorizes runs without a named approval. Passing on
-/// a secret needs one where the secret's own policy says so, and there it is asked for.
+/// a secret, or adding many uses to it, needs one only where its own policy says so, and there it is
+/// asked for.
 fn approvals_satisfied(right: &str) -> bool {
     let Ok(right) = rtk_policy::Right::new(right) else {
         return false;
@@ -42,6 +43,7 @@ fn approvals_satisfied(right: &str) -> bool {
         !operation.required_rights.contains(&right)
             || !operation.approval_required
             || operation.operation_id == crate::bridge_approval::RELAY_OP
+            || operation.operation_id == crate::bridge_approval::TOP_UP_OP
     })
 }
 

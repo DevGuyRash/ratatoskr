@@ -60,6 +60,7 @@ impl Custody {
             mode: BudgetMode::Partitioned,
             count: Some(LIMIT),
             carry: None,
+            grown: None,
             slices: vec![SliceGrant {
                 id: slices[0],
                 custodian: owners[0],

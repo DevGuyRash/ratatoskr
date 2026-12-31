@@ -6,6 +6,7 @@
 use crate::adapter::registry::review_label;
 use crate::cells::TCellStatus;
 use crate::custodian::Custodian;
+use crate::envelope::PolicyBundle;
 use crate::error::{Error, Result};
 use crate::state::{HandleRecord, LedgerEvent, UseLedgerEntry};
 use rtk_proto::Signed;

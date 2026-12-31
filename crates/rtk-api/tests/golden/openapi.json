@@ -33907,6 +33907,13 @@
             "additionalProperties": false,
             "description": "Keep the previous partitioned allocation and debit all prior spending.",
             "properties": {
+              "add": {
+                "description": "More uses for these recipients. More than the secret was first given, counted since the\nlast addition with two signatures, need a second one (§7.11): another controller's of\nyours, or that of somebody who may share secrets in the space, who is asked.",
+                "items": {
+                  "$ref": "#/components/schemas/SecretBudgetSlice"
+                },
+                "type": "array"
+              },
               "mode": {
                 "const": "carry",
                 "type": "string"
@@ -34382,10 +34389,15 @@
             "type": "string"
           },
           "environment_name": {
+            "description": "The variable that holds the run's placeholder, or the path of the file that does.",
             "type": "string"
           },
           "handle": {
             "$ref": "#/components/schemas/SecretHandleId"
+          },
+          "placement": {
+            "$ref": "#/components/schemas/SecretPlacement",
+            "description": "Where the tool reads its placeholder (§7.11 \"Process forms\"). A policy that grants a\nvariable, a file or the standard input decides it itself."
           }
         },
         "required": [
@@ -34479,6 +34491,15 @@
             "type": "object"
           }
         ]
+      },
+      "SecretPlacement": {
+        "description": "Where a tool reads the placeholder of its credential.",
+        "enum": [
+          "environment",
+          "file",
+          "stdin"
+        ],
+        "type": "string"
       },
       "SecretPolicyInput": {
         "additionalProperties": false,

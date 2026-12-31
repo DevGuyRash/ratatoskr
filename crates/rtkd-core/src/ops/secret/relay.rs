@@ -12,7 +12,7 @@ use rtk_sdk::SecretRecipient;
 use rtk_secrets::policy::RelayPolicy;
 use rtk_types::{PrincipalId, RequestId, Seq};
 
-const ACCEPTANCE: std::time::Duration = std::time::Duration::from_secs(30);
+pub(super) const ACCEPTANCE: std::time::Duration = std::time::Duration::from_secs(30);
 
 fn denied(reason: &'static str) -> Error {
     Error::refused(Outcome::PolicyDenied, reason)
@@ -171,7 +171,7 @@ fn child(
         narrow(&mut child, narrowing)?;
         use rtk_api::dto::SecretBudgetInput;
         let ceiling = match &narrowing.budget {
-            SecretBudgetInput::Carry {} => return Err(denied("only rotation carries a count")),
+            SecretBudgetInput::Carry { .. } => return Err(denied("only rotation carries a count")),
             SecretBudgetInput::None {} => None,
             SecretBudgetInput::Sequenced { uses } => Some(*uses),
             SecretBudgetInput::Partitioned { uses, slices } => {
@@ -216,6 +216,7 @@ fn child(
             count: None,
             slices: Vec::new(),
             carry: None,
+            grown: None,
         },
         (BudgetMode::None, Some(_)) => {
             return Err(denied("an uncounted secret has no uses to transfer"));
@@ -234,6 +235,7 @@ fn child(
                 size: u64::from(uses),
             }],
             carry: None,
+            grown: None,
         },
     };
     Ok(child)
@@ -529,8 +531,8 @@ pub(super) async fn relay(
                 .await
                 .map_err(domain)?
             {
-                rtk_sdk::RelayApproval::Approved(by) => Some(by),
-                rtk_sdk::RelayApproval::Asked => {
+                rtk_sdk::SecretApproval::Approved(by) => Some(by),
+                rtk_sdk::SecretApproval::Asked => {
                     return Err(denied(
                         "whoever the secret's policy names has to approve this relay and was asked. Repeat the same request once they have",
                     ));

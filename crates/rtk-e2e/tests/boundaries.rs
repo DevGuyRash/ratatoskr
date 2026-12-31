@@ -414,6 +414,16 @@ async fn run_secret(backend: common::Backend) {
     let metadata =
         CanaryScanner::new([display, origin.as_str(), address].map(|v| Canary::new(v).unwrap()))
             .unwrap();
+    nothing_leaked(fixture, scanner, metadata).await;
+}
+/// Ends every program of `fixture` and looks for the value in all that was stored or logged, and for
+/// `metadata` in what the server stored or logged.
+#[cfg(target_os = "linux")]
+async fn nothing_leaked(
+    mut fixture: secret::Fixture,
+    scanner: CanaryScanner,
+    metadata: CanaryScanner,
+) {
     drop(fixture.daemon.process.take());
     let mut broker = fixture.broker.take().unwrap();
     broker.signal(nix::sys::signal::Signal::SIGINT);
@@ -4776,6 +4786,40 @@ async fn sequenced_budget(backend: common::Backend) {
     );
     fixture.stop().await;
 }
+
+/// AT-59, §7.11 "Budgets": a use that reserves its slot in the space's register tells the server
+/// neither the secret's name, where it goes, how often it may be used nor its value.
+#[cfg(target_os = "linux")]
+async fn sequenced_and_silent(backend: common::Backend) {
+    const USES: u64 = 9_131_772_555_331;
+    let canary = Canary::generate(&mut rand_core::OsRng);
+    let scanner = CanaryScanner::new([Canary::new(canary.value().to_vec()).unwrap()]).unwrap();
+    let (fixture, handle) = sequenced_fixture(backend, &canary, USES, None).await;
+    let response = use_once(&fixture, handle).await;
+    assert!(ran(&response), "{response}");
+    let origin = fixture.api.origin();
+    let address = origin.strip_prefix("https://").unwrap();
+    let metadata = [
+        b"pinned e2e credential".to_vec(),
+        address.as_bytes().to_vec(),
+        USES.to_string().into_bytes(),
+        USES.to_be_bytes().to_vec(),
+        (USES - 1).to_be_bytes().to_vec(),
+    ];
+    let metadata = CanaryScanner::new(metadata.map(|v| Canary::new(v).unwrap())).unwrap();
+    nothing_leaked(fixture, scanner, metadata).await;
+}
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sequenced_use_tells_the_server_nothing_of_the_secret_sqlite() {
+    sequenced_and_silent(common::Backend::Sqlite).await;
+}
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sequenced_use_tells_the_server_nothing_of_the_secret_postgres() {
+    sequenced_and_silent(common::Backend::Postgres).await;
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_sequenced_budget_is_spent_only_through_won_reservations_sqlite() {

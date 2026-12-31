@@ -2,7 +2,7 @@ mod common;
 use proptest::prelude::*;
 use rtk_secrets::{CustodianId, ReleaseId, SliceId, budget::*, ledger::*};
 use rtk_types::{DurationMs, HasOutcome, LineageId, Outcome, Param, Seq, Timestamp, defaults};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 fn ledger() -> LeakageLedger {
     let mut l = LeakageLedger::new(LineageId::from_bytes([1; 16]), 128, 80, None).unwrap();
@@ -205,6 +205,7 @@ fn counted(mode: BudgetMode) -> CountBudget {
     CountBudget::new(
         &BudgetPolicy {
             carry: None,
+            grown: None,
             mode,
             count: Some(4),
             slices: if mode == BudgetMode::Partitioned {
@@ -221,6 +222,57 @@ fn counted(mode: BudgetMode) -> CountBudget {
     )
     .unwrap()
 }
+/// §7.11 zero-trust table, "two-signer for large use-count top-ups": what one signature added since
+/// the last addition with two never comes to more than the secret was first given.
+#[test]
+fn small_additions_sum_up_to_one_that_needs_a_second_signature() {
+    let custodian = CustodianId([1; 32]);
+    let mut budget = BudgetPolicy {
+        mode: BudgetMode::Partitioned,
+        count: Some(10),
+        slices: vec![SliceGrant {
+            id: SliceId([1; 16]),
+            custodian,
+            size: 10,
+        }],
+        carry: None,
+        grown: None,
+    };
+    let recipients = BTreeSet::from([custodian]);
+    // Added, then the uses one signature added since, and those that need a second.
+    for (added, alone, seconded) in [
+        (6, 6, 0),
+        (4, 10, 0),
+        (0, 10, 0),
+        (1, 0, 1),
+        (10, 10, 0),
+        (11, 0, 11),
+    ] {
+        let before = budget.clone();
+        budget.carry = Some(BTreeMap::from([(SliceId([1; 16]), before.slices[0].size)]));
+        budget.count = before.count.map(|count| count + added);
+        budget.slices[0].size += added;
+        budget.grown = before.grow(added).unwrap();
+        let grown = budget.grown.unwrap();
+        assert_eq!(
+            (grown.first, grown.alone, grown.seconded),
+            (10, alone, seconded)
+        );
+        budget.validate(&recipients).unwrap();
+        budget.follows(&before).unwrap();
+        if added != 0 {
+            let mut hidden = budget.clone();
+            hidden.grown = before.grown;
+            assert!(hidden.follows(&before).is_err());
+        }
+    }
+    budget.carry = None;
+    assert!(
+        budget.validate(&recipients).is_err(),
+        "a fresh count adds nothing"
+    );
+}
+
 #[test]
 fn partitioned_transfer_exact_decrements_and_restore() {
     let mut b = counted(BudgetMode::Partitioned);
@@ -261,6 +313,7 @@ fn invalid_recipient_and_nonadvancing_sequence_preserve_the_spend_register() {
     let mut p = common::policy();
     p.budget = BudgetPolicy {
         carry: None,
+        grown: None,
         mode: BudgetMode::Sequenced,
         count: Some(3),
         slices: vec![],
@@ -300,6 +353,7 @@ fn sequenced_cas_last_slot_offline_and_duplicate_evidence() {
     let mut p = common::policy();
     p.budget = BudgetPolicy {
         carry: None,
+        grown: None,
         mode: BudgetMode::Sequenced,
         count: Some(4),
         slices: vec![],

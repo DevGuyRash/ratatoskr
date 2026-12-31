@@ -1375,7 +1375,7 @@ async fn held_page(
             if panel.policy.creator == runtime.principal()
                 || panel.held_for == runtime.principal() =>
         {
-            Ok(Some(panel))
+            Ok(Some(*panel))
         }
         rtk_custodian::protocol::GateAnswer::Explained(_) => {
             Err(Error::refused(Outcome::NotFound, "secret metadata access"))

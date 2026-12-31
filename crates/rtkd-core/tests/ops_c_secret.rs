@@ -411,6 +411,7 @@ async fn seed(
         depth: 0,
         budget: BudgetPolicy {
             carry: None,
+            grown: None,
             mode: BudgetMode::None,
             count: None,
             slices: Vec::new(),
@@ -1244,6 +1245,7 @@ async fn a_bridge_uses_a_secret_through_a_bound_adapter_alone() {
         command: vec!["true".into()],
         secrets: vec![SecretMount {
             environment_name: "CREDENTIAL".into(),
+            placement: Default::default(),
             handle: held,
             destination: destination.into(),
         }],
@@ -1663,6 +1665,7 @@ async fn a_person_keeps_the_contained_use_of_their_own_secret() {
         command: vec!["true".into()],
         secrets: vec![SecretMount {
             environment_name: "CREDENTIAL".into(),
+            placement: Default::default(),
             handle: upload(&daemon, import_metadata(&up)).await,
             destination: "https://example.org".into(),
         }],
@@ -2671,6 +2674,7 @@ async fn remote_secret(
         depth: 0,
         budget: BudgetPolicy {
             carry: None,
+            grown: None,
             mode: BudgetMode::None,
             count: None,
             slices: Vec::new(),

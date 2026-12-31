@@ -123,6 +123,7 @@ fn secret_ingestion_transports_metadata_only_and_rejects_noncanonical_records() 
             veiled_uses: vec![],
             relay_to: vec![],
             max_relay_depth: 0,
+            relay_approvers: vec![],
             budget: SecretBudgetInput::Partitioned {
                 uses: 5,
                 slices: vec![SecretBudgetSlice {

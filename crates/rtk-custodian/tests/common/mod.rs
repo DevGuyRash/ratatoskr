@@ -472,6 +472,7 @@ pub fn policy(
         budget: match count {
             Some(n) => BudgetPolicy {
                 carry: None,
+                grown: None,
                 mode: BudgetMode::Partitioned,
                 count: Some(n),
                 slices: vec![SliceGrant {
@@ -482,6 +483,7 @@ pub fn policy(
             },
             None => BudgetPolicy {
                 carry: None,
+                grown: None,
                 mode: BudgetMode::None,
                 count: None,
                 slices: vec![],

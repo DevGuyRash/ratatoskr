@@ -866,6 +866,9 @@ impl VerifiedPolicy<'_> {
 pub const ISSUE_ACKNOWLEDGMENT: &str =
     "issues authority that nobody can list or revoke before it expires";
 
+/// What a controller acknowledges with a [`ControllerGrantKind::TopUp`].
+pub const TOP_UP_ACKNOWLEDGMENT: &str = "adds uses to a secret already in use";
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ControllerGrantKind {
     PassThrough,
@@ -874,6 +877,9 @@ pub enum ControllerGrantKind {
     /// "only with a human ceremony per use"). It counts only inside the confirmation of the new
     /// secret it is for.
     Issue,
+    /// The uses a carried count gets with this generation. Two controllers' together are the two
+    /// signatures a large top-up needs.
+    TopUp,
     Reveal,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -887,6 +893,24 @@ pub struct ControllerGrant {
     pub use_name: String,
     pub expires: Timestamp,
     pub acknowledgment: String,
+}
+impl ControllerGrant {
+    /// The one grant a controller signs for the uses `policy` adds on two signatures.
+    pub fn top_up(policy: &UsePolicy) -> Option<Self> {
+        let clause = policy.uses.first()?;
+        policy.budget.grown.filter(|grown| grown.seconded != 0)?;
+        Some(Self {
+            kind: ControllerGrantKind::TopUp,
+            creator: policy.creator,
+            handle: policy.handle,
+            generation: policy.generation,
+            recipient: policy.creator,
+            destination: clause.destination.clone(),
+            use_name: clause.name.clone(),
+            expires: policy.expires,
+            acknowledgment: TOP_UP_ACKNOWLEDGMENT.into(),
+        })
+    }
 }
 impl Statement for ControllerGrant {
     fn statement_class(&self) -> StatementClass {
@@ -934,6 +958,7 @@ impl VerifiedControllerGrant {
                 "write side effects: reviewed, not tested (T-ORP-CHANNEL)"
             }
             ControllerGrantKind::Issue => ISSUE_ACKNOWLEDGMENT,
+            ControllerGrantKind::TopUp => TOP_UP_ACKNOWLEDGMENT,
             ControllerGrantKind::Reveal => "reveal",
         };
         if grant.acknowledgment != ack {

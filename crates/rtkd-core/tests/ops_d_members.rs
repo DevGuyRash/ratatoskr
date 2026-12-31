@@ -3962,6 +3962,7 @@ fn policy_for_report(team: &Team, payload: &rtk_proto::SecretPayload) -> Vec<u8>
         depth: 0,
         budget: BudgetPolicy {
             carry: None,
+            grown: None,
             mode: BudgetMode::None,
             count: None,
             slices: Vec::new(),

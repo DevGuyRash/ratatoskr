@@ -696,6 +696,11 @@ impl Custodian {
                     let record = match existing {
                         Some(mut old) if policy.generation > old.bundle.policy.generation => {
                             let mut state = old.state.clone();
+                            // One that skips a generation cannot be told from this side: its
+                            // creator's endpoint had each addition signed.
+                            if old.bundle.policy.generation.next() == Some(policy.generation) {
+                                policy.budget.follows(&old.bundle.policy.budget)?;
+                            }
                             if let Err(e) = state.rotate_policy(&policy, now) {
                                 // A refused rotation still records the newer generation as held: the
                                 // older one is never admitted again (rtk-secrets N5).
