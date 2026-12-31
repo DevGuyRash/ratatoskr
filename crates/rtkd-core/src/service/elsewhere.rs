@@ -77,6 +77,8 @@ fn paired(service: Service, directory: &Path, seed: &[u8; 32]) -> Result<Paired>
         ));
     }
     // Reads the three files and proves that the key belongs to the certificate. Dials nobody.
+    // A build without the feature has no way to such a custodian, and its installer no option for it.
+    #[cfg(feature = "remote-custodian")]
     custodian.open().map_err(domain)?;
     let key = Zeroizing::new(std::fs::read(&custodian.client_key)?);
     let nonce = AeadNonce::random(&mut rand_core::OsRng);

@@ -103,7 +103,7 @@ What differs from Linux:
 - An access control list can let an account in where a file's mode does not show it. Any entry that allows something on the installed files, the stores or a directory above them withdraws SC-2, and the reason names the command that removes it.
 - `rtk run` with a secret and confined delegates need `--agent-image FILE`: the [image](../../docs/notes/agent-machines.md#the-image) saved with `container image save`. The installer then also runs `org.ratatoskr.rtkd-launcher`, which starts the virtual machines as root, because `container` registers its services with launchd. Without the image both answer `capability-absent`. The tool or delegate is a Linux program of the image, and it sees no folder of the Mac.
 - `--root` and veiled cells answer `capability-absent`.
-- The keys are in files. This version uses neither the keychain nor the Secure Enclave, and its programs are not [signed for Apple](../../docs/RELEASING.md#before-the-first-signed-release).
+- The keys are in files, because [neither the keychain nor the Secure Enclave](../../docs/notes/macos-keys.md) would keep them from a program with Full Disk Access. The programs are not [signed for Apple](../../docs/RELEASING.md#before-the-first-signed-release).
 
 ## Windows system install
 

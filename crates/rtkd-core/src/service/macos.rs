@@ -4,11 +4,10 @@
 //! `plain` holds what FreeBSD has in common with it.
 use super::{
     Service,
-    launchd::STARTER,
     plain::{account, printed, ready_socket, serves, tool, within_time},
 };
 pub(super) use super::{
-    launchd::LAUNCHER,
+    launchd::{LAUNCHER, STARTER},
     plain::{
         account_exists, check_new_service, clear, copy_tree, hand_over, installable,
         prepare_accounts, settle_disk, take_back,

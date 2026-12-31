@@ -4,14 +4,13 @@
 use super::{
     Service,
     plain::{account, printed, ready_socket, serves, tool, within_time},
-    rcd::STARTER,
 };
 pub(super) use super::{
     plain::{
         account_exists, check_new_service, clear, copy_tree, hand_over, installable,
         prepare_accounts, settle_disk, take_back,
     },
-    rcd::LAUNCHER,
+    rcd::{LAUNCHER, STARTER},
 };
 use crate::{Error, Result};
 use nix::unistd::{Group, User};
