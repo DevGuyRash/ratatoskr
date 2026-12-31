@@ -969,10 +969,16 @@ pub(crate) async fn confirm(
             rtk_sdk::identity_ops::IdentityDecision::LinkDevice { .. } => link_error(error),
             _ => domain(error),
         })?;
-    if let IdentityOutcome::RemovalDecided(device) = outcome {
-        // The one way every removal takes. If it is cut off here, `device.revoke` goes on with it.
-        crate::identity_authority::revoke(runtime, runtime.state_directory(), device).await?;
-    }
+    let leaving = match &outcome {
+        IdentityOutcome::RemovalDecided(device) => {
+            let (_, spaces) =
+                crate::identity_authority::revoke(runtime, runtime.state_directory(), *device)
+                    .await?;
+            crate::identity_authority::still_leaving(&spaces)
+        }
+        IdentityOutcome::Recovered { left, .. } => crate::identity_authority::still_leaving(left),
+        _ => None,
+    };
     if let IdentityOutcome::ExpulsionDecided(member) = outcome {
         expel(runtime, &org_authority(runtime).await?, member).await?;
     }
@@ -998,9 +1004,13 @@ pub(crate) async fn confirm(
                 "The computer is linked. Repeat approve to collect its approval and invite it to your note-to-self.",
             ),
         ),
-        IdentityOutcome::RemovalDecided(_)
-        | IdentityOutcome::ExpulsionDecided(_)
-        | IdentityOutcome::Recovered { .. }
+        IdentityOutcome::RemovalDecided(_) | IdentityOutcome::Recovered { .. } => reported(
+            OperationId::Confirm,
+            Outcome::DurablyQueued,
+            None,
+            leaving.as_deref(),
+        ),
+        IdentityOutcome::ExpulsionDecided(_)
         | IdentityOutcome::Bound(ControllerWrite::Applied)
         | IdentityOutcome::Revoked
         | IdentityOutcome::Rotated
@@ -2295,11 +2305,17 @@ pub(crate) async fn enroll_link(
                 .settle_recovery(&client, proof)
                 .await
                 .map_err(domain)?;
-            crate::identity_authority::revoke(runtime, &context.state_dir, device).await?;
+            let (_, spaces) =
+                crate::identity_authority::revoke(runtime, &context.state_dir, device).await?;
+            let leaving = crate::identity_authority::still_leaving(&spaces)
+                .map(|s| format!(" {s}"))
+                .unwrap_or_default();
             completed(
                 operation,
                 EnrollmentResult {
-                    note: Some("The device is removed, and what was objected to is settled. The new recovery code counts from now on. The old one still opens the backups you made with it: make a new backup, and then destroy the old code and those backups together. If you were recovering, start that again with the new code; the 72 hours begin anew.".into()),
+                    note: Some(format!(
+                        "The device is removed, and what was objected to is settled. The new recovery code counts from now on. The old one still opens the backups you made with it: make a new backup, and then destroy the old code and those backups together. If you were recovering, start that again with the new code; the 72 hours begin anew.{leaving}"
+                    )),
                     ..result(runtime)
                 },
             )

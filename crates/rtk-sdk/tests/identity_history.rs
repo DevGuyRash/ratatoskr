@@ -2093,6 +2093,25 @@ async fn nobody_is_taken_out_of_a_space_for_a_removal_that_may_not_count() {
     }
 }
 
+/// The caller can name every space whose membership change did not land (§4.7).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unconfirmed_removals_name_each_remaining_space() {
+    let stolen = Stolen::from_spaces(2).await;
+    stolen.broker.keep(&[stolen.alice.device]);
+    let targets = stolen.spaces.iter().map(|s| (*s, stolen.alice.device));
+    let result = stolen
+        .bob
+        .endpoint
+        .take_out_revoked(&stolen.b, targets)
+        .await;
+    assert_eq!(
+        result.left,
+        stolen.spaces.iter().copied().collect::<BTreeSet<_>>()
+    );
+    assert_eq!(stolen.is_in().await, 2);
+    stolen.close().await;
+}
+
 /// §4.7: the org takes away one device of Alice's by its own word. Her journal holds no removal by her
 /// then, so nothing else is waited for. The device it names goes, and no other.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

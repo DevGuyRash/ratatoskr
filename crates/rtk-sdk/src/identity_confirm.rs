@@ -40,6 +40,8 @@ pub enum IdentityOutcome {
     Recovered {
         /// When the objection window closes.
         window_ends: Timestamp,
+        /// Spaces in which at least one lost device may still hold a leaf.
+        left: std::collections::BTreeSet<rtk_types::SpaceId>,
     },
     /// The binding statement went to the principal's identity journal.
     Bound(ControllerWrite),
@@ -335,7 +337,7 @@ impl Endpoint {
                 },
             )
             .await?;
-        self.take_out_revoked(client, leaving).await;
+        let taken = self.take_out_revoked(client, leaving).await;
         state
             .recoveries
             .iter()
@@ -344,7 +346,10 @@ impl Endpoint {
                 RecoveryState::WindowOpen { until } => Some(until),
                 _ => None,
             })
-            .map(|window_ends| IdentityOutcome::Recovered { window_ends })
+            .map(|window_ends| IdentityOutcome::Recovered {
+                window_ends,
+                left: taken.left,
+            })
             .ok_or(SdkError::Outcome(Outcome::PolicyDenied))
     }
 
