@@ -616,7 +616,7 @@ impl Endpoint {
                 principal,
                 device: ctx.inner.device,
                 removed,
-                not_before: facts.next_change_at(ctx.now),
+                not_before: ctx.now,
             })
         })
         .await
@@ -649,7 +649,7 @@ impl Endpoint {
                     .recovery_key()
                     .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
                 let rotated_at = proof.rotation.statement.rotated_at;
-                if rotated_at.is_ahead_of(facts.next_change_at(ctx.now)) {
+                if rotated_at.is_ahead_of(ctx.now) {
                     return Err(Outcome::PolicyInputStale.into());
                 }
                 let removal = rtk_identity::DeviceSetRemoval {
@@ -730,7 +730,7 @@ impl Endpoint {
                 principal: facts.principal(),
                 device: ctx.inner.device,
                 signer,
-                not_before: facts.next_change_at(ctx.now),
+                not_before: ctx.now,
             })
         })
         .await
@@ -773,8 +773,9 @@ impl Endpoint {
                 }
                 let (mut tried, _) = changeable(ctx)?;
                 let at = rotation.statement.rotated_at;
-                if at.is_ahead_of(tried.next_change_at(ctx.now))
-                    || at < tried.next_change_at(Timestamp::UNIX_EPOCH)
+                if at.is_ahead_of(ctx.now)
+                    || (rotation.statement.old_key.is_none()
+                        && at < tried.next_change_at(Timestamp::UNIX_EPOCH))
                 {
                     return Err(Outcome::PolicyInputStale.into());
                 }

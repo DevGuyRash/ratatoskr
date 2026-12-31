@@ -302,14 +302,12 @@ impl Endpoint {
                     ctx.tx.delete("recovery-code", principal.as_bytes())?;
                     return Ok(false);
                 }
-                let facts = crate::facts::load(ctx.tx, principal)?
-                    .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
                 let rotation = rtk_identity::RecoveryKeyRotation {
                     principal,
                     new_key: next,
                     backup_key: backup_key.map(Box::new),
                     old_key: Some(key),
-                    rotated_at: facts.next_change_at(ctx.now),
+                    rotated_at: ctx.now,
                 };
                 let keys = ctx.inner.keys();
                 let device_signature = keys

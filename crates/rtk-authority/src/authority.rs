@@ -1475,7 +1475,6 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         for device in &record.devices {
             let id = device.statement.device;
             if device.statement.principal != principal
-                || device.statement.issued_at > self.clock.now()
                 || self.db.raw(key("device", &id)?).await?.is_some()
                 || self
                     .db

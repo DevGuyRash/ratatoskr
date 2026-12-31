@@ -987,8 +987,7 @@ impl DeviceSet {
         Ok(())
     }
 
-    /// Whether `rotation` is dated after every change of the recovery signer before it, and to a
-    /// signer that was never in force. What may not follow now never may.
+    /// Whether `rotation` follows the current signer and names a previously unused key.
     pub fn code_may_follow(&self, rotation: &RecoveryKeyRotation) -> bool {
         self.codes.may_follow(rotation)
     }

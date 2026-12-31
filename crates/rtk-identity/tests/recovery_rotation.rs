@@ -180,7 +180,13 @@ fn recovery_rotation_requires_both_current_signers_and_refuses_replay_and_reuse(
         );
         assert_eq!(set, before);
     }
-    let (signed, approval) = signed_rotation(principal, &later, 20, &next, &outsider);
+    // With the predecessor in both signatures a corrected clock is harmless.
+    let (mut signed, _) = signed_rotation(principal, &later, 9, &next, &outsider);
+    signed.statement.old_key = Some(next.verifying_key());
+    signed.signature = next.sign(&signed.statement).unwrap();
+    let approval = outsider
+        .sign(DEVICE_SET_RECOVERY_KEY_ROTATION, &signed.statement)
+        .unwrap();
     set.rotate_recovery_key(signed, approval, &outsider.verifying_key())
         .unwrap();
     assert_eq!(set.recovery_key(), Some(later.verifying_key()));

@@ -43,7 +43,7 @@ use rtk_identity::{
 };
 use rtk_proto::{Admitter, ControllerSet, DeviceCertificate, Signed};
 use rtk_sdk::{RecoverySetupDecision, TypedDecision};
-use rtk_types::{ClientClass, DurationMs, HasOutcome, KeyCustody, Outcome, PrincipalId, Timestamp};
+use rtk_types::{ClientClass, HasOutcome, KeyCustody, Outcome, PrincipalId, Timestamp};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{path::Path, time::Duration};
 use zeroize::Zeroizing;
@@ -794,11 +794,10 @@ pub async fn change(
     print(&serde_json::json!({ "handover": text(&rotation)?, "recovery_key": text(&backup_key)? }))
 }
 
-/// The date of what is signed now for a daemon that asks for none before `not_before`. The next change
-/// of the code has to be dated later, so one far ahead would leave the person without another.
+/// Refuse to sign a handover dated far ahead by a daemon with a different clock.
 fn dated(not_before: Timestamp) -> Result<Timestamp> {
     let now = rtk_env::Clock::now(&rtk_env::SystemClock);
-    if not_before > now.saturating_add(DurationMs::from_hours(1)) {
+    if not_before.is_ahead_of(now) {
         return Err(Error::refused(
             Outcome::PolicyInputStale,
             "the daemon asks for a date far ahead of this device's clock: compare the two clocks and start again",

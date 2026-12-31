@@ -262,7 +262,6 @@ What was only shown against stand-ins is in the [release notes](RELEASE-NOTES.md
 - **What else a clock that ran ahead leaves** (PRD §4.1, §4.3, §4.6, §8.6, §18.6):
   - A consent review given then lasts longer by as much. `rtk consent review` replaces it.
   - A certificate from `rtkd org-root certify` is refused until it begins. Run the step again with the right clock.
-  - Whoever recovered with their code then cannot use the next code until those days have passed (`rotate_recovery_key` in `rtk-identity/src/core.rs`). An installation founded then may not be able to hand its controllers to a second device until then (`adopt_principal` in `rtk-authority`).
   - While the last entry of an identity's journal has a later date than now, its devices refuse to journal an objection (`policy-denied`), a change of controllers or the revocation of an external key (`not-found`). The daemon's next entry normally ends that. It lasts until that day if the organization's authority is away. To do: date the trial run in `replay` (`rtk-sdk/src/identity_journal.rs`) by `present`.
   - A message its device already had in the log is accepted until the date of a removal that lies ahead. The broker ends that device's sessions when the removal is published.
   - If a removal and the last admission that the removed device made reach the journal in the wrong order, the admission stays refused. That needs no wrong clock.

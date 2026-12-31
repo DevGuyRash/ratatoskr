@@ -410,10 +410,15 @@ impl CodeHistory {
     }
 
     pub fn may_follow(&self, rotation: &crate::RecoveryKeyRotation) -> bool {
+        // Current handovers bind their predecessor in both signatures. Only legacy
+        // handovers depend on the clock for an ordering check.
         !self.had(&rotation.new_key)
-            && self
-                .changed_at
-                .is_none_or(|last| last < rotation.rotated_at)
+            && match rotation.old_key {
+                Some(old) => self.current == Some(old),
+                None => self
+                    .changed_at
+                    .is_none_or(|last| last < rotation.rotated_at),
+            }
     }
 
     /// Record a verified handover at its index in the caller's history.
