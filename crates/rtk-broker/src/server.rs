@@ -1088,7 +1088,12 @@ where
         return not_found();
     }
     let query = percent_decode(query);
-    let mut cards = shared.directory.search(&query);
+    let from = match query_value(request.uri(), "from").map(str::parse) {
+        None => 0,
+        Some(Ok(from)) => from,
+        Some(Err(_)) => return not_found(),
+    };
+    let mut cards = shared.directory.search(&query, from);
     if let Some(policy) = &shared.metadata {
         policy.rank(&mut cards).await;
     }

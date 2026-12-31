@@ -526,6 +526,7 @@ where
         .await;
     }
     enforce(shared, sessions, &target);
+    relist(shared, principal).await;
     Ok(AuthorityAck {
         position: receipt.receipt.statement.position,
         deduplicated,
@@ -599,6 +600,9 @@ where
     // Committed and applied: now enforce. Its sessions end and its sends are denied until the
     // members' MLS Removes land; then every peer hears of it ahead of other traffic (§18.6).
     enforce(shared, sessions, &submit.target);
+    if let RevocationTarget::Principal(principal) = submit.target {
+        relist(shared, principal).await;
+    }
     if let Some(federation) = &shared.federation {
         federation.confirmed_revocation();
     }
@@ -1258,7 +1262,8 @@ pub(crate) struct StoredCard {
     pub(crate) availability_changed_at: Timestamp,
 }
 
-/// The principal's current visibility and stored card.
+/// The principal's current visibility and stored card. A revoked principal is listed no more: it
+/// can't unlist itself, and nobody else edits its card (§13.1, §4.7).
 pub(crate) async fn principal_listing<P, J>(
     shared: &Shared<P, J>,
     principal: rtk_types::PrincipalId,
@@ -1267,12 +1272,22 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
-    let scope = Scope::Principal(principal);
+    let (scope, revoked) =
+        crate::journal::revocation_state(&RevocationTarget::Principal(principal));
     let visibility = match shared
         .journals
         .authority_state(scope, visibility_key())
         .await?
     {
+        Some(_)
+            if shared
+                .journals
+                .authority_state(scope, revoked)
+                .await?
+                .is_some() =>
+        {
+            Discoverability::Private
+        }
         Some(bytes) => decode(&bytes)?,
         None => Discoverability::Private,
     };

@@ -71,13 +71,22 @@ async fn a_pinned_directory_origin_cannot_supply_a_forged_owner_or_signature_or_
         http::StatusCode::OK,
         rtk_codec::to_vec(&vec![flipped, wrong_owner]).unwrap(),
     )));
-    let router = axum::Router::new()
-        .fallback(axum::routing::get(
-            |axum::extract::State(response): axum::extract::State<DirectoryResponse>| async move {
-                response.lock().unwrap().clone()
-            },
-        ))
-        .with_state(response.clone());
+    let asked = Arc::new(Mutex::new(String::new()));
+    let seen = asked.clone();
+    let router =
+        axum::Router::new()
+            .fallback(
+                axum::routing::get(
+                    move |axum::extract::RawQuery(query): axum::extract::RawQuery,
+                          axum::extract::State(response): axum::extract::State<
+                        DirectoryResponse,
+                    >| async move {
+                        *seen.lock().unwrap() = query.unwrap_or_default();
+                        response.lock().unwrap().clone()
+                    },
+                ),
+            )
+            .with_state(response.clone());
     let ca = rtk_testkit::TestCa::new();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -290,6 +299,22 @@ async fn a_pinned_directory_origin_cannot_supply_a_forged_owner_or_signature_or_
     };
     assert!(page.items.is_empty());
     assert!(reason.contains("1 directory cards skipped"));
+    // A full answer says that more may follow, and the cursor leads into the next one.
+    *response.lock().unwrap() = (
+        http::StatusCode::OK,
+        rtk_codec::to_vec(&vec![valid.clone(); 50]).unwrap(),
+    );
+    for (cursor, next, from) in [("10", "20", "0"), ("40", "50", "0"), ("50", "60", "50")] {
+        let mut request = search.clone();
+        request.page.cursor = Some(cursor.into());
+        let page = completed(api.call::<ops::DirectorySearch>(&request).await);
+        assert_eq!(page.items.len(), 10);
+        assert_eq!(page.next_cursor.as_deref(), Some(next));
+        assert_eq!(
+            *asked.lock().unwrap(),
+            format!("q=authenticated&from={from}")
+        );
+    }
     *response.lock().unwrap() = (http::StatusCode::INTERNAL_SERVER_ERROR, vec![]);
     assert!(matches!(
         api.call::<ops::DirectorySearch>(&search).await.reply,
