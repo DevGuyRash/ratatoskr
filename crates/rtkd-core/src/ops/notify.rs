@@ -707,7 +707,7 @@ pub(crate) mod enabled {
                     private_repository: false,
                 },
                 &milestones()?,
-                store(context, space)?,
+                store(context, space)?.for_endpoint(endpoint),
                 &rtk_bridges::registration::NotifyJournal::new(endpoint, &client, space, id),
                 rtk_env::SystemClock.now(),
             )

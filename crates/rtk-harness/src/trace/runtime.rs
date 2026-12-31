@@ -77,6 +77,12 @@ fn replay(record: &TraceRecord, wakes: &mut BTreeMap<SpaceId, Wakes>) -> Result<
                 .after_withdrawal(withdrawn, own),
             )?);
         }
+        rtk_bridges::trace::GATE
+        | rtk_bridges::trace::CROSSING
+        | rtk_bridges::trace::CHOICE
+        | rtk_bridges::trace::START => {
+            return Ok(rtk_bridges::trace::replay(record, LIMITS)?);
+        }
         "runtime.bridge.live" => {
             let (removed, persisted, same, expires): (bool, bool, bool, rtk_types::Timestamp) =
                 rtk_codec::from_slice_with_limits(bytes, LIMITS)?;

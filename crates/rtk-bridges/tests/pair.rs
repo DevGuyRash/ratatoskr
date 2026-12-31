@@ -270,7 +270,10 @@ async fn a_platform_user_who_starts_talking_gets_a_locked_bridged_pair_never_cal
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_pairs_for_one_platform_account_refuse_an_unqualified_reply() {
     let _serial = SERIAL.lock().await;
-    let s = Scenario::new().await;
+    let mut s = Scenario::new().await;
+    let decisions = std::sync::Arc::new(rtk_env::MemorySink::new());
+    assert!(s.member.endpoint.trace_decisions(decisions.clone()));
+    s.base.restart_bridge();
     let mirror = s.adopted().await;
     let mut readers = vec![mirror];
     for counterpart in [s.bob.principal, s.carol.principal] {
@@ -327,6 +330,19 @@ async fn two_pairs_for_one_platform_account_refuse_an_unqualified_reply() {
             );
         }
     }
+    let mut choices = 0;
+    for record in decisions.take() {
+        use rtk_bridges::trace::{CHOICE, GATE, replay};
+        if matches!(record.machine.as_str(), CHOICE | GATE) {
+            assert!(record.digest_matches());
+            assert_eq!(
+                record.decision,
+                replay(&record, Default::default()).unwrap()
+            );
+            choices += usize::from(record.machine == CHOICE);
+        }
+    }
+    assert_eq!(choices, readers.len());
 }
 
 /// Bob, who lets the bridge of `pair` carry what he says, writes `text` there.

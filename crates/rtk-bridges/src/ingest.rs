@@ -742,33 +742,40 @@ impl Ingest {
         registration: &crate::registration::Registration,
         event: &VerifiedEvent,
         namespace: &str,
+        now: Timestamp,
     ) -> Result<InboundMessage> {
-        if self
+        let own = self
             .store
             .is_own_post(event.platform, namespace, &event.post)
-            .await?
-        {
-            return Err(Outcome::PolicyDenied.into());
-        }
-        let mut message = event.message()?;
-        if event.platform != registration.config().platform
-            || namespace != registration.config().namespace
-            || !message.addressed_to(registration.config())
-        {
-            return Err(Outcome::TargetMismatch.into());
-        }
-        if registration.is_pair().await? {
+            .await?;
+        let platform = event.platform == registration.config().platform;
+        let namespace = namespace == registration.config().namespace;
+        let parsed = (!own).then(|| event.message()).transpose()?;
+        let addressed = parsed
+            .as_ref()
+            .is_some_and(|m| m.addressed_to(registration.config()));
+        let pair = platform && namespace && addressed && registration.is_pair().await?;
+        let selected = if let Some(message) = parsed.as_ref().filter(|_| pair) {
             let route = self
                 .store
-                .get(crate::routing::route_key(&message, event)?)
+                .get(crate::routing::route_key(message, event)?)
                 .await?;
-            if !matches!(route, Some(crate::routing::Route::Deliver(id)) if id == self.registration)
-            {
-                return Err(Outcome::TargetMismatch.into());
-            }
-            if let Some((_, body)) = crate::routing::selector(&message.text) {
-                message.text = body.to_owned();
-            }
+            matches!(route, Some(crate::routing::Route::Deliver(id)) if id == self.registration)
+        } else {
+            false
+        };
+        crate::trace::Gate::Address {
+            own,
+            platform,
+            namespace,
+            addressed,
+            pair,
+            selected,
+        }
+        .check(&registration.store, now)?;
+        let mut message = parsed.ok_or(Error(Outcome::PolicyDenied))?;
+        if pair && let Some((_, body)) = crate::routing::selector(&message.text) {
+            message.text = body.to_owned();
         }
         if message.account.platform == Platform::Discord && !message.direct {
             message.channel = registration.config().place().to_owned();
@@ -793,7 +800,7 @@ impl Ingest {
                 .for_endpoint(endpoint);
         let _admit = registration.admit_ingest(now).await?;
         let mut message = self
-            .addressed_message(&registration, &event, namespace)
+            .addressed_message(&registration, &event, namespace, now)
             .await?;
         let at = self
             .store
@@ -933,7 +940,7 @@ impl Ingest {
                 .for_endpoint(endpoint);
         let _admit = registration.admit_ingest(now).await?;
         let mut message = self
-            .addressed_message(&registration, &event, namespace)
+            .addressed_message(&registration, &event, namespace, now)
             .await?;
         if message.account.platform == Platform::Slack {
             message.mentions = self

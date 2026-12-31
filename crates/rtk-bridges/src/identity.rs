@@ -1,6 +1,7 @@
 //! Account links and proposals never confer bridge authority on a platform user (§17.6).
 use crate::error::{malformed, mapped};
 use crate::store::{BridgeStore, check_id, get, key, put};
+use crate::trace::Gate;
 use crate::{Error, Platform, Result};
 use rtk_crypto::{Rng, VerifyingKey};
 use rtk_proto::{
@@ -184,10 +185,13 @@ impl Identities {
             .get(key("link-code", &id)?)
             .await?
             .ok_or(Error(Outcome::NotFound))?;
-        if challenge.used || rtk_crypto::sha256(code.as_bytes()) != challenge.code_digest {
-            return Err(Outcome::PolicyDenied.into());
+        Gate::Code {
+            used: challenge.used,
+            matches: rtk_crypto::sha256(code.as_bytes()) == challenge.code_digest,
         }
-        confirm(&challenge.proposal, confirmation, device, now)?;
+        .check(&self.store, now)?;
+        confirm(&self.store, &challenge.proposal, confirmation, device, now)?;
+        let store = self.store.clone();
         let link = LinkedAccount {
             account: challenge.account.clone(),
             principal: device.principal,
@@ -203,9 +207,12 @@ impl Identities {
             .transaction(move |tx| {
                 let k = key("link-code", &id)?;
                 let current: Challenge = get(tx, &k)?.ok_or(Error(Outcome::NotFound))?;
-                if current.used {
-                    return Err(Outcome::PolicyDenied.into());
+                Gate::Consume {
+                    used: current.used,
+                    unchanged: current.proposal == challenge.proposal
+                        && current.code_digest == challenge.code_digest,
                 }
+                .check(&store, now)?;
                 challenge.used = true;
                 put(tx, &k, &challenge)?;
                 // Keep the signed, separated decision with the current link. A second
@@ -318,30 +325,37 @@ pub fn render(proposal: &Proposal) -> Result<String> {
     }
 }
 pub(crate) fn confirm(
+    store: &BridgeStore,
     proposal: &Proposal,
     confirmation: Option<&Signed<CeremonyConfirmation>>,
     device: &EnrolledDevice,
     now: Timestamp,
 ) -> Result<()> {
-    let signed = confirmation.ok_or(Error(Outcome::CeremonyRequired))?;
-    let c = signed.verify(&device.key).map_err(mapped)?;
-    if device.principal != proposal.principal
-        || device.device != c.device
-        || now >= device.valid_until
-        || now >= proposal.expiry
-        || c.confirmed_at < proposal.created_at
-        || c.confirmed_at > now
-        || c.proposal != proposal.id
-        || c.class != proposal.class
-        || c.decision != CeremonyDecision::Confirm
-        || c.rendered != rendered_digest(proposal, &render(proposal)?).map_err(mapped)?
-    {
-        return Err(Outcome::PolicyDenied.into());
+    let verified = confirmation
+        .ok_or(Error(Outcome::CeremonyRequired))
+        .and_then(|signed| signed.verify(&device.key).map_err(mapped));
+    Gate::Proof {
+        verified: verified.as_ref().map(|_| ()).map_err(|e| e.0.clone()),
     }
-    if c.channel == CeremonyChannel::SharedShell {
-        return Err(Outcome::SeparationRequired.into());
+    .check(store, now)?;
+    let c = verified?;
+    Gate::Confirm {
+        principal: device.principal == proposal.principal,
+        device: device.device == c.device,
+        valid_until: device.valid_until,
+        expiry: proposal.expiry,
+        created: proposal.created_at,
+        confirmed: c.confirmed_at,
+        proposal: c.proposal == proposal.id,
+        class: c.class == proposal.class,
+        approved: c.decision == CeremonyDecision::Confirm,
+        rendered: render(proposal)
+            .and_then(|text| rendered_digest(proposal, &text).map_err(mapped))
+            .map(|d| c.rendered == d)
+            .map_err(|e| e.0),
+        shared: c.channel == CeremonyChannel::SharedShell,
     }
-    Ok(())
+    .check(store, now)
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Operation {
@@ -536,15 +550,18 @@ impl Identities {
             .get(key("proposal", &id)?)
             .await?
             .ok_or(Error(Outcome::NotFound))?;
-        confirm(&pending.proposal, confirmation, device, now)?;
+        let store = self.store.clone();
+        confirm(&store, &pending.proposal, confirmation, device, now)?;
         let operation = serde_json::from_slice(&pending.proposal.decision).map_err(malformed)?;
         self.store
             .transaction(move |tx| {
                 let k = key("proposal", &id)?;
                 let mut p: Pending = get(tx, &k)?.ok_or(Error(Outcome::NotFound))?;
-                if p.confirmed {
-                    return Err(Outcome::PolicyDenied.into());
+                Gate::Consume {
+                    used: p.confirmed,
+                    unchanged: p.proposal == pending.proposal,
                 }
+                .check(&store, now)?;
                 p.confirmed = true;
                 put(tx, &k, &p)
             })

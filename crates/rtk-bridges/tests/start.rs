@@ -1598,7 +1598,10 @@ async fn so_often_world() {
         hours: 3 * 24,
         ..Default::default()
     };
-    let s = Scenario::with_terms(Arc::new(clock.clone()), Platform::Slack, terms).await;
+    let mut s = Scenario::with_terms(Arc::new(clock.clone()), Platform::Slack, terms).await;
+    let decisions = Arc::new(rtk_env::MemorySink::new());
+    assert!(s.member.endpoint.trace_decisions(decisions.clone()));
+    s.base.restart_bridge();
     let j = Journey::on(s).await;
     for blanks in 0..20 {
         let text = format!("nobody@test.example{}", " ".repeat(blanks));
@@ -1616,6 +1619,18 @@ async fn so_often_world() {
     j.s.pass_time(&clock, DurationMs::from_hours(25)).await;
     j.talks("U-dan", &format!("{CAROL_HANDLE} ")).await;
     assert_eq!(j.told("U-dan").last().unwrap(), NOT_KNOWN_YET);
+    let mut starts = 0;
+    for record in decisions.take() {
+        if record.machine == rtk_bridges::trace::START {
+            assert!(record.digest_matches());
+            assert_eq!(
+                record.decision,
+                rtk_bridges::trace::replay(&record, Default::default()).unwrap()
+            );
+            starts += 1;
+        }
+    }
+    assert!(starts >= 23);
 }
 
 #[test]

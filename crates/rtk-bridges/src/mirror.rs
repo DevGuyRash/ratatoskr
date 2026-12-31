@@ -16,10 +16,11 @@ use crate::outbound::{
 };
 use crate::registration::{Mode, Registration};
 use crate::store::{key, put, scan_after};
+use crate::trace::Gate;
 use crate::{Error, Result};
 use rtk_delivery::{BridgeAuthorization, OutboundKind};
 use rtk_env::log::{Step, note};
-use rtk_policy::{DerivativeExportDecision, DerivativeKind, evaluate_derivative_export_kind};
+use rtk_policy::BridgeConsent;
 use rtk_sdk::{BrokerClient, EffectOutcome, EffectRunner, Endpoint, MessageFacts};
 use rtk_types::{
     HasOutcome, Kind, MessageRef, Outcome, PrincipalId, RegistrationId, RequestId, Seq, ThreadId,
@@ -101,9 +102,11 @@ impl BoundaryChecks for MirrorBoundary {
         message: MessageRef,
         kind: OutboundKind,
     ) -> Result<()> {
-        if kind == OutboundKind::NotifyNotice {
-            return Err(Outcome::PolicyDenied.into());
+        Gate::Boundary {
+            kind,
+            notice: false,
         }
+        .check(&registration.store, self.endpoint.now())?;
         let config = registration.config();
         self.endpoint
             .require_fresh_authority_in(config.space)
@@ -119,25 +122,23 @@ impl BoundaryChecks for MirrorBoundary {
             self.client.refresh_authority().await.map_err(mapped)?;
         }
         if kind == OutboundKind::BurnDeletion {
-            if message.space != config.space {
-                return Err(Outcome::PolicyDenied.into());
-            }
-            if matches!(
-                self.endpoint.message_facts(message).await,
-                Err(rtk_sdk::SdkError::Outcome(Outcome::TargetBurned))
-            ) || self
-                .client
-                .mirrored_source_burned(message)
-                .await
-                .map_err(mapped)?
-            {
-                return Ok(());
-            }
-            return Err(Outcome::PolicyDenied.into());
+            let same_space = message.space == config.space;
+            let burned = same_space
+                && (matches!(
+                    self.endpoint.message_facts(message).await,
+                    Err(rtk_sdk::SdkError::Outcome(Outcome::TargetBurned))
+                ) || self
+                    .client
+                    .mirrored_source_burned(message)
+                    .await
+                    .map_err(mapped)?);
+            return Gate::Delete { same_space, burned }
+                .check(&registration.store, self.endpoint.now());
         }
-        if !crate::bridge::stands(&self.endpoint, &self.client, registration).await? {
-            return Err(Outcome::PolicyDenied.into());
+        Gate::Standing {
+            stands: crate::bridge::stands(&self.endpoint, &self.client, registration).await?,
         }
+        .check(&registration.store, self.endpoint.now())?;
         crate::attach::require_mode(&self.endpoint, config.mode.wire()).await?;
         if self.statement {
             return Ok(());
@@ -163,23 +164,17 @@ impl BoundaryChecks for MirrorBoundary {
             .await
             .map_err(mapped)?
             .consent_freshness();
-        match evaluate_derivative_export_kind(
-            self.endpoint.now(),
+        Gate::Consent(BridgeConsent::read(
+            &projections,
             message_view.facts.author,
             config.space,
             &message_view.derivative_policy,
-            &projections,
-            DerivativeKind::Bridge {
-                platform: config.platform.name().into(),
-                thread: Some(message_view.facts.thread),
-            },
+            config.platform.name(),
+            Some(message_view.facts.thread),
             Some(config.id),
             freshness,
-        ) {
-            Ok(DerivativeExportDecision::Allowed) => Ok(()),
-            Ok(_) => Err(Outcome::PolicyDenied.into()),
-            Err(error) => Err(Error(error.outcome())),
-        }
+        ))
+        .check(&registration.store, self.endpoint.now())
     }
 }
 
@@ -343,19 +338,18 @@ impl<T: PlatformTransport> Bridge<T> {
             .map_err(mapped)?
             .consent_freshness();
         let may = |author: &PrincipalId| {
-            evaluate_derivative_export_kind(
-                self.endpoint.now(),
+            Gate::Consent(BridgeConsent::read(
+                &projections,
                 *author,
                 config.space,
                 &policy,
-                &projections,
-                DerivativeKind::Bridge {
-                    platform: config.platform.name().into(),
-                    thread,
-                },
+                config.platform.name(),
+                thread,
                 Some(config.id),
                 freshness,
-            ) == Ok(DerivativeExportDecision::Allowed)
+            ))
+            .check(&registration.store, self.endpoint.now())
+            .is_ok()
         };
         Ok(authors.into_iter().filter(may).collect())
     }

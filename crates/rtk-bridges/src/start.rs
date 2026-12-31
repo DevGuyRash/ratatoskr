@@ -47,6 +47,33 @@ pub const ASKED_TOO_OFTEN: &str = "You have asked for people too often. Try agai
 
 /// How often one platform user may ask for somebody within [`ASKING`]: each request can look up a name
 /// and put a question before a person (PRD §13.3).
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Requests(Vec<(bool, rtk_types::Timestamp)>);
+#[derive(Serialize)]
+pub(crate) enum Admission {
+    Existing,
+    New,
+    Full,
+}
+impl Requests {
+    pub(crate) fn decide(&self, now: rtk_types::Timestamp) -> Admission {
+        let mut count = 0;
+        for (same, at) in &self.0 {
+            if at.saturating_add(ASKING) > now {
+                if *same {
+                    return Admission::Existing;
+                }
+                count += 1;
+            }
+        }
+        if count >= MAX_ASKED {
+            Admission::Full
+        } else {
+            Admission::New
+        }
+    }
+}
+
 const MAX_ASKED: usize = 20;
 const ASKING: rtk_types::DurationMs = rtk_types::DurationMs::from_hours(24);
 
@@ -280,17 +307,28 @@ impl<T: PlatformTransport> Bridge<T> {
             &(account.platform, &account.workspace, &account.user),
         )?;
         let event = start.event.clone();
+        let store = self.store.clone();
         self.store
             .transaction(move |tx| {
                 let mut all: Vec<(String, rtk_types::Timestamp)> =
                     get(tx, &asked)?.unwrap_or_default();
+                let requests = Requests(all.iter().map(|(id, at)| (*id == event, *at)).collect());
+                let decision = requests.decide(now);
+                crate::trace::record(&store, crate::trace::START, &requests, &decision, now);
+                match decision {
+                    Admission::Existing => return Ok(true),
+                    Admission::Full => {
+                        rtk_env::log::note!(
+                            Refused,
+                            rtk_env::log::Step::Bridge,
+                            "platform start limit reached",
+                            limit = MAX_ASKED
+                        );
+                        return Ok(false);
+                    }
+                    Admission::New => {}
+                }
                 all.retain(|(_, at)| at.saturating_add(ASKING) > now);
-                if all.iter().any(|(known, _)| *known == event) {
-                    return Ok(true);
-                }
-                if all.len() >= MAX_ASKED {
-                    return Ok(false);
-                }
                 all.push((event, now));
                 put(tx, &asked, &all)?;
                 Ok(true)
