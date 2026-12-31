@@ -611,6 +611,35 @@ fn follow(connection: &mut Connection, change: &rtk_broker::KeyChange) -> Result
     connection.validate().map_err(domain)
 }
 
+// Endpoint startup compares a separately provisioned monitor with the connection pins.
+// A retry can find either version on disk. Never replace an unrelated monitor or change
+// the witness policy, release channel, routes or certificates.
+fn write_followed(
+    state: &Path,
+    connection: &Connection,
+    change: &rtk_broker::KeyChange,
+) -> Result<()> {
+    if let Some(mut monitor) = crate::monitoring::load(state)? {
+        if monitor.kt.log_key == change.previous_log {
+            monitor.kt.log_key = change.log.clone();
+        }
+        if monitor.kt != connection.kt {
+            note!(
+                Warn,
+                Step::Session,
+                "server key change conflicts with the monitor's log or witnesses"
+            );
+            return Err(Error::denied("conflicting monitoring pins"));
+        }
+        crate::connection::replace(
+            state,
+            crate::monitoring::FILE,
+            &rtk_codec::to_vec(&monitor).map_err(domain)?,
+        )?;
+    }
+    crate::connection::write(state, connection)
+}
+
 /// Replace both signers with the whole server stopped. The private file
 /// commits first. Its last public transition is also the recovery record.
 pub fn rotate_keys(layout: &Layout, resume: bool) -> Result<PathBuf> {
@@ -631,6 +660,16 @@ pub fn rotate_keys(layout: &Layout, resume: bool) -> Result<PathBuf> {
     let rotation = if resume {
         keys.latest_rotation().map_err(domain)?
     } else {
+        if crate::monitoring::load(&layout.operator())?
+            .is_some_and(|monitor| monitor.kt != operator.kt)
+        {
+            note!(
+                Warn,
+                Step::Session,
+                "server rotation refused before retiring the signers because the operator has conflicting monitoring pins"
+            );
+            return Err(Error::denied("conflicting monitoring pins"));
+        }
         for pins in [&connection, &operator] {
             if pins.broker.broker != keys.verifying_key()
                 || pins.kt.log_key != keys.transparency_key()
@@ -664,7 +703,7 @@ pub fn rotate_keys(layout: &Layout, resume: bool) -> Result<PathBuf> {
         name,
         &rtk_codec::to_vec(&rotation).map_err(domain)?,
     )?;
-    crate::connection::write(&layout.operator(), &operator)?;
+    write_followed(&layout.operator(), &operator, change)?;
     crate::connection::replace(
         &layout.root,
         super::CONNECTION,
@@ -704,7 +743,7 @@ pub fn follow_keys(state: &Path, file: &Path, witness: bool) -> Result<()> {
         let mut connection = crate::connection::pinned(state)?
             .ok_or_else(|| Error::denied("missing broker and log pins"))?;
         follow(&mut connection, change)?;
-        crate::connection::write(state, &connection)?;
+        write_followed(state, &connection, change)?;
     }
     note!(
         Info,

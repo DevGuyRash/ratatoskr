@@ -2972,6 +2972,19 @@ fn members_and_witnesses_follow_a_server_key_change() {
             party
         })
         .collect();
+    let monitored = server.join();
+    let original = rtkd_core::connection::read(&monitored.state.join("connection.toml")).unwrap();
+    let monitor_file = monitored.state.join("monitoring.rce");
+    let mut monitor = rtkd_core::monitoring::MonitoringConfiguration {
+        kt: original.kt,
+        broker: original.broker.origin(),
+        release: None,
+        ca: vec![original.broker.ca],
+        internal_destinations: Vec::new(),
+    };
+    let save = |config: &rtkd_core::monitoring::MonitoringConfiguration| {
+        std::fs::write(&monitor_file, rtk_codec::to_vec(config).unwrap()).unwrap();
+    };
     let rotate = |resume: bool| {
         let mut command = server.machine.command(rtkd());
         command
@@ -3018,6 +3031,25 @@ fn members_and_witnesses_follow_a_server_key_change() {
             String::from_utf8_lossy(&result.stderr)
         );
     };
+    let origin = monitor.kt.origin.clone();
+    monitor.kt.origin.push_str("-unrelated");
+    save(&monitor);
+    follow(&monitored, false, false);
+    assert_eq!(
+        std::fs::read(&monitor_file).unwrap(),
+        rtk_codec::to_vec(&monitor).unwrap()
+    );
+    monitor.kt.origin = origin;
+    save(&monitor);
+    follow(&monitored, false, true);
+    follow(&monitored, false, true);
+    let changed = rtkd_core::connection::read(&server.directory.join("connection.toml")).unwrap();
+    assert_ne!(monitor.kt.log_key, changed.kt.log_key);
+    monitor.kt.log_key = changed.kt.log_key;
+    assert_eq!(
+        std::fs::read(&monitor_file).unwrap(),
+        rtk_codec::to_vec(&monitor).unwrap()
+    );
     follow(&ada, false, false);
     for machine in [&ada, &bob] {
         follow(machine, false, true);
