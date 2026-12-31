@@ -1501,12 +1501,19 @@ impl crate::ops::DispatchContext {
         let runtime = self.shell_principal(caller).await?;
         let operation = rtk_api::OperationId::Confirm;
         if let Some(crate::ceremony::KeyAnswer::Touched(touched)) = &decision.key {
-            let confirmation = CALLER
+            let (confirmation, recovery) = CALLER
                 .scope(
                     caller,
                     crate::ceremony::confirm_by_key(&runtime, proposal, touched, decision.decline),
                 )
                 .await?;
+            // Whoever asked to save the recovery code takes the confirmation along: the code goes,
+            // sealed, to the client that shows both.
+            if recovery {
+                let confirmation = rtk_api::dto::Rce::new(&confirmation)
+                    .map_err(|_| Error::malformed("ceremony confirmation"))?;
+                return Ok(serde_json::json!({ "confirmation": confirmation }));
+            }
             return self.confirm_as(caller, proposal, &confirmation).await;
         }
         let by_key = decision.key.is_some();

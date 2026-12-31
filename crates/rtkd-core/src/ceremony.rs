@@ -168,14 +168,15 @@ pub(crate) async fn show_for_key(
 }
 
 /// Sign, as this device, what a person decided by touching a security key. Every endpoint checks the
-/// key's own signature in it and judges what it is worth; what is said here is only sooner.
+/// key's own signature in it and judges what it is worth; what is said here is only sooner. The flag
+/// says that it releases the recovery code, which whoever asked for that carries out.
 #[cfg(any(unix, windows))]
 pub(crate) async fn confirm_by_key(
     runtime: &crate::endpoint::EndpointRuntime,
     proposal: ProposalId,
     touched: &crate::security_key::Touched,
     decline: bool,
-) -> crate::Result<rtk_proto::Signed<rtk_proto::CeremonyConfirmation>> {
+) -> crate::Result<(rtk_proto::Signed<rtk_proto::CeremonyConfirmation>, bool)> {
     // In the agents' own account they choose what the person sees before the touch.
     if runtime.is_installed() && !crate::api::by_the_person() {
         return Err(crate::Error::refused(
@@ -185,11 +186,12 @@ pub(crate) async fn confirm_by_key(
     }
     let (rendered, _) = shown(runtime, proposal).await?;
     let decision = rtk_sdk::proposal_decision(&rendered.proposal).map_err(crate::ops::domain)?;
-    if let Some(who) = decided_elsewhere(&decision) {
+    let recovery = matches!(decision, rtk_sdk::TypedDecision::RecoverySetup(_));
+    if !recovery && let Some(who) = decided_elsewhere(&decision) {
         return Err(crate::Error::refused(Outcome::SeparationRequired, who));
     }
     if !decline
-        && matches!(decision, rtk_sdk::TypedDecision::HumanApproval(_))
+        && (recovery || matches!(decision, rtk_sdk::TypedDecision::HumanApproval(_)))
         && runtime
             .endpoint()
             .touch_separation()
@@ -200,7 +202,7 @@ pub(crate) async fn confirm_by_key(
         return Err(crate::Error::Explained {
             outcome: Outcome::SeparationRequired,
             reason: format!(
-                "an approval that needs a person refuses a touch on this computer: an agent of your account can change what you were shown. {WAYS_OUT}"
+                "what needs a decision apart from your agents refuses a touch on this computer: an agent of your account can change what you were shown. {WAYS_OUT}"
             ),
         });
     }
@@ -208,7 +210,7 @@ pub(crate) async fn confirm_by_key(
         .presence
         .decode()
         .map_err(|_| crate::Error::malformed("security key signature"))?;
-    rtk_proto::Signed::sign(
+    let confirmation = rtk_proto::Signed::sign(
         rtk_proto::PresenceStatement {
             proposal,
             class: rendered.proposal.class,
@@ -224,7 +226,8 @@ pub(crate) async fn confirm_by_key(
         .confirmed_with(presence),
         &crate::second_device::device_key(runtime)?,
     )
-    .map_err(crate::ops::domain)
+    .map_err(crate::ops::domain)?;
+    Ok((confirmation, recovery))
 }
 
 /// Why the caller of this shell cannot decide here, whatever the decision. An agent has no decision
@@ -353,6 +356,28 @@ pub(crate) const CONTROLLERS_SIGN: &str = "the controllers sign this decision: g
 #[cfg(any(unix, windows))]
 const APPROVES_ELSEWHERE: &str = "an approval that needs a person counts only from a device of theirs that no agent can reach: give the proposal to `rtkd device confirm` there";
 pub(crate) const SHARED_LABEL: &str = "without a separated confirmation";
+
+/// How what `confirmation` carried out is reported, where it was not separated (§25 B3).
+#[cfg(any(unix, windows))]
+pub(crate) async fn label(
+    runtime: &crate::endpoint::EndpointRuntime,
+    confirmation: &rtk_proto::CeremonyConfirmation,
+) -> crate::Result<String> {
+    Ok(match confirmation.channel {
+        rtk_proto::CeremonyChannel::SeparateDevice => String::new(),
+        rtk_proto::CeremonyChannel::SharedShell => format!(" {SHARED_LABEL}"),
+        rtk_proto::CeremonyChannel::HardwareAuthenticator(_) => {
+            let worth = runtime.endpoint().touch_separation().await;
+            if worth.map_err(crate::ops::domain)? == ControllerSeparation::Cc3 {
+                format!(
+                    " {SHARED_LABEL}: the security key shows that somebody was there, not what they were shown"
+                )
+            } else {
+                String::new()
+            }
+        }
+    })
+}
 
 pub fn unavailable(
     proposal: ProposalId,

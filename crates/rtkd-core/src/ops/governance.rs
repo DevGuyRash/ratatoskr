@@ -1510,10 +1510,7 @@ async fn accept_invitation(
         .find(|item| item.proposal == proposal)
         .ok_or_else(|| Error::refused(Outcome::NotFound, "airlock"))?
         .space;
-    let channel = match confirmation.statement.channel {
-        rtk_proto::CeremonyChannel::SharedShell => format!(" {}", crate::ceremony::SHARED_LABEL),
-        _ => String::new(),
-    };
+    let channel = crate::ceremony::label(endpoint, &confirmation.statement).await?;
     if confirmation.statement.decision == rtk_proto::CeremonyDecision::Decline {
         sdk.decline_invitation(space, proposal)
             .await

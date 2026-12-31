@@ -253,7 +253,7 @@ pub(crate) async fn decide(
                 rtkd_core::api::decide_locally(socket, uid, &token, proposal, &answer).await
             };
             let said = ask(ceremony::KeyAnswer::Show).await;
-            by_key(OperationId::Confirm, async {
+            by_key(rtk_api::OperationId::Confirm, async {
                 let said = said?;
                 let Ok(shown) = serde_json::from_value(said.clone()) else {
                     // It says itself why there is nothing to decide.
@@ -272,7 +272,7 @@ pub(crate) async fn decide(
         }
         Decision::Keys { devices, lost } => {
             by_key(
-                OperationId::Enroll,
+                rtk_api::OperationId::Enroll,
                 rtkd_core::api::enroll_security_keys(socket, uid, &token, &devices, lost),
             )
             .await
@@ -287,7 +287,7 @@ pub(crate) async fn decide(
 
 /// What a security key refused, or the person, is an answer with its reason, like the daemon's.
 async fn by_key(
-    operation: OperationId,
+    operation: rtk_api::OperationId,
     step: impl Future<Output = rtkd_core::Result<serde_json::Value>>,
 ) -> rtkd_core::Result<serde_json::Value> {
     step.await

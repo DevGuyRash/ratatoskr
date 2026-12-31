@@ -50,8 +50,19 @@ impl Passkey {
         challenge: &[u8],
         flags: u8,
     ) -> rtk_proto::ControllerSignature {
+        self.assert_for(RP_ID, origin, challenge, flags)
+    }
+
+    /// [`Self::assert`] for the relying party `party`.
+    pub fn assert_for(
+        &self,
+        party: &str,
+        origin: &str,
+        challenge: &[u8],
+        flags: u8,
+    ) -> rtk_proto::ControllerSignature {
         let authenticator_data = [
-            rtk_crypto::sha256(RP_ID.as_bytes()).as_slice(),
+            rtk_crypto::sha256(party.as_bytes()).as_slice(),
             &[flags],
             &7u32.to_be_bytes(),
         ]

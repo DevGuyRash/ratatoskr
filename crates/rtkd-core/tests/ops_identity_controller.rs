@@ -7949,3 +7949,207 @@ async fn a_stale_replacement_cannot_add_an_allowance_after_a_renewal() {
     drop(daemon.runtime);
     daemon.broker.shutdown().await;
 }
+
+/// §12.9 CC-2, §20.1 and §25 B3 and F1: somebody with one computer approves with a security key what
+/// needs a person. Neither the code of a shared shell nor a touch does while their agents can reach
+/// the session they read it in, and the refusal says both ways out. Where the installation's
+/// custodian states that no agent does, the touch counts, for exactly the decision that was shown.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_touch_approves_for_a_person_only_where_no_agent_reaches_them() {
+    use rtk_api::dto::Rce;
+    use rtkd_core::{
+        ceremony::{KeyAnswer, ShellDecision},
+        security_key::{self, KeyStep},
+    };
+    let daemon = Clocked::start().await;
+    daemon.read_feeds().await;
+    let a = api::Api::start(daemon.dir.path(), daemon.runtime.clone()).await;
+    let (context, owner) = owner_shell(&a);
+    let context = Arc::new(context);
+    let endpoint = daemon.runtime.endpoint();
+    let (space, info) = daemon.runtime.ensure_solo().await.unwrap();
+    let approval = async || {
+        let capability = endpoint
+            .grant_capability(
+                space,
+                endpoint.device_key(),
+                [rtk_policy::Right::new("fork").unwrap()].into(),
+                DurationMs::from_mins(30),
+            )
+            .await
+            .unwrap();
+        let (_, request) = endpoint
+            .request(rtk_sdk::RequestSpec {
+                space,
+                thread: info.main_thread,
+                op: "fork".into(),
+                args: rtk_codec::to_vec(&5_u32).unwrap(),
+                capability,
+                deadline: endpoint.now().saturating_add(DurationMs::from_hours(1)),
+                parent: None,
+                audience: rtk_proto::Audience::ThreadSubscribers,
+                wake: rtk_types::WakeLevel::Normal,
+                wake_targets: Default::default(),
+            })
+            .await
+            .unwrap();
+        let asked = endpoint.approval_request(space, request).await.unwrap();
+        let expiry = endpoint.now().saturating_add(DurationMs::from_mins(20));
+        match endpoint
+            .approve(asked, rtk_proto::ApprovalDecision::Approve, expiry)
+            .await
+        {
+            Err(rtk_sdk::SdkError::CeremonyRequired(proposal)) => proposal,
+            other => panic!("a person has to approve this: {other:?}"),
+        }
+    };
+    let ways_out = |error: rtkd_core::Error| {
+        assert_eq!(error.outcome(), Outcome::SeparationRequired, "{error}");
+        let reason = error.reason().unwrap().to_owned();
+        for way in [
+            "rtk enroll --add-device",
+            "rtkd device join",
+            "rtkd install --system --operator AGENTS --person YOU",
+            "rtk enroll --security-key",
+        ] {
+            assert!(reason.contains(way), "{way}: {reason}");
+        }
+    };
+
+    // ---- The shell that agents share ----
+    let proposal = approval().await;
+    let decide = async |proposal, answer: ShellDecision| {
+        context
+            .clone()
+            .decide_in_shell(owner, proposal, answer)
+            .await
+    };
+    let answer = |code, key| ShellDecision {
+        code,
+        decline: false,
+        key,
+    };
+    let shown = decide(proposal, answer(None, None)).await.unwrap();
+    let text = shown["reason"].as_str().unwrap();
+    let (_, code) = text.rsplit_once("Code: ").unwrap();
+    ways_out(
+        decide(proposal, answer(Some(code.to_owned()), None))
+            .await
+            .unwrap_err(),
+    );
+
+    // ---- The key becomes the only controller ----
+    let key = identity::Passkey::new();
+    let sign = |bytes: &[u8]| {
+        key.assert_for(
+            rtk_identity::SECURITY_KEY_PARTY,
+            rtk_identity::SECURITY_KEY_ORIGIN,
+            &rtk_crypto::sha256(bytes),
+            0x05,
+        )
+    };
+    let step = async |step| context.key_step(owner, step).await.unwrap();
+    let plan = step(KeyStep::Plan {
+        keys: vec![Rce::new(&key.material()).unwrap()],
+        replaces: None,
+    })
+    .await;
+    let security_key::KeyAnswer::Plan { plan, touches } = serde_json::from_value(plan).unwrap()
+    else {
+        panic!("a plan");
+    };
+    let signatures = touches
+        .iter()
+        .map(|touch| Rce::new(&sign(&touch.bytes)).unwrap())
+        .collect();
+    step(KeyStep::Carry { plan, signatures }).await;
+    let set = endpoint.controller_set().await.unwrap();
+    assert_eq!(set.keys(), [key.material()]);
+    let store = support::keys(daemon.dir.path()).await;
+    for ours in ["daemon-working-controller", "daemon-recovery-controller"] {
+        assert!(store.signing_key(ours).unwrap().is_none(), "{ours}");
+    }
+
+    // ---- A touch, over what `rendered` says was read ----
+    let touch = async |proposal, rendered: Option<rtk_proto::RenderedDigest>| {
+        let shown = decide(proposal, answer(None, Some(KeyAnswer::Show)))
+            .await
+            .unwrap();
+        let shown: security_key::Shown = serde_json::from_value(shown).unwrap();
+        let read = rtk_sdk::render_proposal(&shown.proposal.decode().unwrap()).unwrap();
+        let statement = rtk_proto::PresenceStatement {
+            proposal,
+            class: read.proposal.class,
+            decision: rtk_proto::CeremonyDecision::Confirm,
+            rendered: rendered.unwrap_or(read.digest),
+            device: shown.device,
+            confirmed_at: shown.at,
+        };
+        let bytes =
+            rtk_crypto::signed_bytes(rtk_proto::sign::classes::CEREMONY_PRESENCE, &statement)
+                .unwrap();
+        let presence = rtk_proto::Presence {
+            key: key.material().id().unwrap(),
+            signature: sign(&bytes),
+        };
+        (statement, presence)
+    };
+    let by_key = async |proposal, (statement, presence): &(_, _)| {
+        let statement: &rtk_proto::PresenceStatement = statement;
+        let touched = security_key::Touched {
+            presence: Rce::new(presence).unwrap(),
+            confirmed_at: statement.confirmed_at,
+        };
+        decide(proposal, answer(None, Some(KeyAnswer::Touched(touched)))).await
+    };
+    let touched = touch(proposal, None).await;
+    ways_out(by_key(proposal, &touched).await.unwrap_err());
+    // Nor does the endpoint take it from a program that signs with the device's key itself.
+    let own = Signed::sign(
+        touched.0.clone().confirmed_with(touched.1.clone()),
+        &daemon.device,
+    )
+    .unwrap();
+    let refused = endpoint.approve_with_ceremony(proposal, own).await;
+    assert_eq!(refused.unwrap_err().outcome(), Outcome::SeparationRequired);
+
+    // ---- The custodian of the installation states that no agent reaches the person ----
+    let custodian = SigningKey::generate(&mut SeededRng::from_seed([83; 32]), KeyClass::Device);
+    let custodian_key = rtk_crypto::X25519Secret::generate(&mut rand_core::OsRng).public_key();
+    let state = async |apart: bool| {
+        endpoint
+            .certify_custodian(
+                custodian_key,
+                custodian.verifying_key(),
+                Vec::new(),
+                rtk_types::CustodianClass::Sc2,
+                [9; 32],
+            )
+            .await
+            .unwrap();
+        let word = apart.then(|| {
+            Signed::sign(
+                rtk_identity::AgentsApart {
+                    custodian: custodian_key,
+                },
+                &custodian,
+            )
+            .unwrap()
+        });
+        endpoint.state_agents_apart(word).await.unwrap();
+        maintain_clocked(&daemon).await;
+    };
+    state(true).await;
+    // A touch over another text than the one it is given for decides nothing.
+    let other = touch(proposal, Some(rtk_proto::RenderedDigest([7; 32]))).await;
+    assert!(by_key(proposal, &other).await.is_err());
+    let touched = touch(proposal, None).await;
+    let approved = by_key(proposal, &touched).await.unwrap();
+    assert_eq!(approved["outcome"], "durably-queued", "{approved}");
+
+    // ---- It takes its word back when an administrator changed that ----
+    let proposal = approval().await;
+    state(false).await;
+    let touched = touch(proposal, None).await;
+    ways_out(by_key(proposal, &touched).await.unwrap_err());
+}

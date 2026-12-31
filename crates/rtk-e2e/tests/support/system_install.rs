@@ -22,6 +22,8 @@ mod installed_waking;
 pub use installed_waking::starter;
 #[path = "second_device.rs"]
 mod second_device;
+#[path = "security_key.rs"]
+pub mod security_key;
 use crate::release_records::Desk;
 use nix::{
     sys::{ptrace, uio},
@@ -907,6 +909,8 @@ async fn base(report: &mut Report, personal: bool) {
                     .ok_or_else(|| format!("{name}: {up}"))
             });
         }
+        with_a_security_key(&with(release.options(&rtkd, true), &["--person", "other"]));
+        report.step("a person whose agents run under another account decides with a security key from their own, which counts as apart from the agents; the same touch in the agents' account does not");
         full_parent(&env).await;
         report.step("a full parent leaves the writable volume usable and incorrect counter ownership is reported before serving");
         report.step("the endpoint and bridge run their own brokers under ProtectSystem=strict, with counters in their writable state directories");
@@ -1987,6 +1991,82 @@ fn machine(name: &str, user: u32, service: Service) -> SecondDevice {
     device
 }
 /// The operator asks `service` for a space of several parties.
+/// §12.9 CC-2 and §25 B3: the operator's account is the agents', and the person has one of their own.
+fn with_a_security_key(options: &[String]) {
+    const PERSON: u32 = OTHER;
+    installed(options);
+    earns_sc2("endpoint");
+    let player = format!("{} security-key", program("program").display());
+    let key = security_key::SigningKey::played_by("/tmp/security-key".into(), &player);
+    let with_key = |user: u32, arguments: &[&str]| -> Value {
+        let output = as_user(user, program("rtk"))
+            .env("PATH", key.path())
+            .args(["--json", "--service", "endpoint"])
+            .args(arguments)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        serde_json::from_slice(&output.stdout).unwrap_or_else(|_| {
+            panic!(
+                "rtk {arguments:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            )
+        })
+    };
+    // Whoever operates the services could be an agent. They make no key the controller.
+    let enroll = ["enroll", "--security-key"];
+    let by_operator = with_key(OPERATOR, &enroll);
+    refused(&by_operator, "separation-required");
+    assert_eq!(key.touches(), 0);
+    refused(&team("endpoint"), "separation-required");
+    let enrolled = result(with_key(PERSON, &enroll));
+    let note = enrolled["note"].as_str().unwrap();
+    assert!(note.contains("apart from your agents"), "{note}");
+    // What needs the controllers apart from the agents is there now, for the agents too.
+    eventually("the class of the key", || {
+        let created = team("endpoint");
+        (created["reply"]["status"] == "completed")
+            .then_some(())
+            .ok_or_else(|| created.to_string())
+    });
+    // A decision that a shared shell never completes: the person's touch does, the same touch in the
+    // account of the agents does not.
+    let device = rtk(OPERATOR, &["--service", "endpoint", "up"], b"")["reply"]["result"]["device"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let rotate = json!({ "device": device }).to_string();
+    let rotate = [
+        "--service",
+        "endpoint",
+        "device",
+        "rotate",
+        "--args",
+        &rotate,
+    ];
+    let proposal = eventually("the change of the device's key is proposed", || {
+        let asked = rtk(OPERATOR, &rotate, b"");
+        asked["reply"]["proposal_id"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| asked.to_string())
+    });
+    let confirm = ["confirm", proposal.as_str(), "--security-key"];
+    refused(&with_key(OPERATOR, &confirm), "separation-required");
+    let before = key.touches();
+    let confirmed = with_key(PERSON, &confirm);
+    assert_ne!(
+        confirmed["reply"]["outcome"], "separation-required",
+        "{confirmed}"
+    );
+    assert!(
+        confirmed["reply"]["status"] == "completed"
+            || confirmed["reply"]["outcome"] == "durably-queued",
+        "{confirmed}"
+    );
+    assert_eq!(key.touches(), before + 1);
+}
+
 fn team(service: &str) -> Value {
     rtk(
         OPERATOR,

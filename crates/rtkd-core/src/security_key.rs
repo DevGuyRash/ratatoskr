@@ -329,11 +329,8 @@ pub fn answer(shown: &Shown, named: &[String], decline: bool) -> Result<Answered
         shown.worth,
         if decline { "DECLINE" } else { "CONFIRM" },
     );
-    let bytes = rtk_crypto::signed_bytes(
-        rtk_proto::sign::classes::CEREMONY_PRESENCE,
-        &statement,
-    )
-    .map_err(domain)?;
+    let bytes = rtk_crypto::signed_bytes(rtk_proto::sign::classes::CEREMONY_PRESENCE, &statement)
+        .map_err(domain)?;
     Ok(Answered::Decided(Touched {
         presence: Rce::new(&rtk_proto::Presence {
             key: id,
