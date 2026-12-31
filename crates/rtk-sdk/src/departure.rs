@@ -212,17 +212,31 @@ fn removal_of(
     let named = facts
         .removals
         .iter()
-        .map(|removal| &removal.removal.statement)
-        .find(|removal| removal.device == device);
+        .find(|held| held.removal.statement.device == device);
     // Rebuilding the set checks every signature in it, so only where it can matter.
     let Some(removal) = named else {
         return Ok(None);
     };
-    let removed = facts
-        .device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?
-        .device(device)
-        .is_some_and(|device| !device.is_active());
-    Ok(removed.then_some(removal.removed_at))
+    let set = facts.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
+    let removed = set.device(device).is_some_and(|device| !device.is_active());
+    // A recovered signer or its descendant may already have lost its
+    // authority. This also guards evidence supplied outside the turn loop.
+    if removed
+        && facts.chain.iter().any(|entry| {
+            let id = entry.certificate.statement.device;
+            set.had(id, &removal.signer) && set.recovered_through(id).is_some()
+        })
+        && !read_removal(ctx, &removal.removal)?
+    {
+        rtk_env::log::note!(
+            Debug,
+            rtk_env::log::Step::Journal,
+            "waiting for the journal through a recovered device's removal",
+            device
+        );
+        return Ok(None);
+    }
+    Ok(removed.then_some(removal.removal.statement.removed_at))
 }
 
 /// When what descends from `device` of `principal` ended with it (§4.7): where the identity journal
@@ -478,12 +492,24 @@ fn covered(ctx: &Ctx<'_>, departure: &Departure) -> Result<bool> {
     if word.is_some() {
         return Ok(true);
     }
-    let through = crate::identity_journal::read_through(ctx, principal)?;
-    let journal =
-        crate::identity_journal::journal_entries(ctx.tx, principal, principal == ctx.principal()?)?;
     let Some(facts) = crate::facts::load(ctx.tx, principal)? else {
         return Ok(false);
     };
+    let Some(held) = facts
+        .removals
+        .iter()
+        .find(|held| held.removal.statement.device == departure.device)
+    else {
+        return Ok(false);
+    };
+    read_removal(ctx, &held.removal)
+}
+
+fn read_removal(ctx: &Ctx<'_>, expected: &Signed<rtk_identity::DeviceSetRemoval>) -> Result<bool> {
+    let principal = expected.statement.principal;
+    let through = crate::identity_journal::read_through(ctx, principal)?;
+    let journal =
+        crate::identity_journal::journal_entries(ctx.tx, principal, principal == ctx.principal()?)?;
     for entry in journal {
         if entry.position > through {
             break;
@@ -495,9 +521,7 @@ fn covered(ctx: &Ctx<'_>, departure: &Departure) -> Result<bool> {
             IdentityEvent::Record(IdentityRecord::Settlement(settlement)) => settlement.removal,
             _ => continue,
         };
-        if removal.statement.device == departure.device
-            && facts.removals.iter().any(|held| held.removal == removal)
-        {
+        if &removal == expected {
             return Ok(true);
         }
     }

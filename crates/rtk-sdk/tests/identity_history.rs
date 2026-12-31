@@ -2022,6 +2022,15 @@ async fn nobody_is_taken_out_of_a_space_for_a_removal_that_may_not_count() {
         stolen.round().await;
         stolen.hear(&[removal]).await;
         assert!(stolen.is_removed().await);
+        assert!(
+            stolen
+                .bob
+                .endpoint
+                .departures(stolen.spaces[0])
+                .await
+                .unwrap()
+                .is_empty()
+        );
         stolen.round().await;
         assert_eq!(stolen.is_in().await, 1, "for what her journal does not say");
 
