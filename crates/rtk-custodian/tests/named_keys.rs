@@ -984,6 +984,14 @@ async fn share(across: bool) {
             rtk_types::defaults::Value::Duration(DurationMs::from_mins(30)),
         )
         .unwrap();
+    // A third of what `kt-max-staleness` allows.
+    config
+        .bounds
+        .set(
+            rtk_types::Param::KtMaxStaleness,
+            rtk_types::defaults::Value::Duration(DurationMs::from_mins(20)),
+        )
+        .unwrap();
     let custodian = Custodian::open(config).await.unwrap();
     let creator = Creator::new(1);
     let other = principal(66);
@@ -1061,8 +1069,8 @@ async fn share(across: bool) {
         IngestAnswer::PendingActivation { .. }
     ));
     let signed = creator.confirm_with_grants(&phone.key, &policy, &[], now);
-    let activate = async |acceptance| {
-        let mut recipient = (if across { &partner } else { &org }).names(other, &desk, &[], now);
+    let activate_at = async |acceptance, logged| {
+        let mut recipient = (if across { &partner } else { &org }).names(other, &desk, &[], logged);
         recipient.acceptance = acceptance;
         custodian
             .activate_named(
@@ -1072,12 +1080,20 @@ async fn share(across: bool) {
                 &phone.key.verifying_key(),
                 &[],
                 &[
-                    org.names(creator.principal, &phone, &[&controller], now),
+                    org.names(creator.principal, &phone, &[&controller], logged),
                     recipient,
                 ],
             )
             .await
     };
+    let activate = async |acceptance| activate_at(acceptance, now).await;
+    // The log's word was signed 25 minutes ago.
+    let logged = now.saturating_sub(DurationMs::from_mins(25));
+    let accepted = Signed::sign(consent.clone(), &desk.key).unwrap();
+    assert_eq!(
+        activate_at(Some(accepted), logged).await,
+        IngestAnswer::Refused(Outcome::PolicyInputStale)
+    );
     assert_eq!(
         activate(None).await,
         IngestAnswer::Refused(Outcome::PolicyInputStale)
