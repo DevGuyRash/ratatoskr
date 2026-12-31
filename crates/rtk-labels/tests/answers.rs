@@ -371,3 +371,28 @@ fn a_condition_nobody_can_see_says_why_and_never_holds_a_guarantee() {
             .contains("does not hold (a device was revoked)")
     );
 }
+
+/// §20: who hears that nothing vouches for a space, or that two views conflict, hears what to do.
+#[test]
+fn a_verification_that_does_not_hold_says_what_to_do_next() {
+    let text = |state| {
+        let stopped = state == VerificationState::Contradicted;
+        SecurityAnswer::verification(VerificationAnswer {
+            state,
+            last_verified: None,
+            sending_stopped: stopped,
+            automation_paused: stopped,
+        })
+        .text()
+        .to_owned()
+    };
+    for state in [VerificationState::Missing, VerificationState::Stale] {
+        assert!(text(state).contains("`rtk checkpoint "), "{}", text(state));
+    }
+    let contradicted = text(VerificationState::Contradicted);
+    assert!(
+        contradicted.contains("`rtk space recovery SPACE`"),
+        "{contradicted}"
+    );
+    assert!(!text(VerificationState::Verified).contains("`rtk "));
+}

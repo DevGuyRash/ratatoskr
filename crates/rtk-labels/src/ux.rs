@@ -1239,13 +1239,13 @@ impl SecurityAnswer {
                 "Verified: your view matched another member's, and it is still current."
             }
             VerificationState::Missing => {
-                "Missing: no member's view was ever compared with yours here."
+                r#"Missing: no member's view was ever compared with yours here. Another member and you each run `rtk checkpoint --args '{"space":"SPACE"}'` and read the digits to each other on a call you trust."#
             }
             VerificationState::Stale => {
-                "Stale: a comparison matched once, and it no longer covers the present."
+                r#"Stale: a comparison matched once, and it no longer covers the present. Repeat it: another member and you each run `rtk checkpoint --args '{"space":"SPACE"}'` and read the digits to each other on a call you trust."#
             }
             VerificationState::Contradicted => {
-                "Contradicted: two signed views of this space cannot both be true. Sending is stopped and automation is paused."
+                "Contradicted: two signed views of this space cannot both be true. Sending is stopped and automation is paused. `rtk space recovery SPACE` says whose evidence conflicts and how to go on. Tell the other members outside this space."
             }
         };
         Self::new(
