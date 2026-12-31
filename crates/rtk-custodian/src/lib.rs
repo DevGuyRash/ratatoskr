@@ -75,6 +75,7 @@ pub mod cell_guest;
 pub mod cells;
 mod commit;
 pub mod conformance;
+pub mod counter;
 mod custodian;
 mod delivery;
 mod designations;

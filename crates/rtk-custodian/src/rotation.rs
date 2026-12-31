@@ -109,6 +109,7 @@ impl Custodian {
         {
             return Err(Error::policy("device does not certify this custodian"));
         }
+        self.counter_in_log(&evidence.lookup.entry)?;
         self.provision_device(principal, named.device, named.key, rotations)
             .await
     }

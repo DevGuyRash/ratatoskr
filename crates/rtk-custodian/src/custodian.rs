@@ -71,6 +71,8 @@ pub(crate) struct Inner {
     pub verifier: Option<crate::verifier::VerifierConfig>,
     pub keys: Arc<CustodianKeys>,
     key_store: Arc<dyn KeyStore>,
+    /// The hardware that `key_store` counts with, if there is one.
+    pub counter: Option<Arc<crate::counter::HardwareCounter>>,
     pub store: Store,
     pub durable: Arc<tokio::sync::Mutex<Durable>>,
     commits: Mutex<tokio::task::JoinSet<()>>,
@@ -130,7 +132,21 @@ impl Custodian {
     /// settled: committed as `sealed` if it never committed (its reservation stays charged) and
     /// emitted from its stored bytes.
     pub async fn open(config: CustodianConfig) -> Result<Self> {
-        Self::open_with(config, None).await
+        Self::open_with(config, None, None).await
+    }
+
+    /// The same with a counter in hardware in the place of the key store's own (§25 A3).
+    pub async fn open_counted(
+        config: CustodianConfig,
+        counter: crate::counter::HardwareCounter,
+    ) -> Result<Self> {
+        if config.deployment_keys.is_some() {
+            return Err(Error::new(
+                Outcome::CapabilityAbsent,
+                "a hardware counter belongs to one custodian; a deployment counts with its verifiers",
+            ));
+        }
+        Self::open_with(config, None, Some(Arc::new(counter))).await
     }
 
     /// Open a custodian that adopts a restored custody backup's identity (§7.9, §7.11
@@ -145,7 +161,7 @@ impl Custodian {
                 "a deployment member is not restored from a custody backup",
             ));
         }
-        let custodian = Self::open_with(config, Some(restored)).await?;
+        let custodian = Self::open_with(config, Some(restored), None).await?;
         let held = custodian.restore_held(restored).await?;
         tracing::info!(held, "custodian restored from a custody backup");
         Ok(custodian)
@@ -154,6 +170,7 @@ impl Custodian {
     async fn open_with(
         config: CustodianConfig,
         restored: Option<&crate::backup::RestoredCustody>,
+        counter: Option<Arc<crate::counter::HardwareCounter>>,
     ) -> Result<Self> {
         let CustodianConfig {
             deployment_keys,
@@ -173,6 +190,13 @@ impl Custodian {
         rtk_types::Param::GateMintedAuthorityLifetime
             .check(defaults::Value::Duration(gate_minted_lifetime))?;
         let store = Store::open(store).await?;
+        let key_store = match &counter {
+            Some(counter) => Arc::new(crate::counter::Counted {
+                keys: key_store,
+                counter: counter.clone(),
+            }),
+            None => key_store,
+        };
         let counter_store = deployment_keys.clone().unwrap_or_else(|| key_store.clone());
         // A concurrent writer may advance the counter after our read snapshot starts.
         let known_counter = counter_store.state_counter();
@@ -217,14 +241,15 @@ impl Custodian {
                 } else {
                     keys
                 };
-                let counter = counter_store.state_counter() + 1;
+                let first = counter_store.state_counter() + 1;
                 let (durable, head) =
-                    Durable::genesis(&keys, counter, verifier.as_ref().map(|v| v.set.clone()))?;
+                    Durable::genesis(&keys, first, verifier.as_ref().map(|v| v.set.clone()))?;
                 durable
                     .init(&store, head, rtk_codec::to_vec(&wrapped)?)
                     .await?;
-                advance_counter(counter_store.as_ref(), counter)?;
+                advance_counter(counter_store.as_ref(), first)?;
                 let inner = Arc::new(Inner {
+                    counter,
                     #[cfg(feature = "adapter-platform")]
                     platform_sessions: Default::default(),
                     #[cfg(feature = "adapter-reference")]
@@ -298,6 +323,7 @@ impl Custodian {
         let halted = durable.halted.is_some() || durable.handover.is_some();
         let followed = std::sync::RwLock::new(durable.state.meta.followed.clone());
         let inner = Arc::new(Inner {
+            counter,
             #[cfg(feature = "adapter-platform")]
             platform_sessions: Default::default(),
             #[cfg(feature = "adapter-reference")]

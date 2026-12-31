@@ -1112,7 +1112,7 @@ To hide a listing on this broker, add a top-level `suppressed_cards = [{ princip
 
 Run `rtkd release show --channel FILE` on the packaged channel. Compare each reviewed verifier key and operator with the signed declaration from `rtkd verifier-key`. That declaration says what the service sees and commits to its availability. Put the public keys of the pool members in the top-level `pool_verifiers` array of the plan for `rtkd verifier-init`, using the exact `statement.key` values from their declarations. Use the same plan for `verifier-install` and the same package on all machines. Other members are peer organizations you choose and check yourself.
 
-The installer checks the signed public list, curation history, operator facts, availability and visibility statement. Do not count the same operator for both witnessing and verification. Check `checked_pool_verifiers` and the live signature count with `rtkd verifier-check`. A change of membership requires `rtkd verifier-change`. This build has no qualified hardware counter driver.
+The installer checks the signed public list, curation history, operator facts, availability and visibility statement. Do not count the same operator for both witnessing and verification. Check `checked_pool_verifiers` and the live signature count with `rtkd verifier-check`. A change of membership requires `rtkd verifier-change`. This build has no driver for a hardware counter.
 
 ### Custodian commit recovery and verifier time (§7.11)
 

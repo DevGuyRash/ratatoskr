@@ -6,6 +6,7 @@ mod common;
 use common::*;
 use rtk_crypto::rand_core::OsRng;
 use rtk_crypto::{KeyClass, SigningKey, X25519Public, X25519Secret};
+use rtk_custodian::counter::{CounterDriver, HardwareCounter, Reading, VendorPin};
 use rtk_custodian::protocol::{GenerateSpec, GrantFacts, IngestAnswer, RevealCall};
 use rtk_custodian::{Custodian, KeyEvidence, KeyPins};
 use rtk_identity::{IdentityAuthorityKeyCertificate, NamedDevice, OrgRoot, SettledReveal};
@@ -36,10 +37,12 @@ struct Device {
     id: DeviceId,
     key: SigningKey,
     custodian: Option<X25519Public>,
+    conformance: Option<rtk_kt::KtAttribute>,
 }
 impl Device {
     fn new(n: u8, custodian: Option<X25519Public>) -> Self {
         Self {
+            conformance: None,
             id: DeviceId::from_bytes([n; 16]),
             key: device_key(),
             custodian,
@@ -168,6 +171,7 @@ impl Org {
                 .iter()
                 .filter(|d| d.custodian.is_none())
                 .map(|d| rtk_kt::KtAttribute::DecidingDevice(d.id))
+                .chain(devices.iter().filter_map(|d| d.conformance.clone()))
                 .collect(),
         };
         self.log
@@ -404,6 +408,7 @@ async fn a_reveal_goes_only_to_the_device_its_person_decides_with() {
         id: phone.id,
         key: stolen.clone(),
         custodian: None,
+        conformance: None,
     };
     let on_forged = |evidence| reveals.on(phone.id, &stolen, &controller, Some(evidence));
     // The log does not list it, whoever named it.
@@ -1688,4 +1693,269 @@ async fn installed_import_requires_the_creators_deciding_device() {
         IngestAnswer::Refused(Outcome::PolicyInputStale)
     );
     sealed(activate(&phone.key, proofs).await);
+}
+
+/// A counter as a vendor would sell it, in software: it signs its identity and count over the
+/// challenge, and its vendor signed its key and identity.
+struct Chip {
+    vendor: ed25519_dalek::SigningKey,
+    key: ed25519_dalek::SigningKey,
+    identity: [u8; 32],
+    count: std::sync::atomic::AtomicU64,
+}
+impl Chip {
+    fn new(vendor: &ed25519_dalek::SigningKey, count: u64) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            vendor: vendor.clone(),
+            key: ed25519_dalek::SigningKey::from_bytes(&random32()),
+            identity: random32(),
+            count: count.into(),
+        })
+    }
+    fn pin(&self) -> VendorPin {
+        VendorPin {
+            vendor: "counters.test".into(),
+            root: self.vendor.verifying_key().to_bytes().to_vec(),
+            irreversible: true,
+        }
+    }
+}
+impl CounterDriver for Chip {
+    fn vendor(&self) -> &str {
+        "counters.test"
+    }
+    fn attest(&self, challenge: &[u8; 32]) -> rtk_custodian::Result<Vec<u8>> {
+        use ed25519_dalek::Signer;
+        let key = self.key.verifying_key().to_bytes();
+        let count = self
+            .count
+            .load(std::sync::atomic::Ordering::SeqCst)
+            .to_be_bytes();
+        let issued = self.vendor.sign(&[key, self.identity].concat()).to_bytes();
+        let said = [challenge.as_slice(), &self.identity, &count].concat();
+        Ok([
+            key.as_slice(),
+            &self.identity,
+            &issued,
+            &count,
+            &self.key.sign(&said).to_bytes(),
+        ]
+        .concat())
+    }
+    fn verify(
+        &self,
+        root: &[u8],
+        challenge: &[u8; 32],
+        attestation: &[u8],
+    ) -> rtk_custodian::Result<Reading> {
+        let refused = || rtk_custodian::Error::new(Outcome::SignatureInvalid, "attestation");
+        let check = |key: &[u8], message: &[u8], signature: &[u8]| {
+            ed25519_dalek::VerifyingKey::from_bytes(key.try_into().map_err(|_| refused())?)
+                .and_then(|key| {
+                    key.verify_strict(message, &ed25519_dalek::Signature::from_slice(signature)?)
+                })
+                .map_err(|_| refused())
+        };
+        check(root, &attestation[..64], &attestation[64..128])?;
+        check(
+            &attestation[..32],
+            &[challenge.as_slice(), &attestation[32..64], &attestation[128..136]].concat(),
+            &attestation[136..],
+        )?;
+        Ok(Reading {
+            identity: rtk_secrets::CounterId(attestation[32..64].try_into().unwrap()),
+            value: u64::from_be_bytes(attestation[128..136].try_into().unwrap()),
+        })
+    }
+    fn advance(&self) -> rtk_custodian::Result<()> {
+        self.count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+/// Everything a snapshot of the custodian's disk has: its store, its key file and the binding.
+fn copy_disk(from: &std::path::Path, to: &std::path::Path) {
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_type().unwrap().is_file() {
+            std::fs::copy(entry.path(), to.join(entry.file_name())).unwrap();
+        }
+    }
+}
+
+/// §25 A3, §7.11 "Restoration cannot re-spend": a snapshot of the whole disk brings the store and
+/// the key file back together, so only a counter outside of it shows the restore. It proves
+/// something to others once the log has its identity, and a replaced one leaves what was before
+/// unverified unless it still attests its last count.
+#[tokio::test]
+async fn a_counter_in_hardware_shows_that_the_whole_disk_was_restored() {
+    let vendor = ed25519_dalek::SigningKey::from_bytes(&random32());
+    for hardware in [false, true] {
+        let env = Env::new();
+        let now = env.now();
+        let creator = Creator::new(1);
+        let chip = Chip::new(&vendor, 40);
+        let open = |env: &Env| {
+            let mut config = env.config();
+            config.key_store = key_file(env.dir.path());
+            let counter = hardware.then(|| {
+                HardwareCounter::attach(
+                    chip.clone(),
+                    chip.pin(),
+                    env.dir.path(),
+                    config.key_store.as_ref(),
+                )
+                .unwrap()
+            });
+            async move {
+                match counter {
+                    Some(counter) => Custodian::open_counted(config, counter).await,
+                    None => Custodian::open(config).await,
+                }
+                .unwrap()
+            }
+        };
+        let custodian = open(&env).await;
+        let put = async |custodian: &Custodian| {
+            let policy = own_policy(&creator, custodian.identity().custodian_key, now);
+            let value = token();
+            let request = creator.request(
+                &policy,
+                IngestOrigin::Import,
+                custodian.identity().custodian_key,
+                value.len(),
+                now,
+            );
+            custodian
+                .put(&creator.context(), request, Zeroizing::new(value))
+                .await
+        };
+        assert!(matches!(
+            put(&custodian).await,
+            IngestAnswer::PendingActivation { .. }
+        ));
+        drop(custodian);
+        env.closed().await;
+        let disk = tempfile::tempdir().unwrap();
+        copy_disk(env.dir.path(), disk.path());
+
+        // An ordinary restart is no restore.
+        let custodian = open(&env).await;
+        assert!(matches!(
+            put(&custodian).await,
+            IngestAnswer::PendingActivation { .. }
+        ));
+        drop(custodian);
+        env.closed().await;
+        copy_disk(disk.path(), env.dir.path());
+        let custodian = open(&env).await;
+        let answer = put(&custodian).await;
+        if hardware {
+            assert!(
+                matches!(answer, IngestAnswer::Refused(Outcome::PolicyDenied)),
+                "{answer:?}"
+            );
+        } else {
+            assert!(
+                matches!(answer, IngestAnswer::PendingActivation { .. }),
+                "{answer:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_hardware_counter_counts_for_others_once_the_log_has_its_identity() {
+    use rtk_custodian::protocol::{GateAnswer, GateCall};
+    use rtk_custodian::serve::answer_gate;
+    let vendor = ed25519_dalek::SigningKey::from_bytes(&random32());
+    let env = Env::new();
+    let now = env.now();
+    let mut org = Org::new();
+    let (me, controller) = (principal(1), key(KeyClass::Controller));
+    let chip = Chip::new(&vendor, 40);
+    let attach = |chip: &std::sync::Arc<Chip>, pin| {
+        HardwareCounter::attach(chip.clone(), pin, env.dir.path(), env.key_store.as_ref())
+    };
+    // A vendor nobody pinned, one whose devices can be reset, and another one's root.
+    for pin in [
+        VendorPin {
+            vendor: "others.test".into(),
+            ..chip.pin()
+        },
+        VendorPin {
+            irreversible: false,
+            ..chip.pin()
+        },
+        VendorPin {
+            root: ed25519_dalek::SigningKey::from_bytes(&random32())
+                .verifying_key()
+                .to_bytes()
+                .to_vec(),
+            ..chip.pin()
+        },
+    ] {
+        assert!(attach(&chip, pin).is_err());
+    }
+    let counter = attach(&chip, chip.pin()).unwrap();
+    assert!(counter.record().whole_history);
+    let custodian = Custodian::open_counted(env.config(), counter).await.unwrap();
+    custodian.pin_keys(org.pins());
+    let mut laptop = Device::new(20, Some(custodian.identity().custodian_key));
+    let provision = async |custodian: &Custodian, org: &Org, laptop: &Device| {
+        custodian
+            .provision_named_device(&org.names(me, laptop, &[], now), &[])
+            .await
+            .unwrap();
+        matches!(
+            answer_gate(custodian, GateCall::VQuorum).await,
+            GateAnswer::VQuorum(true)
+        )
+    };
+    let entry = |custodian: &Custodian| rtk_kt::KtAttribute::CustodianConformance {
+        custodian_key: custodian.identity().custodian_key,
+        statement_key: custodian.identity().statement_key,
+        earlier: vec![],
+        digest: custodian
+            .statement()
+            .unwrap()
+            .statement
+            .digest()
+            .unwrap(),
+    };
+    org.publish(me, &[&laptop], &controller, now);
+    assert!(!provision(&custodian, &org, &laptop).await);
+    laptop.conformance = Some(entry(&custodian));
+    org.publish(me, &[&laptop], &controller, now);
+    assert!(provision(&custodian, &org, &laptop).await);
+    drop(custodian);
+    env.closed().await;
+
+    // Another device does not pass for this one. Bound as its replacement, while the first still
+    // answers, it keeps the history. The log has to have it again.
+    let next = Chip::new(&vendor, 7);
+    assert!(attach(&next, next.pin()).is_err());
+    let replace = |next: &std::sync::Arc<Chip>, retiring: Option<&HardwareCounter>| {
+        HardwareCounter::replace(
+            next.clone(),
+            next.pin(),
+            env.dir.path(),
+            env.key_store.as_ref(),
+            retiring,
+        )
+        .unwrap()
+    };
+    let first = attach(&chip, chip.pin()).unwrap();
+    let second = replace(&next, Some(&first));
+    assert!(second.record().whole_history);
+    let custodian = Custodian::open_counted(env.config(), second).await.unwrap();
+    custodian.pin_keys(org.pins());
+    assert!(!provision(&custodian, &org, &laptop).await);
+    laptop.conformance = Some(entry(&custodian));
+    org.publish(me, &[&laptop], &controller, now);
+    assert!(provision(&custodian, &org, &laptop).await);
+    drop(custodian);
+    env.closed().await;
+    // The second one is lost without a last word.
+    assert!(!replace(&Chip::new(&vendor, 0), None).record().whole_history);
 }

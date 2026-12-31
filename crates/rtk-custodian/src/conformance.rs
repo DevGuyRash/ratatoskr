@@ -66,6 +66,9 @@ pub struct ConformanceStatement {
     pub attested_until: Option<Timestamp>,
     /// When the statement was made.
     pub at: Timestamp,
+    /// The hardware counter this custodian is bound to (§25 A3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub counter: Option<crate::counter::CounterRecord>,
 }
 
 impl rtk_proto::Statement for ConformanceStatement {
@@ -106,6 +109,11 @@ impl Custodian {
                     .then_some(input.facts.attested_until)
                     .flatten(),
                 at: now,
+                counter: self
+                    .inner
+                    .counter
+                    .as_ref()
+                    .map(|counter| counter.record().clone()),
             },
             self.inner.keys.device(),
         )?)
