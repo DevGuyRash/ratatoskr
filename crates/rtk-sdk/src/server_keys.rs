@@ -152,7 +152,7 @@ pub(crate) fn follow_proposed(
         if !steps.is_empty() {
             let witnesses = match crate::sequencer::partner(ctx.tx, space)? {
                 Some(partner) => crate::partner::find(ctx.tx, partner.org)?
-                    .is_some_and(|listed| !listed.broker.kt.witnesses.is_member_operated()),
+                    .is_some_and(|listed| !listed.kt.witnesses.is_member_operated()),
                 None => !ctx.inner.trust.kt.witnesses.is_member_operated(),
             };
             if witnesses {
