@@ -13,7 +13,8 @@
 //! - unauthenticated reads: `GET /v1/journals` (what it sees of its own journals, signed),
 //!   `GET /v1/operator-statement` (and its release-log inclusion,
 //!   `GET /v1/operator-statement/inclusion`), `GET /v1/directory?q=`, and the KT reads
-//!   (`POST /v1/kt/lookup`, `GET /v1/kt/checkpoint`, `GET /v1/kt/consistency`).
+//!   (`POST /v1/kt/lookup`, `GET /v1/kt/checkpoint`, `GET /v1/kt/consistency`,
+//!   `GET /v1/kt/key-changes`).
 //!
 //! Channel binding (§4.9): on native direct TLS a session proof signs the connection's TLS
 //! exporter value; a browser (a request carrying an allowed `Origin`, answered with CORS headers)
@@ -1130,7 +1131,10 @@ where
         (&Method::POST, "/v1/kt/lookup")
             | (
                 &Method::GET,
-                "/v1/kt/checkpoint" | "/v1/kt/consistency" | "/v1/operator-statement/consistency"
+                "/v1/kt/checkpoint"
+                    | "/v1/kt/consistency"
+                    | crate::KEY_CHANGES
+                    | "/v1/operator-statement/consistency"
             )
     ) {
         let shared = &server.shared;
@@ -1262,6 +1266,7 @@ where
         (Method::POST, crate::projection::PATH) => projection(server, request, ip).await,
         (Method::GET, "/v1/kt/checkpoint") => kt_checkpoint(server).await,
         (Method::GET, "/v1/kt/consistency") => kt_consistency(server, request).await,
+        (Method::GET, crate::KEY_CHANGES) => key_changes(server).await,
         (Method::GET, path) if path.starts_with("/v1/feeds/") => {
             feed(server, path, ip, relayed).await
         }
@@ -2160,6 +2165,24 @@ where
     })
     .await;
     kt_answer(note.map(|note| Some(note.as_bytes().to_vec())), content)
+}
+
+/// The signed changes of this server's keys, for whoever pins an older one (§7.6). They prove
+/// themselves and hold nothing but public keys.
+async fn key_changes<P, J>(server: Arc<Server<P, J>>) -> Response<Body>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let shared = server.shared.clone();
+    if let Err(error) = crate::kt::refresh(&shared).await {
+        return kt_answer(Err(error), "application/octet-stream");
+    }
+    let news = crate::KeyNews::of(&shared);
+    kt_answer(
+        news.map(|news| (!news.is_empty()).then_some(news)),
+        "application/octet-stream",
+    )
 }
 
 async fn kt_consistency<P, J>(

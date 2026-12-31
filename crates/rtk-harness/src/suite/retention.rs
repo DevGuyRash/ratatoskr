@@ -993,6 +993,7 @@ fn succession_after_burn(
             to: home,
             exporter: [19; 32],
             at: head.at,
+            key_changes: Vec::new(),
         },
         &successor,
     )?);

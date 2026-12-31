@@ -730,19 +730,21 @@ where
         let router = Arc::new(routes);
         let federation = match self.federation {
             Some(settings) => {
-                let id = keys.broker_id();
                 let clock = self.clock.clone();
                 let sessions = sessions.clone();
                 let router = router.clone();
+                let followed = crate::partner_keys::PartnerKeys::open(
+                    &self.state_dir.join(crate::mirror::DIRECTORY),
+                )?;
                 let prepared = journals.compute().submit(move || {
                     crate::federation::Federation::new(
-                        id,
                         settings,
                         clock,
                         self.bounds.kt_max_staleness(),
                         sessions,
                         router,
                         own_statement,
+                        followed,
                     )
                 })?;
                 Some(Arc::new(prepared.await??))
@@ -810,7 +812,7 @@ where
             retention_changed: Default::default(),
             kt: Arc::new(kt),
             publisher,
-            mirror_directory: self.state_dir.join("peer-heads"),
+            mirror_directory: self.state_dir.join(crate::mirror::DIRECTORY),
             state_directory: self.state_dir,
             audit,
             blobs,
@@ -1238,10 +1240,11 @@ where
 
     /// Whether a link to `peer` is up.
     pub fn peered(&self, peer: BrokerId) -> bool {
-        self.shared
-            .federation
-            .as_ref()
-            .is_some_and(|federation| federation.is_linked(peer))
+        self.shared.federation.as_ref().is_some_and(|federation| {
+            federation
+                .named(peer)
+                .is_some_and(|peer| federation.is_linked(peer))
+        })
     }
 
     /// Refresh an org's witnessed KT checkpoint for a pinned peer. The log key and witness
@@ -1253,6 +1256,12 @@ where
         checkpoint: rtk_kt::CheckpointNote,
         consistency: Vec<u8>,
     ) -> BrokerResult<()> {
+        let peer = self
+            .shared
+            .federation
+            .as_ref()
+            .and_then(|federation| federation.named(peer))
+            .unwrap_or(peer);
         crate::peer_trust::take(&self.shared, peer, org, checkpoint, consistency).await
     }
 

@@ -110,7 +110,30 @@ impl LogSource {
         }
     }
 
+    /// What the server of this log shows of its key changes, if it made any.
+    async fn key_changes(
+        &self,
+        network: &rtk_net::Network,
+    ) -> BrokerResult<Option<crate::KeyNews>> {
+        match self.get(network, KEY_CHANGES, MAX_KEY_CHANGES).await? {
+            Some(bytes) => Ok(Some(crate::KeyNews::decode(&bytes)?)),
+            None => Ok(None),
+        }
+    }
+
     async fn read(&self, network: &rtk_net::Network, path: &str) -> BrokerResult<Vec<u8>> {
+        self.get(network, path, MAX_ANSWER)
+            .await?
+            .ok_or_else(|| BrokerError::refused(Outcome::TargetUnavailable))
+    }
+
+    /// `None`: it answered that it has nothing there.
+    async fn get(
+        &self,
+        network: &rtk_net::Network,
+        path: &str,
+        limit: usize,
+    ) -> BrokerResult<Option<Vec<u8>>> {
         let unavailable = || BrokerError::refused(Outcome::TargetUnavailable);
         let destination = rtk_net::Destination::parse(&format!("{}{path}", self.origin))
             .map_err(|_| unavailable())?;
@@ -122,7 +145,7 @@ impl LogSource {
                     zeroize::Zeroizing::new(Vec::new()),
                 ),
                 rtk_net::Limits {
-                    response_bytes: MAX_ANSWER,
+                    response_bytes: limit,
                     ..Default::default()
                 },
                 rtk_net::SendProgress::default(),
@@ -130,7 +153,8 @@ impl LogSource {
             .await
             .map_err(|_| unavailable())?;
         match answer.status {
-            http::StatusCode::OK => Ok(answer.body.to_vec()),
+            http::StatusCode::OK => Ok(Some(answer.body.to_vec())),
+            http::StatusCode::NOT_FOUND => Ok(None),
             _ => Err(unavailable()),
         }
     }
@@ -156,6 +180,11 @@ impl LogSource {
 
 const CHECKPOINT: &str = "/v1/kt/checkpoint";
 const CONSISTENCY: &str = "/v1/kt/consistency";
+/// The signed changes of the server's keys ([`crate::KeyNews`]). Nothing there where it never
+/// changed them.
+pub const KEY_CHANGES: &str = "/v1/kt/key-changes";
+/// The largest answer to that.
+pub const MAX_KEY_CHANGES: usize = 1024 * 1024;
 
 /// The addresses a source gives for its host; every other name resolves as usual.
 struct LogDns {
@@ -201,8 +230,13 @@ pub(crate) async fn watch<P, J>(
                 .federation
                 .as_ref()
                 .ok_or_else(|| BrokerError::refused(Outcome::CapabilityAbsent))?;
-            let (_, held) = federation.checkpoint_input(peer, org)?;
+            let (pinned, held) = federation.checkpoint_input(peer, org)?;
             let (note, proof) = source.head_after(&network, held.head()).await?;
+            if note.verify_log_signature(&pinned.log_key).is_err()
+                && let Some(news) = source.key_changes(&network).await?
+            {
+                federation.follow(&shared, news).await?;
+            }
             take(&shared, peer, org, note, proof).await
         };
         let wait = tokio::select! {
@@ -289,6 +323,23 @@ impl PeerKt {
         self.witnesses
             .validate()
             .map_err(|error| BrokerError::from_outcome(&error))?;
+        // A head from before the log's change of keys was checked when it was taken in. What it
+        // says still binds, and the new key cannot have signed it.
+        let previous = match previous {
+            Some(old) if old.verify_log_signature(&self.log_key).is_err() => {
+                let (old, new) = (old.head(), self.checkpoint.head());
+                let stale = || BrokerError::refused(Outcome::PolicyInputStale);
+                if old.origin != new.origin || old.size > new.size {
+                    return Err(stale());
+                }
+                if old.size == new.size && old.root != new.root {
+                    return Err(BrokerError::from_outcome(&rtk_kt::KtError::Contradicted));
+                }
+                rtk_kt::verify_consistency(old, new, consistency).map_err(|_| stale())?;
+                None
+            }
+            held => held,
+        };
         match rtk_kt::evaluate_freshness(
             &self.checkpoint,
             previous,

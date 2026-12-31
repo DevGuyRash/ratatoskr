@@ -861,6 +861,27 @@ impl Endpoint {
         source: &KtSource,
     ) -> Result<()> {
         let (network, broker) = (&source.network, source.broker.as_str());
+        let checkpoint = CheckpointNote::from_note(
+            fetch(
+                network,
+                &format!("{broker}{KT_CHECKPOINT_PATH}"),
+                Vec::new(),
+            )
+            .await?,
+        )?;
+        let pinned = self
+            .run(move |ctx| Ok(crate::partner::log_of(ctx.tx, &ctx.inner.trust, org)?.kt.log_key))
+            .await?;
+        if checkpoint.verify_log_signature(&pinned).is_err()
+            && let Some(news) = fetch_held(
+                Reader::Monitor(network),
+                &format!("{broker}{}", rtk_broker::KEY_CHANGES),
+                Vec::new(),
+            )
+            .await?
+        {
+            self.follow_partner_keys(org, news).await?;
+        }
         let (known, trust, conflict) = self
             .run(move |ctx| {
                 let log = crate::partner::log_of(ctx.tx, &ctx.inner.trust, org)?;
@@ -871,14 +892,6 @@ impl Endpoint {
                 ))
             })
             .await?;
-        let checkpoint = CheckpointNote::from_note(
-            fetch(
-                network,
-                &format!("{broker}{KT_CHECKPOINT_PATH}"),
-                Vec::new(),
-            )
-            .await?,
-        )?;
         let consistency = match known {
             Some(known) if known.head().size < checkpoint.head().size => {
                 fetch_consistency(network, broker, known.head()).await?

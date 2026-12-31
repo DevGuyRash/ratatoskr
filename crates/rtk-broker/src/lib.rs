@@ -99,6 +99,7 @@ mod object_store;
 mod operator;
 mod org_root;
 mod partner_hook;
+mod partner_keys;
 mod partner_return;
 mod peer_trust;
 #[cfg(feature = "postgres")]
@@ -153,7 +154,7 @@ pub use lease::Leases;
 pub use metadata::MetadataExtension;
 pub use object_store::object_store_credentials;
 pub use operator::{OperatorRelease, earlier_entries};
-pub use peer_trust::{LogSource, PeerKt};
+pub use peer_trust::{KEY_CHANGES, LogSource, MAX_KEY_CHANGES, PeerKt};
 pub use policy::SpacePolicy;
 pub use pool::PoolClass;
 pub use push::{

@@ -5854,7 +5854,7 @@ where
     }
     let mut keys = vec![shared.keys.verifying_key()];
     if let Some(federation) = &shared.federation {
-        keys.extend(federation.peer_keys().copied());
+        keys.extend(federation.peer_keys());
     }
     let parent = proof.header.statement.clone();
     let declared = child.parent_request;

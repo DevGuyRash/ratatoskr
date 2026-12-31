@@ -159,6 +159,13 @@ impl KeyLine {
             .any(|key| BrokerId::from_key(&key) == *id)
     }
 
+    /// Whether `log` is a key of this server's log, by the same condition.
+    pub(crate) fn names_log(&self, log: &TransparencyPublicKey) -> bool {
+        self.0
+            .iter()
+            .any(|step| step.change.previous_log == *log || step.change.log == *log)
+    }
+
     pub fn decode(bytes: &[u8]) -> BrokerResult<Self> {
         Ok(rtk_codec::from_slice_with_limits(bytes, LIMITS)?)
     }
@@ -216,6 +223,18 @@ impl KeyNews {
         })?)
     }
 
+    /// The same from a stopped server that has lost its stores and asks a partner for its journals.
+    /// It cannot show its log's head, only that it holds the log's key. That is enough for a
+    /// partner that heard of the change before, or that pins no independent witnesses.
+    pub(crate) fn offline(keys: &BrokerKeys, origin: &str) -> BrokerResult<Vec<u8>> {
+        let line = keys.line();
+        if line.is_empty() {
+            return Ok(Vec::new());
+        }
+        let head = CheckpointNote::sign(rtk_kt::LogHead::empty(origin)?, keys.kt_log())?;
+        Ok(rtk_codec::to_vec(&Self { line, head })?)
+    }
+
     pub fn decode(bytes: &[u8]) -> BrokerResult<Self> {
         Ok(rtk_codec::from_slice_with_limits(bytes, LIMITS)?)
     }
@@ -254,6 +273,32 @@ impl KeyNews {
             .require_fresh(now)?;
         }
         Ok(steps)
+    }
+
+    /// [`Self::follow`], for whoever pins the server's log and not the server itself.
+    pub fn follow_log(
+        &self,
+        pinned: &TransparencyPublicKey,
+        origin: &str,
+        witnesses: &rtk_kt::WitnessPolicy,
+        now: rtk_types::Timestamp,
+        max_staleness: rtk_types::DurationMs,
+    ) -> BrokerResult<&[ServerKeyRotation]> {
+        let from = self
+            .line
+            .0
+            .iter()
+            .find(|step| step.change.previous_log == *pinned)
+            .map(|step| step.change.previous)
+            .or_else(|| {
+                self.line
+                    .0
+                    .last()
+                    .filter(|step| step.change.log == *pinned)
+                    .map(|step| step.change.broker)
+            })
+            .ok_or_else(|| BrokerError::refused(Outcome::SignatureInvalid))?;
+        self.follow(&from, origin, witnesses, now, max_staleness)
     }
 }
 
@@ -459,6 +504,13 @@ impl BrokerKeys {
     /// server had recorded itself. Never for who signs something now.
     pub(crate) fn is_own(&self, key: &VerifyingKey) -> bool {
         *key == self.verifying_key() || self.retired().any(|change| change.previous == *key)
+    }
+
+    /// Every key of this server, the present one first.
+    pub(crate) fn own_line(&self) -> Vec<VerifyingKey> {
+        std::iter::once(self.verifying_key())
+            .chain(self.retired().map(|change| change.previous))
+            .collect()
     }
 
     /// [`Self::is_own`], by the name that a lease or an appointment has.

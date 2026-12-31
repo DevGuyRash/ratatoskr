@@ -914,6 +914,11 @@ pub struct PeerConfig {
     /// RCE map of org IDs to independently pinned [`crate::PeerKt`] evidence. Required for
     /// peering across orgs; cluster-only peers with no homed orgs need no such map.
     pub kt: Option<PathBuf>,
+    /// Signed steps of the peer's key changes (`server-keys.rce`), in their order. Only needed
+    /// where the peer cannot show them itself, because it was lost right after a change or its
+    /// witnesses have not signed yet. Otherwise this broker follows the peer by itself.
+    #[serde(default)]
+    pub key_changes: Vec<PathBuf>,
 }
 
 /// A server that took over a conversation, as this one reaches it.

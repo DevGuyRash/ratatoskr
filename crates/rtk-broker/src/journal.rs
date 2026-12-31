@@ -407,14 +407,8 @@ impl WitnessedHeads {
         self.check_positions(old, now)
     }
 
-    /// The caller verified the owner's signed succession. Each set of inclusion proofs
-    /// must still verify under its own origin, with the same signing key and witnesses.
-    pub(crate) fn check_after_succession(&self, old: &Self, now: Timestamp) -> BrokerResult<()> {
-        if old.log_key != self.log_key || old.policy != self.policy {
-            return Err(BrokerError::refused(Outcome::PolicyDenied));
-        }
-        self.check_positions(Some(old), now)
-    }
+    /// Every set of positions verifies under its own origin, log key and witnesses. The caller
+    /// checked what leads from the ones of `old` to these.
     pub(crate) fn check_positions(&self, old: Option<&Self>, now: Timestamp) -> BrokerResult<()> {
         for (kind, current, previous) in [
             (

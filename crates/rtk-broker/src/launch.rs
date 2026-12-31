@@ -196,6 +196,14 @@ pub(crate) fn federation(
         &config.state_path(&federation.tls_key),
     )
     .map_err(|e| BrokerError::Config(format!("unusable federation certificate or key: {e}")))?;
+    crate::partner_keys::install(
+        &config.state.dir.join(crate::mirror::DIRECTORY),
+        federation
+            .peers
+            .iter()
+            .flat_map(|peer| &peer.key_changes)
+            .map(|file| config.state_path(file)),
+    )?;
     let mut peers = Vec::new();
     for peer in &federation.peers {
         let key = peer_key(&peer.key)?;

@@ -88,6 +88,21 @@ pub(crate) fn newest(tx: &Tx<'_>, key: VerifyingKey) -> Result<VerifyingKey> {
     Ok(key)
 }
 
+/// A connection file's pins, as the server's signed changes moved them since it was written.
+pub(crate) fn present(
+    tx: &Tx<'_>,
+    mut listed: crate::provision::Connection,
+) -> Result<crate::provision::Connection> {
+    while let Some(change) = change_from(tx, &listed.broker.broker)? {
+        listed.broker.broker = change.broker;
+        // The log may have been pinned after its own change already, as in [`Trust::follow`].
+        if listed.kt.log_key == change.previous_log {
+            listed.kt.log_key = change.log;
+        }
+    }
+    Ok(listed)
+}
+
 /// The changes that led to `key`, oldest first.
 pub(crate) fn led_to(tx: &Tx<'_>, key: VerifyingKey) -> Result<Vec<KeyChange>> {
     let all: Vec<_> = tx
@@ -372,6 +387,43 @@ impl Endpoint {
                 .map(serde_bytes::ByteBuf::into_vec))
         })
         .await
+    }
+
+    /// Follow the partner `org`'s server by what it shows beside its public log. Its people's
+    /// administrator signed the pins this starts from, and its log's witnesses are those the list
+    /// names.
+    pub(crate) async fn follow_partner_keys(
+        &self,
+        org: rtk_types::OrgId,
+        news: Vec<u8>,
+    ) -> Result<()> {
+        let news = KeyNews::decode(&news).map_err(|_| Outcome::SignatureInvalid)?;
+        let steps = self
+            .run_changed(move |ctx| {
+                let listed = crate::partner::find(ctx.tx, org)?.ok_or(Outcome::NotAdmitted)?;
+                let steps = news
+                    .follow(
+                        &listed.broker.broker,
+                        &listed.kt.origin,
+                        &listed.kt.witnesses,
+                        ctx.now,
+                        ctx.bounds()?.kt_max_staleness(),
+                    )
+                    .map_err(|_| Outcome::SignatureInvalid)?;
+                take(ctx.tx, steps)?;
+                // What came under the new key before this waits to be judged again.
+                crate::receive::retry_waiting(ctx)?;
+                Ok(steps.len())
+            })
+            .await?;
+        rtk_env::log::note!(
+            Info,
+            rtk_env::log::Step::Session,
+            "followed a partner's server to its new key, by a change that both keys signed",
+            org,
+            steps
+        );
+        Ok(())
     }
 
     /// Follow the home server's signed key changes, which it sends to whoever connects with an

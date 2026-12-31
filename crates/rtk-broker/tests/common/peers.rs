@@ -512,6 +512,7 @@ impl FakePeer {
                     to,
                     exporter,
                     at: now(),
+                    key_changes: Vec::new(),
                 },
                 &self.key,
             )
