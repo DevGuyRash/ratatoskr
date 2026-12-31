@@ -421,6 +421,118 @@ async fn an_unauthorized_role_version_is_refused_at_every_member() {
     t.b.close().await;
 }
 
+/// The body of a role edit by Alice, as a modified client that signs it itself writes it.
+fn edit_by_alice(t: &Team, version: u64, mutation: RoleMutation, names: &[&str]) -> Compose {
+    use rtk_crypto::KeyStore;
+    let edit = rtk_sdk::RoleEdit {
+        space: t.space,
+        editor: t.alice.principal,
+        issuer: t.alice.device,
+        issued_at: t.alice.endpoint.now(),
+        role: "keeper".into(),
+        version: Generation(version),
+        rights: rights(names),
+        constraints: BTreeSet::new(),
+        holders: BTreeSet::from([t.bob.principal]),
+        parents: Vec::new(),
+        expires: None,
+        mutation,
+        reason: "as it says".into(),
+        authority_generation: Generation(1),
+        stop: BTreeSet::new(),
+    };
+    let key = t.alice.keystore.signing_key(rtk_sdk::DEVICE_KEY);
+    let signed = rtk_proto::Signed::sign(edit, &key.unwrap().unwrap()).unwrap();
+    Compose::new(
+        t.space,
+        t.thread,
+        rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
+            name: "rtk-sdk.role/3".into(),
+            body: conferral(signed),
+        }),
+    )
+}
+
+/// §7.11: a custodian takes the word of a change of rights for what it takes away until there are new
+/// grants. Whoever may edit roles can write something else there, and then nobody applies the edit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_edit_that_hides_from_the_custodians_what_it_does_counts_for_nobody() {
+    use rtk_proto::custody::Shift;
+    type Lie = fn(&mut Shift);
+    let t = team(9716).await;
+    let (keeps, narrow) = (["secret:use", "send"], ["send"]);
+    t.role(
+        RoleMutation::Create,
+        write("keeper", 0, &keeps, &[t.bob.principal]),
+    )
+    .await;
+    let send = async |mutation, names: &[&str], lie: Lie| {
+        let edit = edit_by_alice(&t, 2, mutation, names);
+        let altered = t.alice.endpoint.send_altered(edit, move |body| {
+            let rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain { body, .. }) =
+                &mut body.payload
+            else {
+                panic!("a control");
+            };
+            let (shift, own) = Shift::split(body).unwrap();
+            let mut shift = shift.expect("what the edit does");
+            lie(&mut shift);
+            *body = shift.wrap(own).unwrap();
+        });
+        t.a.wait_accepted(altered.await.unwrap(), WAIT).await
+    };
+    let hides: [(RoleMutation, &[&str], Lie); 3] = [
+        (RoleMutation::Edit, &narrow, |shift| shift.loses.clear()),
+        // Nor does it help to know nothing of the space's earlier changes: they are Alice's own.
+        (RoleMutation::Edit, &narrow, |shift| {
+            shift.loses.clear();
+            shift.seen = rtk_types::Seq(0);
+        }),
+        (
+            RoleMutation::Edit,
+            &["secret:use", "secret:share", "send"],
+            |shift| shift.gives = false,
+        ),
+    ];
+    for (mutation, names, lie) in hides {
+        assert_eq!(
+            send(mutation, names, lie).await.unwrap_err().outcome(),
+            Outcome::HeaderMismatch
+        );
+    }
+    // One that names more than it takes only makes somebody wait.
+    let alice = t.alice.principal;
+    let edit = edit_by_alice(&t, 2, RoleMutation::Edit, &narrow);
+    let altered = t.alice.endpoint.send_altered(edit, move |body| {
+        let rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain { body, .. }) =
+            &mut body.payload
+        else {
+            panic!("a control");
+        };
+        let (shift, own) = Shift::split(body).unwrap();
+        let mut shift = shift.unwrap();
+        assert!(shift.loses.insert(alice));
+        *body = shift.wrap(own).unwrap();
+    });
+    t.a.wait_accepted(altered.await.unwrap(), WAIT)
+        .await
+        .unwrap();
+    for member in [&t.alice, &t.bob] {
+        eventually(&member.endpoint, || async {
+            let record = member.endpoint.role_record(t.space, "keeper".into()).await;
+            record.is_ok_and(|record| record.version == Generation(2))
+        })
+        .await;
+        let denied = member.endpoint.history(t.space).await.unwrap();
+        let denied = denied
+            .iter()
+            .filter(|row| row.status == rtk_sdk::HistoryStatus::Denied(Outcome::HeaderMismatch));
+        assert_eq!(denied.count(), hides.len());
+    }
+    t.a.close().await;
+    t.b.close().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_grant_counts_in_its_scope_until_revoked_or_its_issuer_is_tightened() {
     let t = team(9721).await;

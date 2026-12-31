@@ -346,6 +346,7 @@ pub use client::{
 pub use conformance::{ReleaseTrust, VerifiedRelease};
 pub use contradiction::{Acknowledge, Fork, Regression, Trouble};
 pub use contradiction_notice::{ContradictionNotice, StoppedSpace};
+pub use custody_evidence::AuthorityChanges;
 pub use declaration::{DeviceKeys, IssuedPosture};
 pub use delegate::{
     DelegateAttribution, DelegateContext, DelegateRequestInfo, DelegatedEndpoint, GATEWAY_READ,

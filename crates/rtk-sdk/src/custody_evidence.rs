@@ -15,7 +15,7 @@ use rtk_proto::custody::{
     ApprovalNeed, AttemptProof, Behind, EffectOpening, GrantAnchor, Openings, Shift, UseGrants,
 };
 use rtk_proto::{Payload, Signed, UseEffect, UseRequest};
-use rtk_types::{Outcome, PrincipalId, Seq, SpaceId, Timestamp};
+use rtk_types::{DeviceId, Outcome, PrincipalId, Seq, SpaceId, Timestamp};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
@@ -124,7 +124,7 @@ fn grants(ctx: &mut Ctx<'_>, record: &SpaceRecord) -> Result<UseGrants> {
             }
         }
     }
-    let changed = seen(ctx, record.space)?;
+    let changed = seen(ctx, record)?;
     Ok(UseGrants {
         generation: policy.generation,
         users: holders("secret:use"),
@@ -145,10 +145,107 @@ fn grants(ctx: &mut Ctx<'_>, record: &SpaceRecord) -> Result<UseGrants> {
     })
 }
 
-/// The last control that changes who may do what which this device applied in `space`.
-fn seen(ctx: &Ctx<'_>, space: SpaceId) -> Result<Seq> {
-    let listed: Option<Listed> = ctx.tx.get(LISTED, space.as_bytes())?;
-    Ok(listed.and_then(|listed| listed.authority).unwrap_or(Seq(0)))
+/// The last control that changes who may do what which this device knows of in `space`: one it read, or
+/// one that the state it was handed took in.
+fn seen(ctx: &Ctx<'_>, record: &SpaceRecord) -> Result<Seq> {
+    let listed: Option<Listed> = ctx.tx.get(LISTED, record.space.as_bytes())?;
+    let read = listed.and_then(|listed| listed.authority);
+    Ok(read.max(record.policy.changes.latest()).unwrap_or(Seq(0)))
+}
+
+/// Where the latest changes of who may do what stand in a space, and whose they are. Everybody's state
+/// holds the same, so the members agree on what the sender of the next one cannot have known.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AuthorityChanges {
+    /// The latest of all, and the latest that another device than that one's made.
+    all: Vec<(Seq, DeviceId)>,
+    /// The same of those that gave somebody something.
+    gave: Vec<(Seq, DeviceId)>,
+}
+impl AuthorityChanges {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.all.is_empty()
+    }
+    fn latest(&self) -> Option<Seq> {
+        self.all.first().map(|(seq, _)| *seq)
+    }
+    fn add(&mut self, seq: Seq, by: DeviceId, gave: bool) {
+        for list in std::iter::once(&mut self.all).chain(gave.then_some(&mut self.gave)) {
+            list.retain(|(_, device)| *device != by);
+            list.insert(0, (seq, by));
+            list.truncate(2);
+        }
+    }
+    /// Whether `list` has one after `seen` that `by` did not make itself.
+    fn unknown(list: &[(Seq, DeviceId)], seen: Seq, by: DeviceId) -> bool {
+        list.iter()
+            .any(|(seq, device)| *seq > seen && *device != by)
+    }
+}
+
+/// Compare what the change `name` by `by` at `seq` says it takes away with what it does here, before it
+/// applies. A custodian believes the first until there are new grants, so a change that hides
+/// something counts for nobody. One that names more only makes somebody wait. The result is to be
+/// [`note`]d once the change has applied.
+pub(crate) fn check(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    (name, body): (&str, &[u8]),
+    says: Option<&Shift>,
+    (seq, by): (Seq, DeviceId),
+) -> Result<bool> {
+    // Until there are new grants, a custodian admits nobody after one that says nothing.
+    let Some(says) = says else {
+        return Ok(true);
+    };
+    let policy = crate::space::load(ctx.tx, space)?.policy;
+    let does = match crate::receive::verdict(effect_of(&[&policy], name, body, ctx.now))? {
+        Ok(Some(does)) => does,
+        // It names what this state does not have, or is refused for itself.
+        Ok(None) | Err(_) => return Ok(says.gives),
+    };
+    let told = &policy.changes;
+    // The custodian counts what somebody gave in the meantime as unknown.
+    let loses =
+        does.loses.is_subset(&says.loses) || AuthorityChanges::unknown(&told.gave, says.seen, by);
+    let approvals = does.approvals.is_none_or(|needs| {
+        says.approvals.is_some_and(|said| {
+            (said.on_e3 || !needs.on_e3)
+                && said.threshold >= needs.threshold
+                && (said.generation >= needs.generation
+                    || AuthorityChanges::unknown(&told.all, says.seen, by))
+        })
+    });
+    if loses && approvals && (says.gives || !does.gives) {
+        return Ok(says.gives);
+    }
+    if crate::missed::uncertain_size(ctx.tx, space, seq)? {
+        // What this device lacks may be why it sees it otherwise.
+        ctx.unjudged.set(true);
+    }
+    rtk_env::log::note!(
+        Refused,
+        rtk_env::log::Step::Control,
+        "a change of rights does more than it tells the custodians; it counts for nobody",
+        space,
+        seq,
+        loses,
+        approvals,
+        gives = says.gives || !does.gives
+    );
+    Err(Outcome::HeaderMismatch.into())
+}
+
+/// The change at `seq` by `by` applied, and `gave` somebody something or not.
+pub(crate) fn note(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    (seq, by): (Seq, DeviceId),
+    gave: bool,
+) -> Result<()> {
+    let mut record = crate::space::load(ctx.tx, space)?;
+    record.policy.changes.add(seq, by, gave);
+    crate::space::store(ctx.tx, &record)
 }
 
 /// The rights a custodian asks about.
@@ -161,45 +258,72 @@ fn asked() -> impl Iterator<Item = &'static str> {
 
 /// Put what the change of authority `payload` does to the rights a custodian asks about in front of
 /// its body, for the custodians of the space (§7.11). They cannot work it out: they hold neither the
-/// roles nor the policy.
-pub(crate) fn tell(ctx: &Ctx<'_>, record: &SpaceRecord, payload: &mut Payload) -> Result<()> {
+/// roles nor the policy. `waiting` is the entry of the outbox that holds it, once one does. Returns
+/// whether that changed the payload.
+pub(crate) fn tell(
+    ctx: &Ctx<'_>,
+    record: &SpaceRecord,
+    waiting: Option<crate::OutboxId>,
+    payload: &mut Payload,
+) -> Result<bool> {
     let Some((name, body)) = crate::state_control::of(payload)
         .filter(|(name, _)| crate::state_control::changes_authority(name))
     else {
-        return Ok(());
+        return Ok(false);
     };
-    // Without it a custodian waits for new grants.
-    let Some(shift) = shift(ctx, record, name, body)? else {
-        return Ok(());
+    let told = match shift(ctx, record, waiting, name, body)? {
+        Some(shift) => shift.wrap(body)?,
+        // Without it a custodian waits for new grants.
+        None => body.to_vec(),
     };
-    let told = shift.wrap(body)?;
-    if let Payload::Control(rtk_proto::ControlPayload::Domain { body, .. }) = payload {
-        *body = told;
-    }
-    Ok(())
+    let Payload::Control(rtk_proto::ControlPayload::Domain { body, .. }) = payload else {
+        return Ok(false);
+    };
+    let changed = *body != told;
+    *body = told;
+    Ok(changed)
 }
 
 /// What the change `name` does. Everybody whose right hangs on what it takes counts as losing it, even
 /// where another role still confers the same: somebody else may be taking that one at this moment.
 /// None where this device cannot tell whom it concerns.
-fn shift(ctx: &Ctx<'_>, record: &SpaceRecord, name: &str, body: &[u8]) -> Result<Option<Shift>> {
-    use crate::governance::{Conferral, GrantIssuance, RoleEdit, RoleMutation};
-    let now = ctx.now;
-    let mut shift = Shift {
-        seen: seen(ctx, record.space)?,
-        ..Shift::default()
-    };
+fn shift(
+    ctx: &Ctx<'_>,
+    record: &SpaceRecord,
+    waiting: Option<crate::OutboxId>,
+    name: &str,
+    body: &[u8],
+) -> Result<Option<Shift>> {
     // This device's own earlier changes may be on their way still, and may yet be refused.
     let mut ahead = record.policy.clone();
-    for change in crate::outbox::open_changes(ctx.tx, record.space)? {
+    for change in crate::outbox::open_changes(ctx.tx, record.space, waiting)? {
         if let Some((name, body)) = crate::state_control::of(&change) {
             crate::governance::anticipate(&mut ahead, name, body)?;
         }
     }
+    let does = effect_of(&[&record.policy, &ahead], name, body, ctx.now)?;
+    Ok(match does {
+        Some(does) => Some(Shift {
+            seen: seen(ctx, record)?,
+            ..does
+        }),
+        None => None,
+    })
+}
+
+/// What the change `name` does to each of `policies`, all together, at `now`.
+fn effect_of(
+    policies: &[&SpacePolicy],
+    name: &str,
+    body: &[u8],
+    now: Timestamp,
+) -> Result<Option<Shift>> {
+    use crate::governance::{Conferral, GrantIssuance, RoleEdit, RoleMutation};
+    let mut shift = Shift::default();
     let concerns = |rights: &BTreeSet<rtk_policy::Right>| {
         asked().any(|right| crate::governance::covers(rights, right))
     };
-    for policy in [&record.policy, &ahead] {
+    for policy in policies.iter().copied() {
         let mut ends_grants = false;
         match name {
             crate::governance::ROLE_CONTROL => {
@@ -222,16 +346,23 @@ fn shift(ctx: &Ctx<'_>, record: &SpaceRecord, name: &str, body: &[u8]) -> Result
                     .collect();
                 let narrowed = concerns(&taken);
                 let conferred = concerns(&old);
-                shift.loses.extend(policy.rights.keys().filter(|principal| {
-                    let dropped = conferred
-                        && held.is_some_and(|held| held.holders.contains(principal))
-                        && !edit.holders.contains(principal);
-                    dropped
-                        || narrowed
-                            && policy
-                                .roles_of(**principal, Some(now))
-                                .any(|role| role.role == edit.role)
-                }));
+                // A holder may come in before the change arrives.
+                let holders = policy
+                    .roles
+                    .values()
+                    .flat_map(|role| &role.statement.holders);
+                shift
+                    .loses
+                    .extend(policy.rights.keys().chain(holders).filter(|principal| {
+                        let dropped = conferred
+                            && held.is_some_and(|held| held.holders.contains(principal))
+                            && !edit.holders.contains(principal);
+                        dropped
+                            || narrowed
+                                && policy
+                                    .roles_of(**principal, Some(now))
+                                    .any(|role| role.role == edit.role)
+                    }));
                 shift.gives |= concerns(&new)
                     && held.is_none_or(|held| {
                         !edit.holders.is_subset(&held.holders)

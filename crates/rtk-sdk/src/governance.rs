@@ -1942,6 +1942,7 @@ pub(crate) fn continues(
         roles = left;
     }
     states[1].policy.departed = new.departed.clone();
+    states[1].policy.changes = new.changes.clone();
     if statement != last && statement != read {
         let device = statement.statement.creator_device;
         let later = statement.statement.generation > last.statement.generation;

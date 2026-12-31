@@ -1245,7 +1245,7 @@ pub(crate) fn queue_checked(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<O
     crate::mention::prepare(ctx, &mut compose)?;
     let record = space::load(ctx.tx, compose.space)?;
     space::require_sendable(&record)?;
-    crate::custody_evidence::tell(ctx, &record, &mut compose.payload)?;
+    crate::custody_evidence::tell(ctx, &record, None, &mut compose.payload)?;
     check_mechanisms(
         ctx,
         &record,
@@ -1839,7 +1839,7 @@ pub(crate) fn require_lasting(ctx: &Ctx<'_>, record: &SpaceRecord, right: &str) 
     crate::missed::require_rights_known(ctx, record.space)?;
     let me = ctx.principal()?;
     let mut policy = record.policy.clone();
-    for payload in open_changes(ctx.tx, record.space)? {
+    for payload in open_changes(ctx.tx, record.space, None)? {
         if let Some((name, bytes)) = crate::state_control::of(&payload) {
             crate::governance::anticipate(&mut policy, name, bytes)?;
         }
@@ -1858,12 +1858,20 @@ pub(crate) fn commit_basis(
 }
 
 /// This device's own changes of authority in `space` that are still on their way, oldest first.
-pub(crate) fn open_changes(tx: &Tx<'_>, space: SpaceId) -> Result<Vec<Payload>> {
+/// Those behind `until` are left out.
+pub(crate) fn open_changes(
+    tx: &Tx<'_>,
+    space: SpaceId,
+    until: Option<OutboxId>,
+) -> Result<Vec<Payload>> {
     let mut changes = Vec::new();
     for (key, ()) in tx.scan::<()>(kind::OUTBOX_OPEN, space.as_bytes())? {
         let Some(entry) = tx.get::<OutboxEntry>(kind::OUTBOX, &key)? else {
             continue;
         };
+        if Some(entry.id) == until {
+            break;
+        }
         if entry.meta.op_class == OpClass::Control
             && let Some(bytes) = body(tx, &entry)?
         {
@@ -1880,7 +1888,7 @@ pub(crate) fn open_changes(tx: &Tx<'_>, space: SpaceId) -> Result<Vec<Payload>> 
 /// Whether a change of this device's own that moves the policy generation of `space` is still on
 /// its way.
 pub(crate) fn generation_in_flight(tx: &Tx<'_>, space: SpaceId) -> Result<bool> {
-    Ok(open_changes(tx, space)?.iter().any(|payload| {
+    Ok(open_changes(tx, space, None)?.iter().any(|payload| {
         crate::state_control::of(payload).is_some_and(|(name, _)| {
             [crate::authority::CONTROL, crate::space_management::CONTROL].contains(&name)
         })
@@ -2308,6 +2316,26 @@ fn prepare_in_order(
                 store(ctx.tx, &entry)?;
                 return Ok(true);
             }
+        }
+    }
+    // The members compare what it says it takes away with the state it meets, which may have changed
+    // while it waited.
+    #[cfg(feature = "test-support")]
+    let as_written = ctx.tx.exists(ALTERED_BODY, &entry.id.0)?;
+    #[cfg(not(feature = "test-support"))]
+    let as_written = false;
+    let told = if as_written {
+        Ok(false)
+    } else {
+        crate::custody_evidence::tell(ctx, record, Some(entry.id), &mut body.payload)
+    };
+    match verdict(told)? {
+        Ok(true) => replace_queued_body(ctx.tx, &entry, &body.to_plaintext(&[])?.1)?,
+        Ok(false) => {}
+        Err(outcome) => {
+            entry.state = EntryState::Failed(outcome);
+            store(ctx.tx, &entry)?;
+            return Ok(true);
         }
     }
     let mut burn_class = entry.meta.burn_class.clone();
@@ -3870,6 +3898,8 @@ impl Endpoint {
 #[cfg(feature = "test-support")]
 const ALTERED_HEADER: &str = "test-altered-header";
 #[cfg(feature = "test-support")]
+const ALTERED_BODY: &str = "test-altered-body";
+#[cfg(feature = "test-support")]
 impl crate::Endpoint {
     /// Test support: queue `compose` under a header with this retention and burn class, as a modified
     /// client would.
@@ -3902,6 +3932,7 @@ impl crate::Endpoint {
             let mut body = crate::store::stored_body(&pending_body(ctx.tx, &entry)?)?;
             alter(&mut body);
             replace_queued_body(ctx.tx, &entry, &body.to_plaintext(&[])?.1)?;
+            ctx.tx.put(ALTERED_BODY, &id.0, &())?;
             Ok(id)
         })
         .await

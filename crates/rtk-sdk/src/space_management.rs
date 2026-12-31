@@ -1611,6 +1611,7 @@ fn keep_governance(
     next.departed = current.departed.clone();
     next.issuers = current.issuers.clone();
     next.reporting = current.reporting.clone();
+    next.changes = current.changes.clone();
     next
 }
 pub(crate) fn check_commit(
