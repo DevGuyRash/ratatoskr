@@ -31,5 +31,8 @@ RUN chmod 0755 /release/rtkd /release/rtk \
 
 FROM scratch
 COPY --from=installer /image/ /
+# What an agent's container keeps. A new volume takes its owner from here.
+RUN install --directory --owner=operator --group=operator --mode=0700 /workspace \
+    && install --directory --mode=0700 /var/lib/rtk-agents
 ENV PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 ENTRYPOINT ["/opt/ratatoskr/rtkd"]

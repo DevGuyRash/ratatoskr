@@ -137,14 +137,15 @@ fn unconfigured(principal: PrincipalId) -> dto::AdapterView {
 pub enum Host {
     /// Under the daemon's own account, started by it.
     Here,
-    /// In the operator's session, started there for the installed service (§17.5).
+    /// In the operator's session, or each in a container of its own, started there for the installed
+    /// service (§17.5).
     #[cfg(any(
         target_os = "linux",
         target_os = "macos",
         target_os = "freebsd",
         windows
     ))]
-    Session(Arc<starter::Starter>),
+    Session(starter::Reach),
 }
 
 /// A run's record: its state, and whether there is a record at all.
@@ -171,6 +172,32 @@ impl Found {
 }
 
 impl Host {
+    /// Where `starter` lets the agents of an installed service be started.
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        windows
+    ))]
+    pub fn session(starter: Arc<starter::Starter>) -> Self {
+        Self::Session(starter::Reach::any(starter))
+    }
+    /// The same place for one of its agents.
+    fn of(&self, agent: PrincipalId) -> Self {
+        match self {
+            Self::Here => {
+                let _ = agent;
+                Self::Here
+            }
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "freebsd",
+                windows
+            ))]
+            Self::Session(reach) => Self::Session(reach.of(agent)),
+        }
+    }
     fn is_here(&self) -> bool {
         matches!(self, Self::Here)
     }
@@ -189,7 +216,7 @@ impl Host {
                 target_os = "freebsd",
                 windows
             ))]
-            Self::Session(starter) => starter.find(run).await,
+            Self::Session(reach) => reach.find(run).await,
         }
     }
     /// Wait until something can start agents again.
@@ -200,8 +227,8 @@ impl Host {
             target_os = "freebsd",
             windows
         ))]
-        if let Self::Session(starter) = self {
-            let _ = starter.connected().wait_for(|connected| *connected).await;
+        if let Self::Session(reach) = self {
+            reach.connected().await;
         }
     }
     /// Forget a settled run.
@@ -214,8 +241,8 @@ impl Host {
                 target_os = "freebsd",
                 windows
             ))]
-            Self::Session(starter) => {
-                if let Err(error) = starter.discard(run).await {
+            Self::Session(reach) => {
+                if let Err(error) = reach.discard(run).await {
                     tracing::warn!(%error, "an agent run's record was not removed");
                 }
             }
@@ -256,13 +283,13 @@ impl Agent {
                 target_os = "freebsd",
                 windows
             ))]
-            Host::Session(starter) => {
-                let connected = *starter.connected().borrow();
+            Host::Session(reach) => {
+                let connected = reach.is_connected();
                 adapters.update(self.runtime.principal(), |view| {
                     (view.wake_tier, view.unavailable) = if connected {
                         (WakeTier::D, no_tier_c(&self.config))
                     } else {
-                        let absent = refusal(&self.config, starter::ABSENT.to_owned());
+                        let absent = refusal(&self.config, reach.absent().to_owned());
                         (WakeTier::E, Some(absent))
                     };
                 });
@@ -302,8 +329,8 @@ impl AgentWorker {
             target_os = "freebsd",
             windows
         ))]
-        if let Host::Session(starter) = &host {
-            let listening = starter.clone().listen(context.clone(), worker.stop.clone());
+        if let Host::Session(reach) = &host {
+            let listening = reach.starter().listen(context.clone(), worker.stop.clone());
             worker.tasks.spawn(listening);
         }
         let slots = Arc::new(Semaphore::new(config.activation_concurrency()));
@@ -327,13 +354,14 @@ impl AgentWorker {
         let confinement =
             confinement(local.iter().filter_map(|(_, _, agent, _)| agent.as_ref())).await;
         for (runtime, state_dir, config, name) in local {
+            let host = host.of(runtime.principal());
             *runtime
                 .adapters
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner) = Some(context.lifecycle.adapters.clone());
             // Whatever is configured now, a run an earlier daemon left has to be settled.
             let Some(config) = config else {
-                let (context, stop, host) = (context.clone(), worker.stop.clone(), host.clone());
+                let (context, stop) = (context.clone(), worker.stop.clone());
                 worker.tasks.spawn(async move {
                     let adapters = &context.lifecycle.adapters;
                     settle_earlier(adapters, &runtime, &host, &state_dir, &stop).await;
@@ -344,10 +372,10 @@ impl AgentWorker {
                 runtime,
                 state_dir,
                 config,
-                host: host.clone(),
+                host,
                 name,
             };
-            let obstacle = if !host.is_here() {
+            let obstacle = if !agent.host.is_here() {
                 // This file can be written through the service's API, and by the service.
                 agent.config.command.is_some().then(|| {
                     "on a system install its `command` and `workspace` belong in the operator's own agents.toml, and not in the service's configuration".to_owned()
@@ -853,7 +881,7 @@ enum Ready {
         target_os = "freebsd",
         windows
     ))]
-    Session(Arc<starter::Starter>, Box<starter::Order>),
+    Session(starter::Reach, CustodianClass, Box<starter::Order>),
 }
 impl Ready {
     /// Start it. The inner error is why its host did not; the run's own record then decides
@@ -876,12 +904,13 @@ impl Ready {
                 target_os = "freebsd",
                 windows
             ))]
-            Self::Session(starter, order) => {
+            Self::Session(reach, custodian, order) => {
                 let run = order.run;
-                Ok(starter
-                    .start(order)
-                    .await?
-                    .map(|()| Process::Session(starter, run)))
+                Ok(reach.start(order).await?.map(|()| Process::Session {
+                    reach,
+                    run,
+                    custodian,
+                }))
             }
         }
     }
@@ -896,7 +925,12 @@ enum Process {
         target_os = "freebsd",
         windows
     ))]
-    Session(Arc<starter::Starter>, ActivationId),
+    Session {
+        reach: starter::Reach,
+        run: ActivationId,
+        /// How far the service's custodian is from an agent in a container of its own.
+        custodian: CustodianClass,
+    },
 }
 impl Process {
     async fn poll(&mut self) -> Result<Recovered> {
@@ -908,11 +942,12 @@ impl Process {
                 target_os = "freebsd",
                 windows
             ))]
-            Self::Session(starter, run) => Ok(starter.find(*run).await?.state),
+            Self::Session { reach, run, .. } => Ok(reach.find(*run).await?.state),
         }
     }
-    /// The class its construction earns, where this daemon's own keeper built it. What another
-    /// account says of itself earns none.
+    /// The class its construction earns, where this daemon's own keeper built it, or where the agent
+    /// has a container for itself, whose root starts nothing that the container does not confine.
+    /// What another account says of itself earns none.
     fn class(&self) -> Option<RunClass> {
         match self {
             Self::Here(run) => run.class(),
@@ -922,7 +957,12 @@ impl Process {
                 target_os = "freebsd",
                 windows
             ))]
-            Self::Session(..) => None,
+            Self::Session {
+                reach, custodian, ..
+            } => reach.contains().then_some(RunClass {
+                enforcement: EnforcementClass::X2,
+                custodian: *custodian,
+            }),
         }
     }
     async fn stop(&mut self) -> Result<()> {
@@ -937,7 +977,7 @@ impl Process {
                 target_os = "freebsd",
                 windows
             ))]
-            Self::Session(starter, run) => starter.stop(*run).await,
+            Self::Session { reach, run, .. } => reach.stop(*run).await,
         }
     }
 }
@@ -983,11 +1023,12 @@ async fn prepare(
             target_os = "freebsd",
             windows
         ))]
-        Host::Session(starter) => {
+        Host::Session(reach) => {
             // Once the run counts as started, a session that is gone counts against its wakes.
-            starter.pulse().await?;
+            reach.pulse().await?;
             Ready::Session(
-                starter.clone(),
+                reach.clone(),
+                context.current_classes().await.custodian,
                 Box::new(starter::Order {
                     run,
                     agent: agent.runtime.principal(),
@@ -996,6 +1037,11 @@ async fn prepare(
                     credential: token.authorization_header().as_str().to_owned(),
                     limit_ms: agent.config.run_limit.as_millis(),
                     excluded_cores: excluded_cores(context).await?,
+                    kept_volumes: if reach.contains() {
+                        kept_volumes(context).await?
+                    } else {
+                        Vec::new()
+                    },
                 }),
             )
         }
@@ -1059,6 +1105,12 @@ async fn launch_and_wait(
     let mut class = None;
     let mut stopping = None;
     loop {
+        if class.is_none()
+            && let Some(real) = process.class()
+        {
+            class = Some(real);
+            context.agents.classify_run(id, real).await;
+        }
         match process.poll().await? {
             Recovered::Ended(end) => {
                 return Ok(Ended::of(end, class.or_else(|| process.class())));
@@ -1076,12 +1128,6 @@ async fn launch_and_wait(
                 return Ok(Ended::fault("its keeper ended first".into()));
             }
             Recovered::Ending => {}
-        }
-        if class.is_none()
-            && let Some(real) = process.class()
-        {
-            class = Some(real);
-            context.agents.classify_run(id, real).await;
         }
         match stopping {
             None => tokio::select! {
@@ -1145,6 +1191,29 @@ async fn excluded_cores(context: &DispatchContext) -> Result<Vec<usize>> {
     match &context.custodian {
         Some(peer) => Ok(peer.describe().await?.cell_cores),
         None => Ok(Vec::new()),
+    }
+}
+
+/// The volumes that a container of an agent's own must not have: this service's, and the custodian's.
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    windows
+))]
+async fn kept_volumes(context: &DispatchContext) -> Result<Vec<String>> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut kept = crate::service::container::endpoint_volumes()?;
+        if let Some(peer) = &context.custodian {
+            kept.extend(peer.describe().await?.volume);
+        }
+        Ok(kept)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = context;
+        Ok(Vec::new())
     }
 }
 

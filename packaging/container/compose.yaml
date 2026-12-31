@@ -5,6 +5,10 @@
 #
 # SC-2 needs all of what is here: two accounts, two process namespaces, and the volume `custody` in
 # no container but the custodian's. The two sides check it on every call, and say what is missing.
+# They can't see a further container that has that volume: give it to none.
+#
+# An agent that messages wake has a container of its own too (X2), from an image of yours; the guide
+# is crates/rtkd-core/README.md, "Containers". Start it with `--profile agent up --detach`.
 name: ratatoskr
 
 x-service: &service
@@ -63,6 +67,27 @@ services:
       - endpoint-seeds:/run/rtk-seeds/endpoint:ro
       - operator:/etc/ratatoskr/operator:ro
 
+  # One agent, whose only way out is the endpoint's socket: no network, and no other volume of the
+  # services. Its first process is root, with nothing but the right to start the agent under another
+  # account and to end it. For a further agent copy this service, give the copy volumes of its own in
+  # the place of `workspace` and `agent-runs`, and add `--agent NAME` to its command.
+  agent:
+    <<: *service
+    image: ${RATATOSKR_AGENT_IMAGE:-localhost/ratatoskr-agents}
+    profiles: [agent]
+    command: [agent-starter]
+    user: "0:0"
+    cap_add: [SETUID, SETGID, KILL]
+    network_mode: none
+    restart: unless-stopped
+    depends_on:
+      endpoint:
+        condition: service_started
+    volumes:
+      - endpoint-socket:/run/rtk-endpoint:ro
+      - agent-runs:/var/lib/rtk-agents
+      - workspace:/workspace
+
 volumes:
   seeds:
   operator:
@@ -72,3 +97,5 @@ volumes:
   endpoint-socket:
   custodian-seeds:
   endpoint-seeds:
+  agent-runs:
+  workspace:

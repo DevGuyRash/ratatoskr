@@ -132,7 +132,7 @@ rustix = { workspace = true, features = ["process"] }
 nix = { workspace = true, features = ["mount", "sched", "resource", "term"] }
 landlock.workspace = true
 seccompiler.workspace = true
-rustix = { workspace = true, features = ["fs"] }
+rustix = { workspace = true, features = ["fs", "thread"] }
 
 [dev-dependencies]
 matrix-sdk-crypto.workspace = true

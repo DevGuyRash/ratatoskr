@@ -4168,7 +4168,7 @@
             "$ref": "#/components/schemas/EnforcementClass"
           },
           "s2_guidance": {
-            "description": "Platform guidance for a user installation that cannot provide S2 custody.",
+            "description": "Why this installation gives no S2 custody, or what its custodian class does not cover.",
             "type": [
               "string",
               "null"

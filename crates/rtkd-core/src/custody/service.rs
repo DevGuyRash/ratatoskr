@@ -264,7 +264,7 @@ async fn serve_call(
     // A client whose processes this custodian could see would see its processes as well (§17.5).
     #[cfg(target_os = "linux")]
     let evidence =
-        evidence && (!installation.in_container() || crate::service::container::hidden(&stream));
+        evidence && (!installation.in_container() || crate::service::container::hidden(&stream.peer_credentials()));
     let mut established = evidence;
     if established {
         let installation = installation.clone();
@@ -555,11 +555,22 @@ impl ServicePeer {
 
     /// The classes this installation provides now, with the reason when SC-2 is not among them.
     /// `veiled_unavailable` is the custodian's most recent report.
-    pub async fn classes(&self, veiled_unavailable: bool) -> Result<rtk_api::dto::ClassReport> {
+    /// `beside`: for an agent of these containers that has none of its own ([`Self::in_containers`]).
+    pub(crate) async fn classes(
+        &self,
+        veiled_unavailable: bool,
+        beside: bool,
+    ) -> Result<rtk_api::dto::ClassReport> {
         use crate::platform::{
             ClassContext, Custody, HostProbe, InstallType, Platform, class_report, classify,
         };
-        let separation = self.separation().await;
+        let separation = if beside {
+            Err(Error::absent(
+                "this agent does not run in a container of its own that the service had started, so nothing shows that it shares no volume with the custodian (`rtk adapter status`)",
+            ))
+        } else {
+            self.separation().await
+        };
         let mut host = HostProbe::unsupported(Platform::current());
         host.container_detected = self.container;
         let mut report = class_report(
@@ -576,6 +587,12 @@ impl ServicePeer {
             ),
             veiled_unavailable,
         )?;
+        if self.container && separation.is_ok() {
+            // Said while the class is in force, because it is the one part of it nobody here can see.
+            report.s2_guidance = Some(
+                "SC-2 is in force between this service, the agents it starts in containers of their own, and the custodian. It does not see other containers: give the volume `custody` to none. `podman ps --all --filter volume=ratatoskr_custody` (or `docker`) lists every container that has it; only `custodian` and the ended `volumes` may be there.".into(),
+            );
+        }
         if let Err(error) = separation {
             report.s2_guidance = Some(format!(
                 "SC-2 is not in force, so do not count your keys as separated from the agents of your account: {error}"
@@ -592,6 +609,12 @@ impl ServicePeer {
             }
         }
         Ok(report)
+    }
+
+    /// Whether the services have containers of their own. An agent that the service did not have started
+    /// in one too shares a volume with the custodian, or may: it gets SC-3 (§17.5, the container row).
+    pub(crate) fn in_containers(&self) -> bool {
+        self.container
     }
 
     /// The evidence for SC-2 as it stands now, or why there is none (`capability-absent`).

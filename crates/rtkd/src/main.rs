@@ -808,7 +808,12 @@ enum Command {
         target_os = "freebsd",
         windows
     ))]
-    AgentStarter,
+    AgentStarter {
+        /// The agent whose own container this is the first process of, as you call it
+        /// (packaging/container/compose.yaml). The installation's own agent needs no name.
+        #[arg(long, value_name = "NAME")]
+        agent: Option<String>,
+    },
     /// Start the machines without a network that tools and agents are confined in, as the installed
     /// service that does only this (§17.5).
     #[cfg(any(target_os = "macos", target_os = "freebsd", windows))]
@@ -1293,7 +1298,7 @@ fn execute(cli: Cli) -> Result<()> {
             target_os = "freebsd",
             windows
         ))]
-        Command::AgentStarter => (Program::Starter, None),
+        Command::AgentStarter { .. } => (Program::Starter, None),
         #[cfg(any(target_os = "macos", target_os = "freebsd", windows))]
         Command::SandboxLauncher => (Program::Keeper, None),
         #[cfg(feature = "remote-custodian")]
@@ -1312,7 +1317,9 @@ fn execute(cli: Cli) -> Result<()> {
             target_os = "freebsd",
             windows
         ))]
-        Command::AgentStarter => runtime()?.block_on(rtkd_core::agent::starter::run()),
+        Command::AgentStarter { agent } => {
+            runtime()?.block_on(rtkd_core::agent::starter::run(agent))
+        }
         #[cfg(any(target_os = "macos", target_os = "freebsd", windows))]
         Command::SandboxLauncher => launcher(),
         #[cfg(target_os = "linux")]
@@ -3288,13 +3295,13 @@ async fn run(
             windows
         ))]
         let host = match &installed {
-            Some((service @ Service::Endpoint, custodian)) => {
-                let operator = custodian.installation().operator_uid();
-                rtkd_core::agent::Host::Session(
-                    rtkd_core::agent::starter::Starter::bind(&service.starter_socket(), operator)
-                        .await?,
+            Some((service @ Service::Endpoint, custodian)) => rtkd_core::agent::Host::session(
+                rtkd_core::agent::starter::Starter::of(
+                    custodian.installation(),
+                    &service.starter_socket(),
                 )
-            }
+                .await?,
+            ),
             _ => rtkd_core::agent::Host::Here,
         };
         #[cfg(not(any(

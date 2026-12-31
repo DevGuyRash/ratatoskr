@@ -145,7 +145,8 @@ impl Live {
         if self.confined {
             asked.classes.enforcement = rtk_types::EnforcementClass::X2;
             asked.classes.custodian = rtk_types::CustodianClass::Sc2;
-        } else if crate::custody::Confined::of(&asked.classes).is_some() {
+        } else if crate::custody::Confined::of(&asked.classes).is_some() || context.in_containers()
+        {
             asked.classes.enforcement = rtk_types::EnforcementClass::X0;
             asked.classes.custodian = rtk_types::CustodianClass::Sc3;
         }

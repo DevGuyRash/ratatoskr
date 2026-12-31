@@ -1,6 +1,8 @@
 //! What separate containers earn, proved with the shipped image and the shipped programs (PRD §17.5
 //! "Containers", §25 F2): the custodian is apart from the endpoint while it has its own account,
-//! processes and volume, and SC-2 ends when the endpoint's container can see its processes or keys.
+//! processes and volume, and SC-2 ends when the endpoint's container can see its processes or keys. An
+//! agent that a message wakes in a container of its own is confined (X2), and nothing is started in one
+//! that has a network or the volume with the keys.
 //!
 //! It builds an image and starts containers, so it runs only when it is asked to:
 //! `RTK_CONTAINER_RUNTIME=podman cargo test -p rtk-e2e --test containers -- --ignored`, and again
@@ -15,7 +17,7 @@ mod release_records;
 #[path = "support/installed_service.rs"]
 mod installed_service;
 
-use installed_service::{Operator, eventually, must};
+use installed_service::{Operator, eventually, must, refused, result};
 use rtk_env::Clock;
 use rtk_labels::platform::LINUX_CONTAINER;
 use rtk_sdk::installation::BuildConformance;
@@ -33,6 +35,8 @@ struct Deployment {
     image: String,
     /// Compose files beside the shipped one.
     more: Vec<PathBuf>,
+    /// The image of the agent's container, once it has one.
+    agents: Option<String>,
 }
 impl Deployment {
     fn compose(&self) -> Command {
@@ -46,6 +50,10 @@ impl Deployment {
         for file in &self.more {
             command.arg("--file").arg(file);
         }
+        if let Some(image) = &self.agents {
+            command.env("RATATOSKR_AGENT_IMAGE", image);
+            command.args(["--profile", "agent"]);
+        }
         command
     }
     fn up(&self) {
@@ -58,9 +66,11 @@ impl Deployment {
 impl Drop for Deployment {
     fn drop(&mut self) {
         let _ = self.compose().args(["down", "--volumes"]).status();
-        let _ = Command::new(&self.runtime)
-            .args(["image", "rm", &self.image])
-            .status();
+        for image in self.agents.iter().chain([&self.image]) {
+            let _ = Command::new(&self.runtime)
+                .args(["image", "rm", image])
+                .status();
+        }
     }
 }
 impl Operator for Deployment {
@@ -98,6 +108,231 @@ fn separated(deployment: &Deployment) {
             .contains("secret.s2.bound"),
         "{classes}"
     );
+}
+
+/// An agent of the service that this test speaks for, in the endpoint's container: its principal and
+/// its credential.
+struct Minted(String);
+impl Minted {
+    fn new(deployment: &Deployment) -> Self {
+        let minted = Self(must(
+            deployment
+                .compose()
+                .args(["exec", "-T", "--user", "operator", "endpoint"])
+                .args(["/opt/ratatoskr/rtkd", "token", "--service", "endpoint"]),
+        ));
+        eventually("the agent is attached", || {
+            let up = minted.ask(deployment, &["up"]);
+            (up["reply"]["status"] == "completed")
+                .then_some(())
+                .ok_or_else(|| up.to_string())
+        });
+        minted
+    }
+    fn principal(&self) -> &str {
+        self.0.lines().next().unwrap()
+    }
+    fn ask(&self, deployment: &Deployment, words: &[&str]) -> Value {
+        let service = must(
+            deployment
+                .compose()
+                .args(["exec", "-T", "endpoint", "id", "-u"]),
+        );
+        let output = deployment
+            .compose()
+            .args(["exec", "-T", "--user", "operator"])
+            .args(["--env", "RTK_API_SOCKET=/run/rtk-endpoint/rtkd.sock"])
+            .args(["--env", &format!("RTK_SERVER_UID={}", service.trim())])
+            .args([
+                "--env",
+                &format!("RTK_API_TOKEN={}", self.0.lines().nth(1).unwrap()),
+            ])
+            .args(["endpoint", "rtk", "--json"])
+            .args(words)
+            .output()
+            .unwrap();
+        serde_json::from_slice(&output.stdout)
+            .unwrap_or_else(|_| json!({"said": String::from_utf8_lossy(&output.stderr)}))
+    }
+    fn wake(&self, deployment: &Deployment, space: &Value, woken: &Self, text: &str) {
+        let mut key = [0; 16];
+        rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut key);
+        let message = json!({
+            "space": space, "thread": null, "text": text,
+            "idempotency_key": rtk_types::RequestId::from_bytes(key),
+            "reply_to": null, "quote": null, "wake": "normal",
+            "wake_targets": [woken.principal()], "retention": null, "burn": null,
+            "derivative_policy": null,
+        });
+        result(self.ask(deployment, &["send", "--args", &message.to_string()]));
+    }
+}
+
+/// What the agent of this proof does. It leaves a process behind, which must not outlive its run.
+const AGENT: &str = r#"#!/bin/bash
+cat > briefing
+id -u > account
+cp /proc/net/route routes
+(exec 3<>/dev/tcp/192.0.2.1/9) 2> /dev/null; echo $? > network
+(exec 3< /var/lib/rtk-agents/lock) 2> /dev/null; echo $? > records
+rtk --json daemon status > status
+rtk --json config set --args '{"toml": ""}' > config
+sleep 600 &
+echo $! > left
+echo ran >> runs
+"#;
+
+fn agent_in_a_container_of_its_own(deployment: &mut Deployment, work: &Path) {
+    // The operator's own image: the shipped one, the agent's program, and what a wake starts.
+    let context = work.join("agents");
+    fs::create_dir(&context).unwrap();
+    fs::write(context.join("agent.sh"), AGENT).unwrap();
+    let (alice, bob) = (Minted::new(deployment), Minted::new(deployment));
+    fs::write(
+        context.join("agents.toml"),
+        format!(
+            "[agents.\"{}\"]\ncommand = [\"/usr/local/bin/agent.sh\"]\nworkspace = \"/workspace\"\n",
+            bob.principal()
+        ),
+    )
+    .unwrap();
+    fs::write(
+        context.join("Containerfile"),
+        format!(
+            "FROM {}\nCOPY agents.toml /etc/ratatoskr/agents.toml\nCOPY --chmod=0755 agent.sh /usr/local/bin/agent.sh\n",
+            deployment.image
+        ),
+    )
+    .unwrap();
+    let image = format!("{}-agents", deployment.image);
+    must(
+        Command::new(&deployment.runtime)
+            .args(["build", "--tag", &image, "--file"])
+            .arg(context.join("Containerfile"))
+            .arg(&context),
+    );
+
+    // An agent that runs beside the services shares a volume with the custodian: no S2 for it, while
+    // the service itself keeps its class.
+    let beside = result(bob.ask(deployment, &["daemon", "status"]))["classes"].clone();
+    assert_eq!(beside["custodian"], "SC-3", "{beside}");
+    assert!(
+        beside["s2_guidance"]
+            .as_str()
+            .unwrap()
+            .contains("a container of its own"),
+        "{beside}"
+    );
+    separated(deployment);
+
+    let configuration = result(deployment.endpoint(&["config", "get"]));
+    let configured = json!({
+        "toml": format!(
+            "{}\n[consent]\ninitial_direct_introductions = true\n\n[agents.\"{}\"]\nwake_tier = \"D\"\nwake = \"normal\"\n",
+            configuration["toml"].as_str().unwrap(),
+            bob.principal()
+        ),
+    });
+    result(deployment.endpoint(&["config", "set", "--args", &configured.to_string()]));
+    let named = work.join("agent.yaml");
+    fs::write(
+        &named,
+        format!(
+            "services:\n  agent:\n    command: [agent-starter, --agent, \"{}\"]\n",
+            bob.principal()
+        ),
+    )
+    .unwrap();
+    // First with a network, and then with the keys: nothing is started, and the wake waits.
+    let shown = |deployment: &Deployment| {
+        let status = result(deployment.endpoint(&["adapter", "status"]));
+        status["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|view| view["principal"] == bob.principal())
+            .unwrap()
+            .clone()
+    };
+    deployment.agents = Some(image);
+    let mut space = Value::Null;
+    for (name, change, reason) in [
+        (
+            "network.yaml",
+            "services:\n  agent:\n    network_mode: bridge\n",
+            "has a network",
+        ),
+        (
+            "agent-keys.yaml",
+            "services:\n  agent:\n    volumes:\n      - custody:/mnt/keys:ro\n",
+            "has a volume with keys",
+        ),
+    ] {
+        let file = work.join(name);
+        fs::write(&file, change).unwrap();
+        deployment.down(&[]);
+        deployment.more = vec![named.clone(), file];
+        deployment.up();
+        separated(deployment);
+        if space.is_null() {
+            space = eventually("the two agents can talk", || {
+                let opened = alice.ask(deployment, &["dm", bob.principal()]);
+                (opened["reply"]["status"] == "completed")
+                    .then(|| opened["reply"]["result"]["space"].clone())
+                    .ok_or_else(|| opened.to_string())
+            });
+            alice.wake(deployment, &space, &bob, "please deploy");
+        }
+        eventually("the container is refused", || {
+            let view = shown(deployment);
+            view["activation"]["last"]["detail"]
+                .as_str()
+                .is_some_and(|detail| detail.contains(reason))
+                .then_some(())
+                .ok_or_else(|| view.to_string())
+        });
+    }
+
+    // As shipped the same wake starts it, confined.
+    deployment.down(&[]);
+    deployment.more = vec![named];
+    deployment.up();
+    let view = eventually("the wake that waited starts the agent", || {
+        let view = shown(deployment);
+        (view["activation"]["last"]["detail"] == "completed")
+            .then(|| view.clone())
+            .ok_or_else(|| view.to_string())
+    });
+    assert_eq!(view["enforcement"], "X2", "{view}");
+    assert_eq!(view["custodian"], "SC-2", "{view}");
+    let read = |name: &str| {
+        must(
+            deployment
+                .compose()
+                .args(["exec", "-T", "--user", "operator", "agent", "cat"])
+                .arg(format!("/workspace/{name}")),
+        )
+    };
+    assert_eq!(read("runs").lines().count(), 1);
+    assert_eq!(read("account").trim(), "1000");
+    assert!(read("briefing").contains("  | please deploy\n"));
+    assert_ne!(read("network").trim(), "0");
+    assert_ne!(read("records").trim(), "0");
+    assert_eq!(read("routes").lines().count(), 1, "only the heading");
+    let classes = result(serde_json::from_str(&read("status")).unwrap())["classes"].clone();
+    assert_eq!(classes["custodian"], "SC-2", "{classes}");
+    refused(
+        &serde_json::from_str(&read("config")).unwrap(),
+        "policy-denied",
+    );
+    let left = read("left");
+    let gone = deployment
+        .compose()
+        .args(["exec", "-T", "agent", "ls"])
+        .arg(format!("/proc/{}/stat", left.trim()))
+        .status()
+        .unwrap();
+    assert!(!gone.success(), "a process of the agent outlived its run");
 }
 
 #[test]
@@ -147,6 +382,7 @@ fn a_custodian_in_a_container_of_its_own_earns_sc2_until_the_endpoint_can_see_in
         project: unique,
         runtime: runtime.clone(),
         more: Vec::new(),
+        agents: None,
     };
     let containerfile =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packaging/container/Containerfile");
@@ -210,6 +446,24 @@ fn a_custodian_in_a_container_of_its_own_earns_sc2_until_the_endpoint_can_see_in
     deployment.more.clear();
     deployment.up();
     separated(&deployment);
+    // Nobody inside sees who else has the keys, so the proof asks the runtime.
+    let holders = must(Command::new(&runtime).args([
+        "ps",
+        "--all",
+        "--filter",
+        &format!("volume={}_custody", deployment.project),
+        "--format",
+        "{{.Names}}",
+    ]));
+    let holders: Vec<_> = holders.split_whitespace().collect();
+    assert!(
+        !holders.is_empty()
+            && holders
+                .iter()
+                .all(|name| name.contains("custodian") || name.contains("volumes")),
+        "{holders:?}"
+    );
+    agent_in_a_container_of_its_own(&mut deployment, work.path());
 
     fs::write(
         target.join(format!("containers-proof-{runtime}.json")),
@@ -217,6 +471,9 @@ fn a_custodian_in_a_container_of_its_own_earns_sc2_until_the_endpoint_can_see_in
             "construction": LINUX_CONTAINER,
             "build": data_encoding::HEXLOWER.encode(&digest),
             "passed": true,
+            "arrangement": "packaging/container/compose.yaml",
+            "containers_with_the_keys": holders,
+            "agent_in_its_own_container": "X2",
             "runtime": must(Command::new(&runtime).arg("--version")).trim(),
         }))
         .unwrap(),
