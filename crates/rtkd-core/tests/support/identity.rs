@@ -3,6 +3,8 @@
 //! confirmations, `enroll` steps and the outcomes they report.
 #[path = "passkey.rs"]
 mod passkey;
+#[path = "passkey_enrollment.rs"]
+mod passkey_enrollment;
 #[allow(
     unused_imports,
     reason = "not every test that shares these steps uses a passkey"

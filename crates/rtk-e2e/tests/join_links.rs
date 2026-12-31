@@ -9,6 +9,8 @@
 mod common;
 #[path = "../../rtkd-core/tests/support/passkey.rs"]
 mod passkey;
+#[path = "../../rtkd-core/tests/support/passkey_enrollment.rs"]
+mod passkey_enrollment;
 #[path = "support/provisioned.rs"]
 mod provisioned;
 mod support;

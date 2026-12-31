@@ -109,34 +109,4 @@ impl Passkey {
         let challenge = rtk_crypto::sha256(&rtk_crypto::signed_bytes(class, value).unwrap());
         self.assert(ORIGIN, &challenge, PRESENT | VERIFIED)
     }
-
-    /// The human's assertion over the first-device enrollment `proposal` shows, made at
-    /// `origin` with authenticator-data `flags`.
-    pub fn authenticate(
-        &self,
-        proposal: &rtk_proto::Proposal,
-        origin: &str,
-        flags: u8,
-    ) -> rtk_identity::EnrollmentAuthentication {
-        let rtk_sdk::TypedDecision::FirstDeviceEnrollment(decision) =
-            rtk_codec::from_slice(&proposal.decision).unwrap()
-        else {
-            panic!("not a first-device enrollment");
-        };
-        let challenge = rtk_identity::FirstDeviceAuthentication {
-            ticket: decision.ticket,
-            principal: proposal.principal,
-            device: decision.device,
-            device_key: decision.device_key,
-            controllers: decision.controllers.clone(),
-            recovery_key: decision.recovery_key,
-            proposal: proposal.id,
-        }
-        .challenge()
-        .unwrap();
-        rtk_identity::EnrollmentAuthentication {
-            assertion: self.assert(origin, &challenge, flags),
-            key: self.material(),
-        }
-    }
 }
