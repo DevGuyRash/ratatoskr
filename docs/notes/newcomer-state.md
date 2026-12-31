@@ -325,3 +325,9 @@ With history set to none, a newcomer cannot read a previous register value. It c
 ## Consent refusals (§12.9)
 
 A request refused on consent before a claim tells the sender `declined-by-recipient-policy` at either boundary, the executor keeps `declined-by-executor` and its local rule, and only a rule marked `reveal` sends its reference sealed to the requester, while an actual claim returned to the pool keeps `declined-by-executor` without a reason (§6.5), missing rights keep `policy-denied` and wake decisions follow §11.2.
+
+### Authenticating an unread control (§6.3, §7.7)
+
+The MLS authenticated data is the signed header. After encryption the sending device signs its digest and SHA-256 of the exact MLS frame under `ratatoskr.control-frame/1`. The final 64 bytes of a non-membership control's wire payload carry that signature. The sequencer checks it before acceptance. A recipient can distinguish a damaged frame from one the sender supplied but nobody can open. A control encrypted anew after an epoch refusal gets a new signature. The header, sender chain and franking opening stay the same. Commits retain their own MLS authentication. This composition is unreviewed.
+
+Members include the digest of the burns applied through an authority journal position in the signed comparison checkpoint. They fold only burn notices, with their positions, in journal order. Each retained prefix permits comparison with a slower reader. A missing prefix waits for synchronization. The comparison uses neither local deletion times nor a server's private journal hashes.

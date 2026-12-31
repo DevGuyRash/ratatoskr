@@ -2451,7 +2451,7 @@ fn may_be_sequenced(ctx: &Ctx<'_>, entry: &OutboxEntry) -> Result<bool> {
     // the log ahead of the commit that this device applied.
     Ok(match (&entry.state, &entry.kind) {
         (EntryState::Prepared { header, mls, .. }, EntryKind::Message) => {
-            crate::transparent::epoch(&record, &header.statement.kind, mls)?
+            crate::transparent::epoch(&record, header, mls)?
                 >= epoch_of(ctx, entry.space)?
         }
         _ => true,
@@ -2826,7 +2826,7 @@ pub(crate) fn for_release(
     };
     if matches!(entry.kind, EntryKind::Message) {
         let record = space::load(ctx.tx, entry.space)?;
-        crate::transparent::epoch(&record, &header.statement.kind, &mls)?;
+        crate::transparent::epoch(&record, &header, &mls)?;
     }
     let file_instruction = if let Some((opening, uses)) = declaration {
         let Some(key) = crate::attachment::sealing_key(ctx, entry.space)? else {
@@ -2865,7 +2865,7 @@ fn refresh_stale(ctx: &mut Ctx<'_>, entry: &mut OutboxEntry) -> Result<()> {
         Ok(Group::from_space(entry.space).info(p, v)?.epoch)
     })?;
     let record = space::load(ctx.tx, entry.space)?;
-    if crate::transparent::epoch(&record, &header.statement.kind, mls)? == epoch {
+    if crate::transparent::epoch(&record, header, mls)? == epoch {
         return Ok(());
     }
     let plaintext = pending_body(ctx.tx, entry)?;

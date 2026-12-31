@@ -2019,7 +2019,7 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
                     .is_ok_and(|digest| digest == statement.header_digest)
                 && facts::sequencer_generation(ctx.tx, statement.space)?
                     .is_none_or(|high| statement.generation >= high);
-            let received = as_described && !mls.is_empty();
+            let mut received = as_described && !mls.is_empty();
             // A commit is signed with the key its sender's leaf holds before it, also when the
             // commit installs a rotated key there (§4.5).
             let before = (header.statement.op_class == OpClass::Membership)
@@ -2120,6 +2120,13 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
                         Some(sender) => sender_signed(ctx, &header, sender, device, before)?,
                         None => false,
                     };
+                if signed && received && header.binds_ciphertext() {
+                    received = crate::device_rotation::leaf_key(ctx, message.space, device)?
+                        .is_some_and(|key| header.verify_frame(&key, &mls).is_ok());
+                    if !received {
+                        rtk_env::log::note!(Refused, rtk_env::log::Step::Control, "control ciphertext lacks the device signature", message);
+                    }
+                }
                 let at = (message.space, message.seq, statement.delivered_at);
                 crate::missed::note(ctx, at, &header, (signed, received))?;
                 crate::secret_word::unread(ctx, &header.statement)?;
@@ -2947,6 +2954,11 @@ fn foreign_delivery(
             ))));
         }
         crate::succession::require_ready(ctx, space_id)?;
+        let frame = if header.binds_ciphertext() {
+            let key = crate::device_rotation::leaf_key(ctx, space_id, header.statement.sender_device)?
+                .ok_or(Outcome::NotAdmitted)?;
+            header.verify_frame(&key, &mls)?
+        } else { &mls };
         if !labeled_commit
             && let Some(opening) = ctx.opening.take()
             && let Some(app) = opening.apply(tx, &deliver)?
@@ -2967,7 +2979,7 @@ fn foreign_delivery(
         };
         crate::endpoint::with_space_mls(ctx, space_id, |p, v| {
             let group = Group::from_space(space_id);
-            match group.process(p, &mls, &header, v)? {
+            match group.process(p, frame, &header, v)? {
                 rtk_mls::Processed::Application(app) => {
                     is_commit = Some(false);
                     if labeled_commit {

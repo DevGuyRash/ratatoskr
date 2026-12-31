@@ -3895,7 +3895,15 @@ where
             })
             .await;
         }
-        let envelope = crate::session::envelope_of(&message.header, &message.mls)?;
+        let envelope = if message.header.binds_ciphertext() {
+            let (key, header, frame) = (caller.key, message.header.clone(), message.mls.clone());
+            run_compute(&self.shared, move || {
+                let content = header.verify_frame(&key, &frame)?;
+                crate::session::envelope_of(&header, content)
+            }).await?
+        } else {
+            crate::session::envelope_of(&message.header, &message.mls)?
+        };
         if envelope.content_type == ContentType::Commit {
             return Err(BrokerError::refused(Outcome::HeaderMismatch));
         }

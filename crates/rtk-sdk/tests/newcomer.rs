@@ -9478,7 +9478,18 @@ async fn what_others_sent_before_a_grant_holds_nobody() {
             harmless(t, &t.bob).await;
         }
         grants_alice_andon(t).await;
-        deliver_altered(t, agent, &[garbage], damage).await;
+        // The sender itself supplied an invalid MLS packet. A host changing
+        // it without this key cannot produce the same evidence.
+        let from = t.info_cursor(agent).await;
+        for mut item in t.broker.log(t.space).await {
+            if item.annotation.statement.seq <= from { continue; }
+            if item.annotation.statement.seq == garbage {
+                item.mls.truncate(item.header.frame_content(&item.mls).unwrap().len());
+                damage(&mut item.mls);
+                item.header.bind_frame(&device_key(dave), &mut item.mls).unwrap();
+            }
+            agent.endpoint.process_delivery(item).await.unwrap();
+        }
         let policy = agent.endpoint.managed_policy(t.space).await.unwrap();
         assert_eq!(policy.grants.len(), 1);
         assert!(!t.held(agent).await);
