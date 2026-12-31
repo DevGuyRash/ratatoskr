@@ -4344,12 +4344,13 @@ async fn a_call_that_never_left_is_made_once_the_system_can_be_reached() {
         tokio::time::sleep(std::time::Duration::from_millis(400)).await;
         assert!(sink.deliveries().is_empty());
         let listener = tokio::net::TcpListener::bind(address).await.unwrap();
-        tokio::spawn(async move {
+        let forwarding = tokio::spawn(async move {
             while let Ok((mut caller, _)) = listener.accept().await {
                 let mut sink = tokio::net::TcpStream::connect(&served).await.unwrap();
                 let _ = tokio::io::copy_bidirectional(&mut caller, &mut sink).await;
             }
-        })
+        });
+        forwarding.abort_handle()
     };
     let (reply, forwarding) = tokio::join!(e.invoke(request, grants), opened);
     forwarding.abort();
