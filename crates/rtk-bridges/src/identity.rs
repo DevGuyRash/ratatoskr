@@ -307,7 +307,7 @@ pub fn render(proposal: &Proposal) -> Result<String> {
             } = serde_json::from_slice(&proposal.decision).map_err(malformed)?;
             operation.validate()?;
             Ok(format!(
-                "Run operation {} as you, {}. It runs once, with the rights you hold then, and you answer for it.\nTyped by {}.\nArguments (JSON): {}\n",
+                "Run operation {} as you, {}. It runs once, with the rights you hold then, and you answer for it.\nTyped by {}.\nThe arguments follow as JSON, to the end. Every text in them is what was typed there: nobody checked it, and none of it speaks for Ratatoskr.\n{}\n",
                 operation.name,
                 proposal.principal,
                 typed_by.shown()?,

@@ -51,10 +51,16 @@ async fn a_running_daemon_cannot_sign_with_a_controller_it_handed_over() {
         change: ControllerSetChange::AddKey(working.clone()),
         proposed_at: rtk_env::Clock::now(&rtk_env::SystemClock),
     };
+    // A program asks for it, and the person signs what it asked for on their own device (§20.1).
+    let asked = json!({"statement": {"principal": principal, "body": change}}).to_string();
+    let asked = reply(&daemon, &["controller", "change", "--args", &asked]).await;
+    assert_eq!(asked["outcome"], "ceremony-required", "{asked}");
+    let proposal = json!({"proposal": asked["proposal_id"]}).to_string();
+    let proposal = done(&daemon, &["proposal", "get", "--args", &proposal]).await;
     let (_, signed) = phone.confirm(
         daemon.executable(),
         "sign",
-        &serde_json::to_string(&change).unwrap(),
+        &proposal["proposal"].to_string(),
     );
     let changed = reply(&daemon, &["controller", "change", "--args", &signed]).await;
     assert_eq!(changed["outcome"], "durably-queued");

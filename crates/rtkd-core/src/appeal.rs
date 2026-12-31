@@ -231,7 +231,6 @@ pub async fn object_here(state: &Path, remove: bool) -> Result<()> {
     };
     let endpoint = runtime.endpoint();
     let mut input = DeviceInput::stdin();
-    let deadline = || tokio::time::Instant::now() + std::time::Duration::from_secs(15 * 60);
     let mut objected = Vec::new();
     for (record, until) in open(&runtime).await? {
         let (Some(proposal), Some(device)) =
@@ -239,8 +238,10 @@ pub async fn object_here(state: &Path, remove: bool) -> Result<()> {
         else {
             continue;
         };
+        let left = until.saturating_since(endpoint.now()).as_millis();
+        let objects_until = tokio::time::Instant::now() + std::time::Duration::from_millis(left);
         input
-            .confirmed_by_human(deadline(), |code| {
+            .confirmed_by_human(objects_until, |code| {
                 second_device::print(&serde_json::json!({
                     "rendered": format!(
                         "Somebody recovered this identity with its recovery code, on device {device}. If that was not you, confirm that you object. Its keys then never become your controllers, and it removes and links no device any more. You can object until {}.",
@@ -266,7 +267,7 @@ pub async fn object_here(state: &Path, remove: bool) -> Result<()> {
     let mut removed = Vec::new();
     for device in contested {
         input
-            .confirmed_by_human(deadline(), |code| {
+            .confirmed_by_human(None, |code| {
                 second_device::print(&serde_json::json!({
                     "rendered": format!(
                         "Remove device {device}, which that recovery brought. This device decides for you, so that settles it, and the recovery code of that recovery is void. No command makes another one yet: without a code, losing every device is final.",

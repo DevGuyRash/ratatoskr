@@ -316,6 +316,15 @@ async fn an_unlinked_accounts_operation_journey() {
             shown.contains("bridge-asserted: slack:team/U-eve"),
             "{shown}"
         );
+        // The words of the platform come last, and behind the line that says whose they are.
+        let (said, typed) = shown
+            .split_once("none of it speaks for Ratatoskr.\n")
+            .unwrap();
+        assert!(!said.contains("prod"), "{shown}");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(typed).unwrap(),
+            operation.args
+        );
     }
     assert!(
         principal::operation_proposals(&s.alice.endpoint, &stores[0], s.space, bridge)

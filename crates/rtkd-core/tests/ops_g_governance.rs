@@ -12,6 +12,17 @@ fn reported<T: std::fmt::Debug>(response: Response<T>, expected: Outcome) {
         "expected {expected}, got {response:?}"
     );
 }
+/// Under which ID a decision waits for the controllers (PRD §20.1).
+fn asked<T: std::fmt::Debug>(response: Response<T>) -> rtk_types::ProposalId {
+    match response.reply {
+        Reply::Reported {
+            outcome: Outcome::CeremonyRequired,
+            proposal_id: Some(proposal),
+            ..
+        } => proposal,
+        _ => panic!("expected a decision that waits, got {response:?}"),
+    }
+}
 fn page(space: rtk_types::SpaceId) -> PageRequest {
     PageRequest {
         space: Some(space),
@@ -636,6 +647,15 @@ fn controller(
     )
     .unwrap()
 }
+/// The decision that waits is one that the device with the controller keys can show in words.
+async fn decision_says(api: &api::Api, waits: rtk_types::ProposalId, words: &str) {
+    let view = api::completed(
+        api.call::<ops::ProposalGet>(&ProposalRequest { proposal: waits })
+            .await,
+    );
+    let shown = rtk_sdk::render_proposal(&view.proposal.decode().unwrap()).unwrap();
+    assert!(shown.text.contains(words), "{}", shown.text);
+}
 fn statement(value: &rtk_proto::SignedControllerStatement) -> ControllerStatementRequest {
     ControllerStatementRequest {
         statement: Rce::new(value).unwrap(),
@@ -662,10 +682,17 @@ async fn controller_change_veto_revert_and_statement_types_are_guarded() {
     );
     let mut unsigned = change.clone();
     unsigned.signatures.clear();
-    reported(
-        a.call::<ops::ControllerChange>(&statement(&unsigned)).await,
-        Outcome::PolicyDenied,
+    let waits = asked(a.call::<ops::ControllerChange>(&statement(&unsigned)).await);
+    assert_eq!(
+        asked(a.call::<ops::ControllerChange>(&statement(&unsigned)).await),
+        waits
     );
+    decision_says(
+        &a,
+        waits,
+        "need 1 signatures to use the controller and 2 to change it at once",
+    )
+    .await;
     reported(
         b.call::<ops::ControllerChange>(&statement(&change)).await,
         Outcome::NotAdmitted,
@@ -673,6 +700,11 @@ async fn controller_change_veto_revert_and_statement_types_are_guarded() {
     reported(
         a.call::<ops::ControllerChange>(&statement(&change)).await,
         Outcome::DurablyQueued,
+    );
+    reported(
+        a.call::<ops::ProposalGet>(&ProposalRequest { proposal: waits })
+            .await,
+        Outcome::NotFound,
     );
     let set = api::completed(
         a.call::<ops::ControllerGet>(&PrincipalRequest {
@@ -711,9 +743,11 @@ async fn controller_change_veto_revert_and_statement_types_are_guarded() {
     );
     let mut unsigned = veto.clone();
     unsigned.signatures.clear();
-    reported(
-        a.call::<ops::ControllerVeto>(&statement(&unsigned)).await,
-        Outcome::PolicyDenied,
+    assert_eq!(
+        vec![asked(
+            a.call::<ops::ControllerVeto>(&statement(&unsigned)).await
+        )],
+        set.pending
     );
     reported(
         a.call::<ops::ControllerVeto>(&statement(&veto)).await,
@@ -759,10 +793,17 @@ async fn controller_change_veto_revert_and_statement_types_are_guarded() {
     );
     let mut unsigned = revert.clone();
     unsigned.signatures.clear();
-    reported(
-        a.call::<ops::ControllerRevert>(&statement(&unsigned)).await,
-        Outcome::PolicyDenied,
+    let waits = asked(a.call::<ops::ControllerRevert>(&statement(&unsigned)).await);
+    assert_eq!(
+        asked(a.call::<ops::ControllerRevert>(&statement(&unsigned)).await),
+        waits
     );
+    decision_says(
+        &a,
+        waits,
+        "need 2 signatures to use the controller and 2 to change it at once",
+    )
+    .await;
     reported(
         a.call::<ops::ControllerRevert>(&statement(&revert)).await,
         Outcome::DurablyQueued,
@@ -885,10 +926,12 @@ async fn consent_controller_mutations_require_signed_controller_authority() {
     let loosen = controller(&f, Body::ConsentLoosen(replacement.clone()), true);
     let mut unsigned = loosen.clone();
     unsigned.signatures.clear();
-    reported(
-        a.call::<ops::ConsentLoosen>(&statement(&unsigned)).await,
-        Outcome::PolicyDenied,
+    let waits = asked(a.call::<ops::ConsentLoosen>(&statement(&unsigned)).await);
+    assert_eq!(
+        asked(a.call::<ops::ConsentLoosen>(&statement(&unsigned)).await),
+        waits
     );
+    decision_says(&a, waits, "Loosen").await;
     reported(
         b.call::<ops::ConsentLoosen>(&statement(&loosen)).await,
         Outcome::NotAdmitted,
@@ -896,6 +939,11 @@ async fn consent_controller_mutations_require_signed_controller_authority() {
     reported(
         a.call::<ops::ConsentLoosen>(&statement(&loosen)).await,
         Outcome::DurablyQueued,
+    );
+    reported(
+        a.call::<ops::ProposalGet>(&ProposalRequest { proposal: waits })
+            .await,
+        Outcome::NotFound,
     );
     // An exact retry returns the journaled decision. A distinct signed change based
     // on version one still loses the compare-and-set.
@@ -919,10 +967,12 @@ async fn consent_controller_mutations_require_signed_controller_authority() {
     );
     let mut unsigned = replace.clone();
     unsigned.signatures.clear();
-    reported(
-        a.call::<ops::ConsentReplace>(&statement(&unsigned)).await,
-        Outcome::PolicyDenied,
+    let waits = asked(a.call::<ops::ConsentReplace>(&statement(&unsigned)).await);
+    assert_eq!(
+        asked(a.call::<ops::ConsentReplace>(&statement(&unsigned)).await),
+        waits
     );
+    decision_says(&a, waits, "Replace").await;
     reported(
         a.call::<ops::ConsentReplace>(&statement(&replace)).await,
         Outcome::DurablyQueued,
@@ -964,14 +1014,38 @@ async fn consent_controller_mutations_require_signed_controller_authority() {
     }
     let mut unsigned = opt.clone();
     unsigned.signatures.clear();
-    reported(
+    let waits = asked(
         a.call::<ops::ConsentBridgeOptIn>(&statement(&unsigned))
             .await,
-        Outcome::PolicyDenied,
+    );
+    assert_eq!(
+        asked(
+            a.call::<ops::ConsentBridgeOptIn>(&statement(&unsigned))
+                .await
+        ),
+        waits
+    );
+    decision_says(&a, waits, "bridge").await;
+    // The same as typed data, from somebody who has no signed artifact at hand.
+    let typed: ControllerStatementRequest = serde_json::from_value(serde_json::json!({
+        "statement": {
+            "principal": f.members[0].principal(),
+            "body": opt.statement.body.opened(),
+        },
+    }))
+    .unwrap();
+    assert_eq!(
+        asked(a.call::<ops::ConsentBridgeOptIn>(&typed).await),
+        waits
     );
     reported(
         a.call::<ops::ConsentBridgeOptIn>(&statement(&opt)).await,
         Outcome::DurablyQueued,
+    );
+    reported(
+        a.call::<ops::ProposalGet>(&ProposalRequest { proposal: waits })
+            .await,
+        Outcome::NotFound,
     );
     assert_eq!(
         f.members[0]
@@ -994,11 +1068,18 @@ async fn consent_controller_mutations_require_signed_controller_authority() {
     );
     let mut unsigned = relax.clone();
     unsigned.signatures.clear();
-    reported(
+    let waits = asked(
         a.call::<ops::ConsentDerivativeRelax>(&statement(&unsigned))
             .await,
-        Outcome::PolicyDenied,
     );
+    assert_eq!(
+        asked(
+            a.call::<ops::ConsentDerivativeRelax>(&statement(&unsigned))
+                .await
+        ),
+        waits
+    );
+    decision_says(&a, waits, "message").await;
     reported(
         a.call::<ops::ConsentDerivativeRelax>(&statement(&relax))
             .await,
@@ -1016,7 +1097,7 @@ async fn consent_controller_mutations_require_signed_controller_authority() {
     unsigned.signatures.clear();
     reported(
         a.call::<ops::ConsentAnswer>(&statement(&unsigned)).await,
-        Outcome::PolicyDenied,
+        Outcome::NotFound,
     );
     reported(
         a.call::<ops::ConsentAnswer>(&statement(&answer)).await,

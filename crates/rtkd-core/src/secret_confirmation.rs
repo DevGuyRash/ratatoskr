@@ -168,12 +168,18 @@ impl DeviceInput {
     /// Show the person a decision with `show`, and wait until they type back the code that goes
     /// with it; anything else declines. The code is made here and now: whoever wrote what was
     /// carried to this device cannot know it, and whatever came in before it is shown is dropped,
-    /// so only somebody who reads this device's display answers (§20.1 conditions 1 and 3).
+    /// so only somebody who reads this device's display answers (§20.1 conditions 1 and 3). The
+    /// deadline is when the decision itself lapses; one that never does has none (condition 4).
     pub(crate) async fn confirmed_by_human(
         &mut self,
-        deadline: tokio::time::Instant,
+        deadline: impl Into<Option<tokio::time::Instant>>,
         show: impl FnOnce(&str) -> Result<()>,
     ) -> Result<()> {
+        // tokio's clock has no last instant. A year is longer than anybody leaves this open.
+        const OPEN: std::time::Duration = std::time::Duration::from_secs(365 * 24 * 60 * 60);
+        let deadline = deadline
+            .into()
+            .unwrap_or_else(|| tokio::time::Instant::now() + OPEN);
         const WHAT: &str = "that was not the code shown under the decision, so nothing was signed: run the command again and type the new code it shows";
         let mut random = [0u8; 5];
         rand_core::RngCore::try_fill_bytes(&mut rtk_crypto::OsRng, &mut random)
@@ -400,6 +406,14 @@ pub fn render(proposal: &rtk_proto::Proposal) -> Result<(String, rtk_proto::Rend
     use rtk_proto::CeremonyClass;
     // Everything the endpoint itself asks a person is one of its typed decisions.
     let unknown = match rtk_sdk::render_proposal(proposal) {
+        Ok(_)
+            if matches!(
+                rtk_sdk::proposal_decision(proposal),
+                Ok(rtk_sdk::TypedDecision::ControllerStatement(_))
+            ) =>
+        {
+            return Err(Error::malformed(crate::ceremony::CONTROLLERS_SIGN));
+        }
         Ok(rendered) => return Ok((rendered.text, rendered.digest)),
         Err(error) => super::custody::domain(error),
     };

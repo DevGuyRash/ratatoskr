@@ -1105,14 +1105,54 @@ pub struct ApproveRequest {
     pub approval: Option<Rce<rtk_proto::Signed<rtk_proto::Approval>>>,
 }
 
-/// Canonical controller statement, whose signatures and threshold are verified downstream.
+/// Canonical controller statement, whose signatures and threshold are verified downstream. One that
+/// nobody signed asks for the decision: the answer is `ceremony-required` with a proposal ID.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ControllerStatementRequest {
-    #[schemars(
-        description = "Canonical RCE artifact: SignedControllerStatement. Signatures and authority are verified by the executor."
-    )]
+    #[serde(deserialize_with = "controller_statement")]
+    #[schemars(with = "ControllerStatementInput")]
     pub statement: Rce<rtk_proto::SignedControllerStatement>,
+}
+
+/// What a controller signed, or what one is asked to sign.
+#[derive(Deserialize, JsonSchema)]
+#[serde(untagged)]
+enum ControllerStatementInput {
+    /// Canonical RCE artifact: SignedControllerStatement, as `rtkd device sign` prints it. Signatures and authority are verified by the executor.
+    Signed(Rce<rtk_proto::SignedControllerStatement>),
+    /// A statement without signatures, to ask the principal's controllers for it.
+    Asked(Box<AskedStatement>),
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct AskedStatement {
+    /// Whose controllers sign it.
+    #[schemars(with = "Via<PrincipalId>")]
+    principal: PrincipalId,
+    /// ControllerStatementBody: one object named after the kind of statement, for example `{"bridge-opt-in":{"target":…,"space":…,"expiry":…}}`.
+    #[schemars(with = "serde_json::Map<String, serde_json::Value>")]
+    body: rtk_proto::ControllerStatementBody,
+}
+
+fn controller_statement<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<Rce<rtk_proto::SignedControllerStatement>, D::Error> {
+    let asked = match ControllerStatementInput::deserialize(input)? {
+        ControllerStatementInput::Signed(statement) => return Ok(statement),
+        ControllerStatementInput::Asked(asked) => *asked,
+    };
+    let AskedStatement { principal, body } = asked;
+    Rce::new(&rtk_proto::SignedControllerStatement {
+        statement: rtk_proto::ControllerStatement {
+            principal,
+            body,
+            signed_at: Timestamp::from_millis(0),
+        },
+        signatures: Vec::new(),
+    })
+    .map_err(serde::de::Error::custom)
 }
 
 /// Canonical controller set and pending proposals.
@@ -1291,12 +1331,15 @@ pub struct KeyRequest {
 #[serde(deny_unknown_fields)]
 pub struct KeyBindRequest {
     #[schemars(
-        description = "Canonical RCE artifact: SignedControllerStatement with a RoleBinding body. Signatures and threshold are verified by the executor."
+        with = "ControllerStatementInput",
+        description = "SignedControllerStatement with a RoleBinding body. Signatures and threshold are verified by the executor. One that nobody signed asks the controllers for it."
     )]
+    #[serde(deserialize_with = "controller_statement")]
     pub statement: Rce<rtk_proto::SignedControllerStatement>,
     #[schemars(
-        description = "Canonical RCE artifact: BindingEvidence: the controller's and the external key's attestation signatures. Verified by the executor."
+        description = "Canonical RCE artifact: BindingEvidence: the controller's and the external key's attestation signatures. Verified by the executor. Leave it out only where the statement is not signed yet."
     )]
+    #[serde(default = "Rce::<rtk_identity::BindingEvidence>::absent")]
     pub evidence: Rce<rtk_identity::BindingEvidence>,
 }
 

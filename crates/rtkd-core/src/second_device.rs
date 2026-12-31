@@ -33,7 +33,7 @@ use crate::{
     Error, Result,
     endpoint::{EndpointRuntime, RemoteBrokerProvision},
     ops::domain,
-    secret_confirmation::DeviceInput,
+    secret_confirmation::{DeviceInput, decision_deadline},
 };
 use rtk_crypto::{KeyClass, KeyStore, SigningKey, StatementClass};
 use rtk_identity::{DeviceStanding, HostMark, LinkApproval, LinkInvitation, LinkOffer};
@@ -1055,9 +1055,9 @@ pub async fn finish(state: &Path) -> Result<()> {
     };
     done["recovery"] = crate::recovery::sheet_of(principal, &code)?;
     done["rendered"] = "This is your recovery code. Write it down with the principal, and confirm once you have. It is shown again each time you repeat this step without confirming, and never after that.".into();
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15 * 60);
+    // The code lapses with nothing, so neither does the time to write it down (§20.1 condition 4).
     let written = input
-        .confirmed_by_human(deadline, |confirm| {
+        .confirmed_by_human(None, |confirm| {
             done["code"] = confirm.into();
             print(&done)
         })
@@ -1148,6 +1148,49 @@ pub async fn sign_statement(state: &Path) -> Result<()> {
     sign_with(state, None, None).await
 }
 
+/// Where a statement is made that names what it is about by an ID alone: a device that is handed only
+/// the statement has nothing to show a person for it.
+pub(crate) fn decided_elsewhere(body: &ControllerStatementBody) -> Option<&'static str> {
+    match body {
+        ControllerStatementBody::AskAnswer { .. }
+        | ControllerStatementBody::DispatchAllow { .. } => Some(
+            "answer a request on its own proposal: give `rtkd device sign` an object with `proposal` and `answer`",
+        ),
+        ControllerStatementBody::Approval { .. } => Some(
+            "approve on the proposal that `rtk approval decide` names: give it to `rtkd device sign`",
+        ),
+        ControllerStatementBody::Veto { .. } => {
+            Some("any device of the principal vetoes a change: use `rtk controller object`")
+        }
+        ControllerStatementBody::Reveal { .. } | ControllerStatementBody::RevealAllow { .. } => {
+            Some("a reveal is made for a key this device generates: use `rtkd device reveal`")
+        }
+        _ => None,
+    }
+}
+
+/// The decision in a proposal that was carried here, if it is one for this principal and still open.
+fn own_decision(
+    runtime: &EndpointRuntime,
+    proposal: &rtk_proto::Proposal,
+) -> Result<rtk_sdk::TypedDecision> {
+    let typed = rtk_sdk::proposal_decision(proposal).map_err(domain)?;
+    let own = rtk_sdk::make_proposal(
+        runtime.principal(),
+        &typed,
+        proposal.created_at,
+        proposal.expiry,
+    )
+    .map_err(domain)?;
+    if own != *proposal || runtime.endpoint().now() >= proposal.expiry {
+        return Err(Error::refused(
+            Outcome::PolicyDenied,
+            "the principal or the lifetime of the decision",
+        ));
+    }
+    Ok(typed)
+}
+
 /// A controller agent can co-sign any supported statement. An attester signs only
 /// the opposite direction of a role binding, never as a controller.
 pub async fn sign_with(state: &Path, signer: Option<&Path>, attest: Option<&Path>) -> Result<()> {
@@ -1169,77 +1212,65 @@ pub async fn sign_with(state: &Path, signer: Option<&Path>, attest: Option<&Path
         proposal: rtk_api::dto::Rce<rtk_proto::Proposal>,
         answer: rtk_proto::AskAnswer,
     }
-    let (body, rendered) = if let Ok(Answer { proposal, answer }) = serde_json::from_slice(&line) {
+    let (body, rendered, deadline) = if let Ok(Answer { proposal, answer }) =
+        serde_json::from_slice(&line)
+    {
         let proposal = proposal.decode().map_err(domain)?;
-        let typed = rtk_sdk::proposal_decision(&proposal).map_err(domain)?;
+        let typed = own_decision(&runtime, &proposal)?;
         let rtk_sdk::TypedDecision::Incoming(inquiry) = &typed else {
             return Err(Error::malformed("incoming decision"));
         };
-        let shown = rtk_sdk::make_proposal(
-            runtime.principal(),
-            &typed,
-            proposal.created_at,
-            proposal.expiry,
-        )
-        .map_err(domain)?;
-        if shown != proposal || runtime.endpoint().now() >= proposal.expiry {
-            return Err(Error::refused(
-                Outcome::PolicyDenied,
-                "ask principal or lifetime",
-            ));
-        }
         (
             inquiry.answer(proposal.id, answer),
             Some(format!(
                 "Decision {answer:?}. {}",
                 rtk_sdk::render_proposal(&proposal).map_err(domain)?.text
             )),
+            Some(decision_deadline(&runtime, &proposal)),
         )
     } else if let Ok(encoded) =
         serde_json::from_slice::<rtk_api::dto::Rce<rtk_proto::Proposal>>(&line)
     {
         let proposal = encoded.decode().map_err(domain)?;
-        let rtk_sdk::TypedDecision::HumanApproval(decision) =
-            rtk_sdk::proposal_decision(&proposal).map_err(domain)?
-        else {
-            return Err(Error::malformed("approval decision"));
-        };
-        if decision.approval.approver_principal != runtime.principal()
-            || decision.approval.decision != rtk_proto::ApprovalDecision::Approve
-            || decision.approval.expiry <= runtime.endpoint().now()
-        {
-            return Err(Error::refused(
-                Outcome::PolicyDenied,
-                "approval principal or lifetime",
-            ));
+        let deadline = Some(decision_deadline(&runtime, &proposal));
+        match rtk_sdk::proposal_decision(&proposal).map_err(domain)? {
+            rtk_sdk::TypedDecision::HumanApproval(decision) => {
+                if decision.approval.approver_principal != runtime.principal()
+                    || decision.approval.decision != rtk_proto::ApprovalDecision::Approve
+                    || decision.approval.expiry <= runtime.endpoint().now()
+                {
+                    return Err(Error::refused(
+                        Outcome::PolicyDenied,
+                        "approval principal or lifetime",
+                    ));
+                }
+                (
+                    decision
+                        .approval
+                        .controller_body(&decision.schema)
+                        .map_err(domain)?,
+                    Some(rtk_sdk::render_proposal(&proposal).map_err(domain)?.text),
+                    deadline,
+                )
+            }
+            // Shown below as the statement it becomes, which is what gets signed.
+            rtk_sdk::TypedDecision::ControllerStatement(body) => {
+                own_decision(&runtime, &proposal)?;
+                (*body, None, deadline)
+            }
+            _ => return Err(Error::malformed("decision of a controller")),
         }
-        (
-            decision
-                .approval
-                .controller_body(&decision.schema)
-                .map_err(domain)?,
-            Some(rtk_sdk::render_proposal(&proposal).map_err(domain)?.text),
-        )
     } else {
+        // Nobody waits for this one: it has no end but its own.
         (
             serde_json::from_slice(&line).map_err(|_| Error::malformed("controller statement"))?,
             None,
+            None,
         )
     };
-    // These name what they are about by an ID alone, and this device has nothing to show for it.
-    let elsewhere = match &body {
-        ControllerStatementBody::AskAnswer { .. } if rendered.is_none() => {
-            Some("answer a request on its own proposal, with `rtkd device confirm`")
-        }
-        ControllerStatementBody::Veto { .. } => {
-            Some("any device of the principal vetoes a change: use `rtk controller object`")
-        }
-        ControllerStatementBody::Reveal { .. } | ControllerStatementBody::RevealAllow { .. } => {
-            Some("a reveal is made for a key this device generates: use `rtkd device reveal`")
-        }
-        _ => None,
-    };
-    if let Some(elsewhere) = elsewhere {
+    if rendered.is_none()
+        && let Some(elsewhere) = decided_elsewhere(&body)
+    {
         return Err(Error::refused(Outcome::CapabilityAbsent, elsewhere));
     }
     let endpoint = runtime.endpoint();
@@ -1257,17 +1288,14 @@ pub async fn sign_with(state: &Path, signer: Option<&Path>, attest: Option<&Path
             .map_err(domain)?,
     );
     input
-        .confirmed_by_human(
-            tokio::time::Instant::now() + std::time::Duration::from_secs(15 * 60),
-            |code| {
-                print(&serde_json::json!({
-                    "rendered": shown,
-                    "digest": digest,
-                    "code": code,
-                    "device": runtime.device(),
-                }))
-            },
-        )
+        .confirmed_by_human(deadline, |code| {
+            print(&serde_json::json!({
+                "rendered": shown,
+                "digest": digest,
+                "code": code,
+                "device": runtime.device(),
+            }))
+        })
         .await?;
     // A recovery window can end while the person is reading the statement.
     let set = endpoint.controller_set().await.map_err(domain)?;

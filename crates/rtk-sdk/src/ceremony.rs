@@ -56,6 +56,9 @@ pub enum TypedDecision {
     },
     /// Exact identity mutation awaiting a separated confirmation (§20.1).
     Identity(crate::identity_ops::IdentityDecision),
+    /// CER-2: a statement nobody signed yet, for this principal's controllers to sign (§12.9). Their
+    /// signatures complete it, and no confirmation of a device does.
+    ControllerStatement(Box<rtk_proto::ControllerStatementBody>),
     /// CER-2a: a bounded target-side mention-pull allowance.
     MentionPull {
         space: SpaceId,
@@ -185,6 +188,7 @@ impl TypedDecision {
                 CeremonyClass::FirstDeviceEnrollment
             }
             TypedDecision::MentionPull { .. } => CeremonyClass::ConsentLoosening,
+            TypedDecision::ControllerStatement(body) => controller_class(body),
             TypedDecision::HumanApproval(_) => CeremonyClass::HumanApproval,
             TypedDecision::EgressExpansion { .. } => CeremonyClass::DestinationGrowth,
             TypedDecision::DestinationGrowth(_) => CeremonyClass::DestinationGrowth,
@@ -515,6 +519,15 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
         } => {
             text.push_str(&format!("Allow principal {sender} to pull you into threads in space {space} until {} (milliseconds since the epoch), from consent generation {generation}? Ordinary mention and wake restrictions still apply.\n", expires.as_millis()));
         }
+        TypedDecision::ControllerStatement(body) => {
+            text.push_str(
+                &rtk_policy::render_statement_body(body)
+                    .map_err(|_| SdkError::Outcome(Outcome::Malformed))?,
+            );
+            text.push_str(
+                "The controllers of the principal sign this, on a device that holds their keys.\n",
+            );
+        }
         TypedDecision::HumanApproval(value) => {
             let approval = &value.approval;
             let verb = match approval.decision {
@@ -821,6 +834,42 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
     Ok(text)
 }
 
+/// The class of a statement that a controller has still to sign.
+fn controller_class(body: &rtk_proto::ControllerStatementBody) -> CeremonyClass {
+    use rtk_proto::ControllerStatementBody as Body;
+    match body.opened() {
+        Body::ConsentNarrow(_)
+        | Body::ConsentSealed(_)
+        | Body::ConsentLoosen(_)
+        | Body::ConsentReplace(_)
+        | Body::ConsentReset { .. }
+        | Body::DerivativeRelax { .. }
+        | Body::DerivativeLoosen { .. }
+        | Body::MentionPull { .. }
+        | Body::LiftThread { .. } => CeremonyClass::ConsentLoosening,
+        Body::ControllerChange { .. } => CeremonyClass::ControllerSetChange,
+        Body::Veto { .. } => CeremonyClass::ControllerVeto,
+        Body::BridgeOptIn { .. } => CeremonyClass::BridgeOptIn,
+        Body::RoleBinding(_) => CeremonyClass::ExternalKeyBinding,
+        Body::Reveal { .. } | Body::RevealAllow { .. } => CeremonyClass::ControllerReveal,
+        Body::AskAnswer { .. } | Body::DispatchAllow { .. } => CeremonyClass::AirlockAsk,
+        Body::Approval { .. } => CeremonyClass::HumanApproval,
+    }
+}
+
+/// How long the controllers can take over a statement that names no end of its own.
+const CONTROLLER_DECISION: rtk_types::DurationMs = rtk_types::DurationMs::from_days(7);
+
+/// Until when a statement can be signed: as long as what it says would hold.
+fn sign_until(body: &rtk_proto::ControllerStatementBody, now: Timestamp) -> Timestamp {
+    use rtk_proto::ControllerStatementBody as Body;
+    match body {
+        Body::BridgeOptIn { expiry, .. } | Body::MentionPull { expiry, .. } => *expiry,
+        Body::RoleBinding(binding) => binding.expiry,
+        _ => now.saturating_add(CONTROLLER_DECISION),
+    }
+}
+
 /// Decode a proposal's typed decision; the class must agree.
 pub fn decision(proposal: &Proposal) -> Result<TypedDecision> {
     let decision = TypedDecision::decode(proposal)?;
@@ -1063,6 +1112,41 @@ pub(crate) fn request_scope(message: rtk_types::MessageRef) -> ApprovalScope {
 pub(crate) const REQUEST_GENERATION: Generation = Generation(1);
 
 impl Endpoint {
+    /// Keep a statement that no controller signed yet as a decision for them (§20.1), and name it.
+    /// Asking the same again names the same one.
+    pub async fn ask_controllers(
+        &self,
+        body: rtk_proto::ControllerStatementBody,
+    ) -> Result<ProposalId> {
+        self.run(move |ctx| {
+            if let rtk_proto::ControllerStatementBody::ControllerChange { base_version, .. } = &body
+                && *base_version != crate::governance::current_controller_set(ctx)?.version()
+            {
+                return Err(SdkError::Outcome(Outcome::PolicyInputStale));
+            }
+            let expiry = sign_until(&body, ctx.now);
+            if expiry <= ctx.now {
+                return Err(SdkError::Outcome(Outcome::PolicyDenied));
+            }
+            let decision = TypedDecision::ControllerStatement(Box::new(body));
+            require_once(ctx, decision, expiry.saturating_since(ctx.now)).map(|(id, _)| id)
+        })
+        .await
+    }
+
+    /// Forget what [`Self::ask_controllers`] kept, now that they signed it.
+    pub async fn controllers_answered(
+        &self,
+        body: &rtk_proto::ControllerStatementBody,
+    ) -> Result<()> {
+        let decision = TypedDecision::ControllerStatement(Box::new(body.opened().clone()));
+        self.run(move |ctx| {
+            let id = proposal(ctx.principal()?, &decision, ctx.now, ctx.now)?.id;
+            ctx.tx.delete(kind::PROPOSAL, id.as_bytes())
+        })
+        .await
+    }
+
     /// A pending proposal this endpoint's human must decide, with its rendering and digest.
     pub async fn proposal(&self, id: ProposalId) -> Result<RenderedProposal> {
         self.run(move |ctx| {

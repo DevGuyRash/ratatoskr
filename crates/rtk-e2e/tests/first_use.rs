@@ -704,7 +704,15 @@ fn a_person_decides_who_may_write_to_them_and_reaches_their_own_agent() {
         "{decision}"
     );
     assert!(!decision.contains("build agent"), "{decision}");
-    let code = decision.rsplit_once("Code: ").unwrap().1;
+    let (before, code) = decision.rsplit_once("Code: ").unwrap();
+    // What an answer here is worth, and how to give a better one, is read before it is given.
+    for told in [
+        "without a separated confirmation",
+        "separation-required",
+        "rtk enroll --add-device",
+    ] {
+        assert!(before.contains(told), "{told}: {before}");
+    }
     let wrong = ["confirm", proposal, "--code", "aaaaaaaa"];
     assert_eq!(machine.refused(None, &wrong), "policy-denied");
     let accept = ["confirm", proposal, "--code", code];
@@ -765,8 +773,10 @@ fn a_shell_never_passes_for_a_separated_channel() {
         let proposal = text(up, "recovery_proposal");
         let shown = machine.rtk(name, &["confirm", proposal]);
         let decision = text(&shown, "reason");
-        let code = decision.rsplit_once("Code: ").unwrap().1;
-        let confirm = ["confirm", proposal, "--code", code];
+        // Nothing here could answer it, so no code is offered, and none is accepted.
+        assert!(!decision.contains("Code: "), "{decision}");
+        assert!(decision.contains("not decided here"), "{decision}");
+        let confirm = ["confirm", proposal, "--code", "aaaaaaaa"];
         assert_eq!(machine.refused(name, &confirm), "separation-required");
         #[cfg(unix)]
         {
@@ -791,6 +801,8 @@ fn the_owner_can_start_consent_anew_without_writing_a_manifest() {
         .split_once("Decision covered by the code:")
         .unwrap();
     assert!(hints.contains("Local hints only"));
+    assert!(hints.contains("without a separated confirmation"));
+    assert!(hints.contains("rtk enroll --add-device"));
     assert!(decision.contains("Ask about first contact from anyone"));
     assert!(description.contains("Deny secrets from anyone"));
     let code = description.rsplit_once("Code: ").unwrap().1;
@@ -838,6 +850,8 @@ fn an_operator_reviews_what_their_agents_accept() {
         );
         let (hints, decision) = version.split_once("Decision covered by the code:").unwrap();
         assert!(hints.contains("Local hints only"));
+        assert!(hints.contains("without a separated confirmation"));
+        assert!(hints.contains("rtk enroll --add-device"));
         assert!(hints.contains("does not control a controller key cannot widen its own exposure."));
         assert!(hints.contains("malicious or compromised controller"));
         assert!(hints.contains("CC-3"));

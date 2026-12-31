@@ -418,6 +418,7 @@ async fn report_is_franked_journaled_and_sent_only_to_the_declared_moderator() {
 
 struct Socket {
     client: rtk_api::LocalClient,
+    authorization: zeroize::Zeroizing<String>,
     cancel: CancellationToken,
     task: tokio::task::JoinHandle<rtkd_core::Result<()>>,
     _directory: tempfile::TempDir,
@@ -490,6 +491,7 @@ impl Socket {
         client.set_token(token.authorization_header());
         Self {
             client,
+            authorization: token.authorization_header(),
             cancel,
             task,
             _directory: directory,
@@ -872,6 +874,297 @@ fn send(space: SpaceId, text: &str) -> MessageSendRequest {
         burn: None,
         derivative_policy: None,
     }
+}
+
+/// PRD §6.6, §10.1, §14.3, §14.8. A wait, a retry, a price binding and a derived message act on the
+/// message, key, ledger and sources that the caller of the local API names.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn waits_retries_bindings_and_derived_text_act_on_what_they_name() {
+    use rtk_delivery::{
+        BudgetCommand as Budget, BudgetId, BudgetMode, CostInput, CredentialControl, PriceTable,
+    };
+    let team = Team::new().await;
+    let mut said = Vec::new();
+    for text in ["the first finding", "the second finding"] {
+        let id = team
+            .alice
+            .endpoint
+            .send_text(team.space, team.thread, text.into())
+            .await
+            .unwrap();
+        team.a.wait_accepted(id, WAIT).await.unwrap();
+        said.push(team.alice.endpoint.sent_ref(id).await.unwrap());
+    }
+    team.settle().await;
+    let (a, b) = team.sockets().await;
+
+    let wait = |message, dependency| WaitForRequest {
+        message,
+        dependencies: vec![dependency],
+        deadline: team.pki.now().saturating_add(DurationMs::from_mins(1)),
+    };
+    assert!(completed(
+        b.call::<ops::WaitFor>(&wait(said[1], said[0])).await
+    ));
+    // The other way round it would wait for something later than itself.
+    refused(
+        b.call::<ops::WaitFor>(&wait(said[0], said[1])).await,
+        Outcome::DependencyMissing,
+    );
+
+    let derived = completed(
+        b.call::<ops::MessageDerived>(&DerivedTextRequest {
+            space: team.space,
+            thread: team.thread,
+            sources: said.clone(),
+            text: "both findings in one line".into(),
+        })
+        .await,
+    );
+    let sent = team.bob.endpoint.history(team.space).await.unwrap();
+    let sent = sent.iter().find(|entry| entry.seq == derived.seq).unwrap();
+    let lineage = completed(
+        b.call::<ops::MessageLineage>(&MessageRequest {
+            message: sent.reference(),
+        })
+        .await,
+    );
+    assert_eq!(
+        lineage.decode().unwrap().derived_from,
+        said.iter().copied().collect()
+    );
+
+    let mut request = send(team.space, "sent once");
+    request.idempotency_key = RequestId::from_bytes([72; 16]);
+    b.call::<ops::MessageSend>(&request).await;
+    let mut again = OutboxRedriveRequest {
+        space: team.space,
+        idempotency_key: request.idempotency_key,
+    };
+    team.settle().await;
+    eventually(&team.bob.endpoint, || async {
+        // What the server accepted is never sent a second time.
+        matches!(
+            b.call::<ops::OutboxRedrive>(&again).await.reply,
+            Reply::Reported {
+                outcome: Outcome::PolicyDenied,
+                ..
+            }
+        )
+    })
+    .await;
+    again.idempotency_key = RequestId::from_bytes([73; 16]);
+    refused(
+        b.call::<ops::OutboxRedrive>(&again).await,
+        Outcome::NotFound,
+    );
+
+    let request = RequestId::from_bytes([74; 16]);
+    completed(
+        a.call::<ops::RequestSubmit>(&RequestSubmitRequest {
+            budget_claim: None,
+            role: None,
+            independently_reproducible_evidence: false,
+            space: team.space,
+            thread: team.thread,
+            request,
+            operation: "send".into(),
+            args: serde_json::json!({"text": "report progress"}),
+            capability_ref: None,
+            parent_request: None,
+            deadline: team.pki.now().saturating_add(DurationMs::from_mins(5)),
+            wake: WakeLevel::None,
+            targets: Vec::new(),
+            idempotency_key: RequestId::from_bytes([75; 16]),
+        })
+        .await,
+    );
+    let ledger = BudgetId([76; 16]);
+    for command in [
+        Budget::Create {
+            ledger,
+            mode: BudgetMode::Strict,
+            control: CredentialControl::Controlled,
+            ceiling: 1000,
+            concurrency: 1,
+        },
+        Budget::Prices {
+            ledger,
+            prices: PriceTable {
+                version: Generation(1),
+                input_price: 2,
+                output_price: 5,
+            },
+        },
+        Budget::Reserve {
+            ledger,
+            space: team.space,
+            request,
+            input: CostInput {
+                max_input: Some(100),
+                max_output: Some(10),
+                provider_output_cap: true,
+                tool_cost: Some(3),
+            },
+        },
+    ] {
+        completed(
+            a.call::<ops::BudgetApply>(&BudgetRequest {
+                command: Rce::new(&command).unwrap(),
+            })
+            .await,
+        );
+    }
+    let binding = |ledger, request| BudgetBindingRequest {
+        ledger: Rce::new(&ledger).unwrap(),
+        request,
+    };
+    let bound = completed(
+        a.call::<ops::BudgetBinding>(&binding(ledger, request))
+            .await,
+    );
+    // 100 tokens at 2, 10 at 5 and 3 for tools.
+    let bound = bound.decode().unwrap().reservation.unwrap();
+    assert_eq!(bound.maximum.amount(), 253);
+    for (ledger, request) in [
+        (BudgetId([77; 16]), request),
+        (ledger, RequestId::from_bytes([78; 16])),
+    ] {
+        refused(
+            a.call::<ops::BudgetBinding>(&binding(ledger, request))
+                .await,
+            Outcome::NotFound,
+        );
+    }
+    refused(
+        b.call::<ops::RequestRedrive>(&RequestRef {
+            space: team.space,
+            request: RequestId::from_bytes([78; 16]),
+        })
+        .await,
+        Outcome::NotFound,
+    );
+    a.close().await;
+    b.close().await;
+}
+
+/// PRD §17.5: every surface answers one refusal with the same typed outcome. Alice allows no copies
+/// of her words, and Bob quotes them through the library, the local API, the CLI and an MCP tool.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_surface_reports_the_same_refusal_by_a_recipients_policy() {
+    use serde_json::{Value, json};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    const DECLINED: &str = "declined-by-recipient-policy";
+
+    let (rtk, mcp) = tokio::task::spawn_blocking(|| {
+        (
+            rtk_testkit::bin_path("rtk-cli", "rtk"),
+            rtk_testkit::bin_path("rtk-mcp", "rtk-mcp"),
+        )
+    })
+    .await
+    .unwrap();
+    let team = Team::new().await;
+    let alice = &team.alice.endpoint;
+    let decided = alice
+        .publish_derivative_consent(team.space, rtk_proto::DerivativeValue::Deny)
+        .await
+        .unwrap();
+    team.a.wait_accepted(decided, WAIT).await.unwrap();
+    let said = alice
+        .send_text(team.space, team.thread, "keep this here".into())
+        .await
+        .unwrap();
+    team.a.wait_accepted(said, WAIT).await.unwrap();
+    let said = alice.sent_ref(said).await.unwrap();
+    team.settle().await;
+    let (a, b) = team.sockets().await;
+
+    let excerpt = rtk_proto::Excerpt::Text("keep this".into());
+    let mut quoting = Compose::new(
+        team.space,
+        team.thread,
+        Payload::Text(TextPayload {
+            text: "as you said".into(),
+            supersedes: None,
+        }),
+    );
+    quoting.reply_to = Some(said);
+    quoting.quote = Some(rtk_proto::Quote {
+        excerpt_digest: rtk_sdk::excerpt_digest(&excerpt).unwrap(),
+        excerpt: excerpt.clone(),
+    });
+    let library = team.bob.endpoint.send(quoting).await.unwrap_err().outcome();
+    assert_eq!(library, Outcome::DeclinedByRecipientPolicy);
+    assert_eq!(json!(library), DECLINED);
+
+    let mut request = send(team.space, "as you said");
+    request.reply_to = Some(said);
+    request.quote = Some(QuoteInput { excerpt });
+    refused(b.call::<ops::MessageSend>(&request).await, library.clone());
+    let request = json!(request);
+
+    // Any local program, by the socket alone.
+    let path = b._directory.path().join("api.sock");
+    let body = request.to_string();
+    let mut stream = tokio::net::UnixStream::connect(&path).await.unwrap();
+    let head = format!(
+        "POST {} HTTP/1.1\r\nHost: localhost\r\nAuthorization: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        ops::MessageSend::spec().path(),
+        b.authorization.as_str(),
+        body.len(),
+    );
+    stream.write_all(head.as_bytes()).await.unwrap();
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).await.unwrap();
+    let (_, answer) = answer.split_once("\r\n\r\n").unwrap();
+    let http: Value = serde_json::from_str(answer).unwrap();
+    assert_eq!(http["reply"]["outcome"], DECLINED, "{http}");
+
+    let program = |program: &std::path::Path| {
+        let mut command = tokio::process::Command::new(program);
+        command
+            .current_dir(b._directory.path())
+            .env("RTK_API_SOCKET", &path)
+            .env("RTK_API_TOKEN", b.authorization.as_str())
+            .kill_on_drop(true);
+        command
+    };
+    let output = program(&rtk)
+        .args(["--json", "send", "--args", &body])
+        .output()
+        .await
+        .unwrap();
+    // The exit status that `rtk --help` documents for a refusal by policy.
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    let cli: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(cli, http, "the CLI hands on what the daemon answered");
+
+    let mut server = program(&mcp)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = server.stdin.take().unwrap();
+    for call in [
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call",
+            "params":{"name":"message_send","arguments":request}}),
+    ] {
+        input
+            .write_all(format!("{call}\n").as_bytes())
+            .await
+            .unwrap();
+    }
+    drop(input);
+    let output = server.wait_with_output().await.unwrap();
+    let answers = String::from_utf8(output.stdout).unwrap();
+    let tool: Value = serde_json::from_str(answers.lines().last().unwrap()).unwrap();
+    assert_eq!(tool["id"], 2, "{answers}");
+    let tool = &tool["result"]["structuredContent"];
+    assert_eq!(tool, &http, "the tool hands on what the daemon answered");
+    a.close().await;
+    b.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

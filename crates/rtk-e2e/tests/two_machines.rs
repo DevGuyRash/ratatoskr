@@ -447,8 +447,12 @@ impl Server {
         let machine = self.join();
         std::fs::write(machine.invitation(), self.invitation(&["--human"])).unwrap();
         let (_page, mut client) = enrolling(&machine);
+        let begun = Instant::now();
         client.confirm();
         let code = client.finish();
+        // The programs' share of the minute that enrolling may take a person (PRD §20.1).
+        let took = begun.elapsed();
+        assert!(took < Duration::from_secs(60), "it took {took:?}");
         let (service, principal) = machine.up();
         (machine, service, principal, code)
     }

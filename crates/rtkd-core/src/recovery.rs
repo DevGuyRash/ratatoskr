@@ -340,9 +340,7 @@ impl CodeRecipient {
         input: &mut DeviceInput,
         prompt: impl FnOnce(&str) -> Result<()>,
     ) -> Result<()> {
-        input
-            .confirmed_by_human(tokio::time::Instant::now() + PERSON, prompt)
-            .await?;
+        input.confirmed_by_human(None, prompt).await?;
         self.discard(runtime)
     }
 
@@ -986,7 +984,7 @@ pub(crate) async fn written_down(
 ) -> Result<()> {
     print(&sheet(principal, next))?;
     input
-        .confirmed_by_human(tokio::time::Instant::now() + PERSON, |code| {
+        .confirmed_by_human(None, |code| {
             print(&serde_json::json!({
                 "rendered": "Confirm once you have written down the new code. Keep the old one as well until the step on your daemon says that the new one counts: until then the old one does.",
                 "code": code,
