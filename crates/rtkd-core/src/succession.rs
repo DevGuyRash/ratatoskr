@@ -46,7 +46,7 @@ fn refusal(error: BrokerError) -> Error {
                 "Keep the organization’s original trust. Restore a lost authority and its complete journals before attempting new admissions. An appointment cannot replace a missing root or establish that a device is current."
             }
             Outcome::PolicyDenied => {
-                "A direct chat needs both votes. A group needs the published number of distinct current administrators. Ask the voters for the same named server and checkpoint. An expired role or a change of administrators requires a fresh list published by a current administrator before loss."
+                "A direct chat needs both votes. A group needs the published number of distinct current administrators. Ask the voters for the same named server and checkpoint. Check the current administrator set and the published threshold. If the threshold no longer gives an attainable strict majority, a current administrator must publish a new one."
             }
             _ => {
                 "The operator must check the replacement configuration, TLS, exclusive use of the original state directory and access to both journals."

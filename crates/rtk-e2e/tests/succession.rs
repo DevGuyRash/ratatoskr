@@ -1176,13 +1176,12 @@ async fn name_successor_of(a: &Seat, space: SpaceId, seed: [u8; 32]) {
         .unwrap();
 }
 
-/// PRD §4.7, §18.4. A nonvoting member has two admissions. The
-/// administrator stops after the first commit, before preparing the second.
-async fn interrupted_removal(before_loss: bool) {
-    let world = World::new().await;
-    let first = world.start(world.env.seed, None).await.unwrap();
+async fn linked_members(
+    world: &World<SqlitePrimaryStore, SqliteJournalStore>,
+    first: &Broker<SqlitePrimaryStore, SqliteJournalStore>,
+) -> (Seat, Vec<Seat>, SpaceId) {
     let pki = &world.pki;
-    let a = Seat::new(&world.env, pki, &first, 9271).await;
+    let a = Seat::new(&world.env, pki, first, 9271).await;
     let mut desk = sdk::Member::enroll(pki, 9272, rtk_proto::PrincipalKind::Human).await;
     let phone = desk.link_device(pki, 9273).await;
     let mut entry = common::kt_entry_of(
@@ -1238,6 +1237,137 @@ async fn interrupted_removal(before_loss: bool) {
     for seat in &other {
         joins(&a, seat, space).await;
     }
+    (a, other, space)
+}
+
+/// The second administrator has two enrolled leaves. Only one can vote
+/// while both are active. After its journaled retirement, the other votes.
+#[test]
+fn an_administrators_replacement_leaf_can_vote_once() {
+    run_journey(|| async {
+        use rtk_identity::{DeviceSetChange, DeviceSetRemoval, IdentityRecord};
+        let world = World::new().await;
+        let first = world.start(world.env.seed, None).await.unwrap();
+        let (a, mut other, space) = linked_members(&world, &first).await;
+        let home = &other[0];
+        let linked = home.member.facts.chain.last().unwrap().clone();
+        home.member
+            .endpoint
+            .submit_identity_record(
+                &home.client,
+                IdentityRecord::DeviceSet(DeviceSetChange::Admitted {
+                    proof: linked.proof,
+                    certificate: linked.certificate,
+                    signer: linked.signer,
+                }),
+            )
+            .await
+            .unwrap();
+        let principal = home.member.principal;
+        let role = rtk_sdk::RoleWrite {
+            role: "deputy".into(),
+            expected: Generation(0),
+            rights: [rtk_policy::Right::new("space:admin").unwrap()].into(),
+            constraints: Default::default(),
+            holders: [principal].into(),
+            parents: Vec::new(),
+            expires: None,
+            reason: "second voter".into(),
+            stop: Default::default(),
+        };
+        let e = &a.member.endpoint;
+        let id = e
+            .write_role(space, role, rtk_sdk::RoleMutation::Create)
+            .await
+            .unwrap();
+        a.client.wait_accepted(id, sdk::WAIT).await.unwrap();
+        name_successor(&a, space).await;
+        let mark = a.say(space, "before replacement").await;
+        for seat in &other {
+            seat.sees(space, mark, &["before replacement"]).await;
+        }
+        other.sort_by_key(|seat| seat.member.device);
+        let old = other.remove(0);
+        let mut new = other.remove(0);
+        let initial = world.propose(space, SECOND).await.unwrap();
+        assert!(matches!(
+            new.member.endpoint.approve_succession(initial, None).await,
+            Err(SdkError::SuccessionHistory(
+                rtk_broker::succession::HistoryGap::VotingDevice { .. }
+            ))
+        ));
+        old.client.stop().await.unwrap();
+        let id = e
+            .remove_member_device(space, principal, old.member.device)
+            .await
+            .unwrap();
+        let seq = a.client.wait_accepted(id, sdk::WAIT).await.unwrap();
+        new.sees(space, seq, &["before replacement"]).await;
+        assert_eq!(
+            world.propose(space, SECOND).await.unwrap_err().outcome(),
+            Outcome::Fenced
+        );
+        let signer = new
+            .member
+            .keystore
+            .signing_key(rtk_sdk::DEVICE_KEY)
+            .unwrap()
+            .unwrap();
+        new.member
+            .endpoint
+            .submit_identity_record(
+                &new.client,
+                IdentityRecord::DeviceSet(DeviceSetChange::Removed {
+                    removal: rtk_proto::Signed::sign(
+                        DeviceSetRemoval {
+                            ground: None,
+                            principal,
+                            device: old.member.device,
+                            removed_at: world.pki.now(),
+                        },
+                        &signer,
+                    )
+                    .unwrap(),
+                    signer: signer.verifying_key(),
+                }),
+            )
+            .await
+            .unwrap();
+        let tip = a.say(space, "retired").await;
+        new.sees(space, tip, &["before replacement", "retired"])
+            .await;
+        new.client.stop().await.unwrap();
+        a.client.stop().await.unwrap();
+        first.shutdown().await;
+        let proposal = world.propose(space, SECOND).await.unwrap();
+        let votes = vec![a.vote(&proposal).await, new.vote(&proposal).await];
+        let decision = Appointment {
+            continuity: None,
+            statement: votes[0].statement.decision.clone(),
+            votes,
+        };
+        let second = world.start(SECOND, Some(decision.clone())).await.unwrap();
+        let installed = second.installed(space).await.unwrap();
+        new.member
+            .endpoint
+            .adopt_succession(proposal, decision, installed)
+            .await
+            .unwrap();
+        new.connect(&world, space, second.local_addr()).await;
+        assert!(new.say(space, "from the replacement").await > tip);
+        new.client.stop().await.unwrap();
+        second.shutdown().await;
+    });
+}
+
+/// PRD §4.7, §18.4. A nonvoting member has two admissions. The
+/// administrator stops after the first commit, before preparing the second.
+async fn interrupted_removal(before_loss: bool) {
+    let world = World::new().await;
+    let first = world.start(world.env.seed, None).await.unwrap();
+    let (a, other, space) = linked_members(&world, &first).await;
+    let pki = &world.pki;
+    let e = a.member.endpoint.clone();
     name_successor(&a, space).await;
     let before = e.space_info(space).await.unwrap();
     assert_eq!(before.devices.len(), 3);
@@ -3628,4 +3758,36 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
     assert!(
         matches!(reopened.fork_response(space).await.unwrap(), rtk_sdk::ForkResponse::BrokerSuccession { broker, .. } if broker == signer(&THIRD).verifying_key())
     );
+}
+
+#[test]
+fn an_electorate_change_preserves_the_approved_threshold() {
+    use rtk_broker::succession::{AdministratorVote, Plan};
+    use rtk_types::PrincipalId;
+    let [a, b, c, d] = [1, 2, 3, 4].map(|n| PrincipalId::from_bytes([n; 16]));
+    let mut plan = Plan {
+        origin: signer(&SECOND).verifying_key(),
+        brokers: [rtk_proto::BrokerId::from_key(
+            &signer(&THIRD).verifying_key(),
+        )]
+        .into(),
+        group: Some(AdministratorVote {
+            principals: [a, b].into(),
+            required: 2,
+        }),
+        pair: None,
+    };
+    plan.electorate([a, c, d].into()).unwrap();
+    let held = plan.clone();
+    assert_eq!(held.group.as_ref().unwrap().principals, [a, c, d].into());
+    assert_eq!(held.group.as_ref().unwrap().required, 2);
+    for invalid in [vec![a], vec![a, b, c, d]] {
+        assert_eq!(
+            plan.electorate(invalid.into_iter().collect())
+                .unwrap_err()
+                .outcome(),
+            Outcome::PolicyDenied
+        );
+        assert_eq!(plan, held);
+    }
 }

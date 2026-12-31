@@ -172,7 +172,7 @@ pub(crate) fn sign(ctx: &Ctx<'_>, statement: SuccessionStatement) -> Result<Succ
     Ok(Signed::sign(
         rtk_delivery::BindingVote {
             retirement: release(ctx.tx, &statement)?,
-            device: ctx.inner.device,
+            device: super::own_slot(ctx, statement.space)?,
             decision: statement,
         },
         ctx.inner.keys().signing(),
@@ -240,7 +240,7 @@ impl Endpoint {
         self.run(move |ctx| {
             let vote = live(ctx.tx, space)?;
             if ctx.delegate.is_some()
-                || vote.statement.device != ctx.inner.device
+                || vote.statement.device != super::own_slot(ctx, space)?
                 || super::retired(ctx.tx, space)?
             {
                 return Err(Outcome::PolicyDenied.into());
@@ -295,7 +295,7 @@ impl Endpoint {
                 return Ok(space);
             }
             let vote = live(ctx.tx, space)?;
-            if vote.statement.device != ctx.inner.device
+            if vote.statement.device != super::own_slot(ctx, space)?
                 || &vote
                     .verify(&ctx.inner.keys().signing().verifying_key())?
                     .decision

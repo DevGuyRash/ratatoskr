@@ -44,6 +44,14 @@ fn fenced() -> BrokerError {
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum HistoryGap {
     #[error(
+        "This principal votes from its first current roster slot ({device}). Use that device, or retire it in the home authority and remove its old admission before making another inspection."
+    )]
+    VotingDevice { device: DeviceId },
+    #[error(
+        "The published threshold of {required} is no longer an attainable majority of the {members} current administrators. The current authority must publish a new threshold. The operator cannot change it during an appointment."
+    )]
+    Electorate { required: usize, members: usize },
+    #[error(
         "Recovery needs more than {limit} {index}. The operator must keep the complete stores and use a server with a larger recovery limit. Do not trim either journal or repeat outside work."
     )]
     Capacity { index: &'static str, limit: usize },
@@ -112,6 +120,7 @@ pub enum HistoryGap {
 impl rtk_types::HasOutcome for HistoryGap {
     fn outcome(&self) -> Outcome {
         match self {
+            Self::Electorate { .. } | Self::VotingDevice { .. } => Outcome::PolicyDenied,
             Self::Capacity { .. } => Outcome::Overloaded,
             Self::PartnerReturn => Outcome::JournalUnavailable,
             Self::Guest | Self::RevokedMember | Self::Auditor => Outcome::PolicyDenied,
@@ -294,8 +303,36 @@ impl Plan {
         }
     }
 
-    /// The plan records a fixed set. A temporary role ending changes that
-    /// set even when nobody has published another policy (§12.2, §18.4).
+    /// Keep the k that the policy published. The electorate is the current
+    /// holders of the right at the inspected decision (§12.2, §18.4).
+    pub fn electorate(&mut self, principals: BTreeSet<PrincipalId>) -> BrokerResult<()> {
+        let group = self.group.as_mut().ok_or_else(denied)?;
+        let members = principals.len();
+        let required = group.required;
+        if required > members || required <= members / 2 {
+            rtk_env::log::note!(
+                Refused,
+                rtk_env::log::Step::Admission,
+                "published threshold cannot form a current majority",
+                members,
+                required
+            );
+            return Err(HistoryGap::Electorate { members, required }.into());
+        }
+        if group.principals != principals {
+            rtk_env::log::note!(
+                Info,
+                rtk_env::log::Step::Admission,
+                "retaining the published threshold with the current administrators",
+                members,
+                required
+            );
+            group.principals = principals;
+        }
+        Ok(())
+    }
+
+    /// The signed set still has to match when the fence changes hands.
     pub fn check_administrators(
         &self,
         policy: &SpacePolicy,
@@ -393,6 +430,15 @@ pub struct Proposal {
 }
 
 pub type Devices = BTreeMap<DeviceId, (PrincipalId, VerifyingKey)>;
+
+/// Every participant derives the same single voting leaf from the
+/// ordered roster bound to the anchor. Other leaves may follow.
+pub fn voting_device(devices: &Devices, person: PrincipalId) -> BrokerResult<DeviceId> {
+    devices
+        .iter()
+        .find_map(|(id, (p, _))| (*p == person).then_some(*id))
+        .ok_or_else(denied)
+}
 
 /// A ballot can circulate freely. Withdrawing it needs a separate
 /// signature of the same voting device.
@@ -552,21 +598,10 @@ impl Proposal {
         }
         let members: BTreeSet<_> = devices.values().map(|(p, _)| *p).collect();
         let keys: std::collections::HashSet<_> = devices.values().map(|(_, key)| *key).collect();
-        // All devices are bound to the checkpoint. Only a voter could
-        // issue competing ballots from two different devices (§18.4).
-        let voting_devices = devices
-            .values()
-            .filter(|(p, _)| electorate.contains(p))
-            .count();
-        // A represented voter can be outside the MLS roster. Their one
-        // enrolled device is bound separately by the pair rule below.
-        if keys.len() != devices.len()
-            || voting_devices != electorate.intersection(&members).count()
-        {
+        if keys.len() != devices.len() {
             return Err(denied());
         }
-        // An administrator change requires a new plan. Neither the proposer nor
-        // the presented votes can define which of the live members hold the right.
+        // Unexpired rights are checked again under the transfer lock.
         let actual: BTreeSet<_> = members
             .into_iter()
             .filter(|p| {
@@ -592,7 +627,9 @@ impl Proposal {
                     return Err(denied());
                 }
             }
-        } else if actual != electorate {
+        } else if (plan.group.is_some() && !electorate.is_subset(&actual))
+            || (plan.group.is_none() && actual != electorate)
+        {
             return Err(denied());
         }
         Ok(SuccessionStatement {
@@ -651,6 +688,10 @@ impl Proposal {
             }
             _ => return Err(denied()),
         }
+        // A principal has only one voting device, even if several can
+        // read the space. The pair rule explicitly names its outside leaf.
+        let mut seen = BTreeSet::new();
+        voters.retain(|_, (principal, _)| seen.insert(*principal));
         verify_succession(
             &statement,
             &decision.votes,
@@ -740,8 +781,8 @@ fn agrees(applied: JournalHead, head: JournalHead) -> bool {
         && applied.generation <= head.generation
 }
 
-async fn source<T: ApplyTxn>(tx: &mut T) -> BrokerResult<Source> {
-    let policy: SpacePolicy = decode(&tx.get(policy_key()).await?.ok_or_else(denied)?)?;
+async fn source<T: ApplyTxn>(tx: &mut T, at: Option<Timestamp>) -> BrokerResult<Source> {
+    let mut policy: SpacePolicy = decode(&tx.get(policy_key()).await?.ok_or_else(denied)?)?;
     let plan = policy.succession.as_ref().ok_or_else(denied)?;
     let previous = match tx.get(current_key()).await? {
         Some(bytes) => decode::<Appointment>(&bytes)?.statement.new_broker,
@@ -771,7 +812,10 @@ async fn source<T: ApplyTxn>(tx: &mut T) -> BrokerResult<Source> {
     let mut devices = Devices::new();
     for (&device, entry) in &roster.members {
         let cert = &entry.certificate.statement;
-        if device != cert.device || entry.principal != cert.principal || entry.guest.is_some() {
+        if device != roster.slot(cert.principal, cert.device)
+            || entry.principal != cert.principal
+            || entry.guest.is_some()
+        {
             return Err(denied());
         }
         devices.insert(device, (cert.principal, cert.device_key));
@@ -791,6 +835,21 @@ async fn source<T: ApplyTxn>(tx: &mut T) -> BrokerResult<Source> {
         {
             return Err(denied());
         }
+    }
+    if plan.group.is_some() {
+        let at = at.max(state.last_at).unwrap_or_default();
+        let admins = devices
+            .values()
+            .map(|(p, _)| *p)
+            .filter(|p| {
+                crate::policy::holds(&policy.rights_at(*p, at), crate::policy::rights::ADMIN)
+            })
+            .collect();
+        policy
+            .succession
+            .as_mut()
+            .ok_or_else(denied)?
+            .electorate(admins)?;
     }
     let blobs = tx
         .get_sequenced(StateTable::Registers, crate::blob::inventory_key())
@@ -828,6 +887,7 @@ pub async fn propose<P: JournalApplier, J: JournalStore>(
         space,
         successor,
         Phase::Inspect,
+        None,
     )
     .await?
     .0)
@@ -840,6 +900,7 @@ enum Phase<'a> {
     Reopen(&'a Appointment),
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn checkpoint<P: JournalApplier, J: JournalStore>(
     primary: &P,
     authority: &J,
@@ -848,6 +909,7 @@ async fn checkpoint<P: JournalApplier, J: JournalStore>(
     space: SpaceId,
     successor: VerifyingKey,
     phase: Phase<'_>,
+    at: Option<Timestamp>,
 ) -> BrokerResult<(Proposal, Source)> {
     let pending = match phase {
         Phase::Resume(appointment) | Phase::Reopen(appointment) => Some(appointment),
@@ -892,7 +954,17 @@ async fn checkpoint<P: JournalApplier, J: JournalStore>(
     {
         return Err(fenced());
     }
-    let source = source(&mut tx).await?;
+    let at = if pending.is_some() {
+        let saved: History = decode(
+            &tx.get_sequenced(StateTable::Registers, history_key())
+                .await?
+                .ok_or_else(fenced)?,
+        )?;
+        Some(saved.decided_at.ok_or_else(fenced)?)
+    } else {
+        at
+    };
+    let source = source(&mut tx, at).await?;
     // A complete pair of journals need not include every ordered message.
     // Installation reads this state again under the transfer lock.
     if source.state.gap.is_some() {
@@ -1194,6 +1266,7 @@ pub(crate) async fn inspect<
         space,
         key,
         Phase::Inspect,
+        Some(checked_at),
     )
     .await?;
     let mut proposal = proposal;
@@ -1244,14 +1317,16 @@ pub(crate) async fn inspect<
             .collect(),
     };
     let mut generations = BTreeMap::new();
-    for (&device, &(principal, _)) in &source.devices {
+    for (&slot, entry) in &source.roster.members {
+        let principal = entry.principal;
+        let device = entry.certificate.statement.device;
         let mut tx = journals
             .primary
             .begin_apply(JournalKind::Authority, Scope::Principal(principal), None)
             .await?;
         let (registered, sent) =
             crate::endpoint_state::observed_generation(&mut tx, device).await?;
-        generations.insert(device, registered.max(sent).unwrap_or(0));
+        generations.insert(slot, registered.max(sent).unwrap_or(0));
     }
     let decision = proposal.statement(&source.policy, &source.devices)?;
     let former = SequencerLease::new(proposal.authority.generation, source.previous);
@@ -1298,9 +1373,11 @@ async fn check_devices<P: JournalApplier + Clone + 'static, J: JournalStore + Cl
             return Err(BrokerError::refused(Outcome::NotAdmitted));
         }
     }
-    for (device, (principal, _)) in &source.devices {
-        check_removal(journals, *principal, *device).await?;
-        if journals.is_revoked(*principal, *device).await? {
+    for entry in source.roster.members.values() {
+        let principal = entry.principal;
+        let device = entry.certificate.statement.device;
+        check_removal(journals, principal, device).await?;
+        if journals.is_revoked(principal, device).await? {
             tracing::info!("a device or principal at the proposed checkpoint was revoked");
             return Err(BrokerError::refused(Outcome::NotAdmitted));
         }
@@ -1586,7 +1663,7 @@ where
     {
         return Err(fenced());
     }
-    let source = source(&mut read).await?;
+    let source = source(&mut read, None).await?;
     drop(read);
     let plan = source.policy.succession.as_ref().ok_or_else(denied)?;
     let (eligible, required) = plan.quorum(&source.policy.lock)?.required()?;
@@ -1689,6 +1766,7 @@ where
             (true, false) => Phase::Resume(decision),
             (false, false) => Phase::Install(decision),
         },
+        Some(clock.now()),
     )
     .await?;
     let mut proposal = proposal;

@@ -126,7 +126,7 @@ fn local(
         &(&record.policy, &record.group),
     )?;
     let history = History {
-        device: ctx.inner.device,
+        device: super::own_slot(ctx, source)?,
         inspection: statement.anchor.hash,
         settings,
         verified_through,
@@ -281,7 +281,7 @@ fn examine(ctx: &mut Ctx<'_>, review: &FreshDraft) -> Result<(Plan, Option<Signe
             review.reports.clone(),
         )
         .map_err(refused)?;
-    let own = comparison.reports.get(&ctx.inner.device);
+    let own = comparison.reports.get(&here.history.device);
     if own.is_some_and(|report| report.statement != here.history)
         || comparison.settings != here.history.settings
     {
@@ -356,7 +356,7 @@ fn checked(
     if let Some(own) = certificate
         .ballots
         .iter()
-        .find(|b| b.vote.statement.device == ctx.inner.device)
+        .find(|b| b.vote.statement.device == here.history.device)
         && own.report.statement != here.history
     {
         return Err(Outcome::Fenced.into());
@@ -368,6 +368,7 @@ impl Endpoint {
     pub async fn succession_history(&self, offer: Signed<Offer>) -> Result<Signed<History>> {
         self.run(move |ctx| {
             let here = local(ctx, &offer, None)?;
+            super::require_voting_device(ctx, offer.statement.proposal.space, &here.devices)?;
             fresh(ctx, &offer.statement)?;
             Ok(Signed::sign(here.history, ctx.inner.keys().signing())?)
         })

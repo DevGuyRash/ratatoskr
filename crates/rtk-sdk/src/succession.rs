@@ -188,6 +188,32 @@ fn require_complete(tx: &Tx<'_>, record: &space::SpaceRecord, tip: Seq) -> Resul
     Ok(())
 }
 
+fn own_slot(ctx: &Ctx<'_>, space: SpaceId) -> Result<rtk_types::DeviceId> {
+    crate::chain::slot(ctx.tx, space, ctx.principal()?, ctx.inner.device)
+}
+
+fn can_vote(ctx: &Ctx<'_>, space: SpaceId, devices: &Devices) -> Result<bool> {
+    let device =
+        rtk_broker::succession::voting_device(devices, ctx.principal()?).map_err(refused)?;
+    Ok(device == own_slot(ctx, space)?)
+}
+
+fn require_voting_device(ctx: &Ctx<'_>, space: SpaceId, devices: &Devices) -> Result<()> {
+    let device =
+        rtk_broker::succession::voting_device(devices, ctx.principal()?).map_err(refused)?;
+    if device != own_slot(ctx, space)? {
+        rtk_env::log::note!(
+            Refused,
+            rtk_env::log::Step::Admission,
+            "another current device holds this principal's vote",
+            space,
+            device
+        );
+        return Err(HistoryGap::VotingDevice { device }.into());
+    }
+    Ok(())
+}
+
 fn membership(
     ctx: &mut Ctx<'_>,
     proposal: &Proposal,
@@ -208,7 +234,7 @@ fn membership(
     {
         return Err(Outcome::Fenced.into());
     }
-    let policy: rtk_broker::SpacePolicy = ctx
+    let mut policy: rtk_broker::SpacePolicy = ctx
         .tx
         .get(crate::join::BROKER_POLICY, space.as_bytes())?
         .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
@@ -217,10 +243,11 @@ fn membership(
     {
         return Err(Outcome::PolicyInputStale.into());
     }
-    if let Some(group) = policy.succession.as_ref().and_then(|p| p.group.as_ref())
-        && group.principals != administrators(ctx, record, decided_at.unwrap_or(ctx.now))?
+    if let Some(plan) = policy.succession.as_mut()
+        && plan.group.is_some()
     {
-        return Err(Outcome::PolicyInputStale.into());
+        plan.electorate(administrators(ctx, record, decided_at.unwrap_or(ctx.now))?)
+            .map_err(refused)?;
     }
     if policy.succession.as_ref().is_some_and(|p| p.pair.is_some())
         && (crate::pair_service::space(ctx.tx)? != Some(space)
@@ -230,9 +257,14 @@ fn membership(
     }
     let devices: Devices = space::shown_roster(ctx, space)?
         .into_iter()
-        .map(|cert| (cert.device, (cert.principal, cert.device_key)))
-        .collect();
-    if devices.get(&ctx.inner.device)
+        .map(|cert| {
+            Ok((
+                crate::chain::slot(ctx.tx, space, cert.principal, cert.device)?,
+                (cert.principal, cert.device_key),
+            ))
+        })
+        .collect::<Result<_>>()?;
+    if devices.get(&own_slot(ctx, space)?)
         != Some(&(ctx.principal()?, ctx.inner.keys().signing().verifying_key()))
     {
         return Err(Outcome::NotAdmitted.into());
@@ -447,7 +479,9 @@ impl Endpoint {
                 Some(inspected),
             )?;
             ctx.tx.put(INSPECTED, &statement.anchor.hash, &offer)?;
-            if matches!(policy.lock, rtk_identity::MembershipLock::Pair { .. }) {
+            if matches!(policy.lock, rtk_identity::MembershipLock::Pair { .. })
+                && can_vote(ctx, proposal.space, &devices)?
+            {
                 return Err(Outcome::PolicyDenied.into());
             }
             proposal
@@ -581,7 +615,8 @@ impl Endpoint {
         confirmation: Option<Signed<CeremonyConfirmation>>,
     ) -> Result<SuccessionVote> {
         self.run_changed(move |ctx| {
-            let (policy, _, statement) = check(ctx, &proposal, None)?;
+            let (policy, devices, statement) = check(ctx, &proposal, None)?;
+            require_voting_device(ctx, proposal.space, &devices)?;
             // Only another signature needs retirement. A different quorum
             // can include this member without using their vote.
             fresh::require_uncommitted(ctx.tx, statement.space, statement.generation)?;
@@ -693,7 +728,9 @@ impl Endpoint {
             if approved.as_ref() != Some(&proposal) {
                 return Err(Outcome::PolicyDenied.into());
             }
-            if matches!(policy.lock, rtk_identity::MembershipLock::Pair { .. }) {
+            if matches!(policy.lock, rtk_identity::MembershipLock::Pair { .. })
+                && can_vote(ctx, proposal.space, &devices)?
+            {
                 let voted: SuccessionVote = ctx
                     .tx
                     .get(VOTE, space.as_bytes())?
@@ -1106,7 +1143,7 @@ pub(crate) fn ballot_ready(
     }
     let generation = *inspection
         .generations
-        .get(&ctx.inner.device)
+        .get(&own_slot(ctx, space)?)
         .ok_or(Outcome::NotAdmitted)?;
     let local = crate::recovery_evidence::one_space(ctx, space)?;
     if crate::contradiction::device_lost(ctx.tx)?

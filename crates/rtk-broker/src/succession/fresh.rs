@@ -147,6 +147,7 @@ impl Proposal {
             let (principal, key) = devices.get(&device).ok_or_else(denied)?;
             let history = signed.verify(key)?;
             if !eligible.contains(principal)
+                || super::voting_device(devices, *principal)? != device
                 || !voters.insert(*principal)
                 || history.inspection != inspected.anchor.hash
                 || settings
