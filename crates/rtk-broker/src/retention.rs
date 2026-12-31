@@ -594,9 +594,12 @@ where
                         continue;
                     }
                 };
-                // Another history may hold something else from the gap on: hold it back and decide
-                // nothing.
-                if self.undisputed(item.seq).is_err() {
+                // Another history may hold something else from the gap on, and a restored server whose
+                // evidence is incomplete decides nothing at all (§19): hold it back, so that nobody
+                // reads it after its end and everything else goes on.
+                if self.undisputed(item.seq).is_err()
+                    || shared.journals.mode() != crate::ServingMode::Serving
+                {
                     hidden.insert(item.seq);
                     continue;
                 }
