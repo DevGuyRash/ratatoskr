@@ -22,6 +22,7 @@ const TTL: u64 = 9_000;
 on_both! {
     enrollment_crosses_cluster_nodes => enrollment;
     a_minority_holder_stops_and_a_majority_takes_over => cluster;
+    a_member_that_lost_its_raft_state_comes_back_as_another => replaced;
     a_cluster_member_is_answered_beside_all_its_other_requests => room_for_the_cluster;
 }
 
@@ -285,6 +286,118 @@ async fn start_cluster(env: &Env) -> (Vec<Process>, Vec<std::path::PathBuf>, Gat
     )
     .await;
     (brokers, configs, first_gate, second_gate)
+}
+
+/// A member without its Raft state could vote twice in one term. So it stays out until the others
+/// gave its place to another identity, and that one counts for the majority then.
+async fn replaced(env: Env) {
+    let (mut brokers, configs, first_gate, second_gate) = start_cluster(&env).await;
+    let owner = env.org.identity();
+    let mut client = Client::connect(brokers[1].addr, &env.ca, &owner).await;
+    create_when_led(&mut client, &private_space(&owner), "the first majority").await;
+    client.close().await;
+    // The first by its ID is the one that would found a cluster.
+    let lost = brokers.remove(0);
+    lost.stop().await;
+    let state = configs[0].parent().unwrap();
+    let key = |state: &std::path::Path| {
+        rtk_broker::BrokerKeys::load_or_create(state, "rtk.broker.kt")
+            .unwrap()
+            .verifying_key()
+    };
+    let old = key(state);
+    for file in ["raft.db", "raft.db-wal", "raft.db-shm"] {
+        if let Err(error) = std::fs::remove_file(state.join(file)) {
+            assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        }
+    }
+    let (status, said) = Process::refused(&configs[0]).await;
+    assert!(
+        !status.success() && said.contains("lost its Raft state"),
+        "{said}"
+    );
+    std::fs::remove_file(state.join("broker.seed")).unwrap();
+    let new = key(state);
+    let hex = |bytes: &[u8]| data_encoding::HEXLOWER.encode(bytes);
+    let id = |key: &rtk_crypto::VerifyingKey| hex(BrokerId::from_key(key).as_bytes());
+    // Its new identity is not a member of anything, and it says what the others have to write.
+    let (status, said) = Process::refused(&configs[0]).await;
+    assert!(
+        !status.success() && said.contains(&id(&new)) && said.contains(&hex(&new.to_bytes())),
+        "{said}"
+    );
+    let rewrite = |config: &std::path::Path, former: bool| {
+        let text = std::fs::read_to_string(config)
+            .unwrap()
+            .replace(&hex(&old.to_bytes()), &hex(&new.to_bytes()))
+            .replace(&id(&old), &id(&new));
+        let named = format!("path = \"raft.db\"\nformer = [\"{}\"]\n", id(&old));
+        let text = if former {
+            text.replace("path = \"raft.db\"\n", &named)
+        } else {
+            text
+        };
+        std::fs::write(config, text).unwrap();
+    };
+    // Without the name of the one that is gone, the new one would found a cluster of its own.
+    rewrite(&configs[0], false);
+    let (status, said) = Process::refused(&configs[0]).await;
+    assert!(!status.success() && said.contains("`former`"), "{said}");
+    for broker in brokers {
+        broker.stop().await;
+    }
+    for config in &configs {
+        rewrite(config, true);
+    }
+    let mut brokers = futures::future::join_all(
+        configs
+            .iter()
+            .map(|config| Process::spawn(config, None, false)),
+    )
+    .await;
+    let mut client = Client::connect(brokers[1].addr, &env.ca, &owner).await;
+    // Only with the new member's vote can the second broker still agree to anything once the third
+    // is gone. Until the change is through, the old majority was the second and the third.
+    let voters = |state: &std::path::Path| -> Vec<String> {
+        let database = rusqlite::Connection::open(state.join("raft.db")).unwrap();
+        let bytes: Vec<u8> = database
+            .query_row(
+                "SELECT value FROM endpoint_kv WHERE key=?1",
+                [b"broker-raft-state/1".as_slice()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let state: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let configs = state["machine"]["membership"]["membership"]["configs"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        match configs.as_slice() {
+            [voters] => serde_json::from_value(voters.clone()).unwrap(),
+            _ => Vec::new(),
+        }
+    };
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while !voters(configs[1].parent().unwrap()).contains(&id(&new)) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the majority takes the new member in"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    brokers.pop().unwrap().stop().await;
+    create_when_led(
+        &mut client,
+        &private_space(&owner),
+        "the new member counts for the majority",
+    )
+    .await;
+    client.close().await;
+    for broker in brokers {
+        broker.stop().await;
+    }
+    first_gate.stop().await;
+    second_gate.stop().await;
 }
 
 async fn cluster(env: Env) {

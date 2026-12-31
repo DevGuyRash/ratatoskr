@@ -1261,3 +1261,130 @@ async fn the_eighth_unanswered_lookup_closes_a_known_success() {
         (1, 1, 8)
     );
 }
+
+#[path = "live_voice.rs"]
+mod live_voice;
+
+/// §21.2. The module changes on one of the two devices carrying a real media call.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_extension_swap_preserves_a_live_two_way_call() {
+    let media = support::binary("rtk-calls", "rtk-calls-media").await;
+    support::binary("rtk-calls", "rtk-forwarder").await;
+    let config = format!(
+        "[calls]\nbind_ip=\"127.0.0.1\"\nmeasured_downlink_bps=160000\ncomponent_directory={:?}\n",
+        media.parent().unwrap()
+    );
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let (mut agents, _broker, remote) = provisioned::team(&env, &[&config, &config]).await;
+    let mut daemon = agents.pop().unwrap();
+    let peer = agents.pop().unwrap();
+    let old = echo_variant(None, 0, b'1');
+    let new = echo_variant(None, 0, b'2');
+    provision(daemon.state.path(), vec![old, new.clone()], unhurried());
+    daemon.restart().await;
+    let me = attach(&daemon, &remote).await;
+    let other = attach(&peer, &remote).await;
+    let space = join::space(
+        &daemon,
+        rtk_types::Confidentiality::Sealed,
+        vec!["call.sframe".parse().unwrap()],
+    )
+    .await;
+    join::admit(&daemon, &peer, space).await;
+    let thread = main_thread(&daemon, space).await;
+    let e = Endpoint {
+        daemon,
+        space,
+        thread,
+        principal: me.principal,
+    };
+    e.authorize(&[
+        "test:run",
+        "ext:install",
+        "ext:grant:plaintext",
+        "ext:grant:output",
+        "ext:grant:state",
+    ])
+    .await;
+    let first = e.install().await;
+    let next = Generation(first.generation.0 + 1);
+    let grants = e.generation_grants(&first, next, 20).await;
+    let role = e
+        .daemon
+        .call::<ops::RoleCreate>(&RoleWriteRequest {
+            space,
+            role: "callers".into(),
+            if_generation: Generation(0),
+            rights: vec!["call:start".parse().unwrap(), "call:join".parse().unwrap()],
+            constraints: vec![],
+            holders: vec![me.principal, other.principal],
+            parents: vec![],
+            expires: None,
+            reason: "talk while updating".into(),
+            stop: vec![],
+        })
+        .await;
+    assert_eq!(role.reply.outcome(), Some(&Outcome::DurablyQueued));
+    for endpoint in [&e.daemon, &peer] {
+        until("the call role is sequenced", || async {
+            completed(
+                endpoint
+                    .call::<ops::AuthorityGet>(&AuthorityRequest {
+                        space,
+                        principal: other.principal,
+                        operation: Some("call:join".into()),
+                        thread: None,
+                    })
+                    .await,
+            )
+            .decision
+            .is_some_and(|d| d.allowed)
+        })
+        .await;
+    }
+    let start = completed(
+        e.daemon
+            .call::<ops::CallStart>(&CallStartRequest {
+                space,
+                thread,
+                hidden_speaking: true,
+                wake: Default::default(),
+                wake_targets: vec![],
+            })
+            .await,
+    );
+    let call = CallRequest {
+        announcement: start.call.announcement,
+    };
+    completed(e.daemon.call::<ops::CallJoin>(&call).await);
+    until("peer sees the announced call", || async {
+        !completed(
+            peer.call::<ops::CallList>(&PageRequest {
+                space: Some(space),
+                ..Default::default()
+            })
+            .await,
+        )
+        .items
+        .is_empty()
+    })
+    .await;
+    completed(peer.call::<ops::CallJoin>(&call).await);
+    live_voice::heard(&peer, other.device, &e.daemon, &call).await;
+    let (swap, ()) = tokio::join!(
+        e.swap(&new, grants),
+        live_voice::heard(&e.daemon, me.device, &peer, &call)
+    );
+    let swap = completed(swap);
+    assert!(!swap.rolled_back);
+    assert_eq!(swap.generation, next);
+    for endpoint in [&e.daemon, &peer] {
+        let status = completed(endpoint.call::<ops::CallMediaStatus>(&call).await);
+        assert!(status.connected);
+        assert_eq!(status.call.participants.len(), 2);
+        completed(endpoint.call::<ops::CallAudioRead>(&call).await);
+    }
+    live_voice::heard(&e.daemon, me.device, &peer, &call).await;
+    live_voice::heard(&peer, other.device, &e.daemon, &call).await;
+    completed(e.daemon.call::<ops::CallEnd>(&call).await);
+}

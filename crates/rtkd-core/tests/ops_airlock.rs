@@ -467,9 +467,7 @@ async fn future_invitation(
         rtk_codec::from_slice::<wire::Card>(&cards.cards[0].1).unwrap()
     };
     let recipient = carol.principal();
-    let template = alice
-        .release_template(rtk_policy::SpaceTemplate::Direct)
-        .unwrap();
+    let template = rtk_policy::TemplateDocument::builtin(rtk_policy::SpaceTemplate::Direct);
     let rtk_sdk::DirectSpace::Proposed { invitation, .. } = alice
         .endpoint()
         .open_direct(template, recipient, true, None)
@@ -702,9 +700,7 @@ async fn local_team_admission_stops_when_independent_witnesses_are_required() {
     assert_eq!(local.label, rtk_types::ConfidentialityLabel::Sealed);
     assert!(local.members.contains(&peer.principal()));
 
-    let template = creator
-        .release_template(rtk_policy::SpaceTemplate::Team)
-        .unwrap();
+    let template = rtk_policy::TemplateDocument::builtin(rtk_policy::SpaceTemplate::Team);
     let options = rtk_sdk::space_management::CreationOptions {
         name: "witnessed team".into(),
         policy: None,

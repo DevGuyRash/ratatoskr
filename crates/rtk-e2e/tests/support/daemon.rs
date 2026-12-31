@@ -315,6 +315,7 @@ async fn canonical(backend: super::common::Backend) {
             broker: broker_key,
             anchor: bootstrap.anchor.clone(),
             addresses: vec![address.ip()],
+            behind_proxy: false,
         });
     }
     a.restart().await;

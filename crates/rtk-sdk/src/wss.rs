@@ -93,9 +93,20 @@ pub struct WssConnector {
     limits: Limits,
     previous: Option<Previous>,
     required_proven: Vec<rtk_types::CapabilityId>,
+    behind_proxy: bool,
 }
 
 impl WssConnector {
+    /// The broker's operator says that a reverse proxy ends TLS in front of it. The exporter would
+    /// bind to the proxy alone, so the proof is made without it (§4.9). Take this from what the
+    /// operator provisioned and never from the connection itself: whoever sits in the middle would
+    /// say the same.
+    #[must_use]
+    pub fn behind_proxy(mut self, behind_proxy: bool) -> Self {
+        self.behind_proxy = behind_proxy;
+        self
+    }
+
     /// Refresh routing to the same provisioned destination without losing the
     /// previous HTTPS session's cleanup obligation or the evidence policy.
     pub fn replace_network(&mut self, network: Network) {
@@ -129,6 +140,7 @@ impl WssConnector {
         WssConnector {
             previous: None,
             required_proven: Vec::new(),
+            behind_proxy: false,
             network,
             destination,
             limits: Limits {
@@ -199,7 +211,7 @@ impl Connector for WssConnector {
                 unclosed,
                 max_frame_len: self.limits.response_bytes,
             },
-            Some(exporter),
+            (!self.behind_proxy).then_some(exporter),
         ))
     }
 }

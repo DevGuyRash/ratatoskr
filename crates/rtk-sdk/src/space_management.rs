@@ -144,7 +144,7 @@ const MAX_RESTRICTED_REGISTERS: usize = 256;
 /// join it.
 pub(crate) fn policy_shape(ctx: &Ctx<'_>, policy: &SpacePolicy, group: &GroupPolicy) -> Result<()> {
     // PC-13 also applies before a fork can request approval or a policy can be queued.
-    group.profile.ciphersuite()?;
+    rtk_mls::suite_of(group.profile)?;
     if policy.tightenings.iter().any(|r| !r.valid()) {
         return Err(Outcome::PolicyDenied.into());
     }
@@ -530,21 +530,23 @@ impl Endpoint {
             )?
             .label;
             let audience = BTreeSet::from([ctx.principal()?]);
-            let mut weaker = crate::derivation::requires_declassification(
-                ctx,
-                &sources,
-                &planned.policy,
-                planned.space,
-                destination_label,
-                &audience,
-            )?;
+            let mut weaker = false;
             for source in &sources {
                 let record = space::load(ctx.tx, source.space)?;
                 space::require_sendable(&record)?;
                 if !record.policy.holds_at(ctx.principal()?, "project", ctx.now) {
                     return Err(Outcome::PolicyDenied.into());
                 }
-                if destination_label > space::info(ctx, source.space)?.label {
+                let source_weaker = crate::derivation::requires_declassification(
+                    ctx,
+                    &[*source],
+                    &planned.policy,
+                    planned.space,
+                    destination_label,
+                    &audience,
+                )?;
+                crate::derivation::export_floor(ctx, &record, true, source_weaker)?;
+                if source_weaker {
                     weaker = true;
                     if !record
                         .policy

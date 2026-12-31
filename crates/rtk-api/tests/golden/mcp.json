@@ -2650,6 +2650,24 @@
                 "value"
               ],
               "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "Claim a direct child of this request in the same space.",
+              "properties": {
+                "kind": {
+                  "const": "children",
+                  "type": "string"
+                },
+                "value": {
+                  "$ref": "#/$defs/RequestId"
+                }
+              },
+              "required": [
+                "kind",
+                "value"
+              ],
+              "type": "object"
             }
           ]
         },
@@ -10528,6 +10546,10 @@
             "idempotency_key": {
               "$ref": "#/$defs/RequestId"
             },
+            "separate_export": {
+              "description": "Require explicit approval for a separate export that can outlive the source under destination policy.",
+              "type": "boolean"
+            },
             "sources": {
               "items": {
                 "$ref": "#/$defs/MessageRef"
@@ -10600,6 +10622,10 @@
         },
         "idempotency_key": {
           "$ref": "#/$defs/RequestId"
+        },
+        "separate_export": {
+          "description": "Require explicit approval for a separate export that can outlive the source under destination policy.",
+          "type": "boolean"
         },
         "sources": {
           "items": {
@@ -32411,6 +32437,238 @@
     }
   },
   {
+    "name": "call_video_write",
+    "description": "Supply a visible call with a 640 by 360 I420 frame or stop the camera with an empty string. Voice mute and holds also suppress video.",
+    "inputSchema": {
+      "$defs": {
+        "CallVideoInput": {
+          "additionalProperties": false,
+          "description": "One 640 by 360 I420 frame (345600 bytes as padded base64) from the camera chosen by the client after consent, or an empty string to stop.",
+          "properties": {
+            "announcement": {
+              "$ref": "#/$defs/MessageRef"
+            },
+            "pixels": {
+              "contentEncoding": "base64",
+              "maxLength": 5592408,
+              "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
+              "type": "string"
+            }
+          },
+          "required": [
+            "announcement",
+            "pixels"
+          ],
+          "type": "object"
+        },
+        "HeaderDigest": {
+          "pattern": "^header:[a-z2-7]{51}[aq]$",
+          "type": "string"
+        },
+        "MessageRef": {
+          "properties": {
+            "header_digest": {
+              "$ref": "#/$defs/HeaderDigest"
+            },
+            "seq": {
+              "$ref": "#/$defs/Seq"
+            },
+            "space": {
+              "$ref": "#/$defs/SpaceId"
+            }
+          },
+          "required": [
+            "space",
+            "seq",
+            "header_digest"
+          ],
+          "type": "object"
+        },
+        "Seq": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "SpaceId": {
+          "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.call.video_write/1:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "description": "One 640 by 360 I420 frame (345600 bytes as padded base64) from the camera chosen by the client after consent, or an empty string to stop.",
+      "properties": {
+        "announcement": {
+          "$ref": "#/$defs/MessageRef"
+        },
+        "pixels": {
+          "contentEncoding": "base64",
+          "maxLength": 5592408,
+          "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "announcement",
+        "pixels"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false
+    }
+  },
+  {
+    "name": "call_video_read",
+    "description": "Read up to two recent I420 frames from a visible call.",
+    "inputSchema": {
+      "$defs": {
+        "CallRequest": {
+          "additionalProperties": false,
+          "description": "The call announcement identifies the call without duplicating a tier-3 CallId.",
+          "properties": {
+            "announcement": {
+              "$ref": "#/$defs/MessageRef"
+            }
+          },
+          "required": [
+            "announcement"
+          ],
+          "type": "object"
+        },
+        "HeaderDigest": {
+          "pattern": "^header:[a-z2-7]{51}[aq]$",
+          "type": "string"
+        },
+        "MessageRef": {
+          "properties": {
+            "header_digest": {
+              "$ref": "#/$defs/HeaderDigest"
+            },
+            "seq": {
+              "$ref": "#/$defs/Seq"
+            },
+            "space": {
+              "$ref": "#/$defs/SpaceId"
+            }
+          },
+          "required": [
+            "space",
+            "seq",
+            "header_digest"
+          ],
+          "type": "object"
+        },
+        "Seq": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "SpaceId": {
+          "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.call.video_read/1:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "description": "The call announcement identifies the call without duplicating a tier-3 CallId.",
+      "properties": {
+        "announcement": {
+          "$ref": "#/$defs/MessageRef"
+        }
+      },
+      "required": [
+        "announcement"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false
+    }
+  },
+  {
+    "name": "call_speech_read",
+    "description": "Drain PCM16 playback for a named hosted speech or realtime provider after egress.publish declares it.",
+    "inputSchema": {
+      "$defs": {
+        "CallSpeechRequest": {
+          "additionalProperties": false,
+          "description": "Drain audio for one named, currently declared hosted speech provider.",
+          "properties": {
+            "announcement": {
+              "$ref": "#/$defs/MessageRef"
+            },
+            "provider": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "announcement",
+            "provider"
+          ],
+          "type": "object"
+        },
+        "HeaderDigest": {
+          "pattern": "^header:[a-z2-7]{51}[aq]$",
+          "type": "string"
+        },
+        "MessageRef": {
+          "properties": {
+            "header_digest": {
+              "$ref": "#/$defs/HeaderDigest"
+            },
+            "seq": {
+              "$ref": "#/$defs/Seq"
+            },
+            "space": {
+              "$ref": "#/$defs/SpaceId"
+            }
+          },
+          "required": [
+            "space",
+            "seq",
+            "header_digest"
+          ],
+          "type": "object"
+        },
+        "Seq": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "SpaceId": {
+          "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.call.speech_read/1:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "description": "Drain audio for one named, currently declared hosted speech provider.",
+      "properties": {
+        "announcement": {
+          "$ref": "#/$defs/MessageRef"
+        },
+        "provider": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "announcement",
+        "provider"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false
+    }
+  },
+  {
     "name": "blob_write",
     "description": "Stage a bounded chunk in the authenticated caller's namespace; offsets are contiguous and retries must match stored bytes.",
     "inputSchema": {
@@ -36315,7 +36573,7 @@
             },
             {
               "additionalProperties": false,
-              "description": "Record that the human knows the space is contradicted. It stays stopped.",
+              "description": "Record that the human knows the space is contradicted. It stays stopped, except where the\nonly evidence is `evidence-journal-conflict`: then this takes the server's present record\nand the space goes on.",
               "properties": {
                 "space": {
                   "$ref": "#/$defs/SpaceId"
@@ -36835,7 +37093,7 @@
         },
         {
           "additionalProperties": false,
-          "description": "Record that the human knows the space is contradicted. It stays stopped.",
+          "description": "Record that the human knows the space is contradicted. It stays stopped, except where the\nonly evidence is `evidence-journal-conflict`: then this takes the server's present record\nand the space goes on.",
           "properties": {
             "space": {
               "$ref": "#/$defs/SpaceId"

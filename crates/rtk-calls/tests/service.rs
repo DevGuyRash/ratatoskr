@@ -202,8 +202,8 @@ async fn only_a_grant_in_force_admits_a_daemon() {
     assert_eq!(refused.err().unwrap().outcome(), Outcome::PolicyDenied);
     // Whoever answers there with another certificate is not sent the secret.
     words[2] = stranger[2];
-    let refused = Component::connect(&Access::parse(&words.join(" ")).unwrap()).await;
-    assert_eq!(refused.err().unwrap().outcome(), Outcome::TargetUnavailable);
+    let refused = Access::parse(&words.join(" "));
+    assert_eq!(refused.err().unwrap().outcome(), Outcome::PolicyDenied);
 
     let mut fixture = CallFixture::new();
     let (mut first, mut second) = start_call(&mut fixture, &mut running).await;
@@ -216,19 +216,57 @@ async fn only_a_grant_in_force_admits_a_daemon() {
     service.command("revoke", "alice").unwrap();
     let refused = Component::connect(&alice).await.err().unwrap();
     assert_eq!(refused.outcome(), Outcome::PolicyDenied);
-    // Her running call goes on, and Bob's grant is his own.
-    // Only the first participant sent a tone before revocation. A tone from
-    // the second cannot be leftover audio from before the grant was revoked.
-    hear_tone(
-        &mut second,
-        &mut first,
-        fixture.devices[1].certificate.device,
-    )
-    .await;
+    // The daemon never asks to end it. Revocation closes its existing connection.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while running.control(Control::Stats).await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
     first.stop().await.unwrap();
     second.stop().await.unwrap();
-    running.stop().await.unwrap();
     connect(&bob).await.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn one_grant_cannot_take_all_calls() {
+    let service = start(None);
+    let alice = access(&service, "alice");
+    let bob = access(&service, "bob");
+    let mut held = Vec::new();
+    for _ in 0..4 {
+        held.push(connect(&alice).await);
+    }
+    assert_eq!(
+        Component::connect(&alice).await.err().unwrap().outcome(),
+        Outcome::Overloaded
+    );
+    connect(&bob).await.stop().await.unwrap();
+    for call in held {
+        call.stop().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn one_address_cannot_fill_the_handshake_queue() {
+    let service = start(None);
+    let grant = service.command("grant", "alice").unwrap();
+    let access = Access::parse(&grant).unwrap();
+    let address = grant.split_whitespace().nth(1).unwrap();
+    let mut held = Vec::new();
+    let running = connect(&access).await;
+    for _ in 0..15 {
+        held.push(tokio::net::TcpStream::connect(address).await.unwrap());
+    }
+    let mut excess = tokio::net::TcpStream::connect(address).await.unwrap();
+    use tokio::io::AsyncReadExt;
+    let closed = tokio::time::timeout(Duration::from_secs(3), excess.read_u8())
+        .await
+        .unwrap();
+    assert!(closed.is_err());
+    drop(held);
+    running.stop().await.unwrap();
 }
 
 #[tokio::test]

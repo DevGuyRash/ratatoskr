@@ -8,7 +8,7 @@ use rtk_crypto::VerifyingKey;
 use rtk_policy::{CapabilityToken, OperationRequest, Right};
 use rtk_types::{
     DelegateClass, DurationMs, Kind, MessageRef, Outcome, PrincipalId, RequestId, SecretHandleId,
-    Seq, SpaceId, ThreadId, Timestamp, defaults,
+    Seq, SpaceId, ThreadId, Timestamp,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 
@@ -224,7 +224,7 @@ fn capability(
             rights,
             expires: scope
                 .expires
-                .min(ctx.now.saturating_add(defaults::CAPABILITY_TOKEN_LIFETIME)),
+                .min(ctx.now.saturating_add(ctx.bounds()?.longest_token(true))),
             threads: scope.threads.clone(),
             constraints,
         },

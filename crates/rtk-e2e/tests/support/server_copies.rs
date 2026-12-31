@@ -169,6 +169,62 @@ fn a_directory_put_back_with_other_tools_brings_nobody_back() {
     }
 }
 
+/// PRD §19 step 3: the server stays closed until its operator reconciles. Nothing can show what its
+/// own journals lost with the disk, so the operator is shown that and accepts it.
+#[test]
+fn an_operator_accepts_what_a_copy_may_miss_and_the_server_goes_on() {
+    let server = Server::set_up(rtk_testkit::free_port());
+    let running = server.run();
+    let (ada, ada_daemon, ada_id) = server.enroll_agent();
+    let (bob, bob_daemon, bob_id) = server.enroll_agent();
+    let space = open_direct(&ada, &bob_id);
+    say(&ada, &space, "before the copy");
+    hears(&bob, "before the copy");
+    ada_daemon.stop();
+    bob_daemon.stop();
+    running.stop();
+    let aside = server.machine.disk.path().join("aside");
+    cp(&server.directory, &aside);
+    let running = server.run();
+    server.machine.expel(&ada_id);
+    running.stop();
+    std::fs::remove_dir_all(&server.directory).unwrap();
+    cp(&aside, &server.directory);
+
+    let gone = "--original-is-gone";
+    let (done, said) = step(&server.machine, "resume", &server.directory, &[gone]);
+    assert!(!done && said.contains("Repeat each removal"), "{said}");
+    let (_, code) = said.rsplit_once("--accept-loss ").unwrap();
+    let code: String = code.chars().take_while(char::is_ascii_hexdigit).collect();
+    let wrong = "0".repeat(code.len());
+    let (done, said) = step(
+        &server.machine,
+        "resume",
+        &server.directory,
+        &[gone, "--accept-loss", &wrong],
+    );
+    assert!(!done && said.contains("without a code"), "{said}");
+    succeeds(
+        &server.machine,
+        "resume",
+        &server.directory,
+        &[gone, "--accept-loss", &code],
+    );
+
+    let running = server.run();
+    let (ada_daemon, bob_daemon) = (ada.daemon(), bob.daemon());
+    say(&bob, &space, "after the copy");
+    hears(&ada, "after the copy");
+    // What was lost is repeated, which a closed copy refuses.
+    let expelled = server.machine.expel(&ada_id);
+    assert!(expelled["note"].as_str().unwrap().contains(&ada_id));
+    invites(&server);
+    for service in [ada_daemon, bob_daemon] {
+        service.stop();
+    }
+    running.stop();
+}
+
 #[test]
 fn a_copy_never_becomes_the_whole_server_by_a_final_backup() {
     let server = Server::set_up(rtk_testkit::free_port());

@@ -98,6 +98,7 @@ async fn sibling_revocation() {
         broker: rtk_sdk::local_broker::key(&directory).unwrap(),
         anchor: alice.runtime.broker_anchor().await.unwrap(),
         addresses: vec![std::net::Ipv4Addr::LOCALHOST.into()],
+        behind_proxy: false,
     };
     let path = alice.directory.path().join("remote-broker.rce");
     std::fs::write(&path, rtk_codec::to_vec(&provision).unwrap()).unwrap();

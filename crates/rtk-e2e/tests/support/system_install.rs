@@ -983,6 +983,7 @@ async fn base(report: &mut Report, personal: bool) {
                 broker: broker_key,
                 anchor: member.anchor.clone(),
                 addresses: vec![address.ip()],
+                behind_proxy: false,
             })
             .unwrap(),
         )

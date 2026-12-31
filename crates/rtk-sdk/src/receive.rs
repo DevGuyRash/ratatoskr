@@ -350,45 +350,6 @@ fn feedback(tx: &Tx<'_>, message: MessageRef, outcome: Outcome) -> Result<Denial
     Ok(denial)
 }
 
-fn follow_refused(
-    ctx: &Ctx<'_>,
-    annotation: &SignedAnnotation,
-    header: &SignedHeader,
-    sender: PrincipalId,
-    deadline: Timestamp,
-    history_only: bool,
-    constraints: &[u8],
-) -> Result<()> {
-    let recorded = with_savepoint(ctx.tx, || {
-        crate::request::record_refused(
-            ctx,
-            annotation,
-            header,
-            sender,
-            deadline,
-            history_only,
-            constraints,
-        )
-    });
-    let message = annotation.statement.message_ref();
-    match verdict(recorded)? {
-        Ok(()) => rtk_env::log::note!(
-            Debug,
-            rtk_env::log::Step::Reception,
-            "following a locally refused request without its content",
-            message
-        ),
-        Err(outcome) => rtk_env::log::note!(
-            Refused,
-            rtk_env::log::Step::Reception,
-            "request cannot join the shared lifecycle",
-            message,
-            outcome
-        ),
-    }
-    Ok(())
-}
-
 /// Steps 2–5 for an opened message (§6.4), as checked again at every action boundary.
 /// `Ok(Err(_))` is the verdict about the message; `Err(_)` is a fault of this endpoint's own
 /// storage or runtime, which says nothing about the message.
@@ -717,7 +678,7 @@ fn check_quote(ctx: &Ctx<'_>, record: &SpaceRecord, opened: &Opened) -> Result<(
                         }),
                         feed: &feed,
                         managed: &rtk_retention::derivatives::ManagedQuotes::default(),
-                        max_staleness: rtk_types::defaults::BURN_SYNC_MAX_STALENESS,
+                        max_staleness: ctx.bounds()?.burn_sync_max_staleness(),
                         devices: &roster,
                         broker_key: &crate::sequencer::key_at(
                             ctx,
@@ -881,7 +842,11 @@ fn check_request(
         // Admission uses the actual parent envelope and original sequencing time, before
         // validation receipts or request records can attest the contract (PRD §8.4).
         let envelope = crate::space_management::message_envelope(ctx.tx, record, header)?;
-        rtk_retention::policy::AcceptanceContract::c1(payload.deadline).check_evidence(
+        rtk_retention::policy::AcceptanceContract::evidence(
+            payload.deadline,
+            header.closing_windows(),
+        )
+        .check_evidence(
             &envelope,
             &header.burn_class,
             sequenced_at,
@@ -1061,6 +1026,12 @@ pub(crate) fn operation_authority_constraints(
         revocation_as_of,
     )
     .map_err(|error| error.outcome())?;
+    crate::capability::require_lifetime(
+        ctx,
+        &verification.rights,
+        verification.issued_at,
+        verification.expires,
+    )?;
     crate::governance::require_generation(ctx, record, verification.authority_generation, request)?;
     let role_rights = record.policy.rights_at(sender.principal, ctx.now);
     let rules = record.policy.rules(sender.principal).unwrap_or_default();
@@ -2893,6 +2864,7 @@ fn applies_in_order(payload: &Payload) -> bool {
             crate::effect::RECONCILIATION_CONTROL,
             crate::egress::LINK_CREATED_CONTROL,
             crate::egress::REATTEST_CONTROL,
+            crate::bridge_support::PAIR_LINK_CONTROL,
             crate::external::INGEST_DECLARED_CONTROL,
             crate::registrations::NOTIFY_CONTROL,
             crate::gateway_inventory::CONTROL,
@@ -3412,9 +3384,57 @@ fn take_opened(
             receipts,
         )?));
     }
+    // Local trust, time and consent can each stop delivery. They cannot erase a
+    // sequenced request from the history needed to follow its later transitions.
     let deadline = match &opened.body().payload {
         Payload::Request(request) => Some(request.deadline),
         _ => None,
+    };
+    let reproducible = matches!(&opened.body().payload, Payload::Request(r) if r.independently_reproducible_evidence);
+    let inherited = annotation
+        .statement
+        .proven_parent
+        .map(|_| opened.body().lineage.parent_constraints.clone())
+        .unwrap_or_default();
+    let remember_refusal = |ctx: &Ctx<'_>| -> Result<()> {
+        if let Some(deadline) = deadline
+            && header.statement.kind == rtk_types::Kind::Request
+        {
+            let recorded = with_savepoint(ctx.tx, || {
+                crate::request::record_refused(
+                    ctx,
+                    &annotation,
+                    &header,
+                    sender.principal,
+                    deadline,
+                    history_only,
+                    &inherited,
+                )?;
+                if reproducible {
+                    ctx.tx.put(
+                        "request-evidence-contract",
+                        &crate::request::key(message.space, header.statement.request_id),
+                        &true,
+                    )?;
+                }
+                Ok(())
+            });
+            match verdict(recorded)? {
+                Ok(()) => rtk_env::log::note!(
+                    Info,
+                    rtk_env::log::Step::Policy,
+                    "kept refused request metadata for subsequent transitions",
+                    request = header.statement.request_id
+                ),
+                Err(outcome) => rtk_env::log::note!(
+                    Warn,
+                    rtk_env::log::Step::Policy,
+                    "could not establish refused request lineage",
+                    outcome
+                ),
+            }
+        }
+        Ok(())
     };
     // The signed item was opened and its historical sender checked.
     // A request already waiting on local input has a local cutoff too,
@@ -3454,6 +3474,7 @@ fn take_opened(
         }
         judge_item(ctx, record, opened, sender, Boundary::Dispatch)
     });
+    let revocations = ctx.bounds()?.revocation_feed_freshness();
     if !parted
         && !expired_here
         && let Ok(checked) = &judged
@@ -3494,15 +3515,6 @@ fn take_opened(
             return withhold(ctx, record, annotation, header, mls, sender, receipts);
         }
     }
-    // Step 5 may discard the opening. A refused child still inherits its foreign parent's limits.
-    let parent_constraints = match &judged {
-        Ok(item) if annotation.statement.proven_parent.is_some() => {
-            item.opened.body().lineage.parent_constraints.clone()
-        }
-        _ => Vec::new(),
-    };
-    // A local refusal can hide the content, but it cannot dispose of work at
-    // other members. Follow only well-formed requests or a timed-out feed wait.
     let judged = judged.and_then(|checked| {
         if parted {
             Err(Rejection::Step(2, Outcome::NotAdmitted))
@@ -3522,9 +3534,7 @@ fn take_opened(
             if let Some(deadline) = deadline
                 && (facts::marks_in(ctx, record.space)?
                     .revocation
-                    .is_none_or(|(_, read)| {
-                        at.saturating_since(read) > rtk_types::defaults::REVOCATION_FEED_FRESHNESS
-                    })
+                    .is_none_or(|(_, read)| at.saturating_since(read) > revocations)
                     || (header.statement.budget_claim.is_some()
                         && header.statement.policy_generation
                             <= space::header_generation(ctx.tx, record)?
@@ -3549,15 +3559,7 @@ fn take_opened(
                 Outcome::TimedOut,
                 receipts,
             )?;
-            follow_refused(
-                ctx,
-                &annotation,
-                &header,
-                sender.principal,
-                deadline,
-                history_only,
-                &parent_constraints,
-            )?;
+            remember_refusal(ctx)?;
             return Ok(Processed::Done(report));
         }
         // The quote may keep to rules that this device has not seen (§6.7 rule 8, §8.3).
@@ -3600,9 +3602,6 @@ fn take_opened(
                 )?;
                 crate::burn::track_quote(ctx.tx, message, &body)?;
             }
-            let follow = step == 5
-                || parted && step == 2 && outcome == Outcome::NotAdmitted
-                || expired_here && step == 4 && outcome == Outcome::TimedOut;
             let denied = deny(
                 ctx,
                 &annotation,
@@ -3614,16 +3613,8 @@ fn take_opened(
                 outcome,
                 receipts,
             )?;
-            if follow && let Some(deadline) = deadline {
-                follow_refused(
-                    ctx,
-                    &annotation,
-                    &header,
-                    sender.principal,
-                    deadline,
-                    history_only,
-                    &parent_constraints,
-                )?;
+            if matches!(step, 2 | 4 | 5) {
+                remember_refusal(ctx)?;
             }
             return Ok(Processed::Done(denied));
         }

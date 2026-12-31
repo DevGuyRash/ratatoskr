@@ -48,6 +48,7 @@ pub(crate) fn label_input(now: Timestamp) -> LabelInputs {
         member_embedded_sequencer: false,
         operator: OperatorStatementEffects::default(),
         violated_bounds: Default::default(),
+        profile: Default::default(),
     }
 }
 

@@ -113,7 +113,7 @@ pub(crate) fn confirmed(tx: &crate::store::Tx<'_>, generation: u64) -> Result<()
 /// device's are too far apart. The nonce already keeps an old answer out, and which copy is older
 /// is decided by generations and epochs.
 fn require_current(ctx: &Ctx<'_>, at: Timestamp) -> Result<()> {
-    if at.is_fresh(ctx.now, rtk_types::defaults::REVOCATION_FEED_FRESHNESS) {
+    if at.is_fresh(ctx.now, ctx.bounds()?.revocation_feed_freshness()) {
         Ok(())
     } else {
         Err(SdkError::ClocksApart)

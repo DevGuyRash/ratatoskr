@@ -18,7 +18,10 @@ fn an_inner_level_can_only_raise_the_floor_or_shorten_the_ceiling() {
         Outcome::BurnConflictsRetentionFloor
     );
     let now = Timestamp::from_millis(1_000_000);
-    let contract = AcceptanceContract::c1(now.saturating_add(D::from_mins(1)));
+    let contract = AcceptanceContract::evidence(
+        now.saturating_add(D::from_mins(1)),
+        rtk_types::ClosingWindows::default(),
+    );
     let envelope = Envelope::new(
         D::ZERO,
         Ceiling::Finite(D::from_mins(1)),
@@ -51,8 +54,10 @@ fn cited_attachment_must_last_through_dispute_close_even_under_a_longer_live_pol
     let contract = AcceptanceContract {
         independently_reproducible: true,
         request_deadline: sent.saturating_add(D::from_days(2)),
-        acceptance_deadline: D::ZERO,
-        dispute_window: D::from_days(30),
+        windows: rtk_types::ClosingWindows {
+            acceptance: D::ZERO,
+            dispute: D::from_days(30),
+        },
     };
     let end = sent.saturating_add(D::from_days(32));
     let mut envelope = Envelope::new(

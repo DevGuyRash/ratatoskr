@@ -468,6 +468,7 @@ async fn at_authority(env: &Env, org: &authority::Org, site: &Site) -> (Daemon, 
         broker: site.key,
         anchor: site.anchor.clone(),
         addresses: vec![std::net::Ipv4Addr::LOCALHOST.into()],
+        behind_proxy: false,
     };
     std::fs::write(
         state.path().join("remote-broker.rce"),

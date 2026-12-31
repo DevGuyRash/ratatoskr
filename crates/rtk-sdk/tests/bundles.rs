@@ -917,3 +917,43 @@ async fn a_file_beyond_the_receive_window_can_be_retried_after_its_prefix() {
         1
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stale_transport_still_delivers_a_newer_contact_refusal() {
+    let _serial = FAILPOINTS.lock().await;
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 657, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 658, PrincipalKind::Human).await;
+    let (space, _) = offline_history_at(&pki, &broker, &alice, &bob, 0).await;
+    let a = common::consent::online(&broker, &alice).await;
+    let mut rules = common::consent::manifest(&alice).await;
+    rules.base_version = Some(rules.version);
+    rules.version += 1;
+    rules.rules.push(common::consent::rule(
+        rtk_proto::ConsentSubject::Anyone,
+        rtk_proto::ConsentAction::Contact,
+        rtk_proto::ConsentDecision::Deny,
+    ));
+    alice.endpoint.narrow_consent(rules).await.unwrap();
+    let id = alice.endpoint.publish_contact_consent(space).await.unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    let bundle = alice
+        .endpoint
+        .export_bundle(space, Seq(0), rtk_proto::MAX_BUNDLE_LEN, 100_000)
+        .await
+        .unwrap()
+        .remove(0);
+    bob.endpoint.apply_feeds(pki.feeds(5)).await.unwrap();
+    let imported = bob.endpoint.import_bundle(bundle).await.unwrap();
+    assert_eq!(imported.freshness, Some(Outcome::BundleStale));
+    let intro = bob
+        .endpoint
+        .send_introduction(space, alice.principal, bob.principal, "hello".into())
+        .await;
+    assert_eq!(
+        intro.unwrap_err().outcome(),
+        Outcome::DeclinedByRecipientPolicy
+    );
+    a.close().await;
+}

@@ -52,6 +52,8 @@ sudo -u ratatoskr rtkd server init --dir /srv/ratatoskr/server --domain example.
 
 `--domain` is your organization's name, and the part after `@` in your members' names. `--address` is where members reach the server, with `:PORT` unless it is 443. The broker listens on `[::]:PORT` by default. Use `--listen IP:PORT` to restrict it or select IPv4. `--member-address` changes where members connect. The last three options in the example are what every member can read about you. The directory's name has at most 80 bytes.
 
+**A reverse proxy that ends TLS in front of the broker** needs a client certificate that it shows the broker. Name that certificate's authority with `--proxy-ca FILE`. The broker then takes no connection but the proxy's. The certificate members see is the proxy's own, so add `--proxy-authority FILE` if it does not chain to a public authority. The connection file says that a proxy ends TLS, and members' devices then prove who they are without the TLS exporter, which would bind them to the proxy alone. The proxy is trusted to pass everything on and for nothing else. If you put a proxy in front of a running server later, or take it away, set or remove `proxy_ca` in the `[server]` table of `broker.toml`, run `rtkd server proxy --dir DIR`, restart, and hand the new connection file out: with the earlier one no device can connect.
+
 What encrypts the server’s metadata on disk? Choose `--encryption-layer` from `volume`, `storage-layer` and `none`. Give the actual method in `--at-rest-encryption` if applicable. How long can a deleted message survive in backups? Add `--backup-retention-days 14` for two weeks or use 0 for no backups. The maximum is 36,525 days. Omit either answer if unknown. Check the result with `rtkd server check`. Members see the signed declaration in `rtk security readers`, space inventories and message explanations. Without both an explicit layer and method and a retention bound, the server runs with §19 storage marked unqualified. This includes `none` and descriptions without a separate layer. A declaration reports operator practice. It cannot verify disk encryption, backup destruction or journal independence. To change it, edit `encryption_layer`, `at_rest_encryption` or `backup_retention_days` under `[operator]` in `broker/broker.toml` and restart.
 
 The signed audit records a device’s first publication under the transparency log’s scope and a recovery by code under the principal’s scope when the identity service accepts the recovery record. A recovery can still be contested. A sender reports grant issuance and declassification on the authenticated submission of the signed grant control or the weaker destination copy. The broker records this report on acceptance with the message reference, device and time. It learns neither the granted rights nor the selected sources from that report. Members verify the sealed decision. A broker cannot independently verify the contents of a sealed message or detect a sender that omits a report.
@@ -165,6 +167,10 @@ Use the encoded destination IDs from the inventory's `egress_changes[].added`. O
 Publish a higher generation to replace a list. Removing the file does not clear a restriction an endpoint has installed. Re-sign with the current root after a rotation.
 
 ### Review agent consent
+
+Keep the principal's devices in a shared note-to-self. They use it to exchange restrictions, signed allowance renewals, mention pull withdrawals and broker-accepted quiet hours, including a clear. A disconnected device applies what it already knows until it catches up. A pull allowance is specific to the approving device. Check it with `rtk consent ls`. A withdrawal invalidates older approvals on each device that receives it. Named blocks stay private when publishing contact preferences.
+
+Inside a space, stale derivative consent still permits a quote unless the source or the author forbids it. For export, wait for the author's fresh projection. A bridge also needs its own opt-in. A change to one attachment leaves the author's general decision intact.
 
 On an organization-managed agent the approval service must have a matching manifest reviewed by the organization's security owner within 90 days. The daemon asks the service to renew expiring allowances. Without a matching signed reissue the allowances lapse. A local controller review cannot substitute for this approval. Bridge opt-ins keep their own expiry.
 
@@ -502,6 +508,10 @@ For a sequencer that changes address on the local network, configure [LAN discov
 
 Stop `rtkd server run` with Ctrl-C or through your service manager and start it again. Members reconnect by themselves, and what they wrote meanwhile arrives afterwards. To upgrade, stop it, make a backup, replace `rtk` and `rtkd` and start it. Upgrade the server before the members' machines. A backup from before the upgrade lets members read and no more, so it is no way back. Until the first signed release a new version may refuse the server's data: read its release notes first.
 
+### Replace the local server's TLS key
+
+A daemon that runs its own server on this machine keeps two TLS keys in `broker` in its state directory. Its clients accept both. If the first one may have been read by somebody else, stop the daemon, delete `broker/tls-key.pem` and start it again. The second key takes over and a new one is made to follow it. A server set up with `rtkd server init` uses `rtkd server certificate` instead.
+
 ### What runs out
 
 Most things renew themselves while the daemon of whoever holds them runs now and then. These need a person:
@@ -550,7 +560,7 @@ When `regressed` is true, the server has lost device history. Work with outside 
 
 ### Back up
 
-**If you lose the server's disk, you lose the server,** unless it was set up with [its journals in an object store](#come-back-after-the-disk-is-lost). Everything it knows is on that disk, including whom you removed and which actions were carried out. A copy cannot know what happened after it was made: if it simply went on from there, a member you removed yesterday would be back today. With local journals a server running from a copy lets members read and accepts nothing else. Your own daemon does not run beside it. That is for good: set up a new server and invite everybody again. Each member keeps the messages their own machine holds.
+**If you lose the server's disk, you lose what happened since your last backup,** unless it was set up with [its journals in an object store](#come-back-after-the-disk-is-lost). Everything it knows is on that disk, including whom you removed and which actions were carried out. A copy cannot know what happened after it was made: if it simply went on from there, a member you removed yesterday would be back today. With local journals a server running from a copy lets members read and accepts nothing else. Your own daemon does not run beside it. That stays so until you say otherwise. If the original is gone for good, `rtkd server resume --dir DIR --original-is-gone` shows what the copy may miss: removals, revocations and deletions made since, lost messages, and each request with an outside effect whose outcome nobody can tell. It changes nothing and ends with a code. The same command with `--accept-loss CODE` accepts exactly that and makes the copy the server. Then repeat at once what you had removed, revoked or deleted. Devices that hold newer messages stop in those spaces until a person there decides, and their members may need a new space. Each member keeps the messages their own machine holds. Where independent witnesses signed newer journals than the copy has, nothing can be accepted, because it is certain that something is missing: [fill the journals](#come-back-after-the-disk-is-lost) from a partner's copy.
 
 With journals in an object store, `server run` refuses a copy. Make backups as below but use [restore and resume](#come-back-after-the-disk-is-lost) before starting one. Make the backup in a directory that belongs to `ratatoskr`:
 
@@ -583,16 +593,26 @@ A server can go on after its disk or its whole machine is gone, if you decided s
 sudo -u ratatoskr rtkd server init --journals /srv/ratatoskr/journals.toml --backup-retention-days 30 …      # and the rest as in step 1
 ```
 
-Replace 30 with your actual upper bound. The object lock must cover at least seven more days. This is decided once: journals do not move into a store later. `init` copies the credential to `broker/object-store.credentials`; remove the file you made. To change the credential, write a new file with mode 0600 and rename it over that one. No restart is needed.
+Replace 30 with your actual upper bound. The object lock must cover at least seven more days. For a server that already runs, see [below](#move-the-journals-of-an-existing-server). `init` copies the credential to `broker/object-store.credentials`; remove the file you made. To change the credential, write a new file with mode 0600 and rename it over that one. No restart is needed.
 
 Then [add two independent witnesses](#add-independent-witnesses). The store is somebody else's computer. It cannot change or invent anything without being noticed, but it could leave out the newest entries, and only what the witnesses signed shows that.
+
+#### Move the journals of an existing server
+
+Write `journals.toml` as above and stop the server. Then:
+
+```sh
+sudo -u ratatoskr rtkd server journals --dir /srv/ratatoskr/server --to /srv/ratatoskr/journals.toml --backup-retention-days 30
+```
+
+It copies every entry, reads all of them back from the store and only then changes `broker.toml`. If it stops halfway, the server still stands on its own journals: start it or repeat the command. A store that holds another server's journals is refused. Start the server, add witnesses if it has none, and make a new backup at once. A backup from before the move does not know the store. After that you can delete `broker/authority.db` and `broker/evidence.db`.
 
 **Keep these four things, none of them on the server's disk:**
 
 | What | How | How often |
 |---|---|---|
 | The journals | The server writes them to the store | By itself |
-| A backup | `rtkd server backup --dir DIR --to PLACE` | Often: messages since the last one are lost. Also after you change the witnesses or the organization's root |
+| A backup | `rtkd server backup --dir DIR --to PLACE` | Often: messages since the last one are lost |
 | What the witnesses signed last | `rtkd server heads --dir DIR --to PLACE`, which replaces the earlier copy | Every few minutes, with a timer |
 | The witnesses | They run elsewhere | |
 
@@ -603,6 +623,8 @@ rtkd server restore --from BACKUP --witnessed HEADS --dir /srv/ratatoskr/server
 rtkd server resume --dir /srv/ratatoskr/server --original-is-gone
 rtkd server run --dir /srv/ratatoskr/server
 ```
+
+A backup from before you changed the witnesses is brought up to them: the server signs each change and keeps it beside the heads, so copy those again after a change. A backup from before the organization's root was rotated follows the signed rotation from the journal. The new root's own files are not in it. If the operator's daemon held them, install them again with `rtkd org-root install`.
 
 `resume` first reads the journals from the store. If they do not show that nothing is missing, it says what is wrong, for example that the store gave back an older object, and the directory stays a copy. Repeat it when you have a later copy of the heads or the store is whole again. Until then `rtkd broker --config /srv/ratatoskr/server/broker/broker.toml` lets members read. **Do not run that to try a backup out while the server lives:** a copy whose journals turn out to be complete takes the server's place. `rtkd server run` refuses a copy for this reason. The address in the connection file has to lead to the new machine.
 
@@ -626,13 +648,13 @@ rtk confirm PROPOSAL                                                         # s
 
 Acknowledging a space loss leaves its queued messages on the device. If only the server reported the loss, unread messages it still holds can arrive even after acknowledgment. If the device itself saw a longer history, it withholds new messages from others until the original record is back. A longer log alone cannot establish that the missing messages came back. If the device saw only the signed length, it has no copy to compare. Start a new conversation.
 
-**Spaces that the server closes by itself.** `resume` and the broker's log name each space with a missing or conflicting history and the first position the server cannot account for. A deletion names a particular message. If the backup holds a different message at that number, the server preserves it and closes the space. Members can read what survived. The space refuses new messages, webhook registrations and incoming events. Existing registrations can be verified, rotated or removed. The server signs no log length for this space, so a feed refresh gives no new credit for reading to the end. What was decided in it after the backup still counts: who was removed stays out, and what was deleted for everybody is deleted, also on the devices of members who were away. A device can fetch receipts and close statements even for a deletion it learned of before the loss. A message due for deletion at the end of a request stays hidden until the missing messages are back because the journals do not show how the request ended. All other spaces go on. Look for a newer backup **before accepting writes in any space**. Restore it into another directory. The space opens when the backup and journals account for its history. If the server has already accepted writes, switching backups can lose them or put different messages at the same number. Preserve both copies and check what members received before switching. Members of a space that stays closed can continue in a new space. A device that never saw what is missing shows in `rtk space recovery SPACE` that the server lost messages, and keeps what is sent there waiting. That is no contradiction.
+**Spaces that the server closes by itself.** `resume` and the broker's log name each space with a missing or conflicting history and the first position the server cannot account for. A deletion names a particular message. If the backup holds a different message at that number, the server preserves it and closes the space. Members can read what survived. The space refuses new messages, webhook registrations and incoming events. Existing registrations can be verified, rotated or removed. The server signs no log length for this space, so a feed refresh gives no new credit for reading to the end. What was decided in it after the backup still counts: who was removed stays out, and what was deleted for everybody is deleted, also on the devices of members who were away. A device can fetch receipts and close statements even for a deletion it learned of before the loss. A person can still delete a message there that stands before the gap, and one that expires is deleted too: members read both in the server’s signed list of deletions. Sending again what the server had taken before the backup gets the answer it had. The policy cannot change, because a part of each change is a sealed message, and the space takes none. All other spaces go on. Look for a newer backup **before accepting writes in any space**. Restore it into another directory. The space opens when the backup and journals account for its history. If the server has already accepted writes, switching backups can lose them or put different messages at the same number. Preserve both copies and check what members received before switching. Members of a space that stays closed can continue in a new space. A device that never saw what is missing shows in `rtk space recovery SPACE` that the server lost messages, and keeps what is sent there waiting. That is no contradiction.
 
-A message that was sent after the backup and deleted for everybody leaves no such gap. The journals hold the deletion with its proof and its place, and a restored server gives out the same notice again. The same holds for the notice of a secret that was ended, of a request that was ended by force, and, where members take turns, of who may send next. A change of the policy that a person makes is also sent as a message, and that message is lost, so the server closes the space. By default, though, the device that asked for the deletion changes the keys of the space right after it. That change is a message like any other: where it was sent after the backup too, it is lost, and that device reports the loss.
+A message that was sent after the backup and deleted for everybody leaves no such gap. The journals hold the deletion with its proof and its place, and a restored server gives out the same notice again. The same holds for the receipts that a deletion follows from, and for the notice of a secret that was ended, of a request that was ended by force, and, where members take turns, of who may send next. A change of the policy that a person makes is also sent as a message, and that message is lost, so the server closes the space. Each change of the members or their keys is in the journals too, also the one that by default follows a deletion.
 
 **If an earlier build already shows `contradicted`**, check `rtk space recovery SPACE`. Older builds could record `burn head regression` after a restore. Updating does not clear that verdict, and the same warning can also mean the server’s signed time went backwards. Preserve the evidence, check the restore with the operator and compare records with the other members over a separate channel. Follow the contradiction guidance in the report and continue in a new space with the members you trust. Acknowledging a broker loss cannot clear a contradiction.
 
-**A space in which anything was written after the backup cannot go on, also when no person wrote.** The devices of its members compare the log of keys in it by themselves, by default about every half hour while they are online. So only a backup that is minutes old keeps most conversations. The server would give the next message a position under which some members already hold another one, and to them it would look like a server that tells people different things. Nor can members give the server back what it lost: it takes a message only from its sender and at the end of the record. They keep what they hold and go on in a new space, with `rtk dm PRINCIPAL` or `rtk space create`, and say again what the others missed. A space that was made after the backup is lost in the same way.
+**A space in which anything was written after the backup cannot go on, also when no person wrote.** The devices of its members compare the log of keys in it by themselves, by default about every half hour while they are online. So only a backup that is minutes old keeps most conversations. The server would give the next message a position under which some members already hold another one, and to them it would look like a server that tells people different things. Nor can members give the server back what it lost: it takes a message only from its sender and at the end of the record. They keep what they hold and go on in a new space, with `rtk dm PRINCIPAL` or `rtk space create`, and say again what the others missed. A space that was made after the backup comes back with its members, its keys and its policy, and without its messages: it goes on only if the journals account for every place in it.
 
 **When upgrading a server without a `generation` file**, normal startup works only at journal generation zero. If the journal has advanced, check that no other server is using it. Only once the original is stopped, start the intended successor once with `rtk-broker --restore` or `rtkd broker --restored`. The same applies if the file was lost.
 
@@ -695,7 +717,7 @@ On the replacement machine, use `rtkd server resume --dir DIR --original-is-gone
 
 ### Move to another machine or another disk
 
-For a planned move make a final backup. Without one, a copy with local journals cannot take over. If the disk is lost and the journals are in an object store, [restore and resume](#come-back-after-the-disk-is-lost). As long as the old disk still exists there is a way back: run the server from it on its old machine and make the final backup there.
+For a planned move make a final backup. Without one, a copy with local journals takes over only once you [accept what it may miss](#back-up). If the disk is lost and the journals are in an object store, [restore and resume](#come-back-after-the-disk-is-lost). As long as the old disk still exists there is a way back: run the server from it on its old machine and make the final backup there.
 
 1. On the new machine make the account, the directory and the service as above. Leave out `init`, and do not start the service yet.
 2. On the old machine stop the server and make the final backup. It refuses while the broker or your daemon still runs. The old directory never runs again.
@@ -729,7 +751,7 @@ Keep the address that is in the connection file, because members look for the se
 
 ### Enrollment on a cluster
 
-Give every broker its own state directory, `broker.seed`, address and TLS configuration. All nodes must use the same primary, authority and evidence stores, organization anchors, witness policy and lease coordinator. Use either Raft with the same member list and pinned peer links, or PostgreSQL with the same lease database. A standalone broker needs no extra key.
+Give every broker its own state directory, `broker.seed`, address and TLS configuration. All nodes must use the same primary, authority and evidence stores, organization anchors, witness policy and lease coordinator. Use either Raft with the same member list and pinned peer links, or PostgreSQL with the same lease database. A standalone broker needs no extra key. A Raft member that is gone for good, or that lost its Raft state, gives its place to [a new identity](../crates/rtk-broker/README.md#a-member-that-lost-its-raft-state).
 
 Before the first start of a new cluster, create one private file with `(umask 077 && openssl rand 32 > cluster.seed)` in an empty directory. Transfer that same file privately to each node’s state directory and keep a protected backup. It supplies the server’s transparency signer, VRF, member-operated co-signer, private member journal anchors and PostgreSQL enrollment relay key. Keep the object journal key separate. Never copy a node’s `broker.seed` to another node.
 
@@ -737,9 +759,56 @@ Provision the operator’s initial log entry once. For Raft you can do this befo
 
 To move the operator after a node stops, stop its daemon, install the surviving node’s connection file with `rtk connect` after checking its fingerprint, then restart the same daemon with its existing state. The endpoint and broker key change. The organization, log key and VRF stay pinned. Allow the old leases to expire and Raft to elect a leader. A partition without a majority cannot grant a new Raft lease. If an enrollment was interrupted, repeat it with the original invitation on the original device.
 
+### Record the PostgreSQL servers you run on
+
+`rtkd broker --config broker.toml --describe-postgres` starts nothing. It prints the version and settings of each PostgreSQL server the configuration names, as it runs at that moment. Keep the output with the deployment's records and make a new one after changing the server. Settings that can hold a password, such as `primary_conninfo` and `archive_command`, are named without their value. The inventory of a release describes the server its tests ran on, never yours.
+
 ### Several brokers over one PostgreSQL database
 
 `rtkd server` sets up one broker with its databases on its own disk. If you run several brokers over a shared PostgreSQL database and put that database back from a backup, start **every** broker with `rtkd broker --config FILE --restored`. Each one knows only what was started on its own machine.
+
+**The journals belong in a second PostgreSQL cluster** that shares no host, storage, credentials, etcd or backup repository with the first. An object store is the alternative. Create two databases there and name them in the configuration of every broker:
+
+```toml
+[store]
+backend = "postgres"
+conninfo = "host=db1,db2,db3 dbname=ratatoskr user=broker target_session_attrs=read-write"
+ca = "primary-ca.pem"
+client = { tls_cert = "primary-client.pem", tls_key = "primary-client.key" }
+
+[journal.authority]
+backend = "postgres"
+conninfo = "host=journal1,journal2,journal3 dbname=authority user=journal target_session_attrs=read-write"
+ca = "journal-ca.pem"
+client = { tls_cert = "journal-client.pem", tls_key = "journal-client.key" }
+
+[journal.evidence]
+backend = "postgres"
+conninfo = "host=journal1,journal2,journal3 dbname=evidence user=journal target_session_attrs=read-write"
+ca = "journal-ca.pem"
+client = { tls_cert = "journal-client.pem", tls_key = "journal-client.key" }
+```
+
+**The broker shows each server a TLS client certificate** and never a password. Issue one per cluster from a CA of that cluster, so that neither opens the other, with the database user as its common name and an unencrypted PKCS#8 key that only the broker's account can read. On the server, name that CA in `ssl_ca_file` and let the user in with a line such as `hostssl ratatoskr broker 192.0.2.0/24 cert` in `pg_hba.conf`. The broker reads both files for each new connection, so you can replace them while it runs. A certificate that the server refuses stops the start and says why. The `[lease]` table for PostgreSQL and the authority service's database settings take the same `client`.
+
+The broker compares the identities of the two clusters and reads whether commits wait for a quorum. If the journals are in the primary's own cluster, or commits there wait for nobody, it serves and warns at each start: after a restore of the database such journals prove nothing, and work with outside effects stays closed. It cannot see whether two clusters share a disk, a password or a backup repository. That is yours to keep apart.
+
+**Each of the two clusters** (PRD §25 C3): three PostgreSQL 17 or 18 nodes in three failure domains, one primary and two synchronous standbys, with data checksums.
+
+- *Patroni 4 or newer* over three etcd members: `synchronous_mode: quorum`, `synchronous_mode_strict: true` and `synchronous_node_count: 1` in the dynamic configuration, `synchronous_commit: on` among its PostgreSQL parameters, and `mode: required` in the `watchdog` section of each node. Patroni then keeps `synchronous_standby_names` at `ANY 1 (…)`. In strict mode writes wait while no standby is there. Without it Patroni would let them through unreplicated.
+- *CloudNativePG* on Kubernetes: `instances: 3`, and under `postgresql.synchronous` the values `method: any`, `number: 1` and `dataDurability: required`. The value `preferred` lets commits through without a standby and does not qualify.
+- *A managed service* qualifies only if it acknowledges a commit after a second failure domain has it on disk and never falls back to asynchronous replication. The broker reads `synchronous_standby_names`, so a service that replicates in another way is treated as not independent.
+- Set `transaction_timeout` on the broker's role, above the longest replay you expect at a start. Archive the WAL of each cluster to a repository of its own, for example with pgBackRest.
+
+This layout was put together from the documentation ([sources](notes/transparency-retention-operations.md#postgresql-clusters-for-the-primary-and-the-journals)). No failover of a real deployment has been tried with it.
+
+**To move the journals of an existing server there,** write a second configuration that differs only in the journal tables. Stop every broker of the database, then run on one of them:
+
+```sh
+rtk-broker --move-journals new.toml broker.toml
+```
+
+It copies every entry, reads all of them back and compares the heads. It changes no configuration. If it stops halfway, repeat it or start the brokers as before. Afterwards start **every** broker with the new configuration, and make a new backup. One that still used the old journals would write decisions that the others never see. The command also moves journals into an object store. It refuses stores that hold another server's journals, that are not independent, or that have gone on since.
 
 ## Compare a space with another member
 
@@ -752,6 +821,10 @@ Each of you runs `rtk checkpoint --args '{"space":"SPACE_ID"}'` with the same sp
 ### Require another comparison before sending
 
 In the full template policy supplied to `space.create` or `space.update`, set `"checkpoint_before":["approval","secret","billing.transfer"]` to require a separate exchange before each approval, secret message or request whose operation is exactly `billing.transfer`. Use the content kind `request` for every request or `text` for every text message. An empty list clears this rule. Until a peer signs a matching view that covers the new question, the send waits with `verification-stale`, even when the previous agreement is recent. A space without another member cannot complete such a send. The rule covers sending content, so maintenance controls can still get through.
+
+### After a restore that lost part of the record of work
+
+A device remembers the end of each space’s record of work with outside effects. If a restored server shows a record without that end, the device stops the space, and `rtk space recovery SPACE_ID` shows the evidence `evidence-journal-conflict`. It cannot tell an honest restore from a replaced record, so tell your members on another channel that you restored the server. Each of them then runs `rtk space recover --args '{"step":"acknowledge-contradiction","space":"SPACE_ID"}'` and confirms it. The space goes on there. Work that only the lost record showed stays `outcome-unknown: evidence-gap`.
 
 ### Prepare recovery after a member contradicts itself
 
@@ -916,6 +989,8 @@ Three things concern whoever runs the installation:
 
 ## Share a budget between spaces
 
+After a sealed authority change, the sequencer holds new reservations until a rights publisher has processed that change and updated the policy. On `policy-input-stale`, synchronize the publisher before retrying. Outstanding reservations can still settle.
+
 Create a strict controlled parent with `budget.apply`. The space administrator on the endpoint holding that ledger submits `AllocateSpace { parent, child, space, amount, concurrency }` for each space. Give each slice a fresh child ID. The parent sets aside both the money and the concurrent slots before the sequencer can accept a claim. Use that child ID as 32 lowercase hexadecimal digits for the ledger in a request and in `spend:<ledger>` grants. The slice cannot also be used as a local provider ledger. Each space reserves from its own slice without contacting the allocator.
 
 To move funds, submit the same allocation with a lower total first. The sequencer checks outstanding and settled costs before any money returns to the parent. Then increase the other allocation. Keep the original concurrency and space. If an acknowledgement is lost, retry the allocation after the next policy notice. Money and slots stay committed during uncertainty. The SDK's `space_budget` reads the ceiling and concurrency from that notice. A stop blocks local admission immediately and removes the affected spend rights at the broker on the next policy alignment.
@@ -951,6 +1026,12 @@ For `rtk wait-for`, an unknown space or message yields `dependency-missing`. A b
 Use `rtk request get --args` with the same `space` and `request`. Before the sequencer answers, the status can be `durably-queued` and the request has no message reference. At its deadline a silent request reports `timed-out (state unknown)`. Use `rtk explain request` for the lifecycle and any uncertain effect. Check again for a late result. Retrying with the original idempotency key keeps the same request.
 
 The request explanation lists inherited constraints and the latest claiming device’s current declaration. X0 means advisory with no bound on constraints, budget or taint enforcement. An unknown declaration establishes no bound either. Message explanations show the sender’s declaration separately. Lineage records provenance and supplies no security guarantee.
+
+An open evidence hold appears in the request's waiting information with the principals who can resolve it. The requester or appointed authority can use `rtk request resolve`. A dispute from another member can hold the evidence while acceptance proceeds.
+
+For work delegated into another space, keep the device that submitted the child connected to both spaces. It forwards later restrictions and cancellation using the child's own controls. Someone who receives only the child need not join the parent space. See [request ancestry](notes/request-ancestry.md).
+
+To wake after several members take different parts of a job, pass `{"kind":"children","value":"PARENT_REQUEST_ID"}` as the target of `quorum.arrange`. Each named participant counts once on claiming a direct child in this space. The `request` target still counts claims of that request alone. Each individual request has one live claim generation. Both public and private watches use these rules.
 
 ## Open a commitment from another client
 

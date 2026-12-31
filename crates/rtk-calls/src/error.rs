@@ -9,8 +9,10 @@ pub enum Error {
     ParticipantCap,
     #[error("call-audio-queue-full")]
     AudioQueueFull,
-    #[error("video: capability-absent")]
+    #[error("hidden video lacks B4 traffic and bandwidth evidence")]
     VideoUnavailable,
+    #[error("the VP8 media worker is unavailable")]
+    VideoCodec,
     #[error("policy-denied")]
     PolicyDenied,
     #[error("call is not active")]
@@ -45,7 +47,7 @@ pub enum Error {
 impl HasOutcome for Error {
     fn outcome(&self) -> Outcome {
         match self {
-            Self::VideoUnavailable => Outcome::CapabilityAbsent,
+            Self::VideoUnavailable | Self::VideoCodec => Outcome::CapabilityAbsent,
             Self::Nonconforming | Self::PolicyDenied | Self::Conflict => Outcome::PolicyDenied,
             Self::ParticipantCap | Self::AudioQueueFull | Self::Full => Outcome::Overloaded,
             Self::Inactive | Self::Unreachable => Outcome::TargetUnavailable,

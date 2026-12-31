@@ -308,7 +308,7 @@ impl Extensions {
         client: &BrokerClient,
         instance: &Instance,
         added: &[Destination],
-        persists_plaintext_to_disk: bool,
+        keeps_state: bool,
     ) -> Result<()> {
         let _declaring = self.declaring.lock().await;
         self.update(endpoint, instance.space, instance.id, |state| {
@@ -321,7 +321,11 @@ impl Extensions {
             instance.space,
             &[],
             added,
-            persists_plaintext_to_disk,
+            // State is where a module keeps the plaintext that it receives.
+            added
+                .iter()
+                .find(|d| keeps_state && d.kind == DestinationKind::PlaintextExtension)
+                .map(|d| d.id),
         )
         .await
     }
@@ -377,7 +381,7 @@ impl Extensions {
             })
             .collect();
         if !retire.is_empty() {
-            declare(endpoint, client, space, &retire, &[], false).await?;
+            declare(endpoint, client, space, &retire, &[], None).await?;
         }
         self.update(endpoint, space, id, |state| state.declared = keep.to_vec())
             .await
@@ -1812,14 +1816,14 @@ async fn declare(
     space: SpaceId,
     removed: &[Destination],
     added: &[Destination],
-    persists_plaintext_to_disk: bool,
+    persisting: Option<rtk_labels::inventory::DestinationId>,
 ) -> Result<()> {
     let outbox = endpoint
         .update_egress_destinations(
             space,
             removed.iter().map(|d| d.id).collect(),
             added.to_vec(),
-            persists_plaintext_to_disk,
+            persisting,
         )
         .await
         .map_err(domain)?;

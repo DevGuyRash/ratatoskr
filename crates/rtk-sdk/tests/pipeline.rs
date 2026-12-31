@@ -738,6 +738,7 @@ where
                 sequencer: pki.broker.verifying_key(),
             }),
             selection: rtk_sdk::ExportSelection {
+                separate_export: false,
                 sources: vec![message],
                 destination: space,
                 thread: info.main_thread,

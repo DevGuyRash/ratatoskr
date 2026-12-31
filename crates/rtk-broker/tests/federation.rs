@@ -19,8 +19,8 @@ use rtk_broker::federation::{MAX_HOPS, Origin, Peer, PeerMessage, Route};
 use rtk_broker::wire::{
     Accepted, AuthorityAck, ChildSend, IdentityLog, IdentityLogRead, IdentityReceipt,
     IdentitySubmit, JoinCardRead, JoinEvidence, KtPublication, KtPublish, KtPublished,
-    OrgRootSubmit, ParentProof, PeerDirectoryRead, PeerDirectoryResult, PostModeration,
-    RevokeSubmit, SecretRevocationAck,
+    OrgRootSubmit, ParentProof, PeerDirectoryRead, PeerDirectoryResult, PingHook, PingHookAction,
+    PolicyChange, PostModeration, RevokeSubmit, SecretRevocationAck, WebhookDeclare,
 };
 use rtk_crypto::{KeyClass, OsRng, SigningKey, VerifyingKey};
 use rtk_proto::{
@@ -28,7 +28,7 @@ use rtk_proto::{
     Frame, Overloaded, Refused, RevocationId, RevocationTarget, Scope, SendAccepted, SessionId,
     SessionResume, Signed, SignedControllerStatement,
 };
-use rtk_types::{EffectClass, Generation, OrgId, Outcome, Seq, SpaceId};
+use rtk_types::{EffectClass, Generation, OrgId, Outcome, RegistrationId, Seq, SpaceId};
 
 on_both! {
     peered_brokers_carry_a_cross_org_space_both_ways => cross_org_space;
@@ -50,6 +50,7 @@ on_both! {
     the_dialer_retries_when_the_peer_withholds_hello => dial_hello_deadline;
     a_peer_upgrade_timeout_releases_its_socket_and_admission => peer_upgrade_deadline;
     a_question_a_peer_leaves_unanswered_ends_with_its_link => unanswered_question;
+    the_end_of_a_replaced_link_ends_no_question_on_the_new_one => question_after_replacement;
     a_revocation_that_cannot_be_queued_resets_the_link_and_is_replayed => priority_lane_full;
     a_peers_revocation_applies_with_an_expired_credential => expired_credential;
     a_member_homed_at_a_peer_reads_a_principals_journal_at_the_spaces_sequencer => member_journal_reads;
@@ -82,6 +83,7 @@ on_both! {
     journals_a_peer_does_not_send_leave_room_to_look_for_a_space => room_beside_journals;
     a_member_reads_a_journal_that_a_slow_partner_keeps => slow_partner_journal;
     a_real_partner_tells_no_private_space_from_a_missing_one => real_partner;
+    a_partners_member_declares_the_webhooks_its_own_endpoint_serves => partner_declares;
     the_next_answer_tells_no_private_space_from_a_missing_one => next_answer;
     a_removed_device_goes_on_at_once => removed_goes_on;
     answers_that_wait_for_a_device_are_bounded => answers_bounded;
@@ -1578,6 +1580,50 @@ async fn real_partner(env: Env) {
     }
     owner.close().await;
     outsider.close().await;
+    pair.a.stop().await;
+    pair.b.stop().await;
+}
+
+/// A member's own endpoint serves an egress or ingest webhook, also in a space of a partner. The
+/// partner's server records that it exists and whose it is. What it would have to send itself, a ping,
+/// it does not take from a member homed elsewhere, for it would learn the sink (§17.3, §18.7).
+async fn partner_declares(env: Env) {
+    let pair = Pair::new(&env).await;
+    let mut alice = Client::connect(pair.a.addr, &env.ca, &env.org.identity()).await;
+    let mut bob = Client::connect(pair.b.addr, &env.ca, &pair.b_org.identity()).await;
+    let (space, _) = space_with(&mut alice, &mut [&mut bob]).await;
+    let declared = |ingest| WebhookDeclare {
+        space,
+        registration: RegistrationId::from_bytes(random16()),
+        ingest,
+    };
+    let answer = bob.call(&declared(false)).await;
+    assert_eq!(refused(&answer), Outcome::PolicyDenied, "without the right");
+    let mut policy = rtk_broker::SpacePolicy::new_private(alice.id.principal);
+    policy.generation = Generation(2);
+    for role in policy.roles.values_mut() {
+        for right in [
+            rtk_broker::policy::rights::WEBHOOK_EGRESS,
+            rtk_broker::policy::rights::WEBHOOK_INGEST,
+            rtk_broker::policy::rights::WEBHOOK_PING,
+        ] {
+            role.insert(rtk_policy::Right::new(right).unwrap());
+        }
+    }
+    let changed = alice.call(&PolicyChange { space, policy }).await;
+    assert!(!changed.is::<Refused>(), "{:?}", changed.open::<Refused>());
+    for ingest in [false, true] {
+        let answer = bob.call(&declared(ingest)).await;
+        assert!(!answer.is::<Refused>(), "{:?}", answer.open::<Refused>());
+    }
+    let ping = PingHook {
+        space,
+        action: PingHookAction::Inspect(RegistrationId::from_bytes(random16())),
+    };
+    let answer = bob.call(&ping).await;
+    assert_eq!(refused(&answer), Outcome::PolicyDenied);
+    alice.close().await;
+    bob.close().await;
     pair.a.stop().await;
     pair.b.stop().await;
 }
@@ -3905,6 +3951,60 @@ async fn unanswered_question(env: Env) {
         "the asker stopped waiting with the link, after {waited:?}"
     );
     a.stop().await;
+}
+
+/// A peer that links again replaces its old link. The old one ends later, and a question that was
+/// asked over the new one meanwhile is still answered.
+async fn question_after_replacement(env: Env) {
+    let ca = PeerCa::new();
+    let site = Site::main(&env, &ca, "a.peers.test", env.org.id, "a.example");
+    let org = Org::new(false);
+    let key = FakePeer::key_below(site.id());
+    let cert = ca.issue("f.peers.test");
+    let pin = Peer {
+        key: key.verifying_key(),
+        name: "f.peers.test".into(),
+        address: std::net::SocketAddr::from(([127, 0, 0, 1], rtk_testkit::free_port())),
+        roots: vec![ca.root()],
+        orgs: [org.id].into(),
+        kt: peer_kt([org.id]),
+        handle_domains: ["f.example".to_owned()].into(),
+    };
+    let options = Start {
+        trust: Some(vec![env.org.anchor.clone(), org.anchor.clone()]),
+        ..Start::default()
+    };
+    let broker = site.start(&env, vec![pin], options).await;
+    let old = FakePeer::connect(&site, &ca, &cert, key.clone(), None).await;
+    wait_peered(&broker, old.id).await;
+    let mut new = FakePeer::connect(&site, &ca, &cert, key, None).await;
+    wait_peered(&broker, new.id).await;
+    let https = Https::new(broker.addr, &env.ca);
+    let asked = tokio::spawn(async move {
+        let name = rtk_kt::LookupIdentifier::Handle("eve@f.example".into());
+        let body = rtk_codec::to_vec(&name).unwrap();
+        https.request("POST", "/v1/kt/lookup", body, &[]).await
+    });
+    let id = loop {
+        match new
+            .recv(WAIT)
+            .await
+            .expect("the new link gets the question")
+        {
+            PeerMessage::Lookup { id, .. } => break id,
+            _ => continue,
+        }
+    };
+    drop(old);
+    // Long enough for the broker to see that socket close.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(!asked.is_finished(), "the question outlives the old link");
+    new.send(&PeerMessage::Found { id, response: None }).await;
+    // An answer was taken: a link that ends gives 503 instead.
+    let reply = tokio::time::timeout(WAIT, asked).await.unwrap().unwrap();
+    assert_eq!(reply.status, 404);
+    drop(new);
+    broker.stop().await;
 }
 
 /// No revocation is lost on a link that stays up (§18.6): with the link backed up by a peer that

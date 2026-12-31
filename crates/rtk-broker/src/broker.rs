@@ -61,6 +61,7 @@ pub struct BrokerBuilder<P, J> {
     kt_origin: String,
     restored: bool,
     file_fence: Option<rtk_types::Timestamp>,
+    acceptance: Option<crate::journal::Acceptance>,
     embedded: bool,
     postgres: bool,
     behind_proxy: bool,
@@ -92,6 +93,22 @@ pub struct OperatorInclusion {
     /// Its inclusion proof under the checkpoint.
     #[serde(with = "serde_bytes")]
     pub inclusion_proof: Vec<u8>,
+}
+
+/// An earlier entry of the log a broker's statements are in (§3.8), for a monitor that was away
+/// while it was added.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct OperatorEntry {
+    pub log_index: u64,
+    /// What the log committed to: the digest, for a statement.
+    #[serde(with = "serde_bytes")]
+    pub leaf: Vec<u8>,
+    /// Its inclusion proof under the checkpoint of the statement in force.
+    #[serde(with = "serde_bytes")]
+    pub inclusion_proof: Vec<u8>,
+    /// The broker's statement there. `None` where it says that the entry is not one of its own, or
+    /// no longer has it.
+    pub statement: Option<SignedOperatorStatement>,
 }
 
 impl<P, J> BrokerBuilder<P, J>
@@ -149,6 +166,7 @@ where
             kt_origin: "rtk.broker/kt".to_owned(),
             restored: false,
             file_fence: None,
+            acceptance: None,
             embedded: false,
             postgres: false,
             behind_proxy: false,
@@ -211,6 +229,7 @@ where
         self.inclusion = Some(crate::OperatorRelease {
             inclusion,
             consistency: Default::default(),
+            earlier: Vec::new(),
         });
         self
     }
@@ -331,6 +350,12 @@ where
     pub fn restored_after_fencing(mut self, at: rtk_types::Timestamp) -> Self {
         self.restored = true;
         self.file_fence = Some(at);
+        self
+    }
+
+    /// What the operator says to a loss that journals beside the database cannot rule out (§19).
+    pub(crate) fn acceptance(mut self, acceptance: Option<crate::journal::Acceptance>) -> Self {
+        self.acceptance = acceptance;
         self
     }
 
@@ -536,6 +561,7 @@ where
             .restore(
                 self.restored,
                 self.embedded,
+                self.acceptance.as_ref(),
                 &recovery,
                 self.witnessed.as_ref(),
                 self.clock.now(),
@@ -656,7 +682,7 @@ where
         let operator = crate::operator::Publication::open(
             &self.state_dir,
             &self.keys,
-            statement.statement.digest()?,
+            &statement,
             self.inclusion,
             publisher.is_some(),
             self.clock.now(),
@@ -714,9 +740,12 @@ where
         let local_addr = listener
             .local_addr()
             .map_err(|e| BrokerError::Config(e.to_string()))?;
-        let peer_listener = match &federation {
-            Some(federation) => Some(crate::federation::bind(federation).await?),
-            None => None,
+        let (mut peer_listener, federation_addr) = match &federation {
+            Some(federation) => {
+                let (listener, addr) = crate::federation::bind(federation).await?;
+                (Some(listener), Some(addr))
+            }
+            None => (None, None),
         };
         let sources = crate::projection::Sources::new(self.replacements, &self.clock)?;
         let shared = Arc::new(Shared {
@@ -787,6 +816,7 @@ where
         if let Err(error) = shared
             .leases
             .start_raft(
+                &shared.journals.primary,
                 shared.federation.as_ref(),
                 shared.journals.compute().clone(),
                 shared.tracker.clone(),
@@ -799,43 +829,18 @@ where
             shared.tracker.wait().await;
             return Err(error);
         }
+        // Whoever gives this start up while it waits for a majority ends its links too.
+        let given_up = shared.cancel.clone().drop_guard();
         let begin = async {
-            let returned = pending_gaps.filter(|_| report.mode == ServingMode::Serving);
-            // A delayed starter should discover another member's completion
-            // before taking its generation. Check again after journaling marks.
-            recovery
-                .check_start(&shared.journals.primary, &shared.journals.evidence, false)
-                .await?;
-            let (begun, fenced_head) = crate::tenure::begin(&shared, self.restored).await?;
-            if let Some(pending_gaps) = returned {
-                if !begun && !pending_gaps.is_empty() {
-                    let requests = pending_gaps
-                        .values()
-                        .map(|(_, requests)| requests.len())
-                        .sum();
-                    return Err(crate::partner_return::needs_majority(requests));
-                }
-                crate::mirror::boundary("reported")?;
-                for (space, (position, requests)) in pending_gaps {
-                    let owned = crate::space::acquire_space_lease(&shared, space).await?;
-                    shared
-                        .journals
-                        .journal_gaps(space, owned.lease, position, &requests)
-                        .await?;
-                }
-                // No publisher or client runs until every mark is replayable.
-                crate::mirror::boundary("marked")?;
-            }
-            recovery
-                .check_start(
-                    &shared.journals.primary,
-                    &shared.journals.evidence,
-                    report.mode == ServingMode::Serving,
-                )
-                .await?;
-            if recovery.pending().is_some() && report.mode == ServingMode::Serving {
-                crate::mirror::boundary("completed")?;
-            }
+            let marks = pending_gaps.filter(|_| report.mode == ServingMode::Serving);
+            let (begun, fenced_head) = crate::partner_return::finish(
+                &shared,
+                &mut recovery,
+                self.restored,
+                marks,
+                &mut peer_listener,
+            )
+            .await?;
             if noted && report.mode == ServingMode::Serving {
                 std::fs::remove_file(&pending)
                     .or_else(|error| match error.kind() {
@@ -859,6 +864,7 @@ where
                 return Err(error);
             }
         };
+        given_up.disarm();
         crate::tenure::watch(&shared, &sessions, self.restored, begun);
         report.kt_complete = rtk_env::failpoint!("broker.initial_kt_recovery").is_ok()
             && crate::kt::recover(&shared, fenced_head).await;
@@ -996,13 +1002,7 @@ where
             sessions.clone(),
         ));
         shared.tracker.spawn(serve(server, listener));
-        let federation_addr = match peer_listener {
-            Some((peer_listener, addr)) => {
-                crate::federation::start(&shared, peer_listener);
-                Some(addr)
-            }
-            None => None,
-        };
+        crate::federation::start(&shared, peer_listener);
         tracing::info!(%local_addr, broker = ?shared.broker_id(), "broker serving");
         Ok(Broker {
             shared,

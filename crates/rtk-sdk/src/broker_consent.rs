@@ -17,8 +17,9 @@ use crate::store::kind;
 use crate::{BrokerClient, Endpoint, Result, SdkError};
 
 const DISCLOSED: &[u8] = b"broker-consent-filter";
-/// The rules themselves, which a reference alone does not tell apart.
-const DISCLOSED_RULES: &[u8] = b"broker-consent-rules";
+/// Every rule the broker was ever given, under its digest. A reference alone does not tell two
+/// rules apart, and a broker knows what a later selection leaves out.
+const TOLD: &str = "broker-consent-told";
 
 /// The rules of this principal's manifest its broker enforces, which the broker therefore
 /// knows: each is disclosed to host.
@@ -41,21 +42,16 @@ pub(crate) fn disclosed(tx: &crate::store::Tx<'_>) -> Result<bool> {
 }
 
 impl Endpoint {
-    /// The rules of the latest subset this device gave its broker, sent or about to be, with the
-    /// version of that subset: what the host was told last.
-    pub async fn rules_told_to_broker(&self) -> Result<Option<(u64, Vec<ConsentRule>)>> {
+    /// Every rule this device ever gave its broker, sent or about to be, whether or not the
+    /// broker still enforces it: what the host knows.
+    pub async fn rules_told_to_broker(&self) -> Result<Vec<ConsentRule>> {
         self.run(|ctx| {
-            let Some(disclosure) = ctx
+            Ok(ctx
                 .tx
-                .get::<BrokerConsentDisclosure>(kind::SINGLETON, DISCLOSED)?
-            else {
-                return Ok(None);
-            };
-            let rules = ctx
-                .tx
-                .get(kind::SINGLETON, DISCLOSED_RULES)?
-                .ok_or_else(|| crate::store::missing("rules told to the broker"))?;
-            Ok(Some((disclosure.version, rules)))
+                .scan(TOLD, &[])?
+                .into_iter()
+                .map(|(_, rule)| rule)
+                .collect())
         })
         .await
     }
@@ -128,7 +124,10 @@ impl Endpoint {
                 // Recorded before it is sent: if the broker took it and the reply was lost, the
                 // rules count as disclosed and the next publication takes the next version.
                 ctx.tx.put(kind::SINGLETON, DISCLOSED, &disclosure)?;
-                ctx.tx.put(kind::SINGLETON, DISCLOSED_RULES, &selected)?;
+                for rule in &selected {
+                    let digest = rtk_proto::tagged_digest("ratatoskr.consent.told", rule)?;
+                    ctx.tx.put(TOLD, &digest, rule)?;
+                }
                 Ok((
                     rtk_broker::wire::ConsentFilterSubmit {
                         version,

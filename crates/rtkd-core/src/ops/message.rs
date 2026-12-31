@@ -944,6 +944,7 @@ async fn cross_post_endpoint(
         .await
         .map_err(domain)?;
     let selection = rtk_sdk::ExportSelection {
+        separate_export: input.separate_export,
         sources: input.sources,
         destination: input.destination,
         thread: input.thread.unwrap_or(destination.main_thread),

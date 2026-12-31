@@ -154,6 +154,12 @@ impl BoundaryChecks for MirrorBoundary {
             .consent_projections(config.space, [message_view.facts.author].into())
             .await
             .map_err(mapped)?;
+        let freshness = self
+            .endpoint
+            .security_bounds()
+            .await
+            .map_err(mapped)?
+            .consent_freshness();
         match evaluate_derivative_export_kind(
             self.endpoint.now(),
             message_view.facts.author,
@@ -164,7 +170,7 @@ impl BoundaryChecks for MirrorBoundary {
                 platform: config.platform.name().into(),
             },
             Some(config.id),
-            rtk_types::defaults::CONSENT_FRESHNESS,
+            freshness,
         ) {
             Ok(DerivativeExportDecision::Allowed) => Ok(()),
             Ok(_) => Err(Outcome::PolicyDenied.into()),
@@ -545,7 +551,12 @@ impl<T: PlatformTransport> Bridge<T> {
             .consent_projections(config.space, [row.author].into())
             .await
             .map_err(mapped)?;
-        let freshness = rtk_types::defaults::CONSENT_FRESHNESS;
+        let freshness = self
+            .endpoint
+            .security_bounds()
+            .await
+            .map_err(mapped)?
+            .consent_freshness();
         let counts = projections.fresh(row.author, config.space, self.clock.now(), freshness);
         let ran_out =
             counts.is_none() && projections.highest_cg(row.author, config.space).is_some();
@@ -568,6 +579,7 @@ impl<T: PlatformTransport> Bridge<T> {
             // Read after the opt-in: one that arrived during this pass is dated after its start,
             // and would count as none.
             self.clock.now(),
+            freshness,
         ) {
             Ok(delivery) => Ok(Some(delivery.carried_in(self.carrier))),
             // "Not bridged": nothing about it reaches the platform, not even a placeholder.

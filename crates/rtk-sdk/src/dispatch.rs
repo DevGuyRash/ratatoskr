@@ -133,6 +133,21 @@ pub(crate) const PRIORITY: &str = "inbox-priority";
 /// Store an inbox entry; pending entries are indexed, so picking the next dispatch never reads
 /// the settled history.
 pub(crate) fn store_entry(tx: &Tx<'_>, entry: &InboxEntry) -> Result<()> {
+    if entry.state != InboxState::Pending && entry.pending_window.is_some() {
+        // A held entry is no longer queued for automatic delivery. A future
+        // handling retry must compete in its own interval, like any unpaid retry.
+        let mut settled = entry.clone();
+        finish_window(tx, &mut settled, false)?;
+        settled.paid_wake.get_or_insert(WakeLevel::None);
+        rtk_env::log::note!(
+            Debug,
+            rtk_env::log::Step::Policy,
+            "released undecided wake reservation on leaving pending",
+            space = entry.message.space,
+            seq = entry.message.seq
+        );
+        return index_entry(tx, &settled, false);
+    }
     let priority = entry.state == InboxState::Pending
         && receive::message(tx, entry.message.space, entry.message.seq)?
             .is_some_and(|held| held.annotation.statement.wake_granted >= WakeLevel::Urgent);
@@ -507,7 +522,7 @@ fn mention_flag(
         in_roster: true,
         subscribed: crate::ops::subscribed(ctx.tx, record.space, header.thread, me)?,
         // Default mention consent: allowed within the space, no pull (§6.8).
-        pull_allowed: crate::mention::may_pull(ctx.tx, ctx.now, record.space, sender)?,
+        pull_allowed: crate::mention::may_pull(ctx, record.space, sender)?,
         max_level,
         policy_allows: consent.is_allow(),
     };
@@ -1335,8 +1350,19 @@ pub(crate) fn observe_wake(
     recipient: PrincipalId,
 ) -> Result<bool> {
     let stopped = cycles.is_quarantined(sender) && cycles.is_quarantined(recipient);
+    if !cycles.can_track(ctx.clock, sender, recipient) {
+        rtk_env::log::note!(
+            Warn,
+            rtk_env::log::Step::Policy,
+            "active loop history cannot take another edge",
+            space,
+            sender,
+            recipient
+        );
+        return Ok(false);
+    }
     let looped = matches!(
-        cycles.record_edge(ctx.now, sender, recipient)?,
+        cycles.record_edge(ctx.clock, sender, recipient)?,
         rtk_wake::CycleDecision::Quarantine(_)
     );
     if looped && !stopped && ctx.preview.is_none() {
@@ -1421,7 +1447,10 @@ pub(crate) fn register_window(
     let prior = tx.last::<Charges>(ROLE_CHARGES, &sender_key(entry.message.space, entry.sender))?;
     let previous = prior.as_ref().map(|(_, c)| c.window);
     let retry = entry.paid_wake == Some(WakeLevel::None);
-    let at = if retry { ctx.now } else { at };
+    // A sequencer ahead within the clock tolerance must not open several
+    // future local intervals. Keep the real stamps for past catch-up deliveries.
+    let start = start.min(ctx.clock);
+    let at = if retry { ctx.clock } else { at.min(ctx.clock) };
     let signed = crate::authority::wake_limits(&record.policy, entry.sender, at).window();
     let selected = if retry {
         // A due request has no reservation left. Spend in the active interval
@@ -1866,6 +1895,16 @@ fn evaluate_gate(
         let mut ledger = budgets(ctx.tx, limits)?;
         let choice = ledger.choose_wake(&rights, level, me, ctx.now);
         level = choice.level;
+        if !cycles.can_track(ctx.clock, entry.sender, me) {
+            rtk_env::log::note!(
+                Refused,
+                rtk_env::log::Step::Policy,
+                "loop history full for new wake edge, delivered to inbox only",
+                space = message.space,
+                sender = entry.sender
+            );
+            level = WakeLevel::None;
+        }
         if level == WakeLevel::None
             || !ledger.try_consume(ctx.now, entry.sender, me, Some(message.space), None)
         {

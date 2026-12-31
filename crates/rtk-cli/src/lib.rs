@@ -996,6 +996,7 @@ pub struct Invocation {
     pub(crate) passphrase: Option<rtk_crypto::Passphrase>,
     /// The terms of `rtk invite SPACE --link`, told again with the link's URL.
     pub(crate) invited: Option<invite_link::Told>,
+    pub(crate) direct_notify: Option<(rtk_api::dto::Platform, String, rtk_types::SecretHandleId)>,
     pub(crate) bundle_output: Option<PathBuf>,
     pub(crate) replace_backup: Option<PathBuf>,
     /// The program of a delegate this command stays with until it has ended.
@@ -1019,6 +1020,7 @@ impl Invocation {
             uploads: Vec::new(),
             passphrase: None,
             invited: None,
+            direct_notify: None,
             bundle_output: None,
             replace_backup: None,
             delegate_program: None,
@@ -1265,17 +1267,25 @@ fn refusals_note(result: &serde_json::Value) -> Option<String> {
 
 /// PRD §6.14: until a call's media has a §22.4 review record, every human-facing view of the
 /// call says it is unproven. The call views carry the machine-readable status as `assurance`,
-/// directly or under `call`.
+/// directly, under `call` or in the discovery page.
 fn call_media_note(result: &serde_json::Value) -> Option<&'static str> {
-    let status = result
-        .get("assurance")
-        .or_else(|| result.pointer("/call/assurance"))?
-        .as_str()?;
-    matches!(
-        status,
-        "unimplemented" | "implemented-unproven" | "unreviewed"
-    )
-    .then_some("call media is unproven in this build")
+    std::iter::once(result)
+        .chain(result.get("call"))
+        .chain(
+            result
+                .get("items")
+                .and_then(|items| items.as_array())
+                .into_iter()
+                .flatten()
+                .filter(|item| item.get("announcement").is_some()),
+        )
+        .any(|item| {
+            matches!(
+                item.get("assurance").and_then(|s| s.as_str()),
+                Some("unimplemented" | "implemented-unproven" | "unreviewed")
+            )
+        })
+        .then_some("call media is unproven in this build")
 }
 
 /// Find the exit code belonging to a response envelope. Unknown future outcomes remain code 6.
@@ -1469,7 +1479,11 @@ mod tests {
         // A call view, and the media status that holds one.
         let view = serde_json::json!({"active": true, "assurance": "unreviewed"});
         let status = serde_json::json!({"connected": true, "call": view});
-        for result in [view, status] {
+        let page = serde_json::json!({"items": [
+            {"announcement": {}, "assurance": "reviewed"},
+            {"announcement": {}, "assurance": "unreviewed"},
+        ]});
+        for result in [view, status, page] {
             let text = render(&completed(result.clone()), false);
             assert!(text.starts_with("call media is unproven in this build\n"));
             // The state itself follows, unchanged.

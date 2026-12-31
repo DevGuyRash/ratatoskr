@@ -17,9 +17,7 @@ async fn a_pair_cannot_transfer_the_bridge_private_notebook() {
         let endpoint = runtime.endpoint();
         let space = endpoint
             .create_space(
-                runtime
-                    .release_template(rtk_policy::SpaceTemplate::Team)
-                    .unwrap(),
+                rtk_policy::TemplateDocument::builtin(rtk_policy::SpaceTemplate::Team),
                 rtk_sdk::SpaceKind::BridgedPair {
                     bridge: runtime.principal(),
                     platform: "Example Chat".into(),

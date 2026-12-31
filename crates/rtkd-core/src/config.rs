@@ -5,6 +5,7 @@ use crate::{
     operator_files::{self, Writer},
     platform::InstallType,
 };
+use rtk_env::log::{Step, note};
 use rtk_types::{
     DurationMs, Param, PrincipalId, SecretHandleId, WakeLevel, WakeTier,
     defaults::{Unit, Value},
@@ -691,6 +692,42 @@ impl DaemonConfig {
     pub fn bounds(&self) -> &BTreeMap<Param, String> {
         &self.0.bounds
     }
+    /// The security bounds this deployment chose (§3.9), active on the next start.
+    pub fn security_bounds(&self) -> Result<rtk_types::SecurityBounds> {
+        let mut chosen = rtk_types::SecurityBounds::default();
+        for (parameter, text) in &self.0.bounds {
+            let value = bound_value(*parameter, text)?;
+            if *parameter == Param::BackupRetention {
+                continue;
+            }
+            if !rtk_types::SecurityBounds::is_setting(*parameter) {
+                note!(
+                    Refused,
+                    Step::Policy,
+                    "this bound is no setting of a daemon",
+                    parameter = *parameter
+                );
+                return Err(Error::refused(
+                    rtk_types::Outcome::BoundViolated {
+                        parameter: *parameter,
+                    },
+                    "nothing here follows a setting of this bound, so the shipped one stays in force: remove it from [bounds]",
+                ));
+            }
+            // P17: a looser value makes what rests on it unavailable. The guarantee is named, and
+            // the daemon does not start under a promise it does not keep.
+            chosen.set(*parameter, value).map_err(|outcome| {
+                note!(
+                    Refused,
+                    Step::Policy,
+                    "a configured security bound is looser than its limit",
+                    parameter = *parameter
+                );
+                Error::refused(outcome, parameter.spec().depends)
+            })?;
+        }
+        Ok(chosen)
+    }
     pub fn release_signers(&self) -> &[rtk_crypto::VerifyingKey] {
         &self.0.trust.release_signers
     }
@@ -793,12 +830,7 @@ impl DaemonConfig {
                 ));
             }
         }
-        for (parameter, text) in &self.0.bounds {
-            let value = bound_value(*parameter, text)?;
-            parameter
-                .check(value)
-                .map_err(|outcome| Error::refused(outcome, "configured bound"))?;
-        }
+        self.security_bounds()?;
         if self.0.agents.len() > 64 || !(1..=256).contains(&self.0.activation.concurrency) {
             return Err(Error::malformed("agent count or activation concurrency"));
         }
@@ -949,6 +981,8 @@ pub struct ConfigStore {
     path: PathBuf,
     active: String,
     active_operational: rtk_types::OperationalDefaults,
+    active_bounds: rtk_types::SecurityBounds,
+    active_release_signers: Vec<rtk_crypto::VerifyingKey>,
     active_consent: ConsentConfig,
     current: std::sync::Arc<std::sync::Mutex<Current>>,
     pool: std::sync::Arc<rtk_crypto::ComputePool>,
@@ -974,6 +1008,8 @@ impl ConfigStore {
             path,
             active: active.to_toml()?,
             active_operational: active.operational().clone(),
+            active_bounds: active.security_bounds()?,
+            active_release_signers: active.release_signers().to_vec(),
             active_consent: active.consent().clone(),
             current: std::sync::Arc::new(std::sync::Mutex::new(Current { config, file })),
             pool,
@@ -1001,6 +1037,14 @@ impl ConfigStore {
     /// A pending replacement becomes active only after the advertised restart.
     pub fn active_operational(&self) -> &rtk_types::OperationalDefaults {
         &self.active_operational
+    }
+    /// The release signers in force for this running daemon and its agents.
+    pub fn active_release_signers(&self) -> &[rtk_crypto::VerifyingKey] {
+        &self.active_release_signers
+    }
+    /// The security bounds in force for this running daemon and its agents.
+    pub fn active_bounds(&self) -> rtk_types::SecurityBounds {
+        self.active_bounds
     }
     /// The operator's consent lists in force for this running daemon and its agents.
     pub fn active_consent(&self) -> &ConsentConfig {

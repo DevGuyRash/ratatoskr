@@ -195,6 +195,7 @@ pub enum Phone {
     },
     /// The bridge's own words to the person on the telephone.
     Say {
+        resume: Option<String>,
         leg: String,
         text: String,
     },
@@ -579,7 +580,11 @@ impl Delivery {
                         to: target,
                         stream_url,
                     },
-                    Phone::Say { leg, text } => PhoneCommand::Speak { call: leg, text },
+                    Phone::Say { leg, text, resume } => PhoneCommand::Speak {
+                        call: leg,
+                        text,
+                        resume,
+                    },
                     Phone::Reject { leg } => PhoneCommand::Reject { call: leg },
                     Phone::Hangup { leg } => PhoneCommand::Hangup { call: leg },
                 })
@@ -665,6 +670,7 @@ impl Delivery {
         mut checks: BridgeAuthorization,
         projections: &ProjectionStore,
         now: Timestamp,
+        freshness: rtk_types::DurationMs,
     ) -> Result<Self> {
         if matches!(registration.config.mode, Mode::Notify { .. })
             || input.message.space != registration.config.space
@@ -683,7 +689,7 @@ impl Delivery {
                 platform: registration.config.platform.name().into(),
             },
             Some(registration.config.id),
-            rtk_types::defaults::CONSENT_FRESHNESS,
+            freshness,
         ) {
             Ok(DerivativeExportDecision::Allowed) => Ok(()),
             Ok(_) => Err(Outcome::PolicyDenied),

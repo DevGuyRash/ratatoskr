@@ -1137,7 +1137,7 @@ async fn paste(
     )
     .map_err(domain)?;
     let pass = passphrase_of(context, input.passphrase_transfer).await?;
-    let template = endpoint.release_template(rtk_policy::SpaceTemplate::Solo)?;
+    let template = rtk_policy::TemplateDocument::builtin(rtk_policy::SpaceTemplate::Solo);
     let space = endpoint
         .endpoint()
         .prepare_paste(intent, input.expiry, template)

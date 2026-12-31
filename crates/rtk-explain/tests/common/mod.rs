@@ -130,6 +130,7 @@ pub fn snapshot() -> PolicySnapshot {
                 member_embedded_sequencer: false,
                 operator: OperatorStatementEffects::default(),
                 violated_bounds: BTreeSet::new(),
+                profile: Default::default(),
             },
             history: rtk_labels::LabelHistory::new(),
             inventory: rtk_labels::PlaintextInventory {

@@ -846,8 +846,9 @@ async fn dispatch_scoped(
         NotifyAdd | NotifyRemove | NotifyList => {
             apart(move || notify::dispatch(operation, request, context))
         }
-        CallList | CallMediaStatus | CallAudioWrite | CallAudioRead | CallStart | CallJoin
-        | CallLeave | CallEnd | CallMute | CallRecord | CallSetSpeakingMode => {
+        CallList | CallMediaStatus | CallAudioWrite | CallAudioRead | CallVideoWrite
+        | CallVideoRead | CallSpeechRead | CallStart | CallJoin | CallLeave | CallEnd
+        | CallMute | CallRecord | CallSetSpeakingMode => {
             apart(move || call::dispatch(operation, request, context))
         }
         BlobWrite | BlobRead | BlobRemove | BundleExport | BundleImport => {
@@ -1005,6 +1006,7 @@ pub fn space_view(info: &rtk_sdk::SpaceInfo) -> rtk_api::dto::SpaceView {
         space: info.space,
         name: info.name.clone(),
         confidentiality: info.confidentiality,
+        profile: info.profile.into(),
         discoverability: info.discoverability,
         label: info.label,
         policy_generation: info.policy_generation,

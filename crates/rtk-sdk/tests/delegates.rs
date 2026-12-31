@@ -94,6 +94,26 @@ async fn delegate_writes_keep_their_token_attribution_idempotency_and_current_au
         .await
         .unwrap();
     client.wait_accepted(request_outbox, WAIT).await.unwrap();
+    // Looking up a parent must never restart the request as a root.
+    let missing = delegate
+        .request(
+            RequestId::from_bytes([75; 16]),
+            RequestSpec {
+                space,
+                thread,
+                op: "send".into(),
+                args: Vec::new(),
+                capability: token.clone(),
+                deadline: pki.now().saturating_add(DurationMs::from_mins(5)),
+                parent: Some(RequestId::from_bytes([76; 16])),
+                audience: Audience::ThreadSubscribers,
+                wake: rtk_types::WakeLevel::None,
+                wake_targets: Default::default(),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(missing.outcome(), Outcome::DependencyMissing);
     let error = delegate
         .claim(space, thread, real_request, rtk_types::Generation(1))
         .await

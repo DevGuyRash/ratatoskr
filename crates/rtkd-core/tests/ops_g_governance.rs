@@ -1036,9 +1036,7 @@ async fn consent_controller_mutations_require_signed_controller_authority() {
     let space = f.members[2]
         .endpoint()
         .create_space(
-            f.members[2]
-                .release_template(rtk_policy::SpaceTemplate::Team)
-                .unwrap(),
+            rtk_policy::TemplateDocument::builtin(rtk_policy::SpaceTemplate::Team),
             rtk_sdk::SpaceKind::Group,
         )
         .await
@@ -2971,29 +2969,36 @@ async fn opting_in_one_rule_never_discloses_another_with_the_same_reference() {
         )
         .unwrap()
     };
+    let replace = async |version: u64, rules: Vec<ConsentRule>| {
+        let replace = controller(
+            &f,
+            rtk_proto::ControllerStatementBody::ConsentReplace(rtk_proto::ConsentManifest {
+                version,
+                base_version: Some(version - 1),
+                rules,
+                ..old.clone()
+            }),
+            true,
+        );
+        reported(
+            a.call::<ops::ConsentReplace>(&statement(&replace)).await,
+            Outcome::DurablyQueued,
+        );
+        until(|| async {
+            f.members[0]
+                .endpoint()
+                .consent_manifest(alice)
+                .await
+                .unwrap()
+                .is_some_and(|signed| signed.statement.version == version)
+        })
+        .await;
+    };
     let version = old.version + 1;
-    let replace = controller(
-        &f,
-        rtk_proto::ControllerStatementBody::ConsentReplace(rtk_proto::ConsentManifest {
-            version,
-            base_version: Some(old.version),
-            rules: vec![rule(ConsentDecision::Ask), rule(ConsentDecision::Deny)],
-            ..old
-        }),
-        true,
-    );
-    reported(
-        a.call::<ops::ConsentReplace>(&statement(&replace)).await,
-        Outcome::DurablyQueued,
-    );
-    until(|| async {
-        f.members[0]
-            .endpoint()
-            .consent_manifest(alice)
-            .await
-            .unwrap()
-            .is_some_and(|signed| signed.statement.version == version)
-    })
+    replace(
+        version,
+        vec![rule(ConsentDecision::Ask), rule(ConsentDecision::Deny)],
+    )
     .await;
     let published = api::completed(
         a.call::<ops::ConsentBrokerFilter>(&BrokerConsentRequest {
@@ -3004,20 +3009,23 @@ async fn opting_in_one_rule_never_discloses_another_with_the_same_reference() {
     );
     assert_eq!(published.disclosed_to_host.len(), 1);
     // §20: the consent panel marks what the host was told, and only that.
-    let panel = api::completed(
-        a.call::<ops::SecurityAnswer>(&SecurityQuestion::Consent {})
-            .await,
-    );
-    let rtk_labels::TypedAnswer::Consent(panel) = panel.answer() else {
-        panic!("UX-9")
+    let told = async || {
+        let panel = api::completed(
+            a.call::<ops::SecurityAnswer>(&SecurityQuestion::Consent {})
+                .await,
+        );
+        let rtk_labels::TypedAnswer::Consent(panel) = panel.answer() else {
+            panic!("UX-9")
+        };
+        let marked: Vec<_> = panel
+            .rules
+            .iter()
+            .filter(|rule| rule.disclosed_to_host)
+            .map(|rule| (rule.rule, rule.decision.clone()))
+            .collect();
+        (marked, panel.told_before.clone())
     };
-    let told: Vec<_> = panel
-        .rules
-        .iter()
-        .filter(|rule| rule.disclosed_to_host)
-        .map(|rule| (rule.rule, rule.decision.as_str()))
-        .collect();
-    assert_eq!(told, [(0, "ask")]);
+    assert_eq!(told().await, (vec![(0, "ask".to_owned())], vec![]));
     let thread = f.members[1]
         .endpoint()
         .space_info(f.space)
@@ -3048,6 +3056,25 @@ async fn opting_in_one_rule_never_discloses_another_with_the_same_reference() {
             idempotency_key: rtk_types::RequestId::from_bytes([201; 16]),
         })
         .await,
+    );
+    // The host keeps what it was told: neither a later selection nor a changed manifest takes
+    // that back, and the panel names the rule that Alice no longer has.
+    api::completed(
+        a.call::<ops::ConsentBrokerFilter>(&BrokerConsentRequest {
+            rules: vec![],
+            rate_limit: None,
+        })
+        .await,
+    );
+    assert_eq!(told().await, (vec![(0, "ask".to_owned())], vec![]));
+    replace(version + 1, vec![rule(ConsentDecision::Deny)]).await;
+    let (marked, before) = told().await;
+    assert!(marked.is_empty(), "{marked:?}");
+    assert_eq!(
+        before,
+        [format!(
+            "ask requests to me for {bob} everywhere (no expiry)"
+        )]
     );
     a.close().await;
     b.close().await;
@@ -3630,9 +3657,7 @@ async fn the_policy_issuer_states_what_a_member_may_not_do_and_may_disclose() {
     let elsewhere = f.members[0]
         .endpoint()
         .create_space(
-            f.members[0]
-                .release_template(rtk_policy::SpaceTemplate::Team)
-                .unwrap(),
+            rtk_policy::TemplateDocument::builtin(rtk_policy::SpaceTemplate::Team),
             rtk_sdk::SpaceKind::Group,
         )
         .await

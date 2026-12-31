@@ -493,6 +493,16 @@ async fn a_right_that_had_ended_when_the_server_took_the_request_starts_no_work(
     assert_eq!(begun.unwrap_err().outcome(), Outcome::PolicyDenied);
     let used = bob.authorize_tool(message, "send".into(), Vec::new()).await;
     assert_eq!(used.unwrap_err().outcome(), Outcome::PolicyDenied);
+    for member in [&room.alice, &room.carol] {
+        let request = member
+            .endpoint
+            .request_snapshot(room.space, request)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(request.message, Some(message));
+        assert!(member.endpoint.body(message).await.is_err());
+    }
     // Under one that lasts long enough he begins his own work at the first try.
     let bob = (&room.bob, &room.clients[1]);
     let (_, request) = room.asks_under(bob, DurationMs::from_mins(5)).await;
@@ -596,6 +606,7 @@ async fn what_is_made_of_a_message_goes_out_though_the_clock_is_behind() {
         client.wait_accepted(sent, WAIT).await.unwrap();
         let sources = vec![bob.sent_ref(sent).await.unwrap()];
         let copy = bob.export_system(rtk_sdk::ExportSelection {
+            separate_export: false,
             sources,
             destination: to,
             thread: here,
@@ -604,6 +615,36 @@ async fn what_is_made_of_a_message_goes_out_though_the_clock_is_behind() {
             projection: false,
         });
         copy.await.map(drop).unwrap();
+    }
+    room.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stale_projection_allows_in_space_quotes_but_keeps_a_deny() {
+    let room = Room::open(9_891).await;
+    assert_eq!(room.quoted().await, Ok(()));
+    for (cg, value) in [
+        (1, DerivativeValue::WithinSpace),
+        (2, DerivativeValue::Deny),
+    ] {
+        let stale = rtk_policy::ConsentProjection {
+            principal: room.bob.principal,
+            space: room.space,
+            cg,
+            value,
+            bridge_attachments: Default::default(),
+            published_at: rtk_types::Timestamp::UNIX_EPOCH,
+        };
+        room.says("rtk-sdk.derivative-consent", &stale)
+            .await
+            .unwrap();
+        assert_eq!(room.decided().await, [None; 3]);
+        let expected = if cg == 1 {
+            Ok(())
+        } else {
+            Err(Outcome::QuoteDeniedByAuthor)
+        };
+        assert_eq!(room.quoted().await, expected);
     }
     room.close().await;
 }

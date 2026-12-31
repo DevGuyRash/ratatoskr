@@ -196,6 +196,9 @@ async fn an_operator_brings_a_gateway_into_service_and_takes_it_out_again() {
     let status = gateway.call("gateway.status", &json!({}));
     assert_eq!(status["closed"][0]["space"], json!(space), "{status}");
     assert_eq!(status["closed"][0]["authors"], json!([author]), "{status}");
+    let help = status["closed"][0]["explanation"].as_str().unwrap();
+    assert!(help.contains(&format!("rtk consent widen {space}")));
+    assert!(help.contains("publish-derivatives --args"));
     let open = |space| {
         let answer = organization.operation(
             "consent.publish-derivatives",

@@ -609,6 +609,7 @@ async fn a_private_cross_post_is_asked_about_as_privately() {
         let source = w.a.wait_accepted(source, WAIT).await.unwrap();
         w.through(source).await;
         let plan = ExportSelection {
+            separate_export: false,
             sources: vec![w.at(source).await],
             destination,
             thread: bob.space_info(destination).await.unwrap().main_thread,

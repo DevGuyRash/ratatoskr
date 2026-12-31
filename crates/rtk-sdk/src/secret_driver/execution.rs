@@ -354,6 +354,7 @@ impl<G: Gate + Send> Use<'_, G> {
             &issuer,
             key.verifying_key().to_bytes(),
             self.endpoint.now(),
+            self.endpoint.security_bounds().await?.longest_token(true),
         )?;
         let grant = self
             .delivery

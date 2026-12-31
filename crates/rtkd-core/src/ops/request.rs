@@ -123,15 +123,18 @@ pub(super) async fn dispatch(
                         if input.deadline <= now {
                             return Err(Error::refused(Outcome::TimedOut, "request deadline"));
                         }
+                        let longest = endpoint
+                            .endpoint()
+                            .security_bounds()
+                            .await
+                            .map_err(domain)?
+                            .longest_token(true);
                         endpoint
                             .endpoint()
                             .request_capability(
                                 input.space,
                                 input.operation.clone(),
-                                input
-                                    .deadline
-                                    .saturating_since(now)
-                                    .min(rtk_types::defaults::CAPABILITY_TOKEN_LIFETIME),
+                                input.deadline.saturating_since(now).min(longest),
                             )
                             .await
                             .map_err(domain)?
@@ -1079,6 +1082,9 @@ pub(super) fn view(snapshot: RequestSnapshot) -> rtk_api::dto::RequestView {
         outcome,
         accepted,
         wake: None,
-        waiting: None,
+        waiting: (!snapshot.dispute_resolvers.is_empty()).then(|| {
+            let names = snapshot.dispute_resolvers.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ");
+            format!("An open dispute holds the evidence. These principals can resolve it with `rtk request resolve` — {names}.")
+        }),
     }
 }

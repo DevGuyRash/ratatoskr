@@ -444,7 +444,7 @@ fn current_device(ctx: &Ctx<'_>, principal: PrincipalId, device: DeviceId) -> Re
         &log.kt,
         trust,
         ctx.now,
-        rtk_types::defaults::KT_MAX_STALENESS,
+        ctx.bounds()?.kt_max_staleness(),
     ))?
     .is_ok())
 }
@@ -1142,7 +1142,8 @@ impl Endpoint {
             kt.network,
             state.to_owned(),
             self.inner.clock.clone(),
-        )?;
+        )?
+        .held_to(self.security_bounds().await?);
         let proof = crate::transparency::public_lookup(&fetcher, &kt.broker, request)
             .await?
             .ok_or(SdkError::Outcome(Outcome::TargetUnavailable))?;

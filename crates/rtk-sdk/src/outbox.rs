@@ -1004,6 +1004,7 @@ pub(crate) fn carries_content(payload: &Payload) -> Result<bool> {
                     crate::safety::CONTROL,
                     crate::secret_word::CONTROL,
                     crate::blocks::CONTROL,
+                    crate::blocks::CHANGES_CONTROL,
                     crate::openings::CONTROL,
                     crate::admission_key::RECEIVER_CONTROL,
                     crate::admission_key::KEY_CONTROL,
@@ -1320,12 +1321,11 @@ pub(crate) fn queue_checked(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<O
             .iter()
             .filter_map(|a| a.attachment.deadline(ctx.now))
             .min();
-        rtk_retention::policy::AcceptanceContract::c1(request.deadline).check_evidence(
-            &envelope,
-            &burn_class,
-            ctx.now,
-            end,
-        )?;
+        rtk_retention::policy::AcceptanceContract::evidence(
+            request.deadline,
+            ctx.operational()?.closing_windows(),
+        )
+        .check_evidence(&envelope, &burn_class, ctx.now, end)?;
     }
     // Protocol replies may be queued while a confirmation is pending; their content is
     // still held by the same preparation/transmission gate as an ordinary message.
@@ -1509,6 +1509,15 @@ pub(crate) fn queue_checked(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<O
             (Some(StateChange::FollowBurn { grant }), generation)
         }
         Some((change, generation)) => (Some(change), generation),
+        // Everybody counts the windows this deployment chose, so the request says so (§6.5).
+        None if kind == Kind::Request => {
+            let windows = ctx.operational()?.closing_windows();
+            (
+                (windows != rtk_types::ClosingWindows::default())
+                    .then_some(StateChange::Submit(windows)),
+                Generation(0),
+            )
+        }
         None => (None, Generation(0)),
     };
     let meta = SendMeta {
@@ -1662,6 +1671,7 @@ fn takes_back(ctx: &Ctx<'_>, entry: &OutboxEntry, payload: &Payload) -> Result<b
             if name == crate::bridge_approval::DETACHED_CONTROL
                 || name == crate::secret_word::CONTROL
                 || name == crate::blocks::CONTROL
+                || name == crate::blocks::CHANGES_CONTROL
                 || name == crate::openings::CONTROL =>
         {
             Ok(true)
@@ -2745,6 +2755,38 @@ pub(crate) fn for_release(
         }
         None => secret_refusal(ctx, &entry)?,
     };
+    // Both online release and offline bundles must wait for the source ledger
+    // and the signed destination list. A refused control cannot leave a permanent hold.
+    if refusal.is_none() {
+        let declaration = ctx.tx.get::<crate::derivation::Declaration>(
+            crate::derivation::PROJECTION_DECLARATION,
+            &entry.id.0,
+        )?;
+        let disclosure = ctx
+            .tx
+            .get::<OutboxId>("fork-disclosure-carrier", &entry.id.0)?;
+        for carrier in [disclosure, declaration.and_then(|(_, _, id)| id)]
+            .into_iter()
+            .flatten()
+        {
+            let control = load(ctx.tx, carrier)?
+                .ok_or_else(|| crate::store::missing("projection disclosure"))?;
+            match control.state {
+                EntryState::Accepted { seq, .. }
+                    if space::load(ctx.tx, control.space)?.cursor >= seq => {}
+                EntryState::Failed(outcome) => {
+                    refusal = Some(outcome);
+                    break;
+                }
+                _ => return Ok(None),
+            }
+        }
+        if refusal.is_none()
+            && let Some((source, target, _)) = declaration
+        {
+            refusal = verdict(crate::egress::authorize(ctx, source, target))?.err();
+        }
+    }
     if refusal.is_none() && source_hidden(ctx, &entry)? {
         return Ok(None);
     }
@@ -2753,6 +2795,32 @@ pub(crate) fn for_release(
         && let Some(bytes) = body(ctx.tx, &entry)?
     {
         let mut body = crate::store::stored_body(&bytes)?;
+        if matches!(&body.payload, Payload::Control(rtk_proto::ControlPayload::Domain {name, ..}) if name == crate::derivation::CONSENT_CONTROL)
+            && !can_unlink(ctx, &entry)?
+            && (!crate::consent::usable(ctx)?
+                || verdict(crate::derivation::send_check(ctx, entry.id, &body.payload))?.is_err())
+        {
+            // Like a burned draft, an obsolete disclosure grant must never be sent
+            // again. Only the sequenced log can settle a copy already handed over.
+            let retire = match &body.payload {
+                Payload::Control(rtk_proto::ControlPayload::Domain { name, body }) => {
+                    crate::consent::usable(ctx)? || crate::derivation::grants_consent(name, body)?
+                }
+                _ => false,
+            };
+            if retire {
+                crate::derivation::given_up(ctx, entry.space, entry.id, &body.payload)?;
+                unlink_refused(ctx, &entry)?;
+                rtk_env::log::note!(
+                    Warn,
+                    rtk_env::log::Step::Consent,
+                    "withheld obsolete publication pending sequenced evidence",
+                    space = entry.space
+                );
+                fail_burned(ctx, entry, Outcome::PolicyDenied)?;
+                return Ok(None);
+            }
+        }
         if crate::derivation::strip_withdrawn_bridges(ctx, &mut body.payload)? {
             // Preserve the outbox id and generation. Never replace a signature
             // while the broker could still accept the original.
@@ -2800,6 +2868,11 @@ pub(crate) fn for_release(
                             header: held.header,
                             annotation: held.annotation,
                         }));
+                    } else if matches!(body.payload, Payload::Request(_))
+                        && let Some(parent) = entry.meta.parent_request
+                    {
+                        let held = crate::request::require(ctx.tx, entry.space, parent)?;
+                        crate::safety::require_current(ctx, &held)?;
                     }
                     send_audit(ctx, entry.space, &body.payload)
                 },
@@ -2915,11 +2988,13 @@ fn refresh_stale(ctx: &mut Ctx<'_>, entry: &mut OutboxEntry) -> Result<()> {
     store(ctx.tx, entry)
 }
 
-/// After a burn, commit a self-update so the epoch whose keys sealed the burned message ends
-/// and those keys are erased (§8.1). Waits while another commit of this device is pending.
+/// Commit a self-update: after a burn, so the epoch whose keys sealed the burned message ends and
+/// those keys are erased (§8.1), and on schedule, so that a copy of this device's keys stops
+/// opening the space (§7.4). Waits while another commit of this device is pending.
 fn erase(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
     let record = space::load(ctx.tx, space)?;
-    if !record.erasure_pending || record.pending_commit.is_some() || !record.is_followed() {
+    let owed = record.erasure_pending || record.leaf_renewal_due(ctx.inner.device, ctx.now);
+    if !owed || record.pending_commit.is_some() || !record.is_followed() {
         return Ok(());
     }
     defer_held_prepared(ctx, space)?;
@@ -3069,6 +3144,7 @@ fn sendable<T>(
     if crate::contradiction::device_lost(ctx.tx)? {
         return Ok(Vec::new());
     }
+    crate::safety::forward_changes(ctx)?;
     let mut out = Vec::new();
     let rotating = crate::device_rotation::under_way(ctx.tx)?;
     let mut spaces = space::all(ctx.tx)?;
@@ -3120,6 +3196,7 @@ fn sendable<T>(
         // record again, so tell those apart first.
         if !rotating
             && !space.erasure_pending
+            && !space.leaf_renewal_due(ctx.inner.device, ctx.now)
             && !ctx
                 .tx
                 .any_with_prefix(kind::OUTBOX_OPEN, space.space.as_bytes())?
@@ -3215,15 +3292,6 @@ fn sendable<T>(
         working.entry(next.as_ref().map(|entry| entry.id));
         if let Some(entry) = &next
             && crate::derivation::copied_from(ctx, entry, &unread)?
-        {
-            continue;
-        }
-        if let Some(entry) = &next
-            && let Some(carrier) = ctx
-                .tx
-                .get::<OutboxId>("fork-disclosure-carrier", &entry.id.0)?
-            && !load(ctx.tx, carrier)?
-                .is_some_and(|entry| matches!(entry.state, EntryState::Accepted { .. }))
         {
             continue;
         }

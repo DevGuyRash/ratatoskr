@@ -52,6 +52,7 @@ pub async fn new_device(f: &Fixture) -> (tempfile::TempDir, Arc<EndpointRuntime>
             broker: rtk_sdk::local_broker::key(&broker).unwrap(),
             anchor,
             addresses: vec![std::net::Ipv4Addr::LOCALHOST.into()],
+            behind_proxy: false,
         })
         .unwrap(),
     )

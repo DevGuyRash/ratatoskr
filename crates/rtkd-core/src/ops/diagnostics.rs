@@ -2483,6 +2483,7 @@ fn evaluated_preflight(
             .map(|range| rtk_api::dto::LabelHistoryEntry {
                 seq: range.from.seq,
                 label: range.decision.label,
+                profile: range.profile.into(),
                 reasons: range
                     .decision
                     .open_paths
@@ -2741,6 +2742,11 @@ async fn preflight_other(
                 .consent_projections(space, info.members.iter().copied().collect())
                 .await
                 .map_err(domain)?;
+            let freshness = endpoint
+                .security_bounds()
+                .await
+                .map_err(domain)?
+                .consent_freshness();
             let mut withheld_authors = Vec::new();
             let now = endpoint.now();
             for &author in &info.members {
@@ -2754,7 +2760,7 @@ async fn preflight_other(
                 // authorize a future attachment when the author next publishes.
                 let published = preview.registration.and_then(|id| {
                     projections
-                        .fresh(author, space, now, rtk_types::defaults::CONSENT_FRESHNESS)
+                        .fresh(author, space, now, freshness)
                         .map(|projection| projection.bridge_attachments.contains(&id))
                 });
                 if published != Some(true) {
@@ -2799,18 +2805,18 @@ async fn preflight_other(
                 .err();
             let mut withheld_authors = Vec::new();
             if webhook.kind == WebhookKind::Egress {
+                let freshness = endpoint
+                    .security_bounds()
+                    .await
+                    .map_err(domain)?
+                    .consent_freshness();
                 let projections = endpoint
                     .consent_projections(space, info.members.iter().copied().collect())
                     .await
                     .map_err(domain)?;
                 let now = endpoint.now();
                 for &author in &info.members {
-                    let projection = projections.fresh(
-                        author,
-                        space,
-                        now,
-                        rtk_types::defaults::CONSENT_FRESHNESS,
-                    );
+                    let projection = projections.fresh(author, space, now, freshness);
                     if projection.is_none() {
                         withheld_unknown.push(format!("webhook consent for {author}"));
                     }

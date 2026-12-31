@@ -1671,7 +1671,12 @@ impl Base {
         let text = seen
             .iter()
             .filter_map(|seen| serde_json::from_slice::<serde_json::Value>(&seen.body).ok())
-            .find(|body| body["channel"] == user)
+            .find(|body| {
+                body["channel"] == user
+                    && body["text"]
+                        .as_str()
+                        .is_some_and(|text| text.contains("link code is"))
+            })
             .expect("the code goes to the platform account")["text"]
             .as_str()
             .unwrap()

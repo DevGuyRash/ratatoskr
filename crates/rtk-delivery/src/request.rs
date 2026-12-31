@@ -3,7 +3,8 @@ use crate::{DeliveryError, EffectClassification, Result};
 use rtk_crypto::{KeyClass, StatementClass, VerifyingKey};
 use rtk_proto::{Signed, Statement};
 use rtk_types::{
-    DurationMs, EffectClass, Generation, HasOutcome, Outcome, PrincipalId, RequestId, Timestamp,
+    ClosingWindows, DurationMs, EffectClass, Generation, HasOutcome, Outcome, PrincipalId,
+    RequestId, Timestamp,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -92,6 +93,8 @@ pub struct RequestLifecycle {
     dispute_deadline: Option<Timestamp>,
     last_at: Timestamp,
     outcome: Option<Outcome>,
+    #[serde(default)]
+    windows: ClosingWindows,
 }
 impl RequestLifecycle {
     pub fn submit(
@@ -115,7 +118,13 @@ impl RequestLifecycle {
             dispute_deadline: None,
             last_at: submitted_at,
             outcome: Some(Outcome::DurablyQueued),
+            windows: ClosingWindows::default(),
         })
+    }
+    /// The same request with the windows its header states (§6.5).
+    pub fn closing_within(mut self, windows: ClosingWindows) -> Self {
+        self.windows = windows;
+        self
     }
     pub const fn state(&self) -> RequestState {
         self.state
@@ -174,10 +183,10 @@ impl RequestLifecycle {
                     return Err(Outcome::PolicyDenied.into());
                 }
                 let deadline = at
-                    .checked_add(ACCEPTANCE_DEADLINE)
+                    .checked_add(self.windows.acceptance)
                     .ok_or(Outcome::Malformed)?;
                 let dispute = deadline
-                    .checked_add(DISPUTE_WINDOW)
+                    .checked_add(self.windows.dispute)
                     .ok_or(Outcome::Malformed)?;
                 self.state = RequestState::OperationallyClosed;
                 self.close_reason = Some(reason);
@@ -234,7 +243,10 @@ impl RequestLifecycle {
         {
             return Err(Outcome::PolicyDenied.into());
         }
-        self.dispute_deadline = Some(now.checked_add(DISPUTE_WINDOW).ok_or(Outcome::Malformed)?);
+        self.dispute_deadline = Some(
+            now.checked_add(self.windows.dispute)
+                .ok_or(Outcome::Malformed)?,
+        );
         self.acceptance = Some(signed);
         self.state = RequestState::Accepted;
         Ok(())

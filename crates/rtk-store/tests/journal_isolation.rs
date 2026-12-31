@@ -274,6 +274,59 @@ async fn cancelling_after_append_releases_the_scope_for_atomic_multi_page_replay
     }
 }
 
+/// A replay whose time is short keeps each page that it finished (PRD §19).
+#[tokio::test]
+async fn a_page_wise_replay_goes_on_where_it_was_cut_off() {
+    let primary = SqlitePrimaryStore::in_memory().unwrap();
+    let journal = SqliteJournalStore::in_memory().unwrap();
+    let (scope, kind, lease) = (Scope::Deployment, JournalKind::Authority, lease(1));
+    journal
+        .advance_generation(scope, lease.generation, lease.holder)
+        .await
+        .unwrap();
+    let mut head = journal.head(scope).await.unwrap();
+    for n in 1..=200u8 {
+        let key = DedupKey([n; 32]);
+        let next = journal.append_cas(scope, n.into(), lease, head.hash, key, vec![n]);
+        let AppendOutcome::Committed(next) = next.await.unwrap() else {
+            panic!("unexpected duplicate")
+        };
+        head = next;
+    }
+    let applied = async || primary.applied_head(kind, scope).await.unwrap();
+    assert!(
+        !replay_page(&primary, &journal, kind, scope, &apply)
+            .await
+            .unwrap()
+    );
+    assert_eq!(applied().await.position, 128);
+    // The next page is cut off in the middle. The first one stays.
+    let cut = replay_page(&primary, &journal, kind, scope, &|tx, entry| {
+        Box::pin(async move {
+            if entry.position() == 150 {
+                return Err(StoreError::Unavailable);
+            }
+            apply(tx, entry).await
+        })
+    })
+    .await;
+    assert!(matches!(cut, Err(StoreError::Unavailable)));
+    assert_eq!(applied().await.position, 128);
+    assert!(
+        replay_page(&primary, &journal, kind, scope, &apply)
+            .await
+            .unwrap()
+    );
+    assert_eq!(applied().await, head);
+    assert_eq!(
+        primary
+            .state(kind, scope, DedupKey([200; 32]))
+            .await
+            .unwrap(),
+        Some(vec![200])
+    );
+}
+
 /// Until it runs its own program, a process being started holds copies of every open file,
 /// and with them their locks. A finished commit must not stay reserved that long: the next one
 /// in the same scope would be refused, or wait on a clock.

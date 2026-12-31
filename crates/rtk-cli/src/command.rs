@@ -893,6 +893,9 @@ pub struct DmArgs {
     pub new: bool,
     #[arg(long = "from-bridged")]
     pub from_bridged: Option<String>,
+    /// After the peer joins, register fixed-schema updates with your own destination and credential handle.
+    #[arg(long, num_args = 3, value_names = ["PLATFORM", "TARGET", "HANDLE"], requires = "target", conflicts_with_all = ["new", "args", "from_bridged"])]
+    pub notify: Vec<String>,
     /// A short note for the peer's controller; it is shown as untrusted text.
     #[arg(long)]
     pub note: Option<String>,
@@ -1314,7 +1317,7 @@ simple_group!(BridgeOperation { Attach => BridgeAttach, Detach => BridgeDetach, 
 simple_group!(ContactCommand { Set => ContactSet, List => ContactList });
 simple_group!(NotifyCommand { Add => NotifyAdd, Remove => NotifyRemove, List => NotifyList });
 simple_group!(GatewayCommand { Install => GatewayInstall, Examine => GatewayExamine, Start => GatewayStart, Status => GatewayStatus, Stop => GatewayStop });
-simple_group!(CallCommand { List => CallList, Start => CallStart, Join => CallJoin, Leave => CallLeave, End => CallEnd, Mute => CallMute, Record => CallRecord, SetSpeakingMode => CallSetSpeakingMode, MediaStatus => CallMediaStatus, AudioWrite => CallAudioWrite, AudioRead => CallAudioRead });
+simple_group!(CallCommand { List => CallList, Start => CallStart, Join => CallJoin, Leave => CallLeave, End => CallEnd, Mute => CallMute, Record => CallRecord, SetSpeakingMode => CallSetSpeakingMode, MediaStatus => CallMediaStatus, AudioWrite => CallAudioWrite, AudioRead => CallAudioRead, VideoWrite => CallVideoWrite, VideoRead => CallVideoRead, SpeechRead => CallSpeechRead });
 simple_group!(AndonCommand { List ("ls") => AndonList });
 simple_group!(NoticeCommand { Post => NoticePost, Cancel => NoticeCancel, List => NoticeList });
 simple_group!(MentionCommand { Results => MentionResults, Pull => MentionPull });
@@ -2734,10 +2737,20 @@ fn dm_invocation(args: &DmArgs) -> Result<Invocation, SurfaceError> {
         },
         _ => return Err(SurfaceError::Malformed),
     };
-    Ok(Invocation::new(
+    let mut invocation = Invocation::new(
         OperationId::Dm,
         serde_json::to_vec(&request).map_err(|_| SurfaceError::Malformed)?,
-    ))
+    );
+    invocation.direct_notify = match args.notify.as_slice() {
+        [] => None,
+        [platform, target, credential] if !target.is_empty() && target.len() <= 256 => Some((
+            parse_json_id(platform)?,
+            target.clone(),
+            parse_id(credential)?,
+        )),
+        _ => return Err(SurfaceError::Malformed),
+    };
+    Ok(invocation)
 }
 
 fn daemon_invocation(
@@ -6189,14 +6202,19 @@ where
         if operation == OperationId::DirectorySearch
             && let Ok(body) = &result
             && let Ok(value) = serde_json::from_slice::<Value>(body)
-            && value["reply"]["reason"] == rtk_net::fetch::DIRECT_FETCH_DISCLOSURE
+            && let Some(disclosure) = [
+                rtk_net::fetch::DIRECT_FETCH_DISCLOSURE,
+                rtk_net::fetch::USER_SET_DISCLOSURE,
+            ]
+            .into_iter()
+            .find(|text| value["reply"]["reason"] == *text)
             && let Ok(mut search) =
                 serde_json::from_slice::<DirectorySearchRequest>(&invocation.arguments)
             && !search.direct_fetch_disclosed
         {
             search.direct_fetch_disclosed = true;
             if let Ok(encoded) = serde_json::to_vec(&search) {
-                eprintln!("{}", rtk_net::fetch::DIRECT_FETCH_DISCLOSURE);
+                eprintln!("{disclosure}");
                 invocation.arguments = encoded;
                 continue;
             }
@@ -6541,6 +6559,46 @@ where
         }
         if !shown {
             emit_line(render(&value, cli.json));
+        }
+        if let Some((platform, target, credential)) = invocation.direct_notify.take() {
+            if value["reply"]["status"] == "completed" {
+                let notice = async {
+                    let space = serde_json::from_value(value["reply"]["result"]["space"].clone())
+                        .map_err(|_| SurfaceError::Malformed)?;
+                    let input = NotifyAddRequest {
+                        platform,
+                        target,
+                        credential: Some(credential),
+                        destinations: vec![NotifySpace {
+                            space,
+                            space_alias: "conversation".into(),
+                        }],
+                        mentions: false,
+                        replies: false,
+                        sender_alias: false,
+                        choice: DigestChoice::EveryMessage,
+                        cadence: DigestCadence::Immediate,
+                    };
+                    let bytes = serde_json::to_vec(&input).map_err(|_| SurfaceError::Malformed)?;
+                    let response = client
+                        .call(OperationId::NotifyAdd.spec(), &bytes, call_timeout)
+                        .await?;
+                    serde_json::from_slice::<Value>(&response).map_err(|_| SurfaceError::Malformed)
+                }
+                .await;
+                value = notice.unwrap_or_else(|error| {
+                    reported(
+                        OperationId::NotifyAdd,
+                        error.outcome(),
+                        Some("direct space opened, notify registration unconfirmed"),
+                    )
+                });
+                emit_line(render(&value, cli.json));
+            } else if !cli.json {
+                eprintln!(
+                    "Notifications were not registered. Repeat the command after the peer joins."
+                );
+            }
         }
         let code = response_exit_code(&value);
         if code != 0 {
@@ -6893,6 +6951,7 @@ mod tests {
             target: Some(principal.to_string()),
             new: true,
             from_bridged: None,
+            notify: Vec::new(),
             note: Some("hello".into()),
             args: None,
         })

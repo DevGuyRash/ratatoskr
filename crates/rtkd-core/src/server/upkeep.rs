@@ -2,6 +2,7 @@
 //! copies of it (PRD §7.6, §19).
 use super::{Layout, Standing, issue};
 use crate::{Error, Result, ops::domain};
+use rtk_env::log::{Step, note};
 use rtk_kt::WitnessRecord;
 use rtk_sdk::provision::{Connection, WitnessRoute};
 use rtk_types::{Outcome, Timestamp};
@@ -106,6 +107,12 @@ pub async fn check(layout: &Layout) -> Result<(Connection, Vec<Finding>)> {
             "The connection file names other keys than this broker has: nobody can join with it."
                 .into(),
         ),
+    }
+    if connection.broker.behind_proxy != config.server.proxy_ca.is_some() {
+        found(
+            State::Broken,
+            "The connection file and proxy_ca in broker.toml disagree about a proxy in front of the broker: nobody can connect. Run `rtkd server proxy` and hand the new connection file out.".into(),
+        );
     }
     let now = rtk_env::SystemClock.now();
     // ACME can supersede the bootstrap file or run without one.
@@ -426,6 +433,26 @@ pub fn follow_root(layout: &Layout) -> Result<Option<Connection>> {
     Ok(Some(connection))
 }
 
+/// After `proxy_ca` was set or taken out of the broker's configuration: have the connection file say
+/// whether a proxy ends TLS, and which `authority` its certificate chains to. A machine that has the
+/// earlier file can open no session any more (§4.9).
+pub fn follow_proxy(layout: &Layout, authority: Option<&Path>) -> Result<Connection> {
+    let mut connection = layout.read_connection()?;
+    let config = rtk_broker::BrokerConfig::load(&layout.broker_configuration()).map_err(domain)?;
+    connection.broker.behind_proxy = config.server.proxy_ca.is_some();
+    connection.broker.ca = super::read_authority(authority)?;
+    let text = connection.to_toml().map_err(domain)?;
+    crate::connection::write(&layout.operator(), &connection)?;
+    crate::connection::replace(&layout.root, super::CONNECTION, text.as_bytes())?;
+    note!(
+        Info,
+        Step::Session,
+        "the connection file follows the proxy setting",
+        behind_proxy = connection.broker.behind_proxy
+    );
+    Ok(connection)
+}
+
 /// An independent party's witness, as its operator describes it.
 pub struct Witness {
     pub record: WitnessRecord,
@@ -487,7 +514,9 @@ pub(super) fn configure_witnesses(
     let connection_text = connection.to_toml().map_err(domain)?;
     // What the witnesses signed stays apart from the state it vouches for (§19).
     rtk_ipc::ensure_secure_socket_dir(layout.root.join(WITNESSED))?;
-    let (origin, retained_heads) = match layout.witnessing()? {
+    let held = layout.witnessing()?;
+    let from = held.as_ref().map(|held| held.origin.clone());
+    let (origin, retained_heads) = match held {
         Some(held) if held.policy == policy => (held.origin, held.retained_heads),
         // The heads that others signed say nothing about these witnesses.
         Some(held) => super::journals::next_log(&held)?,
@@ -503,24 +532,7 @@ pub(super) fn configure_witnesses(
     let text = if config.journal.witnessing.is_some() {
         text
     } else {
-        let lines: Vec<_> = super::journals::SECTIONS
-            .into_iter()
-            .filter(|line| text.contains(line))
-            .collect();
-        let line = lines.first().copied().unwrap_or_default();
-        if lines.len() != 1
-            || text.matches(line).count() != 1
-            || text.lines().any(|line| line.trim() == "[journal]")
-        {
-            return Err(Error::refused(
-                Outcome::PolicyDenied,
-                "broker.toml was rearranged: add `witnessing = \"witnessing.rce\"` under [journal] yourself and repeat this",
-            ));
-        }
-        text.replace(
-            line,
-            &format!("[journal]\nwitnessing = \"witnessing.rce\"\n\n{line}"),
-        )
+        super::journals::name_witnessing(&text)?
     };
     let config = rtk_broker::BrokerConfig::parse(&text).map_err(domain)?;
     let file = config.state_path(
@@ -536,6 +548,17 @@ pub(super) fn configure_witnesses(
             "broker.toml names a witnessing file of your own: change that one",
         ));
     }
+    // Before it takes effect, so that a backup from before it leads to the heads signed after it.
+    rtk_broker::mirror::record_change(
+        &layout.broker(),
+        &layout.root.join(WITNESSED),
+        rtk_broker::mirror::WitnessChange {
+            from,
+            to: witnessing.clone(),
+            connection: connection_text.clone(),
+        },
+    )
+    .map_err(domain)?;
     crate::connection::replace(
         &layout.broker(),
         super::journals::WITNESSING,

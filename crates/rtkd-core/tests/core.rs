@@ -136,6 +136,35 @@ fn real_toml_files_use_canonical_handles_bounds_and_closed_fields() {
             Outcome::Malformed
         );
     }
+    // PRD §3.9: what the file states is what the endpoints are held to.
+    let strict = DaemonConfig::from_toml(
+        "[bounds]\nkt-max-staleness=\"10m\"\nburn-sync-max-staleness=\"1m\"\nkt-witness-k=\"3\"\n",
+    )
+    .unwrap()
+    .security_bounds()
+    .unwrap();
+    assert_eq!(
+        strict.kt_max_staleness(),
+        rtk_types::DurationMs::from_mins(10)
+    );
+    assert_eq!(
+        strict.burn_sync_max_staleness(),
+        rtk_types::DurationMs::from_mins(1)
+    );
+    assert_eq!(strict.kt_witness_k(), 3);
+    assert_eq!(
+        strict.consent_freshness(),
+        rtk_types::DurationMs::from_hours(1)
+    );
+    // A bound that nothing here follows is refused, not kept without effect.
+    assert_eq!(
+        DaemonConfig::from_toml("[bounds]\nsecret-use-rate=\"5/1h\"\n")
+            .unwrap_err()
+            .outcome(),
+        Outcome::BoundViolated {
+            parameter: Param::SecretUseRate
+        }
+    );
     // A literal credential cannot bypass a typed handle slot, even if it has no recognizable prefix.
     assert!(
         DaemonConfig::from_toml("[credentials]\nprovider=\"unstructured-private-value\"").is_err()

@@ -527,24 +527,77 @@ impl Endpoint {
         space: SpaceId,
         authors: BTreeSet<PrincipalId>,
     ) -> Result<ProjectionStore> {
-        self.run(move |ctx| {
-            let mut store = ProjectionStore::default();
-            for author in authors {
-                if let Some(mut projection) = crate::derivation::projection(ctx, space, author)? {
-                    let permits = projection.value == rtk_proto::DerivativeValue::Allow
-                        || !projection.bridge_attachments.is_empty();
-                    if permits
-                        && crate::missed::may_have_forbidden_copies(ctx.tx, space, author, true)?
-                    {
-                        projection.published_at = Timestamp::UNIX_EPOCH;
-                    }
-                    store.accept(projection)?;
-                }
-            }
-            Ok(store)
-        })
-        .await
+        self.run(move |ctx| consent_projections(ctx, space, authors))
+            .await
     }
+
+    /// The same decision for the caller list and the outbound mixer (§17.6).
+    pub async fn phone_speakers(
+        &self,
+        space: SpaceId,
+        registration: rtk_types::RegistrationId,
+        speakers: BTreeSet<PrincipalId>,
+    ) -> Result<BTreeSet<PrincipalId>> {
+        self.run(move |ctx| phone_speakers(ctx, space, registration, speakers))
+            .await
+    }
+}
+
+fn consent_projections(
+    ctx: &crate::endpoint::Ctx<'_>,
+    space: SpaceId,
+    authors: BTreeSet<PrincipalId>,
+) -> Result<ProjectionStore> {
+    let mut store = ProjectionStore::default();
+    for author in authors {
+        if let Some(mut projection) = crate::derivation::projection(ctx, space, author)? {
+            let permits = projection.value == rtk_proto::DerivativeValue::Allow
+                || !projection.bridge_attachments.is_empty();
+            if permits && crate::missed::may_have_forbidden_copies(ctx.tx, space, author, true)? {
+                projection.published_at = Timestamp::UNIX_EPOCH;
+            }
+            store.accept(projection)?;
+        }
+    }
+    Ok(store)
+}
+
+pub(crate) fn phone_speakers(
+    ctx: &crate::endpoint::Ctx<'_>,
+    space: SpaceId,
+    registration: rtk_types::RegistrationId,
+    speakers: BTreeSet<PrincipalId>,
+) -> Result<BTreeSet<PrincipalId>> {
+    use rtk_policy::{DerivativeExportDecision, DerivativeKind, evaluate_derivative_export_kind};
+    let projections = consent_projections(ctx, space, speakers.clone())?;
+    let freshness = ctx.bounds()?.consent_freshness();
+    // A voice has no policy of its own as a message does, so nothing here narrows it: its
+    // speaker's projection decides.
+    let policy = DerivativePolicy {
+        cross_post: rtk_proto::DerivativeValue::Allow,
+        bridge_platforms: ["voice".to_owned()].into(),
+        ..Default::default()
+    };
+    Ok(speakers
+        .into_iter()
+        .filter(|speaker| {
+            matches!(
+                evaluate_derivative_export_kind(
+                    ctx.now,
+                    *speaker,
+                    space,
+                    &policy,
+                    &projections,
+                    DerivativeKind::Bridge {
+                        platform: "voice".into(),
+                    },
+                    Some(registration),
+                    freshness,
+                ),
+                Ok(DerivativeExportDecision::Allowed)
+            )
+        })
+        .collect())
 }
 
 impl Endpoint {
@@ -949,14 +1002,18 @@ impl Endpoint {
                 .as_ref()
                 .map(|p| p.bridge_attachments.clone())
                 .unwrap_or_default();
+            if !crate::consent::usable(ctx)? {
+                return crate::derivation::publish_withdrawal(ctx, &record);
+            }
             let waits = crate::derivation::renewable_projection(ctx, space, me)?.is_none();
+            let half = ctx.bounds()?.consent_freshness().as_millis() / 2;
             let aged = old.as_ref().is_some_and(|old| {
                 !waits
                     && ctx
                         .now
                         .as_millis()
                         .saturating_sub(old.published_at.as_millis())
-                        >= rtk_types::defaults::CONSENT_FRESHNESS.as_millis() / 2
+                        >= half
             });
             if named == held && (named.is_empty() || !aged) {
                 return Ok(None);
@@ -969,7 +1026,7 @@ impl Endpoint {
                 bridge_attachments: named,
                 published_at: ctx.now,
             };
-            crate::derivation::queue_projection(ctx, record.main_thread, &projection).map(Some)
+            crate::derivation::queue_bridges(ctx, record.main_thread, &projection, &held).map(Some)
         })
         .await
     }
@@ -1009,6 +1066,97 @@ impl Endpoint {
             policy.cross_post = rtk_proto::DerivativeValue::WithinSpace;
         }
         Ok(policy)
+    }
+}
+
+/// A later link identifies whom to invite. It cannot change the pair's membership (§6.11).
+pub(crate) const PAIR_LINK_CONTROL: &str = "rtk-sdk.bridged-pair-link";
+
+pub(crate) fn receive_pair_link(
+    ctx: &crate::endpoint::Ctx<'_>,
+    record: &crate::space::SpaceRecord,
+    sender: PrincipalId,
+    bytes: &[u8],
+) -> Result<()> {
+    let crate::SpaceKind::BridgedPair {
+        bridge,
+        linked_principal: None,
+        counterpart,
+        ..
+    } = &record.policy.kind
+    else {
+        return Err(Outcome::NotAdmitted.into());
+    };
+    let linked: PrincipalId = rtk_codec::from_slice(bytes)?;
+    if *bridge != sender || linked == *bridge || linked == *counterpart {
+        rtk_env::log::note!(
+            Refused,
+            rtk_env::log::Step::Bridge,
+            "pair link needs the locked bridge and a distinct peer",
+            from_bridge = *bridge == sender
+        );
+        return Err(Outcome::PolicyDenied.into());
+    }
+    ctx.tx
+        .put(PAIR_LINK_CONTROL, record.space.as_bytes(), &linked)?;
+    rtk_env::log::note!(
+        Change,
+        rtk_env::log::Step::Bridge,
+        "bridge announced a direct invitation target",
+        from = false,
+        to = true,
+        membership_changed = false
+    );
+    Ok(())
+}
+
+impl Endpoint {
+    /// Enrollment suffices to open an ordinary conversation. Confirming a proposal
+    /// separately requires a separated device (§17.6, §20.1).
+    pub async fn has_enrolled_device(&self, principal: PrincipalId) -> Result<bool> {
+        self.run(move |ctx| {
+            let Some(facts) = crate::facts::load(ctx.tx, principal)? else {
+                return Ok(false);
+            };
+            let set = facts.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
+            Ok(set.active_devices().next().is_some())
+        })
+        .await
+    }
+
+    /// Queue the bridge's observation after the counterpart joined the original pair.
+    pub async fn announce_pair_link(
+        &self,
+        space: SpaceId,
+        linked: PrincipalId,
+    ) -> Result<crate::OutboxId> {
+        self.run_changed(move |ctx| {
+            let record = crate::space::load(ctx.tx, space)?;
+            let crate::SpaceKind::BridgedPair {
+                bridge,
+                linked_principal: None,
+                counterpart,
+                ..
+            } = record.policy.kind
+            else {
+                return Err(Outcome::NotAdmitted.into());
+            };
+            if bridge != ctx.principal()? || linked == bridge || linked == counterpart {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            crate::outbox::queue(
+                ctx,
+                crate::Compose::new(
+                    space,
+                    record.main_thread,
+                    Payload::Control(rtk_proto::ControlPayload::Domain {
+                        name: PAIR_LINK_CONTROL.into(),
+                        body: rtk_codec::to_vec(&linked)?,
+                    }),
+                ),
+            )
+        })
+        .await
     }
 }
 

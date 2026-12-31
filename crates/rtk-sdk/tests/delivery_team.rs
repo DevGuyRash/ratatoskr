@@ -3065,6 +3065,37 @@ async fn acceptance_clock_skew(offset_millis: i64, busy: bool) {
     team.close().await;
 }
 
+/// PRD §6.5, §25 C1: the requester's deployment chooses how long a request can be accepted and
+/// disputed, and every member counts those windows, not its own.
+#[tokio::test]
+async fn every_member_counts_the_windows_the_requester_chose() {
+    let team = Team::new(177).await;
+    let (acceptance, dispute) = (DurationMs::from_days(2), DurationMs::from_days(3));
+    team.alice
+        .endpoint
+        .configure_operational_defaults(rtk_types::OperationalDefaults {
+            acceptance_deadline: acceptance,
+            dispute_window: dispute,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let request = team.submit().await;
+    team.complete(request).await;
+    for (waited, state) in [
+        (DurationMs::ZERO, RequestState::OperationallyClosed),
+        (acceptance, RequestState::Lapsed),
+        (dispute, RequestState::DisputeClosed),
+    ] {
+        team.clock.advance(waited);
+        for member in [&team.alice, &team.bob, &team.carol] {
+            let seen = member.endpoint.request_snapshot(team.space, request).await;
+            assert_eq!(seen.unwrap().unwrap().state, state);
+        }
+    }
+    team.close().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn only_the_workflow_owner_can_attest_completed_compensation() {
     use rtk_delivery::{CoordinationView, WorkflowStep, WorkflowStepState};
@@ -4905,6 +4936,16 @@ async fn a_bystander_dispute_cannot_veto_acceptance() {
         })
         .unwrap();
     team.through(dispute.annotation.statement.seq).await;
+    let resolvers = async || {
+        team.bob
+            .endpoint
+            .request_snapshot(space, request)
+            .await
+            .unwrap()
+            .unwrap()
+            .dispute_resolvers
+    };
+    assert_eq!(resolvers().await, [team.alice.principal].into());
     let id = team
         .alice
         .endpoint
@@ -4944,6 +4985,7 @@ async fn a_bystander_dispute_cannot_veto_acceptance() {
         .unwrap();
     team.through(team.a.wait_accepted(id, WAIT).await.unwrap())
         .await;
+    assert!(resolvers().await.is_empty());
     for member in [&team.alice, &team.bob] {
         assert_ne!(
             member.endpoint.erasure(evidence).await.unwrap(),
@@ -5239,5 +5281,43 @@ async fn spending_on_own_request_requires_current_right_and_class_even_at_provid
             .outcome(),
         Outcome::PolicyDenied
     );
+    team.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acceptance_does_not_require_every_member_to_hold_the_cited_space() {
+    let (team, request) = completed_with_contract(7937).await;
+    let alice = &team.alice.endpoint;
+    let space = alice
+        .create_space(
+            team.pki.template(rtk_policy::SpaceTemplate::Solo),
+            rtk_sdk::SpaceKind::Solo,
+        )
+        .await
+        .unwrap();
+    let thread = alice.space_info(space).await.unwrap().main_thread;
+    let id = alice
+        .send_text(space, thread, "signed test results".into())
+        .await
+        .unwrap();
+    team.a.wait_accepted(id, WAIT).await.unwrap();
+    let citation = AcceptanceEvidence::Message(alice.sent_ref(id).await.unwrap());
+    let id = alice
+        .accept_request(team.space, request, vec![citation])
+        .await
+        .unwrap();
+    team.through(team.a.wait_accepted(id, WAIT).await.unwrap())
+        .await;
+    for member in [&team.alice, &team.bob, &team.carol] {
+        assert!(
+            member
+                .endpoint
+                .request_snapshot(team.space, request)
+                .await
+                .unwrap()
+                .unwrap()
+                .accepted
+        );
+    }
     team.close().await;
 }

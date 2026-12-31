@@ -8,7 +8,6 @@ use rtk_labels::{
     inventory::{Destination, DestinationId, DestinationKind, EgressDeclaration, Placement},
     labels::HistoryRecord,
 };
-use rtk_policy::SpaceTemplate;
 use rtk_proto::{PrincipalKind, Signed};
 use rtk_sdk::{BrokerClient, SpaceKind};
 use rtk_types::{CustodianClass, DurationMs, Generation, Seq, SpaceId};
@@ -41,7 +40,7 @@ impl Space {
         sender.connected(WAIT).await.unwrap();
         let id = alice
             .endpoint
-            .create_space(pki.template(SpaceTemplate::Paste), SpaceKind::Group)
+            .create_space(pki.unlisted(), SpaceKind::Group)
             .await
             .unwrap();
         common::join(&pki, &alice, &a, &bob, id).await;

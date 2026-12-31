@@ -1,3 +1,4 @@
+use super::CryptoProfile;
 use super::*;
 use crate::schema::Via;
 use rtk_types::*;
@@ -155,6 +156,9 @@ pub struct SpaceView {
     pub name: String,
     #[schemars(with = "Via<Confidentiality>")]
     pub confidentiality: Confidentiality,
+    /// What the space encrypts under now. `label_text` says what the profile protects against.
+    #[serde(default)]
+    pub profile: CryptoProfile,
     #[schemars(with = "Via<Discoverability>")]
     pub discoverability: Discoverability,
     #[schemars(with = "Via<ConfidentialityLabel>")]
@@ -603,6 +607,8 @@ pub enum QuorumTarget {
     Message(#[schemars(with = "Via<MessageRef>")] MessageRef),
     /// Claim this request.
     Request(#[schemars(with = "Via<RequestId>")] RequestId),
+    /// Claim a direct child of this request in the same space.
+    Children(#[schemars(with = "Via<RequestId>")] RequestId),
 }
 
 /// Send a message that wakes its targets once enough members have acted.
@@ -794,6 +800,9 @@ pub struct MessageEditRequest {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct MessageCopyRequest {
+    /// Require explicit approval for a separate export that can outlive the source under destination policy.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub separate_export: bool,
     #[schemars(with = "Vec<Via<MessageRef>>")]
     pub sources: Vec<MessageRef>,
     #[schemars(with = "Via<SpaceId>")]

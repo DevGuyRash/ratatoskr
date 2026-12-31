@@ -808,6 +808,14 @@ fn effect_value(effect: EffectClass) -> i64 {
     }
 }
 
+/// Whether a token for `rights` has the one-hour bound of §3.9: any of them starts effects, uses
+/// secrets, spends, admits or attaches.
+pub fn sensitive_lifetime(registry: &OperationRegistry, rights: &BTreeSet<Right>) -> bool {
+    rights
+        .iter()
+        .any(|right| registry.right_requires_sensitive_lifetime(right))
+}
+
 fn enforce_lifetime(
     registry: &OperationRegistry,
     issued_at: Timestamp,

@@ -356,7 +356,8 @@ impl Endpoint {
             source.network,
             state.to_owned(),
             self.inner.clock.clone(),
-        )?;
+        )?
+        .held_to(self.security_bounds().await?);
         let request = crate::kt_lookup_request(principal)?;
         let proof = crate::transparency::public_lookup(&fetcher, &source.broker, request)
             .await?

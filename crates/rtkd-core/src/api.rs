@@ -709,6 +709,32 @@ impl AgentDirectory {
         }
         Ok(())
     }
+    /// Hold every endpoint identity to the deployment's security bounds (PRD §3.9). One that cannot
+    /// take them would go on under looser ones, so the start fails.
+    pub async fn configure_security_bounds(&self, bounds: rtk_types::SecurityBounds) -> Result<()> {
+        for endpoint in self.endpoints().await {
+            endpoint
+                .endpoint()
+                .configure_security_bounds(bounds)
+                .await
+                .map_err(crate::ops::domain)?;
+        }
+        Ok(())
+    }
+    /// Tell every endpoint identity whose withdrawals of a broken mechanism count (PRD §23.4).
+    pub async fn configure_release_signers(
+        &self,
+        signers: &[rtk_crypto::VerifyingKey],
+    ) -> Result<()> {
+        for endpoint in self.endpoints().await {
+            endpoint
+                .endpoint()
+                .configure_release_signers(signers.to_vec())
+                .await
+                .map_err(crate::ops::domain)?;
+        }
+        Ok(())
+    }
     /// Put the operator's consent lists and any due manifest version in force at every agent.
     pub async fn apply_consent(&self, config: &crate::config::ConsentConfig) -> Result<()> {
         let Some(founder) = self.0.lock().await.installation.clone() else {
@@ -945,6 +971,16 @@ impl AgentDirectory {
         endpoint
             .endpoint()
             .configure_operational_defaults(context.config.active_operational().clone())
+            .await
+            .map_err(crate::ops::domain)?;
+        endpoint
+            .endpoint()
+            .configure_security_bounds(context.config.active_bounds())
+            .await
+            .map_err(crate::ops::domain)?;
+        endpoint
+            .endpoint()
+            .configure_release_signers(context.config.active_release_signers().to_vec())
             .await
             .map_err(crate::ops::domain)?;
         crate::consent::apply(&endpoint, owner, context.config.active_consent()).await?;

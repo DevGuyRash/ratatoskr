@@ -505,7 +505,8 @@ async fn a_late_join_needs_room_in_the_same_role_window() {
         .await;
         let bob = &p.bob.endpoint;
         for expected in [true, cap == 2] {
-            let (_, message) = p.wake(&p.bob, WakeLevel::Normal).await;
+            let (admitted, message) = p.wake(&p.bob, WakeLevel::Normal).await;
+            assert_eq!(admitted == WakeLevel::Normal, expected);
             eventually(bob, || async {
                 bob.inbox_entry(message).await.unwrap().is_some()
             })
@@ -1363,9 +1364,9 @@ async fn wake_last_loop_ends_only_after_quiet_across_restart() {
     use WakeLevel::Normal;
     let mut p = probe().await;
     // Bob observes eight requests, but the server coalesces his burst into one.
-    for i in 0..8 {
+    for _ in 0..8 {
         let (grant, _) = p.send_normal(&p.bob, &p.b, &p.world.alice).await;
-        assert_eq!(grant, if i == 0 { Normal } else { WakeLevel::None });
+        assert_eq!(grant, Normal);
     }
     for i in 0..8 {
         p.clock.advance(DurationMs::from_secs(3));
@@ -1513,5 +1514,83 @@ async fn wake_loan_pays_for_another_target_and_shares_its_fallback_levels() {
     p.clock.advance(DurationMs::from_secs(3));
     p.check_wake(Urgent, WakeLevel::None, WakeLevel::None).await;
     assert_eq!(p.wake(&p.carol, Urgent).await.0, Normal);
+    p.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn future_broker_intervals_share_one_local_allowance() {
+    let mut p = probe().await;
+    p.role(
+        "short",
+        &["send"],
+        Some(Constraint::WakeBudgetOver {
+            maximum: 1,
+            window: DurationMs::from_secs(5),
+        }),
+        &p.world.alice,
+    )
+    .await;
+    p.b.stop().await.unwrap();
+    let mut config = p.world.pki.config(p.bob.keystore.clone(), 9652);
+    config.clock = std::sync::Arc::new(ManualClock::new(p.clock.now()));
+    p.bob.reopen_with_config(&p.world.pki, config).await;
+    p.b = world::connect(&p.world, &p.bob);
+    p.b.connected(WAIT).await.unwrap();
+    for device in [WakeLevel::Normal, WakeLevel::None, WakeLevel::None] {
+        p.clock.advance(DurationMs::from_secs(6));
+        p.check_wake(WakeLevel::Normal, WakeLevel::Normal, device)
+            .await;
+    }
+    p.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_held_request_releases_its_wake_reservation() {
+    let p = probe().await;
+    let alice = &p.world.alice.endpoint;
+    let bob = &p.bob.endpoint;
+    let capability = alice
+        .request_capability(p.space, "send".into(), DurationMs::from_mins(10))
+        .await
+        .unwrap();
+    let (sent, _) = alice
+        .request(rtk_sdk::RequestSpec {
+            space: p.space,
+            thread: alice.space_info(p.space).await.unwrap().main_thread,
+            op: "send".into(),
+            args: vec![],
+            capability,
+            deadline: p.clock.now().saturating_add(DurationMs::from_mins(5)),
+            parent: None,
+            audience: rtk_proto::Audience::ThreadSubscribers,
+            wake: WakeLevel::Normal,
+            wake_targets: [p.bob.principal].into(),
+        })
+        .await
+        .unwrap();
+    p.world.client.wait_accepted(sent, WAIT).await.unwrap();
+    let message = alice.sent_ref(sent).await.unwrap();
+    p.arrived(message).await;
+    assert!(
+        bob.inbox_entry(message)
+            .await
+            .unwrap()
+            .unwrap()
+            .pending_window
+            .is_some()
+    );
+    let mut next = common::consent::manifest(&p.bob).await;
+    next.base_version = Some(next.version);
+    next.version += 1;
+    next.rules.push(common::consent::rule(
+        rtk_proto::ConsentSubject::Anyone,
+        rtk_proto::ConsentAction::Dispatch,
+        rtk_proto::ConsentDecision::Deny,
+    ));
+    bob.narrow_consent(next).await.unwrap();
+    assert!(bob.dispatch(message).await.is_err());
+    let held = bob.inbox_entry(message).await.unwrap().unwrap();
+    assert!(matches!(held.state, rtk_sdk::InboxState::Held(_)));
+    assert!(held.pending_window.is_none());
     p.close().await;
 }

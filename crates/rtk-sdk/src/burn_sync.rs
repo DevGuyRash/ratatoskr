@@ -560,11 +560,11 @@ impl BrokerClient {
                 .run_changed(move |ctx| {
                     let mut told = None;
                     match result {
-                        Ok(Coverage::Whole) => {
+                        Ok(Some(_)) => {
                             ctx.tx.delete(FAILED, space.as_bytes())?;
                             crate::contradiction::reopened(ctx, space)?;
                         }
-                        Ok(Coverage::Closed) => {
+                        Ok(None) => {
                             let outcome = Outcome::BrokerRecordRegressed;
                             ctx.tx.put(FAILED, space.as_bytes(), &outcome)?;
                             told = crate::contradiction::told(ctx, space)?;
@@ -605,11 +605,12 @@ impl BrokerClient {
         Ok(())
     }
 
-    /// Replay the deletions of one space, and whether the broker signs how long its log is.
+    /// Replay the deletions of one space. Returns how long the broker signs its log to be, or
+    /// nothing if it says that it lost messages there.
     pub(crate) async fn synchronize_space_burns(
         &self,
         space: rtk_types::SpaceId,
-    ) -> Result<Coverage> {
+    ) -> Result<Option<Seq>> {
         let lock = {
             let mut locks = self
                 .endpoint
@@ -726,7 +727,7 @@ impl BrokerClient {
                     Answer::Closed(rtk_codec::from_slice_with_limits(&frame.body, limits)?)
                 }
             };
-            let (complete, loss) = self
+            let (complete, loss, length) = self
                 .endpoint
                 .run_changed(move |ctx| {
                     let sequencer = crate::succession::retention_key(ctx, space)?;
@@ -855,6 +856,10 @@ impl BrokerClient {
                     let complete = through == page.journal.position
                         && feed.journal_head().position == page.journal.position;
                     let mut loss = None;
+                    let length = match &answer {
+                        Answer::Whole(page) => Some(page.statement.head.statement.through),
+                        Answer::Closed(_) => None,
+                    };
                     if complete {
                         if let Some((old, confirmed)) = ctx.tx.get::<(
                             rtk_proto::JournalHead,
@@ -907,7 +912,7 @@ impl BrokerClient {
                         );
                         crate::verification::judge_waiting(ctx)?;
                     }
-                    Ok(Ok((complete, loss)))
+                    Ok(Ok((complete, loss, length)))
                 })
                 .await?
                 .map_err(SdkError::Outcome)?;
@@ -919,7 +924,7 @@ impl BrokerClient {
                 }
             }
             if complete {
-                return Ok(coverage);
+                return Ok(length);
             }
         }
     }

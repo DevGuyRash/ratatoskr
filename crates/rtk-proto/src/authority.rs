@@ -32,7 +32,7 @@ pub enum AuthorityCategory {
     ControllerSet,
     /// 4. Burns and the burn feed.
     Burn,
-    /// 5. Device removals and custodian-key revocations.
+    /// 5. Device removals, the membership of spaces, and custodian-key revocations.
     DeviceRemoval,
     /// 6. Policy generations and consent generations.
     Generation,
@@ -330,6 +330,13 @@ pub enum AuthorityEvent {
         /// The hours, or none.
         hours: Option<rtk_types::QuietHours>,
     },
+    /// A commit that changed who is in a space or under which key, with everything its acceptance
+    /// changed. A restored broker revives no member that was removed (§19).
+    Membership {
+        space: SpaceId,
+        #[serde(with = "serde_bytes")]
+        record: Vec<u8>,
+    },
 }
 
 impl AuthorityEvent {
@@ -349,7 +356,8 @@ impl AuthorityEvent {
             | AuthorityEvent::ViewConsumed { .. }
             | AuthorityEvent::TombstonesCompacted { .. }
             | AuthorityEvent::SpaceClosed { .. } => AuthorityCategory::Burn,
-            AuthorityEvent::DeviceRemoval { .. }
+            AuthorityEvent::Membership { .. }
+            | AuthorityEvent::DeviceRemoval { .. }
             | AuthorityEvent::CustodianKeyRevocation { .. } => AuthorityCategory::DeviceRemoval,
             AuthorityEvent::PolicyGeneration { .. } | AuthorityEvent::ConsentGeneration { .. } => {
                 AuthorityCategory::Generation
@@ -376,6 +384,7 @@ impl AuthorityEvent {
             AuthorityEvent::DeletionClaim { space, .. }
             | AuthorityEvent::ViewConsumed { space, .. }
             | AuthorityEvent::SealedAuthority { space, .. }
+            | AuthorityEvent::Membership { space, .. }
             | AuthorityEvent::SpaceClosed { space, .. }
             | AuthorityEvent::RequestForceClose { space, .. } => Scope::Space(*space),
             AuthorityEvent::Revocation { target, .. } => match target {

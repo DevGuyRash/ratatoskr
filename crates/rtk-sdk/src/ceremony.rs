@@ -786,9 +786,11 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
                 hex(&contradiction.digest)
             ));
             text.push_str(&render_disputed(&contradiction.disputed));
-            text.push_str(
-                "Sending and agent automation there stay stopped. Acknowledge the contradiction?\n",
-            );
+            text.push_str(if contradiction.evidence == crate::contradiction::EVIDENCE_CONFLICT {
+                "The server's record of the work with outside effects in this space is not the one this device read before. It was restored from an older state, or replaced the record. Ask whoever runs it, outside this server.\nTake the present record and go on in this space? Work that only the former record showed becomes outcome-unknown: evidence-gap and is not run again. Otherwise leave this open: the space stays stopped.\n"
+            } else {
+                "Sending and agent automation there stay stopped. Acknowledge the contradiction?\n"
+            });
         }
         TypedDecision::AcknowledgeRegression(lost) => {
             let since = "The broker was restored from an older state, or withholds part of its record. Since this was found, this device started no work with outside effects through it";
@@ -1182,8 +1184,16 @@ pub(crate) fn render_arguments(value: &HumanApprovalDecision) -> Result<String> 
         }
         "fork" | "cross-post" => {
             let plan: crate::ExportSelection = rtk_codec::from_slice(&value.args)?;
+            if plan.separate_export && (plan.projection || value.approval.op_id != "cross-post") {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            let warning = if plan.separate_export {
+                "Approve a separate export under destination retention. It may outlive the source indefinitely. Burning the source will not erase this copy.\n"
+            } else {
+                ""
+            };
             Ok(format!(
-                "Sources:\n{}Destination space: {}; thread: {}\nAudience: {}\nSeparately keyed projection: {}. The projector is a declassification authority; recipients cannot detect leaks of excluded source content.\n",
+                "{warning}Sources:\n{}Destination space: {}; thread: {}\nAudience: {}\nSeparately keyed projection: {}. The projector is a declassification authority; recipients cannot detect leaks of excluded source content.\n",
                 render_sources(&plan.sources),
                 plan.destination,
                 plan.thread,

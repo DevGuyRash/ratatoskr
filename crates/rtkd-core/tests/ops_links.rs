@@ -654,9 +654,7 @@ async fn an_l0_handle_requires_a_visible_space_and_its_first_broker_policy() {
 
     // The creator can see this space already, but its publication has
     // not reached the broker. No handle has been prepared or queued.
-    let template = runtime
-        .release_template(rtk_policy::SpaceTemplate::Paste)
-        .unwrap();
+    let template = rtk_policy::TemplateDocument::builtin(rtk_policy::SpaceTemplate::Team);
     let mut policy = template.policy.clone();
     policy.floor.max_separation = rtk_types::ControllerSeparation::Cc3;
     let options = rtk_sdk::space_management::CreationOptions {
