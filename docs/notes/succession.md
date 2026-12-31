@@ -1,6 +1,6 @@
 # Changing the sequencer of a space
 
-PRD §§7.7, 18.2–5, 19 and C3. A newly appointed server in the same organization gets exclusive use of the surviving live storage for one conversation or group. The old server can never take that space back. A takeover with complete history can proceed without a separate home service. **A fresh group after a missing or conflicting end requires the organizer’s original home service to be running independently.**
+PRD §§7.7, 18.2–5, 19 and C3. A newly appointed server in the same organization gets exclusive use of the surviving live storage. Every conversation or group on it moves by its own members' appointment. The old server can never take that space back. A takeover with complete history can proceed without a separate home service. **A fresh group after a missing or conflicting end requires the organizer’s original home service to be running independently.**
 
 If the organization lost its only server and disk, follow [Come back after the disk is lost](../operations.md#come-back-after-the-disk-is-lost). With independent object journals, a backup and the witnessed heads, the operator restores and resumes the organization without a succession vote. A backup without those journals is a copy for reading and cannot restore a working home service.
 
@@ -12,7 +12,7 @@ Never restore a snapshot in place during succession. A [detected copy](../../cra
 
 Finish any return from a partner by starting the original server once. Wait for the evidence marks to be journaled and resolve the reported gaps for the conversation before stopping that server. A space closed because messages are missing cannot move intact. For stores previously used by a personal server, retain the original progress records and any configured `progress_dir`. A newer counter outside the restored directory also stops succession.
 
-Use a standalone server, single coordinator, original SQLite or PostgreSQL stores, live E1 durability, local sealed attachments and a signed audit log. Give each daemon the server's remote provision. Keep the same WSS address, TLS trust and organizational trust through replacement. The volume may also hold other conversations and notebooks. The replacement serves only the appointed group and carries maintenance for its verified archives. Another pending installation on the same service must finish first. Object journals, external witnessing, federation and operator inclusion proofs are outside this procedure.
+Use a standalone server, single coordinator, original SQLite or PostgreSQL stores, live E1 durability, local sealed attachments and a signed audit log. Give each daemon the server's remote provision. Keep the same WSS address, TLS trust and organizational trust through replacement. The volume may also hold other conversations and notebooks. The replacement serves only the conversations appointed to it and carries maintenance for their verified archives. The others stay closed until their members decide. Object journals, external witnessing, federation and operator inclusion proofs are outside this procedure.
 
 1. The operator prepares a replacement configuration using the same state directory and stores. Under `[state]` add `successor = 2` and omit `bootstrap_kt`. Use a different positive number for each candidate. Run `rtk operator succession --config replacement.toml` to prepare its key in `sequencer-2` and give the printed broker ID to the creator through a trusted channel. Keep that key available independently of the old signing key.
 2. The creator of a direct conversation or a group administrator runs `rtk space successors SPACE --name BROKER_ID` while the original service is available. Repeat the flag for up to eight candidates. This replaces the whole list. Use `--clear` to withdraw it. The creator has no extra administration rights. Members check `rtk space successors SPACE` after publication.
@@ -52,6 +52,18 @@ For a named agent use `rtk --agent NAME space successors SPACE --follow --offer 
 A member who missed the end can ask another member who applied it for a signed bundle. If the first missing position is 43, the other member runs `rtk bundle export --space SPACE --after 42 --output-dir DIR`. For a space with a succession plan the export includes the original signed server notices among the messages. Use updated software at both ends. Keep these files private between current members because notices can include policy, principal and request information. Give the files to the member in number order. Run `rtk bundle import --file FILES` with those paths. Inspect any rejections or missing positions, then repeat the original `--follow` command.
 
 The recipient checks the courier's signature, freshness and each original server signature. Import grants no vote or new route. The daemon still checks the whole shared history against the quorum and the installed decision. An offline group member may see messages waiting after import. For a complete tail of messages and notices in the same membership epoch, repeat `--follow` with the votes. Only after a live startup comparison with the appointed server does the daemon apply those waiting items and check the resulting membership, policy and history before switching. Missing membership changes require ordinary startup or rejoin. Missing feed marks, a stale export or a missing original record can still prevent following. An administrator cannot vote while behind.
+
+## Several conversations on one server
+
+Name the same replacement for every conversation of a server (PRD §18.4). They share one address, one set of stores and one signed audit log, so two replacements cannot serve them side by side. Each conversation still needs its own published list and its own vote.
+
+Move them one after the other. Take the first through the steps below. For the next one stop the replacement, run `rtk operator succession` for that conversation with the same configuration and start it again. The conversations that already moved continue after the short stop. A member of one gets no access to another.
+
+If the replacement is lost too, its conversations move to the next one in any order. If a conversation that never moved is inspected before one that the lost replacement served, the operator is told to move that one first. Once a later server took over a first conversation, the earlier one cannot start on these stores again.
+
+## Conversations with a partner organization
+
+A replacement serves the devices of its own organization only. `rtk space successors SPACE` says how many people of partner organizations it would leave behind, already before the server is lost. A device whose conversation is ordered by a partner's server cannot vote or follow. It is told so and can still read what it holds. To go on together, start a new conversation on a server that works and invite the others.
 
 ## Bridged conversations
 

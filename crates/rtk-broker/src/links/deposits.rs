@@ -574,7 +574,7 @@ where
     let DepositorAuthorization {
         depositor, device, ..
     } = authorization.statement;
-    if shared.appointed.is_some() {
+    if !shared.appointed.is_empty() {
         let signed =
             crate::succession::switch::listed(shared, home, shared.now()).is_some_and(|listed| {
                 let cert = &listed.certificate;

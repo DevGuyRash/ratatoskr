@@ -893,7 +893,7 @@ impl BlobStore {
             let Some(id) = directory_id(&space).map(SpaceId::from_bytes) else {
                 continue;
             };
-            if shared.appointed.is_some_and(|own| own != id) && shared.archive_for(id).is_none() {
+            if shared.elsewhere(id) {
                 continue;
             }
             if let Err(error) = self.report_withheld(journals, id, now).await {

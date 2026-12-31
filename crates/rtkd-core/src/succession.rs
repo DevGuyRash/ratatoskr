@@ -37,7 +37,7 @@ fn refusal(error: BrokerError) -> Error {
                 "Resolve the outstanding evidence gaps on the original server before transferring this space. Do not repeat the outside actions."
             }
             Outcome::CapabilityAbsent => {
-                "The operator must provide live E1 durability, one appointed conversation or group, the original local or PostgreSQL journals, and single coordination. Remove bootstrap_kt for the new server. Object journals, federation, external witnesses and operator inclusion proofs cannot move with this command."
+                "The operator must provide live E1 durability, the original local or PostgreSQL journals, and single coordination. Remove bootstrap_kt for the new server. Object journals, federation, external witnesses and operator inclusion proofs cannot move with this command."
             }
             Outcome::Fenced | Outcome::JournalUnavailable => {
                 "The storage operator must supply the live primary, both complete journals, the original place and the current generation. A backup, a missing position or a conflicting history cannot be used."

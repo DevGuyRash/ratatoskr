@@ -653,7 +653,7 @@ where
         )
         .await?;
         let blobs = files.store;
-        if self.storage.is_some() && appointed.is_none() {
+        if self.storage.is_some() && appointed.is_empty() {
             return Err(BrokerError::refused(rtk_types::Outcome::Fenced));
         }
         let audit_check = audit.clone();

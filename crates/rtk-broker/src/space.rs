@@ -1426,7 +1426,7 @@ where
         snapshots: tokio::sync::watch::Sender<Arc<Roster>>,
     ) -> BrokerResult<Self> {
         let archive = shared.archive_for(space).is_some();
-        if !archive && shared.appointed.is_some_and(|only| only != space) {
+        if shared.elsewhere(space) {
             return Err(BrokerError::refused(Outcome::Fenced));
         }
         if shared
@@ -1436,7 +1436,7 @@ where
             .await?
             .is_some()
             != archive
-            || (shared.appointed != Some(space)
+            || (!shared.appointed.contains(&space)
                 && shared
                     .journals
                     .primary
@@ -3305,7 +3305,7 @@ where
                         {
                             let (_, pool): (MessageRef, BTreeSet<DeviceId>) = decode(&bytes)?;
                             for device in pool.difference(&record.declined) {
-                                if *device != caller.device
+                                if *device != self.roster.slot(caller.principal, caller.device)
                                     && let Some(entry) = self.roster.members.get(device)
                                     && self.authorize_claim(entry.principal, now).is_ok()
                                 {
@@ -5508,7 +5508,7 @@ where
             }
             // The appointed server has already checked the original home's
             // signed binding. It cannot issue a home journal receipt itself.
-            if self.shared.appointed == Some(self.space) {
+            if self.shared.appointed.contains(&self.space) {
                 continue;
             }
             if remote || self.shared.kt.entry(value.principal)?.is_some() {
@@ -5776,9 +5776,9 @@ where
         if !commit.adds.is_empty() {
             // A holder of `admit` alone admits whom it approved: a requester whose offer waits
             // for its Welcome (§12.2, §13.9). Anybody else takes `invite`.
-            let agreed = shared.appointed == Some(self.space)
+            let agreed = shared.appointed.contains(&self.space)
                 && crate::succession::switch::admit(&mut txn, caller.device, &commit).await?;
-            if shared.appointed == Some(self.space) {
+            if shared.appointed.contains(&self.space) {
                 shared.journals.require_serving()?;
                 if commit.permissions.len() != commit.adds.len()
                     || commit.consents.len() != commit.adds.len()
@@ -6800,9 +6800,10 @@ where
                         .transpose()
                         .map_err(|e| rtk_store::StoreError::Invalid(e.to_string()))?
                         .unwrap_or_default();
-                        if !roster.members.get(&device).is_some_and(|entry| {
-                            entry.principal == operator && entry.key() == caller_key
-                        }) || !crate::policy::holds(&policy.rights_of(operator), rights::ADMIN)
+                        if !roster
+                            .member(operator, device)
+                            .is_some_and(|entry| entry.key() == caller_key)
+                            || !crate::policy::holds(&policy.rights_of(operator), rights::ADMIN)
                         {
                             return Err(rtk_store::StoreError::Refused(Outcome::PolicyDenied));
                         }
@@ -7001,7 +7002,7 @@ where
                 Seq(self.state.next_seq.0.saturating_sub(1)),
             )?;
         }
-        if policy.succession.is_some() && shared.appointed.is_none() {
+        if policy.succession.is_some() && shared.appointed.is_empty() {
             shared
                 .keys
                 .retain_member_projection(&shared.state_directory)?;

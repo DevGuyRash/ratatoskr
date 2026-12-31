@@ -5517,6 +5517,27 @@ fn stage(ctx: &mut Ctx<'_>, offer: &JoinOffer, readmission: bool) -> Result<Stag
         {
             return Err(Outcome::NotAdmitted.into());
         }
+        // A replacement takes nobody whose home has not just confirmed the device (§4.3). Say so
+        // before the Add goes out: its refusal could not tell what to do.
+        if !offer.invitation.statement.appointments.is_empty()
+            && permission
+                .statement
+                .home
+                .as_ref()
+                .is_none_or(|home| home.statement.listed(ctx.now).is_none())
+        {
+            rtk_env::log::note!(
+                Refused,
+                rtk_env::log::Step::Admission,
+                "the new device brought no current confirmation of its home server",
+                space = space,
+                principal = permission.statement.principal
+            );
+            return Err(SdkError::RecoveryStep {
+                outcome: Outcome::PolicyInputStale,
+                reason: "The new device brought no current confirmation from its home server. Ask its person to connect there and to answer the invitation again. If that home server is gone, nobody can be added to this conversation. Start a new one on a server that works and invite everybody there.",
+            });
+        }
         // This runs twice for a guest of a link, before the use of its ticket and for the Add.
         let own = crate::native_broker::permission_key(&offer.consent)?;
         let pending = ctx

@@ -1356,6 +1356,16 @@ async fn succession(
             )
         })
         .unwrap_or_default();
+    let left_behind = endpoint
+        .left_behind_by_succession(space)
+        .await
+        .map_err(domain)?;
+    let rule = match left_behind {
+        0 => rule,
+        n => format!(
+            "{rule} People of partner organizations here: {n}. They cannot reach a replacement server. Agree with them now on where to go on if this server is lost, for example a conversation on their server."
+        ),
+    };
     let eligible = policy.succession.as_ref().is_some_and(|plan| {
         plan.group
             .as_ref()

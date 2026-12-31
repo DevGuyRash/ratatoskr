@@ -107,7 +107,7 @@ where
     shared.journals.require_not_fail_closed()?;
     let signed: Signed<FeedQuery> = crate::wire::decode(&frame.body)?;
     let query = signed.verify(&caller.key)?;
-    let scoped = shared.appointed.is_some() || frame.op == SPACE_FEEDS;
+    let scoped = !shared.appointed.is_empty() || frame.op == SPACE_FEEDS;
     if query.device != caller.device
         || (scoped && query.spaces.len() != 1)
         || query.spaces.len() > 1024
@@ -123,7 +123,7 @@ where
     let mut at = shared.now();
     let mut logs = Vec::with_capacity(query.spaces.len());
     let mut custody = None;
-    // A replacement answers only for the space it was appointed to.
+    // A replacement answers only for the spaces it was appointed to.
     let mut scopes = if scoped {
         BTreeMap::new()
     } else {

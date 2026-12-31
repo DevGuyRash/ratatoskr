@@ -235,8 +235,8 @@ where
         .await?;
         held(&journals.primary, source).await?.ok_or_else(fenced)?
     };
-    let (destination, archive) = start(journals, &leases, keys, None, clock, audit, files).await?;
-    if destination != Some(cut.plan.destination)
+    let (appointed, archive) = start(journals, &leases, keys, None, clock, audit, files).await?;
+    if !appointed.contains(&cut.plan.destination)
         || !archive
             .iter()
             .any(|a| a.space == source && a.through == cut.plan.statement.anchor.seq)
@@ -540,7 +540,7 @@ where
     let dest = request.destination;
     let record = request.record.verify(&caller.key)?;
     let journals = &shared.journals;
-    if shared.appointed != Some(dest)
+    if !shared.appointed.contains(&dest)
         || journals.mode() != ServingMode::Serving
         || record.reconciler != caller.device
     {
@@ -554,7 +554,7 @@ where
         .is_none_or(|a| a.lease != cut.lease())
         || cut.lease().holder != shared.broker_id()
         || request.agreement != cut.plan.agreement_id()?
-        || cut.devices.get(&caller.device) != Some(&(caller.principal, caller.key))
+        || super::bound(&cut.devices, caller.principal, caller.device) != Some(&caller.key)
         || journals.is_revoked(caller.principal, caller.device).await?
     {
         return Err(denied());
@@ -603,9 +603,10 @@ where
         .ok_or_else(denied)?;
     if let Some(proof) = &record.ceremony {
         let device = proof.confirmation.statement.device;
-        let (person, key) = cut.devices.get(&device).ok_or_else(denied)?;
+        // The person who asks also confirms. A number alone could name somebody else's device.
+        let person = &caller.principal;
+        let key = super::bound(&cut.devices, *person, device).ok_or_else(denied)?;
         if attempt.class != rtk_types::EffectClass::E3
-            || *person != caller.principal
             || proof.destination != Some(dest)
             || proof.previous != attempt.resolution
             || journals.is_revoked(*person, device).await?
@@ -822,6 +823,7 @@ where
     files.settle(journals, space, now).await?;
     Ok(Archive {
         space,
+        group: installed,
         through,
         lease,
     })

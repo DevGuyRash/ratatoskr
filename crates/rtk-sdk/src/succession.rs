@@ -329,6 +329,15 @@ fn check_history(
     inspection: Option<&Offer>,
 ) -> Result<(rtk_broker::SpacePolicy, Devices, SuccessionStatement)> {
     let space = proposal.space;
+    if crate::sequencer::partner(ctx.tx, space)?.is_some() {
+        rtk_env::log::note!(
+            Refused,
+            rtk_env::log::Step::Admission,
+            "a partner's server orders this conversation, and this device could not reach its replacement",
+            space
+        );
+        return Err(HistoryGap::PartnerServer.into());
+    }
     crate::contradiction::require_consistent_broker(ctx, space)?;
     crate::contradiction::require_whole(ctx.tx, space)?;
     let record = space::load(ctx.tx, space)?;
@@ -455,6 +464,25 @@ impl Endpoint {
                     },
                 )
                 .map_err(refused)
+        })
+        .await
+    }
+
+    /// How many people of partner organizations a replacement of this conversation's server would
+    /// leave behind. They are told before the server is lost, while everyone can still agree on
+    /// another conversation.
+    pub async fn left_behind_by_succession(&self, space: SpaceId) -> Result<usize> {
+        self.run(move |ctx| {
+            let mut people = std::collections::BTreeSet::new();
+            for cert in space::shown_roster(ctx, space)? {
+                let org = crate::facts::load(ctx.tx, cert.principal)?
+                    .map(|facts| facts.credential.statement.org);
+                let roots = &ctx.inner.trust.org_roots;
+                if org.is_some_and(|org| roots.iter().all(|root| root.org() != org)) {
+                    people.insert(cert.principal);
+                }
+            }
+            Ok(people.len())
         })
         .await
     }
