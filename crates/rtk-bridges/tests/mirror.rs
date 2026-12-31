@@ -319,8 +319,8 @@ async fn burning_a_mirrored_message_requests_deletion_with_the_platforms_own_pos
         let request = rtk_types::RequestId::from_bytes([9; 16]);
         let now = rtk_env::Clock::now(&clock);
         let config = registration.config();
-        let copy =
-            rtk_delivery::outbound_event_id(config.id, message, request, config.generation).unwrap();
+        let copy = rtk_delivery::outbound_event_id(config.id, message, request, config.generation)
+            .unwrap();
         let deletion = Delivery::burn_delete(&registration, message, now)
             .await
             .unwrap()

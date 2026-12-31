@@ -742,6 +742,16 @@ pub(crate) fn revalidate_execution(
     }
     revalidate_at(ctx, record, message, true)
 }
+/// Whether this endpoint may still work under a claim it holds: a role change that takes `claim`
+/// away reaches work in flight at its next boundary (§12.1, §12.2). The broker checks the same at
+/// each renewal and attempt.
+pub(crate) fn still_claims(
+    ctx: &Ctx<'_>,
+    record: &SpaceRecord,
+) -> Result<std::result::Result<(), Outcome>> {
+    let holds = record.policy.holds_at(ctx.principal()?, "claim", ctx.now);
+    Ok(holds.then_some(()).ok_or(Outcome::PolicyDenied))
+}
 /// Refuse to begin `held` where it has to be asked again and nothing of it was begun outside. What was
 /// begun is settled first (§10.3), and somebody may have to take the request over for that.
 pub(crate) fn require_asked_since(
@@ -2506,6 +2516,13 @@ impl Endpoint {
                 crate::coordination::execution_gate(ctx, executing.space, request.request_id())
             {
                 return Ok(Err(error.outcome()));
+            }
+            if request
+                .claim
+                .is_some_and(|claim| claim.device == ctx.inner.device)
+                && let Err(outcome) = still_claims(ctx, &record)?
+            {
+                return Ok(Err(outcome));
             }
             let approvals = crate::approval::plan(ctx, &record, &request, &op, &args)?;
             if ctx.inner.registry.resolve(&op).effect_class == rtk_types::EffectClass::E1 {
