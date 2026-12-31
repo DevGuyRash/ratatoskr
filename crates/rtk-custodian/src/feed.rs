@@ -44,6 +44,11 @@ impl Progress {
         }
     }
 
+    /// When the space's log was last read to its end.
+    pub(crate) fn read_at(&self) -> Option<Timestamp> {
+        self.read.filter(|_| self.complete)
+    }
+
     pub(crate) fn authority(&self) -> Option<&crate::evidence::Authority> {
         self.evidence.authority.as_ref().filter(|_| self.complete)
     }

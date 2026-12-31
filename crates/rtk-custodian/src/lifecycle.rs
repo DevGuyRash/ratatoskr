@@ -472,7 +472,7 @@ impl Custodian {
         Some(self.inner.adapters.get(adapter)?.manifest())
     }
 
-    fn review_of(
+    pub(crate) fn review_of(
         &self,
         clause: &rtk_secrets::policy::UseClause,
         manifest: &crate::adapter::AdapterManifest,

@@ -2238,6 +2238,51 @@
         ],
         "type": "object"
       },
+      "Basis": {
+        "description": "What is known of one condition besides whether it holds.",
+        "properties": {
+          "age": {
+            "description": "How old the fact was when this answer was given.",
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "at": {
+            "description": "When the fact was established, for one that ages.",
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "bound": {
+            "description": "How old it may be, or the value in force and the limit it has to respect.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "observable": {
+            "description": "`false` when no participant can observe the condition, here or elsewhere.",
+            "type": "boolean"
+          },
+          "seen": {
+            "description": "What was looked at, or why the condition cannot be observed or was not.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "seen",
+          "observable"
+        ],
+        "type": "object"
+      },
       "BlobReadRequest": {
         "additionalProperties": false,
         "properties": {
@@ -10607,6 +10652,14 @@
               "string",
               "null"
             ]
+          },
+          "bases": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/Basis"
+            },
+            "default": {},
+            "description": "By condition: what was looked at and when, with its bound, or why nobody can look.",
+            "type": "object"
           },
           "conditions": {
             "additionalProperties": {

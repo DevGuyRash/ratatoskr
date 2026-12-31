@@ -160,15 +160,24 @@ pub(super) async fn dispatch(
 pub(super) async fn diagnostic_endpoint(
     context: &DispatchContext,
     endpoint: &rtk_sdk::Endpoint,
+    space: Option<rtk_types::SpaceId>,
 ) -> rtk_sdk::Endpoint {
     use rtk_custodian::protocol::{GateAnswer, GateCall};
-    let mut quorum = None;
-    if let Some(peer) = &context.custodian
-        && let Ok(GateAnswer::VQuorum(holds)) = peer.gate(GateCall::VQuorum).await
-    {
-        quorum = Some(holds);
+    let mut observed = rtk_sdk::CustodyObservations::default();
+    if let Some(peer) = &context.custodian {
+        if let Ok(GateAnswer::VQuorum(holds)) = peer.gate(GateCall::VQuorum).await {
+            observed.v_quorum = Some(holds);
+        }
+        if let Some(runtime) = &context.endpoint {
+            let principal = runtime.principal();
+            if let Ok(GateAnswer::Assurance(facts)) =
+                peer.gate(GateCall::Assurance { principal, space }).await
+            {
+                observed.facts = facts;
+            }
+        }
     }
-    endpoint.with_v_quorum(quorum)
+    endpoint.with_custody(observed)
 }
 
 async fn preflight(
@@ -302,7 +311,7 @@ async fn preflight_endpoint(
         return replay();
     };
     let copying = !draft.copies.is_empty();
-    let Some((preview, evaluated)) = diagnostic_endpoint(context, runtime.endpoint())
+    let Some((preview, evaluated)) = diagnostic_endpoint(context, runtime.endpoint(), None)
         .await
         .preview_submission(
             draft.compose,
@@ -905,7 +914,7 @@ async fn explain(
             crate::api::completed(operation, result)?
         }
         rtk_api::dto::ExplainTarget::Bound(rtk_types::Param::VQuorum) => {
-            let observed = diagnostic_endpoint(context, endpoint).await;
+            let observed = diagnostic_endpoint(context, endpoint, None).await;
             explain_endpoint(operation, input.clone(), &observed, &runtime).await?
         }
         _ => explain_endpoint(operation, input.clone(), endpoint, &runtime).await?,
@@ -3240,7 +3249,7 @@ async fn preflight_other(
     } else {
         (kind, None)
     };
-    let endpoint = diagnostic_endpoint(context, endpoint).await;
+    let endpoint = diagnostic_endpoint(context, endpoint, None).await;
     let evaluated = if let PreflightAction::Notify(notify) = &input.action {
         let platform = super::notify::notify_platform(notify.platform).ok_or_else(|| {
             Error::refused(Outcome::CapabilityAbsent, "notify platform milestone")

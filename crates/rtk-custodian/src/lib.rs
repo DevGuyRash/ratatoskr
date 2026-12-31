@@ -67,6 +67,7 @@
 
 mod accept;
 pub mod adapter;
+pub mod assurance;
 mod authority;
 mod authorize;
 pub mod backup;

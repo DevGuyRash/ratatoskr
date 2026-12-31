@@ -681,6 +681,10 @@ pub async fn answer_gate(custodian: &Custodian, call: GateCall) -> GateAnswer {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone(),
         },
+        GateCall::Assurance { principal, space } => custodian
+            .assurance(principal, space)
+            .await
+            .map_or_else(refused, GateAnswer::Assurance),
         GateCall::Conformance => custodian
             .statement()
             .map_or_else(refused, GateAnswer::Conformance),

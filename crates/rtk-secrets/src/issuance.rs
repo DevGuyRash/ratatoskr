@@ -762,6 +762,10 @@ impl AuthorityMonitor {
         self.cadence = Self::new(cadence, self.last)?.cadence;
         Ok(())
     }
+    /// When the issuer's list was last compared, or watching began.
+    pub fn last(&self) -> Timestamp {
+        self.last
+    }
     pub fn gate_created(&mut self, handle: AuthorityHandleId) {
         self.created.insert(handle);
     }

@@ -41,7 +41,7 @@ const JOINED: &str = "wake-joined-signed";
 const TAKEN: &str = "wakes-taken";
 /// Receipts this device issued about dispatches and the ones recipients returned for its own
 /// messages, by message, issuer and kind.
-const RECEIPT_SEEN: &str = "receipt-seen";
+pub(crate) const RECEIPT_SEEN: &str = "receipt-seen";
 
 /// The run an agent has been given wakes for. One endpoint is one agent, so it has at most one.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
