@@ -297,7 +297,7 @@ impl Lanes {
                 }
                 let (corr, asks) = (frame.corr, only_asks(frame.cap.as_str(), &frame.op));
                 let mut answers =
-                    dispatch(shared, sessions, router, &session, frame, progress).await;
+                    dispatch(shared, sessions, router, &session, frame, progress, None).await;
                 if let Some(reply) = post {
                     // Synchronous responses use the POST's own byte budget.
                     let _ = reply.send(answers);

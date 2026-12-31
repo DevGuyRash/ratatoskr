@@ -325,6 +325,11 @@ pub enum PeerMessage {
         /// The device's frame.
         frame: Frame,
     },
+    /// The sequencer established visibility for this exact request (§13.9).
+    /// This only changes the wait for the answer. It grants no access.
+    Visible {
+        id: u64,
+    },
     /// The answer to a request.
     Response {
         /// The request.
@@ -661,6 +666,25 @@ struct Observed {
     spaces: BTreeMap<SpaceId, BTreeSet<BrokerId>>,
 }
 
+struct Pending {
+    peer: BrokerId,
+    reply: oneshot::Sender<PeerMessage>,
+    visibility: Option<crate::session::Visibility>,
+}
+
+/// A single progress indication on the same authenticated link as the question.
+#[derive(Clone)]
+pub(crate) struct VisibilityReport {
+    link: mpsc::Sender<PeerMessage>,
+    id: u64,
+}
+
+impl VisibilityReport {
+    pub(crate) fn send(&self) {
+        let _ = self.link.try_send(PeerMessage::Visible { id: self.id });
+    }
+}
+
 /// The federation state of one broker.
 pub(crate) struct Federation {
     pub(crate) own_statement: crate::wire::Forwarder,
@@ -682,7 +706,7 @@ pub(crate) struct Federation {
     /// The questions waiting for an answer, with the peer asked. An entry leaves when its
     /// answer arrives, when its asker stops waiting (whatever the reason), or when the link to
     /// that peer goes down.
-    pending: Mutex<HashMap<u64, (BrokerId, oneshot::Sender<PeerMessage>)>>,
+    pending: Mutex<HashMap<u64, Pending>>,
     rooms: BTreeMap<BrokerId, Room>,
     /// Located spaces: the next broker toward each one's sequencer, and the forwarding brokers
     /// beyond it.
@@ -1060,6 +1084,15 @@ impl Federation {
         peer: BrokerId,
         build: impl FnOnce(u64) -> PeerMessage,
     ) -> Result<PeerMessage, Silence> {
+        self.ask_with_visibility(peer, None, build).await
+    }
+
+    async fn ask_with_visibility(
+        &self,
+        peer: BrokerId,
+        visibility: Option<crate::session::Visibility>,
+        build: impl FnOnce(u64) -> PeerMessage,
+    ) -> Result<PeerMessage, Silence> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let link = self.link(peer).ok_or(Silence::NotAsked)?;
         let question = build(id);
@@ -1084,7 +1117,14 @@ impl Federation {
         self.pending
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(id, (peer, reply));
+            .insert(
+                id,
+                Pending {
+                    peer,
+                    reply,
+                    visibility,
+                },
+            );
         // Forget the question however this ends, including when the asker is cancelled.
         let _forget = Forget {
             federation: self,
@@ -1105,10 +1145,8 @@ impl Federation {
 
     fn answer(&self, peer: BrokerId, id: u64, message: PeerMessage) {
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        if pending
-            .get(&id)
-            .is_some_and(|(expected, _)| *expected == peer)
-            && let Some((_, reply)) = pending.remove(&id)
+        if pending.get(&id).is_some_and(|waiting| waiting.peer == peer)
+            && let Some(Pending { reply, .. }) = pending.remove(&id)
         {
             let _ = reply.send(message);
         }
@@ -1260,6 +1298,7 @@ impl Federation {
 
     /// Forward a frame of `session`'s device for `space` to `peer`, the next broker toward the
     /// space's sequencer; its answer.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn forward(
         &self,
         peer: BrokerId,
@@ -1268,6 +1307,7 @@ impl Federation {
         frame: Frame,
         probationary: bool,
         authorities: Vec<rtk_identity::IdentityAuthorityKeyCertificate>,
+        visibility: crate::session::Visibility,
     ) -> BrokerResult<Vec<Frame>> {
         // This says nothing about an earlier try of the same request, which the peer may have taken.
         self.require_trust(peer)
@@ -1301,7 +1341,7 @@ impl Federation {
             .insert(peer, session.id);
         let query = query_only(&frame);
         match self
-            .ask(peer, |id| PeerMessage::Request {
+            .ask_with_visibility(peer, Some(visibility), |id| PeerMessage::Request {
                 id,
                 route,
                 space,
@@ -2767,7 +2807,7 @@ where
         .pending
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .retain(|_, (asked, _)| *asked != peer);
+        .retain(|_, waiting| waiting.peer != peer);
     let homes = federation
         .homes
         .lock()
@@ -2949,6 +2989,18 @@ where
         | PeerMessage::JournalNext { .. }
         | PeerMessage::JournalPart { .. } => return false,
         PeerMessage::Hello(_) | PeerMessage::Ping => {}
+        PeerMessage::Visible { id } => {
+            let report = federation
+                .pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_mut(&id)
+                .filter(|waiting| waiting.peer == peer)
+                .and_then(|waiting| waiting.visibility.take());
+            if let Some(visibility) = report {
+                visibility.confirm();
+            }
+        }
         PeerMessage::Located { id, .. }
         | PeerMessage::Response { id, .. }
         | PeerMessage::Found { id, .. }
@@ -3065,6 +3117,10 @@ where
                         let crosses = crate::introduction::crosses(&frame);
                         #[cfg(feature = "gateway-links")]
                         let crosses = crosses || crate::links::is_redemption(&frame);
+                        let report = VisibilityReport {
+                            link: reply.normal.clone(),
+                            id,
+                        };
                         let frames = if crosses
                             || crate::space::exists(&shared, space).await.unwrap_or(false)
                         {
@@ -3079,6 +3135,7 @@ where
                                 &route,
                                 &origin,
                                 frame,
+                                report,
                             )
                             .await
                         } else {
@@ -3092,6 +3149,7 @@ where
                                 &over,
                                 origin,
                                 frame,
+                                report,
                             )
                             .await
                         };
@@ -3433,6 +3491,7 @@ async fn relay_request<P, J>(
     over: &CancellationToken,
     origin: Box<Origin>,
     frame: Frame,
+    report: VisibilityReport,
 ) -> Vec<Frame>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
@@ -3510,14 +3569,18 @@ where
     let query = query_only(&frame);
     let mut origin = origin;
     origin.forwarders.push(federation.own_statement.clone());
-    let asked = federation.ask(next, |id| PeerMessage::Request {
-        id,
-        route: onward,
-        space,
-        session: home,
-        origin,
-        frame,
-    });
+    let asked = federation.ask_with_visibility(
+        next,
+        Some(crate::session::Visibility::relaying(report)),
+        |id| PeerMessage::Request {
+            id,
+            route: onward,
+            space,
+            session: home,
+            origin,
+            frame,
+        },
+    );
     let answer = tokio::select! {
         biased;
         () = over.cancelled() => return refused(unanswered(Some(Silence::NoAnswer), query)),
@@ -3579,6 +3642,7 @@ async fn serve_request<P, J>(
     route: &Route,
     origin: &Origin,
     frame: Frame,
+    report: VisibilityReport,
 ) -> Vec<Frame>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
@@ -3613,6 +3677,7 @@ where
         &session,
         frame,
         None,
+        Some(report),
     )
     .await
 }

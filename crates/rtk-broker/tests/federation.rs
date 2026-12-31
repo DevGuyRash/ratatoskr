@@ -110,6 +110,7 @@ on_both! {
     the_time_tells_no_space_while_a_peer_says_nothing => silences_distance;
     a_partner_in_doubt_about_somebody_tells_them_of_no_private_space => partner_in_doubt;
     a_silent_partner_delays_no_space_at_another => silent_beside_another;
+    a_visible_remote_read_can_outlast_discovery => visible_remote_read;
     receipts_for_a_private_space_at_a_peer_find_nothing => receipts_nowhere;
     many_spaces_at_a_stopped_partner_hold_up_no_message_at_home => many_spaces_away;
     a_silent_peer_holds_up_no_other_request_and_no_delivery => silent_peer;
@@ -1037,6 +1038,54 @@ async fn partner_in_doubt(env: Env) {
     pair.b.stop().await;
 }
 
+/// A progress report releases only the privacy deadline for this question.
+async fn visible_remote_read(env: Env) {
+    let org = Org::new(false);
+    let (_, broker, mut peer) = with_fake_peer(&env, &org, None).await;
+    let mut reader = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let space = SpaceId::from_bytes(random16());
+    let query = read(space);
+    let answer = async {
+        loop {
+            match peer.recv(WAIT).await.unwrap() {
+                PeerMessage::Locate { id, .. } => {
+                    peer.send(&PeerMessage::Located {
+                        id,
+                        relays: Some(0),
+                    })
+                    .await;
+                }
+                PeerMessage::Request { id, frame, .. } => {
+                    peer.send(&PeerMessage::Visible { id }).await;
+                    tokio::time::sleep(Duration::from_millis(1200)).await;
+                    let end = rtk_proto::CursorEnd {
+                        space,
+                        through: Seq(7),
+                        e1_available: None,
+                    };
+                    let frames = vec![Frame::wrap(frame.corr, &end).unwrap()];
+                    peer.send(&PeerMessage::Response { id, frames }).await;
+                    break;
+                }
+                _ => {}
+            }
+        }
+    };
+    let (reply, ()) = tokio::join!(reader.call(&query), answer);
+    assert_eq!(
+        reply.open::<rtk_proto::CursorEnd>().unwrap().through,
+        Seq(7)
+    );
+    // No marker for this second request, even though the route is cached.
+    let hidden = tokio::time::timeout(PROMPT, reader.call(&query))
+        .await
+        .unwrap();
+    assert_eq!(refused(&hidden), Outcome::TargetUnavailable);
+    reader.close().await;
+    drop(peer);
+    broker.stop().await;
+}
+
 /// The server that has a space says so at once. The others, which may say nothing, are not waited for.
 async fn silent_beside_another(env: Env) {
     let ca = PeerCa::new();
@@ -1085,6 +1134,16 @@ async fn silent_beside_another(env: Env) {
         let end = answer.open::<rtk_proto::CursorEnd>().unwrap();
         assert_eq!((end.space, end.through), (space, through));
         assert!(began.elapsed() < PROMPT, "{:?}", began.elapsed());
+        // The real sequencer knows Bob is a member. A missing record in
+        // this space cannot be at the other, silent peer.
+        let absent = IdentityLogRead {
+            principal: env.org.identity().principal,
+            after: 0,
+            authority: None,
+            space: Some(space),
+            org: Some(env.org.id),
+        };
+        assert_eq!(refused(&bob.call(&absent).await), Outcome::NotFound);
     };
     tokio::select! {
         () = story => {}

@@ -56,3 +56,7 @@ The partner list confirmation, invitation from a foreign sequencer and space lab
 ## Device removals during a partition
 
 The daemon checks member journals every minute, skipping overlapping rounds. Each pass reads up to 64 pages and reserves capacity for a home read while partners are silent. New journal information triggers a check of the affected spaces. After each timed removal pass the daemon looks again for the next turn within that interval. A silent sequencer, a missing journal prefix or the absence of an authorized remover can still delay removal. Pending work follows the normal outbox retry and reconciliation rules.
+
+## Waiting for a private lookup
+
+The sequencer can report that it has established access on the authenticated link. This signal carries only the pending request number. Each relay accepts it once from the peer asked and passes it back under its own incoming number. This retires the short discovery deadline for that question only. The ordinary limit of 30 seconds still applies. A confirmed member can receive a definitive miss in that space even while a different peer is unavailable. Without confirmation, private and absent spaces keep the same response window and availability check. Lost progress grants no access and can cause a retry.
