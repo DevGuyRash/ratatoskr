@@ -1161,6 +1161,27 @@ pub(crate) fn settle_local(ctx: &Ctx<'_>) -> Result<()> {
     }
 }
 
+/// A replacement adds a time trigger to the replaced register write (§6.13).
+/// Opening a counted view and handing off the comparison base honor it too.
+pub(crate) fn effective_burn(
+    ctx: &Ctx<'_>,
+    record: &SpaceRecord,
+    message: MessageRef,
+    header: &rtk_proto::PublicHeader,
+) -> Result<rtk_proto::HeaderBurnClass> {
+    let mut class =
+        rtk_retention::policy::timed_class(&record.policy.tightenings, message.seq, header);
+    if header.kind == Kind::State
+        && let Some(at) =
+            crate::ops::replacement_deadline(ctx, &seq_key(message.space, message.seq))?
+    {
+        let mut triggers = class.triggers.triggers().to_vec();
+        triggers.push(rtk_types::BurnTrigger::AtTime { at });
+        class.triggers = rtk_types::BurnClass::new(triggers);
+    }
+    Ok(class)
+}
+
 /// The retention decision in force for a held message now (§8.3–§8.5), at every boundary that
 /// shows its content or acts on it: a global burn from the burn feed, the ceiling, and elapsed
 /// time triggers burn this endpoint's copy here and now (committed by the caller's
@@ -1243,16 +1264,7 @@ fn check_retention(
         .tx
         .get(kind::COPY, &key)?
         .unwrap_or_else(|| RecipientCopy::new(message, me, held.annotation.statement.delivered_at));
-    let mut effective_burn = rtk_retention::policy::timed_class(
-        &record.policy.tightenings,
-        message.seq,
-        &held.header.statement,
-    );
-    if let Some(at) = crate::ops::replacement_deadline(ctx, &key)? {
-        let mut triggers = effective_burn.triggers.triggers().to_vec();
-        triggers.push(rtk_types::BurnTrigger::AtTime { at });
-        effective_burn.triggers = rtk_types::BurnClass::new(triggers);
-    }
+    let effective_burn = effective_burn(ctx, &record, message, &held.header.statement)?;
     let envelope =
         crate::space_management::message_envelope(ctx.tx, &record, &held.header.statement)?;
     let decision = evaluate_copy(
@@ -1707,7 +1719,7 @@ fn evaluate_gate(
         &header,
         &mut copy,
         &envelope,
-        &rtk_retention::policy::timed_class(&record.policy.tightenings, message.seq, &header),
+        &effective_burn(ctx, &record, message, &header)?,
         true,
     )?;
     if let rtk_retention::policy::BurnDecision::Hide { .. } = decision.burn {

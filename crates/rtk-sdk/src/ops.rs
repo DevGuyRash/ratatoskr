@@ -640,12 +640,12 @@ pub(crate) fn register_snapshot(
                     let header = &held.header.statement;
                     let envelope = crate::space_management::message_envelope(tx, &record, header)?;
                     let class =
-                        rtk_retention::policy::timed_class(&record.policy.tightenings, seq, header);
+                        crate::dispatch::effective_burn(ctx, &record, held.reference(), header)?;
                     if let Some(at) = rtk_retention::policy::next_deadline(
                         &envelope,
                         &class,
                         held.annotation.statement.delivered_at,
-                        replacement_deadline(ctx, &seq_key(space, seq))?,
+                        None,
                         None,
                     )? {
                         ends.insert(seq, at);
@@ -722,7 +722,7 @@ fn inherited_head(ctx: &Ctx<'_>, space: SpaceId, key: &[u8]) -> Result<Option<Se
             rtk_env::log::note!(
                 Debug,
                 rtk_env::log::Step::Message,
-                "an inherited register position expired on replacement",
+                "the retention deadline for an inherited register position passed",
                 space,
                 seq
             );
@@ -763,6 +763,13 @@ pub(crate) fn retire_by(
             &key,
             &(BurnTrigger::AtTime { at: deadline }, deadline, replacement),
         )?;
+        rtk_env::log::note!(
+            Debug,
+            rtk_env::log::Step::Message,
+            "a replacement set an earlier deadline for the previous register write",
+            space = replacement.space,
+            seq = prior
+        );
     }
     Ok(())
 }
