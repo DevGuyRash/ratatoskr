@@ -453,12 +453,27 @@ async fn open_label() {
         async move { at.space_info(space).await.unwrap().label == ConfidentialityLabel::OpenSealed }
     };
     assert!(!open(&bob.endpoint).await);
+    let approved = request(&world, space, &[thread], true);
+    let draft = alice
+        .prepare_link(approved.clone(), world.origin(), None)
+        .await
+        .unwrap();
     let mut input = request(&world, space, &[thread], false);
     input.mode = rtk_links::RetrievalMode::Repeatable;
     input.join.as_mut().unwrap().uses = 2;
     let (link, url) = create(&world, input).await;
     eventually(&bob.endpoint, || open(&bob.endpoint)).await;
     assert!(open(alice).await);
+    let fresh = alice
+        .prepare_link(approved, world.origin(), None)
+        .await
+        .unwrap();
+    assert_ne!(draft.link, fresh.link);
+    assert_eq!(
+        fresh.declaration.source_label,
+        ConfidentialityLabel::OpenSealed
+    );
+    assert!(alice.link_over(draft.link).await.unwrap());
 
     let mut guests = Vec::new();
     for seed in [343, 344] {
@@ -529,7 +544,8 @@ async fn revoked_link() {
     let (carol, carol_client) = stranger(&world, 353).await;
     let (dave, dave_client) = stranger(&world, 354).await;
     let alice = &world.alice.endpoint;
-    let (link, url) = create(&world, request(&world, space, &[thread], true)).await;
+    let input = request(&world, space, &[thread], true);
+    let (link, url) = create(&world, input.clone()).await;
     let ticket = dave
         .endpoint
         .open_join_ticket(&url, None, &world.holder())
@@ -542,6 +558,9 @@ async fn revoked_link() {
     })
     .await;
     world.client.revoke_link(space, link).await.unwrap();
+    let (replacement, new_url) = create(&world, input).await;
+    assert_ne!(replacement, link);
+    assert_ne!(new_url, url);
     drive(&parties, "the redeemer is not admitted", || async {
         status(&carol.endpoint, &seen).await == JoinStatus::NotAdmitted
     })
