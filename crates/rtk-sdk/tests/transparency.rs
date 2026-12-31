@@ -1011,6 +1011,7 @@ async fn a_contact_with_no_shared_space_gets_the_signed_renewal() {
         &bob.facts.credential.statement,
         pki.authority_cert.renewed(&pki.root, pki.now()).unwrap(),
         &pki.authority,
+        DurationMs::from_hours(48),
         pki.now(),
     )
     .unwrap();
