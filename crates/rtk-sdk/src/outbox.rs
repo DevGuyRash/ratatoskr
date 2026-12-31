@@ -1306,6 +1306,7 @@ pub(crate) fn queue_checked(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<O
         for envelope in given.filter(|envelope| envelope.device != ctx.inner.device) {
             if let Some(recipient) = crate::facts::principal_of(ctx.tx, envelope.device)? {
                 crate::secret_consent::require_recipient(ctx, recipient)?;
+                crate::probation::require_no_stranger(ctx, recipient)?;
             }
         }
     }

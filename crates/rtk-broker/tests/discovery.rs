@@ -748,6 +748,24 @@ async fn principal_probation(env: Env) {
         ),
         Outcome::PolicyInputStale
     );
+    // The audit log says when it began and when it ended.
+    let scope = rtk_proto::Scope::Principal(linked_id.principal);
+    let mut chain = rtk_retention::audit::AuditLog::new(scope);
+    let mut said = Vec::new();
+    for record in broker.running.audit_records(scope).await.unwrap() {
+        said.push(chain.apply(&record, &broker.key).unwrap().kind);
+    }
+    use rtk_retention::audit::AuditKind;
+    said.retain(|kind| {
+        matches!(
+            kind,
+            AuditKind::ProbationStarted | AuditKind::ProbationEnded
+        )
+    });
+    assert_eq!(
+        said,
+        [AuditKind::ProbationStarted, AuditKind::ProbationEnded]
+    );
     linked.close().await;
     issuer.close().await;
     broker.stop().await;

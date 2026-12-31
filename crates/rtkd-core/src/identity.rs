@@ -997,6 +997,12 @@ pub(crate) async fn confirm(
             expel(runtime, &authority, *member).await?;
         }
     }
+    if let IdentityOutcome::ProbationEndDecided(members) = &outcome {
+        let authority = org_authority(runtime).await?;
+        for member in members {
+            settle_probation(runtime.endpoint(), &client, &authority, *member).await?;
+        }
+    }
     // Publish the grown or shrunk device set, or the binding, at once; a failed publication is
     // retried by the next maintenance round, so it does not undo the completed decision. A space
     // whose broker does not answer does not keep whoever decided it waiting either.
@@ -1026,6 +1032,7 @@ pub(crate) async fn confirm(
             leaving.as_deref(),
         ),
         IdentityOutcome::ExpulsionDecided(_)
+        | IdentityOutcome::ProbationEndDecided(_)
         | IdentityOutcome::Bound(ControllerWrite::Applied)
         | IdentityOutcome::Revoked
         | IdentityOutcome::Rotated
@@ -1034,6 +1041,42 @@ pub(crate) async fn confirm(
             reported(OperationId::Confirm, Outcome::DurablyQueued, None, None)
         }
     }
+}
+
+/// Bring the broker what this authority says of the probation of `principal` (§13.3), unless it has
+/// that. What fails goes on with the next maintenance, which publishes every member.
+async fn settle_probation(
+    endpoint: &Endpoint,
+    client: &BrokerClient,
+    authority: &SigningKey,
+    principal: rtk_types::PrincipalId,
+) -> Result<()> {
+    let Some(status) = endpoint
+        .unsent_probation(principal, authority.clone())
+        .await
+        .map_err(domain)?
+    else {
+        return Ok(());
+    };
+    let submit = rtk_broker::wire::PrincipalStatusSubmit {
+        status: status.clone(),
+    };
+    let sent: std::result::Result<rtk_broker::wire::AuthorityAck, _> =
+        client.request(&submit, REQUEST_TIMEOUT).await;
+    if let Err(error) = sent {
+        // Whoever was expelled meanwhile needs no end of it.
+        if status.statement.probationary || error.outcome() != Outcome::PolicyDenied {
+            return Err(domain(error));
+        }
+    }
+    note!(
+        Info,
+        Step::Enrollment,
+        "the server has the member's probation",
+        principal,
+        probationary = status.statement.probationary
+    );
+    endpoint.probation_sent(status).await.map_err(domain)
 }
 
 /// Finish the expulsions that were decided here and cut off (§4.7). The broker may have committed the decision before a reply arrived.
@@ -1651,6 +1694,8 @@ async fn publish_principal(
     principal: rtk_types::PrincipalId,
     named: Option<&Named>,
 ) -> Result<Option<KtPublished>> {
+    // Before it can connect: an agent of somebody on probation begins on it.
+    settle_probation(endpoint, client, authority, principal).await?;
     let current: KtCurrent = client
         .request(&KtRead { principal }, REQUEST_TIMEOUT)
         .await
@@ -3058,6 +3103,66 @@ pub(crate) async fn enroll_link(
                 note.push_str(&format!(
                     " Agents that came in through {principal} and are still members: {}. End them together with `rtk enroll --expel {principal} --with-agents --keep-principal`.",
                     named(&left)
+                ));
+            }
+            completed(
+                operation,
+                EnrollmentResult {
+                    note: Some(note),
+                    ..result(runtime)
+                },
+            )
+        }
+        EnrollLink::EndProbation {
+            principal,
+            with_agents,
+        } => {
+            let authority = org_authority(runtime).await?;
+            let agents_on_probation = async || -> Result<Vec<rtk_types::PrincipalId>> {
+                let on_probation = endpoint.members_on_probation().await.map_err(domain)?;
+                let mut agents = endpoint
+                    .agents_through(principal, None)
+                    .await
+                    .map_err(domain)?;
+                agents.retain(|agent| on_probation.contains_key(agent));
+                Ok(agents)
+            };
+            let mut members = vec![principal];
+            if with_agents {
+                members.extend(agents_on_probation().await?);
+            }
+            if !crate::api::by_administrator() {
+                let proposal = endpoint
+                    .prepare_identity_decision(
+                        rtk_sdk::identity_ops::IdentityDecision::EndProbation { members },
+                    )
+                    .await
+                    .map_err(domain)?;
+                return reported(
+                    operation,
+                    Outcome::CeremonyRequired,
+                    Some(proposal),
+                    Some(&format!(
+                        "Nothing changed yet. Read what will happen with `rtk confirm {proposal}` and confirm it with the code that prints. If a device of yours decides for this installation, confirm it there."
+                    )),
+                );
+            }
+            endpoint
+                .end_probation(members.clone())
+                .await
+                .map_err(domain)?;
+            let client = runtime.sequencer().await?;
+            for member in &members {
+                settle_probation(endpoint, &client, &authority, *member).await?;
+            }
+            let ended: Vec<_> = members.iter().map(ToString::to_string).collect();
+            let mut note = format!("No longer on probation: {}.", ended.join(", "));
+            let left = agents_on_probation().await?;
+            if !left.is_empty() {
+                let left: Vec<_> = left.iter().map(ToString::to_string).collect();
+                note.push_str(&format!(
+                    " Agents that came in through {principal} are still on it: {}. End it for them too with `rtk enroll --end-probation {principal} --with-agents`.",
+                    left.join(", ")
                 ));
             }
             completed(

@@ -647,6 +647,7 @@ impl rtk_broker::DeviceCodeService for Beside {
                     declarations: vec![],
                     expelled: vec![expelled],
                 }),
+                status: None,
             });
         let followed = news.or_else(|| {
             let mut journals = self.journals.lock().unwrap();
@@ -658,6 +659,7 @@ impl rtk_broker::DeviceCodeService for Beside {
             Some(rtk_broker::Followed {
                 through: *read,
                 news: None,
+                status: None,
             })
         });
         Box::pin(async move { Ok(followed) })

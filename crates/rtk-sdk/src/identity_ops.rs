@@ -48,6 +48,8 @@ pub enum IdentityDecision {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         stays: bool,
     },
+    /// As the org's identity authority, end the probation of members (§13.3).
+    EndProbation { members: Vec<PrincipalId> },
     /// Replace lost devices of this principal with a device this device admitted (§4.6, first
     /// loss case): the lost devices are removed and the replacement is announced in an
     /// objection window.
@@ -83,7 +85,8 @@ impl IdentityDecision {
             | Self::RotateDevice { .. }
             | Self::AcceptAlerts { .. }
             | Self::RemoveDevice { .. }
-            | Self::Expel { .. } => CeremonyClass::DeviceLinking,
+            | Self::Expel { .. }
+            | Self::EndProbation { .. } => CeremonyClass::DeviceLinking,
             Self::Recover { .. } => CeremonyClass::AcknowledgeRecovery,
             Self::AcknowledgeReissue { .. } => CeremonyClass::AcknowledgeReissue,
             Self::BindKey { .. } | Self::RevokeKey { .. } => CeremonyClass::ExternalKeyBinding,
@@ -128,6 +131,13 @@ impl IdentityDecision {
                 };
                 format!(
                     "Expel {whom} from the organization that {owner} runs. The server takes nothing from whoever is expelled and gives them nothing any more, and they leave every space. This cannot be taken back: to return, they enroll with a new invitation, as somebody new.\n{list}"
+                )
+            }
+            Self::EndProbation { members } => {
+                let ids: Vec<_> = members.iter().map(ToString::to_string).collect();
+                format!(
+                    "End the probation of {} in the organization that {owner} runs. They came in through an invitation link or were added by somebody who did. From then on they may give secrets to people of other organizations and introduce themselves to them, wake several members at once, be listed and attach bridges, at the usual limits. This cannot be taken back short of expelling them, so check first that each of them is who you think.\n",
+                    ids.join(", ")
                 )
             }
             Self::Recover {
@@ -844,6 +854,13 @@ impl Endpoint {
                         }
                     }
                     (*stays || *member != principal) && !agents.contains(&principal)
+                }
+                IdentityDecision::EndProbation { members } => {
+                    let mut may = !members.is_empty();
+                    for who in members {
+                        may &= crate::probation::may_end(ctx, *who)?;
+                    }
+                    may
                 }
                 IdentityDecision::RotateDevice { device } => {
                     *device == ctx.inner.device

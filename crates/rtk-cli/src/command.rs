@@ -754,8 +754,12 @@ pub struct EnrollArgs {
     /// device that decides for this installation or with `rtk confirm` here.
     #[arg(long, value_name = "PRINCIPAL", conflicts_with_all = ["new_device", "issue_ticket", "ticket", "args"])]
     pub expel: Option<rtk_types::PrincipalId>,
-    /// With `--expel`: and all agents that came in through it.
-    #[arg(long, requires = "expel")]
+    /// End the probation of a member that came in through an invitation link, or was added by one
+    /// that did. It is asked first, like `--expel`.
+    #[arg(long, value_name = "PRINCIPAL", conflicts_with_all = ["new_device", "issue_ticket", "ticket", "args", "expel"])]
+    pub end_probation: Option<rtk_types::PrincipalId>,
+    /// With `--expel` or `--end-probation`: and all agents that came in through it.
+    #[arg(long)]
     pub with_agents: bool,
     /// With `--expel`: it was stolen at most this long ago (`3d`, `12h`), so the agents that came in
     /// through it since then go too.
@@ -2335,8 +2339,16 @@ fn consent_step(operation: OperationId, step: rtkd_core::consent::Step) -> Invoc
 /// `rtk enroll`: `--new-device` asks the daemon to enroll this workspace as a new device;
 /// `--issue-ticket` and `--ticket` run the native-client half of enrollment by ticket.
 fn enroll_invocation(args: &EnrollArgs) -> Result<Invocation, SurfaceError> {
-    let decided = match (&args.expel, &args.cancel_ticket) {
-        (Some(principal), _) => {
+    if args.with_agents && args.expel.is_none() && args.end_probation.is_none() {
+        return Err(SurfaceError::Malformed);
+    }
+    let decided = match (&args.expel, &args.end_probation, &args.cancel_ticket) {
+        (None, Some(principal), _) => Some(serde_json::json!({
+            "step": "end-probation",
+            "principal": principal,
+            "with_agents": args.with_agents,
+        })),
+        (Some(principal), ..) => {
             let since = args.stolen_within.map(|within| {
                 let now = rtk_env::Clock::now(&rtk_env::SystemClock);
                 now.checked_sub(within).unwrap_or_default()
@@ -2349,11 +2361,11 @@ fn enroll_invocation(args: &EnrollArgs) -> Result<Invocation, SurfaceError> {
                 "keep_principal": args.keep_principal,
             }))
         }
-        (None, Some(invitation)) => {
+        (None, None, Some(invitation)) => {
             let ticket = crate::ticket::public(invitation).map_err(|_| SurfaceError::Malformed)?;
             Some(serde_json::json!({ "step": "cancel-ticket", "ticket": ticket }))
         }
-        (None, None) => None,
+        (None, None, None) => None,
     };
     if let Some(link) = decided {
         let request = serde_json::json!({

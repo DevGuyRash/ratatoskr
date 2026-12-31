@@ -1719,6 +1719,7 @@ where
                 &SessionReady {
                     session: session_id,
                     expires: proof.expires,
+                    probationary: false,
                 },
             )?)
             .await?;

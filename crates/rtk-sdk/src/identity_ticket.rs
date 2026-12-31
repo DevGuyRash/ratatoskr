@@ -984,6 +984,8 @@ impl Endpoint {
                 rotations: Vec::new(),
             };
             crate::facts::record(ctx.tx, &ctx.inner.trust, ctx.now, facts.clone())?;
+            let from = reissue.as_ref().map(|(previous, _)| *previous);
+            crate::probation::inherit(ctx, principal, from.or(added.agent_of), &authority)?;
             let approval = LinkApproval {
                 certificate: presentation.certificate.clone(),
                 certificate_signer: enrolled.device_key,

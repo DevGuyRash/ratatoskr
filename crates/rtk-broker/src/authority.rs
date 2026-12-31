@@ -115,6 +115,38 @@ pub(crate) fn principal_status_key(org: rtk_types::OrgId) -> rtk_proto::DedupKey
     crate::wire::state_key("principal-status", org.as_bytes())
 }
 
+/// Journal what the authority beside this broker says of a principal's probation, unless that is
+/// known.
+pub(crate) async fn later_status<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    sessions: &Sessions,
+    status: rtk_proto::Signed<crate::wire::PrincipalStatus>,
+) -> BrokerResult<()>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let said = &status.statement;
+    let held = shared
+        .journals
+        .authority_state(
+            Scope::Principal(said.principal),
+            principal_status_key(said.org),
+        )
+        .await?
+        .map(|bytes| decode::<rtk_proto::Signed<crate::wire::PrincipalStatus>>(&bytes))
+        .transpose()?;
+    if held.is_none_or(|held| held.statement.version < said.version) {
+        principal_status(
+            shared,
+            sessions,
+            crate::wire::PrincipalStatusSubmit { status },
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 pub(crate) async fn principal_status<P, J>(
     shared: &Arc<Shared<P, J>>,
     sessions: &Sessions,
@@ -150,9 +182,20 @@ where
     })
     .await?;
     let principal = status.principal;
-    let scope = Scope::Principal(principal);
+    let (scope, revoked) =
+        crate::journal::revocation_state(&RevocationTarget::Principal(principal));
     let lock = shared.scope_lock(scope);
     let _serial = lock.lock().await;
+    // Whoever was expelled is never taken off probation.
+    if !status.probationary
+        && shared
+            .journals
+            .authority_state(scope, revoked)
+            .await?
+            .is_some()
+    {
+        return Err(BrokerError::refused(Outcome::PolicyDenied));
+    }
     let lease = scope_lease(shared, scope).await?;
     let key = rtk_proto::DedupKey(rtk_proto::tagged_digest(
         "ratatoskr.broker.principal-status",

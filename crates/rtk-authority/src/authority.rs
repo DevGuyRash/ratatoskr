@@ -36,8 +36,17 @@ pub struct Member {
     pub handle: Option<String>,
     /// The member that added this agent (§4.2).
     pub agent_of: Option<PrincipalId>,
+    /// Since when it is on probation (§13.3). `rtkd org-root end-probation` ends that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probation_since: Option<Timestamp>,
     pub added_at: Timestamp,
     pub devices: Vec<DeviceId>,
+}
+
+/// End the probation of one member (§13.3).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EndProbation {
+    pub principal: PrincipalId,
 }
 
 /// Root-certified namespace and the exact operator keys authorized to manage this authority.
@@ -684,6 +693,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
                         kind: credential.kind,
                         handle: credential.handle,
                         agent_of: credential.agent_of,
+                        probation_since: self.on_probation(principal).await?,
                         added_at: credential.issued_at,
                         devices: record
                             .devices
@@ -898,7 +908,58 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             .await
     }
 
-    /// The original signed decision, including on a retry after a lost enrollment reply.
+    /// Since when `principal` is on probation.
+    async fn on_probation(&self, principal: PrincipalId) -> Result<Option<Timestamp>> {
+        let status = self.link_status(principal).await?;
+        Ok(status
+            .filter(|status| status.statement.probationary)
+            .map(|status| status.statement.issued_at))
+    }
+
+    /// End a member's probation on the operator's word (§13.3). Whoever was expelled, or whose
+    /// identity was issued again and is still open to an objection, stays on it.
+    pub async fn end_probation(
+        &self,
+        command: Signed<OperatorCommand<EndProbation>>,
+    ) -> Result<Signed<rtk_identity::PrincipalStatus>> {
+        let mut tx = self.begin_write().await?;
+        let principal = self.operator(&command, &mut tx).await?.principal;
+        let record: PrincipalRecord = self
+            .db
+            .read(key("principal", &principal)?)
+            .await?
+            .ok_or_else(missing)?;
+        let now = self.clock.now();
+        if record.revoked
+            || record
+                .high_risk_withheld_until
+                .is_some_and(|until| now < until)
+        {
+            return Err(denied());
+        }
+        let status = self.link_status(principal).await?.ok_or_else(missing)?;
+        if !status.statement.probationary {
+            return Ok(status);
+        }
+        let ended = self
+            .sign(rtk_identity::PrincipalStatus {
+                version: status.statement.version.saturating_add(1),
+                probationary: false,
+                issued_at: now,
+                ..status.statement
+            })
+            .await?;
+        tx.changes.push(
+            self.db
+                .change(key("link-status", &principal)?, &ended)
+                .await?,
+        );
+        self.db.commit(tx).await?;
+        Ok(ended)
+    }
+
+    /// The latest signed word on a principal's probation. An enrollment that lost its reply is
+    /// answered with it again.
     pub async fn link_status(
         &self,
         principal: PrincipalId,
@@ -1337,6 +1398,24 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             }
             record.reissued_from = Some(notice.old);
             record.high_risk_withheld_until = Some(notice.objection_until);
+        }
+        // Whom somebody on probation adds begins on it, and so does whoever replaces them (§13.3).
+        let from = record.reissued_from.or(agent_of);
+        if let Some(from) = from
+            && self.on_probation(from).await?.is_some()
+        {
+            let status = self
+                .sign(rtk_identity::PrincipalStatus::enrolled_by_link(
+                    self.config.org,
+                    plan.principal,
+                    result.credential.statement.issued_at,
+                ))
+                .await?;
+            tx.changes.push(
+                self.db
+                    .change(key("link-status", &plan.principal)?, &status)
+                    .await?,
+            );
         }
         let mut entry = crate::transparency::entry(&record);
         let first = &result.certificate;

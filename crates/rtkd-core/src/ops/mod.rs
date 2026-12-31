@@ -1027,6 +1027,7 @@ async fn dispatch_scoped(
         }
         error
     });
+    let result = on_probation(result, joins.endpoint.as_ref()).await;
     if operation != Preflight {
         joins.resume_joins().await;
     }
@@ -1045,6 +1046,52 @@ async fn dispatch_scoped(
             .needs_controller(principal, message::REPLIES_STOPPED);
     }
     result
+}
+
+/// Where a refusal can come from this principal's own probation, say so and who ends it (§13.3).
+async fn on_probation(
+    result: Result<Value>,
+    runtime: Option<&Arc<EndpointRuntime>>,
+) -> Result<Value> {
+    let limits = |outcome: &Outcome| {
+        matches!(
+            outcome,
+            Outcome::PolicyDenied | Outcome::WakeDenied { .. } | Outcome::Overloaded
+        )
+    };
+    let refused = match &result {
+        Err(Error::Refused { outcome, .. } | Error::Explained { outcome, .. }) => limits(outcome),
+        Err(_) => false,
+        Ok(answer) => [
+            &answer["reply"]["outcome"],
+            &answer["reply"]["result"]["wake_outcome"],
+        ]
+        .into_iter()
+        .filter_map(|said| serde_json::from_value(said.clone()).ok())
+        .any(|said| limits(&said)),
+    };
+    let Some(runtime) = runtime.filter(|_| refused) else {
+        return result;
+    };
+    let Ok(Some(own)) = runtime.endpoint().own_probation().await else {
+        return result;
+    };
+    let own = own.to_string();
+    let with = |said: Option<&str>| match said {
+        Some(said) if said.contains(&own) => said.to_owned(),
+        Some(said) => format!("{said} {own}"),
+        None => own.clone(),
+    };
+    match result {
+        Err(error) => Err(Error::Explained {
+            outcome: error.outcome(),
+            reason: with(error.reason()),
+        }),
+        Ok(mut answer) => {
+            answer["reply"]["reason"] = with(answer["reply"]["reason"].as_str()).into();
+            Ok(answer)
+        }
+    }
 }
 
 fn referenced_spaces(value: &Value, spaces: &mut std::collections::BTreeSet<rtk_types::SpaceId>) {

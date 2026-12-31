@@ -518,7 +518,7 @@ impl Sessions {
             return Err(BrokerError::refused(Outcome::NotAdmitted));
         }
         let asker = crate::limits::Subject::Address(address);
-        enlist(shared, asker, &certificate).await?;
+        enlist(shared, self, asker, &certificate).await?;
         verify_certificate(shared, &prove.certificate, &credential, now, false).await?;
         let page = self.revocation_page.load(Ordering::Acquire);
         if shared
@@ -936,7 +936,7 @@ impl Sessions {
                     .map(|session| session.caller.principal)
                     .collect();
                 for principal in principals {
-                    crate::identity::followed(&shared, principal).await;
+                    crate::identity::followed(&shared, Some(&self), principal).await;
                 }
             }
         };
@@ -1001,7 +1001,7 @@ impl Sessions {
         work.extend(retries.drain(..retry_count));
         for principal in work {
             let put_out = async {
-                for expelled in crate::identity::follow(shared, principal).await? {
+                for expelled in crate::identity::follow(shared, Some(self), principal).await? {
                     crate::authority::expel(shared, self, principal, expelled).await?;
                 }
                 Ok::<_, BrokerError>(())
@@ -1172,6 +1172,7 @@ where
 /// asked only so often on behalf of `asker`.
 async fn enlist<P, J>(
     shared: &Arc<Shared<P, J>>,
+    sessions: &Sessions,
     asker: crate::limits::Subject,
     certificate: &rtk_proto::DeviceCertificate,
 ) -> BrokerResult<()>
@@ -1201,8 +1202,9 @@ where
             retry_after: DurationMs::from_millis(shared.rates.lookups.per_ms),
         });
     }
-    // Another device of the principal may have linked it, which the principal's journal says.
-    crate::identity::followed(shared, certificate.principal).await;
+    // Another device of the principal may have linked it, which the principal's journal says. A
+    // principal that begins on probation is on it before it is listed (§13.3).
+    crate::identity::follow(shared, Some(sessions), certificate.principal).await?;
     match service
         .listing(certificate.principal, certificate.device)
         .await?
@@ -3604,7 +3606,7 @@ where
                 .await?;
                 let space = relayed.message.statement.header.statement.space;
                 let sender = (relayed.certificate, relayed.credential);
-                let sender = relayed_sender(shared, session, space, sender).await?;
+                let sender = relayed_sender(shared, sessions, session, space, sender).await?;
                 let message = relayed.message.statement;
                 (sender, message)
             } else if frame.is::<wire::ChildSend>() {
@@ -3664,7 +3666,7 @@ where
                 .await?;
                 let space = relayed.commit.statement.header.statement.space;
                 let sender = (relayed.certificate, relayed.credential);
-                let sender = relayed_sender(shared, session, space, sender).await?;
+                let sender = relayed_sender(shared, sessions, session, space, sender).await?;
                 rtk_env::log::note!(
                     Info,
                     rtk_env::log::Step::Admission,
@@ -4699,12 +4701,12 @@ where
                 removal: None,
             };
             let ack = crate::authority::revoke(shared, sessions, &caller, removal).await?;
-            crate::identity::followed(shared, caller.principal).await;
+            crate::identity::followed(shared, None, caller.principal).await;
             Ok(vec![Frame::wrap(0, &ack)?])
         }
         wire::ops::REMOVE_DECIDED => {
             let ack = crate::authority::revoke(shared, sessions, &caller, frame.open()?).await?;
-            crate::identity::followed(shared, caller.principal).await;
+            crate::identity::followed(shared, None, caller.principal).await;
             Ok(vec![Frame::wrap(0, &ack)?])
         }
         wire::ops::REVOKE_MEMBER => {
@@ -4769,7 +4771,7 @@ where
         wire::ops::IDENTITY_SUBMIT => {
             let submit: wire::IdentitySubmit = frame.open()?;
             let receipt = crate::identity::submit(shared, &caller, submit).await?;
-            crate::identity::followed(shared, receipt.receipt.statement.principal).await;
+            crate::identity::followed(shared, None, receipt.receipt.statement.principal).await;
             Ok(vec![Frame::wrap(0, &receipt)?])
         }
         wire::ops::IDENTITY_MEMBERSHIP => {
@@ -5883,6 +5885,7 @@ where
 /// credential and a certificate its home still accepts. The file carrier proves neither.
 async fn relayed_sender<P, J>(
     shared: &Arc<Shared<P, J>>,
+    sessions: &Sessions,
     session: &Session,
     space: SpaceId,
     (certificate, credential): (
@@ -5922,7 +5925,7 @@ where
         }
         // A device may be heard of here for the first time through its courier.
         let asker = crate::limits::Subject::Principal(session.caller.principal);
-        enlist(shared, asker, &named).await?;
+        enlist(shared, sessions, asker, &named).await?;
         verify_certificate(shared, &certificate, &verified, now, false).await?;
         if shared.is_revoked(named.principal, named.device).await? {
             return Err(BrokerError::refused(Outcome::PolicyDenied));
@@ -6266,6 +6269,7 @@ pub(crate) fn ready_frame(session: &Session) -> BrokerResult<Frame> {
         &SessionReady {
             session: session.id,
             expires: session.expires,
+            probationary: session.caller.probationary,
         },
     )?)
 }

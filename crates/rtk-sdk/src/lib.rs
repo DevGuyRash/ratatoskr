@@ -203,6 +203,8 @@ mod parent_ticket;
 pub use parent_ticket::{
     AddedAgent, AgentTicketRefusal, AgentTicketRequest, AgentTicketRules, MayAddAgents,
 };
+mod probation;
+pub use probation::OwnProbation;
 mod introduction;
 mod join;
 mod join_flow;

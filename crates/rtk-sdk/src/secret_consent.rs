@@ -803,6 +803,8 @@ impl Endpoint {
         device: Option<DeviceId>,
         source: Option<&KtSource>,
     ) -> Result<SecretRecipient> {
+        self.run(move |ctx| crate::probation::require_no_stranger(ctx, principal))
+            .await?;
         if let Some(space) = space
             && !self.space_info(space).await?.members.contains(&principal)
         {

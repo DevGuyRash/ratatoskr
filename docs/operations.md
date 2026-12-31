@@ -549,13 +549,21 @@ For a separate identity authority use `rtkd org-root members` instead, and `rtkd
 
 The command shows 50 entries by default. With `--json`, read `reply.result.items`. If `next_cursor` is present and non-null, repeat with `--args '{"limit":50,"cursor":"CURSOR"}'`, substituting the entire returned cursor. If membership changed, discard the earlier pages and start again without a cursor. An agent with the operator's local API access calls `org-root.members` with the same arguments. An ordinary member gets `not-admitted` and a managed agent without operator rights gets `policy-denied`.
 
+**Whoever came in through a link is on probation,** and so is every agent they add. They can work with your organization, at a quarter of the usual rates. They cannot introduce themselves to people of another organization or give them a secret, be listed, or attach a bridge. `rtk status` tells them so, and so does each refusal that can come from it. The list of members shows since when. It does not end by itself: a link in the wrong hands would only have to wait. Once you know who it is, end it on the server and confirm on your second device. The agents stay on probation unless you add `--with-agents`.
+
+```sh
+rtk --state-dir /srv/ratatoskr/server/operator enroll --end-probation principal:…
+```
+
+For a separate identity authority use `rtkd org-root end-probation --principal principal:…`. The member's server follows within a minute. Nobody can end it for a principal that was expelled.
+
 ## Share a file by link
 
 Run `rtk paste < original.bin` and share the full URL privately. The part after `#` contains the key. With the broker’s trust information installed, run `rtk open "$URL" > received.bin` or `rtk link open "$URL" > received.bin`. Both write the exact paste bytes without adding a newline. Check the exit status before using the file. For a paste created with `--once`, add `--redeem` when opening and make sure the destination is writable first. Redemption can succeed even if saving the file fails.
 
 On a repeatable read, the `Ratatoskr-Link` response header names the level, verb and retrieval mode and explains how to read the object. To see it, use `curl -D - -o box "$PUBLIC_URL"` with the public URL without its fragment. The body stays suitable for local decryption. An L3 view requires the bearer header and returns plaintext visible to the gateway.
 
-Pastes count toward both your link creation limit and your organization’s limit. If you enrolled through a link, the broker gives you a smaller share until your identity authority signs a later status lifting probation. The hourly quota resets independently. An `overloaded` refusal gives you no URL.
+Pastes count toward both your link creation limit and your organization’s limit. If you enrolled through a link, you get a smaller share until your operator ends your probation. The hourly quota resets independently. An `overloaded` refusal gives you no URL.
 
 ## Keep the server
 
@@ -1297,7 +1305,7 @@ The server has a `[bounds]` section of its own in `broker.toml`. It takes `kt-ma
 Plan around these. [The register](FOLLOWUPS.md#setting-up-a-server) has the rest, with what to do by hand.
 
 - **A lost disk ends the server,** unless it was set up with [its journals in an object store](#come-back-after-the-disk-is-lost). Then you set up a new one and invite everybody again. Even with the store, messages since the last backup are lost. The people of a space can appoint a replacement server by vote, before or after such a loss: `rtk space successors --help`.
-- **Nobody tells you that somebody asks to join a space.** You have to look: `rtk join list`.
+- **Nobody tells you that somebody asks to join a space.** You have to look: `rtk join list`. Somebody who has just become an administrator can't read the requests that came before. The list says how many there are and who can decide them, and shows them once one of those people was online.
 
 ### Join requests
 

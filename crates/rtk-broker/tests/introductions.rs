@@ -242,8 +242,27 @@ async fn refusals(env: Env) {
     assert_eq!(
         refused(&newcomer.call(&fresh()).await),
         Outcome::PolicyDenied,
-        "a probationary identity introduces itself to nobody"
+        "a probationary identity introduces itself to no stranger"
     );
+    // One of Bob's own organization is on probation too. Bob is no stranger to it, and the
+    // newcomer of the other organization is.
+    let linked_id = env.org.identity();
+    let status = env.org.principal_status(linked_id.principal, 1, true);
+    open_or_refusal::<AuthorityAck>(&alice.call(&status).await).unwrap();
+    let mut linked = Client::connect(broker.addr, &env.ca, &linked_id).await;
+    publish(&mut newcomer).await;
+    for (recipient, outcome) in [
+        (to, None),
+        (newcomer_id.principal, Some(Outcome::PolicyDenied)),
+        // Whether there is such a principal at all it doesn't learn.
+        (nobody, Some(Outcome::PolicyDenied)),
+    ] {
+        let mut asked = fresh();
+        asked.recipient = recipient;
+        let reply = open_or_refusal::<Accepted>(&linked.call(&asked).await);
+        assert_eq!(reply.err(), outcome);
+    }
+    linked.close().await;
     for _ in 0..2 {
         open_or_refusal::<Accepted>(&alice.call(&fresh()).await).unwrap();
     }

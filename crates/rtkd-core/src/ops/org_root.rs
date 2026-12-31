@@ -39,6 +39,7 @@ pub(super) async fn dispatch(
             })?;
             let handles = endpoint.org_handles().await.map_err(domain)?;
             let names = crate::api::agent_names(&context.state_dir);
+            let probation = endpoint.members_on_probation().await.map_err(domain)?;
             let mut members = Vec::new();
             for (held, elsewhere) in [(records.issued, false), (records.strangers, true)] {
                 for member in held {
@@ -49,6 +50,10 @@ pub(super) async fn dispatch(
                         name: names.get(&principal).or_else(|| handles.get(&principal)).cloned().or(member.credential.handle),
                         agent_of: member.credential.agent_of,
                         first_device: member.device,
+                        probation: probation.get(&principal).map(|since| rtk_api::dto::Probation {
+                            since: *since,
+                            note: format!("End it with `rtk enroll --end-probation {principal}`."),
+                        }),
                         warning: if elsewhere {
                             Some("This organization's key signed the credential but this daemon has no record of issuing it. Check the principal ID with the member.".into())
                         } else if member.altered {

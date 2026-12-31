@@ -124,6 +124,61 @@ pub async fn revoke(
     Ok(())
 }
 
+/// End the probation of a member that came in through an invitation link (§13.3), and with
+/// `with_agents` that of the agents that came in through it.
+pub async fn end_probation(
+    state: &Path,
+    directory: &Path,
+    principal: PrincipalId,
+    with_agents: bool,
+) -> Result<()> {
+    let (org, signer) = operator(state, directory)?;
+    let roster = roster(state, org, &signer).await?;
+    let on_probation = |who: &PrincipalId| {
+        roster
+            .iter()
+            .any(|member| member.principal == *who && member.probation_since.is_some())
+    };
+    let mut agents = through(&roster, principal, None);
+    agents.retain(on_probation);
+    let mut members: Vec<_> = [principal].into_iter().filter(on_probation).collect();
+    let left = if with_agents {
+        members.append(&mut agents);
+        Vec::new()
+    } else {
+        agents
+    };
+    if members.is_empty() {
+        return Err(Error::refused(
+            Outcome::NotFound,
+            "this member is not on probation. `rtkd org-root members` says who is",
+        ));
+    }
+    let list: Vec<_> = members.iter().map(ToString::to_string).collect();
+    confirmed(&mut DeviceInput::stdin(), format!("End the probation of {} in organization {org}. From then on they may give secrets to people of other organizations and introduce themselves to them, wake several members at once, be listed and attach bridges, at the usual limits. This cannot be taken back short of revoking them, so check first that each of them is who you think.", list.join(", "))).await?;
+    for principal in members {
+        let command = crate::identity_authority::command(
+            org,
+            &signer,
+            rtk_authority::EndProbation { principal },
+            rtk_env::Clock::now(&rtk_env::SystemClock),
+        )?;
+        let (AuthorityResponse::ProbationEnded(status), None) =
+            call(state, AuthorityRequest::EndProbation(command)).await?
+        else {
+            return Err(Error::malformed("probation reply"));
+        };
+        print(&serde_json::json!({"probation_ended": status}))?;
+    }
+    if !left.is_empty() {
+        print(&serde_json::json!({
+            "agents_on_probation": left,
+            "end_with": format!("rtkd org-root end-probation --principal {principal} --with-agents"),
+        }))?;
+    }
+    Ok(())
+}
+
 /// Which agents end with the member, or with its stolen device, that let them in (§4.2, §4.7).
 #[derive(Clone, Copy, Default)]
 pub struct AgentsToo {

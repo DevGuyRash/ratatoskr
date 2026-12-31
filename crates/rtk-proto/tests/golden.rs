@@ -285,6 +285,7 @@ fn all_vectors() -> Vectors {
         &SessionReady {
             session: SessionId([50; 16]),
             expires: at(3_600_000),
+            probationary: false,
         },
     );
     v.add(

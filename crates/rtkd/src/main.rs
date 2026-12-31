@@ -343,6 +343,19 @@ enum OrgRootStep {
         #[arg(long)]
         key_dir: PathBuf,
     },
+    /// End the probation of a member that came in through an invitation link, at the local
+    /// authority service.
+    EndProbation {
+        #[arg(long)]
+        state_dir: PathBuf,
+        #[arg(long)]
+        key_dir: PathBuf,
+        #[arg(long)]
+        principal: rtk_types::PrincipalId,
+        /// And that of all agents that came in through it.
+        #[arg(long)]
+        with_agents: bool,
+    },
     /// End a membership, or revoke just one device, at the local authority service.
     Revoke {
         #[arg(long)]
@@ -1621,6 +1634,20 @@ fn execute(cli: Cli) -> Result<()> {
                 } => rtkd_core::org_operator::invite(&state_dir, &key_dir, &out).await,
                 OrgRootStep::Members { state_dir, key_dir } => {
                     rtkd_core::org_operator::members(&state_dir, &key_dir).await
+                }
+                OrgRootStep::EndProbation {
+                    state_dir,
+                    key_dir,
+                    principal,
+                    with_agents,
+                } => {
+                    rtkd_core::org_operator::end_probation(
+                        &state_dir,
+                        &key_dir,
+                        principal,
+                        with_agents,
+                    )
+                    .await
                 }
                 OrgRootStep::OperatorKey { key_dir } => rtkd_core::org_operator::create(&key_dir),
                 OrgRootStep::Revoke {

@@ -73,8 +73,13 @@ fn queue(
     to: BTreeSet<PrincipalId>,
     control: Control,
 ) -> Result<OutboxId> {
+    // Asking for a secret, or saying why none comes, gives nobody any.
+    let gives = matches!(&control, Control::Answer(answer) if answer.statement.envelope.is_some());
     for one in &to {
         crate::secret_consent::require_recipient(ctx, *one)?;
+        if gives {
+            crate::probation::require_no_stranger(ctx, *one)?;
+        }
     }
     let record = crate::space::load(ctx.tx, space)?;
     let mut compose = Compose::new(

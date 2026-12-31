@@ -54,6 +54,9 @@ pub(crate) fn people(
             agents,
             ..
         }) => agents.iter().copied().chain([*member]).collect(),
+        TypedDecision::Identity(rtk_sdk::identity_ops::IdentityDecision::EndProbation {
+            members,
+        }) => members.iter().copied().collect(),
         TypedDecision::OutgoingInvitation { invitation } => [invitation.statement.invitee].into(),
         TypedDecision::DestinationGrowth(growth) => {
             growth.added.iter().map(|added| added.principal).collect()

@@ -189,6 +189,9 @@ pub struct SessionReady {
     pub session: SessionId,
     /// When it must be re-established.
     pub expires: Timestamp,
+    /// The principal is on probation (§13.3): it may do less until its organization ends that.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub probationary: bool,
 }
 
 /// A position to resume a space from: everything after `after`.
