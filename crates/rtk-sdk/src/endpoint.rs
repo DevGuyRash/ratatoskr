@@ -130,7 +130,7 @@ pub(crate) struct Inner {
     pub profiles: ApprovedProfiles,
     pub supported: BTreeSet<CapabilityId>,
     pub registry: OperationRegistry,
-    pub trust: TrustAnchors,
+    pub trust: crate::server_keys::Trust,
     pub changes: watch::Sender<u64>,
     pub route_change: watch::Sender<()>,
     pub successors_compared: Mutex<BTreeMap<SpaceId, VerifyingKey>>,
@@ -592,6 +592,7 @@ impl Endpoint {
     /// never authorizes replacement of an already published device key.
     pub async fn open_or_create(store: EndpointStore, config: EndpointConfig) -> Result<Endpoint> {
         let endpoint = Self::initialize(store, config, true).await?;
+        endpoint.resume_server_keys().await?;
         endpoint.recover().await?;
         Ok(endpoint)
     }
@@ -820,7 +821,7 @@ impl Endpoint {
                 profiles: config.profiles,
                 supported: supported(),
                 registry: config.operations,
-                trust: config.trust,
+                trust: crate::server_keys::Trust::new(config.trust),
                 changes,
                 route_change: watch::channel(()).0,
                 successors_compared: Default::default(),
@@ -927,6 +928,12 @@ impl Endpoint {
                     && let Err(crate::SdkError::AudienceChanged(space, text)) = &result
                 {
                     inner.transaction(None, |ctx| crate::egress::reported(ctx, *space, text))?;
+                }
+                // The next session asks the server what the replaced key had vouched for.
+                if preview.is_none()
+                    && let Err(crate::SdkError::RetiredSigner { space, seq }) = &result
+                {
+                    inner.transaction(None, |ctx| crate::server_keys::ask(ctx, *space, *seq))?;
                 }
                 // Save only the question after the refused send has rolled back (§6.7).
                 if preview.is_none()

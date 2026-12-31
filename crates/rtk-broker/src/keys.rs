@@ -13,8 +13,9 @@
 //! A signing key is derived by seeding [`SeededRng`] with its HKDF output and generating the key
 //! from it: each derived seed is secret and used exactly once.
 
+pub mod cut;
 mod rotation;
-pub use rotation::{KeyChange, ServerKeyRotation};
+pub use rotation::{KeyChange, KeyLine, KeyNews, ServerKeyRotation};
 use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::Arc;
@@ -30,6 +31,7 @@ use zeroize::Zeroizing;
 use crate::error::{BrokerError, BrokerResult};
 
 const SEED_FILE: &str = "broker.seed";
+const CLUSTER_FILE: &str = "cluster.seed";
 /// The label of the key that object-store journals carry.
 const OBJECT_JOURNAL: &[u8] = b"object-journal";
 const SALT: &[u8] = b"ratatoskr.broker.keys/1";
@@ -66,16 +68,7 @@ impl BrokerKeys {
         {
             load_or_create_seed(&path)?;
         }
-        match read_seed(&dir.join("cluster.seed")) {
-            Ok(cluster) => {
-                let seed = read_seed(&path).map_err(|e| BrokerError::Config(e.to_string()))?;
-                Self::from_seeds(&seed, Some(&cluster), log_name)
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::load(dir, log_name),
-            Err(_) => Err(BrokerError::Config(
-                "expected a private 32-byte cluster.seed".into(),
-            )),
-        }
+        rotation::open(dir, log_name)
     }
 
     /// Derive the keys from a seed (in-process brokers and tests).
@@ -90,58 +83,59 @@ impl BrokerKeys {
         cluster: Option<&[u8; 32]>,
         log_name: &str,
     ) -> BrokerResult<Self> {
-        Self::build(seed, cluster, log_name, None)
+        Self::build(seed, cluster.map(|seed| (seed, None)), log_name, None)
     }
 
     fn build(
         seed: &[u8; 32],
-        cluster: Option<&[u8; 32]>,
+        cluster: Option<(&[u8; 32], Option<&[u8]>)>,
         log_name: &str,
         storage: Option<&[u8]>,
     ) -> BrokerResult<Self> {
-        let stable_key = |source: &[u8; 32], label: &[u8]| match storage {
+        let kept = |(source, storage): (&[u8; 32], Option<&[u8]>), label: &[u8]| match storage {
             Some(bytes) => rotation::retained(bytes, label),
             None => derive(source, label),
         };
-        let server = cluster.unwrap_or(seed);
+        let own = (seed, storage);
+        let server = cluster.unwrap_or(own);
         let signing_seed = derive(seed, b"signing")?;
         let signing =
             SigningKey::generate(&mut SeededRng::from_seed(*signing_seed), KeyClass::Broker);
-        let franking = BrokerFrankingKey::from_bytes(*stable_key(seed, b"franking")?);
-        let kt_vrf = stable_key(server, b"kt-vrf")?;
+        let franking = BrokerFrankingKey::from_bytes(*kept(own, b"franking")?);
+        let kt_vrf = kept(server, b"kt-vrf")?;
         let kt_log = TransparencySigningKey::from_seed(
             log_name,
             NoteRole::Log,
-            &*derive(server, b"kt-log")?,
+            &*derive(server.0, b"kt-log")?,
         )?;
         let kt_host = TransparencySigningKey::from_seed(
             format!("{log_name}.host"),
             NoteRole::Witness,
-            &*stable_key(server, b"kt-host")?,
+            &*kept(server, b"kt-host")?,
         )?;
         let kt_host_declaration = SigningKey::generate(
-            &mut SeededRng::from_seed(*stable_key(server, b"kt-host-declaration")?),
+            &mut SeededRng::from_seed(*kept(server, b"kt-host-declaration")?),
             KeyClass::Witness,
         );
         Ok(Self {
             cluster: cluster.is_some(),
             history: Vec::new(),
-            instance_lock: stable_key(seed, b"personal-instance-lock")?,
+            instance_lock: kept(own, b"personal-instance-lock")?,
             signing: Arc::new(signing),
             franking,
-            file_state: Arc::new(rtk_crypto::AeadKey::from_bytes(stable_key(
-                seed,
+            file_state: Arc::new(rtk_crypto::AeadKey::from_bytes(kept(
+                own,
                 b"file-state/1",
             )?)),
-            member_journal: stable_key(server, b"member-journal-anchor")?,
+            member_journal: kept(server, b"member-journal-anchor")?,
             kt_vrf,
-            kt_journal: stable_key(server, b"kt-journal")?,
-            object_journal: stable_key(seed, OBJECT_JOURNAL)?,
+            kt_journal: kept(server, b"kt-journal")?,
+            object_journal: kept(own, OBJECT_JOURNAL)?,
             #[cfg(feature = "postgres")]
-            relay: rtk_crypto::AeadKey::from_bytes(stable_key(server, b"enrollment-relay/1")?),
-            mirror: rtk_crypto::AeadKey::from_bytes(stable_key(seed, b"sealed-journal-mirror/1")?),
+            relay: rtk_crypto::AeadKey::from_bytes(kept(server, b"enrollment-relay/1")?),
+            mirror: rtk_crypto::AeadKey::from_bytes(kept(own, b"sealed-journal-mirror/1")?),
             kt_log,
-            webhook: stable_key(seed, b"webhook")?,
+            webhook: kept(own, b"webhook")?,
             kt_host,
             kt_host_declaration,
         })

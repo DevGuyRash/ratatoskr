@@ -278,7 +278,7 @@ impl Endpoint {
             let time = deletion.statement.observed_at();
             let annotation = held
                 .annotation
-                .verify(&crate::sequencer::key(ctx, message.space)?)?;
+                .verify(&crate::sequencer::key_of(ctx, &held.annotation)?)?;
             crate::evidence::historical_signer(
                 ctx,
                 held.header.statement.sender_device,

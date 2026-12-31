@@ -246,7 +246,7 @@ pub(crate) fn verify_copy(
     let signer = crate::evidence::historical_signer(ctx, device, header)?;
     rtk_proto::UnvalidatedMessage::new(annotation.clone(), header.clone(), Vec::new())
         .open(
-            &crate::sequencer::key_at(ctx, header.statement.space, annotation.statement.seq)?,
+            &crate::sequencer::key_of(ctx, annotation)?,
             &signer,
             &header.aad()?,
             body,

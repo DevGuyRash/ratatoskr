@@ -681,11 +681,7 @@ fn check_quote(ctx: &Ctx<'_>, record: &SpaceRecord, opened: &Opened) -> Result<(
                         managed: &rtk_retention::derivatives::ManagedQuotes::default(),
                         max_staleness: ctx.bounds()?.burn_sync_max_staleness(),
                         devices: &roster,
-                        broker_key: &crate::sequencer::key_at(
-                            ctx,
-                            held.header.statement.space,
-                            held.annotation.statement.seq,
-                        )?,
+                        broker_key: &crate::sequencer::key_of(ctx, &held.annotation)?,
                     },
                     ctx.now,
                 )?;
@@ -1498,7 +1494,7 @@ pub(crate) fn burned_item(
     };
     if let Some((_, annotation)) = notice.burn_proof.as_deref()
         && annotation
-            .verify(&crate::sequencer::key_at(ctx, burn.space, burn.seq)?)
+            .verify(&crate::sequencer::key(ctx, burn.space)?)
             .is_ok_and(|statement| {
                 statement.message_ref() == named && !held.statement.same_item(statement)
             })
@@ -1567,12 +1563,7 @@ fn equivocation(
     if ctx.tx.exists(kind::EQUIVOCATION, &key)? {
         return Ok(());
     }
-    first
-        .verify(&crate::sequencer::key_at(
-            ctx,
-            statement.space,
-            statement.seq,
-        )?)
+    first.verify(&crate::sequencer::key_of(ctx, first)?)
         .map_err(|_| crate::store::corrupt("sequenced annotation"))?;
     // Kept also where the space stopped for something else: on a broker that signed two histories
     // no other way out holds.
@@ -3161,7 +3152,7 @@ fn foreign_delivery(
     let mls = deliver.mls.clone();
     let unvalidated = UnvalidatedMessage::from(deliver);
     let opened = match unvalidated.open(
-        &crate::sequencer::key_at(ctx, message.space, message.seq)?,
+        &crate::sequencer::key_of(ctx, &annotation)?,
         &sender.device_key,
         &aad,
         &plaintext,

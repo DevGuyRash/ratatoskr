@@ -1688,6 +1688,7 @@ where
                 offer,
                 selection,
                 issued_at: self.inner.clock.now(),
+                key_changes: Vec::new(),
             },
             &self.inner.key,
         )

@@ -47,6 +47,7 @@
 #![forbid(unsafe_code)]
 
 #[cfg(feature = "calls")]
+mod server_keys;
 pub mod calls;
 
 pub mod public_fetch;

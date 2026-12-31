@@ -414,7 +414,7 @@ impl Endpoint {
             )?;
             if let Some(tombstone) = &tombstone {
                 tombstone
-                    .verify(&crate::sequencer::key(ctx, reference.space)?)
+                    .verify(&crate::sequencer::kept_key(ctx, reference.space, tombstone)?)
                     .map_err(|_| crate::store::corrupt("burn tombstone"))?;
             }
             Ok(tombstone
@@ -849,11 +849,7 @@ impl Endpoint {
             let damaged = || crate::store::corrupt("budget settlement notice");
             let annotation = notice
                 .annotation
-                .verify(&crate::sequencer::key_at(
-                    ctx,
-                    space,
-                    notice.annotation.statement.seq,
-                )?)
+                .verify(&crate::sequencer::key_of(ctx, &notice.annotation)?)
                 .map_err(|_| damaged())?;
             if annotation.space != space
                 || annotation.header_digest != notice.notice.digest().map_err(|_| damaged())?

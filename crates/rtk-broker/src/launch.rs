@@ -609,8 +609,10 @@ enum Job {
     Install(Box<crate::succession::Appointment>),
     Retire(Box<rtk_proto::Signed<crate::succession::RetireVote>>),
     Open(Box<rtk_proto::Signed<fresh::Opening>>),
+    ChangeKeys(Option<PathBuf>),
 }
 enum Opened {
+    Changed(Box<crate::ServerKeyRotation>),
     Service(Box<Launched>),
     Offer(
         Box<rtk_proto::Signed<crate::succession::Offer>>,
@@ -660,6 +662,37 @@ async fn offline(config: &BrokerConfig, job: Job) -> BrokerResult<Opened> {
         job,
     )
     .await
+}
+
+/// Replace the signing and log keys of a stopped server, or of one node of a stopped cluster
+/// (§7.6). The change says what the old key had vouched for, so the stores have to be whole.
+/// `cluster` is the new `cluster.seed` that the first node's change made; that node gives none.
+pub async fn change_keys(
+    config: &BrokerConfig,
+    cluster: Option<&Path>,
+) -> BrokerResult<crate::ServerKeyRotation> {
+    if config.state.successor.is_some() {
+        return Err(BrokerError::refused(rtk_types::Outcome::CapabilityAbsent));
+    }
+    let _held = hold(&config.state.dir).await?;
+    config.check_primary_layout().await?;
+    let mut copied = standing(config, false)?;
+    if copied.is_some() {
+        return Err(BrokerError::refused(rtk_types::Outcome::Fenced));
+    }
+    let personal = succession_progress(config)?;
+    let job = Job::ChangeKeys(cluster.map(Path::to_path_buf));
+    match launch_stores(
+        config,
+        &mut copied,
+        personal.as_ref().map(|p| p.records.as_path()),
+        job,
+    )
+    .await?
+    {
+        Opened::Changed(change) => Ok(*change),
+        _ => Err(BrokerError::Failed("expected a key change")),
+    }
 }
 
 /// The replacement operator attests to this exact, currently recoverable tip (§18.4).
@@ -1114,6 +1147,41 @@ where
     let (authority, evidence) = (authority?, evidence?);
     let recovery = crate::partner_return::Start::read(&primary, &evidence).await?;
     recovery.require_finished(Some(&config.state.dir))?;
+    if let Job::ChangeKeys(cluster) = job {
+        let keys = BrokerKeys::load_or_create(&config.state.dir, KT_KEY_NAME)?;
+        let journals = crate::journal::Journals::new(
+            primary,
+            authority,
+            evidence,
+            Arc::new(rtk_crypto::ComputePool::new(
+                std::num::NonZeroUsize::MIN,
+                std::num::NonZeroUsize::MIN,
+            )?),
+            tokio_util::task::TaskTracker::new(),
+        );
+        let now = SystemClock.now();
+        let (report, pending) = journals
+            .restore(false, false, None, &recovery, None, now)
+            .await?;
+        if report.mode != ServingMode::Serving || pending.is_some() {
+            return Err(BrokerError::refused(rtk_types::Outcome::JournalUnavailable));
+        }
+        let witnessing = config
+            .journal
+            .witnessing
+            .as_ref()
+            .map(|path| self::witnessing(&config.state_path(path)))
+            .transpose()?;
+        let cut = everything_vouched(&journals, &keys).await?;
+        let change = keys.rotate(
+            &config.state.dir,
+            cluster.as_deref(),
+            witnessing.as_ref(),
+            &cut,
+            now,
+        )?;
+        return Ok(Opened::Changed(Box::new(change)));
+    }
     let mut keys = BrokerKeys::load_or_create(&config.signing_directory(), KT_KEY_NAME)?;
     keys.recover_member_projection(&config.state.dir)?;
     let file = config.state.dir.join("audit.db");
@@ -1277,8 +1345,64 @@ where
             .await?;
             Ok(Opened::Installed)
         }
-        Job::Serve { .. } => Err(BrokerError::Failed("expected offline action")),
+        Job::Serve { .. } | Job::ChangeKeys(_) => {
+            Err(BrokerError::Failed("expected offline action"))
+        }
     }
+}
+
+/// Every position and journal head that this stopped server's key stands for ([`crate::cut`]).
+async fn everything_vouched<P, J>(
+    journals: &crate::journal::Journals<P, J>,
+    keys: &BrokerKeys,
+) -> BrokerResult<crate::cut::Cut>
+where
+    P: JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    use crate::cut::{Cut, CutItem, Vouched};
+    let mut vouched = Vec::new();
+    let mut scopes = journals.authority.scopes().await?;
+    scopes.extend(journals.evidence.scopes().await?);
+    scopes.sort_unstable();
+    scopes.dedup();
+    for scope in scopes {
+        for (head, of) in [
+            (journals.authority.head(scope).await?, Vouched::Authority as fn(_) -> _),
+            (journals.evidence.head(scope).await?, Vouched::Evidence),
+        ] {
+            if head.position != 0 {
+                vouched.push(of(head));
+            }
+        }
+        let rtk_proto::Scope::Space(space) = scope else {
+            continue;
+        };
+        let mut next = rtk_types::Seq(1);
+        loop {
+            let page = journals.primary.read_space_from(space, next, 256).await?;
+            let Some(last) = page.last() else {
+                break;
+            };
+            next = rtk_types::Seq(last.seq.0 + 1);
+            for row in page {
+                let record = crate::wire::LogRecord::decode(&row.ciphertext)?;
+                vouched.push(Vouched::Item(CutItem {
+                    space,
+                    seq: row.seq,
+                    generation: row.generation,
+                    digest: record.digest()?,
+                    at: record.accepted_at(),
+                    epoch: match &record {
+                        crate::wire::LogRecord::Message(m) => m.epoch,
+                        crate::wire::LogRecord::Commit(c) => c.epoch,
+                        crate::wire::LogRecord::Notice(n) => n.epoch,
+                    },
+                }));
+            }
+        }
+    }
+    Ok(Cut::new(keys.verifying_key(), vouched))
 }
 
 async fn start<P, J>(

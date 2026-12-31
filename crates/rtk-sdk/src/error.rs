@@ -7,6 +7,15 @@ use rtk_types::{HasOutcome, Outcome, Timestamp};
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum SdkError {
+    /// A key that its server has replaced signed this, and nothing here shows that it did so
+    /// before the change.
+    #[error(
+        "The server has replaced the key that signed position {seq} of space {space}. Connect, so that the server can confirm that the key had signed this before the change. Then try again."
+    )]
+    RetiredSigner {
+        space: rtk_types::SpaceId,
+        seq: rtk_types::Seq,
+    },
     /// A large Welcome needs a confirmed file lifetime before admission.
     #[error(
         "Waiting for the server to confirm how long it will keep the members’ cards. They do not fit in the Welcome. Admission will be tried again."
@@ -315,6 +324,7 @@ impl HasOutcome for SdkError {
             SdkError::CardsPending => Outcome::TargetUnavailable,
             SdkError::RecoveryStep { outcome, .. } => outcome.clone(),
             SdkError::OriginalUnknown(_) => Outcome::OutcomeUnknown { reason: None },
+            SdkError::RetiredSigner { .. } => Outcome::DependencyMissing,
             SdkError::SuccessionHistory(gap) => gap.outcome(),
             Self::HistoryFull(_) => Outcome::NotAdmitted,
             Self::HandleForward { .. } => Outcome::HandleRetired,
@@ -371,6 +381,7 @@ impl HasOutcome for SdkError {
             Self::Kt(rtk_kt::KtError::NoQuorum | rtk_kt::KtError::Stale) =>
                 Some("Check the configured independent witnesses and refresh the key log. Retry with a fresh checkpoint signed by the required witnesses.".into()),
             SdkError::OriginalUnknown(_) | SdkError::RecoveryStep { .. } | SdkError::AudienceChanged(..) | SdkError::CardsPending => Some(self.to_string()),
+            SdkError::RetiredSigner { .. } => Some(self.to_string()),
             SdkError::SuccessionHistory(gap) => gap.explanation(),
             SdkError::ReplacementEnrolled(_) | SdkError::IncompatibleInstallation | SdkError::HandlingBegun | SdkError::EnrollmentUnresolved | SdkError::TemplateGrantRequired(_) => Some(self.to_string()),
             SdkError::ReplyStopped(_) => Some("Check rtk approval list with your controller. Return a result without reply_to if only the work needs closing.".into()),

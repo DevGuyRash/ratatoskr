@@ -63,6 +63,7 @@ pub(super) fn session(
             offer,
             selection,
             issued_at: now,
+            key_changes: Vec::new(),
         },
         &broker,
     )?;

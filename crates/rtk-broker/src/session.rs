@@ -69,6 +69,7 @@ pub(crate) fn is_core(cap: &str, op: &str) -> bool {
                 | "endpoint.checkpoint"
                 | "endpoint.feeds"
                 | crate::report_tag::CHECK
+                | crate::cut::VOUCHED
                 | crate::endpoint_feeds::SPACE_FEEDS
                 | "burn.sync"
                 | crate::burn_feed::CLOSED
@@ -193,6 +194,7 @@ pub(crate) fn only_asks(cap: &str, op: &str) -> bool {
                 | crate::endpoint_feeds::SPACE_FEEDS
                 | "endpoint.evidence"
                 | crate::report_tag::CHECK
+                | crate::cut::VOUCHED
                 | "burn.sync"
                 | crate::burn_feed::CLOSED
                 | crate::succession::FILES
@@ -422,6 +424,7 @@ impl Sessions {
             offer,
             selection,
             issued_at: now,
+            key_changes: crate::keys::KeyNews::of(shared)?,
         };
         let key = shared.keys.signing().clone();
         let challenge =
@@ -3439,6 +3442,9 @@ where
         (caps::SIGNATURE_BINDING, crate::report_tag::CHECK) => Ok(vec![
             crate::report_tag::handle(shared, &caller, &frame).await?,
         ]),
+        (caps::SIGNATURE_BINDING, crate::cut::VOUCHED) => {
+            Ok(vec![crate::cut::handle(shared, &caller, &frame).await?])
+        }
         (
             caps::SIGNATURE_BINDING,
             crate::read_claim::READ_CLAIM | crate::read_claim::CLAIM_WITH_EVIDENCE,
@@ -5475,6 +5481,10 @@ pub fn spaces_of(frame: &Frame) -> Option<Vec<SpaceId>> {
         (caps::SIGNATURE_BINDING, crate::report_tag::CHECK) => {
             let query: Signed<crate::report_tag::Query> = wire::decode(&frame.body).ok()?;
             query.statement.annotation.statement.space
+        }
+        (caps::SIGNATURE_BINDING, crate::cut::VOUCHED) => {
+            let query: Signed<crate::cut::CutQuery> = wire::decode(&frame.body).ok()?;
+            query.statement.space
         }
         (caps::SIGNATURE_BINDING, "burn.sync" | crate::burn_feed::CLOSED) => {
             let query: Signed<crate::burn_feed::Query> = wire::decode(&frame.body).ok()?;

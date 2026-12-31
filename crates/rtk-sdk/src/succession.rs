@@ -46,13 +46,16 @@ pub(crate) fn moves(tx: &Tx<'_>, space: SpaceId) -> Result<Vec<Move>> {
 }
 
 pub(crate) fn current(tx: &Tx<'_>, space: SpaceId) -> Result<Option<VerifyingKey>> {
-    match moves(tx, space)?.last() {
-        Some(entry) => Ok(Some(entry.successor)),
+    let key = match moves(tx, space)?.last() {
+        Some(entry) => Some(entry.successor),
         None => match fresh::live(tx, space)? {
-            Some(active) => Ok(Some(active.key)),
-            None => crate::pair_service::original(tx, space),
+            Some(active) => Some(active.key),
+            None => crate::pair_service::original(tx, space)?,
         },
-    }
+    };
+    // The appointed server may have replaced its key since.
+    key.map(|key| crate::server_keys::newest(tx, key))
+        .transpose()
 }
 
 fn refused(error: rtk_broker::BrokerError) -> SdkError {

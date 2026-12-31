@@ -581,6 +581,7 @@ impl BrokerClient {
                 () = driver => {}
                 () = reader.refresh_quotes() => {}
                 () = reader.keep_grants() => {}
+                () = reader.keep_vouched() => {}
             }
             drop(reader);
             drop(status_tx);
@@ -1095,11 +1096,7 @@ impl BrokerClient {
                         )? {
                             notice
                                 .annotation
-                                .verify(&crate::sequencer::key_at(
-                                    ctx,
-                                    target.space,
-                                    notice.annotation.statement.seq,
-                                )?)
+                                .verify(&crate::sequencer::key_of(ctx, &notice.annotation)?)
                                 .map_err(|_| crate::store::corrupt("burn notice"))?;
                             if notice
                                 .notice
@@ -1774,10 +1771,22 @@ async fn handshake<T: FrameTransport>(
     let hello_at = rtk_env::log::Span::begin(rtk_env::log::Step::Challenge, None);
     transport.send(Frame::wrap(0, &hello)?).await?;
     let frame = recv_within(&mut transport, HANDSHAKE_DEADLINE).await?;
+    let challenge: Signed<BrokerChallenge> = frame.open()?;
+    // The home server replaced the key this endpoint pins. Only the signed changes it shows lead
+    // to the new one; without them the check below refuses it as before.
+    let broker_key = if broker_key == endpoint.inner.trust.broker
+        && !challenge.statement.key_changes.is_empty()
+        && challenge.verify(&broker_key).is_err()
+    {
+        endpoint
+            .follow_server_keys(&challenge.statement.key_changes)
+            .await?
+    } else {
+        broker_key
+    };
     let (statement, transcript) = endpoint
         .pool
         .submit(move || -> Result<_> {
-            let challenge: Signed<BrokerChallenge> = frame.open()?;
             let statement = challenge.verify(&broker_key)?;
             statement.check(&hello)?;
             Ok((

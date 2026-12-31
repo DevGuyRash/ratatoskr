@@ -610,11 +610,7 @@ fn authenticated(
         },
     )]
     .into();
-    let sequencer = crate::sequencer::key_at(
-        ctx,
-        header.statement.space,
-        report.annotation().statement.seq,
-    )?;
+    let sequencer = crate::sequencer::key_of(ctx, report.annotation())?;
     rtk_retention::report::verify_signed_report(&report, &roster, &sequencer)?;
     let digest = rtk_crypto::sha256(&rtk_codec::to_vec(report.annotation())?);
     Ok((report, sender, digest))
@@ -627,7 +623,7 @@ pub(crate) fn verify(ctx: &Ctx<'_>, packet: &EncryptedReport) -> Result<Verified
         .tx
         .get::<Signed<rtk_broker::report_tag::Check>>(TAG_CHECK, &digest)?
         .ok_or(Outcome::PolicyInputStale)?;
-    let checked = check.verify(&crate::sequencer::key(ctx, packet.source.space)?)?;
+    let checked = check.verify(&crate::sequencer::kept_key(ctx, packet.source.space, &check)?)?;
     if checked.annotation_digest != digest || !checked.valid {
         return Err(Outcome::SignatureInvalid.into());
     }

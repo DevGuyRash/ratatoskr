@@ -1106,6 +1106,7 @@ pub fn handshake(keys: &Keys, exporter: Option<[u8; 32]>) -> Handshake {
             offer: broker_offer,
             selection,
             issued_at: T0,
+            key_changes: Vec::new(),
         },
         &keys.broker,
     )
