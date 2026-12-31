@@ -3,8 +3,9 @@
 //! The trusted Rust host supplies SDK configuration, key stores and network policy through
 //! [`prepare`], [`prepare_existing`], [`prepare_connector`] and [`prepare_enrollment_token`].
 //! C receives opaque integer handles only. See `include/rtk.h` and `README.md` for the C
-//! ownership, threading, UTF-8, error and callback contracts. No exported function accepts
-//! or returns a private key, credential value, recovery code or custodian secret value.
+//! ownership, threading, UTF-8, error and callback contracts. No exported function returns
+//! a private key, credential value, recovery code or custodian secret value, and only
+//! [`rtk_client_secret`] accepts one, which it passes to the custodian's ingest API alone.
 //!
 //! Synchronous C calls must run outside Tokio runtime contexts. They serialize mutations
 //! per client with fail-fast `overloaded` admission. Event callbacks run on the polling

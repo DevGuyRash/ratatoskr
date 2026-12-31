@@ -52,6 +52,7 @@ fn main() {
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["guest"] => system_install::guest(),
         ["storage-child"] => system_install::storage_child(),
+        ["security-key"] => system_install::security_key::answers(),
         ["attack", ref targets @ ..] => system_install::attack(targets),
         ["starter", credential] => system_install::starter(credential),
         ["impostor", socket] => system_install::impostor(socket.as_ref()),

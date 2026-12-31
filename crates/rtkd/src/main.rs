@@ -1176,6 +1176,10 @@ struct InstallArgs {
     /// The existing account that operates the services; required for a first installation.
     #[arg(long)]
     operator: Option<String>,
+    /// Your own account, when your agents run under the operator's: only from it do you decide with
+    /// a security key, and that counts as apart from your agents. The operator's name takes it back.
+    #[arg(long, conflicts_with_all = ["stage", "uninstall"])]
+    person: Option<String>,
     /// The rtkd to install, with its release record.
     #[arg(long, requires = "release")]
     executable: Option<PathBuf>,
@@ -2697,6 +2701,13 @@ fn install(args: InstallArgs) -> Result<()> {
             return rtkd_core::service::uninstall(&args.root);
         }
         #[cfg(windows)]
+        if args.person.is_some() {
+            return Err(Error::refused(
+                Outcome::CapabilityAbsent,
+                "an account apart from the agents' on Windows; decide on a second device instead",
+            ));
+        }
+        #[cfg(windows)]
         if args.container {
             return Err(Error::refused(
                 Outcome::CapabilityAbsent,
@@ -2716,6 +2727,8 @@ fn install(args: InstallArgs) -> Result<()> {
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
             container: args.container,
             operator: args.operator,
+            #[cfg(unix)]
+            person: args.person,
             executable: args.executable,
             release: args.release,
             conformance: args.conformance,
@@ -3015,6 +3028,13 @@ impl rtkd_core::api::ApiExecutor for Control {
         request: rtkd_core::consent::Request,
     ) -> Result<serde_json::Value> {
         self.context.consent_step(caller, request).await
+    }
+    async fn key_step(
+        &self,
+        caller: rtkd_core::api::ApiCaller,
+        step: rtkd_core::security_key::KeyStep,
+    ) -> Result<serde_json::Value> {
+        self.context.key_step(caller, step).await
     }
     async fn decide_in_shell(
         &self,
@@ -3628,6 +3648,15 @@ async fn run(
             ),
             None => (socket, caller),
         };
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "freebsd",
+            windows
+        ))]
+        let person = installed
+            .as_ref()
+            .and_then(|(_, custodian)| custodian.installation().person_uid());
         // Published before the socket exists: whoever reaches the socket finds the token.
         rtkd_core::api::SharedToken::clear(&state_dir)?;
         let _shared = share_token
@@ -3640,7 +3669,8 @@ async fn run(
             windows
         ))]
         let api = if installed.is_some() {
-            LocalApi::bind_installed(&socket, caller, tokens, executor, config.loopback()).await?
+            LocalApi::bind_installed(&socket, caller, person, tokens, executor, config.loopback())
+                .await?
         } else {
             LocalApi::bind(&socket, caller, tokens, executor, config.loopback()).await?
         };

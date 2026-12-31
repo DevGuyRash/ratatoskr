@@ -11,8 +11,8 @@ mod identity;
 mod support;
 
 use identity::{
-    approve_link, confirmation, enroll, install, new_device, new_device_with_key, posture,
-    proposed, reported,
+    approve_link, confirmation, enroll, install, new_device, new_device_with_key, owner_shell,
+    posture, proposed, reported,
 };
 use rtk_api::{dto::*, ops};
 use rtk_broker::wire::{KtCurrent, KtRead};
@@ -924,19 +924,6 @@ fn replace_consent(
         ControllerStatementBody::ConsentReplace(manifest),
         keys,
     )
-}
-
-fn owner_shell(a: &api::Api) -> (rtkd_core::ops::DispatchContext, rtkd_core::api::ApiCaller) {
-    let mut context = (*a.context()).clone();
-    let token = context.tokens.mint(&mut rand_core::OsRng).unwrap();
-    context.agents = rtkd_core::api::AgentDirectory::new(token.id());
-    let caller = rtkd_core::api::ApiCaller {
-        uid: rtk_ipc::current_user_id(),
-        token: token.id(),
-        frontend: None,
-        administrator: false,
-    };
-    (context, caller)
 }
 
 /// §12.9: what one controller key signed waits out its objection window and then applies, however
@@ -7954,4 +7941,305 @@ async fn a_stale_replacement_cannot_add_an_allowance_after_a_renewal() {
     a.close().await;
     drop(daemon.runtime);
     daemon.broker.shutdown().await;
+}
+
+/// An approval of a high-authority call in the solo space of `runtime` that only a person can give.
+async fn needs_a_person(runtime: &EndpointRuntime) -> rtk_types::ProposalId {
+    let endpoint = runtime.endpoint();
+    let (space, info) = runtime.ensure_solo().await.unwrap();
+    let capability = endpoint
+        .grant_capability(
+            space,
+            endpoint.device_key(),
+            [rtk_policy::Right::new("fork").unwrap()].into(),
+            DurationMs::from_mins(30),
+        )
+        .await
+        .unwrap();
+    let (_, request) = endpoint
+        .request(rtk_sdk::RequestSpec {
+            space,
+            thread: info.main_thread,
+            op: "fork".into(),
+            args: rtk_codec::to_vec(&5_u32).unwrap(),
+            capability,
+            deadline: endpoint.now().saturating_add(DurationMs::from_hours(1)),
+            parent: None,
+            audience: rtk_proto::Audience::ThreadSubscribers,
+            wake: rtk_types::WakeLevel::Normal,
+            wake_targets: Default::default(),
+        })
+        .await
+        .unwrap();
+    let asked = endpoint.approval_request(space, request).await.unwrap();
+    let expiry = endpoint.now().saturating_add(DurationMs::from_mins(20));
+    match endpoint
+        .approve(asked, rtk_proto::ApprovalDecision::Approve, expiry)
+        .await
+    {
+        Err(rtk_sdk::SdkError::CeremonyRequired(proposal)) => proposal,
+        other => panic!("a person has to approve this: {other:?}"),
+    }
+}
+
+/// §12.9 CC-2, §20.1 and §25 B3 and F1: somebody with one computer approves with a security key what
+/// needs a person. Neither the code of a shared shell nor a touch does while their agents can reach
+/// the session they read it in, and the refusal says both ways out. Where the installation's
+/// custodian states that no agent does, the touch counts, for exactly the decision that was shown.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_touch_approves_for_a_person_only_where_no_agent_reaches_them() {
+    use rtkd_core::ceremony::ShellDecision;
+    let daemon = Clocked::start().await;
+    daemon.read_feeds().await;
+    let a = api::Api::start(daemon.dir.path(), daemon.runtime.clone()).await;
+    let (context, owner) = owner_shell(&a);
+    let context = Arc::new(context);
+    let endpoint = daemon.runtime.endpoint();
+    let approval = async || needs_a_person(&daemon.runtime).await;
+    let ways_out = |error: rtkd_core::Error| {
+        assert_eq!(error.outcome(), Outcome::SeparationRequired, "{error}");
+        let reason = error.reason().unwrap().to_owned();
+        for way in [
+            "rtk enroll --add-device",
+            "rtkd device join",
+            "rtkd install --system --operator AGENTS --person YOU",
+            "rtk enroll --security-key",
+        ] {
+            assert!(reason.contains(way), "{way}: {reason}");
+        }
+    };
+
+    // ---- The shell that agents share ----
+    let proposal = approval().await;
+    let decide = async |proposal, answer: ShellDecision| {
+        context
+            .clone()
+            .decide_in_shell(owner, proposal, answer)
+            .await
+    };
+    let answer = |code, key| ShellDecision {
+        code,
+        decline: false,
+        key,
+        given: None,
+    };
+    let shown = decide(proposal, answer(None, None)).await.unwrap();
+    let text = shown["reason"].as_str().unwrap();
+    let (_, code) = text.rsplit_once("Code: ").unwrap();
+    ways_out(
+        decide(proposal, answer(Some(code.to_owned()), None))
+            .await
+            .unwrap_err(),
+    );
+
+    // ---- The key becomes the only controller ----
+    let key = identity::Passkey::new();
+    identity::decide_with(&context, owner, &[&key], None).await;
+    let set = endpoint.controller_set().await.unwrap();
+    assert_eq!(set.keys(), [key.material()]);
+    let store = support::keys(daemon.dir.path()).await;
+    for ours in ["daemon-working-controller", "daemon-recovery-controller"] {
+        assert!(store.signing_key(ours).unwrap().is_none(), "{ours}");
+    }
+
+    // ---- A touch, over what `rendered` says was read ----
+    let touch = async |proposal, rendered: Option<rtk_proto::RenderedDigest>| {
+        identity::touch(&context, owner, proposal, &key, rendered).await
+    };
+    let by_key = async |proposal, touched: &(_, _)| {
+        identity::by_key(&context, owner, proposal, touched).await
+    };
+    let touched = touch(proposal, None).await;
+    ways_out(by_key(proposal, &touched).await.unwrap_err());
+    // Nor does the endpoint take it from a program that signs with the device's key itself.
+    let own = Signed::sign(
+        touched.0.clone().confirmed_with(touched.1.clone()),
+        &daemon.device,
+    )
+    .unwrap();
+    let refused = endpoint.approve_with_ceremony(proposal, own).await;
+    assert_eq!(refused.unwrap_err().outcome(), Outcome::SeparationRequired);
+
+    // ---- The custodian of the installation states that no agent reaches the person ----
+    let state = async |apart: bool| {
+        identity::agents_apart(&daemon.runtime, apart).await;
+        maintain_clocked(&daemon).await;
+    };
+    // What key transparency says of the touch is what an authority and a custodian go by (§20.1).
+    let listed = async |touched: &(rtk_proto::PresenceStatement, rtk_proto::Presence)| {
+        let read = KtRead {
+            principal: daemon.runtime.principal(),
+        };
+        let kt: KtCurrent = daemon.client.request(&read, REQUEST).await.unwrap();
+        let confirmed = touched.0.clone().confirmed_with(touched.1.clone());
+        kt.entry
+            .unwrap()
+            .touch_key(&confirmed, endpoint.now())
+            .cloned()
+    };
+    assert_eq!(listed(&touched).await, None);
+    state(true).await;
+    // A touch over another text than the one it is given for decides nothing.
+    let other = touch(proposal, Some(rtk_proto::RenderedDigest([7; 32]))).await;
+    assert!(by_key(proposal, &other).await.is_err());
+    let touched = touch(proposal, None).await;
+    assert_eq!(listed(&touched).await, Some(key.material()));
+    let approved = by_key(proposal, &touched).await.unwrap();
+    assert_eq!(approved["outcome"], "durably-queued", "{approved}");
+
+    // ---- It takes its word back when an administrator changed that ----
+    let proposal = approval().await;
+    state(false).await;
+    let touched = touch(proposal, None).await;
+    assert_eq!(listed(&touched).await, None);
+    ways_out(by_key(proposal, &touched).await.unwrap_err());
+}
+
+/// §12.9, §20.1: a lost security key is replaced by the one that is left. That one alone waits out
+/// the objection window, and until it closed both decide. Afterwards the lost key confirms nothing,
+/// and the new one does. Somebody who has none left is told of the recovery code.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lost_security_key_confirms_nothing_once_another_took_its_place() {
+    use rtk_api::dto::Rce;
+    use rtkd_core::security_key::KeyStep;
+    let daemon = Clocked::start().await;
+    daemon.read_feeds().await;
+    let a = api::Api::start(daemon.dir.path(), daemon.runtime.clone()).await;
+    let (context, owner) = owner_shell(&a);
+    let context = Arc::new(context);
+    let endpoint = daemon.runtime.endpoint();
+    let [lost, left, new] = std::array::from_fn(|_| identity::Passkey::new());
+    let set = async || endpoint.controller_set().await.unwrap().keys().to_vec();
+    identity::decide_with(&context, owner, &[&lost, &left], None).await;
+    assert_eq!(set().await, [lost.material(), left.material()]);
+    identity::agents_apart(&daemon.runtime, true).await;
+    maintain_clocked(&daemon).await;
+
+    let id = lost.material().id().unwrap();
+    let alone = context
+        .key_step(
+            owner,
+            KeyStep::Plan {
+                keys: vec![Rce::new(&new.material()).unwrap()],
+                replaces: Some(id),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(alone.outcome(), Outcome::SeparationRequired);
+    assert!(
+        alone
+            .to_string()
+            .contains("`rtk enroll --recover-device` and your recovery code"),
+        "{alone}"
+    );
+
+    let note = identity::decide_with(&context, owner, &[&new, &left], Some(id)).await;
+    assert!(note.contains("Run the same command again"), "{note}");
+    assert_eq!(set().await, [lost.material(), left.material()]);
+    daemon.clock.advance(DurationMs::from_hours(72));
+    daemon.clock.advance(DurationMs::from_mins(1));
+    maintain_clocked(&daemon).await;
+    daemon.read_feeds().await;
+    let now = set().await;
+    assert!(now.contains(&new.material()) && now.contains(&left.material()));
+    assert!(!now.contains(&lost.material()));
+    identity::decide_with(&context, owner, &[&new, &left], None).await;
+    maintain_clocked(&daemon).await;
+
+    let proposal = needs_a_person(&daemon.runtime).await;
+    let old = identity::touch(&context, owner, proposal, &lost, None).await;
+    let refused = identity::by_key(&context, owner, proposal, &old).await;
+    assert!(refused.is_err(), "the lost key approves: {refused:?}");
+    let good = identity::touch(&context, owner, proposal, &new, None).await;
+    let approved = identity::by_key(&context, owner, proposal, &good).await;
+    assert_eq!(approved.unwrap()["outcome"], "durably-queued");
+}
+
+/// §13.9 step 4, §20.1: the touch that says the codes are the same admits the member, and every
+/// member of the space checks the key's signature that came with the Add. It stays good after the
+/// key was replaced, because the Add was sequenced before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_member_accepts_an_admission_that_a_touch_confirmed() {
+    let f = Fixture::with_humans(3, &[0]).await;
+    f.publish_card().await;
+    let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+    let c = api::Api::start(f.dirs[2].path(), f.members[2].clone()).await;
+    let (context, owner) = owner_shell(&a);
+    let context = Arc::new(context);
+    let approver = &f.members[0];
+    let (key, other) = (identity::Passkey::new(), identity::Passkey::new());
+    identity::decide_with(&context, owner, &[&key, &other], None).await;
+    let request = api::completed(
+        c.call::<ops::Join>(&JoinRequest {
+            space: Some(f.space),
+            link: None,
+            note: "let me in".into(),
+            accept_disclosure: false,
+            introduction: None,
+        })
+        .await,
+    )
+    .request;
+    until(async || {
+        let waiting = approver.endpoint().join_requests(f.space).await.unwrap();
+        waiting.iter().any(|waiting| waiting.request == request)
+    })
+    .await;
+    reported(
+        a.call::<ops::JoinApprove>(&JoinDecisionRequest {
+            space: None,
+            request,
+            approve: true,
+            proposal: None,
+        })
+        .await,
+        Outcome::CeremonyRequired,
+    );
+    let asked = api::completed(a.call::<ops::JoinGet>(&JoinGetRequest { request }).await);
+    let proposal = asked.proposal.expect("a ceremony waits");
+
+    // Where agents reach the person, the touch admits nobody.
+    let touched = identity::touch(&context, owner, proposal, &key, None).await;
+    let refused = identity::by_key(&context, owner, proposal, &touched).await;
+    assert_eq!(refused.unwrap_err().outcome(), Outcome::SeparationRequired);
+
+    identity::agents_apart(approver, true).await;
+    rtkd_core::identity::maintain(approver).await.unwrap();
+    let touched = identity::touch(&context, owner, proposal, &key, None).await;
+    identity::by_key(&context, owner, proposal, &touched)
+        .await
+        .unwrap();
+    let came = f.members[2].principal();
+    let everywhere = async || {
+        for member in &f.members {
+            until(async || {
+                let info = member.endpoint().space_info(f.space).await;
+                info.is_ok_and(|info| info.members.contains(&came))
+            })
+            .await;
+        }
+    };
+    everywhere().await;
+
+    // Both keys are here, so the change needs no objection window.
+    let next = identity::Passkey::new();
+    let id = key.material().id().unwrap();
+    identity::decide_with(&context, owner, &[&next, &key, &other], Some(id)).await;
+    let set = approver.endpoint().controller_set().await.unwrap();
+    assert!(!set.keys().contains(&key.material()));
+    rtkd_core::identity::maintain(approver).await.unwrap();
+    for member in &f.members[1..] {
+        let client = member.sequencer().await.unwrap();
+        // The daemon reads by itself as well, one at a time.
+        until(async || {
+            let read = member.endpoint().sync_member_identities(&client).await;
+            read.is_ok()
+        })
+        .await;
+    }
+    everywhere().await;
+    a.close().await;
+    c.close().await;
+    f.close().await;
 }

@@ -378,7 +378,7 @@ async fn run_owned(
         peer.refresh(&endpoint, &client).await?;
         (None, peer)
     } else {
-        let executable = std::env::current_exe().map_err(|_| Error::from(Outcome::Failed))?;
+        let executable = crate::custodian::own_program()?;
         let child = CustodianProcess::spawn(
             &executable,
             &config.state.join("custodian"),

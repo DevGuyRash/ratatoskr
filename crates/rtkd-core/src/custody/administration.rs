@@ -52,6 +52,12 @@ pub(super) struct Administered {
 }
 
 impl Administered {
+    /// What the installation says now: an administrator may have given the operator's account more
+    /// power since this custodian started.
+    pub fn agents_apart(&self) -> bool {
+        crate::service::Installation::load().is_ok_and(|installation| installation.agents_apart())
+    }
+
     fn read(&self) -> Result<Option<Pin>> {
         match std::fs::read(self.service.custodian_state().join("backup-signer.rce")) {
             Ok(bytes) => decode(&bytes).map(Some),

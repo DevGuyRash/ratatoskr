@@ -183,6 +183,7 @@ crates/rtkd-core/src/secret_reception.rs 20
 crates/rtkd-core/src/secret_run.rs 2
 crates/rtkd-core/src/secret_state.rs 1
 crates/rtkd-core/src/secret_use.rs 1
+crates/rtkd-core/src/security_key/enroll.rs 1
 crates/rtkd-core/src/server.rs 1
 crates/rtkd-core/src/server/copies.rs 7
 crates/rtkd-core/src/service/windows.rs 1

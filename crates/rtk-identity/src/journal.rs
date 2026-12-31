@@ -2249,7 +2249,7 @@ pub fn replay_custody(
                     && signed.verify(&key).is_ok()
                     && certificate.verify(&key).is_ok()
                 {
-                    records.custodians.insert(device, signed.statement.clone());
+                    records.state_custodian(device, signed.statement.clone());
                 }
             }
             _ => {}

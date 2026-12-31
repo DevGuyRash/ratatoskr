@@ -296,6 +296,7 @@ impl DispatchContext {
             token: token.id(),
             frontend: None,
             administrator: false,
+            person: false,
         };
         let result =
             dispatch_with_caller(Some(caller), request.operation(), request, self.clone()).await;

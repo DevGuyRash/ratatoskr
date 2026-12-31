@@ -280,11 +280,15 @@ impl EnrollmentAuthentication {
         enrollment: &FirstDeviceAuthentication,
         verifier: Option<&dyn crate::WebAuthnVerifier>,
     ) -> Result<(), IdentityError> {
-        if !matches!(self.key, KeyMaterial::Passkey { .. }) {
+        // A person signs in to their organization with a passkey of its relying party, never with
+        // a key made for this program.
+        if !matches!(self.key, KeyMaterial::Passkey { .. })
+            || crate::external::by_security_key(&self.assertion)
+        {
             return Err(IdentityError::PolicyDenied);
         }
         crate::external::verify_webauthn(
-            verifier.ok_or(IdentityError::WebAuthnUnavailable)?,
+            Some(verifier.ok_or(IdentityError::WebAuthnUnavailable)?),
             &self.key,
             FIRST_DEVICE_AUTHENTICATION,
             enrollment,
@@ -934,10 +938,7 @@ fn verify_first_device_ceremony(
         || confirmed.confirmed_at < proposal.created_at
         || confirmed.confirmed_at >= proposal.expiry
         || confirmed.confirmed_at.is_ahead_of(now)
-        || !matches!(
-            confirmed.channel,
-            CeremonyChannel::SeparateDevice | CeremonyChannel::HardwareAuthenticator
-        )
+        || confirmed.channel != CeremonyChannel::SeparateDevice
         || rendered_digest(proposal, rendering)
             .map_err(|_| IdentityError::Invalid("ceremony digest"))?
             != confirmed.rendered
@@ -993,10 +994,7 @@ pub fn prepare_human_enrollment(
         || rendered_digest(proposal, rendered)
             .map_err(|_| IdentityError::Invalid("ceremony digest"))?
             != confirmed.rendered
-        || !matches!(
-            confirmed.channel,
-            CeremonyChannel::SeparateDevice | CeremonyChannel::HardwareAuthenticator
-        )
+        || confirmed.channel != CeremonyChannel::SeparateDevice
         || recovery_controller == working_controller
     {
         return Err(IdentityError::CeremonyRequired {

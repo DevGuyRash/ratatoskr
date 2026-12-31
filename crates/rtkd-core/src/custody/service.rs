@@ -535,6 +535,11 @@ impl ServicePeer {
                 info.conformance.statement.digest().map_err(domain)?,
             )
             .await
+            .map_err(domain)?;
+        // Only an installed custodian that earns SC-2 says where the agents are (§25 B3).
+        endpoint
+            .state_agents_apart(info.apart.filter(|_| accepted.is_some()))
+            .await
             .map_err(domain)
     }
 

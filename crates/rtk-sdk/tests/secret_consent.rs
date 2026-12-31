@@ -527,6 +527,7 @@ async fn a_recipients_custodian_comes_from_its_fresh_key_transparency_entry() {
         statement_key: agent.endpoint.device_key(),
         earlier: Vec::new(),
         conformance: [5; 32],
+        apart: None,
     };
     let event = rtk_identity::IdentityEvent::Record(rtk_identity::IdentityRecord::Custodian(
         Signed::sign(stated, &device_key).unwrap(),

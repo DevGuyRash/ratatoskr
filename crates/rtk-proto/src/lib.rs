@@ -171,8 +171,8 @@ pub use card::{
     BridgeMode, Card, CardAvailability, CardBridge, CardSubject, EgressSummary, JoinMode,
 };
 pub use ceremony::{
-    CeremonyChannel, CeremonyClass, CeremonyConfirmation, CeremonyDecision, Proposal,
-    RenderedDigest, rendered_digest,
+    CeremonyChannel, CeremonyClass, CeremonyConfirmation, CeremonyDecision, Presence,
+    PresenceStatement, Proposal, RenderedDigest, rendered_digest,
 };
 pub use clear::{ClearFrame, ClearMessage, travels_clear};
 pub use consent::{

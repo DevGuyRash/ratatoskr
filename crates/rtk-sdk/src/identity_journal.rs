@@ -1672,7 +1672,7 @@ fn replay(
         windows: &facts.credential.statement.objection_windows,
         suspect: &suspect,
         recorded: &recorded,
-        verifier: ctx.inner.webauthn(),
+        verifier: Some(ctx.inner.webauthn()),
     };
     let read = rtk_identity::JournalPoint {
         position: through,

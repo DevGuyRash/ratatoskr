@@ -131,7 +131,7 @@ fn a_sole_fido_recovery_method_needs_a_ceremony_bound_to_its_exact_loss_scope() 
             rendered: rendered_digest(&proposal, &enrollment.rendered()).unwrap(),
             decision: CeremonyDecision::Confirm,
             device: id,
-            channel: CeremonyChannel::HardwareAuthenticator,
+            channel: CeremonyChannel::SeparateDevice,
             confirmed_at: at(3),
         },
         &key,

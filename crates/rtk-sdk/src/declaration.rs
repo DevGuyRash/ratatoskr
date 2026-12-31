@@ -604,6 +604,15 @@ impl Endpoint {
         let authority = authority.clone();
         self.run(move |ctx| owed(ctx, principal, &authority)).await
     }
+    /// What the touch of a security key is worth on this device: apart from this principal's agents
+    /// only where the device's own custodian states that none reaches the person's session (§25 B3).
+    pub async fn touch_separation(&self) -> Result<ControllerSeparation> {
+        self.run(|ctx| {
+            let (records, _) = crate::identity_journal::custody(ctx, ctx.principal()?)?;
+            Ok(records.touch_separation(ctx.inner.device))
+        })
+        .await
+    }
     /// Whether this principal has, or ever had, a device its agents cannot drive (§20.1).
     pub async fn had_separate_device(&self) -> Result<bool> {
         self.run(|ctx| has_separate_device(ctx, ctx.principal()?))

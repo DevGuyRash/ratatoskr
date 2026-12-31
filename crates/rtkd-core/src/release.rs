@@ -258,6 +258,46 @@ pub async fn installed(state: &Path, destination: &Path) -> Result<rtk_kt::Relea
     holds(state, destination, image).await
 }
 
+/// The release at `destination` as a copy in memory that nobody can change any more, checked there. It
+/// runs from `/proc/self/fd` while the file is open, so what starts is what was verified. `None` where
+/// this system runs no program from memory.
+#[cfg(target_os = "linux")]
+pub(crate) async fn sealed(state: &Path, destination: &Path) -> Result<Option<std::fs::File>> {
+    use rustix::fs::{MemfdFlags, SealFlags, fcntl_add_seals, memfd_create};
+    use std::os::fd::AsRawFd;
+    let source = destination.to_owned();
+    let copy = crate::custody::pool()?
+        .submit(move || -> Result<Option<std::fs::File>> {
+            let flags = MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING;
+            let memory = match memfd_create("rtk-gateway", flags | MemfdFlags::EXEC) {
+                // Before Linux 6.3 there is no such flag, and every one can run.
+                Err(rustix::io::Errno::INVAL) => memfd_create("rtk-gateway", flags),
+                other => other,
+            };
+            let Ok(memory) = memory else {
+                return Ok(None);
+            };
+            let mut memory = std::fs::File::from(memory);
+            let mut program = std::fs::File::open(source)?;
+            std::io::copy(&mut program, &mut memory)?;
+            fcntl_add_seals(
+                &memory,
+                SealFlags::WRITE | SealFlags::GROW | SealFlags::SHRINK | SealFlags::SEAL,
+            )
+            .map_err(std::io::Error::from)?;
+            Ok(Some(memory))
+        })
+        .map_err(domain)?
+        .await
+        .map_err(domain)??;
+    let Some(copy) = copy else {
+        return Ok(None);
+    };
+    let image = format!("/proc/self/fd/{}", copy.as_raw_fd()).into();
+    holds(state, destination, image).await?;
+    Ok(Some(copy))
+}
+
 /// Check that the program now running as `process`, started from `destination`, is that release.
 /// The file was checked by its path, and something may have taken its place before it started.
 pub async fn started(state: &Path, destination: &Path, process: Option<u32>) -> Result<()> {

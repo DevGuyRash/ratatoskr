@@ -956,6 +956,7 @@ fn record(
     crate::ceremony::confirmed_in_form(
         &proof.proposal,
         &proof.confirmation.statement,
+        crate::ceremony::worth(ctx, sender, &proof.confirmation.statement, at)?,
         crate::ceremony::Separation::Required,
         at,
     )?;

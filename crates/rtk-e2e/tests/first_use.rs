@@ -83,6 +83,24 @@ impl Installation {
         value["reply"].take()
     }
 
+    /// `rtk` with the security key `key` plugged in.
+    #[cfg(unix)]
+    fn with_key(
+        &self,
+        key: &security_key::SigningKey,
+        agent: Option<&str>,
+        args: &[&str],
+    ) -> Value {
+        let output = self
+            .command(agent, args)
+            .env("PATH", key.path())
+            .output()
+            .unwrap();
+        let mut value: Value = serde_json::from_slice(&output.stdout)
+            .unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&output.stderr)));
+        value["reply"].take()
+    }
+
     fn done(&self, agent: Option<&str>, args: &[&str]) -> Value {
         let mut reply = self.rtk(agent, args);
         assert_eq!(reply["status"], "completed", "{args:?}: {reply}");
@@ -756,6 +774,93 @@ fn a_person_decides_who_may_write_to_them_and_reaches_their_own_agent() {
         machine.receives(None, "the build is green")["author"],
         agent
     );
+    machine.stop_daemon();
+}
+
+#[cfg(unix)]
+#[path = "support/security_key.rs"]
+mod security_key;
+
+/// §12.9, §20.1 and §25 B3: somebody with one computer makes a security key their controller and
+/// answers with it. Their agents run under the same account, so the touch counts for what it proves:
+/// that somebody was there, not what they read.
+#[cfg(unix)]
+#[test]
+fn a_security_key_answers_on_a_computer_that_agents_share() {
+    let mut machine = Installation::new();
+    let person = machine.done(None, &["up", "--person"]);
+    let person = text(&person, "principal").to_owned();
+    let agent = machine.done(Some("bob"), &["up"]);
+    let agent = text(&agent, "principal").to_owned();
+    machine.run_daemon();
+
+    let plugged = tempfile::tempdir().unwrap();
+    let key = security_key::SigningKey::new(plugged.path().join("key"));
+    let other = security_key::SigningKey::new(plugged.path().join("other"));
+    // ---- An agent enrolls nothing, and the person's key takes the place of the daemon's ----
+    let refused = machine.with_key(&key, Some("bob"), &["enroll", "--security-key"]);
+    assert_ne!(refused["status"], "completed", "{refused}");
+    assert_eq!(key.touches(), 0);
+    let enrolled = machine.with_key(&key, None, &["enroll", "--security-key"]);
+    assert_eq!(enrolled["status"], "completed", "{enrolled}");
+    let note = text(&enrolled["result"], "note");
+    for told in [
+        "your only controller",
+        "without a separated confirmation",
+        "--person",
+        "rtkd device join",
+    ] {
+        assert!(note.contains(told), "{told}: {note}");
+    }
+    let controllers = |machine: &Installation| {
+        let ask = json!({ "principal": person }).to_string();
+        let held = machine.done(None, &["controller", "get", "--args", &ask]);
+        let view: rtk_api::dto::ControllerView = serde_json::from_value(held).unwrap();
+        let set = view.controller_set.decode().unwrap();
+        assert!(matches!(
+            set.keys(),
+            [rtk_proto::KeyMaterial::Passkey { .. }]
+        ));
+        assert_eq!(
+            view.custody[0].separation,
+            rtk_types::ControllerSeparation::Cc3
+        );
+        set
+    };
+    let set = controllers(&machine);
+
+    // ---- It answers a decision, over exactly what was shown ----
+    let ask = |machine: &Installation| {
+        machine.eventually("the introduction reaches the person", || {
+            machine.rtk(Some("bob"), &["dm", &person]);
+            let held = machine.done(None, &["airlock", "list"]);
+            Some(text(held["held"].as_array()?.first()?, "proposal").to_owned())
+        })
+    };
+    let proposal = ask(&machine);
+    let answer = ["confirm", proposal.as_str(), "--security-key"];
+    // Another key is no controller, and nobody is asked to touch it.
+    let refused = machine.with_key(&other, None, &answer);
+    assert_eq!(refused["outcome"], "not-admitted", "{refused}");
+    assert_eq!(other.touches(), 0);
+
+    // The controller is the key after a restart too, and the touch still counts.
+    machine.stop_daemon();
+    machine.run_daemon();
+    assert_eq!(controllers(&machine), set);
+    let before = key.touches();
+    let answered = machine.with_key(&key, None, &answer);
+    assert_eq!(answered["outcome"], "durably-queued", "{answered}");
+    let said = text(&answered, "reason");
+    assert!(said.contains("without a separated confirmation"), "{said}");
+    assert!(said.contains("somebody was there"), "{said}");
+    assert_eq!(key.touches(), before + 1);
+    machine.eventually("the direct space opens for the agent", || {
+        (machine.rtk(Some("bob"), &["dm", &person])["status"] == "completed").then_some(())
+    });
+    assert_eq!(machine.done(None, &["dm", &agent])["space"], {
+        machine.done(Some("bob"), &["dm", &person])["space"].clone()
+    });
     machine.stop_daemon();
 }
 

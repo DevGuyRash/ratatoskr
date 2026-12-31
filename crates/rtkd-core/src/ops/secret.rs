@@ -3068,11 +3068,12 @@ async fn ceremony_inner(
                 .map_err(|_| Error::malformed("secret controller grant"))
         })
         .collect::<Result<Vec<rtk_proto::Signed<rtk_secrets::policy::ControllerGrant>>>>()?;
-    // Only an active, separately enrolled device of this principal may confirm; this
-    // device's own confirmation is `separation-required`.
+    // Only an active, separately enrolled device of this principal may confirm, or their
+    // security key where no agent reaches them. Any other confirmation of this device is
+    // `separation-required`.
     let key = endpoint
         .endpoint()
-        .secret_confirming_device(confirmation.statement.device)
+        .secret_activating_device(confirmation.statement.clone())
         .await
         .map_err(domain)?;
     let confirmed = confirmation.verify(&key).map_err(domain)?;
@@ -3090,10 +3091,10 @@ async fn ceremony_inner(
             "secret activation binding",
         ));
     }
-    // What the separate device showed and signed: the activation and these exact grants.
+    // What was shown and signed: the activation and these exact grants. The channel was judged with
+    // the key above.
     let (_, digest) = render_activation(&record.proposal, &grants)?;
-    let separated = confirmed.channel == rtk_proto::CeremonyChannel::SeparateDevice
-        && confirmed.rendered == digest;
+    let separated = confirmed.rendered == digest;
     let controllers = endpoint.endpoint().controller_set().await.map_err(domain)?;
     let grantees = grantees(&record.policy);
     let created = creation::activation_decision(&record.proposal.decision)?.1;
@@ -3639,6 +3640,20 @@ pub fn render_reveal(
             grants,
         ),
     ))
+}
+
+/// A touch confirms the decision, but the controller grants signed by a second device
+/// are separate statements (§7.11, §25 D4).
+pub(crate) fn needs_a_grant(proposal: &rtk_proto::Proposal) -> Result<bool> {
+    let (policy, created) = creation::activation_decision(&proposal.decision)?;
+    Ok(matches!(
+        created.map(|decision| decision.creation),
+        Some(Creation::Mint(_))
+    ) || rtk_secrets::policy::ControllerGrant::top_up(&policy).is_some()
+        || policy
+            .uses
+            .iter()
+            .any(|clause| policy.needed_grant(clause).is_some()))
 }
 
 /// `secret.reveal`: propose a reveal to the confirming device's key, or, once that device has
