@@ -181,7 +181,7 @@ pub(super) async fn create(
         let device = activation.confirmation.statement.device;
         let device_key = endpoint
             .endpoint()
-            .secret_confirming_device(device)
+            .secret_activating_device(activation.confirmation.statement.clone())
             .await
             .map_err(domain)?;
         let (delivery, agreed) =

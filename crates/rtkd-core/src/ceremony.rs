@@ -17,6 +17,10 @@ pub struct ShellDecision {
     /// The person answers with a security key instead of a code.
     #[serde(default)]
     pub key: Option<KeyAnswer>,
+    /// The proposal itself, where it waits elsewhere, such as at an organization's authority. What
+    /// the key signed is then handed back and not carried out here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub given: Option<rtk_api::dto::Rce<rtk_proto::Proposal>>,
 }
 
 /// How a person answers with a security key.
@@ -118,6 +122,10 @@ pub(crate) const SHARED_MEANS: &str = "An answer in this shell counts as made wi
 #[cfg(any(unix, windows))]
 #[cfg(not(windows))]
 const WAYS_OUT: &str = "There are two ways. On a second device: `rtk enroll --add-device` here, `rtkd device join` there, and then `rtkd device confirm` there. On this computer with a security key: `sudo rtkd install --system --operator AGENTS --person YOU` keeps your agents in another account than yours, and `rtk enroll --security-key` in yours makes the key your controller";
+/// The way to a second device, for a decision that no touch on this computer makes.
+#[cfg(any(unix, windows))]
+pub(crate) const SECOND_DEVICE: &str =
+    "If you have no such device, run `rtk enroll --add-device` here and `rtkd device join` there";
 /// Windows has no installation that keeps agents apart from a person by their accounts.
 #[cfg(windows)]
 const WAYS_OUT: &str = "There is one way on Windows: a second device. Run `rtk enroll --add-device` here, `rtkd device join` there, and then `rtkd device confirm` there";
@@ -145,12 +153,11 @@ pub(crate) async fn touch_means(
 #[cfg(any(unix, windows))]
 pub(crate) async fn show_for_key(
     runtime: &crate::endpoint::EndpointRuntime,
-    proposal: ProposalId,
+    proposal: &rtk_proto::Proposal,
     who: String,
 ) -> crate::Result<crate::security_key::Shown> {
     let malformed = |_| crate::Error::malformed("decision");
     let endpoint = runtime.endpoint();
-    let (rendered, _) = shown(runtime, proposal).await?;
     let set = endpoint
         .controller_set()
         .await
@@ -162,7 +169,7 @@ pub(crate) async fn show_for_key(
         .map(|key| rtk_api::dto::Rce::new(key).map_err(malformed))
         .collect::<crate::Result<_>>()?;
     Ok(crate::security_key::Shown {
-        proposal: rtk_api::dto::Rce::new(&rendered.proposal).map_err(malformed)?,
+        proposal: rtk_api::dto::Rce::new(proposal).map_err(malformed)?,
         who,
         worth: touch_means(runtime).await?,
         device: runtime.device(),
@@ -177,7 +184,7 @@ pub(crate) async fn show_for_key(
 #[cfg(any(unix, windows))]
 pub(crate) async fn confirm_by_key(
     runtime: &crate::endpoint::EndpointRuntime,
-    proposal: ProposalId,
+    proposal: &rtk_proto::Proposal,
     touched: &crate::security_key::Touched,
     decline: bool,
 ) -> crate::Result<(rtk_proto::Signed<rtk_proto::CeremonyConfirmation>, bool)> {
@@ -188,14 +195,20 @@ pub(crate) async fn confirm_by_key(
             "on a system install a security key answers only from the account the installation names for the person",
         ));
     }
-    let (rendered, _) = shown(runtime, proposal).await?;
-    let decision = rtk_sdk::proposal_decision(&rendered.proposal).map_err(crate::ops::domain)?;
-    let recovery = matches!(decision, rtk_sdk::TypedDecision::RecoverySetup(_));
-    if !recovery && let Some(who) = decided_elsewhere(&decision) {
+    // None for a decision that is not the endpoint's own: a secret's, an organization's, a bridge's.
+    // All of those need a separate confirmation.
+    let decision = rtk_sdk::proposal_decision(proposal).ok();
+    let recovery = matches!(decision, Some(rtk_sdk::TypedDecision::RecoverySetup(_)));
+    if !recovery && let Some(who) = decision.as_ref().and_then(decided_elsewhere) {
         return Err(crate::Error::refused(Outcome::SeparationRequired, who));
     }
+    let (_, digest) = crate::security_key::rendered(proposal)?;
     if !decline
-        && (recovery || matches!(decision, rtk_sdk::TypedDecision::HumanApproval(_)))
+        && (recovery
+            || matches!(
+                decision,
+                None | Some(rtk_sdk::TypedDecision::HumanApproval(_))
+            ))
         && runtime
             .endpoint()
             .touch_separation()
@@ -216,14 +229,14 @@ pub(crate) async fn confirm_by_key(
         .map_err(|_| crate::Error::malformed("security key signature"))?;
     let confirmation = rtk_proto::Signed::sign(
         rtk_proto::PresenceStatement {
-            proposal,
-            class: rendered.proposal.class,
+            proposal: proposal.id,
+            class: proposal.class,
             decision: if decline {
                 rtk_proto::CeremonyDecision::Decline
             } else {
                 rtk_proto::CeremonyDecision::Confirm
             },
-            rendered: rendered.digest,
+            rendered: digest,
             device: runtime.device(),
             confirmed_at: touched.confirmed_at,
         }

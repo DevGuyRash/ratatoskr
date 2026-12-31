@@ -2779,11 +2779,12 @@ async fn ceremony_inner(
                 .map_err(|_| Error::malformed("secret controller grant"))
         })
         .collect::<Result<Vec<rtk_proto::Signed<rtk_secrets::policy::ControllerGrant>>>>()?;
-    // Only an active, separately enrolled device of this principal may confirm; this
-    // device's own confirmation is `separation-required`.
+    // Only an active, separately enrolled device of this principal may confirm, or their
+    // security key where no agent reaches them. Any other confirmation of this device is
+    // `separation-required`.
     let key = endpoint
         .endpoint()
-        .secret_confirming_device(confirmation.statement.device)
+        .secret_activating_device(confirmation.statement.clone())
         .await
         .map_err(domain)?;
     let confirmed = confirmation.verify(&key).map_err(domain)?;
@@ -2801,10 +2802,10 @@ async fn ceremony_inner(
             "secret activation binding",
         ));
     }
-    // What the separate device showed and signed: the activation and these exact grants.
+    // What was shown and signed: the activation and these exact grants. The channel was judged with
+    // the key above.
     let (_, digest) = render_activation(&record.proposal, &grants)?;
-    let separated = confirmed.channel == rtk_proto::CeremonyChannel::SeparateDevice
-        && confirmed.rendered == digest;
+    let separated = confirmed.rendered == digest;
     let controllers = endpoint.endpoint().controller_set().await.map_err(domain)?;
     let grantees = pass_through_grantees(&record.policy);
     let mut bound: BTreeMap<
@@ -3258,6 +3259,16 @@ pub fn render_reveal(
             grants,
         ),
     ))
+}
+
+/// What a security key's touch cannot give an activation: a pass-through use shows the agent the value,
+/// so a controller signs a grant of its own for it (§25 D4), and that one is on a second device.
+pub(crate) fn needs_a_grant(proposal: &rtk_proto::Proposal) -> Result<bool> {
+    let (policy, _) = creation::activation_decision(&proposal.decision)?;
+    Ok(policy
+        .uses
+        .iter()
+        .any(|clause| clause.class == UseClass::Mediated(MraClass::Mra4)))
 }
 
 /// `secret.reveal`: propose a reveal to the confirming device's key, or, once that device has

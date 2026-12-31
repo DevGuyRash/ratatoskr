@@ -211,6 +211,8 @@ pub(crate) enum Decision {
     /// About a pending proposal, by touching a security key (`rtk confirm --security-key`).
     Touch {
         proposal: rtk_types::ProposalId,
+        /// The proposal itself, where it does not wait at this daemon.
+        given: Option<Box<rtk_api::dto::Rce<rtk_proto::Proposal>>>,
         devices: Vec<String>,
         decline: bool,
     },
@@ -240,6 +242,7 @@ pub(crate) async fn decide(
         }
         Decision::Touch {
             proposal,
+            given,
             devices,
             decline,
         } => {
@@ -249,6 +252,7 @@ pub(crate) async fn decide(
                     code: None,
                     decline,
                     key: Some(key),
+                    given: given.as_deref().cloned(),
                 };
                 rtkd_core::api::decide_locally(socket, uid, &token, proposal, &answer).await
             };

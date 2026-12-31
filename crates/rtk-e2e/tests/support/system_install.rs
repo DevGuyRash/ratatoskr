@@ -1990,7 +1990,6 @@ fn machine(name: &str, user: u32, service: Service) -> SecondDevice {
     chown(&state, Some(user), Some(user)).unwrap();
     device
 }
-/// The operator asks `service` for a space of several parties.
 /// §12.9 CC-2 and §25 B3: the operator's account is the agents', and the person has one of their own.
 fn with_a_security_key(options: &[String]) {
     const PERSON: u32 = OTHER;
@@ -2065,8 +2064,57 @@ fn with_a_security_key(options: &[String]) {
         "{confirmed}"
     );
     assert_eq!(key.touches(), before + 1);
+
+    // §20.1: the custodian takes the touch for what a secret may be used for. A secret that would be
+    // passed through needs a grant from another device, and nobody is asked to touch anything.
+    let up = result(rtk(OPERATOR, &["--service", "endpoint", "up"], b""));
+    let value = hex(&rtk_crypto::X25519Secret::generate(&mut rand_core::OsRng)
+        .public_key()
+        .to_bytes());
+    let put = |uses: &dyn Fn(&mut Value)| {
+        let put = put_with("endpoint", &up, &up["solo"]["space"], &value, uses);
+        refused(&put, "imported, pending-activation");
+        put["reply"]["proposal_id"].as_str().unwrap().to_owned()
+    };
+    let bound = put(&|policy| {
+        policy["bound_uses"] = json!([{
+            "adapter": "webhook-verify",
+            "operation": "verify",
+            "parameters": {
+                "msg_id": {"kind": "text", "max_bytes": 512},
+                "timestamp": {"kind": "integer", "min": 0, "max": 17_179_869_184_u64},
+                "signature": {"kind": "text", "max_bytes": 2048},
+            },
+            "charged": false,
+            "twin": null,
+            "destination": {"kind": "origin", "origin": "https://hooks.example", "method": null, "path_prefix": null},
+            "rate": {"uses": 1000, "per": 60_000},
+        }]);
+    });
+    let confirm = ["confirm", bound.as_str(), "--security-key"];
+    refused(&with_key(OPERATOR, &confirm), "separation-required");
+    let before = key.touches();
+    let activated = with_key(PERSON, &confirm);
+    assert_eq!(activated["reply"]["status"], "completed", "{activated}");
+    assert_eq!(key.touches(), before + 1);
+    let through = put(&|policy| {
+        policy["acknowledgments"] = json!(["acknowledged: reveal-equivalent"]);
+        policy["contained_uses"] = json!([{
+            "form": {"kind": "http-header", "name": "authorization"},
+            "destination": {"kind": "origin", "origin": "https://api.example", "method": "GET", "path_prefix": "/resource"},
+            "rate": {"uses": 100, "per": 60_000},
+        }]);
+    });
+    let refusal = with_key(PERSON, &["confirm", through.as_str(), "--security-key"]);
+    refused(&refusal, "separation-required");
+    assert!(
+        refusal.to_string().contains("rtkd device confirm"),
+        "{refusal}"
+    );
+    assert_eq!(key.touches(), before + 1);
 }
 
+/// The operator asks `service` for a space of several parties.
 fn team(service: &str) -> Value {
     rtk(
         OPERATOR,

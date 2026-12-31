@@ -256,12 +256,38 @@ pub enum Answered {
     Statement(Box<rtk_proto::SignedControllerStatement>),
 }
 
+/// The words and digest of what a security key answers, from the library that checks the answer. What
+/// only a separate device can confirm says so here, with what to do.
+pub(crate) fn rendered(
+    proposal: &rtk_proto::Proposal,
+) -> Result<(String, rtk_proto::RenderedDigest)> {
+    use rtk_proto::CeremonyClass;
+    let elsewhere = |what: &str| {
+        Err(Error::Explained {
+            outcome: Outcome::SeparationRequired,
+            reason: format!("{what} {}", crate::ceremony::SECOND_DEVICE),
+        })
+    };
+    match proposal.class {
+        // What this screen shows, every program of this computer could read (§25 F1).
+        CeremonyClass::SecretReveal => elsewhere(
+            "a secret's value is shown only on another device of yours, where no agent runs, and never on this computer: `rtkd device reveal` there shows it.",
+        ),
+        CeremonyClass::SecretActivation if crate::ops::secret::needs_a_grant(proposal)? => {
+            elsewhere(
+                "this secret would be passed through to an agent, and that needs a grant signed by a controller on another device of yours: give the proposal to `rtkd device confirm` there.",
+            )
+        }
+        CeremonyClass::SecretActivation => crate::ops::secret::render_activation(proposal, &[]),
+        _ => crate::secret_confirmation::render(proposal),
+    }
+}
+
 /// Show `shown` to the person at this terminal and ask one of their security keys to sign what they
 /// decide about it (§20.1). The text is rendered here from the typed decision.
 pub fn answer(shown: &Shown, named: &[String], decline: bool) -> Result<Answered> {
     let wrong = |_| Error::malformed("decision");
     let proposal = shown.proposal.decode().map_err(wrong)?;
-    let rendered = rtk_sdk::render_proposal(&proposal).map_err(domain)?;
     let keys = shown
         .keys
         .iter()
@@ -281,8 +307,9 @@ pub fn answer(shown: &Shown, named: &[String], decline: bool) -> Result<Answered
             shown.who
         );
     }
-    let decision = rtk_sdk::proposal_decision(&proposal).map_err(domain)?;
-    if let rtk_sdk::TypedDecision::ControllerStatement(body) = decision {
+    if let Ok(rtk_sdk::TypedDecision::ControllerStatement(body)) =
+        rtk_sdk::proposal_decision(&proposal)
+    {
         if decline {
             return Err(Error::refused(
                 Outcome::CapabilityAbsent,
@@ -295,7 +322,7 @@ pub fn answer(shown: &Shown, named: &[String], decline: bool) -> Result<Answered
             signed_at: shown.at,
         };
         eprintln!(
-            "{}\n\nYour security key signs exactly this statement. Touch it only if you want it.",
+            "{}\n\nEach security key of yours that is plugged in signs exactly this statement. Touch them only if you want it.",
             rtk_policy::render_statement(&statement).map_err(domain)?
         );
         let bytes = rtk_crypto::signed_bytes(
@@ -303,14 +330,19 @@ pub fn answer(shown: &Shown, named: &[String], decline: bool) -> Result<Answered
             &*statement.closed(),
         )
         .map_err(domain)?;
-        let signature = signed(device, key, &bytes)?;
+        // Two keys can carry at once what one alone leaves to an objection window.
+        let signatures = found
+            .iter()
+            .map(|(device, key)| Ok((key.id().map_err(domain)?, signed(device, key, &bytes)?)))
+            .collect::<Result<_>>()?;
         return Ok(Answered::Statement(Box::new(
             rtk_proto::SignedControllerStatement {
                 statement,
-                signatures: vec![(id, signature)],
+                signatures,
             },
         )));
     }
+    let (text, digest) = rendered(&proposal)?;
     let statement = rtk_proto::PresenceStatement {
         proposal: proposal.id,
         class: proposal.class,
@@ -319,13 +351,12 @@ pub fn answer(shown: &Shown, named: &[String], decline: bool) -> Result<Answered
         } else {
             rtk_proto::CeremonyDecision::Confirm
         },
-        rendered: rendered.digest,
+        rendered: digest,
         device: shown.device,
         confirmed_at: shown.at,
     };
     eprintln!(
-        "{}\n\n{}\n\nTouch the key to {} exactly this. To leave it open, press Ctrl-C.",
-        rendered.text,
+        "{text}\n\n{}\n\nTouch the key to {} exactly this. To leave it open, press Ctrl-C.",
         shown.worth,
         if decline { "DECLINE" } else { "CONFIRM" },
     );

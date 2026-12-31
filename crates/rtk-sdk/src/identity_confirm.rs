@@ -132,7 +132,7 @@ impl Endpoint {
                     decision,
                     IdentityDecision::LinkDevice { .. } | IdentityDecision::Expel { .. }
                 ) && confirmation.statement.channel
-                    == rtk_proto::CeremonyChannel::SharedShell
+                    != rtk_proto::CeremonyChannel::SeparateDevice
                     && !crate::declaration::has_separate_device(ctx, principal)?;
                 crate::ceremony::complete_own(
                     ctx,

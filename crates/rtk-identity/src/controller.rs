@@ -1269,6 +1269,32 @@ pub fn verify_presence(
     }
 }
 
+/// [`verify_presence`] for whoever knows `key` from its person's current entry in the log
+/// (`rtk_kt::KtEntry::touch_key`), which says that it is their controller and in force.
+pub fn verify_listed_presence(
+    key: &KeyMaterial,
+    confirmed: &CeremonyConfirmation,
+) -> Result<(), IdentityError> {
+    let CeremonyChannel::HardwareAuthenticator(presence) = &confirmed.channel else {
+        return Err(IdentityError::SeparationRequired);
+    };
+    if !crate::separation::needs_a_person(key) || !key.id().is_ok_and(|id| id == presence.key) {
+        return Err(IdentityError::PolicyDenied);
+    }
+    if verify_material_signature(
+        key,
+        &presence.signature,
+        rtk_proto::sign::classes::CEREMONY_PRESENCE,
+        &confirmed.presence_statement(),
+        None,
+        Some(&crate::SecurityKeysOnly),
+    )? {
+        Ok(())
+    } else {
+        Err(IdentityError::SignatureInvalid)
+    }
+}
+
 /// Returns the typed F1 result for a human-required approval by one key. A touch of a security key is
 /// not judged here: this caller has neither the person's controllers nor where their agents run.
 pub fn require_human_separation(

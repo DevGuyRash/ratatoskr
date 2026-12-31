@@ -10,8 +10,8 @@ use rtk_identity::{
     TicketIssuer,
 };
 use rtk_proto::{
-    Admitter, CeremonyChannel, CeremonyClass, CeremonyConfirmation, CeremonyDecision,
-    DeviceCertificate, PrincipalKind, Proposal, Signed, Statement,
+    Admitter, CeremonyClass, CeremonyConfirmation, CeremonyDecision, DeviceCertificate,
+    PrincipalKind, Proposal, Signed, Statement,
 };
 use rtk_store::{JournalApplier, JournalStore};
 use rtk_types::{DeviceId, DurationMs, Outcome, PrincipalId, ProposalId, Timestamp};
@@ -298,13 +298,18 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             || c.confirmed_at < proposal.created_at
             || c.confirmed_at.is_ahead_of(self.clock.now())
             || c.confirmed_at >= proposal.expiry
-            || c.channel != CeremonyChannel::SeparateDevice
             || c.rendered != rtk_proto::rendered_digest(proposal, &decision.render()?)?
             || decision.certificate != certificate.statement
             || certificate.statement.admitted_by != Admitter::Device(c.device)
         {
             return Err(ceremony_error());
         }
+        let person: crate::PrincipalRecord = self
+            .db
+            .read(key("principal", &owner)?)
+            .await?
+            .ok_or_else(missing)?;
+        self.require_separated(&person, c).await?;
         self.validate_plan(&decision.plan)?;
         self.charge_device_write(confirmation.statement.device)
             .await?;
@@ -320,6 +325,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             return Err(ceremony_error());
         }
         self.active_device(confirmation.statement.device).await?;
+        self.require_separated(&person, c).await?;
 
         let result = self
             .record_enrollment(

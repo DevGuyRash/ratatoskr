@@ -17,9 +17,10 @@ pub struct Passkey {
 
 impl Passkey {
     pub fn new() -> Self {
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         Passkey {
-            key: rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap(),
-            credential_id: vec![0x5a; 32],
+            credential_id: rtk_crypto::sha256(key.public_key_raw()).to_vec(),
+            key,
         }
     }
 
@@ -51,6 +52,16 @@ impl Passkey {
         flags: u8,
     ) -> rtk_proto::ControllerSignature {
         self.assert_for(RP_ID, origin, challenge, flags)
+    }
+
+    /// What it signs over `bytes` as a security key at this computer, for its PIN and a touch.
+    pub fn touched(&self, bytes: &[u8]) -> rtk_proto::ControllerSignature {
+        self.assert_for(
+            rtk_identity::SECURITY_KEY_PARTY,
+            rtk_identity::SECURITY_KEY_ORIGIN,
+            &rtk_crypto::sha256(bytes),
+            PRESENT | VERIFIED,
+        )
     }
 
     /// [`Self::assert`] for the relying party `party`.

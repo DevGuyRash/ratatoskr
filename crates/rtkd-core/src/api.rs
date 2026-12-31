@@ -1500,41 +1500,60 @@ impl crate::ops::DispatchContext {
     ) -> Result<Value> {
         let runtime = self.shell_principal(caller).await?;
         let operation = rtk_api::OperationId::Confirm;
-        if let Some(crate::ceremony::KeyAnswer::Touched(touched)) = &decision.key {
+        let given = decision.given.is_some();
+        let asked = match (&decision.key, &decision.given) {
+            (None, _) => None,
+            (Some(_), Some(given)) => Some(
+                given
+                    .decode()
+                    .ok()
+                    .filter(|given: &rtk_proto::Proposal| given.id == proposal)
+                    .ok_or_else(|| Error::malformed("proposal"))?,
+            ),
+            // A secret's waits beside the secret and a bridge's in its space: `proposal.get` finds it.
+            (Some(_), None) => Some(self.clone().held_proposal(caller, proposal).await?),
+        };
+        if asked
+            .as_ref()
+            .is_some_and(|asked| asked.principal != runtime.principal())
+        {
+            return Err(Error::denied("this decision is another principal's"));
+        }
+        if let (Some(crate::ceremony::KeyAnswer::Touched(touched)), Some(asked)) =
+            (&decision.key, &asked)
+        {
             let (confirmation, recovery) = CALLER
                 .scope(
                     caller,
-                    crate::ceremony::confirm_by_key(&runtime, proposal, touched, decision.decline),
+                    crate::ceremony::confirm_by_key(&runtime, asked, touched, decision.decline),
                 )
                 .await?;
             // Whoever asked to save the recovery code takes the confirmation along: the code goes,
             // sealed, to the client that shows both.
-            if recovery {
+            if recovery || given {
                 let confirmation = rtk_api::dto::Rce::new(&confirmation)
                     .map_err(|_| Error::malformed("ceremony confirmation"))?;
                 return Ok(serde_json::json!({ "confirmation": confirmation }));
             }
             return self.confirm_as(caller, proposal, &confirmation).await;
         }
-        let by_key = decision.key.is_some();
+        if let Some(asked) = &asked {
+            let who = match rtk_sdk::proposal_decision(asked) {
+                Ok(decision) => who_they_are(&runtime, &decision).await?,
+                Err(_) => {
+                    // Refused before anybody is asked to touch a key.
+                    crate::security_key::rendered(asked)?;
+                    String::new()
+                }
+            };
+            let shown = crate::ceremony::show_for_key(&runtime, asked, who).await?;
+            return serde_json::to_value(shown).map_err(|_| Error::malformed("decision"));
+        }
         let Some(code) = decision.code else {
             let (rendered, code) = crate::ceremony::shown(&runtime, proposal).await?;
-            // What is signed names these people by their IDs. The person reads beside it who they are.
             let decision =
                 rtk_sdk::proposal_decision(&rendered.proposal).map_err(crate::ops::domain)?;
-            let mut who = String::new();
-            for principal in crate::ceremony::people(&decision) {
-                let is = runtime.endpoint().who(principal).await;
-                let is = is.map_err(crate::ops::domain)?;
-                if who.is_empty() {
-                    who.push_str("Local hints only (not covered by the code). Verify the IDs independently.\n");
-                }
-                who.push_str(&format!("  {is}.\n"));
-            }
-            if by_key {
-                let shown = crate::ceremony::show_for_key(&runtime, proposal, who).await?;
-                return serde_json::to_value(shown).map_err(|_| Error::malformed("decision"));
-            }
+            let mut who = who_they_are(&runtime, &decision).await?;
             if !who.is_empty() {
                 who.push_str("\nDecision covered by the code:\n");
             }
@@ -1550,6 +1569,25 @@ impl crate::ops::DispatchContext {
         let confirmation =
             crate::ceremony::confirm_in_shell(&runtime, proposal, &code, decision.decline).await?;
         self.confirm_as(caller, proposal, &confirmation).await
+    }
+    /// The pending proposal of the caller, wherever it waits.
+    async fn held_proposal(
+        self: Arc<Self>,
+        caller: ApiCaller,
+        proposal: rtk_types::ProposalId,
+    ) -> Result<rtk_proto::Proposal> {
+        let operation = rtk_api::OperationId::ProposalGet;
+        let request = rtk_api::Request::ProposalGet(rtk_api::dto::ProposalRequest { proposal });
+        let value =
+            crate::ops::dispatch_with_caller(Some(caller), operation, request, self).await?;
+        let view = value
+            .pointer("/reply/result")
+            .ok_or_else(|| Error::refused(Outcome::NotFound, "no such decision waits here"))?;
+        serde_json::from_value::<rtk_api::dto::ProposalView>(view.clone())
+            .map_err(|_| Error::malformed("proposal"))?
+            .proposal
+            .decode()
+            .map_err(|_| Error::malformed("proposal"))
     }
     /// Carry out what a person confirmed on this computer.
     async fn confirm_as(
@@ -2388,6 +2426,25 @@ async fn shell_post(
     }
     serde_json::from_slice(&body).map_err(|_| Error::malformed("decision response"))
 }
+/// Who the people are that `decision` names by nothing but their IDs, for its person to read beside it.
+async fn who_they_are(
+    runtime: &crate::endpoint::EndpointRuntime,
+    decision: &rtk_sdk::TypedDecision,
+) -> Result<String> {
+    let mut who = String::new();
+    for principal in crate::ceremony::people(decision) {
+        let is = runtime.endpoint().who(principal).await;
+        let is = is.map_err(crate::ops::domain)?;
+        if who.is_empty() {
+            who.push_str(
+                "Local hints only (not covered by the code). Verify the IDs independently.\n",
+            );
+        }
+        who.push_str(&format!("  {is}.\n"));
+    }
+    Ok(who)
+}
+
 /// Show or carry out a person's decision over the private local socket.
 pub async fn decide_locally(
     socket: &FsPath,

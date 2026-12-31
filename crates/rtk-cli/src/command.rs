@@ -539,6 +539,10 @@ pub struct ConfirmArgs {
     /// The security key's device, as `fido2-token -L` lists it, where more than one is plugged in.
     #[arg(long, value_name = "DEVICE", requires = "security_key")]
     pub key_device: Vec<String>,
+    /// A file with the whole proposal, for a decision that waits elsewhere, such as at your
+    /// organization. Give back the confirmation this prints to whoever asked.
+    #[arg(long, value_name = "FILE", requires = "security_key")]
+    pub proposal_file: Option<PathBuf>,
     #[arg(long = "args", conflicts_with = "proposal")]
     pub args: Option<String>,
 }
@@ -4174,6 +4178,16 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
                 invocation.decision = Some(if args.security_key {
                     crate::session::Decision::Touch {
                         proposal,
+                        given: args
+                            .proposal_file
+                            .map(|path| {
+                                let bytes = std::fs::read(path).ok()?;
+                                rtkd_core::secret_confirmation::printed_proposal(&bytes)
+                                    .ok()
+                                    .map(Box::new)
+                            })
+                            .map(|read| read.ok_or((OperationId::Confirm, SurfaceError::Malformed)))
+                            .transpose()?,
                         devices: args.key_device,
                         decline: args.decline,
                     }
@@ -4186,6 +4200,7 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
                             code: args.code,
                             decline: args.decline,
                             key: None,
+                            given: None,
                         },
                     }
                 });

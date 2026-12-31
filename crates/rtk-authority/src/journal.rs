@@ -507,9 +507,12 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         if let Some(set) = &controllers {
             entry.controller_set = Some(set.clone());
         }
-        entry.set_deciding_devices(|device, set| {
-            controllers.as_ref() == Some(set) && custody.decides(device, set, &active)
-        });
+        entry.set_deciding_devices(
+            |device, set| {
+                controllers.as_ref() == Some(set) && custody.decides(device, set, &active)
+            },
+            |device| custody.touch_separation(device) != rtk_types::ControllerSeparation::Cc3,
+        );
         custody
             .custodians
             .retain(|_, stated| entry.custodian_keys.contains(&stated.certificate.statement));

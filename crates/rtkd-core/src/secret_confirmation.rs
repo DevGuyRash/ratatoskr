@@ -329,6 +329,15 @@ impl ConfirmingDevice {
     }
 }
 
+/// The proposal in what `rtk` or an organization's authority printed, as `rtkd device confirm` takes it.
+pub fn printed_proposal(bytes: &[u8]) -> Result<rtk_api::dto::Rce<rtk_proto::Proposal>> {
+    const WHAT: &str = "confirmation proposal";
+    let value: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|_| Error::malformed(WHAT))?;
+    let proposal: rtk_proto::Proposal = printed(&value, "proposal", WHAT)?;
+    rtk_api::dto::Rce::new(&proposal).map_err(|_| Error::malformed(WHAT))
+}
+
 pub async fn confirm_device(state: &Path, reveal: bool) -> Result<()> {
     let device = ConfirmingDevice::open(state).await?;
     let ConfirmingDevice {
