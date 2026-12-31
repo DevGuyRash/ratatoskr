@@ -235,6 +235,10 @@ pub(super) fn dispatch(
         )
     });
     let relay = find("bridge.email.").is_some();
+    // Check the whole class before either decision, then use a member of it for consent.
+    let platform = find(rtk_types::capabilities::BRIDGE_PLATFORMS)
+        .map(actions::platforms)
+        .transpose()?;
     let mut consent = Ok(());
     if find("journal.").is_some() {
         let pg = if find("store.postgres.").is_some() {
@@ -322,23 +326,25 @@ pub(super) fn dispatch(
                     "stale" => edge.saturating_add(DurationMs::from_millis(1)),
                     _ => return Err(Error::Malformed),
                 };
+                let name = platform.unwrap_or("email");
                 let policy = DerivativePolicy {
                     snapshot: DerivativeValue::Allow,
                     cross_post: DerivativeValue::Allow,
-                    bridge_platforms: ["email".to_owned()].into(),
+                    bridge_platforms: [name.to_owned()].into(),
                     ..Default::default()
                 };
-                let (kind, attachment) = if relay || id.as_str() == "consent.bridge-opt-in" {
-                    (
-                        DerivativeKind::Bridge {
-                            platform: "email".into(),
-                            thread: None,
-                        },
-                        Some(registration),
-                    )
-                } else {
-                    (DerivativeKind::Snapshot, None)
-                };
+                let (kind, attachment) =
+                    if relay || platform.is_some() || id.as_str() == "consent.bridge-opt-in" {
+                        (
+                            DerivativeKind::Bridge {
+                                platform: name.into(),
+                                thread: None,
+                            },
+                            Some(registration),
+                        )
+                    } else {
+                        (DerivativeKind::Snapshot, None)
+                    };
                 let result = evaluate_derivative_export_kind(
                     at,
                     member.principal,
@@ -393,6 +399,7 @@ pub(super) fn dispatch(
                 }
                 None
             }
+            rtk_types::capabilities::BRIDGE_PLATFORMS => None,
             "bridge.notify.fixed" => {
                 actions::notify(reference, &mut rng)?;
                 None

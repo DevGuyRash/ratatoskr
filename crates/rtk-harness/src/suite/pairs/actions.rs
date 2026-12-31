@@ -87,6 +87,35 @@ pub(super) fn link(level: LinkLevel, reader: ReachClass, now: Timestamp) -> Resu
     Ok(())
 }
 
+/// Each member must recognize the destination and apply its delivery stance (§10.6, §17.6).
+pub(super) fn platforms(class: &str) -> Result<&'static str, Error> {
+    use rtk_delivery::OutboundKind::{BridgeChat, BridgeEmail, BridgePhone};
+    use rtk_types::E3Stance::{AtLeastOnce, AtMostOnce};
+    let (names, kind, stance): (&'static [&str], _, _) = match class {
+        "chat" => (
+            &["slack", "github", "discord", "teams", "matrix", "telegram"],
+            BridgeChat,
+            AtLeastOnce,
+        ),
+        "email" => (&["email"], BridgeEmail, AtMostOnce),
+        "phone" => (&["sms", "voice"], BridgePhone, AtMostOnce),
+        _ => return Err(Error::Malformed),
+    };
+    for name in names {
+        let effect = rtk_sdk::platform_effect(name)?;
+        if effect != kind || effect.default_stance() != stance || !effect.disclosure() {
+            return Err(Error::Malformed);
+        }
+    }
+    if !refused(
+        rtk_sdk::platform_effect("unknown"),
+        Outcome::CapabilityAbsent,
+    ) {
+        return Err(Error::Malformed);
+    }
+    names.first().copied().ok_or(Error::Malformed)
+}
+
 pub(super) fn notify(reference: MessageRef, rng: &mut SeededRng) -> Result<(), Error> {
     use rtk_bridges::notice::{Event, LocalAliases, Locator, Notice, OptIns};
     use rtk_links::locator::{LocatorKey, LocatorKind, LocatorTarget, native};
