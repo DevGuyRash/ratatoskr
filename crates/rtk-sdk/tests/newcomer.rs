@@ -9928,7 +9928,7 @@ async fn a_return_does_not_undo_the_number_of_a_refused_first_decision() {
         };
         t.alice.endpoint.falsify_state(t.space, lie).await.unwrap();
         let welcome = returning(&t, &t.bob, (&t.alice, &t.a)).await;
-        let accepted = t.bob.endpoint.accept_welcome(welcome).await;
+        let accepted = t.bob.endpoint.accept_welcome(welcome.clone()).await;
         let accepted = accepted.map(drop).map_err(|error| error.outcome());
         let expected = if handed == Some(5) {
             Ok(())
@@ -9936,6 +9936,20 @@ async fn a_return_does_not_undo_the_number_of_a_refused_first_decision() {
             Err(Outcome::PolicyInputStale)
         };
         assert_eq!(accepted, expected, "{handed:?}");
+        if handed == Some(3) {
+            let endpoint = &t.bob.endpoint;
+            let proposal = endpoint
+                .propose_acknowledgment(rtk_sdk::Acknowledge::Contradiction(t.space))
+                .await
+                .unwrap();
+            endpoint
+                .confirm_recovery(proposal, common::confirmed(&t.bob, proposal).await)
+                .await
+                .unwrap();
+            endpoint.accept_welcome(welcome).await.unwrap();
+            let protected = decision_of(&t, &t.bob, &carol).await;
+            assert!(protected.is_none_or(|(cg, value)| cg >= 4 && value != Allow));
+        }
         t.close(vec![c, d]).await;
     }
 }

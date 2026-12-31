@@ -779,7 +779,7 @@ pub(crate) fn accept(
     committer: (DeviceId, PrincipalId),
     committer_key: &VerifyingKey,
     (sealed, heads): (&[u8], &[rtk_proto::ChainHead]),
-    held: Option<&SpaceRecord>,
+    (held, confirmed_return): (Option<&SpaceRecord>, bool),
 ) -> Result<Option<crate::LabelStateSnapshot>> {
     let me = ctx.inner.device;
     let (key, aad) = handoff_key(ctx, space, commit, me)?;
@@ -849,6 +849,7 @@ pub(crate) fn accept(
         &state.derivatives,
         &state.derivative_floors,
         &handoff.missed,
+        confirmed_return,
     )?;
     // Whatever this device kept from an earlier stay in the space is not the space's state now.
     crate::ops::inherit_registers(ctx.tx, space, commit, handoff.registers.clone())?;

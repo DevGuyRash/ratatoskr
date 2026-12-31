@@ -68,6 +68,24 @@ fn apply(ctx: &mut Ctx<'_>, signed: &Signed<CapabilityWithdrawal>) -> Result<boo
     if fresh {
         ctx.tx.put(kind::SINGLETON, WITHDRAWALS, &current)?;
         crate::identity_journal::broadcast(ctx, CONTROL, &rtk_codec::to_vec(signed)?)?;
+        if !crate::consent::usable(ctx)? {
+            for record in crate::space::all(ctx.tx)?
+                .into_iter()
+                .filter(crate::space::SpaceRecord::is_operational)
+            {
+                if let Err(outcome) =
+                    crate::receive::verdict(crate::derivation::publish_withdrawal(ctx, &record))?
+                {
+                    rtk_env::log::note!(
+                        Warn,
+                        rtk_env::log::Step::Consent,
+                        "bridge sync must retry consent removal",
+                        space = record.space,
+                        outcome
+                    );
+                }
+            }
+        }
     }
     Ok(fresh)
 }

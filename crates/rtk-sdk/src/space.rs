@@ -6094,6 +6094,15 @@ fn accept_welcome_by(ctx: &mut Ctx<'_>, mut welcome: Welcome, asked: Asked) -> R
         opened_at: ctx.now,
         paired_at: None,
     };
+    let confirmed_return = if !rejoined {
+        false
+    } else if pending.accepted_in_ceremony {
+        true
+    } else if let Some(fork) = crate::contradiction::fork(ctx, space)? {
+        crate::contradiction::acknowledged(ctx.tx, space, fork.evidence)?
+    } else {
+        false
+    };
     store(ctx.tx, &record)?;
     if joins_again {
         crate::derivation::readmitted(ctx, space)?;
@@ -6109,7 +6118,7 @@ fn accept_welcome_by(ctx: &mut Ctx<'_>, mut welcome: Welcome, asked: Asked) -> R
         (statement.inviter_device, statement.inviter),
         &inviter_key,
         (&welcome.state, &welcome.checkpoint.statement.chain_heads),
-        behind.as_ref(),
+        (behind.as_ref(), confirmed_return),
     );
     ctx.now = local_now;
     let labels = accepted?;

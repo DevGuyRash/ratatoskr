@@ -2714,3 +2714,103 @@ async fn a_first_refusal_below_a_refused_publication_ends_in_force() {
     }
     t.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_later_unconfirmed_signature_cannot_erase_an_equal_opening() {
+    let t = Unconfirmed::new(5421).await;
+    t.widens(DerivativeValue::Allow).await;
+    let body = rtk_proto::ControllerStatementBody::DerivativeLoosen {
+        space: t.space,
+        base: 3,
+        value: DerivativeValue::Allow,
+    };
+    let mut second = with_external(&t.bob, &t.external, body);
+    second.signatures.truncate(1);
+    let held = t.decision(&t.bob).await;
+    let sent = t
+        .bob
+        .endpoint
+        .send(rtk_sdk::Compose::new(
+            t.space,
+            t.bob
+                .endpoint
+                .space_info(t.space)
+                .await
+                .unwrap()
+                .main_thread,
+            rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
+                name: "rtk-sdk.derivative-widening".into(),
+                body: rtk_codec::to_vec(&Widening {
+                    projection: rtk_policy::ConsentProjection { cg: 4, ..held },
+                    decision: second,
+                    takes_back: false,
+                })
+                .unwrap(),
+            }),
+        ))
+        .await
+        .unwrap();
+    let _ = t.b.wait_accepted(sent, WAIT).await;
+    t.arrives(
+        t.bob
+            .endpoint
+            .send_text(
+                t.space,
+                t.bob
+                    .endpoint
+                    .space_info(t.space)
+                    .await
+                    .unwrap()
+                    .main_thread,
+                "after".into(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(t.holds(&t.alice).await, (4, DerivativeValue::Allow, true));
+    t.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_first_bridge_after_a_refusal_leaves_the_general_choice_open() {
+    let t = Unconfirmed::undecided(5441).await;
+    let future = rtk_policy::ConsentProjection {
+        principal: t.bob.principal,
+        space: t.space,
+        cg: 4,
+        value: DerivativeValue::Allow,
+        bridge_attachments: Default::default(),
+        published_at: t
+            .bob
+            .endpoint
+            .now()
+            .saturating_add(rtk_types::DurationMs::from_days(1)),
+    };
+    assert_eq!(
+        t.is_refused_as(true, future, None).await,
+        rtk_types::Outcome::PolicyDenied
+    );
+    t.opts_in(true).await;
+    t.publishes(DerivativeValue::Allow).await;
+    assert_eq!(t.holds(&t.alice).await, (6, DerivativeValue::Allow, true));
+    t.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_withdrawn_mechanism_retires_an_unanswered_publication() {
+    let mut t = Unconfirmed::new(5451).await;
+    t.b.close().await;
+    t.bob
+        .endpoint
+        .publish_derivative_consent(t.space, DerivativeValue::Deny)
+        .await
+        .unwrap();
+    assert!(!t.bob.endpoint.outbox_batch(64).await.unwrap().is_empty());
+    t.bob.withdraw_manifest(&t.pki).await;
+    t.b = common::consent::online(&t.broker, &t.bob).await;
+    t.publishes(DerivativeValue::Deny).await;
+    let projection = t.decision(&t.alice).await;
+    assert!(projection.bridge_attachments.is_empty());
+    t.close().await;
+}

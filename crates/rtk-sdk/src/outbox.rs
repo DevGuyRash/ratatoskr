@@ -2730,6 +2730,32 @@ pub(crate) fn for_release(
         && let Some(bytes) = body(ctx.tx, &entry)?
     {
         let mut body = crate::store::stored_body(&bytes)?;
+        if matches!(&body.payload, Payload::Control(rtk_proto::ControlPayload::Domain {name, ..}) if name == crate::derivation::CONSENT_CONTROL)
+            && !can_unlink(ctx, &entry)?
+            && (!crate::consent::usable(ctx)?
+                || verdict(crate::derivation::send_check(ctx, entry.id, &body.payload))?.is_err())
+        {
+            // Like a burned draft, an obsolete disclosure grant must never be sent
+            // again. Only the sequenced log can settle a copy already handed over.
+            let retire = match &body.payload {
+                Payload::Control(rtk_proto::ControlPayload::Domain { name, body }) => {
+                    crate::consent::usable(ctx)? || crate::derivation::grants_consent(name, body)?
+                }
+                _ => false,
+            };
+            if retire {
+                crate::derivation::given_up(ctx, entry.space, entry.id, &body.payload)?;
+                unlink_refused(ctx, &entry)?;
+                rtk_env::log::note!(
+                    Warn,
+                    rtk_env::log::Step::Consent,
+                    "withheld obsolete publication pending sequenced evidence",
+                    space = entry.space
+                );
+                fail_burned(ctx, entry, Outcome::PolicyDenied)?;
+                return Ok(None);
+            }
+        }
         if crate::derivation::strip_withdrawn_bridges(ctx, &mut body.payload)? {
             // Preserve the outbox id and generation. Never replace a signature
             // while the broker could still accept the original.
