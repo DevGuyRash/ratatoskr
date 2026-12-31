@@ -875,7 +875,7 @@ fn route_key(tx: &Tx<'_>, proposal: &Proposal) -> Result<Option<VerifyingKey>> {
     if crate::contradiction::has_broker_evidence(tx, proposal.space)? {
         return current(tx, proposal.space);
     }
-    Ok(Some(proposal.successor))
+    crate::server_keys::newest(tx, proposal.successor).map(Some)
 }
 
 pub(crate) fn candidate(tx: &Tx<'_>, space: SpaceId) -> Result<VerifyingKey> {
@@ -913,7 +913,9 @@ pub(crate) fn following_intact(ctx: &Ctx<'_>, space: SpaceId) -> Result<bool> {
     Ok(!retired(ctx.tx, space)?
         && moves(ctx.tx, space)?
             .last()
-            .is_some_and(|m| compared(ctx, space, m.successor))
+            .map(|m| crate::server_keys::newest(ctx.tx, m.successor))
+            .transpose()?
+            .is_some_and(|key| compared(ctx, space, key))
         && !crate::rejoin::restore_unresolved(ctx.tx, space)?)
 }
 
@@ -930,7 +932,8 @@ pub(crate) fn require_naming(tx: &Tx<'_>, space: SpaceId) -> Result<()> {
 
 pub(crate) fn require_agreed_add(ctx: &Ctx<'_>, space: SpaceId) -> Result<()> {
     let active = fresh::live(ctx.tx, space)?.ok_or(Outcome::Fenced)?;
-    if !compared(ctx, space, active.key) || current(ctx.tx, space)? != Some(active.key) {
+    let key = crate::server_keys::newest(ctx.tx, active.key)?;
+    if !compared(ctx, space, key) || current(ctx.tx, space)? != Some(key) {
         return Err(Outcome::PolicyInputStale.into());
     }
     fresh::require_home(ctx, &active.plan)?;

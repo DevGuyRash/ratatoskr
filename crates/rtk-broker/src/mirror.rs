@@ -716,7 +716,9 @@ fn opened(
     end: JournalHead,
     bytes: &[u8],
 ) -> BrokerResult<(JournalEntry, Option<Vec<u8>>)> {
-    let item = follows(&keys.verifying_key(), kind, before, end, bytes)?;
+    // The chain ends in a witnessed head, so it says when an entry was made, not the signature.
+    let signer = keys.own_signer(&kept(bytes)?.entry)?;
+    let item = follows(&signer, kind, before, end, bytes)?;
     let plain = keys.mirror.open(
         &AeadNonce(item.nonce),
         &encode(&(kind, item.head, item.previous))?,
@@ -801,7 +803,7 @@ pub async fn recover(config: &crate::BrokerConfig, source: Source<'_>) -> Broker
     let keys = own_keys(&config.state.dir)?;
     if pins.policy != expected.policy
         || pins.origin != expected.origin
-        || keys.transparency_key() != expected.log_key
+        || !keys.is_own_log(&expected.log_key)
         || streams(&expected).next().is_none()
     {
         return Err(invalid());
@@ -858,7 +860,7 @@ pub async fn recover(config: &crate::BrokerConfig, source: Source<'_>) -> Broker
             });
         }
     }
-    heads.check_extension(Some(&expected), SystemClock.now())?;
+    keys.check_own_heads(&heads, &expected, SystemClock.now())?;
     // A larger position alone proves no extension. Check each old anchor
     // against the decrypted entry at exactly that position in the returned chain.
     let mut anchors = std::collections::BTreeMap::new();
@@ -886,7 +888,7 @@ pub async fn recover(config: &crate::BrokerConfig, source: Source<'_>) -> Broker
     if pending.try_exists().map_err(|_| invalid())? {
         let interrupted = read_heads(&pending)?;
         interrupted.check_extension(None, SystemClock.now())?;
-        heads.check_extension(Some(&interrupted), SystemClock.now())?;
+        keys.check_own_heads(&heads, &interrupted, SystemClock.now())?;
         include(&interrupted, None)?;
     }
     let dir = tempfile::tempdir_in(&config.state.dir).map_err(|_| invalid())?;
@@ -1048,7 +1050,7 @@ pub async fn recover(config: &crate::BrokerConfig, source: Source<'_>) -> Broker
                 return Ok(JournalHead::genesis(scope));
             }
             let item = kept(&lookup(&staging, kind, scope, position)?)?.entry;
-            Ok(item.verify(&keys.verifying_key())?.head)
+            Ok(item.verify(&keys.own_signer(&item)?)?.head)
         };
         let actual = at(position)?;
         let end = positions.get(&(kind, scope)).ok_or_else(invalid)?;
@@ -1188,7 +1190,7 @@ async fn restore<J: rtk_store::JournalStore>(
             }
             if current.position > 0 {
                 let item = kept(&source.read(kind, end.scope, current.position)?)?.entry;
-                let expected = item.verify(&keys.verifying_key())?.head;
+                let expected = item.verify(&keys.own_signer(&item)?)?.head;
                 if current.hash != expected.hash || current.generation < expected.generation {
                     return Err(advanced());
                 }
@@ -1201,7 +1203,7 @@ async fn restore<J: rtk_store::JournalStore>(
             }
             if current.position < end.position {
                 let next = kept(&source.read(kind, end.scope, current.position + 1)?)?.entry;
-                let generation = next.verify(&keys.verifying_key())?.head.generation;
+                let generation = next.verify(&keys.own_signer(&next)?)?.head.generation;
                 if current.generation > generation {
                     return Err(advanced());
                 }

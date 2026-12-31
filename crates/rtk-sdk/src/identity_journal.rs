@@ -220,7 +220,7 @@ fn journal_key(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<rtk_crypto::Veri
     }
     credential.require_home()?;
     let partner = crate::partner::find(ctx.tx, credential.org)?.ok_or(Outcome::PolicyInputStale)?;
-    Ok(partner.broker.broker)
+    crate::server_keys::newest(ctx.tx, partner.broker.broker)
 }
 
 pub(crate) fn device_events(
@@ -233,7 +233,10 @@ pub(crate) fn device_events(
         if !matches!(notice.event, AuthorityEvent::IdentityRecord { .. }) {
             continue;
         }
-        let event = verify(ctx, &notice)?;
+        // Checked when it was taken in, maybe under a key that the server has replaced since.
+        let key = journal_key(ctx, notice.receipt.statement.principal)?;
+        let key = crate::server_keys::of_kept(ctx.tx, key, &notice.receipt)?;
+        let event = verify_with(&key, &notice)?;
         if let IdentityEvent::Record(IdentityRecord::Posture {
             status: Some(status),
             ..

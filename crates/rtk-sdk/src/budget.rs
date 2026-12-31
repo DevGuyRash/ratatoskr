@@ -245,7 +245,7 @@ pub(crate) fn proof(
         return Ok(None);
     };
     let receipt = annotation
-        .verify(&key)
+        .verify(&crate::sequencer::key_of(ctx, annotation)?)
         .map_err(|_| crate::store::corrupt("budget annotation"))?;
     if receipt.space != h.space || receipt.header_digest != signed.digest()? {
         return Err(crate::store::corrupt("budget header"));

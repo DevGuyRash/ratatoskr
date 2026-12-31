@@ -10,7 +10,7 @@ pub enum SdkError {
     /// A key that its server has replaced signed this, and nothing here shows that it did so
     /// before the change.
     #[error(
-        "The server has replaced the key that signed position {seq} of space {space}. Connect, so that the server can confirm that the key had signed this before the change. Then try again."
+        "The server has replaced the key that signed position {} of space {space}. Connect, so that the server can confirm that the key had signed this before the change. Then try again.", seq.0
     )]
     RetiredSigner {
         space: rtk_types::SpaceId,

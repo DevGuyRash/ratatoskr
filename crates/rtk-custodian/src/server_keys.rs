@@ -103,18 +103,15 @@ impl Custodian {
                 for id in handles {
                     let held = durable.state.handles.get(&id).ok_or(Outcome::NotFound)?;
                     let sequencer = held.sequencer.map(|key| newest(&all, key));
-                    let feed = held.feed.as_ref().map(|feed| newest(&all, feed.key));
-                    if sequencer == held.sequencer && feed == held.feed.as_ref().map(|f| f.key) {
+                    let reads = held.feed.as_ref().map(crate::feed::Progress::key);
+                    let feed = reads.map(|key| newest(&all, key));
+                    if sequencer == held.sequencer && feed == reads {
                         continue;
                     }
                     let record = txn.handle_mut(&id).ok_or(Outcome::NotFound)?;
                     record.sequencer = sequencer;
                     if let (Some(progress), Some(key)) = (record.feed.as_mut(), feed) {
-                        if progress.key != key {
-                            progress.key = key;
-                            progress.complete = false;
-                            progress.next.nonce = self.random();
-                        }
+                        progress.go_on_under(key, self.random());
                     }
                 }
                 txn.meta_mut().server_keys.clone_from(&all);

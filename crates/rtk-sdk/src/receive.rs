@@ -1494,7 +1494,7 @@ pub(crate) fn burned_item(
     };
     if let Some((_, annotation)) = notice.burn_proof.as_deref()
         && annotation
-            .verify(&crate::sequencer::key(ctx, burn.space)?)
+            .verify(&crate::sequencer::key_of(ctx, annotation)?)
             .is_ok_and(|statement| {
                 statement.message_ref() == named && !held.statement.same_item(statement)
             })

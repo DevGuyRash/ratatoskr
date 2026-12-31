@@ -441,6 +441,56 @@ impl BrokerKeys {
         );
     }
 
+    /// Whether `key` is this server's: the present one or one it replaced. For names that this
+    /// server had recorded itself. Never for who signs something now.
+    pub(crate) fn is_own(&self, key: &VerifyingKey) -> bool {
+        *key == self.verifying_key() || self.retired().any(|change| change.previous == *key)
+    }
+
+    /// The key that this server signed one of its own kept records with. The caller has the record
+    /// from its own journal, or bound to a head of it: the signature alone proves nothing about
+    /// when it was made.
+    pub(crate) fn own_signer<T: rtk_proto::Statement>(
+        &self,
+        signed: &rtk_proto::Signed<T>,
+    ) -> BrokerResult<VerifyingKey> {
+        std::iter::once(self.verifying_key())
+            .chain(self.retired().map(|change| change.previous))
+            .find(|key| signed.verify(key).is_ok())
+            .ok_or_else(|| BrokerError::refused(Outcome::SignatureInvalid))
+    }
+
+    /// Where `log` stands among the keys of this server's log, the first one at 0.
+    fn log_at(&self, log: &TransparencyPublicKey) -> Option<usize> {
+        self.retired()
+            .map(|change| change.previous_log.clone())
+            .chain(std::iter::once(self.transparency_key()))
+            .position(|own| own == *log)
+    }
+
+    /// Check that `heads` of this server's own journals go on from `old`, also where the server
+    /// replaced its log key in between. Both keep their witnesses' signatures.
+    pub(crate) fn check_own_heads(
+        &self,
+        heads: &crate::WitnessedHeads,
+        old: &crate::WitnessedHeads,
+        now: rtk_types::Timestamp,
+    ) -> BrokerResult<()> {
+        let (Some(before), Some(after)) = (self.log_at(&old.log_key), self.log_at(&heads.log_key))
+        else {
+            return Err(BrokerError::refused(Outcome::PolicyDenied));
+        };
+        if after < before || old.origin != heads.origin || old.policy != heads.policy {
+            return Err(BrokerError::refused(Outcome::PolicyDenied));
+        }
+        heads.check_positions(Some(old), now)
+    }
+
+    /// Whether `log` is or was the key of this server's log.
+    pub(crate) fn is_own_log(&self, log: &TransparencyPublicKey) -> bool {
+        self.log_at(log).is_some()
+    }
+
     // A retired log can authenticate only the exact bytes already held at
     // the cut. All subsequent publications require the live signer.
     pub(crate) fn retained_log(&self, bytes: &[u8], audit: bool) -> TransparencyPublicKey {

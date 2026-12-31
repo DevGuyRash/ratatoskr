@@ -2929,7 +2929,7 @@ where
         if policy
             .succession
             .as_ref()
-            .is_some_and(|p| p.origin != shared.keys.verifying_key())
+            .is_some_and(|p| !shared.keys.is_own(&p.origin))
         {
             return Err(BrokerError::refused(Outcome::PolicyDenied));
         }
@@ -6957,7 +6957,7 @@ where
             && policy
                 .succession
                 .as_ref()
-                .is_some_and(|p| p.origin != shared.keys.verifying_key())
+                .is_some_and(|p| !shared.keys.is_own(&p.origin))
         {
             return Err(BrokerError::refused(Outcome::PolicyDenied));
         }

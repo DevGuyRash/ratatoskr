@@ -29,6 +29,21 @@ pub(crate) struct Progress {
     evidence: crate::evidence::Step,
 }
 impl Progress {
+    /// Who signs the pages of it.
+    pub(crate) fn key(&self) -> VerifyingKey {
+        self.key
+    }
+
+    /// The same log goes on under `key`: what was read stays read, and the next page is asked for
+    /// anew.
+    pub(crate) fn go_on_under(&mut self, key: VerifyingKey, nonce: [u8; 32]) {
+        if self.key != key {
+            self.key = key;
+            self.complete = false;
+            self.next.nonce = nonce;
+        }
+    }
+
     pub(crate) fn authority(&self) -> Option<&crate::evidence::Authority> {
         self.evidence.authority.as_ref().filter(|_| self.complete)
     }

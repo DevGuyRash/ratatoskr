@@ -2414,14 +2414,19 @@ pub(crate) fn verify_tombstone_with(
         .collect();
     // The tombstone is new. A retained annotation and any authorizing
     // state messages still carry the signatures from their original terms.
-    let moves = crate::succession::moves(ctx.tx, space)?;
-    let mut prior: Vec<_> = crate::sequencer::intervals(&moves).collect();
-    if let Some((_, through, _)) = crate::succession::archive(ctx.tx, space)? {
-        if statement.seq > through {
-            return Ok(None);
-        }
-        prior.push((through, crate::sequencer::key(ctx, space)?));
+    if crate::succession::archive(ctx.tx, space)?
+        .is_some_and(|(_, through, _)| statement.seq > through)
+    {
+        return Ok(None);
     }
+    // Each position with the key it counts under, in the log's order.
+    let mut prior = statements
+        .iter()
+        .map(|(_, signed, _)| *signed)
+        .chain(std::iter::once(&annotation))
+        .map(|signed| Ok((signed.statement.seq, crate::sequencer::key_of(ctx, signed)?)))
+        .collect::<Result<Vec<_>>>()?;
+    prior.sort_by_key(|(seq, _)| *seq);
     let context = rtk_retention::integrity::BurnVerification {
         prior_sequencers: &prior,
         broker_key: &sequencer,

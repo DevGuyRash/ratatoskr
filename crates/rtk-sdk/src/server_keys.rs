@@ -11,7 +11,7 @@ use rtk_broker::cut::{CutItem, CutProof, CutQuery, Vouched};
 use rtk_broker::{KeyChange, KeyNews, ServerKeyRotation};
 use rtk_crypto::VerifyingKey;
 use rtk_proto::{Signed, SignedAnnotation, Statement};
-use rtk_types::{Outcome, Seq, SpaceId};
+use rtk_types::{HasOutcome, Outcome, Seq, SpaceId};
 use std::sync::OnceLock;
 
 use crate::endpoint::{Ctx, TrustAnchors};
@@ -266,7 +266,7 @@ impl Endpoint {
                             Warn,
                             rtk_env::log::Step::Session,
                             "the server uses another key, and what it shows for the change doesn't prove it. Ask its operator, who can hand you the signed change for `rtkd server follow-keys`",
-                            error
+                            outcome = error.outcome()
                         );
                         SdkError::Outcome(Outcome::SignatureInvalid)
                     })?
@@ -374,7 +374,7 @@ impl crate::BrokerClient {
                     Debug,
                     rtk_env::log::Step::Session,
                     "the server has not said yet what its replaced key had vouched for",
-                    error
+                    outcome = error.outcome()
                 );
             }
             if changes.changed().await.is_err() {
@@ -387,7 +387,7 @@ impl crate::BrokerClient {
     pub(crate) async fn confirm_asked(&self) -> Result<()> {
         let asked = self
             .endpoint
-            .run(|ctx| Ok(ctx.tx.scan::<(SpaceId, Seq)>(ASKED, &[])?))
+            .run(|ctx| ctx.tx.scan::<(SpaceId, Seq)>(ASKED, &[]))
             .await?;
         let mut spaces = std::collections::BTreeMap::<_, Vec<_>>::new();
         for (_, (space, seq)) in asked {

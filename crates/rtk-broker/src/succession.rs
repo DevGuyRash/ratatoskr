@@ -1779,7 +1779,7 @@ where
 {
     let cert = &certificate.statement;
     let history = tenures(&shared.journals, space).await?;
-    if history.current != Some(shared.keys.verifying_key()) || history.devices.is_empty() {
+    if !history.current.is_some_and(|key| shared.keys.is_own(&key)) || history.devices.is_empty() {
         return Err(fenced());
     }
     let refused = || {
