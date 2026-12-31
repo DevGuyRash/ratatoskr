@@ -180,6 +180,19 @@ impl<'a> JournalIndex<'a> {
         device_set: &DeviceSet,
         counted: &BTreeMap<u64, Counted>,
     ) -> DeviceSet {
+        let mut held = self.sequenced_devices(device_set, counted);
+        held.role_vetoes.clear();
+        for (index, entry) in self.entries.iter().enumerate() {
+            self.role_objection(index, entry, &mut held);
+        }
+        held
+    }
+
+    pub(crate) fn sequenced_devices(
+        &self,
+        device_set: &DeviceSet,
+        counted: &BTreeMap<u64, Counted>,
+    ) -> DeviceSet {
         let entries = device_set.entries().iter();
         let sequenced = entries.filter_map(|entry| {
             let place = match counted.get(&entry.position) {
@@ -188,11 +201,7 @@ impl<'a> JournalIndex<'a> {
             };
             Some((entry.position, place))
         });
-        let mut held = device_set.sequenced_by(sequenced.collect());
-        for (index, entry) in self.entries.iter().enumerate() {
-            self.role_objection(index, entry, &mut held);
-        }
-        held
+        device_set.sequenced_by(sequenced.collect())
     }
 
     fn role_objection(&self, index: usize, entry: &JournaledIdentity, set: &mut DeviceSet) {

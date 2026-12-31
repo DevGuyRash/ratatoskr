@@ -878,6 +878,30 @@ pub struct IdentityContext<'a> {
     pub verifier: Option<&'a dyn crate::WebAuthnVerifier>,
 }
 
+impl<'a> IdentityContext<'a> {
+    /// Replay a supplied device history at the receipt preceding a decision.
+    pub(crate) fn for_history(
+        device_set: &'a DeviceSet,
+        initial_set: &'a ControllerSet,
+        root: Option<&'a OrgRoot>,
+        at: Timestamp,
+    ) -> Self {
+        Self {
+            owner: device_set.principal(),
+            device_set,
+            initial_set,
+            root,
+            bindings: &[],
+            kt_head_at: at,
+            kt_max_staleness: rtk_types::defaults::KT_MAX_STALENESS,
+            window: rtk_types::defaults::CONTROLLER_OBJECTION_WINDOW,
+            suspect: &[],
+            recorded: &[],
+            verifier: None,
+        }
+    }
+}
+
 /// Where a journaled controller statement stands.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StatementState {
@@ -2313,11 +2337,10 @@ pub fn replay_observed_identity(
         return Err(IdentityError::NotAdmitted);
     }
     let ordered = in_order(entries.iter())?;
-    replay(&ordered, cx, now, read).map(|(state, _)| state)
+    replay(&ordered, cx, now, read, true).map(|(state, _)| state)
 }
 
-/// Since which position of `entries`, the whole journal that `cx.device_set` was read from, the
-/// recovery code of the principal is void, if it is.
+/// Positions where the current recovery code became void, including before a later replacement.
 ///
 /// Members decide with this which devices a person has, so no time in the journal stops it. A server's
 /// clock can have been ahead and set back since. So each entry is taken as no later than any behind it:
@@ -2335,7 +2358,22 @@ pub(crate) fn code_voids(
         kt_head_at: now,
         ..*cx
     };
-    replay(&ordered, &cx, now, now.into()).map(|(_, voids)| voids)
+    replay(&ordered, &cx, now, now.into(), true).map(|(_, voids)| voids)
+}
+
+/// The prefix already has its recovery objections checked in order. Do not
+/// recursively revalidate them while deciding whether a grant itself took effect.
+pub(crate) fn grant_applied(
+    prefix: &[&JournaledIdentity],
+    cx: &IdentityContext<'_>,
+    at: Timestamp,
+    position: u64,
+) -> bool {
+    replay(prefix, cx, at, at.into(), false).is_ok_and(|(state, _)| {
+        state.statements.iter().any(|record| {
+            record.position == position && matches!(record.state, StatementState::Applied { .. })
+        })
+    })
 }
 
 /// Replay the supplied prefix. An unrelated receipt can neither open a window earlier nor extend it.
@@ -2345,6 +2383,7 @@ fn replay(
     cx: &IdentityContext<'_>,
     now: Timestamp,
     read: JournalPoint,
+    verify_roles: bool,
 ) -> Result<(IdentityState, Vec<u64>), IdentityError> {
     let mut through = now;
     let mut maturity = Vec::with_capacity(ordered.len());
@@ -2357,7 +2396,11 @@ fn replay(
     let vetoes = vetoes_of(ordered, cx.owner);
     let index = JournalIndex::of(ordered.iter().copied());
     let counted = index.counted(cx.device_set);
-    let device_set = index.sequenced(cx.device_set, &counted);
+    let device_set = if verify_roles {
+        index.sequenced(cx.device_set, &counted)
+    } else {
+        index.sequenced_devices(cx.device_set, &counted)
+    };
     let cx = &IdentityContext {
         device_set: &device_set,
         ..*cx

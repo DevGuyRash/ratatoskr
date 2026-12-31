@@ -711,19 +711,7 @@ impl<'a> History<'a> {
             let Some(initial_set) = initial.filter(|_| !contested.is_empty()) else {
                 return Ok(history);
             };
-            let cx = crate::IdentityContext {
-                owner: history.set.principal(),
-                device_set: &history.set,
-                initial_set,
-                root,
-                bindings: &[],
-                kt_head_at: self.now,
-                kt_max_staleness: rtk_types::defaults::KT_MAX_STALENESS,
-                window: rtk_types::defaults::CONTROLLER_OBJECTION_WINDOW,
-                suspect: &[],
-                recorded: &[],
-                verifier: None,
-            };
+            let cx = crate::IdentityContext::for_history(&history.set, initial_set, root, self.now);
             // Learn one cutoff at a time. Excluding a void code may also invalidate
             // a later contest. An independent replacement only restores future use.
             let voids = crate::journal::code_voids(read, &cx)?;
@@ -941,19 +929,12 @@ impl<'a> History<'a> {
             let (Some(initial_set), Some(now)) = (&self.initial, receipt) else {
                 return false;
             };
-            let cx = crate::IdentityContext {
-                owner: self.set.principal(),
-                device_set: &self.set,
+            let cx = crate::IdentityContext::for_history(
+                &self.set,
                 initial_set,
-                root: self.root.as_ref(),
-                bindings: &[],
-                kt_head_at: now,
-                kt_max_staleness: rtk_types::defaults::KT_MAX_STALENESS,
-                window: rtk_types::defaults::CONTROLLER_OBJECTION_WINDOW,
-                suspect: &[],
-                recorded: &[],
-                verifier: None,
-            };
+                self.root.as_ref(),
+                now,
+            );
             return crate::replay_identity(prefix, &cx, now)
                 .is_ok_and(|state| crate::ControllerHandover::current(&state, &proof.set));
         }
@@ -985,19 +966,7 @@ impl<'a> History<'a> {
         let Ok(custody) = crate::replay_custody(prefix, owner, &self.set, root, window, now) else {
             return false;
         };
-        let cx = crate::IdentityContext {
-            owner,
-            device_set: &self.set,
-            initial_set,
-            root,
-            bindings: &[],
-            kt_head_at: now,
-            kt_max_staleness: rtk_types::defaults::KT_MAX_STALENESS,
-            window,
-            suspect: &[],
-            recorded: &[],
-            verifier: None,
-        };
+        let cx = crate::IdentityContext::for_history(&self.set, initial_set, root, now);
         let Ok(state) = crate::replay_identity(prefix, &cx, now) else {
             return false;
         };

@@ -2176,7 +2176,6 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             return Ok(record);
         }
         record.require_room(c.admitted_by)?;
-        let signer = record.recovery_key.ok_or_else(missing)?;
         let signer = if let Some(role) = &admission.rotation.statement.role {
             let credential = &record.enrollment.credential.statement;
             let set = credential.controller_set.as_ref().ok_or_else(denied)?;
@@ -2191,7 +2190,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             }
             role.mandate.delegate
         } else {
-            signer
+            record.recovery_key.ok_or_else(missing)?
         };
         // A spent code signs for nobody any more. Also bind a detached mandate
         // to the same admission and replacement as the journal will accept.

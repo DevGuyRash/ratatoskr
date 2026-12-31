@@ -239,9 +239,11 @@ impl RecoveryRoleUse {
             return false;
         };
         let mut evidence = false;
-        let mut granted =
+        let mut grant_position = None;
+        let certified =
             Self::credential_role(&binding).is_ok_and(|role| set.certified_roles.contains(&role));
-        for entry in prefix {
+        let prefix: Vec<_> = prefix.collect();
+        for entry in &prefix {
             match &entry.event {
                 IdentityEvent::Record(IdentityRecord::BindingEvidence {
                     principal,
@@ -256,7 +258,7 @@ impl RecoveryRoleUse {
                 IdentityEvent::Statement(signed)
                     if evidence && signed == &self.mandate.authorization =>
                 {
-                    granted = true
+                    grant_position.get_or_insert(entry.position);
                 }
                 IdentityEvent::Record(IdentityRecord::BindingRevocation { proof, revocation })
                     if revocation.binding == id
@@ -280,6 +282,10 @@ impl RecoveryRoleUse {
                 _ => {}
             }
         }
-        granted
+        certified
+            || grant_position.is_some_and(|position| {
+                let cx = crate::IdentityContext::for_history(set, initial, None, at);
+                crate::journal::grant_applied(&prefix, &cx, at, position)
+            })
     }
 }
