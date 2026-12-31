@@ -248,10 +248,8 @@ where
 /// stay it is in: it learns of its end from the log, which it reads only after this comparison, and
 /// takes up the next stay after that.
 ///
-/// Only receipts for messages move the cursor. A copy that is older by nothing but commits it had
-/// received therefore passes for a device that was off, and reads them again. It sent nothing under
-/// the newer state, so it repeats no key. A commit the device made itself counts as sent: its
-/// generation is recorded, and finds the copy out.
+/// Message receipts move the cursor. The separate signed device generation
+/// covers commits the device received as well as those it made itself.
 async fn observe_epoch<P, J>(
     shared: &Shared<P, J>,
     space: SpaceId,

@@ -3077,6 +3077,7 @@ fn foreign_delivery(
         Ok(Decrypted::Application(parts)) => *parts,
         Ok(Decrypted::Readmitted) => return Ok(Processed::Readmitted),
         Ok(Decrypted::Commit(summary, joined)) => {
+            crate::recovery_evidence::merged(ctx, space_id, summary.to_epoch)?;
             space::record_commit(
                 ctx,
                 space_id,

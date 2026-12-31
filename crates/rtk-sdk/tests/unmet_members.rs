@@ -105,6 +105,53 @@ async fn members_and_a_newcomer_that_never_met_authenticate_each_other() {
     }
 }
 
+/// A snapshot predating a received commit is old even if the device
+/// never sent a message under the new epoch (§4.6).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_received_commit_is_registered_without_a_later_send() {
+    let world = world().await;
+    let space = bare_space(&world).await;
+    let (bob, b) = second_member(&world, space, 9_706).await;
+    b.register_endpoint_state().await.unwrap();
+    let before = bob.endpoint.startup_challenge().await.unwrap();
+    let generation = before.local.statement.generation;
+    let (carol, c) = second_member(&world, space, 9_707).await;
+    eventually(&bob.endpoint, || async {
+        bob.endpoint
+            .space_info(space)
+            .await
+            .unwrap()
+            .devices
+            .contains(&carol.device)
+    })
+    .await;
+    assert!(
+        bob.endpoint
+            .device_state()
+            .await
+            .unwrap()
+            .statement
+            .generation
+            > generation
+    );
+    eventually(&bob.endpoint, || async {
+        let cap = rtk_proto::caps::SIGNATURE_BINDING.parse().unwrap();
+        let reply = b
+            .domain_request(cap, "endpoint.startup".into(), before.clone())
+            .await
+            .unwrap();
+        let evidence: rtk_proto::Signed<rtk_sdk::StartupEvidence> =
+            rtk_codec::from_slice(&reply.body).unwrap();
+        let seen = evidence.verify(&world.pki.broker.verifying_key()).unwrap();
+        assert_eq!(seen.nonce, before.nonce);
+        seen.generation > generation
+    })
+    .await;
+    b.close().await;
+    c.close().await;
+    shutdown(world).await;
+}
+
 async fn large_space(world: &World) -> (SpaceId, Vec<Member>, Vec<BrokerClient>) {
     let space = bare_space_of(world, SpaceTemplate::Community).await;
     let mut members = Vec::new();
