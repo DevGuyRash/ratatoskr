@@ -239,8 +239,10 @@ fn check_install(
 
 /// The list installed in `state`. One that cannot be read trusts nobody and is told in the log: the
 /// daemon has the own organization's work to do without it.
-pub(crate) fn installed(state: &Path) -> Option<Signed<PartnerList>> {
-    readable(read(&state.join(FILE)).and_then(|bytes| bytes.map(|b| decode(&b)).transpose()))
+pub(crate) fn installed(state: &Path) -> Result<Option<Signed<PartnerList>>> {
+    read(&state.join(FILE))?
+        .map(|bytes| decode(&bytes))
+        .transpose()
 }
 
 pub(crate) fn readable(list: Result<Option<Signed<PartnerList>>>) -> Option<Signed<PartnerList>> {
@@ -264,7 +266,7 @@ fn installed_now(state: &Path) -> Option<Signed<PartnerList>> {
         Ok(Some(service)) => return readable(crate::service::partner_list(service)),
         Err(error) => return readable(Err(error)),
     }
-    installed(state)
+    readable(installed(state))
 }
 
 /// The list an endpoint and the agents of its installation go by.
@@ -279,7 +281,7 @@ pub(crate) enum Listed {
 
 impl Listed {
     pub(crate) fn at_start(state: &Path, now: Timestamp) -> Self {
-        match installed(state) {
+        match readable(installed(state)) {
             Some(list) if list.statement.dated_ahead(now) => Self::Now(state.to_owned()),
             list => Self::AtStart(list),
         }
@@ -379,42 +381,53 @@ pub fn pin_custodian(
 pub fn pin_at_start(
     custodian: &rtk_custodian::Custodian,
     home: &crate::endpoint::RemoteBrokerProvision,
-    installed: impl Fn() -> Option<Signed<PartnerList>> + Send + 'static,
+    installed: impl Fn() -> Result<Option<Signed<PartnerList>>> + Send + 'static,
     stop: tokio_util::sync::CancellationToken,
 ) -> Result<()> {
-    // What is wrong with the custodian's own organization or broker still ends it.
     home.anchor.org_root().map_err(domain)?;
     custodian.pin_feed(home.broker).map_err(domain)?;
-    let now = || rtk_env::Clock::now(&rtk_env::SystemClock);
-    let Some(list) = installed() else {
-        return Ok(());
-    };
-    let ahead = list.statement.dated_ahead(now());
-    let refused = |error: Error| {
-        tracing::warn!(target: "rtk_service", %error, "the installed list of partner organizations does not count: this custodian serves nobody of another organization. Have the operator sign it again with `rtkd org-root partners`, install it and restart");
-    };
-    match pin_custodian(custodian, home, list) {
-        Ok(()) => return Ok(()),
-        Err(error) if error.outcome() == Outcome::PolicyInputStale && ahead => {}
-        Err(error) => {
-            refused(error);
-            return Ok(());
-        }
-    }
-    tracing::warn!(target: "rtk_service", "the installed list of partner organizations is dated ahead of this machine's clock: until the clock is right, this custodian serves nobody of another organization. If the clock is right, sign and install the list again");
     let (custodian, home) = (custodian.clone(), home.clone());
-    tokio::spawn(async move {
-        let list = tokio::select! {
-            () = stop.cancelled() => return,
-            list = once_dated(installed, now) => list,
-        };
-        match list.map(|list| pin_custodian(&custodian, &home, list)) {
-            None => {}
-            Some(Ok(())) => {
-                tracing::info!(target: "rtk_service", "the installed list of partner organizations counts now");
+    let check = move || {
+        use rtk_env::log::{Step, note};
+        let mut ahead = false;
+        let result = installed().and_then(|list| {
+            if let Some(list) = list {
+                ahead = list
+                    .statement
+                    .dated_ahead(rtk_env::Clock::now(&rtk_env::SystemClock));
+                pin_custodian(&custodian, &home, list)?;
+                note!(
+                    Info,
+                    Step::Custodian,
+                    "custodian accepted the signed partner list under its own root"
+                );
             }
-            Some(Err(error)) => refused(error),
+            Ok(())
+        });
+        let outcome = result.err().map(|error| error.outcome());
+        custodian.partner_refusal(outcome.clone());
+        if let Some(outcome) = outcome {
+            let retry = ahead && outcome == Outcome::PolicyInputStale;
+            note!(
+                Refused,
+                Step::Custodian,
+                "partner list did not pass the custodian's independent check",
+                outcome,
+                retry
+            );
+            return retry;
         }
-    });
+        false
+    };
+    if check() {
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    () = stop.cancelled() => return,
+                    () = tokio::time::sleep(CLOCK_RETRY) => if !check() { return; },
+                }
+            }
+        });
+    }
     Ok(())
 }

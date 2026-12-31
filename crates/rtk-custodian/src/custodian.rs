@@ -84,6 +84,7 @@ pub(crate) struct Inner {
     /// Installed by the process owner before serving the daemon.
     pub feed_key: std::sync::OnceLock<rtk_crypto::VerifyingKey>,
     pub partners: std::sync::OnceLock<crate::feed::Partners>,
+    pub partner_refusal: Mutex<Option<Outcome>>,
     /// Whether it serves a bridge, and which one alone where its operator named it.
     pub(crate) bridge: std::sync::OnceLock<Option<crate::ServedBridge>>,
     /// Approved locally for wrapping remote custody backups.
@@ -247,6 +248,7 @@ impl Custodian {
                     pins: Default::default(),
                     feed_key: Default::default(),
                     partners: Default::default(),
+                    partner_refusal: Default::default(),
                     #[cfg(feature = "test-support")]
                     recipients_vouched: Default::default(),
                     cells,
@@ -321,6 +323,7 @@ impl Custodian {
             pins: Default::default(),
             feed_key: Default::default(),
             partners: Default::default(),
+            partner_refusal: Default::default(),
             #[cfg(feature = "test-support")]
             recipients_vouched: Default::default(),
             cells,

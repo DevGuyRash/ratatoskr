@@ -621,6 +621,19 @@ pub async fn answer_gate(custodian: &Custodian, call: GateCall) -> GateAnswer {
             .v_quorum()
             .await
             .map_or_else(refused, GateAnswer::VQuorum),
+        GateCall::PartnerStatus => GateAnswer::PartnerStatus {
+            listed: custodian
+                .inner
+                .partners
+                .get()
+                .is_some_and(|p| !p.listed.is_empty()),
+            refused: custodian
+                .inner
+                .partner_refusal
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone(),
+        },
         GateCall::Conformance => custodian
             .statement()
             .map_or_else(refused, GateAnswer::Conformance),

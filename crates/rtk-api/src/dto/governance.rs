@@ -177,6 +177,9 @@ pub struct DaemonStatus {
     /// trusted. Absent while it counts, or none is installed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub partners_refused: Option<PartnersRefused>,
+    /// Why the custodian refused the partner list or could not confirm its status.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custodian_partners_refused: Option<PartnersRefused>,
     /// First recovery codes that the identity journal of an agent of this installation names and
     /// that were not made here (PRD §4.6, §7.6). `device.alerts` lists them too. Absent while there
     /// are none.

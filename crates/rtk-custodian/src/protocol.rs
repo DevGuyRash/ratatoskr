@@ -645,6 +645,8 @@ pub enum RelayLookup {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[allow(clippy::large_enum_variant)] // one call per frame; boxing would buy nothing
 pub enum GateCall {
+    /// Independent partner list judgment at this custodian (§18.1).
+    PartnerStatus,
     RetireReplaced {
         handle: rtk_types::SecretHandleId,
         generation: rtk_types::Generation,
@@ -908,6 +910,7 @@ impl GateCall {
                 | Self::Classify { .. }
                 | Self::AdapterClasses { .. }
                 | Self::CancelGeneration { .. }
+                | Self::PartnerStatus
                 | Self::Conformance
                 | Self::VQuorum
                 | Self::Attempted { .. }
@@ -926,6 +929,10 @@ impl GateCall {
 /// Answers on the use socket.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum GateAnswer {
+    PartnerStatus {
+        listed: bool,
+        refused: Option<Outcome>,
+    },
     Recovery(rtk_secrets::registry::RecoveryDisclosure, Vec<String>),
     /// A single-use reference to the policy awaiting local entry.
     Entry(rtk_types::RequestId),

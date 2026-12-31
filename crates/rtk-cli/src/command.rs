@@ -4805,6 +4805,12 @@ async fn warn_expiring(client: &SurfaceClient) {
             stopped.principal, stopped.evidence, stopped.remedy
         );
     }
+    if let Some(refused) = result.custodian_partners_refused {
+        eprintln!(
+            "The custodian did not confirm the partner list ({}). {}",
+            refused.outcome, refused.remedy
+        );
+    }
     if let Some(refused) = result.partners_refused {
         eprintln!(
             "The installed list of partner organizations does not count ({}), so nobody of another organization is trusted: {}.",

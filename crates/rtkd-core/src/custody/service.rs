@@ -137,7 +137,7 @@ pub async fn run_service(service: Service, stop: impl Future<Output = ()>) -> Re
         crate::partners::pin_at_start(
             &custodian,
             &broker,
-            move || crate::partners::readable(crate::service::partner_list(service)),
+            move || crate::service::partner_list(service),
             cancellation.clone(),
         )?;
     }

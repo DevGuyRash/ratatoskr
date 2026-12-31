@@ -6173,6 +6173,17 @@
             ],
             "description": "How far this machine's clock is from its broker's. Absent while they agree."
           },
+          "custodian_partners_refused": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PartnersRefused"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Why the custodian refused the partner list or could not confirm its status."
+          },
           "device_checkpoint": {
             "anyOf": [
               {

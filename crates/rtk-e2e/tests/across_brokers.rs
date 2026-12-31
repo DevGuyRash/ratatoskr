@@ -833,6 +833,10 @@ async fn starts_without_partners(
     let status = alice.done(&["daemon", "status"]).await;
     serves_its_own(&status);
     assert_eq!(status["partners_refused"]["outcome"], outcome, "{status}");
+    assert_eq!(
+        status["custodian_partners_refused"]["outcome"], outcome,
+        "{status}"
+    );
     assert!(status["partners"].is_null(), "{status}");
     alice
         .says(&alice.solo.to_string(), "a note meanwhile")
@@ -871,7 +875,8 @@ async fn a_list_dated_ahead_stops_only_the_partners_and_only_until_the_clock_is_
     tokio::time::sleep(Duration::from_secs(60)).await;
     let status = eventually("the partners count again", || async {
         let status = alice.done(&["daemon", "status"]).await;
-        status["partners_refused"].is_null().then_some(status)
+        (status["partners_refused"].is_null() && status["custodian_partners_refused"].is_null())
+            .then_some(status)
     })
     .await;
     assert_eq!(status["partners"][0]["org"], bob.org.as_str(), "{status}");
@@ -895,6 +900,24 @@ async fn a_list_dated_ahead_that_was_replaced_meanwhile_never_counts() {
     assert!(status["partners"].is_null(), "{status}");
     assert!(status["partners_refused"].is_null(), "{status}");
     serves_its_own(&status);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unreadable_partner_list_is_reported_by_the_custodian() {
+    let (mut alice, _bob) = orgs().await;
+    drop(alice.daemon.process.take());
+    std::fs::write(
+        alice.daemon.state.path().join(rtkd_core::partners::FILE),
+        b"unreadable",
+    )
+    .unwrap();
+    alice.start_daemon().await;
+    let status = alice.done(&["daemon", "status"]).await;
+    serves_its_own(&status);
+    assert_eq!(
+        status["custodian_partners_refused"]["outcome"], "malformed",
+        "{status}"
+    );
 }
 
 /// The organization's root was replaced after it signed the installed list.
