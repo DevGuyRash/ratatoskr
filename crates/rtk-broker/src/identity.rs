@@ -1390,7 +1390,7 @@ where
     // Unauthenticated objections must never be amplified into work for every
     // reader. Removed devices use the separate historical appeal.
     let candidate = match &record {
-        Some(IdentityRecord::DeviceVeto(veto)) if principal == caller.principal => {
+        Some(rtk_identity::IdentityRecord::DeviceVeto(veto)) if principal == caller.principal => {
             let veto = veto.clone();
             let key = caller.key;
             Some(
@@ -1400,7 +1400,7 @@ where
                 .await?,
             )
         }
-        Some(IdentityRecord::RecoveryVeto(veto)) if principal == caller.principal => {
+        Some(rtk_identity::IdentityRecord::RecoveryVeto(veto)) if principal == caller.principal => {
             let key = recoveries(shared, principal).await?.codes.current();
             let veto = veto.clone();
             Some(
