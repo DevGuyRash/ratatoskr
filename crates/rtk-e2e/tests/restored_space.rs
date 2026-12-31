@@ -1079,3 +1079,66 @@ async fn files_are_sent_and_read_after_the_server_started_again() {
     author.close().await;
     broker.stop().await;
 }
+
+/// PRD §5.1: files wait on this device while the server is away. A message that went out without
+/// them, or one that never went out, would both be seen by the other member.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn files_queued_while_the_server_was_away_arrive_with_their_message() {
+    let (world, broker, [author, reader]) = World::new(Backend::Sqlite).await.unwrap();
+    let space = world.space;
+    let owner = &world.owner.endpoint;
+    let thread = owner.space_info(space).await.unwrap().main_thread;
+    let compose = |text: &str| {
+        let text = rtk_proto::TextPayload {
+            text: text.into(),
+            supersedes: None,
+        };
+        Compose::new(space, thread, rtk_proto::Payload::Text(text))
+    };
+    reader.close().await;
+    broker.stop().await;
+    // More than one chunk, and more than one file.
+    let contents = [vec![7; 150_000], vec![8; 16]];
+    let mut with_files = compose("two files");
+    for bytes in &contents {
+        let file = owner
+            .prepare_or_queue_attachment(
+                space,
+                std::io::Cursor::new(bytes.clone()),
+                "notes.bin".into(),
+                "application/octet-stream".into(),
+                1 << 20,
+                Some(&author),
+            )
+            .await
+            .unwrap();
+        with_files.attachments.push(file);
+    }
+    author.close().await;
+    let sent = owner.send(with_files).await.unwrap();
+    let after = owner.send(compose("after them")).await.unwrap();
+    // They wait for the upload, not only for the server.
+    let broker = world.runs(&Stores::main(&world.env)).await;
+    let author = world.connects(&world.owner).await;
+    assert!(matches!(
+        owner.outbox_status(sent).await.unwrap(),
+        OutboxStatus::Queued
+    ));
+    author.upload_unsent_files().await.unwrap();
+    author.wait_accepted(sent, WAIT).await.unwrap();
+    author.wait_accepted(after, WAIT).await.unwrap();
+    let message = owner.sent_ref(sent).await.unwrap();
+    let reader = world.connects(&world.guest).await;
+    holds(&world.guest, message).await;
+    for (index, bytes) in contents.iter().enumerate() {
+        let read = world
+            .guest
+            .endpoint
+            .read_attachment(message, index, 1 << 20, &reader)
+            .await;
+        assert_eq!(read.unwrap().as_slice(), bytes.as_slice());
+    }
+    reader.close().await;
+    author.close().await;
+    broker.stop().await;
+}

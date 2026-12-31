@@ -506,7 +506,8 @@ async fn publish(
 }
 
 /// Publish the spaces the broker does not know yet, each again after a growing pause, until `client`
-/// is gone. The person sees those that failed in `rtk daemon status`.
+/// is gone. The person sees those that failed in `rtk daemon status`. Files that were sent while the
+/// broker could not be reached are uploaded on the way (§5.1).
 async fn publish_waiting(endpoint: Endpoint, client: std::sync::Weak<rtk_sdk::BrokerClient>) {
     let mut tick = tokio::time::interval(PUBLICATION_RETRY);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -521,6 +522,9 @@ async fn publish_waiting(endpoint: Endpoint, client: std::sync::Weak<rtk_sdk::Br
             || client.connected(std::time::Duration::ZERO).await.is_err()
         {
             continue;
+        }
+        if let Err(error) = client.upload_unsent_files().await {
+            tracing::debug!(outcome = %error.outcome(), "files of queued messages stay on this device");
         }
         let Ok(waiting) = endpoint.unpublished_spaces().await else {
             continue;
@@ -547,12 +551,12 @@ async fn publish_waiting(endpoint: Endpoint, client: std::sync::Weak<rtk_sdk::Br
                 tracing::warn!(%space, outcome = %error.outcome(), again_in = ?*pause, "a space is still not published");
                 continue;
             }
-            // A fork's attachments wait for the space.
+            // A fork's attachments and queued files wait for the space.
             if let Err(error) = endpoint
-                .complete_fork_attachments(space, rtk_proto::MAX_BUNDLE_LEN as u64, client.as_ref())
+                .complete_held_files(space, rtk_proto::MAX_BUNDLE_LEN as u64, client.as_ref())
                 .await
             {
-                tracing::warn!(%space, outcome = %error.outcome(), "attachments of a fork stay held");
+                tracing::warn!(%space, outcome = %error.outcome(), "attachments of queued messages stay held");
             }
         }
     }
@@ -2550,13 +2554,13 @@ impl EndpointRuntime {
             for space in self.endpoint.spaces().await.map_err(domain)? {
                 let recovered = self
                     .endpoint
-                    .complete_fork_attachments(space, rtk_proto::MAX_BUNDLE_LEN as u64, client)
+                    .complete_held_files(space, rtk_proto::MAX_BUNDLE_LEN as u64, client)
                     .await;
                 if let Err(error) = recovered {
                     let outcome = rtk_types::HasOutcome::outcome(&error);
                     // Per-copy retry/quarantine is durable in the SDK (§10.1). A bad
                     // draft must not prevent attaching or serving unrelated messages.
-                    eprintln!("rtkd: pending fork remains held: {outcome}");
+                    eprintln!("rtkd: a queued message still waits for its files: {outcome}");
                 }
             }
         }

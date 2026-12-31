@@ -2914,7 +2914,7 @@ async fn a_never_uploaded_fork_copy_is_bounded_and_releases_later_sends() {
     assert!(
         team.alice
             .endpoint
-            .complete_fork_attachments(destination, 1, &blobs)
+            .complete_held_files(destination, 1, &blobs)
             .await
             .is_err()
     );
@@ -2922,7 +2922,7 @@ async fn a_never_uploaded_fork_copy_is_bounded_and_releases_later_sends() {
     assert!(
         team.alice
             .endpoint
-            .complete_fork_attachments(destination, 1, &blobs)
+            .complete_held_files(destination, 1, &blobs)
             .await
             .is_err()
     );

@@ -504,7 +504,7 @@ impl Endpoint {
     /// audience execute immediately. Declassification requires authority and a separated
     /// approval (§6.6, §6.9).
     /// Attachment-bearing seed drafts remain held until the destination is published and
-    /// [`complete_fork_attachments`](Self::complete_fork_attachments) finishes their uploads.
+    /// [`complete_held_files`](Self::complete_held_files) finishes their uploads.
     pub async fn fork_space(
         &self,
         sources: Vec<rtk_types::MessageRef>,

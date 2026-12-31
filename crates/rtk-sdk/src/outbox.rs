@@ -408,6 +408,7 @@ pub(crate) fn store(tx: &Tx<'_>, entry: &OutboxEntry) -> Result<()> {
         if matches!(entry.state, EntryState::Accepted { .. }) {
             tx.delete(UPLOADED_TO, &entry.id.0)?;
         }
+        crate::attachment::forget_unsent(tx, entry.space, entry.id)?;
         if entry.meta.kind == Kind::Approval {
             tx.delete(crate::approval::REQUIRED_PROOF, &entry.id.0)?;
         }
@@ -496,6 +497,15 @@ pub(crate) fn forget_body(tx: &Tx<'_>, key: rtk_proto::IdempotencyKey) -> Result
 const LOST_QUOTE: &str = "outbox-lost-quote";
 /// The sequencer that holds the files a waiting message uploaded.
 const UPLOADED_TO: &str = "outbox-uploaded-to";
+
+/// The files the queued message `id` waited with are at the space's server now.
+pub(crate) fn uploaded(ctx: &Ctx<'_>, space: SpaceId, id: OutboxId) -> Result<()> {
+    if ctx.tx.exists(UPLOADED_TO, &id.0)? {
+        return Ok(());
+    }
+    let server = crate::sequencer::key(ctx, space)?;
+    ctx.tx.put(UPLOADED_TO, &id.0, &server)
+}
 
 /// What `entry` quoted, if `header`, which was sequenced, was signed for its body with the excerpt that
 /// `body` does not have any more (§6.7). One that was signed again since says what `body` says.
@@ -1399,9 +1409,12 @@ pub(crate) fn queue_checked(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<O
     // A file of this space that is only shared again moves with it. Any other lies as an upload
     // where this device sent it, and an upload stays behind when the space moves (§18.4).
     let uploads = compose.attachments.iter().any(|file| {
-        file.source
-            .is_none_or(|source| source.space != compose.space)
+        file.unsent.is_none()
+            && file
+                .source
+                .is_none_or(|source| source.space != compose.space)
     });
+    let mut unsent = Vec::new();
     for prepared in compose.attachments {
         if prepared.space != compose.space {
             return Err(Outcome::HeaderMismatch.into());
@@ -1417,6 +1430,9 @@ pub(crate) fn queue_checked(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<O
                 ctx.now,
                 burn_class.hide_until_floor,
             )?;
+        }
+        if let Some(file) = prepared.unsent {
+            unsent.push((prepared.attachment.sealed.ciphertext_hash, file));
         }
         body.attachments.push(prepared.attachment);
     }
@@ -1543,6 +1559,9 @@ pub(crate) fn queue_checked(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<O
     if uploads {
         let server = crate::sequencer::key(ctx, compose.space)?;
         ctx.tx.put(UPLOADED_TO, &id.0, &server)?;
+    }
+    for (hash, file) in &unsent {
+        crate::attachment::keep_unsent(ctx.tx, compose.space, id, hash, file)?;
     }
     let entry = OutboxEntry {
         id,
@@ -2272,8 +2291,8 @@ fn prepare_in_order(
         }
     }
     if ctx.tx.exists(
-        crate::derivation::FORK_ATTACHMENTS,
-        &crate::derivation::fork_attachment_key(space, entry.id),
+        crate::derivation::HELD_FILES,
+        &crate::derivation::held_files_key(space, entry.id),
     )? {
         return Ok(false);
     }

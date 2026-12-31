@@ -2,12 +2,13 @@
 //! endpoint to the broker; they never receive an attachment key or plaintext.
 use crate::endpoint::{Ctx, Endpoint};
 use crate::store::Tx;
-use crate::{Result, SdkError};
+use crate::{OutboxId, Result, SdkError};
 use rtk_crypto::{AttachmentOpener, AttachmentSealer, CHUNK_SIZE, SEALED_CHUNK_SIZE};
 use rtk_proto::{Attachment, Signed, files::SequencerKey};
 use rtk_types::{HasOutcome, MessageRef, Outcome, SpaceId, Timestamp};
 use std::future::Future;
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::sync::{Arc, Mutex};
 use zeroize::Zeroizing;
 
 /// Authenticated broker blob I/O, supplied by the transport assembler. Each successful put
@@ -63,7 +64,83 @@ pub struct PreparedAttachment {
     pub(crate) source: Option<MessageRef>,
     pub(crate) space: SpaceId,
     pub(crate) attachment: Attachment,
+    /// The ciphertext, while the server could not be reached for its upload (§5.1).
+    pub(crate) unsent: Option<Arc<Unsent>>,
 }
+
+/// The ciphertext of a file that is not uploaded yet.
+pub(crate) struct Unsent {
+    file: Mutex<std::fs::File>,
+    chunks: u32,
+}
+
+/// The number of chunks of each file a queued message still has to upload, by message and file.
+const UNSENT: &str = "file-unsent";
+/// Their ciphertext, by message, file and number. The key is only in the message.
+const UNSENT_CHUNK: &str = "file-unsent-chunk";
+
+fn unsent_key(id: OutboxId, hash: &[u8; 32]) -> Vec<u8> {
+    [id.0.as_slice(), hash].concat()
+}
+
+/// Keep `unsent` with the queued message `id`, which waits for its upload.
+pub(crate) fn keep_unsent(
+    tx: &Tx<'_>,
+    space: SpaceId,
+    id: OutboxId,
+    hash: &[u8; 32],
+    unsent: &Unsent,
+) -> Result<()> {
+    let key = unsent_key(id, hash);
+    let mut file = unsent
+        .file
+        .lock()
+        .map_err(|_| SdkError::Invalid("attachment file"))?;
+    file.seek(SeekFrom::Start(0)).map_err(io_error)?;
+    let mut bytes = vec![0; SEALED_CHUNK_SIZE];
+    for index in 0..unsent.chunks {
+        let count = fill(&mut *file, &mut bytes)?;
+        tx.put(
+            UNSENT_CHUNK,
+            &[key.as_slice(), &index.to_be_bytes()].concat(),
+            serde_bytes::Bytes::new(&bytes[..count]),
+        )?;
+    }
+    tx.put(UNSENT, &key, &unsent.chunks)?;
+    tx.put(
+        crate::derivation::HELD_FILES,
+        &crate::derivation::held_files_key(space, id),
+        &id,
+    )
+}
+
+/// Whether the queued message `id` still has files to upload.
+pub(crate) fn has_unsent(tx: &Tx<'_>, id: OutboxId) -> Result<bool> {
+    Ok(!tx.scan::<u32>(UNSENT, &id.0)?.is_empty())
+}
+
+/// Drop what the message `id` still had to upload. It was uploaded, or the message ended.
+pub(crate) fn forget_unsent(tx: &Tx<'_>, space: SpaceId, id: OutboxId) -> Result<()> {
+    if !has_unsent(tx, id)? {
+        return Ok(());
+    }
+    tx.delete_prefix(UNSENT, &id.0)?;
+    tx.delete_prefix(UNSENT_CHUNK, &id.0)?;
+    tx.delete(crate::derivation::COPY_RETRY, &id.0)?;
+    tx.delete(
+        crate::derivation::HELD_FILES,
+        &crate::derivation::held_files_key(space, id),
+    )
+}
+
+/// Whether `error` says that the server was not reached, and nothing about the file.
+pub(crate) fn unreachable(error: &SdkError) -> bool {
+    matches!(
+        error.outcome(),
+        Outcome::TargetUnavailable | Outcome::TimedOut | Outcome::OutcomeUnknown { .. }
+    )
+}
+
 impl PreparedAttachment {
     /// The attachment of `source` as it is, for a copy inside the same space (§7.3).
     pub(crate) fn shared(source: MessageRef, attachment: &Attachment) -> Self {
@@ -83,6 +160,7 @@ impl PreparedAttachment {
                     ciphertext_hash: attachment.sealed.ciphertext_hash,
                 },
             },
+            unsent: None,
         })
     }
     /// The deadline goes only to members and the sequencer at submission.
@@ -519,17 +597,121 @@ impl Endpoint {
             .await
     }
 
+    /// The same, but a server that cannot be reached holds nothing up: the ciphertext then stays
+    /// on this device with the message it is sent in, and that message goes out after
+    /// [`upload_unsent_files`](crate::BrokerClient::upload_unsent_files) (§5.1). `blobs` is `None`
+    /// where no server is connected.
+    pub async fn prepare_or_queue_attachment<R: Read + Send + 'static, B: BlobTransport>(
+        &self,
+        space: SpaceId,
+        reader: R,
+        name: String,
+        media_type: String,
+        max_bytes: u64,
+        blobs: Option<&B>,
+    ) -> Result<PreparedAttachment> {
+        let (file, attachment, chunks) = self
+            .seal_file(space, reader, name, media_type, max_bytes)
+            .await?;
+        let mut unsent = None;
+        let uploaded = match blobs {
+            Some(blobs) => {
+                let sent = file.try_clone().map_err(io_error)?;
+                let hash = attachment.sealed.ciphertext_hash;
+                self.upload(space, hash, sent, chunks, blobs, None).await
+            }
+            None => Err(Outcome::TargetUnavailable.into()),
+        };
+        match uploaded {
+            Err(error) if unreachable(&error) => {
+                unsent = Some(Arc::new(Unsent {
+                    file: Mutex::new(file),
+                    chunks,
+                }));
+            }
+            uploaded => uploaded?,
+        }
+        Ok(PreparedAttachment {
+            space,
+            attachment,
+            source: None,
+            unsent,
+        })
+    }
+
+    /// Upload the files the queued message `id` still waits with, and let it go.
+    pub(crate) async fn upload_unsent<B: BlobTransport>(
+        &self,
+        space: SpaceId,
+        id: OutboxId,
+        blobs: &B,
+    ) -> Result<()> {
+        let files = self
+            .run(move |ctx| ctx.tx.scan::<u32>(UNSENT, &id.0))
+            .await?;
+        for (key, chunks) in files {
+            let hash: [u8; 32] = crate::store::exact(&key[id.0.len()..], "unsent file")?;
+            for index in 0..chunks {
+                let place = [key.as_slice(), &index.to_be_bytes()].concat();
+                let chunk = self
+                    .run(move |ctx| ctx.tx.get::<serde_bytes::ByteBuf>(UNSENT_CHUNK, &place))
+                    .await?;
+                // The message ended meanwhile, and its files with it.
+                let Some(chunk) = chunk else {
+                    return Ok(());
+                };
+                blobs.put(space, hash, index, chunk.into_vec()).await?;
+            }
+            blobs.seal(space, hash, chunks).await?;
+        }
+        self.refresh_file_key(space, blobs).await?;
+        self.run_changed(move |ctx| {
+            crate::outbox::uploaded(ctx, space, id)?;
+            forget_unsent(ctx.tx, space, id)
+        })
+        .await
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn prepare_upload<R: Read + Send + 'static, B: BlobTransport>(
         &self,
         space: SpaceId,
-        mut reader: R,
+        reader: R,
         name: String,
         media_type: String,
         max_bytes: u64,
         blobs: &B,
         cards: Option<rtk_broker::blob::CardPackage>,
     ) -> Result<PreparedAttachment> {
+        let (file, attachment, chunks) = self
+            .seal_file(space, reader, name, media_type, max_bytes)
+            .await?;
+        self.upload(
+            space,
+            attachment.sealed.ciphertext_hash,
+            file,
+            chunks,
+            blobs,
+            cards,
+        )
+        .await?;
+        Ok(PreparedAttachment {
+            space,
+            attachment,
+            source: None,
+            unsent: None,
+        })
+    }
+
+    /// Encrypt a file under a key of its own. Its ciphertext stands at its start.
+    async fn seal_file<R: Read + Send + 'static>(
+        &self,
+        space: SpaceId,
+        mut reader: R,
+        name: String,
+        media_type: String,
+        max_bytes: u64,
+    ) -> Result<(std::fs::File, Attachment, u32)> {
         validate_metadata(&name, &media_type)?;
         let (sealer, buckets) = self
             .run(move |ctx| {
@@ -541,8 +723,7 @@ impl Endpoint {
                 ))
             })
             .await?;
-        let (file, attachment, chunks) = self
-            .pool
+        self.pool
             .submit(move || -> Result<_> {
                 let mut sealer = sealer;
                 let mut file = tempfile::tempfile().map_err(io_error)?;
@@ -591,21 +772,7 @@ impl Endpoint {
                         .ok_or(SdkError::Outcome(Outcome::Overloaded))?;
                 }
             })?
-            .await??;
-        self.upload(
-            space,
-            attachment.sealed.ciphertext_hash,
-            file,
-            chunks,
-            blobs,
-            cards,
-        )
-        .await?;
-        Ok(PreparedAttachment {
-            space,
-            attachment,
-            source: None,
-        })
+            .await?
     }
 
     /// Refresh the key used for live submissions and outgoing bundles.
@@ -793,6 +960,7 @@ impl Endpoint {
         Ok(PreparedAttachment {
             source: Some(source),
             space: destination,
+            unsent: None,
             attachment: Attachment {
                 expires_after: None,
                 expires_at: deadline,
@@ -962,10 +1130,45 @@ pub(crate) fn copy_prepared(value: &PreparedAttachment) -> PreparedAttachment {
                 ciphertext_hash: a.sealed.ciphertext_hash,
             },
         },
+        unsent: value.unsent.clone(),
     }
 }
 
 impl crate::BrokerClient {
+    /// Upload the files that queued messages kept on this device while the server could not be
+    /// reached, and send those messages (§5.1).
+    pub async fn upload_unsent_files(&self) -> Result<()> {
+        let scope = self.successor_space;
+        let spaces = self
+            .endpoint
+            .run(move |ctx| {
+                let route = crate::succession::Route::load(ctx, scope)?.0;
+                let mut spaces = std::collections::BTreeSet::new();
+                for (key, id) in ctx
+                    .tx
+                    .scan::<OutboxId>(crate::derivation::HELD_FILES, &[])?
+                {
+                    let space = &key[..key.len().saturating_sub(id.0.len())];
+                    let space = SpaceId::from_bytes(crate::store::exact(space, "held files")?);
+                    if route.serves(space) && has_unsent(ctx.tx, id)? {
+                        spaces.insert(space);
+                    }
+                }
+                Ok(spaces)
+            })
+            .await?;
+        let mut failure = None;
+        for space in spaces {
+            let done = self
+                .endpoint
+                .complete_held_files(space, rtk_proto::MAX_BUNDLE_LEN as u64, self)
+                .await;
+            self.flush();
+            failure = failure.or(done.err());
+        }
+        failure.map_or(Ok(()), Err)
+    }
+
     async fn ask_chunk(
         &self,
         message: MessageRef,

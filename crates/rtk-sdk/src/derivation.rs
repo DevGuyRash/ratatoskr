@@ -68,9 +68,13 @@ pub(crate) const PROVENANCE_CONTROL: &str = "rtk-sdk.copy-provenance";
 /// The full statement of a copy this device is about to send without its source, by the digest of
 /// what it sends. It ends with the draft.
 const PROVENANCE: &str = "copy-provenance";
-pub(crate) const FORK_ATTACHMENTS: &str = "fork-attachments-pending";
+/// Queued messages that wait for their files to be uploaded: copies in a new space (§6.6), and
+/// what was sent while the server could not be reached (§5.1).
+pub(crate) const HELD_FILES: &str = "fork-attachments-pending";
+/// How often such an upload failed, and when it is tried again.
+pub(crate) const COPY_RETRY: &str = "fork-copy-retry";
 
-pub(crate) fn fork_attachment_key(space: SpaceId, id: OutboxId) -> Vec<u8> {
+pub(crate) fn held_files_key(space: SpaceId, id: OutboxId) -> Vec<u8> {
     [space.as_bytes().as_slice(), id.0.as_slice()].concat()
 }
 
@@ -2583,7 +2587,7 @@ fn queue_seed(ctx: &mut Ctx<'_>, plan: ExportSelection, new_fork: bool) -> Resul
         // The draft cannot be encrypted or sent until its independently keyed blobs
         // exist in the destination. This hold survives publication and process restart.
         ctx.tx
-            .put(FORK_ATTACHMENTS, &fork_attachment_key(destination, id), &id)?;
+            .put(HELD_FILES, &held_files_key(destination, id), &id)?;
     }
     ctx.tx.put("fork-disclosure-carrier", &id.0, &carrier)?;
     declare_projection(ctx, source, destination, id)?;
@@ -3574,29 +3578,35 @@ pub(crate) fn track_summary_draft(ctx: &Ctx<'_>, id: OutboxId, body: &SealedBody
     Ok(())
 }
 
+/// What a queued message waits for before it can be sealed.
+enum Held {
+    /// Files of its own that are only on this device.
+    Unsent,
+    /// The copies of its sources' files.
+    Copy(ExportSelection),
+}
+
 impl Endpoint {
-    /// Finish attachment-bearing fork drafts after publishing the new space (§6.6, §7.9).
+    /// Upload what queued messages of a published space wait for (§5.1, §6.6, §7.9): files kept
+    /// while the server could not be reached, and the attachments of fork drafts.
     /// The durable outbox hold prevents sending source keys or incomplete copies. A restart
     /// retries ciphertext uploads, then rechecks source consent, authority and burn before
     /// atomically replacing the draft with fresh destination keys and releasing the hold.
-    pub async fn complete_fork_attachments<B: crate::BlobTransport>(
+    pub async fn complete_held_files<B: crate::BlobTransport>(
         &self,
         destination: SpaceId,
         max_attachment_bytes: u64,
         blobs: &B,
     ) -> Result<()> {
         let ids = self
-            .run(move |ctx| {
-                ctx.tx
-                    .scan::<OutboxId>(FORK_ATTACHMENTS, destination.as_bytes())
-            })
+            .run(move |ctx| ctx.tx.scan::<OutboxId>(HELD_FILES, destination.as_bytes()))
             .await?;
         let mut failure = None;
         for (key, id) in ids {
             let held = self
                 .run(move |ctx| {
                     let retry: Option<(u32, rtk_types::Timestamp, rtk_types::Timestamp, Outcome)> =
-                        ctx.tx.get("fork-copy-retry", &id.0)?;
+                        ctx.tx.get(COPY_RETRY, &id.0)?;
                     Ok(retry
                         .filter(|(_, _, due, _)| *due > ctx.now)
                         .map(|(_, _, _, reason)| reason))
@@ -3607,28 +3617,35 @@ impl Endpoint {
                 continue;
             }
             if let Err(error) = self
-                .complete_fork_attachment(destination, id, max_attachment_bytes, blobs)
+                .complete_held_file(destination, id, max_attachment_bytes, blobs)
                 .await
             {
                 let reason = rtk_types::HasOutcome::outcome(&error);
                 failure.get_or_insert(reason.clone());
+                // Nothing was refused: a file kept on this device waits as long as its server
+                // cannot be reached.
+                if crate::attachment::unreachable(&error)
+                    && self
+                        .run(move |ctx| crate::attachment::has_unsent(ctx.tx, id))
+                        .await?
+                {
+                    continue;
+                }
                 self.run_changed(move |ctx| {
                     let (attempts, started, _, _) = ctx
                         .tx
                         .get::<(u32, rtk_types::Timestamp, rtk_types::Timestamp, Outcome)>(
-                            "fork-copy-retry",
-                            &id.0,
+                            COPY_RETRY, &id.0,
                         )?
                         .unwrap_or((0, ctx.now, ctx.now, reason.clone()));
                     let attempts = attempts.saturating_add(1);
                     let retry =
                         ctx.retry_after(crate::handling::policy(ctx)?, attempts, started)?;
                     match retry {
-                        rtk_delivery::RetryDecision::RetryAt(due) => ctx.tx.put(
-                            "fork-copy-retry",
-                            &id.0,
-                            &(attempts, started, due, reason),
-                        )?,
+                        rtk_delivery::RetryDecision::RetryAt(due) => {
+                            ctx.tx
+                                .put(COPY_RETRY, &id.0, &(attempts, started, due, reason))?
+                        }
                         _ => {
                             if let Some(mut entry) = crate::outbox::load(ctx.tx, id)? {
                                 crate::outbox::unlink_refused(ctx, &entry)?;
@@ -3640,8 +3657,8 @@ impl Endpoint {
                                 &id.0,
                                 &(attempts, started, ctx.now, reason),
                             )?;
-                            ctx.tx.delete(FORK_ATTACHMENTS, &key)?;
-                            ctx.tx.delete("fork-copy-retry", &id.0)?;
+                            ctx.tx.delete(HELD_FILES, &key)?;
+                            ctx.tx.delete(COPY_RETRY, &id.0)?;
                         }
                     }
                     Ok(())
@@ -3652,23 +3669,30 @@ impl Endpoint {
         failure.map_or(Ok(()), |outcome| Err(outcome.into()))
     }
 
-    async fn complete_fork_attachment<B: crate::BlobTransport>(
+    async fn complete_held_file<B: crate::BlobTransport>(
         &self,
         destination: SpaceId,
         id: OutboxId,
         max_attachment_bytes: u64,
         blobs: &B,
     ) -> Result<()> {
-        let plan = self
+        let held = self
             .run(move |ctx| {
-                let key = fork_attachment_key(destination, id);
+                let key = held_files_key(destination, id);
                 let entry = crate::outbox::load(ctx.tx, id)?.ok_or(Outcome::NotFound)?;
                 if matches!(entry.state, crate::outbox::EntryState::Failed(_)) {
-                    ctx.tx.delete(FORK_ATTACHMENTS, &key)?;
+                    ctx.tx.delete(HELD_FILES, &key)?;
                     return Ok(None);
                 }
                 if !matches!(entry.state, crate::outbox::EntryState::Queued) {
                     return Err(Outcome::CasConflict.into());
+                }
+                if crate::attachment::has_unsent(ctx.tx, id)? {
+                    let record = crate::space::load(ctx.tx, destination)?;
+                    if crate::native_broker::never_published(ctx, &record)? {
+                        return Err(Outcome::TargetUnavailable.into());
+                    }
+                    return Ok(Some(Held::Unsent));
                 }
                 let bytes = crate::outbox::pending_body(ctx.tx, &entry)?;
                 let body = crate::store::stored_body(&bytes)?;
@@ -3683,18 +3707,20 @@ impl Endpoint {
                     return Err(Outcome::TargetMismatch.into());
                 }
                 prepare(ctx, &plan, true, true)?;
-                Ok(Some(plan))
+                Ok(Some(Held::Copy(plan)))
             })
             .await?;
-        let Some(plan) = plan else {
-            return Ok(());
+        let plan = match held {
+            None => return Ok(()),
+            Some(Held::Unsent) => return self.upload_unsent(destination, id, blobs).await,
+            Some(Held::Copy(plan)) => plan,
         };
         let attachments = self
             .copy_export_attachments(&plan, max_attachment_bytes, blobs)
             .await?;
         self.run_changed(move |ctx| {
-            let key = fork_attachment_key(destination, id);
-            if !ctx.tx.exists(FORK_ATTACHMENTS, &key)? {
+            let key = held_files_key(destination, id);
+            if !ctx.tx.exists(HELD_FILES, &key)? {
                 return Ok(());
             }
             let entry =
@@ -3731,8 +3757,8 @@ impl Endpoint {
                 .then(|| rtk_crypto::FileOpening::generate(&mut *ctx.rng));
             let (_, bytes) = body.to_plaintext(&[])?;
             crate::outbox::replace_queued_body(ctx.tx, &entry, &bytes)?;
-            ctx.tx.delete("fork-copy-retry", &id.0)?;
-            ctx.tx.delete(FORK_ATTACHMENTS, &key)
+            ctx.tx.delete(COPY_RETRY, &id.0)?;
+            ctx.tx.delete(HELD_FILES, &key)
         })
         .await
     }

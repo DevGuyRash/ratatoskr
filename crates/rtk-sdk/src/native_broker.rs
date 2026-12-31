@@ -25,7 +25,7 @@ pub(crate) fn is_unpublished(tx: &crate::store::Tx<'_>, space: SpaceId) -> Resul
 }
 
 /// Whether this principal made the space and nothing shows that its broker ever took it.
-fn never_published(
+pub(crate) fn never_published(
     ctx: &crate::endpoint::Ctx<'_>,
     record: &crate::space::SpaceRecord,
 ) -> Result<bool> {
