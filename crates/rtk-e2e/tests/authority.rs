@@ -160,7 +160,7 @@ async fn tickets_enroll_a_human_and_an_agent_once_and_publish_both_in_kt() {
     let report = |notice| AuthorityRequest::Contradiction(Box::new(notice));
     assert!(matches!(
         daemon.call(report(notice.clone())).await,
-        Ok(AuthorityResponse::Done)
+        Ok((AuthorityResponse::Done, None))
     ));
     notice.statement.space = rtk_types::SpaceId::from_bytes([43; 16]);
     assert!(daemon.call(report(notice)).await.is_err());
