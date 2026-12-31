@@ -10,6 +10,10 @@ A linked device signs its offer. The stored evidence carries the org, both nonce
 
 Both device keys sign the same rotation body, including the principal from the surrounding record. Neither removal nor rotation releases a key. These development formats replace histories without the required proofs. They have no migration.
 
+When an independent recovery role is used, its public two-way binding and detached authorization accompany the certificate or removal, and the code change. The signer names the exact action, a temporary key that signs the individual records and the new public code key. For an objection the signer names the digest and no new code. A journal reader checks the grant and action at sequencing. A later expiry leaves earlier uses in force.
+
+A device replacing a lost code can countersign a rotation signed by the new code with the controller set’s change threshold. The chain carries the threshold-signed changes from enrollment. A journal reader also checks which set was in force and whether a contest was open.
+
 ## What the journal accepts
 
 | Statement | Who signs it | What it does |
@@ -17,7 +21,7 @@ Both device keys sign the same rotation body, including the principal from the s
 | The recovery's announcement, which names the controller keys that take over (`RecoveryAnnouncement`, `ControllerRecovery`) | the new device and the recovery signer that admitted that same device | Opens the 72-hour window, counted from the journal's time. The old set stays in force until it ends. Then the named keys replace the whole set, whatever was changed in the meantime. It carries the change to the next code as well (`SpentCode`), so the used one is void for everybody who knows of the new device. |
 | Where the new device stands, and that it holds each of those keys (`DeviceStanding`) | the new device and each key | Part of the same record. Without it the new device decides nothing. |
 | An objection (`DeviceControllerVeto`, `RecoveryControllerVeto`) | a device that was in the set immediately before the recovery was announced, also after a device of that recovery removed it; or the recovery signer after the code was used | The named keys never take over. The new device and whatever it linked get no high-risk right, and from here on they remove, link and replace nothing. They go on reading and writing. No other recovery takes the controllers over until this is settled. |
-| A settlement (`RecoverySettlement`) | a device that no recovery brought, together with the recovery code in force | Removes any other device, also one that objected or that decides, puts the next code in force, and settles every objection made before. |
+| A settlement (`RecoverySettlement`) | a device that no recovery brought, together with the recovery code in force or a live independent recovery signer | Removes any other device, also one that objected or that decides, puts the next code in force, and settles every objection made before. |
 | The removal of a recovered device that was objected to | a device that holds the controllers in force | Settles that objection. The code this recovery brought signs for nobody any more. |
 | The authority's re-establishment of the set | the identity authority, for somebody else than itself | Settles it. |
 | The removal of the new device before the window ends | another device of the principal | The controllers stay as they are. |
@@ -28,7 +32,7 @@ Only the first valid announcement of a device counts, by its place in the journa
 
 - **With the code alone:** everything, if nobody objects for 72 hours. §4.6 concedes that for a bearer secret. Until then they read and write as this person and can remove the other devices, except one that decides. A removed device can still object: the broker takes that from it without a session, and nothing else. After an objection they can remove nobody, and starting again brings them no controllers.
 - **With the lost phone, unlocked:** they decide until the window ends and can object. The person's daemon and code together remove the phone, so an objection only delays them.
-- **On the daemon's machine (an agent):** it can object or not pass texts on, so it can delay a recovery. It cannot complete or settle one, because that takes the code. The code that the daemon made for itself is destroyed when the person's own device is linked.
+- **On the daemon's machine (an agent):** it can object or not pass texts on, so it can delay a recovery. It cannot complete or settle one, because that takes the code or a live independent signer. The code that the daemon made for itself is destroyed when the person's own device is linked.
 - **With the code and the daemon's machine:** everything, at once in part and after 72 hours whole.
 - **At the broker:** readers take its time as it is. A broker that helps whoever has the code can date the announcement back to the last entry of the journal, or keep it from the other devices (`docs/FOLLOWUPS.md`).
 
