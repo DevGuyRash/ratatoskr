@@ -1100,24 +1100,12 @@ where
     .await;
     world.clock.advance(DurationMs::from_millis(1));
     let delete = rtk_broker::blob::BlobDelete { space, blob };
-    let expire = rtk_broker::blob::BlobExpire {
-        space,
-        blob,
-        until: world.clock.now(),
-    };
     assert_eq!(
         a.request::<_, rtk_broker::wire::Accepted>(&delete, WAIT)
             .await
             .unwrap_err()
             .outcome(),
         Outcome::BurnConflictsRetentionFloor
-    );
-    assert_eq!(
-        a.request::<_, rtk_broker::wire::Accepted>(&expire, WAIT)
-            .await
-            .unwrap_err()
-            .outcome(),
-        Outcome::PolicyDenied
     );
     let ordinary = bob
         .endpoint

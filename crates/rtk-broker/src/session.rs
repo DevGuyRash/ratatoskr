@@ -121,7 +121,6 @@ pub(crate) fn is_core(cap: &str, op: &str) -> bool {
                 | wire::ops::BLOB_GET
                 | wire::ops::BLOB_CHUNK
                 | wire::ops::BLOB_DELETE
-                | wire::ops::BLOB_EXPIRE
                 | wire::ops::BUDGET_SETTLE
                 | wire::ops::BUDGET_SETTLED
         ),
@@ -3987,23 +3986,6 @@ where
                 .await?;
             Ok(vec![Frame::wrap(0, &chunk)?])
         }
-        (caps::SIGNATURE_BINDING, wire::ops::BLOB_EXPIRE) => {
-            let expire: crate::blob::BlobExpire = frame.open()?;
-            let (_guard, _) = file_access(shared, &caller, expire.space).await?;
-            let mut tx =
-                crate::blob::file_tx(&shared.journals, shared.broker_id(), expire.space).await?;
-            shared
-                .blobs
-                .expire(&mut tx, caller.device, &expire, shared.now())
-                .await?;
-            Ok(vec![Frame::wrap(
-                0,
-                &wire::Accepted {
-                    seq: None,
-                    data: None,
-                },
-            )?])
-        }
         (caps::SIGNATURE_BINDING, wire::ops::BLOB_DELETE) => {
             let delete: crate::blob::BlobDelete = frame.open()?;
             let upload = shared.blobs.upload(delete.space, &delete.blob).await?;
@@ -5537,9 +5519,6 @@ pub fn spaces_of(frame: &Frame) -> Option<Vec<SpaceId>> {
         }
         (caps::SIGNATURE_BINDING, wire::ops::BLOB_DELETE) => {
             frame.open::<crate::blob::BlobDelete>().ok()?.space
-        }
-        (caps::SIGNATURE_BINDING, wire::ops::BLOB_EXPIRE) => {
-            frame.open::<crate::blob::BlobExpire>().ok()?.space
         }
         (caps::EVIDENCE_JOURNAL, core_ops::ATTEMPT_APPEND) => {
             frame.open::<AttemptAppend>().ok()?.space

@@ -2387,51 +2387,36 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
     let entries = evidence.read_from(scope, 1, 128).await.unwrap();
     assert_eq!(entries.len(), 2);
     a.client.synchronize_evidence(space).await.unwrap();
-    // Two authorized ends survive the restart. Neither is evidence of data loss.
-    for expire in [true, false] {
-        let attachment = owner
-            .prepare_attachment(
+    // An authorized end survives the restart, and is no evidence of data loss.
+    let attachment = owner
+        .prepare_attachment(
+            space,
+            std::io::Cursor::new(vec![1; 16]),
+            "temporary.bin".into(),
+            "application/octet-stream".into(),
+            4096,
+            &a.client,
+        )
+        .await
+        .unwrap();
+    let blob = attachment.info().ciphertext_hash;
+    let _: rtk_broker::wire::Accepted = a
+        .client
+        .request(&rtk_broker::blob::BlobDelete { space, blob }, sdk::WAIT)
+        .await
+        .unwrap();
+    let gone: rtk_sdk::Result<rtk_broker::blob::BlobChunk> = a
+        .client
+        .request(
+            &rtk_broker::blob::BlobGet {
                 space,
-                std::io::Cursor::new(vec![u8::from(expire); 16]),
-                "temporary.bin".into(),
-                "application/octet-stream".into(),
-                4096,
-                &a.client,
-            )
-            .await
-            .unwrap();
-        let blob = attachment.info().ciphertext_hash;
-        let _: rtk_broker::wire::Accepted = if expire {
-            a.client
-                .request(
-                    &rtk_broker::blob::BlobExpire {
-                        space,
-                        blob,
-                        until: pki.now(),
-                    },
-                    sdk::WAIT,
-                )
-                .await
-                .unwrap()
-        } else {
-            a.client
-                .request(&rtk_broker::blob::BlobDelete { space, blob }, sdk::WAIT)
-                .await
-                .unwrap()
-        };
-        let gone: rtk_sdk::Result<rtk_broker::blob::BlobChunk> = a
-            .client
-            .request(
-                &rtk_broker::blob::BlobGet {
-                    space,
-                    blob,
-                    index: 0,
-                },
-                sdk::WAIT,
-            )
-            .await;
-        assert_eq!(gone.unwrap_err().outcome(), Outcome::NotFound);
-    }
+                blob,
+                index: 0,
+            },
+            sdk::WAIT,
+        )
+        .await;
+    assert_eq!(gone.unwrap_err().outcome(), Outcome::NotFound);
     let file = owner
         .prepare_attachment(
             space,
@@ -2482,18 +2467,6 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
         .await
         .unwrap();
     let retired = retiring.info().ciphertext_hash;
-    let _: rtk_broker::wire::Accepted = a
-        .client
-        .request(
-            &rtk_broker::blob::BlobExpire {
-                space,
-                blob: retired,
-                until: deadline,
-            },
-            sdk::WAIT,
-        )
-        .await
-        .unwrap();
     let id = owner.send(compose).await.unwrap();
     let one = a.client.wait_accepted(id, sdk::WAIT).await.unwrap();
     let attached = owner.sent_ref(id).await.unwrap();

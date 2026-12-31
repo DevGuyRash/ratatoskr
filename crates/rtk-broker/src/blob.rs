@@ -95,17 +95,6 @@ pub struct BlobDelete {
     pub blob: BlobName,
 }
 
-/// End an unsent draft of this device at `until`, whatever becomes of the device.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BlobExpire {
-    /// The space.
-    pub space: SpaceId,
-    /// The blob.
-    pub blob: BlobName,
-    /// When nobody needs it any more.
-    pub until: Timestamp,
-}
-
 macro_rules! frame_body {
     ($ty:ty, $op:expr) => {
         impl FrameBody for $ty {
@@ -120,7 +109,6 @@ frame_body!(BlobSeal, ops::BLOB_SEAL);
 frame_body!(BlobGet, ops::BLOB_GET);
 frame_body!(BlobChunk, ops::BLOB_CHUNK);
 frame_body!(BlobDelete, ops::BLOB_DELETE);
-frame_body!(BlobExpire, ops::BLOB_EXPIRE);
 
 /// Chunk files under a directory.
 pub(crate) struct BlobStore {
@@ -290,8 +278,8 @@ pub(crate) fn floors_key() -> rtk_proto::DedupKey {
     state_key("timed-blob-floors", b"")
 }
 
-/// When the uploader ends it, and whether it is a card package, whose end was fixed at its first byte.
-/// A deletion that has begun wrote zero, which ends either kind for good.
+/// When it ends ahead of the time every draft has, and whether it is a card package, whose end was
+/// fixed at its first byte. A deletion that has begun wrote zero, which ends either kind for good.
 async fn deadline(dir: &Path) -> BrokerResult<(Option<Timestamp>, bool)> {
     let until = read_optional(&dir.join(UNTIL))
         .await?
@@ -843,38 +831,6 @@ impl BlobStore {
             chunks,
             chunk,
         })
-    }
-
-    /// Note when the blob of `device` ends.
-    pub(crate) async fn expire(
-        &self,
-        tx: &mut impl ApplyTxn,
-        device: DeviceId,
-        expire: &BlobExpire,
-        now: Timestamp,
-    ) -> BrokerResult<()> {
-        // Concurrent retries may shorten a deadline, never extend one already acknowledged.
-        if self.owner(expire.space, &expire.blob).await? != Some(device) {
-            return Err(BrokerError::not_found());
-        }
-        let blob = self.path(expire.space, &expire.blob);
-        let (previous, introduction) = deadline(&blob).await?;
-        if tx
-            .get_sequenced(StateTable::Registers, binding_key(&expire.blob))
-            .await?
-            .is_some()
-            || !listed(tx, &expire.blob).await?
-            || introduction
-        {
-            return Err(BrokerError::refused(Outcome::PolicyDenied));
-        }
-        if previous.is_some_and(|until| until <= expire.until) {
-            return Ok(());
-        }
-        if !upload_open(&blob, now).await? {
-            return Err(BrokerError::refused(Outcome::TargetBurned));
-        }
-        write_atomic(&blob.join(UNTIL), &expire.until.as_millis().to_be_bytes()).await
     }
 
     /// Delete the blobs that have ended, in every space this broker serves. A
