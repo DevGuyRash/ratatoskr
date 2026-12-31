@@ -284,7 +284,7 @@ pub(crate) fn apply(
                 Some((ResultStatus::Failed(outcome), _)) => Some(outcome),
                 None => return Err(Outcome::DependencyMissing.into()),
             };
-            let outcome = outcome.map(|outcome| crate::request::became(ctx, &held, outcome));
+            let outcome = outcome.map(|outcome| crate::request::became(&held, outcome));
             if actual != outcome {
                 return Err(Outcome::HeaderMismatch.into());
             }

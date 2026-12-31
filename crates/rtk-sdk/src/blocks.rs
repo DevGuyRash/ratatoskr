@@ -33,7 +33,7 @@ use crate::{Endpoint, Result};
 
 /// The control that carries this principal's blocks between its own devices.
 pub(crate) const CONTROL: &str = "rtk-sdk.blocks/1";
-pub(crate) const CHANGES: &str = "rtk-sdk.private-consent";
+pub(crate) const CHANGES_CONTROL: &str = "rtk-sdk.private-consent";
 const EDITS: &str = "consent-narrowings";
 const APPLIED: &str = "consent-narrowings-applied";
 
@@ -456,7 +456,7 @@ pub(crate) fn pass_on(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
     changes.extend(crate::quiet_hours::shared(ctx)?.map(Change::Hours));
     for change in changes {
         let payload = Payload::Control(ControlPayload::Domain {
-            name: CHANGES.into(),
+            name: CHANGES_CONTROL.into(),
             body: rtk_codec::to_vec(&change)?,
         });
         let queued =
@@ -504,7 +504,7 @@ pub(crate) fn receive(
         return Err(rtk_types::Outcome::PolicyDenied.into());
     }
     let mut news = false;
-    if name == CHANGES {
+    if name == CHANGES_CONTROL {
         let change: Change = rtk_codec::from_slice(bytes)?;
         news = match &change {
             Change::Hours(hours) => crate::quiet_hours::hear(ctx, *hours)?,

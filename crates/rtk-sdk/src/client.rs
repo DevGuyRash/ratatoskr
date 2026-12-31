@@ -3700,7 +3700,7 @@ pub(crate) fn denial(
         None => None,
     };
     Ok(Some(match asked.filter(|held| held.message() == message) {
-        Some(held) => crate::request::became(ctx, &held, outcome),
+        Some(held) => crate::request::became(&held, outcome),
         None => outcome,
     }))
 }

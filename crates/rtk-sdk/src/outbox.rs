@@ -1004,7 +1004,7 @@ pub(crate) fn carries_content(payload: &Payload) -> Result<bool> {
                     crate::safety::CONTROL,
                     crate::secret_word::CONTROL,
                     crate::blocks::CONTROL,
-                    crate::blocks::CHANGES,
+                    crate::blocks::CHANGES_CONTROL,
                     crate::openings::CONTROL,
                     crate::admission_key::RECEIVER_CONTROL,
                     crate::admission_key::KEY_CONTROL,
@@ -1663,7 +1663,7 @@ fn takes_back(ctx: &Ctx<'_>, entry: &OutboxEntry, payload: &Payload) -> Result<b
             if name == crate::bridge_approval::DETACHED_CONTROL
                 || name == crate::secret_word::CONTROL
                 || name == crate::blocks::CONTROL
-                || name == crate::blocks::CHANGES
+                || name == crate::blocks::CHANGES_CONTROL
                 || name == crate::openings::CONTROL =>
         {
             Ok(true)

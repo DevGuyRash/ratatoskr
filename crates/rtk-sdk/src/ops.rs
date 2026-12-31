@@ -1288,7 +1288,7 @@ pub(crate) fn apply_sequenced(
                 }
             }
             // Also from a stale bundle: the later decision holds, whichever arrives first.
-            crate::blocks::CONTROL | crate::blocks::CHANGES if !own => {
+            crate::blocks::CONTROL | crate::blocks::CHANGES_CONTROL if !own => {
                 let heard = crate::blocks::receive(ctx, record, sender, name, bytes);
                 if let Err(outcome) = receive::verdict(heard)? {
                     tracing::info!(target: "rtk_sdk", %outcome, "ignored a word on blocks");
@@ -4192,7 +4192,7 @@ pub(crate) fn snapshot(
                 .or(outcome);
         }
     }
-    let outcome = outcome.map(|outcome| crate::request::became(ctx, &record, outcome));
+    let outcome = outcome.map(|outcome| crate::request::became(&record, outcome));
     Ok(RequestSnapshot {
         space: record.space,
         message: Some(record.message()),
