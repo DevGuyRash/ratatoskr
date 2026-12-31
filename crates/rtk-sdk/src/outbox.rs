@@ -1347,6 +1347,9 @@ pub(crate) fn queue_checked(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<O
     if record.policy.is_guest(ctx.principal()?) {
         crate::join_link::guest_says(&compose.payload)?;
     }
+    if compose.payload.kind() != rtk_types::Kind::Control {
+        crate::gateway_inventory::before_sending(ctx, compose.space)?;
+    }
     let (mut burn_class, lineage) = inherited_burn(ctx, &record, &mut compose)?;
     let made_of = crate::lineage::direct(ctx.tx, &compose)?;
     let mut envelope = if crate::state_control::lasts(&compose.payload) {

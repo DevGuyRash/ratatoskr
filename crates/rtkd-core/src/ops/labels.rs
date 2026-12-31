@@ -225,8 +225,17 @@ pub(super) async fn dispatch(
             committed(operation, endpoint, space, seq).await
         }
         Request::EgressRefresh(input) => {
+            let models = input.models.map(|models| {
+                models
+                    .into_iter()
+                    .map(|model| match model.trim() {
+                        "local" => rtk_sdk::StatedModel::Local,
+                        name => rtk_sdk::StatedModel::Provider(name.to_owned()),
+                    })
+                    .collect()
+            });
             let outbox = endpoint
-                .refresh_egress_declaration(input.space)
+                .declare_egress(input.space, models)
                 .await
                 .map_err(domain)?;
             let seq = runtime

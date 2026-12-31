@@ -620,17 +620,7 @@ impl Endpoint {
     }
     /// Repeat the current member declaration at a new issue time and policy generation.
     pub async fn refresh_egress_declaration(&self, space: SpaceId) -> Result<OutboxId> {
-        self.change_disclosing(move |ctx| {
-            crate::facts::require_fresh_in(ctx, space)?;
-            let mut draft =
-                crate::gateway_inventory::draft(ctx, space)?.ok_or(Outcome::PolicyInputStale)?;
-            draft.declaration.issued_at = ctx.now;
-            draft.declaration.policy_generation =
-                crate::space::load(ctx.tx, space)?.policy.generation;
-            // A changed declaration needs a new org signature to regain locally-enforced status.
-            draft.queue(ctx)
-        })
-        .await
+        self.declare_egress(space, None).await
     }
     pub async fn authorize_egress_destination(
         &self,

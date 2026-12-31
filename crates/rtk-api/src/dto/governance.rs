@@ -506,7 +506,7 @@ pub struct JoinView {
 
 impl JoinView {
     pub fn next_step(state: &RequestStateView) -> Option<String> {
-        (*state == RequestStateView::Submitted).then(|| "Keep the daemon running. Save space and request for request_get (rtk request get --args). Check status.waiting, status.outcome and status.accepted. Use join_get for pending comparison details.".into())
+        (*state == RequestStateView::Submitted).then(|| "Keep the daemon running. Save space and request for request_get (rtk request get --args). Check status.waiting, status.outcome and status.accepted. Use join_get for pending comparison details. Once you are in, tell the members where what this device reads goes: rtk egress declare --space SPACE --model PROVIDER. Until then the space's label says that a member's declaration is missing.".into())
     }
 }
 

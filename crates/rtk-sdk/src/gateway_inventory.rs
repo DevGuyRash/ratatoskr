@@ -4,7 +4,7 @@ use crate::{Compose, Endpoint, OutboxId, Result, SdkError};
 use rtk_crypto::{KeyClass, StatementClass};
 use rtk_labels::inventory::{Destination, DestinationId, EgressDeclaration, SequencedDeclaration};
 use rtk_proto::{Signed, Statement};
-use rtk_types::{HasOutcome, OperatingParty, Outcome, PrincipalId, Seq, SpaceId};
+use rtk_types::{Generation, HasOutcome, OperatingParty, Outcome, PrincipalId, Seq, SpaceId};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 pub(crate) const CONTROL: &str = "rtk-sdk.gateway-inventory";
@@ -242,6 +242,219 @@ impl Draft {
     }
 }
 
+/// When this endpoint first saw that its declaration names an older policy generation.
+const OUTDATED: &str = "egress-declaration-outdated";
+/// How long the devices of a space take to declare again after its policy changed.
+const AFTER_POLICY: rtk_types::DurationMs = rtk_types::DurationMs::from_mins(10);
+
+/// What of the declaration only somebody can state, and nothing here can compute: which model reads
+/// what this device reads (§7.5).
+pub enum StatedModel {
+    /// It runs on this machine.
+    Local,
+    Provider(String),
+}
+
+impl StatedModel {
+    fn destination(&self) -> Result<Destination> {
+        use rtk_labels::inventory::{DestinationKind, Placement};
+        let (name, placement) = match self {
+            Self::Local => ("local model".to_owned(), Placement::EndpointLocal),
+            Self::Provider(name) => {
+                let operator = name
+                    .parse::<OperatingParty>()
+                    .map_err(|_| SdkError::from(Outcome::Malformed))?;
+                (
+                    name.clone(),
+                    Placement::Service {
+                        operator: Some(operator),
+                        infrastructure: None,
+                    },
+                )
+            }
+        };
+        let mut model = Destination {
+            id: DestinationId([0; 16]),
+            name,
+            kind: DestinationKind::ModelProvider {
+                fallback: false,
+                speech_or_realtime: false,
+            },
+            placement,
+        };
+        model.id = model
+            .expected_id()
+            .map_err(|error| SdkError::from(error.outcome()))?;
+        Ok(model)
+    }
+}
+
+/// What this device has not told `space` yet (§7.5).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Undeclared {
+    /// It never declared anything here. Otherwise the declaration is out of date and this device
+    /// renews it by itself.
+    pub never: bool,
+    /// What the declaration would name without anybody stating it.
+    pub known: Vec<String>,
+}
+
+fn is_model(destination: &Destination) -> bool {
+    matches!(
+        destination.kind,
+        rtk_labels::inventory::DestinationKind::ModelProvider { .. }
+    )
+}
+
+/// What runs here now decides about everything this program starts and ends itself. The delegates,
+/// the moderator and the diagnostics are read when the declaration is queued. What somebody stated
+/// stays as it is.
+fn recompute(ctx: &Ctx<'_>, draft: &mut Draft) -> Result<()> {
+    let space = draft.declaration.space;
+    let mut gone = crate::registrations::ended(ctx, space)?;
+    let me = ctx.principal()?;
+    let standing: BTreeSet<_> = crate::bridge_approval::standing(ctx, space)?
+        .into_iter()
+        .map(|row| row.attachment.registration)
+        .collect();
+    let bridges: Vec<_> = crate::bridge_approval::held(ctx.tx, space)?
+        .into_values()
+        .filter(|row| row.attachment.bridge == me)
+        .collect();
+    for destination in &draft.declaration.destinations {
+        if let rtk_labels::inventory::DestinationKind::Bridge { platform, .. } = &destination.kind {
+            let mut attached = bridges
+                .iter()
+                .filter(|row| row.attachment.platform == *platform)
+                .peekable();
+            if attached.peek().is_some()
+                && !attached.any(|row| standing.contains(&row.attachment.registration))
+            {
+                gone.insert(destination.id);
+            }
+        }
+    }
+    let gone: Vec<_> = gone.into_iter().collect();
+    draft.replace(&gone, [], None);
+    Ok(())
+}
+
+/// A part of `window` that differs between the devices of a space and between renewals, so that they
+/// don't all write in the same minute.
+fn spread(
+    ctx: &Ctx<'_>,
+    d: &EgressDeclaration,
+    window: rtk_types::DurationMs,
+) -> Result<rtk_types::DurationMs> {
+    let digest = rtk_crypto::sha256(&rtk_codec::to_vec(&(
+        d.space,
+        ctx.inner.device,
+        d.issued_at,
+        d.policy_generation,
+    ))?);
+    let mut first = [0; 8];
+    first.copy_from_slice(&digest[..8]);
+    Ok(rtk_types::DurationMs::from_millis(
+        u64::from_be_bytes(first) % window.as_millis().max(1),
+    ))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Need {
+    /// The space has a current one, or one is on its way.
+    None,
+    /// It is current still, and its turn has come.
+    Turn,
+    /// Nothing this device sends should go before it.
+    Now,
+}
+
+/// Whether this device's declaration in `space` has to be renewed. A device that declared nothing
+/// has nothing to renew: an empty list would be a claim nobody made. One its organization signed is
+/// the organization's to renew.
+fn need(ctx: &Ctx<'_>, space: SpaceId) -> Result<Need> {
+    let key = [space.as_bytes().as_slice(), ctx.inner.device.as_bytes()].concat();
+    let Some((_, held)) = ctx
+        .tx
+        .get::<(Seq, Signed<EgressDeclaration>)>("egress-sequenced", &key)?
+    else {
+        return Ok(Need::None);
+    };
+    let d = &held.statement;
+    let age = ctx.now.saturating_since(d.issued_at);
+    let need = if age > d.refresh_interval
+        || d.policy_generation != crate::space::load(ctx.tx, space)?.policy.generation
+    {
+        Need::Now
+    } else {
+        let part = |of| rtk_types::DurationMs::from_millis(d.refresh_interval.as_millis() / of);
+        if age < part(2).saturating_add(spread(ctx, d, part(4))?) {
+            return Ok(Need::None);
+        }
+        Need::Turn
+    };
+    let attested = records(ctx, space)?.iter().any(|record| {
+        record.statement.declaration.statement.device == ctx.inner.device
+            && record.statement.org_attestation.is_some()
+    });
+    // A queued one gets its date and generation when it is sealed ([`prepare`]).
+    let queued = draft(ctx, space)?.is_some_and(|draft| draft.pending.is_some());
+    Ok(if attested || queued { Need::None } else { need })
+}
+
+fn renew(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<OutboxId> {
+    crate::facts::require_fresh_in(ctx, space)?;
+    let mut draft = Draft::for_edit(ctx, space)?;
+    recompute(ctx, &mut draft)?;
+    ctx.tx.delete(OUTDATED, space.as_bytes())?;
+    let id = draft.queue(ctx)?;
+    tracing::info!(target: "rtk_sdk", %space, "declared again where the content of this space goes from here");
+    Ok(id)
+}
+
+/// Whoever was away, or whose space has a new policy, declares again before it says anything there.
+/// What it says does not wait for a declaration that cannot be made now: the upkeep repeats it.
+pub(crate) fn before_sending(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
+    if ctx.preview.is_some() || need(ctx, space)? != Need::Now {
+        return Ok(());
+    }
+    ctx.tx.raw().execute_batch("SAVEPOINT declare_again")?;
+    let renewed = crate::receive::verdict(renew(ctx, space))?;
+    if let Err(outcome) = &renewed {
+        ctx.tx.raw().execute_batch("ROLLBACK TO declare_again")?;
+        tracing::info!(target: "rtk_sdk", %space, %outcome, "this device's declaration stays out of date for now");
+    }
+    ctx.tx.raw().execute_batch("RELEASE declare_again")?;
+    Ok(())
+}
+
+/// What the space is missing of this device, for whoever looks at it.
+fn undeclared(ctx: &Ctx<'_>, space: SpaceId) -> Result<Option<Undeclared>> {
+    let held = draft(ctx, space)?;
+    if held.as_ref().is_some_and(|held| held.pending.is_some()) {
+        return Ok(None);
+    }
+    if held.is_some() && need(ctx, space)? != Need::Now {
+        return Ok(None);
+    }
+    let never = held.is_none();
+    let mut draft = Draft::for_edit(ctx, space)?;
+    recompute(ctx, &mut draft)?;
+    let record = crate::space::load(ctx.tx, space)?;
+    let route = record.policy.moderator_route(ctx.now)?;
+    draft.replace(&[], route, None);
+    crate::local_delegate::reconcile(ctx, &mut draft.declaration, false)?;
+    let declaration = crate::egress::with_diagnostics(draft.declaration, false)?;
+    Ok(Some(Undeclared {
+        never,
+        known: declaration
+            .destinations
+            .iter()
+            .map(Destination::display_name)
+            .collect(),
+    }))
+}
+
 /// Queue a declaration its caller wrote whole. What it says of this disk then stands whatever
 /// recipient goes.
 pub(crate) fn queue_whole(
@@ -431,6 +644,101 @@ pub(crate) fn edit_destination(
 }
 
 impl Endpoint {
+    /// Declare anew from what runs here now (§7.5). With `models`, what somebody states of the
+    /// models that read here replaces what was stated before; an empty list says that none does.
+    /// Without it, and with nothing declared before, there is nothing to renew.
+    pub async fn declare_egress(
+        &self,
+        space: SpaceId,
+        models: Option<Vec<StatedModel>>,
+    ) -> Result<OutboxId> {
+        let models = models
+            .map(|models| {
+                models
+                    .iter()
+                    .map(StatedModel::destination)
+                    .collect::<Result<Vec<_>>>()
+            })
+            .transpose()?;
+        self.change_disclosing(move |ctx| {
+            crate::facts::require_fresh_in(ctx, space)?;
+            if models.is_none() && draft(ctx, space)?.is_none() {
+                return Err(Outcome::PolicyInputStale.into());
+            }
+            let mut draft = Draft::for_edit(ctx, space)?;
+            recompute(ctx, &mut draft)?;
+            if let Some(models) = models {
+                let before: Vec<_> = draft
+                    .declaration
+                    .destinations
+                    .iter()
+                    .filter(|destination| is_model(destination))
+                    .map(|destination| destination.id)
+                    .collect();
+                draft.replace(&before, models, None);
+            }
+            draft.queue(ctx)
+        })
+        .await
+    }
+
+    /// What the members of `space` are not told of this device: where what it reads goes. `None`
+    /// once its declaration is current or on its way.
+    pub async fn undeclared_egress(&self, space: SpaceId) -> Result<Option<Undeclared>> {
+        self.inspect(move |ctx| undeclared(ctx, space)).await
+    }
+
+    /// Renew this device's declarations whose turn has come (§7.5): one that gets old at a time of
+    /// its own, one of an older policy generation within [`AFTER_POLICY`]. One space's fault never
+    /// stops the others.
+    pub async fn maintain_declarations(&self) -> Result<()> {
+        for space in self.spaces().await? {
+            let renewed = self
+                .change_disclosing(move |ctx| {
+                    if crate::space::load(ctx.tx, space)?.state != crate::SpaceState::Active {
+                        return Ok(());
+                    }
+                    match need(ctx, space)? {
+                        Need::None => return Ok(()),
+                        Need::Turn => {}
+                        Need::Now => {
+                            let generation = crate::space::load(ctx.tx, space)?.policy.generation;
+                            let noticed = ctx
+                                .tx
+                                .get::<(Generation, rtk_types::Timestamp)>(
+                                    OUTDATED,
+                                    space.as_bytes(),
+                                )?
+                                .filter(|(of, at)| *of == generation && *at <= ctx.now);
+                            let Some((_, at)) = noticed else {
+                                return ctx.tx.put(
+                                    OUTDATED,
+                                    space.as_bytes(),
+                                    &(generation, ctx.now),
+                                );
+                            };
+                            let held = draft(ctx, space)?.ok_or(Outcome::PolicyInputStale)?;
+                            let wait = spread(ctx, &held.declaration, AFTER_POLICY)?;
+                            if ctx.now.saturating_since(at) < wait {
+                                return Ok(());
+                            }
+                        }
+                    }
+                    renew(ctx, space).map(drop)
+                })
+                .await;
+            if let Err(error) = renewed {
+                tracing::warn!(
+                    target: "rtk_sdk",
+                    %space,
+                    outcome = %rtk_types::HasOutcome::outcome(&error),
+                    "this device's declaration was not renewed"
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// Keep notify destinations visible to peers without replacing other egress declarations.
     pub async fn publish_notify_destination(
         &self,

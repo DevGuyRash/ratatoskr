@@ -22,6 +22,18 @@ pub struct EgressPublishRequest {
     pub org_attestation:
         Option<Rce<rtk_proto::Signed<rtk_labels::inventory::OrgEgressAttestation>>>,
 }
+/// Declare anew where the content of a space goes from this device. What runs here is read here.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct EgressRefreshRequest {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    /// Who runs the models that read here, in the caller's own word: a provider's name, or `local`
+    /// for a model on this machine. An empty list says that no model reads here. Omit to keep what
+    /// was said before. The first declaration needs it, because this program cannot know it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub models: Option<Vec<String>>,
+}
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct SpaceInventoryResult {
     pub operator_statements: Vec<String>,
