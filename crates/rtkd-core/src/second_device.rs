@@ -277,6 +277,14 @@ pub(crate) fn id(key: &SigningKey) -> Result<ControllerKeyId> {
 pub(crate) async fn invite(runtime: &EndpointRuntime) -> Result<String> {
     let endpoint = runtime.endpoint();
     if endpoint.had_separate_device().await.map_err(domain)? {
+        if endpoint.touch_separation().await.map_err(domain)?
+            != rtk_types::ControllerSeparation::Cc3
+        {
+            return Err(Error::Explained {
+                outcome: Outcome::SeparationRequired,
+                reason: "your security key decides for this principal, or a device of yours does. Link a further computer with `rtk computer add`, and confirm it with `rtk confirm PROPOSAL --security-key` in your own account, or on that device (PRD §20.1)".to_owned(),
+            });
+        }
         // On an installed service root decides beside that device; elsewhere nobody does.
         let theirs = if runtime.is_installed() {
             "Remove it as root with `sudo /opt/ratatoskr/rtkd device revoke --service NAME --device ID`"
