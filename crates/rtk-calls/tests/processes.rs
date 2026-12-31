@@ -1113,7 +1113,7 @@ async fn late_join_and_rotation_restore_moving_video_and_mute_erases_playback() 
     let mut a = connect_media(&mut fixture, &mut forwarder, address, 0, 911).await;
     let picture = |light: bool| {
         let mut data = vec![128; 345_600];
-        for row in data[..640 * 360].chunks_exact_mut(640) {
+        for row in data[..640 * 360].as_chunks_mut::<640>().0 {
             row[..320].fill(if light { 200 } else { 40 });
             row[320..].fill(if light { 40 } else { 200 });
         }

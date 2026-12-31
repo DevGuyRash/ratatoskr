@@ -422,7 +422,7 @@ async fn call_rights_and_the_speaking_policy_are_enforced_through_the_api() {
         announcement: call.announcement,
         pixels: {
             let mut data = vec![128; 345600];
-            for row in data[..640 * 360].chunks_exact_mut(640) {
+            for row in data[..640 * 360].as_chunks_mut::<640>().0 {
                 row[..320].fill(42);
                 row[320..].fill(207);
             }
