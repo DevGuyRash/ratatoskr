@@ -968,6 +968,9 @@ pub struct SpaceCreateArgs {
     /// What members call the space.
     #[arg(long)]
     pub name: Option<String>,
+    /// Require a capability of every member (repeatable), such as `call.sframe` for calls.
+    #[arg(long, requires = "name", conflicts_with = "args")]
+    pub require: Vec<rtk_types::CapabilityId>,
     /// Require proof of a capability from every member (repeatable). Unavailable without build evidence.
     #[arg(long, requires = "name", conflicts_with = "args")]
     pub require_proven: Vec<rtk_types::CapabilityId>,
@@ -1104,7 +1107,7 @@ pub struct LinkPostArgs {
 
 #[derive(Args, Debug)]
 pub struct RunArgs {
-    #[arg(long = "secret", value_name = "NAME=HANDLE[@DESTINATION]")]
+    #[arg(long = "secret", value_name = "NAME=HANDLE@DESTINATION")]
     pub secrets: Vec<String>,
     #[arg(long, default_value = "X0")]
     pub enforcement: String,
@@ -2582,7 +2585,7 @@ fn space_create_invocation(args: &SpaceCreateArgs) -> Result<Invocation, Surface
         template: template.id().parse().map_err(|_| SurfaceError::Malformed)?,
         confidentiality,
         discoverability,
-        required_capabilities: Vec::new(),
+        required_capabilities: args.require.clone(),
         required_proven: args.require_proven.clone(),
         keep_little: args.keep_little,
         default_burn: None,

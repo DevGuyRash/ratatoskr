@@ -61,29 +61,18 @@ async fn world(measured: bool) -> World {
             .await,
     );
     // Calls need a space that requires them of every device (§6.14, §23.4).
-    let space = completed(
-        daemon
-            .call::<ops::SpaceCreate>(&SpaceCreateRequest {
-                name: "calls".into(),
-                template: "template.team".parse().unwrap(),
-                confidentiality: rtk_types::Confidentiality::Sealed,
-                discoverability: rtk_types::Discoverability::Private,
-                required_capabilities: vec!["call.sframe".parse().unwrap()],
-                required_proven: Vec::new(),
-                keep_little: false,
-                default_burn: None,
-                retention: None,
-                policy: None,
-                profile: CryptoProfile::Standard,
-                history_policy: HistoryPolicy::None,
-                archive_custodians: vec![],
-                witnesses: None,
-                kt_max_staleness: None,
-                verified_within: None,
-            })
-            .await,
-    )
-    .space;
+    let create = [
+        "space",
+        "create",
+        "--name",
+        "calls",
+        "--require",
+        "call.sframe",
+    ];
+    let (status, created) = daemon.cli(&create, None).await;
+    assert!(status.success(), "{created}");
+    let created: rtk_api::Response<SpaceView> = serde_json::from_value(created).unwrap();
+    let space = completed(created).space;
     let threads = completed(
         daemon
             .call::<ops::ThreadList>(&PageRequest {

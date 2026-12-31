@@ -4,6 +4,8 @@ Verified on 2026-10-06 against wasmi 2.0.0 (latest on crates.io) and wasmtime 49
 
 ## 1. Dependency lines
 
+This was the advice after the probe. The workspace has since followed it, adds the feature `deterministic` and uses Wasmtime 51. `Cargo.toml` and [DEPENDENCIES](../DEPENDENCIES.md) say what is in use.
+
 Root `[workspace.dependencies]` currently says `wasmi = "2"`, which pulls default features (`wat`, `memory64`, …). Per ARCHITECTURE §3.1 rule 9, replace it with:
 
 ```toml

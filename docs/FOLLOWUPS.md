@@ -118,6 +118,7 @@ The PRD left these open, or a choice had to be made before the owner could be as
 - **A join link lasts 24 hours by default** ([links](#links)), is for people with an identity on the same server, and needs the creator's second device unless `--no-approval` is given. A person who redeems one also accepts the space in their airlock, because an agent of theirs could have redeemed it. Use `--expires` for up to seven days (§25). *Change:* `rtk-sdk/src/join_link.rs`.
 - **`introduction.send` and `rtk dm` stay two operations** (PRD §6.11, §12.9). The first introduces somebody known to a member of a space you name. The second reaches somebody you share no space with. *Change:* `rtk-sdk/src/introduction.rs`, `contact.rs`.
 - **The 5 milliseconds of PRD §15.3 for a use of a secret cannot be reached as built.** Both readings of "the same request without a secret" are to be shown when it is measured. One request for a whole `rtk run` is the way there ([how](#not-proven-yet)). *To confirm:* which reading counts.
+- **The duplicate ban has exceptions** (PRD §22.8 "bans duplicates"; `deny.toml`). Each names one older version that an adopted library forces on us, with its cause, and a third version fails. *To confirm:* that such exceptions meet the ban.
 
 ## Not proven yet
 
@@ -617,6 +618,7 @@ The daemon creates, lists, revokes and explains handles (L0), snapshots and past
 - **A system install has no way out when too few signers or witnesses are left** (PRD §7.8, §17.5, §25 A2; `rtkd-core/src/service/install.rs`). A change that enough of both sign reaches it with an update. Otherwise PRD §25 A2 asks for a newly pinned installation, and removing this one deletes keys that not every installation has a backup of. *To decide:* whether root may pin another trust by hand and keep the rest. It would be a way around the signers. A user install and a gateway have one ([steps](RELEASING.md#too-few-signers-or-witnesses-are-left), not rehearsed).
 - **A change of trust was only tried with test keys** (PRD §7.8, §25 A2). The release signers, the log operator and the witnesses do not exist yet ([what the owner has to supply](RELEASING.md#before-the-first-signed-release)). On macOS and Windows it has not run at all.
 - **The comparison of two builds has never run for the shipped programs** (PRD §22.8; `cargo xtask reproduce`).
+- **1,607 of the 6,003 commits up to `xtask/dco-baseline` have no sign-off** (PRD §25 B1). The gate checks only what came after. *Missing:* each author's word that the DCO holds for their earlier commits, written down before the first release. The history stays as it is.
 - **Nobody has audited the external packages for this project** (PRD §22.8; `xtask/supply-chain`). `cargo vet` holds an exemption for every one of them and no audit, so it stops a new package from entering unseen and names no auditor. *Missing:* people who read a package and sign that with `cargo vet certify`, or the owner's decision which organizations' published audits count (`cargo vet import`). Start with the packages that handle keys or outside input.
 
 ## Compatibility

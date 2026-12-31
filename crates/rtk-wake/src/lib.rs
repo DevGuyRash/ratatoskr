@@ -18,7 +18,7 @@
 
 use rtk_types::{
     DurationMs, Generation, HasOutcome, HeaderDigest, MessageRef, Outcome, PrincipalId, Seq,
-    SpaceId, Timestamp, WakeLevel, WakeReason,
+    SpaceId, ThreadId, Timestamp, WakeLevel, WakeReason,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque, btree_map::Entry};

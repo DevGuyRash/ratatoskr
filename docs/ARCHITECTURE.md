@@ -19,9 +19,9 @@ No graphical frontend ships (P15). `rtk-ffi` provides the C ABI for frontends an
 
 ## 2. Crates, tiers, and dependency direction
 
-A crate may depend only on crates in **lower tiers**, or on crates **earlier in its own tier's list**. `xtask tiers` enforces this order in CI.
+A crate may depend only on crates in **lower tiers**, or on crates **earlier in its own tier's list**, which tiers 1 and 2 limit further below. `xtask tiers` enforces this order in CI.
 
-Tier-1 crates depend only on tier 0, with two exceptions: `rtk-secrets` uses `rtk-policy`'s capability-token wrapper, and `rtk-explain` composes every tier-1 evaluator. A tier-1 machine that needs another domain's decision (delivery needs a burn decision, a wake grant, or an operation's effect class) takes that decision **as an input** computed by its driver, instead of calling the other crate. This keeps the machines independently buildable and replayable. Likewise tier-2 crates do not depend on each other except `rtk-store-pg` → `rtk-store`; a crate that needs persistence it cannot get from tier 0 defines the narrow trait it needs, and the tier-3 assembler (`rtk-sdk`, `rtk-broker`, `rtk-authority`) implements it.
+Tier-1 crates depend only on tier 0, with two exceptions: `rtk-secrets` uses `rtk-policy`'s capability-token wrapper, and `rtk-explain` composes every tier-1 evaluator. A tier-1 machine that needs another domain's decision (delivery needs a burn decision, a wake grant, or an operation's effect class) takes that decision **as an input** computed by its driver, instead of calling the other crate. This keeps the machines independently buildable and replayable. Likewise tier-2 crates do not depend on each other except `rtk-store-pg` → `rtk-store` and `rtk-api` → `rtk-ipc`, whose socket the typed client connects to; `xtask tiers` knows these exceptions and refuses any other; a crate that needs persistence it cannot get from tier 0 defines the narrow trait it needs, and the tier-3 assembler (`rtk-sdk`, `rtk-broker`, `rtk-authority`) implements it.
 
 | Tier | Crates (in order) | Nature |
 |---|---|---|
@@ -113,7 +113,7 @@ For SDK authority inspection (§22.8), `Endpoint::authority` and `authority_view
 
 ### 3.3 The injection seam (`rtk-env`)
 - `trait Clock: Send + Sync { fn now(&self) -> Timestamp; }` with `SystemClock` and `ManualClock`. Drivers read time only through a `Clock`; they may use `tokio::time::sleep` for waiting, but every decision input comes from `clock.now()`.
-- **Failpoints:** `rtk_env::failpoint!("executor.after_journal")` at every persistence boundary named by the PRD (PB1–PB5, PB-B, journal append/apply, import progress). Inert unless configured (`RTK_FAILPOINTS=name=crash|error|sleep(ms)`), compiled in always so the real binaries can be crashed by e2e tests.
+- **Failpoints:** `rtk_env::failpoint!("journal.after_append")` at every persistence boundary named by the PRD (PB1–PB5, PB-B, journal append/apply, import progress). Inert unless configured (`RTK_FAILPOINTS=name=crash|error|sleep(ms)`, for example `executor.pb2=crash` between the journal entry and the external call), compiled in always so the real binaries can be crashed by e2e tests.
 - **Trace:** `trait TraceSink { fn record(&self, rec: TraceRecord); }`; `TraceRecord { machine, input_digest, input: Vec<u8> (RCE), decision: Vec<u8> (RCE), at: Timestamp }`. Except for sensitive file associations (§5.1), real drivers record machine inputs and decisions; `rtk-harness` replays inputs into the machines and checks the decisions match.
 
 ### 3.4 Effects: one runner

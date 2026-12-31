@@ -9,7 +9,7 @@ Both paths are under `/tmp/claude-1000/-home-rashino-repos-ratatoskr/3b99c5cb-af
 
 ## 1. Version, features, license
 
-- **Use `age = { version = "0.12", default-features = false, features = ["armor"] }`**, together with `bech32 = "0.11"` (see §3).
+- The advice after the probe, not what is in use: the workspace has `age` 0.11, and `Cargo.toml` and [DEPENDENCIES](../DEPENDENCIES.md) say why. **Use `age = { version = "0.12", default-features = false, features = ["armor"] }`**, together with `bech32 = "0.11"` (see §3).
   - With the current pin (`age = "0.11"`, which resolves to 0.11.5), adding `age` to `rtk-links` makes `cargo deny check advisories` fail on **RUSTSEC-2026-0173**. That advisory is `proc-macro-error2` being unmaintained, pulled in through `i18n-embed-fl 0.9` as a build-time proc-macro.
   - I checked this on a scratch copy of the repo: advisories pass today, fail once 0.11 is added, and pass again with 0.12.1. ARCHITECTURE §3.1 rule 9 requires `cargo deny check` to pass.
   - Every age API used below compiles and behaves the same on 0.11.5 and 0.12.1.

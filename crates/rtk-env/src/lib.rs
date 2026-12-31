@@ -9,7 +9,7 @@
 //! - [`Clock`] (`now() -> Timestamp`), with [`SystemClock`] for real drivers and
 //!   [`ManualClock`] (shareable, `advance`, `set`) for tests and the harness. Decision code
 //!   never reads a clock; drivers pass `clock.now()` in.
-//! - [`failpoint!`] at every persistence boundary: `rtk_env::failpoint!("executor.after_journal")?`
+//! - [`failpoint!`] at every persistence boundary: `rtk_env::failpoint!("journal.after_append")?`
 //!   returns `Result<(), FailpointError>`. Inert unless `RTK_FAILPOINTS` (or
 //!   [`failpoints::set`]) configures `crash`, `error`, or `sleep(ms)` for that name.
 //! - [`TraceSink`] and [`TraceRecord`] (`machine`, `input_digest`, `input`, `decision`,

@@ -264,7 +264,7 @@ impl OperatorFile {
             .is_some_and(|service| service.configured(kind, "rce").exists())
         {
             return Err(Error::denied(
-                "the administrator's copy in /etc/ratatoskr replaces this file at every start; change it with `rtkd service install`",
+                "the administrator's copy in /etc/ratatoskr replaces this file at every start; change it with `rtk install --system`, run as root",
             ));
         }
         Ok(())

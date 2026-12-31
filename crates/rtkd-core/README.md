@@ -420,7 +420,7 @@ Keep the value off the daemon's machine. You can enter it on the custodian's mac
 }
 ```
 
-Replace the space, principal and expiry with yours. The expiry is in milliseconds since the Unix epoch. The key is a 32-byte seed.
+Replace the space, principal and expiry with yours. The expiry is the time at which this secret stops working, in milliseconds since the Unix epoch. For 90 days from now, `echo $(( ($(date +%s) + 90 * 86400) * 1000 ))` prints it. The value above is 15 January 2027. The key is a 32-byte seed.
 
 #### Local entry at the remote custodian
 
@@ -544,6 +544,8 @@ rtk --json secret put --webhook-secret --metadata @webhook-secret.json
 }
 ```
 
+Replace `expiry` with the time at which this secret shall stop working, in Unix milliseconds. For 90 days from now, `echo $(( ($(date +%s) + 90 * 86400) * 1000 ))` prints it. The value above is 15 January 2027.
+
 The use names the sink's origin and exact path (`deliver_keyed_event` for an E2 sink). No adapter of a shipped custodian has an independent review on record, so the use is labeled reveal-equivalent, needs that acknowledgment and is confirmed on another device. The command prints `webhook_secret` once, for the sink, and the proposal to confirm. Then register with the handle as `signing_handle`. The custodian must run under its own service identity: a user install answers `unsupported-for-recipient` to a registration that names a shared secret in custody (PRD §7.11, §17.5), and can use `ed25519` or a ping instead. The custodian signs each whole event and sends it, so this endpoint never holds the secret. To rotate, give the sink the next secret beside the current one, call `webhook.rotate` with the new handle, then serve the new challenge: deliveries move to the new secret when the origin proves itself.
 
 The daemon and broker each take `allowed_origins`, `denied_origins` and `source_address` under `[webhooks]`. Use exact HTTPS origins. An empty allowlist permits any otherwise eligible origin. Denial wins. The source must be a local bind address on the sending machine. The endpoint's private destination grants remain separate and its custodian must also permit the destination. Registrations sharing an origin share its rate and failure limits within a worker pool.
@@ -565,6 +567,8 @@ listen = "0.0.0.0:8443"
 certificate = "/etc/rtkd/events.pem"
 key = "/etc/rtkd/events.key"
 ```
+
+The provider calls the `origin` and the daemon listens on `listen`. An `origin` without a port means 443. So either forward port 443 to 8443 without ending TLS, listen on 443, or write the port into the origin, as in `https://events.example.org:8443`, if the provider calls such an address.
 
 The ingest profile is `rtk.cap.webhook.ingest.standard-webhooks-v1a/1` or `rtk.cap.webhook.ingest.telnyx/1` with the provider's public key, or `rtk.cap.webhook.ingest.standard-webhooks-v1/1` or `rtk.cap.webhook.ingest.github/1` with the custodian handle of the webhook's secret. A Standard Webhooks secret needs the bound use `verify` of the adapter `webhook-verify`. The provider must support TLS 1.3. Give it the `callback_url` that registration returns. It ends in a random part that no other member is shown, so keep it between you and the provider.
 
@@ -642,7 +646,7 @@ certificate = "/etc/rtkd/bridge.pem"
 key = "/etc/rtkd/bridge.key"
 ```
 
-Set the application's webhook to `url`. The audio stream comes to the same listener, under `url` followed by `/media/`. The credential is a Telnyx API key with the one bound use `send`: its `account` is the application's ID, a slash and the calling number, and its `gateway` is `wss://` and the host and port of `url`. The custodian streams a call nowhere else. `daemon.toml` needs the `[calls]` section any participant needs. On a [system install](#linux-system-install), which is what gives the bridge the custodian it needs, the installer places `rtkd` alone: put `rtk-calls-media` into a directory only root can write to, and name it as `component_directory` in the `[calls]` section of the service's own `daemon.toml`.
+As with webhooks, `url` without a port means 443, and the example listens on 8443: forward the one to the other without ending TLS, or write the port into `url`. Set the application's webhook to `url`. The audio stream comes to the same listener, under `url` followed by `/media/`. The credential is a Telnyx API key with the one bound use `send`: its `account` is the application's ID, a slash and the calling number, and its `gateway` is `wss://` and the host and port of `url`. The custodian streams a call nowhere else. `daemon.toml` needs the `[calls]` section any participant needs. On a [system install](#linux-system-install), which is what gives the bridge the custodian it needs, the installer places `rtkd` alone: put `rtk-calls-media` into a directory only root can write to, and name it as `component_directory` in the `[calls]` section of the service's own `daemon.toml`.
 
 The caller hears when they are muted or when the bridge can listen but cannot speak. Each participant without a current voice opt-in sees that the telephone cannot hear them.
 
