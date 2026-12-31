@@ -93,6 +93,7 @@ impl Person {
     /// The first device and `code` put `next` in force.
     fn replaces_code(&mut self, f: &Fixture, code: &RecoveryCode, next: &RecoveryCode) {
         let rotation = RecoveryKeyRotation {
+            role: None,
             controllers: None,
             backup_key: None,
             principal: self.principal,
@@ -123,6 +124,7 @@ impl Person {
     ) -> RecoveryAdmission {
         let certificate = self.new_device(f, id, key);
         let rotation = RecoveryKeyRotation {
+            role: None,
             controllers: None,
             backup_key: None,
             principal: self.principal,

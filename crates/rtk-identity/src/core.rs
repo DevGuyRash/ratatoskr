@@ -123,6 +123,8 @@ impl Statement for DeviceSetRemoval {
 /// recovery key can never be mistaken for a device signature.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceSetRecoveryRemoval {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<Box<crate::RecoveryRoleUse>>,
     /// Principal whose set is changed.
     pub principal: PrincipalId,
     /// Device being removed.
@@ -158,6 +160,8 @@ impl Statement for RecoveryBinding {
 /// Authenticated replacement of the recovery verifier in the device-set chain.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecoveryKeyRotation {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<Box<crate::RecoveryRoleUse>>,
     /// Instead of the old signer, the enrolled controllers authorize the new signer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub controllers: Option<Box<crate::ControllerHandover>>,
@@ -312,6 +316,8 @@ pub struct DeviceSet {
     keys: HashMap<VerifyingKey, DeviceId>,
     pub(crate) codes: crate::history::CodeHistory,
     pub(crate) enrolled_controllers: Option<rtk_proto::ControllerSet>,
+    pub(crate) certified_roles: Vec<rtk_proto::CredentialRole>,
+    pub(crate) role_vetoes: BTreeMap<u64, [u8; 64]>,
     /// The removals of devices that are not there yet, each with the device that signed it.
     ahead: BTreeMap<DeviceId, (Signed<DeviceSetRemoval>, Admitter)>,
     org_enrollment_key: Option<VerifyingKey>,
@@ -449,6 +455,8 @@ impl DeviceSet {
             keys: HashMap::new(),
             codes: crate::history::CodeHistory::new(recovery_key),
             enrolled_controllers: None,
+            certified_roles: Vec::new(),
+            role_vetoes: BTreeMap::new(),
             ahead: BTreeMap::new(),
             org_enrollment_key: None,
             enrollment_org: None,
@@ -763,9 +771,41 @@ impl DeviceSet {
         if certificate.principal != self.principal {
             return Err(IdentityError::Invalid("device certificate principal"));
         }
+        if let crate::DeviceProof::ExternalRecovery(_, role) = proof {
+            if role.mandate.delegate != *signer {
+                return Err(IdentityError::NotAdmitted);
+            }
+            self.role_for(
+                role,
+                &crate::RecoveryAction::Admit(certificate.clone()),
+                certificate.issued_at,
+            )?;
+            proof.verify(&signed, signer)?;
+            let id = certificate.device;
+            self.append_certificate(signed, certificate)?;
+            self.devices
+                .get_mut(&id)
+                .ok_or(IdentityError::NotAdmitted)?
+                .code = Some(*signer);
+            return Ok(());
+        }
         self.validate_admitter(&certificate, signer, now)?;
         proof.verify(&signed, signer)?;
         self.append_certificate(signed, certificate)
+    }
+
+    pub(crate) fn role_for(
+        &self,
+        role: &crate::RecoveryRoleUse,
+        action: &crate::RecoveryAction,
+        at: Timestamp,
+    ) -> Result<VerifyingKey, IdentityError> {
+        let set = self
+            .enrolled_controllers
+            .as_ref()
+            .ok_or(IdentityError::NotAdmitted)?;
+        role.verify(self.principal, action, at, set)?;
+        Ok(role.mandate.delegate)
     }
 
     fn validate_admitter(
@@ -965,9 +1005,34 @@ impl DeviceSet {
         signed: Signed<DeviceSetRecoveryRemoval>,
         signer: &VerifyingKey,
     ) -> Result<(), IdentityError> {
+        if signed.statement.role.is_some() {
+            return Err(IdentityError::PolicyInputStale);
+        }
+        let at = signed.statement.removed_at;
+        self.remove_by_recovery_at(signed, signer, at, &[], at)
+    }
+
+    /// Apply a role-authorized removal only at its actual sequencing time.
+    pub fn remove_by_recovery_at(
+        &mut self,
+        signed: Signed<DeviceSetRecoveryRemoval>,
+        signer: &VerifyingKey,
+        at: Timestamp,
+        bindings: &[crate::ExternalRoleBinding],
+        head: Timestamp,
+    ) -> Result<(), IdentityError> {
         crate::known::verify(&signed, signer)?;
         let removal = signed.statement.clone();
-        if removal.principal != self.principal || self.codes.current() != Some(*signer) {
+        if let Some(role) = &removal.role {
+            role.live(bindings, at, head)?;
+        }
+        let expected = match &removal.role {
+            Some(role) => {
+                Some(self.role_for(role, &crate::RecoveryAction::Remove(removal.device), at)?)
+            }
+            None => self.codes.current(),
+        };
+        if removal.principal != self.principal || expected != Some(*signer) {
             return Err(IdentityError::AdmissionRejected {
                 check: crate::error::AdmissionCheck::CertificateChain,
             });
@@ -1029,6 +1094,7 @@ impl DeviceSet {
         if credential.principal_id != self.principal || self.entries.len() != 1 {
             return Err(IdentityError::NotAdmitted);
         }
+        self.certified_roles.clone_from(&credential.external_roles);
         self.enrolled_controllers
             .clone_from(&credential.controller_set);
         Ok(self)
@@ -1062,7 +1128,16 @@ impl DeviceSet {
         if rotation.old_key.is_some_and(|old| old != recovery_key) {
             return Err(IdentityError::NotAdmitted);
         }
-        if let Some(proof) = &rotation.controllers {
+        if let Some(role) = &rotation.role {
+            if role.mandate.next != Some(rotation.new_key)
+                || rotation.controllers.is_some()
+                || matches!(role.mandate.action, crate::RecoveryAction::Object(_))
+            {
+                return Err(IdentityError::PolicyDenied);
+            }
+            let delegate = self.role_for(role, &role.mandate.action, rotation.rotated_at)?;
+            crate::known::verify(&signed, &delegate)?;
+        } else if let Some(proof) = &rotation.controllers {
             let enrolled = self
                 .enrolled_controllers
                 .as_ref()

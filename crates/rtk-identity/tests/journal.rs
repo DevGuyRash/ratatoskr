@@ -704,6 +704,7 @@ fn a_device_or_the_recovery_signer_vetoes_within_the_window_only() {
             IdentityEvent::Record(IdentityRecord::RecoveryVeto(
                 Signed::sign(
                     RecoveryControllerVeto {
+                        role: None,
                         principal: p.id,
                         change: change.digest().unwrap(),
                     },
@@ -1189,6 +1190,7 @@ fn journal_position_decides_lifecycle_changes_sequenced_in_the_same_instant() {
     // The recovery signer is rotated in the same instant as a veto.
     let fresh = SigningKey::generate(&mut SeededRng::from_u64(4197), KeyClass::RecoverySigner);
     let recovery_rotation = RecoveryKeyRotation {
+        role: None,
         controllers: None,
         backup_key: None,
         principal: p.id,
@@ -1220,6 +1222,7 @@ fn journal_position_decides_lifecycle_changes_sequenced_in_the_same_instant() {
         IdentityEvent::Record(IdentityRecord::RecoveryVeto(
             Signed::sign(
                 RecoveryControllerVeto {
+                    role: None,
                     principal: p.id,
                     change: digest,
                 },
@@ -1404,6 +1407,7 @@ fn a_veto_stands_after_its_device_is_removed_or_the_recovery_signer_rotates() {
     let recovery_veto = IdentityEvent::Record(IdentityRecord::RecoveryVeto(
         Signed::sign(
             RecoveryControllerVeto {
+                role: None,
                 principal: p.id,
                 change: digest,
             },
@@ -1416,6 +1420,7 @@ fn a_veto_stands_after_its_device_is_removed_or_the_recovery_signer_rotates() {
     // either way: the veto the previous signer made stands (§4.11).
     for rotated_at in [13 * HOUR, 10 * HOUR + 1] {
         let rotation = RecoveryKeyRotation {
+            role: None,
             controllers: None,
             backup_key: None,
             principal: p.id,
@@ -3060,6 +3065,7 @@ fn next_code(
     rotated_at: u64,
 ) -> (Signed<RecoveryKeyRotation>, rtk_crypto::Signature) {
     let rotation = RecoveryKeyRotation {
+        role: None,
         controllers: None,
         backup_key: None,
         principal: p.id,
@@ -3184,6 +3190,7 @@ impl Contested {
             signer: device.verifying_key(),
             consent: Signed::sign(
                 DeviceSetRecoveryRemoval {
+                    role: None,
                     principal: self.p.id,
                     device: self.phone,
                     removed_at: at(30 * HOUR),
@@ -3515,6 +3522,7 @@ fn a_recovery_reads_with_and_without_controllers() {
     let p = Principal::new();
     let new = Recovered::new(&p);
     let rotation = RecoveryKeyRotation {
+        role: None,
         controllers: None,
         backup_key: None,
         principal: p.id,
@@ -3775,6 +3783,7 @@ fn a_device_that_a_waiting_settlement_removes_later_may_object_before() {
     let last = SigningKey::generate(&mut SeededRng::from_u64(4641), KeyClass::RecoverySigner);
     let mut settlement = c.settlement(&c.p.device, &c.codes[1]);
     let rotation = RecoveryKeyRotation {
+        role: None,
         controllers: None,
         new_key: last.verifying_key(),
         old_key: Some(c.codes[1].verifying_key()),

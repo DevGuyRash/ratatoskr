@@ -327,6 +327,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         let now = self.clock.now();
         let window = rtk_types::defaults::CONTROLLER_OBJECTION_WINDOW;
         let others = self.devices_of_others(principal, entries).await?;
+        let initial = initial.with_enrolled_controllers(&held.enrollment.credential.statement)?;
         let walked = walk(initial, &held, entries, &others, &self.root, now)?;
         let mut custody = rtk_identity::replay_custody(
             entries,

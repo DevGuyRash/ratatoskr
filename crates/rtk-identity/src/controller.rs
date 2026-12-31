@@ -78,6 +78,8 @@ impl Statement for DeviceControllerVeto {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecoveryControllerVeto {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<Box<crate::RecoveryRoleUse>>,
     /// Principal whose pending change is vetoed.
     pub principal: PrincipalId,
     /// Digest of the change.
@@ -823,6 +825,18 @@ fn has_recovery_veto(
     first_recovery_veto(principal, change_digest, vetoes, device_set, now, window).is_some()
 }
 
+pub(crate) fn recovery_objection(
+    set: &DeviceSet,
+    signed: &Signed<RecoveryControllerVeto>,
+    at: JournalPoint,
+    code: Option<VerifyingKey>,
+) -> bool {
+    if signed.statement.role.is_some() {
+        return set.role_vetoes.get(&at.position) == Some(&signed.signature.to_bytes());
+    }
+    code.is_some_and(|key| crate::known::verify(signed, &key).is_ok())
+}
+
 /// Where the first of them is, as [`has_recovery_veto`] says.
 pub(crate) fn first_recovery_veto(
     principal: PrincipalId,
@@ -838,9 +852,12 @@ pub(crate) fn first_recovery_veto(
             && veto_at.at <= now
             && signed.statement.principal == principal
             && signed.statement.change == change_digest
-            && device_set
-                .recovery_key_at(*veto_at)
-                .is_some_and(|key| crate::known::verify(signed, &key).is_ok())
+            && recovery_objection(
+                device_set,
+                signed,
+                *veto_at,
+                device_set.recovery_key_at(*veto_at),
+            )
     });
     first.map(|(_, veto_at)| *veto_at)
 }

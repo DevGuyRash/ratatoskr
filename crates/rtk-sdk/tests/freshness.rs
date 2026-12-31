@@ -224,6 +224,7 @@ async fn recovery_authority_needs_an_active_devices_signed_binding() {
     );
     let rotation = rtk_proto::Signed::sign(
         rtk_identity::RecoveryKeyRotation {
+            role: None,
             controllers: None,
             backup_key: None,
             principal: alice.principal,

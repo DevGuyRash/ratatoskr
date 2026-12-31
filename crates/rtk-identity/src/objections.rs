@@ -188,7 +188,27 @@ impl<'a> JournalIndex<'a> {
             };
             Some((entry.position, place))
         });
-        device_set.sequenced_by(sequenced.collect())
+        let mut held = device_set.sequenced_by(sequenced.collect());
+        for (index, entry) in self.entries.iter().enumerate() {
+            self.role_objection(index, entry, &mut held);
+        }
+        held
+    }
+
+    fn role_objection(&self, index: usize, entry: &JournaledIdentity, set: &mut DeviceSet) {
+        if let IdentityEvent::Record(IdentityRecord::RecoveryVeto(veto)) = &entry.event
+            && let Some(role) = &veto.statement.role
+            && role.mandate.action == crate::RecoveryAction::Object(veto.statement.change)
+            && role.recorded(
+                set,
+                self.entries[..index].iter().copied(),
+                entry.sequenced_at,
+            )
+            && crate::known::verify(veto, &role.mandate.delegate).is_ok()
+        {
+            set.role_vetoes
+                .insert(entry.position, veto.signature.to_bytes());
+        }
     }
 }
 
@@ -378,6 +398,10 @@ impl<'a> Objections<'a> {
         set: &mut DeviceSet,
         contested: &mut ContestedDevices,
     ) -> Option<u64> {
+        for offset in self.read..=index {
+            self.index
+                .role_objection(offset, self.index.entries[offset], set);
+        }
         for entry in &self.index.entries[self.read.min(index + 1)..=index] {
             self.note(entry);
         }
@@ -583,7 +607,7 @@ impl Recovery {
                         let code = codes.find(|(since, _)| *since < entry.position);
                         code.map(|(_, code)| *code)
                     };
-                    code.is_some_and(|code| crate::known::verify(veto, &code).is_ok())
+                    crate::controller::recovery_objection(set, veto, entry.point(), code)
                 }
                 _ => false,
             };

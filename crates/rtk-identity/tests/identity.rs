@@ -1608,6 +1608,7 @@ fn recovery_code_signs_admission_and_removal_statements() {
     )
     .unwrap();
     let removal = DeviceSetRecoveryRemoval {
+        role: None,
         principal,
         device: recovered_device,
         removed_at: Timestamp::from_millis(11),

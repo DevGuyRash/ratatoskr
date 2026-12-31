@@ -893,3 +893,152 @@ async fn polling_a_forged_or_foreign_revocation_revokes_nothing_and_refreshes_no
         );
     }
 }
+
+/// §4.11. A signed recovery can be read after expiry, but the exact same mandate
+/// cannot let a new device in at the expiry boundary.
+#[tokio::test]
+async fn detached_openpgp_recovery_uses_the_enrolled_role_at_the_authority() {
+    use rtk_identity::{
+        RecoveryAction, RecoveryAdmission, RecoveryAnnouncement, RecoveryCode, RecoveryKeyRotation,
+        RecoveryMandate, RecoveryRoleUse,
+    };
+    let mut world = World::new().await;
+    let principal = world.principal;
+    let now = world.start;
+    let expiry = world.expiry();
+    let keys = world.f.controllers[&principal].clone();
+    let (key, controller_signature) = openpgp::Fixture::generate(
+        &mut SeededRng::from_u64(103),
+        principal,
+        (now, expiry),
+        &keys[0],
+        false,
+        false,
+        &[],
+    );
+    let KeyMaterial::OpenPgp { fingerprint, .. } = &key.material else {
+        panic!()
+    };
+    let url = "https://keys.example/recovery".to_owned();
+    let authorization = SignedControllerStatement::sign_ed25519(
+        ControllerStatement {
+            principal,
+            signed_at: now,
+            body: ControllerStatementBody::RoleBinding(RoleBinding {
+                role: BindingRole::RecoverySigner,
+                key: key.material.clone(),
+                validity_start: now,
+                expiry,
+                status_sources: vec![url.clone()],
+            }),
+        },
+        &keys.iter().collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let registration = MonitorRegistration::new(
+        principal,
+        key.material.clone(),
+        vec![StatusSource::OpenPgp { url }],
+    );
+    let command = world.f.command(registration);
+    world
+        .a
+        .register_monitor(
+            command,
+            ExternalBindingEvidence {
+                controller_signature: BindingSignature::Ed25519(controller_signature),
+                external_signature: BindingSignature::OpenPgp {
+                    signer: fingerprint.clone(),
+                    armored: key.external_signature.clone(),
+                },
+                authorization: BindingAuthorization::Controllers(authorization.clone()),
+                openpgp_certificate: Some(key.certificate.clone()),
+            },
+        )
+        .await
+        .unwrap();
+    let evidence = rtk_identity::BindingEvidence {
+        controller_signature: rtk_identity::AttestationSignature::Ed25519(controller_signature),
+        external_signature: rtk_identity::AttestationSignature::OpenPgp {
+            signer: fingerprint.clone(),
+            armored: key.external_signature,
+        },
+        openpgp_certificate: Some(key.certificate),
+        external_key_expiry: None,
+    };
+    let delegate = RecoveryCode::generate(&mut world.f.rng);
+    let next = RecoveryCode::generate(&mut world.f.rng);
+    let device = SigningKey::generate(&mut world.f.rng, KeyClass::Device);
+    let certificate = DeviceCertificate {
+        principal,
+        device: DeviceId::from_bytes([82; 16]),
+        device_key: device.verifying_key(),
+        client_class: ClientClass::Native,
+        key_custody: KeyCustody::PrincipalHeld,
+        admitted_by: Admitter::RecoverySigner(principal),
+        issued_at: now,
+    };
+    let mandate = RecoveryMandate {
+        authorization,
+        evidence,
+        action: RecoveryAction::Admit(certificate.clone()),
+        delegate: delegate.verifying_key(),
+        next: Some(next.verifying_key()),
+    };
+    let role = RecoveryRoleUse {
+        signature: openpgp::recovery_signature(103, &mandate),
+        mandate,
+    };
+    let set = ControllerSet::new(
+        1,
+        keys.iter()
+            .map(|k| KeyMaterial::Ed25519(k.verifying_key()))
+            .collect(),
+        1,
+        2,
+    )
+    .unwrap();
+    assert!(
+        role.verify(principal, &role.mandate.action, expiry, &set)
+            .is_err()
+    );
+    assert!(
+        role.verify(
+            principal,
+            &RecoveryAction::Remove(certificate.device),
+            now,
+            &set
+        )
+        .is_err()
+    );
+    let rotation = RecoveryKeyRotation {
+        role: Some(Box::new(role)),
+        controllers: None,
+        principal,
+        backup_key: None,
+        new_key: next.verifying_key(),
+        old_key: None,
+        rotated_at: now,
+    };
+    let admission = RecoveryAdmission {
+        device_signature: device
+            .sign(rtk_identity::DEVICE_SET_RECOVERY_KEY_ROTATION, &rotation)
+            .unwrap(),
+        announcement: Signed::sign(RecoveryAnnouncement::recovered(&certificate), &device).unwrap(),
+        controllers: None,
+        certificate: Signed {
+            signature: delegate.sign(&certificate).unwrap(),
+            statement: certificate,
+        },
+        rotation: Signed {
+            signature: delegate.sign(&rotation).unwrap(),
+            statement: rotation,
+        },
+    };
+    let recovered = world.a.recover_device(admission).await.unwrap();
+    assert_eq!(recovered.recovery_key, Some(next.verifying_key()));
+    assert_eq!(
+        recovered.devices.last().unwrap().statement.device_key,
+        device.verifying_key()
+    );
+}

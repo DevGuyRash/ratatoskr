@@ -27,6 +27,7 @@ fn recovery_code_refuses_device_and_controller_statement_classes() {
         IdentityError::PolicyDenied
     );
     let allowed = DeviceSetRecoveryRemoval {
+        role: None,
         principal,
         device,
         removed_at: Timestamp::from_millis(1),
@@ -46,6 +47,7 @@ fn signed_rotation(
     device: &SigningKey,
 ) -> (Signed<RecoveryKeyRotation>, Signature) {
     let statement = RecoveryKeyRotation {
+        role: None,
         controllers: None,
         backup_key: Some(Box::new(next.bind_backup_key(principal).unwrap())),
         principal,
@@ -246,6 +248,7 @@ fn recovery_code_admits_a_device_then_rotates_with_its_cosignature() {
     let mut set =
         DeviceSet::from_initial(initial, &lost.verifying_key(), Some(old.verifying_key())).unwrap();
     let removal = DeviceSetRecoveryRemoval {
+        role: None,
         principal,
         device: lost_device,
         removed_at: Timestamp::from_millis(2),

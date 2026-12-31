@@ -616,26 +616,64 @@ pub(crate) async fn typed_code(input: &mut DeviceInput) -> Result<Zeroizing<[u8;
 
 /// Where the code in force comes from: the person types it, or their security key opened it
 /// ([`crate::recovery_key`]).
+struct RoleSigner {
+    agent: crate::external_signing::Agent,
+    grant: rtk_api::dto::KeyBindRequest,
+}
+
 enum CurrentSigner {
+    Role(RecoveryCode, Box<RoleSigner>),
     Code(RecoveryCode),
     Hardware(rtk_crypto::SigningKey),
 }
 impl CurrentSigner {
+    async fn mandate(
+        &self,
+        action: rtk_identity::RecoveryAction,
+        next: Option<VerifyingKey>,
+    ) -> Result<Option<Box<rtk_identity::RecoveryRoleUse>>> {
+        let Self::Role(_, role) = self else {
+            return Ok(None);
+        };
+        let mandate = rtk_identity::RecoveryMandate {
+            authorization: role.grant.statement.decode().map_err(domain)?,
+            evidence: role.grant.evidence.decode().map_err(domain)?,
+            action,
+            delegate: self.verifying_key(),
+            next,
+        };
+        let signature = role
+            .agent
+            .detached(rtk_identity::RECOVERY_MANDATE, &mandate)
+            .await?;
+        rtk_env::log::note!(
+            Info,
+            rtk_env::log::Step::Admission,
+            "external recovery action signed",
+            principal = mandate.authorization.statement.principal
+        );
+        Ok(Some(Box::new(rtk_identity::RecoveryRoleUse {
+            mandate,
+            signature,
+        })))
+    }
+
     fn verifying_key(&self) -> VerifyingKey {
         match self {
-            Self::Code(code) => code.verifying_key(),
+            Self::Code(code) | Self::Role(code, _) => code.verifying_key(),
             Self::Hardware(key) => key.verifying_key(),
         }
     }
     fn sign<T: rtk_proto::Statement>(&self, value: &T) -> Result<rtk_crypto::Signature> {
         match self {
-            Self::Code(code) => code.sign(value).map_err(domain),
+            Self::Code(code) | Self::Role(code, _) => code.sign(value).map_err(domain),
             Self::Hardware(key) => key.sign(value.statement_class(), value).map_err(domain),
         }
     }
 }
 
 enum Held {
+    Role(Box<RoleSigner>),
     Hardware(rtk_crypto::SigningKey),
     Typed,
     Opened(PrincipalId, RecoveryCode),
@@ -649,6 +687,30 @@ impl Held {
                 return Err(Error::malformed(
                     "choose a sealed code or a recovery signer",
                 ));
+            }
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct SelectedRole {
+                agent_file: std::path::PathBuf,
+                binding_file: std::path::PathBuf,
+            }
+            if let Ok(paths) =
+                serde_json::from_str::<SelectedRole>(&crate::external_signing::public_file(path)?)
+            {
+                let agent = crate::external_signing::Agent::read(&paths.agent_file)?;
+                let grant: rtk_api::dto::KeyBindRequest = serde_json::from_str(
+                    &crate::external_signing::public_file(&paths.binding_file)?,
+                )
+                .map_err(|_| Error::malformed("recovery role grant"))?;
+                let statement = grant.statement.decode().map_err(domain)?;
+                let now = rtk_env::Clock::now(&rtk_env::SystemClock);
+                if !matches!(&statement.statement.body,rtk_proto::ControllerStatementBody::RoleBinding(b) if b.role==rtk_proto::BindingRole::RecoverySigner && b.key==agent.key && b.validity_start<=now && now<b.expiry)
+                {
+                    return Err(Error::denied(
+                        "choose a current recovery role for this agent",
+                    ));
+                }
+                return Ok(Self::Role(Box::new(RoleSigner { agent, grant })));
             }
             return Ok(Self::Hardware(crate::provider::selected(
                 path,
@@ -672,6 +734,28 @@ impl Held {
         rendered: String,
     ) -> Result<CurrentSigner> {
         match self {
+            Self::Role(role) => {
+                if role
+                    .grant
+                    .statement
+                    .decode()
+                    .map_err(domain)?
+                    .statement
+                    .principal
+                    != principal
+                {
+                    return Err(Error::denied("recovery role belongs to another principal"));
+                }
+                crate::org_root::confirmed(
+                    input,
+                    format!("{rendered} Sign this recovery action with the selected external key."),
+                )
+                .await?;
+                Ok(CurrentSigner::Role(
+                    RecoveryCode::generate(&mut OsRng),
+                    role,
+                ))
+            }
             Self::Hardware(key) => {
                 crate::org_root::confirmed(
                     input,
@@ -710,15 +794,17 @@ fn handed_over(
     principal: PrincipalId,
     next: &[u8; CODE_BYTES],
     at: Timestamp,
+    role: Option<Box<rtk_identity::RecoveryRoleUse>>,
 ) -> Result<Signed<RecoveryKeyRotation>> {
     let rotation = RecoveryKeyRotation {
+        old_key: role.is_none().then(|| old.verifying_key()),
+        role,
         controllers: None,
         principal,
         new_key: signer(next)?.verifying_key(),
         backup_key: Some(Box::new(
             signer(next)?.bind_backup_key(principal).map_err(domain)?,
         )),
-        old_key: Some(old.verifying_key()),
         rotated_at: at,
     };
     Ok(Signed {
@@ -806,6 +892,7 @@ pub async fn change(
         }
         crate::org_root::confirmed(&mut input,format!("Replace the only recovery signer of {} with {}. Losing access to the provider loses recovery. This key cannot open your backups. Keep the previous code until you have a new backup protected by a passphrase.",request.principal,fingerprint(&new_key))).await?;
         let rotation = RecoveryKeyRotation {
+            role: None,
             controllers: None,
             principal: request.principal,
             new_key,
@@ -840,7 +927,7 @@ pub async fn change(
         .map_err(domain)?;
     written_down(&mut input, request.principal, &next).await?;
     let at = dated(request.not_before)?;
-    let rotation = handed_over(&old, request.principal, &next, at)?;
+    let rotation = handed_over(&old, request.principal, &next, at, None)?;
     print(&serde_json::json!({ "handover": text(&rotation)?, "recovery_key": text(&backup_key)? }))
 }
 
@@ -897,7 +984,14 @@ pub async fn settle(sealed: Option<&Sealed>, provider: Option<&Path>) -> Result<
         .map_err(domain)?;
     written_down(&mut input, request.principal, &next).await?;
     let at = dated(request.not_before)?;
+    let role = old
+        .mandate(
+            rtk_identity::RecoveryAction::Remove(request.removed),
+            Some(signer(&next)?.verifying_key()),
+        )
+        .await?;
     let consent = DeviceSetRecoveryRemoval {
+        role: role.clone(),
         principal: request.principal,
         device: request.removed,
         removed_at: at,
@@ -907,9 +1001,37 @@ pub async fn settle(sealed: Option<&Sealed>, provider: Option<&Path>) -> Result<
             signature: old.sign(&consent)?,
             statement: consent,
         },
-        rotation: handed_over(&old, request.principal, &next, at)?,
+        rotation: handed_over(&old, request.principal, &next, at, role)?,
     };
     print(&serde_json::json!({ "handover": text(&proof)?, "recovery_key": text(&backup_key)? }))
+}
+
+/// Produce the public identity.veto request for an exact pending decision (§4.6).
+pub async fn veto_with_signer(provider: &Path, principal: PrincipalId, digest: &str) -> Result<()> {
+    let change: [u8; 32] = data_encoding::HEXLOWER
+        .decode(digest.as_bytes())
+        .ok()
+        .and_then(|d| d.try_into().ok())
+        .ok_or_else(|| Error::malformed("veto digest"))?;
+    let old = Held::of(None, Some(provider))?
+        .asked(
+            &mut DeviceInput::stdin(),
+            principal,
+            format!("Object to decision {digest} of {principal}."),
+        )
+        .await?;
+    let statement = rtk_identity::RecoveryControllerVeto {
+        principal,
+        change,
+        role: old
+            .mandate(rtk_identity::RecoveryAction::Object(change), None)
+            .await?,
+    };
+    let veto = Signed {
+        signature: old.sign(&statement)?,
+        statement,
+    };
+    print(&serde_json::json!({"proposal":rtk_sdk::proposal_id(&change),"recovery":text(&veto)?}))
 }
 
 /// What the person's old code signed, and what the next one says backups are sealed to.
@@ -969,12 +1091,18 @@ async fn authorize(
             })
         })
         .transpose()?;
+    let role = old
+        .mandate(
+            rtk_identity::RecoveryAction::Admit(certificate.clone()),
+            Some(signer(&next)?.verifying_key()),
+        )
+        .await?;
     let proof = RecoveryProof {
         certificate: Signed {
             signature: old.sign(&certificate)?,
             statement: certificate,
         },
-        rotation: handed_over(&old, request.principal, &next, at)?,
+        rotation: handed_over(&old, request.principal, &next, at, role)?,
     };
     Ok(Authorized {
         proof,

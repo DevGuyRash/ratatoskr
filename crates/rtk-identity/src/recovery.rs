@@ -656,6 +656,7 @@ impl ControllerHandover {
             .map(|r| r.statement.clone())
             .collect();
         let mut statement = crate::RecoveryKeyRotation {
+            role: None,
             controllers: None,
             principal: request.principal,
             new_key: next.verifying_key(),

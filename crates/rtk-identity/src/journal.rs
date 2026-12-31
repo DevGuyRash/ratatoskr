@@ -495,6 +495,15 @@ impl SpentCode {
         {
             return Err(IdentityError::PolicyDenied);
         }
+        if rotation.controllers.is_some()
+            || rotation.role.as_ref().is_some_and(|role| {
+                role.mandate.delegate != self.signer
+                    || role.mandate.action != crate::RecoveryAction::Admit(device.clone())
+                    || role.mandate.next != Some(rotation.new_key)
+            })
+        {
+            return Err(IdentityError::PolicyDenied);
+        }
         crate::known::verify(certificate, &self.signer)?;
         crate::known::verify(&self.rotation, &self.signer)?;
         crate::known::signed(
@@ -1260,7 +1269,8 @@ struct Replay<'a, 'b> {
     void_codes: Vec<rtk_crypto::VerifyingKey>,
     /// Since where the one in force is void. Each code hands over to the next one alone, so from there on
     /// none counts.
-    void_since: Option<u64>,
+    void_active: bool,
+    voids: Vec<u64>,
     /// What each device last stated of the controller keys it holds.
     holding: std::collections::BTreeMap<DeviceId, DeviceStanding>,
     /// The principal's role bindings as the journal stands at the entry being replayed: those
@@ -1812,7 +1822,10 @@ impl Replay<'_, '_> {
                 let codes = self.codes.iter().filter(brought).map(|(_, code)| *code);
                 self.void_codes.extend(codes);
                 if self.codes.last().is_some_and(|last| brought(&last)) {
-                    self.void_since = self.void_since.or(Some(point.position));
+                    if !self.void_active {
+                        self.voids.push(point.position);
+                        self.void_active = true;
+                    }
                 }
                 return;
             }
@@ -1830,7 +1843,12 @@ impl Replay<'_, '_> {
             DeviceSetEntryKind::RecoveryKeyRotation { recovery, .. } => {
                 let next = recovery.statement.new_key;
                 self.codes.push((by, next));
-                if self.void_since.is_some() {
+                if recovery.statement.controllers.is_some() || recovery.statement.role.is_some() {
+                    self.void_active = false;
+                    if settles {
+                        self.settle(point);
+                    }
+                } else if self.void_active {
                     self.void_codes.push(next);
                 } else if settles {
                     self.settle(point);
@@ -2304,20 +2322,20 @@ pub fn replay_observed_identity(
 /// Members decide with this which devices a person has, so no time in the journal stops it. A server's
 /// clock can have been ahead and set back since. So each entry is taken as no later than any behind it:
 /// nothing that waits for a time comes before the entries that were journaled before that time.
-pub(crate) fn code_void_since(
+pub(crate) fn code_voids(
     entries: &[JournaledIdentity],
     cx: &IdentityContext<'_>,
-) -> Result<Option<u64>, IdentityError> {
+) -> Result<Vec<u64>, IdentityError> {
     let ordered = in_order(entries.iter())?;
     let last = ordered.iter().map(|entry| entry.sequenced_at).max();
     let Some(now) = last else {
-        return Ok(None);
+        return Ok(Vec::new());
     };
     let cx = IdentityContext {
         kt_head_at: now,
         ..*cx
     };
-    replay(&ordered, &cx, now, now.into()).map(|(_, void_since)| void_since)
+    replay(&ordered, &cx, now, now.into()).map(|(_, voids)| voids)
 }
 
 /// Replay the supplied prefix. An unrelated receipt can neither open a window earlier nor extend it.
@@ -2327,7 +2345,7 @@ fn replay(
     cx: &IdentityContext<'_>,
     now: Timestamp,
     read: JournalPoint,
-) -> Result<(IdentityState, Option<u64>), IdentityError> {
+) -> Result<(IdentityState, Vec<u64>), IdentityError> {
     let mut through = now;
     let mut maturity = Vec::with_capacity(ordered.len());
     for entry in ordered.iter().rev() {
@@ -2370,7 +2388,8 @@ fn replay(
         contests: Vec::new(),
         codes: Vec::new(),
         void_codes: Vec::new(),
-        void_since: None,
+        void_active: false,
+        voids: Vec::new(),
         holding: Default::default(),
         bindings: cx.bindings.to_vec(),
         set: cx.initial_set.clone(),
@@ -2443,5 +2462,5 @@ fn replay(
         contests: replay.contests,
         void_codes: replay.void_codes,
     };
-    Ok((state, replay.void_since))
+    Ok((state, replay.voids))
 }

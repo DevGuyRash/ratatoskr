@@ -359,6 +359,7 @@ async fn device_removal_requires_the_principals_live_device() {
         .await
         .unwrap();
     let recovery_removal = rtk_identity::DeviceSetRecoveryRemoval {
+        role: None,
         principal: other.credential.statement.principal_id,
         device: other.certificate.statement.device,
         removed_at: f.clock.now(),

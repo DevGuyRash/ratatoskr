@@ -1178,6 +1178,10 @@ pub enum DeviceProof {
     Link(Box<LinkEvidence>),
     /// A recovery already includes the new device's signed announcement.
     Recovery(Box<Signed<crate::RecoveryAnnouncement>>),
+    ExternalRecovery(
+        Box<Signed<crate::RecoveryAnnouncement>>,
+        Box<crate::RecoveryRoleUse>,
+    ),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1190,6 +1194,17 @@ pub struct LinkEvidence {
 }
 
 impl DeviceProof {
+    pub fn recovery(
+        announcement: &Signed<crate::RecoveryAnnouncement>,
+        rotation: &crate::RecoveryKeyRotation,
+    ) -> Self {
+        let announcement = Box::new(announcement.clone());
+        match &rotation.role {
+            Some(role) => Self::ExternalRecovery(announcement, role.clone()),
+            None => Self::Recovery(announcement),
+        }
+    }
+
     /// The new device's signature for a direct admission.
     pub fn direct(
         certificate: &Signed<DeviceCertificate>,
@@ -1252,7 +1267,7 @@ impl DeviceProof {
                     &evidence.signature,
                 )
             }
-            Self::Recovery(announcement) => {
+            Self::Recovery(announcement) | Self::ExternalRecovery(announcement, _) => {
                 let expected = crate::RecoveryAnnouncement {
                     controller_set: announcement.statement.controller_set.clone(),
                     ..crate::RecoveryAnnouncement::recovered(cert)

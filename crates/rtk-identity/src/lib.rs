@@ -47,6 +47,8 @@ mod org;
 mod pairing;
 mod recertification;
 mod recovery;
+mod recovery_role;
+pub use recovery_role::{RECOVERY_MANDATE, RecoveryAction, RecoveryMandate, RecoveryRoleUse};
 mod renewal;
 mod rotation;
 mod separation;
@@ -169,6 +171,7 @@ mod invariants {
             crate::core::RECOVERY_SIGNER_KEY_ROTATION,
             crate::recovery::BACKUP_KEY_BINDING,
             crate::recovery::CONTROLLER_HANDOVER,
+            crate::recovery_role::RECOVERY_MANDATE,
             crate::enrollment::ENROLLMENT_PROOF,
             crate::enrollment::DEVICE_LINK_OFFER,
             crate::external::BINDING_REVOCATION,

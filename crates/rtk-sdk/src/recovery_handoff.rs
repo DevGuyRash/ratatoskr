@@ -303,6 +303,7 @@ impl Endpoint {
                     return Ok(false);
                 }
                 let rotation = rtk_identity::RecoveryKeyRotation {
+                    role: None,
                     controllers: None,
                     principal,
                     new_key: next,

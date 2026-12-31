@@ -756,7 +756,8 @@ fn recorded(
     let first_code = history::first_binding(entries, &first.statement)
         .and_then(|(_, binding, alone)| alone.then_some(binding.statement.key));
     let index = rtk_identity::JournalIndex::of(entries);
-    let initial = history::History::listed(first, first_code, now, &index)?;
+    let initial =
+        history::History::listed(first, first_code, now, &index)?.with_credential(credential)?;
     let controllers = credential.controller_set.as_ref();
     let history = initial.follow(
         entries,
@@ -1403,9 +1404,27 @@ where
         Some(rtk_identity::IdentityRecord::RecoveryVeto(veto)) if principal == caller.principal => {
             let key = recoveries(shared, principal).await?.codes.current();
             let veto = veto.clone();
+            let entry = if veto.statement.role.is_some() {
+                crate::kt::held(shared, principal).await?
+            } else {
+                None
+            };
+            let now = shared.now();
             Some(
                 crate::space::run_compute(shared, move || {
-                    Ok(key.is_some_and(|key| veto.verify(&key).is_ok()))
+                    let signer = if let Some(role) = veto.statement.role.as_ref() {
+                        entry.as_ref().and_then(|entry| {
+                            let initial = entry.credentials.first()?.controller_set.as_ref()?;
+                            let action =
+                                rtk_identity::RecoveryAction::Object(veto.statement.change);
+                            let grant =
+                                role.required_role(principal, &action, now, initial).ok()?;
+                            entry.holds_role(&grant).then_some(role.mandate.delegate)
+                        })
+                    } else {
+                        key
+                    };
+                    Ok(signer.is_some_and(|key| veto.verify(&key).is_ok()))
                 })
                 .await?,
             )

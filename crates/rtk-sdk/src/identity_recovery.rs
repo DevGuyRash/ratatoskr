@@ -149,6 +149,19 @@ fn checked(
     let signer = set
         .recovery_key()
         .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+    let signer = if let Some(role) = &admission.rotation.statement.role {
+        let head = crate::facts::marks(ctx.tx)?
+            .kt_at
+            .ok_or(Outcome::PolicyInputStale)?;
+        role.live(
+            &crate::identity_bindings::live(ctx, facts.principal())?,
+            ctx.now,
+            head,
+        )?;
+        role.mandate.delegate
+    } else {
+        signer
+    };
     if admission.certificate.verify(&signer).is_err()
         || crate::identity_journal::state_of(ctx, facts.principal())?
             .void_codes
@@ -182,7 +195,10 @@ fn checked(
         return Err(Outcome::DeviceDuplicate.into());
     }
     facts.require_room(&rtk_identity::DeviceSetChange::Admitted {
-        proof: rtk_identity::DeviceProof::Recovery(Box::new(admission.announcement.clone())),
+        proof: rtk_identity::DeviceProof::recovery(
+            &admission.announcement,
+            &admission.rotation.statement,
+        ),
         certificate: admission.certificate.clone(),
         signer,
     })?;
@@ -256,7 +272,7 @@ fn recovered(
 ) -> PrincipalFacts {
     let device_key = certificate.statement.device_key;
     facts.chain.push(ChainEntry {
-        proof: rtk_identity::DeviceProof::Recovery(Box::new(announcement.clone())),
+        proof: rtk_identity::DeviceProof::recovery(announcement, &rotation.statement),
         certificate,
         signer,
     });
@@ -315,7 +331,10 @@ pub(crate) fn with_waiting(
 /// This principal's facts and its recovery code in force, where this device may agree to a change of
 /// it. A device that came through a contested recovery changes nothing any more, and a void code
 /// hands over to none.
-fn changeable(ctx: &Ctx<'_>) -> Result<(PrincipalFacts, rtk_crypto::VerifyingKey)> {
+fn changeable(
+    ctx: &Ctx<'_>,
+    controllers: bool,
+) -> Result<(PrincipalFacts, rtk_crypto::VerifyingKey)> {
     let principal = ctx.principal()?;
     let facts =
         crate::facts::load(ctx.tx, principal)?.ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
@@ -324,7 +343,7 @@ fn changeable(ctx: &Ctx<'_>) -> Result<(PrincipalFacts, rtk_crypto::VerifyingKey
         .recovery_key()
         .ok_or(SdkError::Outcome(Outcome::NotFound))?;
     let state = crate::identity_journal::state_of(ctx, principal)?;
-    if state.void_codes.contains(&code) {
+    if !controllers && state.void_codes.contains(&code) {
         return Err(Outcome::NotFound.into());
     }
     let through = set.recovered_through(ctx.inner.device);
@@ -669,6 +688,16 @@ impl Endpoint {
                     consent: proof.consent,
                     rotation: proof.rotation,
                 };
+                if let Some(role) = &settlement.rotation.statement.role {
+                    let head = crate::facts::marks(ctx.tx)?
+                        .kt_at
+                        .ok_or(Outcome::PolicyInputStale)?;
+                    role.live(
+                        &crate::identity_bindings::live(ctx, principal)?,
+                        ctx.now,
+                        head,
+                    )?;
+                }
                 settlement.check(&set, &code)?;
                 let [rotation, _] = settlement.changes();
                 facts.require_room(&rotation)?;
@@ -726,7 +755,7 @@ impl Endpoint {
     /// one while this device is still there (§4.6, §4.11).
     pub async fn code_change_request(&self) -> Result<rtk_identity::CodeChangeRequest> {
         self.run(move |ctx| {
-            let (facts, signer) = changeable(ctx)?;
+            let (facts, signer) = changeable(ctx, true)?;
             Ok(rtk_identity::CodeChangeRequest {
                 principal: facts.principal(),
                 device: ctx.inner.device,
@@ -772,7 +801,10 @@ impl Endpoint {
                 if rotated(ctx, principal, &rotation)? {
                     return Ok(None);
                 }
-                let (mut tried, _) = changeable(ctx)?;
+                let (mut tried, _) = changeable(ctx, rotation.statement.controllers.is_some())?;
+                if rotation.statement.role.is_some() {
+                    return Err(Outcome::PolicyDenied.into());
+                }
                 if let Some(proof) = &rotation.statement.controllers {
                     let state = crate::identity_journal::state_of(ctx, principal)?;
                     if !rtk_identity::ControllerHandover::current(&state, &proof.set) {

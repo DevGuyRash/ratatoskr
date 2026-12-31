@@ -84,6 +84,16 @@ impl KtAttribute {
 }
 
 impl KtEntry {
+    /// Check an exact, independently verified external grant against the current directory (§4.11).
+    pub fn holds_role(&self, grant: &rtk_proto::CredentialRole) -> bool {
+        self.attributes.iter().any(|attribute| {
+            matches!(attribute, KtAttribute::ExternalKeyRole(role)
+            if role.key_fingerprint == grant.key.0 && role.role == grant.role.kt_name()
+            && role.valid_from == grant.valid_from && role.expires_at == Some(grant.expires)
+            && role.revoked_at.is_none() && role.compromised_since.is_none())
+        })
+    }
+
     /// Publish the signed credential together with the RCE authority certificate.
     /// A contact needs no access to the principal's journal to follow a renewal (§4.1).
     pub fn credential_proof(&mut self, signature: rtk_crypto::Signature, issuer: Vec<u8>) {

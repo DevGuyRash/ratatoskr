@@ -20,15 +20,11 @@ pub(super) async fn dispatch(
             ) {
                 return Err(Error::malformed("key binding statement"));
             }
-            // It would say that this key recovers the principal, and none but the code does.
-            if matches!(
-                &statement.statement.body,
-                rtk_proto::ControllerStatementBody::RoleBinding(binding)
-                    if binding.role == rtk_proto::BindingRole::RecoverySigner
-            ) {
-                return Err(Error::refused(
-                    Outcome::CapabilityAbsent,
-                    "An independent recovery role is unavailable. Use rtkd recovery change --next-signer for an Ed25519 PKCS#11 signer or rtkd recovery seal for a FIDO2 key.",
+            if matches!(&statement.statement.body, rtk_proto::ControllerStatementBody::RoleBinding(binding)
+                if binding.role == rtk_proto::BindingRole::RecoverySigner && !matches!(binding.key, rtk_proto::KeyMaterial::OpenPgp{..} | rtk_proto::KeyMaterial::ExternalEd25519(_) | rtk_proto::KeyMaterial::CloudKms{..}))
+            {
+                return Err(Error::denied(
+                    "choose OpenPGP or a hardware signing key for the recovery role",
                 ));
             }
             let evidence = input

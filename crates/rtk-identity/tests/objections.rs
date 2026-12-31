@@ -221,6 +221,7 @@ fn all_multi_key_vetoers_are_checked_at_their_sequencing_position() {
         .unwrap();
         let recovery = Signed::sign(
             RecoveryControllerVeto {
+                role: None,
                 principal: f.principal,
                 change: digest,
             },
@@ -443,6 +444,7 @@ fn recovery_signer_veto_is_authenticated_and_timely_even_during_replay() {
     .unwrap();
     let veto = Signed::sign(
         RecoveryControllerVeto {
+            role: None,
             principal: f.principal,
             change: event.digest().unwrap(),
         },

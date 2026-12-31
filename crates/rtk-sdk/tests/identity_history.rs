@@ -410,6 +410,7 @@ async fn a_code_hands_over_to_the_next_one() {
     let (next, last) = (fresh(8), fresh(9));
     let rotation = |to: &RecoveryCode, by: &RecoveryCode, rotated_at| {
         let rotation = RecoveryKeyRotation {
+            role: None,
             controllers: None,
             backup_key: None,
             principal,
@@ -488,6 +489,7 @@ async fn a_code_hands_over_to_the_next_one() {
     let token_key = token.verifying_key();
     let change = signed(
         RecoveryKeyRotation {
+            role: None,
             controllers: None,
             backup_key: None,
             principal,
@@ -506,6 +508,7 @@ async fn a_code_hands_over_to_the_next_one() {
     assert_eq!(asked.signer, token_key);
     let replacement = fresh(33);
     let request = RecoveryKeyRotation {
+        role: None,
         controllers: None,
         backup_key: None,
         principal,
@@ -547,6 +550,7 @@ async fn the_first_of_two_changes_of_a_code_counts_on_every_device() {
         assert_eq!(asked.signer, code.verifying_key());
         let next = RecoveryCode::generate(&mut SeededRng::from_u64(20 + index as u64));
         let rotation = RecoveryKeyRotation {
+            role: None,
             controllers: None,
             backup_key: None,
             principal,
@@ -1018,6 +1022,7 @@ async fn whoever_reads_the_journal_knows_the_same_whatever_they_heard_before() {
             Some(recovery(&code).await)
         };
         let rotation = RecoveryKeyRotation {
+            role: None,
             controllers: None,
             backup_key: None,
             principal,
@@ -1098,11 +1103,13 @@ async fn a_removal_heard_of_before_its_settlement_does_not_keep_the_old_code() {
     };
     let (key, _) = met.first_device();
     let consent = rtk_identity::DeviceSetRecoveryRemoval {
+        role: None,
         principal,
         device: phone.device,
         removed_at: now().await,
     };
     let rotation = RecoveryKeyRotation {
+        role: None,
         controllers: None,
         backup_key: None,
         principal,
@@ -1200,6 +1207,7 @@ async fn a_recovery_read_late_brings_no_removed_device_back() {
     let certificate = new.recovered(principal, &code, now().await);
     let recovery = new.announcement(&certificate, &code);
     let rotation = RecoveryKeyRotation {
+        role: None,
         controllers: None,
         backup_key: None,
         principal,
@@ -1611,6 +1619,7 @@ async fn a_rotation_back_to_the_local_key_does_not_clear_the_first_code_alert() 
     let endpoint = &met.alice.endpoint;
     endpoint.sync_identity(&met.a).await.unwrap();
     let rotation = RecoveryKeyRotation {
+        role: None,
         controllers: None,
         backup_key: None,
         principal: met.alice.principal,
@@ -1892,6 +1901,7 @@ async fn a_member_who_was_away_takes_every_change_in_the_order_of_the_journal() 
         let (key, _) = met.first_device();
         let second = other_code(seed + 4);
         let rotation = RecoveryKeyRotation {
+            role: None,
             controllers: None,
             backup_key: None,
             principal,
@@ -2477,6 +2487,7 @@ async fn what_was_heard_of_first_does_not_change_what_the_journal_says() {
         let changes = match case {
             SpentCode => {
                 let rotation = RecoveryKeyRotation {
+                    role: None,
                     controllers: None,
                     backup_key: None,
                     principal,
@@ -2968,6 +2979,7 @@ impl Journal {
 
     fn recoded(&self, from: &RecoveryCode, to: u64, by: &SigningKey, at: i64) -> DeviceSetChange {
         let rotation = RecoveryKeyRotation {
+            role: None,
             controllers: None,
             backup_key: None,
             principal: self.met.alice.principal,
@@ -3930,6 +3942,7 @@ impl Journal {
         let (principal, device) = (self.met.alice.principal, device.id);
         let (removed_at, rotated_at) = (self.at(at), self.at(at));
         let consent = rtk_identity::DeviceSetRecoveryRemoval {
+            role: None,
             principal,
             device,
             removed_at,
@@ -3941,6 +3954,7 @@ impl Journal {
             removed_at,
         };
         let rotation = RecoveryKeyRotation {
+            role: None,
             controllers: None,
             backup_key: None,
             principal,
@@ -4405,6 +4419,7 @@ async fn a_pending_grant_yields_only_to_a_recorded_spend() {
     );
     let next = other_code(10_013);
     let rotation = RecoveryKeyRotation {
+        role: None,
         controllers: None,
         backup_key: None,
         principal,
@@ -4605,6 +4620,7 @@ async fn review_full_code_list_is_checked_before_settlement() {
     let proof = rtk_identity::SettlementProof {
         consent: signed(
             rtk_identity::DeviceSetRecoveryRemoval {
+                role: None,
                 principal,
                 device: j.phone.id,
                 removed_at: request.not_before,
@@ -4613,6 +4629,7 @@ async fn review_full_code_list_is_checked_before_settlement() {
         ),
         rotation: signed(
             RecoveryKeyRotation {
+                role: None,
                 controllers: None,
                 backup_key: None,
                 principal,
@@ -5329,6 +5346,7 @@ async fn order_review_legacy_change_does_not_wait_for_an_unnamed_code() {
     let mut j = Journal::new(31_170, |_| vec![]).await;
     let a = other_code(31_171);
     let rotation = RecoveryKeyRotation {
+        role: None,
         controllers: None,
         backup_key: None,
         principal: j.met.alice.principal,

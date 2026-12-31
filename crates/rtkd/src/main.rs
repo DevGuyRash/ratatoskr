@@ -212,6 +212,15 @@ enum RecoveryStep {
         #[arg(long)]
         next_signer: Option<PathBuf>,
     },
+    /// Sign an identity veto for the full hexadecimal digest of a pending decision.
+    Veto {
+        #[arg(long)]
+        signer: PathBuf,
+        #[arg(long)]
+        principal: rtk_types::PrincipalId,
+        #[arg(long)]
+        digest: String,
+    },
     /// Replace a lost code on the separate device holding the controller threshold.
     ChangeByControllers {
         #[arg(long)]
@@ -1435,6 +1444,7 @@ fn execute(cli: Cli) -> Result<()> {
                 RecoveryStep::Object { state_dir, remove } => {
                     rtkd_core::appeal::object_here(&state_dir, remove).await
                 }
+                RecoveryStep::Veto {signer,principal,digest} => rtkd_core::recovery::veto_with_signer(&signer,principal,&digest).await,
                 RecoveryStep::ChangeByControllers {state_dir} => rtkd_core::recovery::change_by_controllers(&state_dir).await,
                 RecoveryStep::Change {
                     sealed,

@@ -1666,7 +1666,14 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             if index > 0 {
                 let signer = match certificate.statement.admitted_by {
                     Admitter::Device(id) => set.device(id).ok_or_else(missing)?.current_key(),
-                    Admitter::RecoverySigner(_) => set.recovery_key().ok_or_else(missing)?,
+                    Admitter::RecoverySigner(_) => {
+                        match record.proofs.get(&certificate.statement.device) {
+                            Some(rtk_identity::DeviceProof::ExternalRecovery(_, role)) => {
+                                role.mandate.delegate
+                            }
+                            _ => set.recovery_key().ok_or_else(missing)?,
+                        }
+                    }
                     _ => return Err(denied()),
                 };
                 set.admit_certificate(
@@ -2170,11 +2177,25 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         }
         record.require_room(c.admitted_by)?;
         let signer = record.recovery_key.ok_or_else(missing)?;
-        // A spent code signs for nobody any more.
-        admission
-            .certificate
-            .verify(&signer)
-            .map_err(|_| missing())?;
+        let signer = if let Some(role) = &admission.rotation.statement.role {
+            let credential = &record.enrollment.credential.statement;
+            let set = credential.controller_set.as_ref().ok_or_else(denied)?;
+            let grant = role.required_role(
+                c.principal,
+                &rtk_identity::RecoveryAction::Admit(c.clone()),
+                now,
+                set,
+            )?;
+            if !self.kt_entry(&record).await?.holds_role(&grant) {
+                return Err(denied());
+            }
+            role.mandate.delegate
+        } else {
+            signer
+        };
+        // A spent code signs for nobody any more. Also bind a detached mandate
+        // to the same admission and replacement as the journal will accept.
+        admission.announced(signer, now).map_err(|_| missing())?;
         if let Some(controllers) = &admission.controllers {
             controllers.named_by(&signer)?;
             // The org manages these controllers, and a code never takes them over (§25 F1).
@@ -2213,7 +2234,10 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         entry.devices.push(c.clone());
         record.proofs.insert(
             c.device,
-            rtk_identity::DeviceProof::Recovery(Box::new(admission.announcement.clone())),
+            rtk_identity::DeviceProof::recovery(
+                &admission.announcement,
+                &admission.rotation.statement,
+            ),
         );
         record.devices.push(admission.certificate.clone());
         record.recovery_key = Some(rotation.new_key);

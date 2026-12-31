@@ -130,6 +130,7 @@ async fn a_recovery_signer_bound_ahead_is_replaced_by_a_rightly_dated_one() {
     bob.endpoint.record_principal(facts).await.unwrap();
     clock.advance(DurationMs::from_mins(1));
     let rotation = rtk_identity::RecoveryKeyRotation {
+        role: None,
         controllers: None,
         backup_key: None,
         principal: alice.principal,

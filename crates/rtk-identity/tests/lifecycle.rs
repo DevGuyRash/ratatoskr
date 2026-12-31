@@ -1860,3 +1860,102 @@ fn openpgp_subkey_renewal_preserves_revocations_and_rejects_metadata_rollback() 
         Ok(BindingState::Revoked)
     );
 }
+
+#[test]
+fn independent_recovery_role_can_remove_only_while_live_and_only_its_named_device() {
+    let f = fixture();
+    let key = KeyMaterial::ExternalEd25519(f.external.verifying_key());
+    let expiry = at(900_000_000);
+    let evidence = IdentityAttestation::sign_ed25519(
+        principal_id(),
+        key.clone(),
+        at(1),
+        expiry,
+        &f.controller,
+        &f.external,
+        None,
+    )
+    .unwrap()
+    .evidence(None, None);
+    let authorization = SignedControllerStatement::sign_ed25519(
+        ControllerStatement {
+            principal: principal_id(),
+            signed_at: at(1),
+            body: ControllerStatementBody::RoleBinding(RoleBinding {
+                key,
+                role: BindingRole::RecoverySigner,
+                validity_start: at(1),
+                expiry,
+                status_sources: vec!["https://keys.example/status".into()],
+            }),
+        },
+        &[&f.controller, &f.cosigner],
+    )
+    .unwrap();
+    let device = DeviceId::from_bytes([3; 16]);
+    let mut rng = SeededRng::from_u64(914);
+    let delegate = SigningKey::generate(&mut rng, KeyClass::RecoverySigner);
+    let mandate = RecoveryMandate {
+        authorization,
+        evidence,
+        action: RecoveryAction::Remove(device),
+        delegate: delegate.verifying_key(),
+        next: Some(SigningKey::generate(&mut rng, KeyClass::RecoverySigner).verifying_key()),
+    };
+    let role = RecoveryRoleUse {
+        signature: rtk_proto::ControllerSignature::Ed25519(
+            f.external.sign(RECOVERY_MANDATE, &mandate).unwrap(),
+        ),
+        mandate,
+    };
+    let mut binding = role
+        .verify(
+            principal_id(),
+            &RecoveryAction::Remove(device),
+            at(2),
+            &f.controllers,
+        )
+        .unwrap();
+    assert!(
+        role.verify(
+            principal_id(),
+            &RecoveryAction::Remove(DeviceId::from_bytes([4; 16])),
+            at(2),
+            &f.controllers
+        )
+        .is_err()
+    );
+    let removal = Signed::sign(
+        DeviceSetRecoveryRemoval {
+            principal: principal_id(),
+            device,
+            removed_at: at(2),
+            role: Some(Box::new(role)),
+        },
+        &delegate,
+    )
+    .unwrap();
+    let set = f
+        .principal
+        .devices()
+        .clone()
+        .with_enrolled_controllers(f.principal.credential())
+        .unwrap();
+    let attempt = |binding: &ExternalRoleBinding, now| {
+        let mut held = set.clone();
+        held.remove_by_recovery_at(
+            removal.clone(),
+            &delegate.verifying_key(),
+            now,
+            std::slice::from_ref(binding),
+            now,
+        )
+    };
+    attempt(&binding, at(3)).unwrap();
+    assert!(attempt(&binding, expiry).is_err());
+    let revoke = binding.revocation_statement(None).unwrap();
+    binding
+        .record_journaled_revocation(&revoke, at(4).into())
+        .unwrap();
+    assert!(attempt(&binding, at(5)).is_err());
+}

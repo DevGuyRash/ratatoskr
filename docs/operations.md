@@ -1189,3 +1189,9 @@ Add `--diagram` for Mermaid source. Render it locally. You can diagram your own 
 ### Carrying a large device approval
 
 For a linked or recovered deciding device, the CLI fetches the complete handover before printing it. Carry the whole line, including the dots, to the device. Native API clients send each returned `handover_next` as the `cursor` of the next `handover-page` enrollment step. Join the `handover` strings with dots in order. There can be up to 128 pages of 512 KiB each. The daemon holds the most recent paged approval in memory. If it restarted or another large approval replaced that one, repeat the original admission with the same answer and start again at the first page.
+
+### Independent recovery signer (§4.6, §4.11)
+
+Bind a recovery signer with the two-way attestation, expiry and signed controller statement supplied to `key bind`. Keep the public request JSON. Check that the role has reached the principal's key log. To use it with `rtkd recovery use` or `rtkd recovery settle`, pass `--signer` a JSON file containing `{"agent_file":"agent.json","binding_file":"binding.json"}`. The files name the external signing agent (OpenPGP or PKCS#11) and the original public key binding request. To object to a controller change, use `rtkd recovery veto --signer <file> --principal <id> --digest <hex>` and submit the result to `identity.veto`.
+
+The external key signs for one action and a temporary signing key. Recovery or settlement also binds the next written code. The old backups still need their original code or backup passphrase. A revoked or expired role cannot authorize a new action, even if the local signing time predates the cutoff.

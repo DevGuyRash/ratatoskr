@@ -441,6 +441,7 @@ fn announcement(
     next: &RecoveryCode,
 ) -> IdentityRecord {
     let rotation = RecoveryKeyRotation {
+        role: None,
         controllers: None,
         backup_key: None,
         principal: certificate.statement.principal,
