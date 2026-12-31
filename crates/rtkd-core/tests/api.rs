@@ -28,6 +28,7 @@ impl ApiExecutor for Inbox {
             Request::InboxWatch(_) | Request::Inbox(_) => completed(
                 request.operation(),
                 InboxPage {
+                    admission_notice: None,
                     messages: Vec::new(),
                     next_cursor: Some(self.changes.borrow().to_string()),
                 },

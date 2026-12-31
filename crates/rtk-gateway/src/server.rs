@@ -865,6 +865,7 @@ impl Gateway {
                 || tokio::time::Instant::now() >= deadline
             {
                 return Ok(dto::InboxPage {
+                    admission_notice: None,
                     messages,
                     next_cursor: Some(self.auth.save_inbox(auth, &args, cursor).await?),
                 });

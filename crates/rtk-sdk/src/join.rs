@@ -225,6 +225,24 @@ pub(crate) fn forget_comparison(ctx: &Ctx<'_>, space: SpaceId, request: RequestI
     ctx.tx.delete(COMPARISON, &request_key(space, request))
 }
 
+pub(crate) fn visible_redemption(
+    ctx: &Ctx<'_>,
+    d: &rtk_links::machine::Declaration,
+    only: Option<SpaceId>,
+) -> Result<bool> {
+    Ok(only.is_none_or(|s| s == d.space)
+        && d.device == ctx.inner.device
+        && !crate::links::has_ended(ctx, d.link)?
+        && crate::space::find(ctx.tx, d.space)?
+            .is_some_and(|r| r.is_operational() && r.policy.stands(d, ctx.now)))
+}
+
+fn may_decide(ctx: &Ctx<'_>, record: &crate::space::SpaceRecord) -> Result<bool> {
+    let me = ctx.principal()?;
+    Ok(record.policy.holds_at(me, "admit", ctx.now)
+        || record.policy.holds_at(me, "invite", ctx.now))
+}
+
 pub(crate) fn pending_request(
     ctx: &Ctx<'_>,
     space: Option<SpaceId>,
@@ -232,9 +250,7 @@ pub(crate) fn pending_request(
 ) -> Result<PendingJoinRequest> {
     let pending = find(ctx, space, request)?.ok_or(SdkError::Outcome(Outcome::NotFound))?;
     let record = crate::space::load(ctx.tx, pending.space)?;
-    if !record.policy.holds_at(ctx.principal()?, "admit", ctx.now)
-        && !record.policy.holds_at(ctx.principal()?, "invite", ctx.now)
-    {
+    if !may_decide(ctx, &record)? {
         return Err(Outcome::PolicyDenied.into());
     }
     if pending.expires <= ctx.now {
@@ -493,6 +509,29 @@ impl Endpoint {
         .await
     }
 
+    /// A standing inbox notice for the current holders. No note, name or
+    /// other requester-supplied text goes into a notification or dispatch.
+    pub async fn admission_notice(&self, only: Option<SpaceId>) -> Result<Option<String>> {
+        self.run(move |ctx| {
+            let mut count = 0;
+            for (_, pending) in ctx.tx.scan::<PendingJoinRequest>(kind::JOIN_REQUEST, &[])? {
+                if only.is_none_or(|s| s == pending.space)
+                    && pending.expires > ctx.now
+                    && crate::join_flow::decision(ctx, pending.space, pending.request)? == Decision::None
+                    && let Some(record) = crate::space::find(ctx.tx, pending.space)?
+                    && record.is_operational()
+                    && may_decide(ctx, &record)?
+                {
+                    count += 1;
+                }
+            }
+            let links = crate::link_join::pending_count(ctx, only)? + crate::link_enroll::pending_count(ctx, only)?;
+            Ok((count > 0 || links > 0).then(|| format!(
+                "Admission decisions waiting. Join requests in `rtk join list` ({count}). Link redemptions in `rtk link list` ({links}). Compare codes independently before approving."
+            )))
+        }).await
+    }
+
     /// Read one pending request by its stable surface identity.
     pub async fn join_request_info(&self, request: RequestId) -> Result<JoinRequestInfo> {
         self.run(move |ctx| {
@@ -586,9 +625,7 @@ pub(crate) fn store_join_request(
         return Err(Outcome::NotAdmitted.into());
     }
     let record = crate::space::load(ctx.tx, data.space)?;
-    if !record.policy.holds_at(ctx.principal()?, "admit", ctx.now)
-        && !record.policy.holds_at(ctx.principal()?, "invite", ctx.now)
-    {
+    if !may_decide(ctx, &record)? {
         return Err(SdkError::Outcome(Outcome::PolicyDenied));
     }
     // What was decided stays as it was when it was decided.
@@ -605,6 +642,13 @@ pub(crate) fn store_join_request(
             forget_comparison(ctx, data.space, request)?;
         }
     }
+    rtk_env::log::note!(
+        Info,
+        rtk_env::log::Step::Admission,
+        "held a join request for an admission decision without waking",
+        space = data.space,
+        request
+    );
     ctx.tx.put(
         kind::JOIN_REQUEST,
         &request_key(data.space, request),

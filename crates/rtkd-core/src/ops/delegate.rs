@@ -652,6 +652,7 @@ async fn page(live: &Live, after: Seq, limit: usize) -> Result<dto::InboxPage> {
         consumed = reference.seq;
     }
     Ok(dto::InboxPage {
+        admission_notice: None,
         messages,
         next_cursor: Some(next.0.to_string()),
     })

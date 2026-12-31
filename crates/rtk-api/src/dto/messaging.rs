@@ -871,6 +871,9 @@ pub struct InboxRequest {
 /// Validated inbox items; a cursor does not grant authority.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct InboxPage {
+    /// Pending admission decisions, without the requester's text or any wake.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admission_notice: Option<String>,
     pub messages: Vec<MessageView>,
     pub next_cursor: Option<String>,
 }

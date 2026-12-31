@@ -171,6 +171,20 @@ struct Waiting {
     /// hands over one that was missing.
     invited_until: Option<Timestamp>,
 }
+pub(crate) fn pending_count(ctx: &Ctx<'_>, only: Option<SpaceId>) -> Result<usize> {
+    let mut count = 0;
+    for (_, held) in ctx.tx.scan::<Waiting>(WAITING, &[])? {
+        let d = &held.declaration;
+        if held.decision.is_none()
+            && held.until > ctx.now
+            && crate::join::visible_redemption(ctx, d, only)?
+        {
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
 impl Waiting {
     /// A late collection must not reopen a refused device's earlier redemption.
     /// A lapse matters until the space has caught up with the end of the invitation, and as long as
@@ -892,6 +906,12 @@ fn receive(ctx: &mut Ctx<'_>, declaration: Declaration, task: TicketTask) -> Res
     let expires = waiting.until;
     let proposal = crate::ceremony::proposal(ctx.principal()?, &decision, ctx.now, expires)?;
     crate::ceremony::keep(ctx.tx, &proposal)?;
+    rtk_env::log::note!(
+        Info,
+        rtk_env::log::Step::Admission,
+        "holding guest redemption for code comparison without waking",
+        space = waiting.declaration.space
+    );
     waiting.proposal = Some(proposal.id);
     ctx.tx.put(WAITING, &key, &waiting)?;
     Ok(true)

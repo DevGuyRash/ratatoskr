@@ -499,7 +499,6 @@ Open:
 The daemon creates, lists, revokes and explains handles (L0), snapshots and pastes (L1, L2), L3 links, drop boxes and shortened links. Its message readers open snapshots. Use [the native CLI](../crates/rtk-cli/README.md) to read a paste.
 
 - **An enrollment link for an agent the organization manages** has no short command (PRD §4.2, §13.5). *By hand:* `rtk link create --org-ticket-bearer-file FILE --args`.
-- **Nobody is told that somebody waits to come in** (PRD §13.8, §13.9). *By hand:* `rtk link list`, `rtk link get` and `rtk join list`.
 - **Approval of L3 links** (§6.9, §13.5, §13.8). Every gateway link needs a human ceremony over its fixed scope, gateway, operator, infrastructure and expiry. A human creator with `approval:sign` can decide on a separated device. A space requiring independent E3 approvals excludes the creator. The threshold counts distinct eligible people. Use `rtk approval list` to find the question, confirm on a separated channel and repeat the same creation to receive the credential.
 
 - **L0 records issuance, never a content export** (§13.4, §13.8). A handle exposes admission metadata only. Its signed declaration and the broker's journal record issuance. A content disclosure counts separately when one is made. A recipient can run `rtk join URL` to request admission. The device verifies the current signed card before sending a sealed request.

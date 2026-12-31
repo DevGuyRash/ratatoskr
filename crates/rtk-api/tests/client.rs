@@ -107,6 +107,7 @@ fn inbox() -> InboxRequest {
 fn page_reply() -> Response<InboxPage> {
     ops::Inbox::response(Reply::Completed {
         result: InboxPage {
+            admission_notice: None,
             messages: vec![],
             next_cursor: Some("cursor-2".into()),
         },
@@ -453,6 +454,7 @@ async fn cancelled_sse_wait_resumes_partial_event_and_drop_closes_socket() {
     let (mut server, listener) = Server::new().await;
     let response = ops::InboxWatch::response(Reply::Completed {
         result: InboxPage {
+            admission_notice: None,
             messages: vec![],
             next_cursor: Some("next".into()),
         },

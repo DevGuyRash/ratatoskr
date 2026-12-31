@@ -259,6 +259,7 @@ async fn exclusive_redemption() {
         alice.drive_pending_joins(&world.client).await.unwrap();
     }
     let waiting = alice.link_redeemers(link).await.unwrap();
+    assert!(alice.admission_notice(Some(space)).await.unwrap().is_some());
     assert_eq!(waiting.len(), 1, "one ticket, one redeemer");
     assert_eq!(waiting[0].device, carol.device);
 
@@ -690,6 +691,7 @@ async fn enroll_by_code() {
     assert!(answer.is_none(), "its creator has not decided");
     alice.drive_pending_joins(&world.client).await.unwrap();
     let waiting = alice.enrollment_link_redeemer(link).await.unwrap().unwrap();
+    assert!(alice.admission_notice(Some(space)).await.unwrap().is_some());
     assert_eq!(
         (&waiting.code, waiting.device),
         (&seen.code, device.device())
