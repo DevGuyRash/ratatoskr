@@ -372,3 +372,100 @@ async fn a_full_round_of_unread_notices_cannot_starve_the_next_member() {
     }
     client.close().await;
 }
+
+/// The first member of both rosters stays silent. Two expulsions reach the
+/// next member six seconds apart. One timer pass must finish both Removes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn both_removal_turns_fall_before_the_next_maintenance_round() {
+    use rtk_types::DurationMs;
+    use std::time::Duration;
+    let clock = std::sync::Arc::new(OffClock::new(0));
+    let pki = Pki::new(clock.clone());
+    let broker = pki.sqlite_broker();
+    let first = Member::enroll(&pki, 2701, PrincipalKind::Agent).await;
+    let second = Member::enroll(&pki, 2702, PrincipalKind::Agent).await;
+    introduce(&first, &second).await;
+    let a = BrokerClient::start(first.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(second.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    let reader = &second.endpoint;
+    let mut spaces = Vec::new();
+    for seed in [2703, 2704] {
+        let lost = Member::enroll(&pki, seed, PrincipalKind::Agent).await;
+        introduce(&first, &lost).await;
+        introduce(&second, &lost).await;
+        let peer = BrokerClient::start(lost.endpoint.clone(), broker.connector());
+        peer.connected(WAIT).await.unwrap();
+        let space = first
+            .endpoint
+            .create_space(
+                pki.template(rtk_policy::SpaceTemplate::Swarm),
+                rtk_sdk::SpaceKind::Group,
+            )
+            .await
+            .unwrap();
+        join(&pki, &first, &a, &second, space).await;
+        join(&pki, &first, &a, &lost, space).await;
+        eventually(reader, || async {
+            reader
+                .space_info(space)
+                .await
+                .unwrap()
+                .devices
+                .contains(&lost.device)
+        })
+        .await;
+        let word = rtk_identity::Expulsion {
+            device: Some(lost.device),
+            principal: lost.principal,
+            org: pki.org,
+            at: pki.now(),
+        };
+        let notice = recovery::journaled(
+            &pki,
+            1,
+            pki.now(),
+            rtk_identity::IdentityRecord::Expulsion {
+                expulsion: rtk_proto::Signed::sign(word, &pki.authority).unwrap(),
+                authority: pki.authority_cert.clone(),
+            },
+        );
+        spaces.push((space, lost, peer, notice));
+    }
+    for (space, lost, peer, notice) in &spaces {
+        let thread = lost.endpoint.space_info(*space).await.unwrap().main_thread;
+        let control = rtk_proto::ControlPayload::Domain {
+            name: "rtk-sdk.identity".into(),
+            body: rtk_codec::to_vec(notice).unwrap(),
+        };
+        let sent = lost
+            .endpoint
+            .send(rtk_sdk::Compose::new(
+                *space,
+                thread,
+                rtk_proto::Payload::Control(control),
+            ))
+            .await
+            .unwrap();
+        peer.wait_accepted(sent, WAIT).await.unwrap();
+        eventually(reader, || async {
+            !reader.departures(*space).await.unwrap().is_empty()
+        })
+        .await;
+        assert!(reader.next_departure_turn().await.unwrap().is_some());
+        clock.advance(DurationMs::from_secs(6));
+    }
+    clock.advance(DurationMs::from_secs(44));
+    reader
+        .take_departure_turns(&b, Duration::from_secs(60))
+        .await;
+    for (space, lost, peer, _) in spaces {
+        let members = reader.space_info(space).await.unwrap().devices;
+        assert!(!members.contains(&lost.device));
+        assert!(members.contains(&first.device) && members.contains(&second.device));
+        peer.close().await;
+    }
+    b.close().await;
+    a.close().await;
+}

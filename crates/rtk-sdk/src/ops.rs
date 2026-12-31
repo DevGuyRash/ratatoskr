@@ -1187,7 +1187,12 @@ pub(crate) fn apply_sequenced(
                 if let Err(error) = crate::departure::receive(
                     ctx,
                     record,
-                    header.statement.sender_device,
+                    crate::chain::slot(
+                        ctx.tx,
+                        record.space,
+                        sender,
+                        header.statement.sender_device,
+                    )?,
                     at,
                     bytes,
                 ) {
