@@ -938,13 +938,17 @@ pub(crate) async fn enroll(
                 },
                 None,
             ) => {
+                // The enrollment record predates a possible rotation. Use
+                // the certificate for that same issuer under our own pin.
+                let root = provision.anchor.org_root().map_err(super::domain)?;
+                let authority = root.certified(&authority);
                 if result.certificate.statement.principal != principal
                     || result.credential.statement.org != provision.anchor.org
                     || !runtime.enrolls_as().accepts(
                         result.credential.statement.kind,
                         &result.certificate.statement.key_custody,
                     )
-                    || !provision.anchor.names(&authority)
+                    || !provision.anchor.names(authority)
                 {
                     return Err(denied().into());
                 }
@@ -952,7 +956,7 @@ pub(crate) async fn enroll(
                     .install_sponsored_identity(
                         result.certificate,
                         result.credential,
-                        *authority,
+                        authority.clone(),
                         *proof,
                     )
                     .await

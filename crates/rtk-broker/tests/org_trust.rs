@@ -24,6 +24,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 on_both! {
+    an_approved_listing_survives_rotation_of_its_root => approved_before;
     a_presented_renewal_survives_a_broker_restart => durable_renewal;
     altered_copies_of_a_rotation_displace_nothing => altered_copies;
     a_broker_pinned_ahead_hands_on_the_rotations_before => pinned_ahead;
@@ -41,6 +42,28 @@ on_both! {
     the_authority_is_handed_every_change_of_a_journal => handed_over;
     a_failed_expulsion_does_not_block_later_pages_after_restart => later_pages;
     whoever_the_authority_revoked_is_put_out_once => put_out;
+}
+
+async fn approved_before(mut env: Env) {
+    let signers = signers();
+    env.org.anchor.signers = Some(signers.1.clone());
+    let approved = env.org.identity();
+    let (addr, stop, beside) = with_authority(&env).await;
+    let mut operator = Client::connect(addr, &env.ca, &env.org.identity()).await;
+    let (step, _) = rotation(&env, &env.org.root, 1, &signers);
+    submit(&mut operator, said(&step)).await.unwrap();
+    let entry = kt_entry_of(
+        approved.principal,
+        &approved.credential,
+        &[&approved.certificate],
+    );
+    *beside.lists.lock().unwrap() = Some((entry, Vec::new()));
+    Client::connect(addr, &env.ca, &approved)
+        .await
+        .close()
+        .await;
+    operator.close().await;
+    stop.await;
 }
 
 async fn durable_renewal(mut env: Env) {

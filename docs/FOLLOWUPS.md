@@ -189,7 +189,6 @@ What was only shown against stand-ins is in the [release notes](RELEASE-NOTES.md
 - **Organization sign-in** (PRD §4.2). An agent on the operator's own installation cannot start a handover. A malformed `oidc.json` looks like an absent file and gives the operator no diagnostic. Only one provider signing key is accepted, so rotation can interrupt sign-ins until the operator updates the file.
 
 - **A founded broker cannot replace its own signing and log keys.** Giving the organization another root does not replace the broker keys kept on the same machine.
-- **A device code approved before a root rotation** is refused for good if the agent asks for it only afterwards (PRD §4.2; `rtk-broker/src/kt.rs`), because the record holds the old certificate. *By hand:* begin a new code.
 - **Backups past one frame** (`MAX_ENCRYPTED_BACKUP` in `rtk-authority`). A backup at the authority crosses the local connection in one piece, so 960 KiB is the limit. More needs an upload in chunks. The authority retires each old journal key on replacement or removal. Snapshots that include the old key can still open the record. The passkey change journey uses a software authenticator. PIN, touch and swapping physical keys remain to be checked.
 - **Bridge web sessions** (OPAQUE; PRD §4.11). Sign-in, lookup and sign-out were tested. What a person then does on a live platform was not.
 

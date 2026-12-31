@@ -788,11 +788,23 @@ where
     let org = authority.org;
     let trust = crate::org_root::trust(shared, org).await?;
     let (root, authorities) = trust.current()?;
-    if !authorities.contains(&authority)
-        || authority.verify(root, shared.now()).is_err()
+    // A stored device-code result names the issuing key under the approval
+    // root. Only a still-pinned, recertified key can publish it now (§4.2).
+    let current = root.certified(&authority);
+    if !authorities.contains(current)
+        || current.verify(root, shared.now()).is_err()
         || shared.journals.mode() != crate::ServingMode::Serving
     {
         return Err(refused());
+    }
+    if current != &authority {
+        use rtk_env::log::{Step, note};
+        note!(
+            Info,
+            Step::Broker,
+            "enrollment issuer was recertified by the current root",
+            org
+        );
     }
     crate::identity::announce(shared, &entry, recoveries).await?;
     // An entry the authority changed since follows the one held; none held requires absence.
