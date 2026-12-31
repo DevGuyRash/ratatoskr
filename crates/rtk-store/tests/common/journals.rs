@@ -133,6 +133,48 @@ async fn recovery(journal: &impl JournalStore) {
     assert_eq!(journal.scopes().await.unwrap(), original);
 }
 
+/// What lies beside an entry can go while the journal stays as it is (§8.6).
+async fn beside(journal: &impl JournalStore) {
+    let scope = Scope::Space(rtk_types::SpaceId::from_bytes([87; 16]));
+    let other = Scope::Space(rtk_types::SpaceId::from_bytes([88; 16]));
+    let before = journal.head(scope).await.unwrap();
+    let name = |n: u8| Beside {
+        entry: DedupKey([n; 32]),
+        digest: [n; 32],
+    };
+    let names = vec![name(1), name(2), name(3)];
+    for n in [1, 2] {
+        journal
+            .put_beside(scope, name(n), vec![n; 40])
+            .await
+            .unwrap();
+    }
+    // A retry after a lost answer.
+    journal
+        .put_beside(scope, name(1), vec![1; 40])
+        .await
+        .unwrap();
+    assert_eq!(
+        journal.beside(scope, names.clone()).await.unwrap(),
+        [Some(vec![1; 40]), Some(vec![2; 40]), None]
+    );
+    assert_eq!(
+        journal.beside(other, names.clone()).await.unwrap(),
+        [None, None, None]
+    );
+    for _ in 0..2 {
+        journal
+            .forget_beside(scope, vec![name(1), name(3)])
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        journal.beside(scope, names).await.unwrap(),
+        [None, Some(vec![2; 40]), None]
+    );
+    assert_eq!(journal.head(scope).await.unwrap(), before);
+}
+
 pub async fn protocol<P: JournalApplier, J: JournalStore>(
     primary: &P,
     restored: &P,
@@ -141,6 +183,7 @@ pub async fn protocol<P: JournalApplier, J: JournalStore>(
 ) {
     let keys = fixtures::keys();
     recovery(evidence).await;
+    beside(evidence).await;
     let lease = SequencerLease::new(Generation(1), BrokerId::from_bytes([77; 32]));
     let events = fixtures::authority_events(&keys);
     assert_eq!(

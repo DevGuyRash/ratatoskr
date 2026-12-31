@@ -48,6 +48,17 @@ struct SealedProof {
     #[serde(with = "serde_bytes")]
     ciphertext: Vec<u8>,
 }
+/// A record as it was sent. One with nothing beside it is the signed entry alone.
+fn kept(bytes: &[u8]) -> BrokerResult<Kept> {
+    if let Ok(entry) = decode::<Signed<Sealed>>(bytes) {
+        return Ok(Kept {
+            entry,
+            proof: None,
+            forget: Vec::new(),
+        });
+    }
+    decode(bytes)
+}
 fn proof_context(head: JournalHead) -> BrokerResult<Vec<u8>> {
     encode(&("ratatoskr.broker.mirrored-proof/1", head))
 }
@@ -95,8 +106,12 @@ pub(crate) fn seal(
         nonce: nonce.0,
         ciphertext,
     };
+    let entry = Signed::sign(sealed, keys.signing())?;
+    if proof.is_none() && forget.is_empty() {
+        return encode(&entry);
+    }
     encode(&Kept {
-        entry: Signed::sign(sealed, keys.signing())?,
+        entry,
         proof,
         forget,
     })
@@ -114,7 +129,7 @@ fn follows(
     end: JournalHead,
     bytes: &[u8],
 ) -> BrokerResult<Sealed> {
-    let signed = decode::<Kept>(bytes)?.entry;
+    let signed = kept(bytes)?.entry;
     let item = signed.verify(key)?;
     let next = item.head;
     if item.evidence != evidence
@@ -150,7 +165,7 @@ fn database(file: &Path) -> BrokerResult<Connection> {
     let db = Connection::open(file.with_extension("db")).map_err(storage)?;
     db.execute_batch(
         "PRAGMA page_size=4096; PRAGMA max_page_count=262144;
-        PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL;
+        PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA secure_delete=ON;
         CREATE TABLE IF NOT EXISTS entries(stream BLOB NOT NULL, pos INTEGER NOT NULL,
         sealed BLOB NOT NULL, PRIMARY KEY(stream,pos)) WITHOUT ROWID;",
     )
@@ -462,7 +477,7 @@ impl Replica {
                 .optional()
                 .map_err(storage)?;
             let before = if let Some(bytes) = last {
-                let item = decode::<Kept>(&bytes)?.entry;
+                let item = kept(&bytes)?.entry;
                 let item = item.verify(&self.key)?;
                 if item.evidence != kind
                     || item.head.scope != end.scope
@@ -557,8 +572,8 @@ impl Replica {
                 }
             }
             // The owner's members need these proofs no more, so nobody keeps them (§8.6).
-            for position in decode::<Kept>(bytes)?.forget {
-                let mut old: Kept = decode(&lookup(&tx, kind, next.scope, position)?)?;
+            for position in kept(bytes)?.forget {
+                let mut old = kept(&lookup(&tx, kind, next.scope, position)?)?;
                 if old.proof.take().is_some() {
                     tx.execute(
                         "UPDATE entries SET sealed=? WHERE stream=? AND pos=?",
@@ -711,7 +726,7 @@ fn opened(
     if entry.head() != item.head || entry.prev_hash() != item.previous {
         return Err(invalid());
     }
-    let proof = decode::<Kept>(bytes)?
+    let proof = kept(bytes)?
         .proof
         .map(|proof| -> BrokerResult<_> {
             let context = proof_context(entry.head())?;
@@ -1033,7 +1048,7 @@ pub async fn recover(config: &crate::BrokerConfig, source: Source<'_>) -> Broker
             if position == 0 {
                 return Ok(JournalHead::genesis(scope));
             }
-            let item = decode::<Kept>(&lookup(&staging, kind, scope, position)?)?.entry;
+            let item = kept(&lookup(&staging, kind, scope, position)?)?.entry;
             Ok(item.verify(&keys.verifying_key())?.head)
         };
         let actual = at(position)?;
@@ -1166,7 +1181,7 @@ async fn restore<J: rtk_store::JournalStore>(
                 return Err(advanced());
             }
             if current.position > 0 {
-                let item = decode::<Kept>(&source.read(kind, end.scope, current.position)?)?.entry;
+                let item = kept(&source.read(kind, end.scope, current.position)?)?.entry;
                 let expected = item.verify(&keys.verifying_key())?.head;
                 if current.hash != expected.hash || current.generation < expected.generation {
                     return Err(advanced());
@@ -1179,8 +1194,7 @@ async fn restore<J: rtk_store::JournalStore>(
                 return Err(invalid());
             }
             if current.position < end.position {
-                let next =
-                    decode::<Kept>(&source.read(kind, end.scope, current.position + 1)?)?.entry;
+                let next = kept(&source.read(kind, end.scope, current.position + 1)?)?.entry;
                 let generation = next.verify(&keys.verifying_key())?.head.generation;
                 if current.generation > generation {
                     return Err(advanced());
@@ -1386,6 +1400,68 @@ pub fn record_succession(state: &Path, from: &str, to: &str) -> BrokerResult<()>
 mod tests {
     use super::*;
     use crate::federation::PeerMessage;
+
+    /// §8.6. The proof of a deletion lies at the partner until the owner's members agreed.
+    #[test]
+    fn a_partner_drops_the_proofs_that_the_owner_reduced() {
+        use rtk_proto::{AuthorityEvent, CompactTombstone, Compaction};
+        let owner = BrokerKeys::from_seed(&[23; 32], crate::KT_KEY_NAME).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let space = rtk_types::SpaceId::from_bytes([5; 16]);
+        let scope = Scope::Space(space);
+        let start = JournalHead::genesis(scope);
+        let after = |before: &JournalHead, key: u8, body: Vec<u8>| {
+            let key = rtk_proto::DedupKey([key; 32]);
+            JournalEntry::after(before, rtk_types::Generation(1), key, body).unwrap()
+        };
+        let burn = after(&start, 1, b"a burn, as the journal keeps it".to_vec());
+        let compaction = Compaction {
+            space,
+            through: rtk_types::Seq(9),
+            chain_heads: Vec::new(),
+            records: vec![CompactTombstone {
+                seq: rtk_types::Seq(3),
+                link: rtk_proto::ChainLink([4; 32]),
+            }],
+        };
+        let event = AuthorityEvent::TombstonesCompacted {
+            compaction: Box::new(compaction),
+            signers: Vec::new(),
+        };
+        let data = crate::journal::AuthorityData {
+            reduced: Some(vec![burn.position()]),
+            ..Default::default()
+        };
+        let agreed = after(
+            &burn.head(),
+            2,
+            crate::journal::authority_body(&event, data).unwrap(),
+        );
+        // One more is still to come, so the copy is not complete and needs no signed heads.
+        let end = after(&agreed.head(), 3, Vec::new()).head();
+        let mut replica = Replica::new(directory.path(), owner.verifying_key());
+        replica.pending.push_back((false, start, end));
+
+        let proof = b"who asked for the deletion, and the header".to_vec();
+        let sealed = seal(&owner, false, &burn, Some(proof.clone())).unwrap();
+        assert!(!sealed.windows(proof.len()).any(|at| at == proof));
+        let framed = |bytes: &[u8]| {
+            let mut framed = Vec::new();
+            rtk_codec::write_bytes(&mut framed, bytes).unwrap();
+            framed
+        };
+        let held = |replica: &Replica| {
+            let db = database(&replica.file).unwrap();
+            let bytes = lookup(&db, false, scope, burn.position()).unwrap();
+            opened(&owner, false, start, end, &bytes).unwrap()
+        };
+        replica.keep(&framed(&sealed)).unwrap();
+        assert_eq!(held(&replica), (burn.clone(), Some(proof)));
+
+        let sealed = seal(&owner, false, &agreed, None).unwrap();
+        replica.keep(&framed(&sealed)).unwrap();
+        assert_eq!(held(&replica), (burn.clone(), None));
+    }
 
     #[test]
     fn sealed_entry_exposes_only_the_link_and_opens_only_for_the_origin() {

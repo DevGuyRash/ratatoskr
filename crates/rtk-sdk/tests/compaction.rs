@@ -1712,3 +1712,196 @@ async fn members_compact_under_each_others_checkpoints_across_a_new_key() {
     b.close().await;
     world::shutdown(world).await;
 }
+
+/// What the server still holds of the proof of one deletion: in the log, and beside its journal.
+async fn proofs_held(world: &world::World, space: rtk_types::SpaceId) -> (usize, i64) {
+    use rtk_store::PrimaryStore;
+    let log = world
+        .primary
+        .read_space_from(space, rtk_types::Seq(1), 256)
+        .await
+        .unwrap();
+    let told = log
+        .iter()
+        .filter(|item| {
+            matches!(
+                rtk_broker::wire::LogRecord::decode(&item.ciphertext).unwrap(),
+                rtk_broker::wire::LogRecord::Notice(notice) if notice.burn_proof.is_some()
+            )
+        })
+        .count();
+    let journal = rusqlite::Connection::open(world._dir.path().join("authority.db")).unwrap();
+    let beside = journal
+        .query_row("SELECT count(*) FROM journal_beside", [], |row| row.get(0))
+        .unwrap();
+    (told, beside)
+}
+
+/// Ask the server what it proposes, with `signed` as the answer.
+async fn asks(
+    client: &BrokerClient,
+    space: rtk_types::SpaceId,
+    signed: Option<rtk_proto::CompactSigner>,
+) -> Result<rtk_broker::compact::Open, Outcome> {
+    let cap = rtk_proto::caps::SIGNATURE_BINDING.parse().unwrap();
+    let submit = rtk_broker::compact::Submit { space, signed };
+    let answer = client
+        .domain_request(cap, rtk_broker::compact::COMPACT.into(), submit)
+        .await
+        .map_err(|error| error.outcome())?;
+    answer
+        .open::<rtk_broker::compact::Open>()
+        .map_err(|error| error.outcome())
+}
+
+/// §8.6, §19. The server keeps the proof of a deletion until the last device of the space signed that
+/// it needs it no more. Then its log, its journal and what lies beside that hold only the number and
+/// the link. A newcomer, a person's further device with an old backup, and a server restored from
+/// before all this go on from there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_server_reduces_a_deletion_once_every_device_agreed() {
+    let mut world = world::world().await;
+    let space = world::bare_space(&world).await;
+    let base = world.alice.endpoint.space_info(space).await.unwrap();
+    let change = rtk_sdk::space_management::PolicyChange {
+        retention_options: Some(rtk_sdk::space_management::RetentionOptions {
+            allowed_triggers: Default::default(),
+            compact_tombstones: true,
+            force_mls_update: false,
+            reporting: true,
+        }),
+        ..Default::default()
+    };
+    let (change, _) = world
+        .alice
+        .endpoint
+        .change_space_policy(space, base.policy_generation, change)
+        .await
+        .unwrap();
+    world.client.wait_accepted(change, WAIT).await.unwrap();
+    let (mut bob, b) = world::second_member(&world, space, 15_461).await;
+    let says = async |world: &world::World, text: &str| {
+        let alice = &world.alice.endpoint;
+        let sent = alice.send_text(space, base.main_thread, text.into()).await;
+        let sent = sent.unwrap();
+        world.client.wait_accepted(sent, WAIT).await.unwrap();
+        alice.sent_ref(sent).await.unwrap()
+    };
+    let kept = says(&world, "this one stays").await;
+    let older = tempfile::tempdir().unwrap();
+    let older = older.path().join("primary.db");
+    rusqlite::Connection::open(world._dir.path().join("primary.db"))
+        .unwrap()
+        .execute("VACUUM INTO ?1", [older.to_str().unwrap()])
+        .unwrap();
+    let gone = says(&world, "said in haste").await;
+    let recovery =
+        || rtk_crypto::X25519Secret::generate(&mut rtk_crypto::SeededRng::from_u64(15_462));
+    let plan = rtk_sdk::BackupPlan {
+        space,
+        history: vec![gone],
+        recovery: Some(recovery().public_key()),
+        expires: world
+            .pki
+            .now()
+            .saturating_add(rtk_types::DurationMs::from_days(2)),
+    };
+    let backup = world.alice.endpoint.create_backup(plan, None).await;
+    let backup = backup.unwrap().envelope;
+    let request = world.alice.endpoint.request_burn(gone).await.unwrap();
+    world.client.burn(request).await.unwrap();
+    let last = says(&world, "and this one").await;
+    for (member, client) in [(&world.alice, &world.client), (&bob, &b)] {
+        client.synchronize_burns().await.unwrap();
+        common::eventually(&member.endpoint, || async {
+            member.endpoint.space_info(space).await.unwrap().cursor >= last.seq
+                && member.endpoint.body(gone).await.is_err()
+        })
+        .await;
+    }
+    assert_eq!(proofs_held(&world, space).await, (1, 1));
+
+    // One of two agreed.
+    world.client.agree_to_compact().await.unwrap();
+    assert_eq!(proofs_held(&world, space).await, (1, 1));
+    let open = asks(&b, space, None).await.unwrap();
+    assert!(!open.answered && open.missing == 1, "Bob is still asked");
+    let proposed = open.proposal.unwrap();
+    assert_eq!(
+        proposed.records.iter().map(|r| r.seq).collect::<Vec<_>>(),
+        [gone.seq]
+    );
+    // An answer for another list counts as none.
+    let mut other = proposed.clone();
+    other.records[0].link.0[0] ^= 1;
+    let key = rtk_crypto::KeyStore::signing_key(&*bob.keystore, rtk_sdk::DEVICE_KEY);
+    let statement = other.statement(rtk_types::Seq(1), bob.device).unwrap();
+    let signed = rtk_proto::CompactSigner {
+        certificate: bob.endpoint.identity().await.unwrap().certificate,
+        statement: rtk_proto::Signed::sign(statement, &key.unwrap().unwrap()).unwrap(),
+    };
+    assert_eq!(
+        asks(&b, space, Some(signed)).await.err(),
+        Some(Outcome::PolicyDenied)
+    );
+    assert_eq!(proofs_held(&world, space).await, (1, 1));
+
+    b.agree_to_compact().await.unwrap();
+    assert_eq!(proofs_held(&world, space).await, (0, 0));
+    for (member, client) in [(&world.alice, &world.client), (&bob, &b)] {
+        client.synchronize_burns().await.unwrap();
+        let endpoint = &member.endpoint;
+        assert!(endpoint.history_entry(gone).await.unwrap().is_none());
+        assert_eq!(
+            endpoint.body(gone).await.unwrap_err().outcome(),
+            Outcome::TargetBurned
+        );
+        assert!(endpoint.body(kept).await.is_ok());
+    }
+
+    // Alice's next device holds the message from the backup. Her first one checked its deletion.
+    let phone = world.alice.link_device(&world.pki, 15_463).await;
+    common::introduce(&world.alice, &phone).await;
+    let p = world::second_session(&world, &world.alice, &phone).await;
+    let opened = phone.endpoint.open_backup(backup, recovery()).await;
+    let restored = phone.endpoint.restore_backup(opened.unwrap()).await;
+    assert_eq!(restored.unwrap().messages, 1);
+    common::join(&world.pki, &world.alice, &world.client, &phone, space).await;
+    p.synchronize_burns().await.unwrap();
+    let copies = phone.endpoint.restored_messages(None, 16).await.unwrap();
+    assert!(copies.is_empty(), "the copy went with its original");
+    let (carol, c) = world::second_member(&world, space, 15_464).await;
+    c.synchronize_burns().await.unwrap();
+    let after = says(&world, "to everybody").await;
+    for member in [&bob, &phone, &carol] {
+        common::eventually(&member.endpoint, || async {
+            member.endpoint.body(after).await.is_ok()
+        })
+        .await;
+    }
+
+    // The server lost its database and starts from the one it had before the deletion.
+    for client in [&world.client, &b, &p, &c] {
+        client.stop().await.unwrap();
+    }
+    world.broker.shutdown().await;
+    world.primary = rtk_store::SqlitePrimaryStore::open(older).unwrap();
+    let clock = world.pki.clock.clone();
+    let primary = world.primary.clone();
+    world.broker = world::start(&world.pki, &world._dir, primary, &world.ca, clock).await;
+    world.port = world.broker.local_addr().port();
+    world.alice.reopen(&world.pki).await;
+    bob.reopen(&world.pki).await;
+    world.client = world::connect(&world, &world.alice);
+    let b = world::connect(&world, &bob);
+    for client in [&world.client, &b] {
+        client.connected(WAIT).await.unwrap();
+        client.synchronize_burns().await.unwrap();
+    }
+    let info = world.alice.endpoint.space_info(space).await.unwrap();
+    assert!(info.cursor >= gone.seq);
+    let open = asks(&world.client, space, None).await.unwrap();
+    assert!(open.proposal.is_none(), "it is done with that deletion");
+    b.close().await;
+    world::shutdown(world).await;
+}

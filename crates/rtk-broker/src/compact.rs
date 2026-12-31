@@ -308,6 +308,11 @@ pub struct Open {
     pub missing: u64,
 }
 
+impl rtk_proto::FrameBody for Open {
+    const CAP: &'static str = rtk_proto::caps::SIGNATURE_BINDING;
+    const OP: &'static str = COMPACT;
+}
+
 pub(crate) fn proposal_key() -> DedupKey {
     state_key("compaction-proposal", &[])
 }

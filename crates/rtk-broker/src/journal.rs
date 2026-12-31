@@ -272,6 +272,13 @@ struct AuthorityRecord {
     data: AuthorityData,
 }
 
+pub(crate) fn authority_body(event: &AuthorityEvent, data: AuthorityData) -> BrokerResult<Vec<u8>> {
+    encode(&AuthorityRecord {
+        event: event.clone(),
+        data,
+    })
+}
+
 pub(crate) fn authority_record(body: &[u8]) -> BrokerResult<(AuthorityEvent, AuthorityData)> {
     let record: AuthorityRecord = decode(body)?;
     Ok((record.event, record.data))
@@ -741,10 +748,7 @@ where
     where
         V: for<'a> FnOnce(&'a mut P::ApplyTxn) -> ApplyFuture<'a> + Send + 'static,
     {
-        let body = encode(&AuthorityRecord {
-            event: event.clone(),
-            data,
-        })?;
+        let body = authority_body(event, data)?;
         self.commit_authority_body(lease, event.scope(), key, body, validate)
             .await
     }

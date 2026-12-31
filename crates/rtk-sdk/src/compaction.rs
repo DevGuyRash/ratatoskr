@@ -466,11 +466,6 @@ impl BrokerClient {
                 Submit { space, signed },
             )
             .await?;
-        let limits = rtk_codec::Limits {
-            max_size: rtk_proto::MAX_FRAME_LEN,
-            max_depth: 48,
-            max_seq_len: 65536,
-        };
-        Ok(rtk_codec::from_slice_with_limits(&frame.body, limits)?)
+        Ok(frame.open()?)
     }
 }
