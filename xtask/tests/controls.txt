@@ -57,6 +57,7 @@ rtk-sdk.leave-request
 rtk-sdk.lift-thread
 rtk-sdk.local-rename
 rtk-sdk.locator-key
+rtk-sdk.locator-keys-earlier
 rtk-sdk.mention-result
 rtk-sdk.missed-controls/1
 rtk-sdk.missed-copy/1

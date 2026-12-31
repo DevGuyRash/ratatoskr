@@ -110,7 +110,18 @@ pub(super) async fn dispatch(
                     );
                 }
             };
-            let message = super::message::read(&endpoint, message).await?;
+            let message = match super::message::read(&endpoint, message).await {
+                Err(error) if error.outcome() == Outcome::NotFound => {
+                    // What was said before this member joined is in its archive.
+                    let sdk = endpoint.endpoint();
+                    let held = sdk.archived_message(message).await.map_err(domain)?;
+                    super::message::archived(sdk, vec![held])
+                        .await?
+                        .pop()
+                        .ok_or(error)?
+                }
+                message => message?,
+            };
             crate::api::completed(
                 operation,
                 LocatorView::Message {

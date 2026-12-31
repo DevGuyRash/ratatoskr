@@ -679,7 +679,7 @@ pub const GUARANTEES: &[CatalogEntry] = &[
         detector: "the resolving endpoint",
         procedure: "compare membership and object visibility before resolving",
         detection_latency: "for each resolution",
-        detection_does_not_cover: "metadata visible to the broker",
+        detection_does_not_cover: "metadata visible to the broker. A locator shows a key number, by which anyone can tell that two locators come from the same space until its administrator changes the key. A former member keeps the keys it had and can read from a locator which space and position it names, and none of the content",
         maximum_overshoot: "not applicable",
         bounds: &[],
         capabilities: &["locator"],
