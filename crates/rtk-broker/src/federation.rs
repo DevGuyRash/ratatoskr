@@ -2226,7 +2226,7 @@ where
                     .headers()
                     .get(http::header::SEC_WEBSOCKET_KEY)
                     .cloned();
-                let response = match (request.uri().path(), key) {
+                let mut response = match (request.uri().path(), key) {
                     ("/v1/federation", Some(key)) => {
                         let upgrade = hyper::upgrade::on(&mut request);
                         if let Some(tx) =
@@ -2262,6 +2262,13 @@ where
                         response
                     }
                 };
+                rtk_net::tls::insert_hsts(response.headers_mut());
+                rtk_env::log::note!(
+                    Debug,
+                    rtk_env::log::Step::Network,
+                    "applied strict transport security to peer response",
+                    upgraded = response.status() == http::StatusCode::SWITCHING_PROTOCOLS
+                );
                 Ok::<_, std::convert::Infallible>(response)
             }
         });
