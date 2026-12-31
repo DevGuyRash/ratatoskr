@@ -56,6 +56,11 @@ pub enum Kind {
 }
 
 impl Kind {
+    /// Inbox-only kinds (§6.9) cannot request a wake or trigger local activation.
+    pub fn never_wakes(&self) -> bool {
+        matches!(self, Self::Reaction | Self::Progress)
+    }
+
     /// The core kinds, in the PRD's order.
     pub const CORE: [Kind; 19] = [
         Kind::Text,

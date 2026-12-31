@@ -245,7 +245,7 @@ pub(crate) async fn sequenced<T: SequencedTxn>(
         Payload::Reaction(reaction) => Some(reaction.token),
         _ => None,
     };
-    let target = match about {
+    let target = match about.filter(|target| target.space == message.header.space) {
         Some(target) => txn
             .get(TABLE, place_key(target.seq))
             .await?

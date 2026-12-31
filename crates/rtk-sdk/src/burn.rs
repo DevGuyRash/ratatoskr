@@ -142,7 +142,7 @@ pub(crate) fn derived(
     tx.delete(crate::mention::LOCAL, &key)?;
     tx.delete_prefix(kind::REACTION, &key)?;
     if let Some(rtk_proto::Payload::Reaction(reaction)) = body.map(|b| &b.payload) {
-        let mut slot = seq_key(reaction.target.space, reaction.target.seq);
+        let mut slot = crate::ops::reaction_key(reaction.target);
         slot.extend_from_slice(record.sender.as_bytes());
         if tx
             .get::<(rtk_types::Seq, rtk_proto::ReactionToken)>(kind::REACTION, &slot)?

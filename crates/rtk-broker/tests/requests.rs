@@ -1050,6 +1050,26 @@ async fn wakes(env: Env) {
     let policy = with_reader(owner_id.principal, reader_id.principal);
     let (space, _) = space_with_policy(&mut owner, policy, &mut [&mut member, &mut reader]).await;
 
+    for kind in [Kind::Reaction, Kind::Progress] {
+        let spec = Spec {
+            kind,
+            ..Spec::text()
+        }
+        .wake(WakeLevel::Normal, [member_id.principal]);
+        assert_eq!(
+            refused(&send(&mut owner, space, &spec, b"quiet").await),
+            Outcome::HeaderMismatch
+        );
+    }
+    let reaction = Spec {
+        kind: Kind::Reaction,
+        claim: Some((StateChange::Claim, Generation(1))),
+        ..Spec::text()
+    };
+    assert_eq!(
+        refused(&send(&mut owner, space, &reaction, b"no claim").await),
+        Outcome::HeaderMismatch
+    );
     let urgent = Spec::text().wake(WakeLevel::Urgent, [member_id.principal]);
     let accepted: SendAccepted =
         open_or_refusal(&send(&mut owner, space, &urgent, b"wake up").await).unwrap();

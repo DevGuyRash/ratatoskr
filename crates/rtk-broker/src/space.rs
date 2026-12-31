@@ -3625,6 +3625,18 @@ where
             .transpose()?
             .unwrap_or(Some(Timestamp::UNIX_EPOCH));
         let mut retention_next = self.retention_deadline(&header, now)?;
+        if (header.kind.never_wakes() && header.wake_requested != WakeLevel::None)
+            || (header.kind == Kind::Reaction && header.claimed_state_change.is_some())
+        {
+            rtk_env::log::note!(
+                Refused,
+                rtk_env::log::Step::Delivery,
+                "inbox-only message requested a wake or reaction claimed a state change",
+                space = self.space,
+                outcome = Outcome::HeaderMismatch
+            );
+            return Err(BrokerError::refused(Outcome::HeaderMismatch));
+        }
         if header.kind == Kind::Reaction
             && !self.shared.limiter.allow_identity(
                 "reaction.send",

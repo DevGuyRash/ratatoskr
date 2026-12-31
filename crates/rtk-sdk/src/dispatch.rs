@@ -242,11 +242,6 @@ fn announced(payload: &Payload) -> bool {
     }
 }
 
-/// Kinds that carry no wake (§6.9): an inbox entry only.
-fn never_wakes(kind: &Kind) -> bool {
-    matches!(kind, Kind::Reaction | Kind::Progress)
-}
-
 /// §6.7. Coalesce one sender's replies to the same target for a minute. Across
 /// spaces, at most eight distinct badges per sender in that rolling minute.
 /// This ledger belongs to the endpoint, independent of wakes and model runs.
@@ -378,7 +373,7 @@ pub(crate) fn enqueue(
     let bundled = bundle_state.is_some();
     let state = if let Some(state) = bundle_state {
         state
-    } else if never_wakes(&header.kind) {
+    } else if header.kind.never_wakes() {
         InboxState::InboxOnly
     } else {
         InboxState::Pending

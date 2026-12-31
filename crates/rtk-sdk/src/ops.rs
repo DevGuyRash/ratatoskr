@@ -1642,7 +1642,7 @@ pub(crate) fn apply_sequenced(
         }
         Payload::Reaction(reaction) => {
             // Reactions coalesce per principal and carry no authority (§6.9).
-            let mut key = seq_key(reaction.target.space, reaction.target.seq);
+            let mut key = reaction_key(reaction.target);
             key.extend_from_slice(sender.as_bytes());
             if receive::message(ctx.tx, reaction.target.space, reaction.target.seq)?
                 .is_none_or(|held| held.status != MessageStatus::Burned)
@@ -1722,6 +1722,12 @@ pub(crate) fn addressed(
         Audience::Principals(principals) => principals.contains(&me),
         Audience::ThreadSubscribers => subscribed(tx, record.space, header.thread, me)?,
     })
+}
+
+pub(crate) fn reaction_key(target: MessageRef) -> Vec<u8> {
+    let mut key = seq_key(target.space, target.seq);
+    key.extend_from_slice(target.header_digest.as_bytes());
+    key
 }
 
 fn subscription_key(space: SpaceId, thread: ThreadId, principal: PrincipalId) -> Vec<u8> {
@@ -3176,7 +3182,7 @@ impl Endpoint {
         self.run(move |ctx| {
             let all = ctx
                 .tx
-                .scan::<(Seq, ReactionToken)>(kind::REACTION, &seq_key(target.space, target.seq))?;
+                .scan::<(Seq, ReactionToken)>(kind::REACTION, &reaction_key(target))?;
             Ok(all.into_iter().filter(|(_, (_, t))| *t == token).count())
         })
         .await

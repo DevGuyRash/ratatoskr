@@ -1293,6 +1293,18 @@ pub(crate) fn send_envelope(
 /// As [`queue`], for wake targets that were checked when they were named. The sequencer's answer
 /// names one that has left since.
 pub(crate) fn queue_checked(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<OutboxId> {
+    if (compose.wake != WakeLevel::None && compose.payload.kind().never_wakes())
+        || (matches!(compose.payload, Payload::Reaction(_)) && compose.state_change.is_some())
+    {
+        rtk_env::log::note!(
+            Refused,
+            rtk_env::log::Step::Delivery,
+            "inbox-only message requested a wake or reaction claimed a state change",
+            space = compose.space,
+            outcome = Outcome::HeaderMismatch
+        );
+        return Err(Outcome::HeaderMismatch.into());
+    }
     if compose.attachments.len() > rtk_proto::MAX_ATTACHMENTS {
         return Err(Outcome::Malformed.into());
     }

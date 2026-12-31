@@ -1431,6 +1431,20 @@ async fn mentions_reactions_and_approvals_carry_no_authority() {
     );
 
     // Reactions coalesce per principal and never wake.
+    let mut noisy = Compose::new(
+        p.space,
+        p.thread,
+        Payload::Reaction(rtk_proto::Reaction {
+            target: mention,
+            token: ReactionToken::Seen,
+        }),
+    );
+    noisy.wake = WakeLevel::Normal;
+    noisy.wake_targets.insert(p.alice.principal);
+    assert_eq!(
+        p.bob.endpoint.send(noisy).await.unwrap_err().outcome(),
+        Outcome::HeaderMismatch
+    );
     for token in [ReactionToken::Seen, ReactionToken::Agree] {
         let id = p
             .bob
@@ -1452,6 +1466,19 @@ async fn mentions_reactions_and_approvals_carry_no_authority() {
         p.alice
             .endpoint
             .reactions(mention, ReactionToken::Seen)
+            .await
+            .unwrap(),
+        0
+    );
+
+    let other = MessageRef {
+        header_digest: rtk_types::HeaderDigest::from_bytes([42; 32]),
+        ..mention
+    };
+    assert_eq!(
+        p.alice
+            .endpoint
+            .reactions(other, ReactionToken::Agree)
             .await
             .unwrap(),
         0
