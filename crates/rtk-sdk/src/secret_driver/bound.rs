@@ -391,7 +391,5 @@ pub async fn record_denial(
     let [entry] = entries.as_slice() else {
         return Err(Outcome::Malformed.into());
     };
-    super::queue_ledger(endpoint, space, entry)
-        .await
-        .map(drop)
+    super::queue_ledger(endpoint, space, entry).await.map(drop)
 }
