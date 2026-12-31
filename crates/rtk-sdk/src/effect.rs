@@ -2737,12 +2737,31 @@ impl EffectRunner {
             Err(error) => return Err(error),
         };
         machine.mark_evidence_gap(&key);
-        let event = machine.reconcile(
+        let binding = self.binding_of_self();
+        let sink = self.endpoint.inner.trace.get();
+        let observation = sink.map(|sink| {
+            let input = rtk_delivery::trace::Input::Reconcile {
+                machine: Box::new(machine.clone()),
+                record: Box::new(record.clone()),
+                binding: binding.clone(),
+            };
+            (sink, input)
+        });
+        let resolved = machine.reconcile(
             record.clone(),
-            &self.binding_of_self(),
+            &binding,
             ReconcilerDecision::Authorized,
             now,
-        )?;
+        );
+        if let Some((sink, input)) = observation {
+            sink.record(rtk_env::TraceRecord::new(
+                input.machine(),
+                rtk_codec::to_vec(&input).unwrap_or_default(),
+                rtk_delivery::trace::encode(&resolved).unwrap_or_default(),
+                now,
+            ));
+        }
+        let event = resolved?;
         let dedup = event.dedup_key()?;
         let (journaled, ack) = self.append(client, space, event).await?;
         machine.journal_result(dedup, journaled)?;

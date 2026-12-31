@@ -192,6 +192,8 @@ fn e1_settle(
 async fn e1_contention(env: Env) {
     use rtk_broker::wire::BudgetSettled;
     let broker = env.start(Start::default()).await;
+    let trace = std::sync::Arc::new(rtk_env::MemorySink::new());
+    assert!(broker.running.trace_decisions(trace.clone()));
     let id = env.org.identity();
     let mut client = Client::connect(broker.addr, &env.ca, &id).await;
     let space = funded(&mut client, &id).await;
@@ -236,6 +238,17 @@ async fn e1_contention(env: Env) {
         (result.reserved, result.settled, result.disputed),
         (42, 1, 0)
     );
+    // PRD §15.4: the pure ledger decides every recorded settlement as this server did.
+    let settled = trace.take();
+    let settled: Vec<_> = settled
+        .iter()
+        .filter(|record| record.machine == "runtime.settle")
+        .collect();
+    assert!(!settled.is_empty(), "the server recorded its settlement");
+    for record in settled {
+        let input: rtk_delivery::trace::Input = rtk_codec::from_slice(&record.input).unwrap();
+        assert_eq!(input.settled(record.at).unwrap().unwrap(), record.decision);
+    }
     for (n, r) in replies.iter().enumerate() {
         if n != winners[0] {
             assert_eq!(refused(r), Outcome::PolicyDenied);

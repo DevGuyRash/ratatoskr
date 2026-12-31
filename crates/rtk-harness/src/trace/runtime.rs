@@ -199,6 +199,9 @@ fn replay(record: &TraceRecord, wakes: &mut BTreeMap<SpaceId, Wakes>) -> Result<
         return Err(Error::Malformed);
     }
     Ok(match input {
+        input @ (Input::Settle { .. } | Input::Reconcile { .. }) => {
+            input.settled(at).ok_or(Error::Malformed)??
+        }
         Input::Sequence {
             space,
             generation,

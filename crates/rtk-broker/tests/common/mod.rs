@@ -634,6 +634,8 @@ type AuditRecords<'a> = Pin<
 
 /// A broker running in this process, its store types erased.
 pub trait Running: Send + Sync {
+    /// Record every decision from now on (PRD §15.4). False if a sink is attached already.
+    fn trace_decisions(&self, sink: std::sync::Arc<dyn rtk_env::TraceSink>) -> bool;
     fn audit_records(&self, scope: rtk_proto::Scope) -> AuditRecords<'_>;
     fn checkpoint_journals(
         &self,
@@ -685,6 +687,9 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
+    fn trace_decisions(&self, sink: std::sync::Arc<dyn rtk_env::TraceSink>) -> bool {
+        Self::trace_decisions(self, sink)
+    }
     fn checkpoint_journals(
         &self,
     ) -> Pin<
