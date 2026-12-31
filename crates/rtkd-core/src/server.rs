@@ -62,6 +62,16 @@ pub enum Certificate {
     },
 }
 
+/// The TLS-terminating proxy in front of a broker.
+#[derive(Clone, Debug)]
+pub struct Proxy {
+    /// The authority (PEM) of the client certificate the proxy shows the broker. The broker then
+    /// takes no other connection.
+    pub clients: PathBuf,
+    /// What the certificate members see at the proxy chains to, when that is not a public one.
+    pub authority: Option<PathBuf>,
+}
+
 /// What an operator decides about a new server.
 #[derive(Clone, Debug)]
 pub struct Setup {
@@ -74,6 +84,8 @@ pub struct Setup {
     /// Addresses members use instead of what the host name resolves to; needed for private ones.
     pub addresses: Vec<IpAddr>,
     pub certificate: Certificate,
+    /// A reverse proxy ends TLS in front of the broker (§4.9).
+    pub proxy: Option<Proxy>,
     /// A file with the `[journal.object_store]` tables of a broker's configuration, for a server
     /// whose journals are not to be lost with its disk (§19). Chosen here for good: journals do not
     /// move between stores.
@@ -188,7 +200,11 @@ pub async fn initialize(setup: &Setup) -> Result<Connection> {
         EndpointRuntime::open_as(&layout.operator(), &crate::endpoint::EnrollAs::Person).await?;
     let mut anchor = runtime.broker_anchor().await?;
     anchor.namespace = Some(namespace(&runtime, &anchor, &setup.domain)?);
-    let (tls, authority) = certificate(&broker, destination.host(), &setup.certificate)?;
+    let (tls, own_authority) = certificate(&broker, destination.host(), &setup.certificate)?;
+    let authority = match &setup.proxy {
+        Some(proxy) => read_authority(proxy.authority.as_deref())?,
+        None => own_authority,
+    };
     let connection = Connection {
         broker: RemoteBrokerProvision {
             endpoint: endpoint.clone(),
@@ -196,6 +212,7 @@ pub async fn initialize(setup: &Setup) -> Result<Connection> {
             broker: rtk_sdk::local_broker::key(&broker).map_err(domain)?,
             anchor: anchor.clone(),
             addresses: setup.addresses.clone(),
+            behind_proxy: setup.proxy.is_some(),
         },
         kt: rtk_sdk::local_broker::kt_trust(&broker).map_err(domain)?,
         witness_routes: Default::default(),
@@ -263,6 +280,7 @@ pub fn local_connection(state: &Path) -> Result<Connection> {
             broker: key,
             anchor: rtk_codec::from_slice(&std::fs::read(broker.join(TRUST))?).map_err(domain)?,
             addresses: vec![listen.ip()],
+            behind_proxy: false,
         },
         kt,
         witness_routes: Default::default(),
@@ -358,12 +376,16 @@ fn path_text(path: &Path) -> Result<String> {
 
 /// Prepare the broker's certificate. Returns what its configuration says about it, and the
 /// certificate authority members need, empty for a public one.
-fn certificate(broker: &Path, host: &str, source: &Certificate) -> Result<(Tls, Vec<u8>)> {
-    let authority = |file: &Option<PathBuf>| match file {
+/// A certificate authority for the connection file. None: the public web roots.
+fn read_authority(file: Option<&Path>) -> Result<Vec<u8>> {
+    match file {
         None => Ok(Vec::new()),
         Some(file) => rtk_sdk::provision::certificate_from_pem(&std::fs::read_to_string(file)?)
             .map_err(domain),
-    };
+    }
+}
+
+fn certificate(broker: &Path, host: &str, source: &Certificate) -> Result<(Tls, Vec<u8>)> {
     match source {
         Certificate::PrivateAuthority => {
             let der = issue(broker, host)?;
@@ -395,7 +417,7 @@ fn certificate(broker: &Path, host: &str, source: &Certificate) -> Result<(Tls, 
                     key,
                     acme: None,
                 },
-                authority(root)?,
+                read_authority(root.as_deref())?,
             ))
         }
         Certificate::Acme {
@@ -425,7 +447,7 @@ fn certificate(broker: &Path, host: &str, source: &Certificate) -> Result<(Tls, 
                     key: "tls-key.pem".into(),
                     acme: Some(section),
                 },
-                authority(root)?,
+                read_authority(root.as_deref())?,
             ))
         }
     }
@@ -514,10 +536,18 @@ fn configuration(
         || "# backup_retention_days = ...  # unknown until declared\n".to_owned(),
         |days| format!("backup_retention_days = {days}\n"),
     );
+    let proxy = match &setup.proxy {
+        Some(proxy) => format!(
+            "# TLS ends at a reverse proxy. Its client certificate has to come from this authority.\n\
+             proxy_ca = {}\n",
+            path_text(&std::path::absolute(&proxy.clients)?)?
+        ),
+        None => String::new(),
+    };
     let text = format!(
         "# The broker of this server. `rtkd server init` wrote it; edit it freely, then run\n\
          # `rtkd server check` and restart. It never holds a secret, only the files that do.\n\
-         [server]\nlisten = \"{listen}\"\ntls_cert = {chain}\ntls_key = {key}\n\
+         [server]\nlisten = \"{listen}\"\ntls_cert = {chain}\ntls_key = {key}\n{proxy}\
          \n[state]\ndir = {state}\n\
          # The operator dates log heads. For independent witnesses, see [journal] and\n\
          # `rtkd server witnesses`.\n\

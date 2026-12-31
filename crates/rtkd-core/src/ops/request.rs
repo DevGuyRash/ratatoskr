@@ -123,15 +123,18 @@ pub(super) async fn dispatch(
                         if input.deadline <= now {
                             return Err(Error::refused(Outcome::TimedOut, "request deadline"));
                         }
+                        let longest = endpoint
+                            .endpoint()
+                            .security_bounds()
+                            .await
+                            .map_err(domain)?
+                            .longest_token(true);
                         endpoint
                             .endpoint()
                             .request_capability(
                                 input.space,
                                 input.operation.clone(),
-                                input
-                                    .deadline
-                                    .saturating_since(now)
-                                    .min(rtk_types::defaults::CAPABILITY_TOKEN_LIFETIME),
+                                input.deadline.saturating_since(now).min(longest),
                             )
                             .await
                             .map_err(domain)?

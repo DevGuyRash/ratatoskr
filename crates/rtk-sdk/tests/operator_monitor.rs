@@ -43,6 +43,7 @@ fn observe(
             log_index: index,
             inclusion_proof: log.inclusion(index).unwrap(),
         },
+        earlier: Vec::new(),
         consistency: previous.map_or_else(Vec::new, |old| log.consistency(old).unwrap()),
         trust: rtk_kt::ReleaseTrust {
             signers: pinned.signers,
@@ -341,5 +342,89 @@ async fn operator_changes_need_exact_logged_statements_and_cannot_erase_adverse_
     assert_eq!(
         serde_json::to_value(changes).unwrap()[3]["digest"],
         serde_json::json!(digest)
+    );
+}
+
+fn terms(roles: &[OperatorRole]) -> rtk_kt::OperatorStatement {
+    rtk_kt::OperatorStatement {
+        operator: "test operator".into(),
+        jurisdiction: "test jurisdiction".into(),
+        independence: common::release::trust().witnesses.host_operator,
+        client_ip_retention: "none".into(),
+        session_log_retention: "none".into(),
+        audit_log_retention: "one year".into(),
+        delivery_record_retention: "one week".into(),
+        link_webhook_log_retention: "none".into(),
+        join_request_retention: "none".into(),
+        call_metadata_retention: "none".into(),
+        roles: roles.iter().copied().collect(),
+        encryption_layer: None,
+        at_rest_encryption: "volume encryption".into(),
+        backup_retention_ms: None,
+        legal_demand_policy: "published policy".into(),
+        transparency_report_cadence: "quarterly".into(),
+        gateway_configs: vec![],
+    }
+}
+
+/// PRD §3.8: every change is an event that members see. A server that says A, then B while this
+/// device is away, and then A again has said B, and what it does not show of that time is named.
+#[tokio::test]
+async fn terms_that_came_and_went_while_a_device_was_away_are_shown() {
+    let pki = system_pki();
+    let alice = Member::enroll(&pki, 19041, PrincipalKind::Human).await;
+    let space = alice
+        .endpoint
+        .create_space(
+            pki.template(rtk_policy::SpaceTemplate::Solo),
+            SpaceKind::Solo,
+        )
+        .await
+        .unwrap();
+    let mut log = RecordLog::open(common::release::trust().origin, MemoryStore::new()).unwrap();
+    let sign = |roles: &[OperatorRole]| {
+        rtk_kt::sign_operator_statement(terms(roles), &pki.broker).unwrap()
+    };
+    let (harmless, adverse) = (sign(&[]), sign(&[OperatorRole::Custodian]));
+    let first = observe(&mut log, harmless.clone(), None, pki.now());
+    let head = first.inclusion.checkpoint.head().clone();
+    alice.endpoint.monitor_operator(first).await.unwrap();
+    let label = async || alice.endpoint.space_info(space).await.unwrap().label_text;
+    assert!(!label().await.contains("host operates Custodian"));
+
+    let between = adverse.statement.digest().unwrap().to_vec();
+    assert_eq!(log.append(between.clone()).unwrap(), 1);
+    assert_eq!(log.append(b"somebody else's entry".to_vec()).unwrap(), 2);
+    let mut back = observe(&mut log, harmless, Some(&head), pki.now());
+    let entry = rtk_broker::OperatorEntry {
+        log_index: 1,
+        leaf: between,
+        inclusion_proof: log.inclusion(1).unwrap(),
+        statement: Some(adverse),
+    };
+    // It cannot be passed off for another entry.
+    let mut moved = entry.clone();
+    moved.log_index = 2;
+    back.earlier = vec![moved];
+    assert!(alice.endpoint.monitor_operator(back.clone()).await.is_err());
+
+    back.earlier = vec![entry];
+    alice.endpoint.monitor_operator(back).await.unwrap();
+    let status = alice.endpoint.transparency_status().await.unwrap();
+    let seen = status
+        .operator_changes
+        .iter()
+        .map(|change| (change.log_index, change.statement.roles.len()))
+        .collect::<Vec<_>>();
+    assert_eq!(seen, [(0, 0), (1, 1), (3, 0)]);
+    let gaps = status
+        .operator_gaps
+        .iter()
+        .map(|gap| (gap.from, gap.to))
+        .collect::<Vec<_>>();
+    assert_eq!(gaps, [(2, 2)], "what nobody explained is named");
+    assert!(
+        label().await.contains("host operates Custodian"),
+        "the adverse terms lower the label although they are gone"
     );
 }

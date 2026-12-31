@@ -1002,7 +1002,7 @@ pub(crate) async fn compare(
                 || epoch.space != space
                 || !value
                     .at
-                    .is_fresh(ctx.now, rtk_types::defaults::REVOCATION_FEED_FRESHNESS)
+                    .is_fresh(ctx.now, ctx.bounds()?.revocation_feed_freshness())
                 || crate::contradiction::device_lost(ctx.tx)?
                 || crate::contradiction::lost(ctx.tx, space)?
             {

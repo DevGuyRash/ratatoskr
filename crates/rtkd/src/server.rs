@@ -102,6 +102,16 @@ pub enum Step {
         #[arg(long)]
         to: Option<PathBuf>,
     },
+    /// Have the connection file follow `proxy_ca` in broker.toml, after you put a TLS-terminating
+    /// reverse proxy in front of the broker or took it away.
+    Proxy {
+        #[arg(long)]
+        dir: PathBuf,
+        /// The authority (PEM) of the certificate members see from now on, when it is not a public
+        /// one.
+        #[arg(long, value_name = "FILE")]
+        tls_authority: Option<PathBuf>,
+    },
     /// Go on from a restored backup, after the server's disk was lost. That takes journals in an
     /// object store, which the broker first shows to be complete.
     Resume {
@@ -223,6 +233,13 @@ pub struct InitArgs {
     /// The authority (PEM) your certificate or ACME server chains to, when it is not a public one.
     #[arg(long)]
     tls_authority: Option<PathBuf>,
+    /// A reverse proxy ends TLS in front of the broker: the authority (PEM) of the client
+    /// certificate it shows the broker, which then takes no other connection.
+    #[arg(long, value_name = "FILE", conflicts_with = "acme")]
+    proxy_ca: Option<PathBuf>,
+    /// The authority (PEM) the proxy's own certificate chains to, when it is not a public one.
+    #[arg(long, value_name = "FILE", requires = "proxy_ca")]
+    proxy_authority: Option<PathBuf>,
     /// Order and renew the certificate from this ACME directory.
     #[arg(long, value_name = "URL", requires = "accept_terms")]
     acme: Option<String>,
@@ -276,6 +293,10 @@ impl InitArgs {
                 .unwrap_or_else(|| SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, port))),
             addresses: self.member_addresses,
             certificate,
+            proxy: self.proxy_ca.map(|clients| server::Proxy {
+                clients,
+                authority: self.proxy_authority,
+            }),
             journals: self.journals,
             encryption_layer: self.encryption_layer,
             at_rest_encryption: self.at_rest_encryption,
@@ -296,6 +317,23 @@ pub async fn run(step: Step) -> Result<()> {
             upkeep::renew_certificate(&Layout::new(&dir)?)?;
             println!(
                 "Issued a new certificate for 397 days. The broker still serves the old one.\n\nNext: restart `rtkd server run --dir {}`. Members need nothing new.",
+                dir.display()
+            );
+            Ok(())
+        }
+        Step::Proxy { dir, tls_authority } => {
+            let layout = Layout::new(&dir)?;
+            layout.require()?;
+            let connection = upkeep::follow_proxy(&layout, tls_authority.as_deref())?;
+            println!(
+                "{} now says that {}. Its fingerprint is {}.\n\nNext: restart `rtkd server run --dir {}` and hand the file out. Members can't connect with the earlier one.",
+                layout.connection().display(),
+                if connection.broker.behind_proxy {
+                    "a proxy ends TLS in front of the broker"
+                } else {
+                    "members reach the broker itself"
+                },
+                fingerprint(&connection)?,
                 dir.display()
             );
             Ok(())

@@ -58,23 +58,43 @@ pub(super) async fn dispatch(
             .await
         }
         (OperationId::TemplateList, Request::TemplateList(input)) => {
+            let verified = endpoint
+                .endpoint()
+                .release_verified()
+                .await
+                .map_err(domain)?;
             let mut items = SpaceTemplate::ALL
                 .into_iter()
-                .map(|template| template_view(&endpoint.release_template(template)?))
+                .map(|template| {
+                    template_view(&rtk_policy::TemplateDocument::builtin(template), verified)
+                })
                 .collect::<Result<Vec<_>>>()?;
             for document in crate::templates::installed(endpoint.state_directory()).await? {
-                endpoint
+                // One that no longer stands, as after its root's rotation, does not hide the rest.
+                match endpoint
                     .endpoint()
                     .check_template_publisher(document.clone())
                     .await
-                    .map_err(domain)?;
-                items.push(template_view(&document)?);
+                {
+                    Ok(()) => items.push(template_view(&document, verified)?),
+                    Err(error) => rtk_env::log::note!(
+                        Warn,
+                        rtk_env::log::Step::Policy,
+                        "installed space template left out of the list",
+                        outcome = error.outcome()
+                    ),
+                }
             }
             crate::api::completed(operation, super::thread::page(items, &input)?)
         }
         (OperationId::TemplateGet, Request::TemplateGet(input)) => {
             let template = template_for(&endpoint, &input.template).await?;
-            crate::api::completed(operation, template_view(&template)?)
+            let verified = endpoint
+                .endpoint()
+                .release_verified()
+                .await
+                .map_err(domain)?;
+            crate::api::completed(operation, template_view(&template, verified)?)
         }
         (OperationId::SpaceUpdate, Request::SpaceUpdate(input)) => {
             let current = endpoint
@@ -88,7 +108,7 @@ pub(super) async fn dispatch(
             }
             group.required_proven.extend(input.required_proven);
             if let Some(profile) = input.profile {
-                group.profile = profile_for(profile);
+                group.profile = profile.into();
             }
             if let Some(history) = input.history_policy {
                 group.history = history_for(
@@ -340,7 +360,7 @@ pub(super) async fn dispatch(
         }
         (OperationId::Dm, Request::Dm(input)) => {
             use rtk_api::dto::DmRequest;
-            let template = endpoint.release_template(SpaceTemplate::Direct)?;
+            let template = rtk_policy::TemplateDocument::builtin(SpaceTemplate::Direct);
             let mut choosing = None;
             let direct = match input {
                 DmRequest::FromBridged { from_bridged } => {
@@ -468,7 +488,7 @@ async fn template_for(
     id: &rtk_types::CapabilityId,
 ) -> Result<rtk_policy::TemplateDocument> {
     if let Some(template) = SpaceTemplate::named(id.as_str()) {
-        return endpoint.release_template(template);
+        return Ok(rtk_policy::TemplateDocument::builtin(template));
     }
     let document = crate::templates::installed(endpoint.state_directory())
         .await?
@@ -483,7 +503,10 @@ async fn template_for(
     Ok(document)
 }
 
-fn template_view(template: &rtk_policy::TemplateDocument) -> Result<rtk_api::dto::TemplateView> {
+fn template_view(
+    template: &rtk_policy::TemplateDocument,
+    release_verified: bool,
+) -> Result<rtk_api::dto::TemplateView> {
     Ok(rtk_api::dto::TemplateView {
         id: template
             .id()
@@ -492,7 +515,20 @@ fn template_view(template: &rtk_policy::TemplateDocument) -> Result<rtk_api::dto
         description: match template.publisher {
             rtk_policy::TemplatePublisher::Release => template.template.description().to_owned(),
             rtk_policy::TemplatePublisher::Org(org) => {
-                format!("Published by {org}. Based on {}.", template.template.id())
+                format!(
+                    "Published by {org}. Based on {}: {}",
+                    template.template.id(),
+                    template.template.description()
+                )
+            }
+        },
+        publisher: match template.publisher {
+            rtk_policy::TemplatePublisher::Release if release_verified => {
+                rtk_api::dto::TemplateSource::Release
+            }
+            rtk_policy::TemplatePublisher::Release => rtk_api::dto::TemplateSource::Program,
+            rtk_policy::TemplatePublisher::Org(org) => {
+                rtk_api::dto::TemplateSource::Organization { org }
             }
         },
         confidentiality: template.policy.confidentiality,
@@ -811,12 +847,6 @@ async fn reachable_keys(endpoint: &EndpointRuntime) -> String {
     reason
 }
 
-fn profile_for(profile: rtk_api::dto::CryptoProfile) -> rtk_mls::Profile {
-    match profile {
-        rtk_api::dto::CryptoProfile::Standard => rtk_mls::Profile::Standard,
-        rtk_api::dto::CryptoProfile::LongTermConfidential => rtk_mls::Profile::LongTermConfidential,
-    }
-}
 pub(super) fn history_choice(history: &rtk_mls::HistoryPolicy) -> rtk_api::dto::HistoryPolicy {
     match history {
         rtk_mls::HistoryPolicy::None => rtk_api::dto::HistoryPolicy::None,
@@ -1436,7 +1466,7 @@ pub(super) async fn creation_plan(
     let template = template_for(endpoint, &input.template).await?;
     let options = creation_options(endpoint, input).await?;
     let kind = match template.template {
-        SpaceTemplate::Solo => SpaceKind::Solo,
+        SpaceTemplate::Solo | SpaceTemplate::Paste => SpaceKind::Solo,
         SpaceTemplate::Direct => return Err(Error::malformed("direct template requires dm")),
         _ => SpaceKind::Group,
     };
@@ -1501,7 +1531,7 @@ async fn creation_options(
         (None, Vec::new())
     };
     let group = rtk_mls::GroupPolicy {
-        profile: profile_for(input.profile),
+        profile: input.profile.into(),
         history: history_for(
             input.history_policy,
             input.archive_custodians,

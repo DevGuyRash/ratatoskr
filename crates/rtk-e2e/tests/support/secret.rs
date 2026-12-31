@@ -228,6 +228,7 @@ impl Fixture {
                 broker: broker_key,
                 anchor,
                 addresses: vec![address.ip()],
+                behind_proxy: false,
             };
             std::fs::write(
                 state.path().join("remote-broker.rce"),

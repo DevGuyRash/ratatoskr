@@ -14,7 +14,6 @@ use crate::{Compose, OutboxId, Result, SdkError, SpaceState};
 use rtk_proto::{Audience, ControlPayload, Payload, SecretPayload, Signed};
 use rtk_types::{
     DeviceId, DurationMs, HasOutcome, MessageRef, Outcome, PrincipalId, SpaceId, Timestamp,
-    defaults,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -593,7 +592,7 @@ pub(crate) fn carry(
         && proof
             .statement
             .as_of
-            .is_fresh(ctx.now, defaults::REVOCATION_FEED_FRESHNESS)
+            .is_fresh(ctx.now, ctx.bounds()?.revocation_feed_freshness())
     {
         send(ctx, &key, route, proof)?;
         return Ok(true);
@@ -961,11 +960,11 @@ pub(crate) fn vouched(ctx: &Ctx<'_>, given: &GivenSecret) -> Result<bool> {
     let Some(local) = delivery(ctx, &given.gift)? else {
         return Ok(false);
     };
+    let bound = ctx.bounds()?.revocation_feed_freshness();
     let proof = ctx.tx.get::<Signed<Proof>>(LAST, &local.subject)?;
     Ok(local.message.space == given.message.space
         && proof.is_some_and(|proof| {
             let p = &proof.statement;
-            let bound = defaults::REVOCATION_FEED_FRESHNESS;
             p.end.is_some() || p.as_of.is_fresh(ctx.now, bound)
         }))
 }
@@ -996,7 +995,7 @@ pub(crate) fn standing(ctx: &Ctx<'_>, gift: &SecretGift) -> Result<Option<Secret
     {
         let as_of = at.min(proof.statement.as_of);
         if proof.statement.gift == *gift
-            && as_of.is_fresh(ctx.now, defaults::REVOCATION_FEED_FRESHNESS)
+            && as_of.is_fresh(ctx.now, ctx.bounds()?.revocation_feed_freshness())
         {
             return Ok(Some(SecretStanding::Stands { as_of }));
         }

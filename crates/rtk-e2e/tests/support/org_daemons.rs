@@ -44,6 +44,7 @@ pub async fn blank(issuer: &Daemon) -> (Daemon, String) {
             broker: rtk_sdk::local_broker::key(&broker).unwrap(),
             anchor: issuer.public_bootstrap().anchor,
             addresses: vec![std::net::Ipv4Addr::LOCALHOST.into()],
+            behind_proxy: false,
         })
         .unwrap(),
     )

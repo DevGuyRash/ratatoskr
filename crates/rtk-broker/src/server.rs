@@ -1192,6 +1192,18 @@ where
                 )
             }
         }
+        // What it said before (§3.8), for a monitor that was away.
+        (Method::GET, "/v1/operator-statement/earlier") => {
+            let Some(after) =
+                query_value(request.uri(), "after").and_then(|v| v.parse::<u64>().ok())
+            else {
+                return not_found();
+            };
+            match rtk_codec::to_vec(server.shared.operator.earlier(after)) {
+                Ok(body) => respond(StatusCode::OK, "application/octet-stream", body.into()),
+                Err(_) => not_found(),
+            }
+        }
         (Method::GET, "/v1/operator-statement/consistency") => {
             kt_consistency(server, request).await
         }

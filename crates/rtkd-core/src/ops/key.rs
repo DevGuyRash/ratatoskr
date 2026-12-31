@@ -89,6 +89,11 @@ pub(super) async fn views(
     Option<rtk_authority::ExternalStatus>,
 )> {
     let endpoint = runtime.endpoint();
+    let polling = endpoint
+        .security_bounds()
+        .await
+        .map_err(domain)?
+        .external_key_status_polling();
     let remote = if principal == runtime.principal() {
         None
     } else {
@@ -219,7 +224,7 @@ pub(super) async fn views(
             forges: Vec::new(),
             passkey: binding.attestation().passkey_kind(),
             checked_at: binding.status_high_water(),
-            polling: rtk_types::defaults::EXTERNAL_KEY_STATUS_POLLING,
+            polling,
         });
     }
     let now = endpoint.now();

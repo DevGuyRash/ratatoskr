@@ -175,6 +175,7 @@ impl Pki {
                     signers: Some(self.signers()),
                 },
                 addresses: vec![address.ip()],
+                behind_proxy: false,
             },
             kt: self.kt_trust.clone(),
             witness_routes: Default::default(),
@@ -300,6 +301,17 @@ impl Pki {
         TemplateDocument::builtin(template)
             .sign(&self.release)
             .unwrap()
+    }
+
+    /// An unlisted, sealed group that people are invited to, and that need not be
+    /// host-confidential.
+    pub fn unlisted(&self) -> TemplateDocument {
+        let mut document = TemplateDocument::builtin(SpaceTemplate::Team);
+        document.policy.discoverability = rtk_types::Discoverability::Unlisted;
+        document.policy.history_none = false;
+        document.policy.expansion_hold = false;
+        document.policy.min_label = rtk_types::ConfidentialityLabel::Sealed;
+        document.sign(&self.release).unwrap()
     }
 
     pub fn config(&self, keystore: Arc<MemoryKeyStore>, seed: u64) -> EndpointConfig {

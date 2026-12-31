@@ -231,7 +231,7 @@ impl OrgLog {
             &[],
             &self.kt.witnesses,
             ctx.now,
-            rtk_types::defaults::KT_MAX_STALENESS,
+            ctx.bounds()?.kt_max_staleness(),
             &self.kt.origin,
             &self.kt.log_key,
         )?;

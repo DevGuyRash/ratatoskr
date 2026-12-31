@@ -133,7 +133,8 @@ fn submitted(held: &crate::request::RequestRecord) -> Result<RequestLifecycle> {
         at,
         held.deadline
             .max(at.saturating_add(rtk_types::DurationMs::from_millis(1))),
-    )?;
+    )?
+    .closing_within(held.header.statement.closing_windows());
     if held.deadline <= at {
         lifecycle.record_outcome(Outcome::TimedOut)?;
     }

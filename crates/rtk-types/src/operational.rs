@@ -14,6 +14,43 @@ pub struct RateLimit {
     pub per: DurationMs,
 }
 
+/// How long after a request closed it can still be accepted, and then disputed (PRD §6.5, §25 C1).
+/// The requester's deployment chooses both, and every party has to count the same ones, so they
+/// travel in the request's signed header where they differ from the shipped ones.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClosingWindows {
+    /// See [`Param::AcceptanceDeadline`].
+    pub acceptance: DurationMs,
+    /// See [`Param::DisputeWindow`].
+    pub dispute: DurationMs,
+}
+impl ClosingWindows {
+    /// Longer than any choice that makes sense, and short enough that no party's clock arithmetic
+    /// overflows on what a requester stated.
+    pub const LONGEST: DurationMs = DurationMs::from_days(100 * 365);
+
+    pub fn check(self) -> Result<Self, Outcome> {
+        for (window, parameter) in [
+            (self.acceptance, Param::AcceptanceDeadline),
+            (self.dispute, Param::DisputeWindow),
+        ] {
+            if window > Self::LONGEST {
+                return Err(Outcome::BoundViolated { parameter });
+            }
+        }
+        Ok(self)
+    }
+}
+impl Default for ClosingWindows {
+    fn default() -> Self {
+        Self {
+            acceptance: ACCEPTANCE_DEADLINE,
+            dispute: DISPUTE_WINDOW,
+        }
+    }
+}
+
 /// Every fixed operational default in the registry. Human-readable configuration fills omissions before decoding this complete record.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
@@ -125,11 +162,19 @@ impl Default for OperationalDefaults {
     }
 }
 impl OperationalDefaults {
+    /// What this deployment's own requests state about their closure.
+    pub fn closing_windows(&self) -> ClosingWindows {
+        ClosingWindows {
+            acceptance: self.acceptance_deadline,
+            dispute: self.dispute_window,
+        }
+    }
     /// Check units, all stated maxima, and the relationships the runtime requires.
     pub fn validate(&self) -> Result<(), Outcome> {
         for (parameter, value) in self.values() {
             parameter.check(value)?;
         }
+        self.closing_windows().check()?;
         for (valid, parameter) in [
             (
                 self.webhook_connect_deadline <= self.webhook_attempt_deadline,

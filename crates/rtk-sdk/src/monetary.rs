@@ -592,7 +592,11 @@ impl Endpoint {
                     {
                         return Err(Outcome::PolicyInputStale.into());
                     }
-                    ctx.tx.put(PROVIDER, &key, &(limits, prices, report_key.map(|key| *key)))?;
+                    ctx.tx.put(
+                        PROVIDER,
+                        &key,
+                        &(limits, prices, report_key.map(|key| *key)),
+                    )?;
                     ledger
                 }
                 Command::Prices { ledger, prices } => {

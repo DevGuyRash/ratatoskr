@@ -85,14 +85,18 @@ impl SpaceTemplate {
                  unless created transparent. MLS cost grows with the number of readers: a very \
                  large readership is better served by a listed transparent space with a feed."
             }
-            Self::Paste => "A sealed, unlisted space for a paste.",
+            Self::Paste => {
+                "A sealed note-to-self space for pastes. Nobody else can join. What you share from \
+                 it leaves by a link: use `rtk paste` for one paste."
+            }
         }
     }
 
     /// Built-in template policy before caller edits.
     pub fn policy(self) -> TemplatePolicy {
         let mut policy = match self {
-            Self::Direct | Self::Solo => TemplatePolicy {
+            // A paste is a note to oneself that leaves by a link (§13.10).
+            Self::Direct | Self::Solo | Self::Paste => TemplatePolicy {
                 discoverability: Discoverability::Private,
                 confidentiality: Confidentiality::Sealed,
                 join_mode: rtk_proto::JoinMode::InviteOnly,
@@ -199,22 +203,6 @@ impl SpaceTemplate {
                 approvals_on_e3: false,
                 min_s2_enforcement: None,
                 publishers_only: true,
-                incident_auditor: false,
-                andon_pre_wired: false,
-                min_label: ConfidentialityLabel::Sealed,
-                ..Default::default()
-            },
-            Self::Paste => TemplatePolicy {
-                discoverability: Discoverability::Unlisted,
-                confidentiality: Confidentiality::Sealed,
-                join_mode: rtk_proto::JoinMode::InviteOnly,
-                history_none: false,
-                expansion_hold: false,
-                agents_only: false,
-                anycast: false,
-                approvals_on_e3: false,
-                min_s2_enforcement: None,
-                publishers_only: false,
                 incident_auditor: false,
                 andon_pre_wired: false,
                 min_label: ConfidentialityLabel::Sealed,
@@ -501,7 +489,8 @@ pub enum TemplatePublisher {
 }
 
 impl TemplateDocument {
-    /// Build a built-in document from the release's policy.
+    /// A built-in document of this release. It carries no signature of its own: the release
+    /// signers sign the program that contains it (§7.8), and [`Self::is_builtin`] compares.
     pub fn builtin(template: SpaceTemplate) -> Self {
         Self {
             template,
@@ -511,6 +500,15 @@ impl TemplateDocument {
             apply_grant: None,
             signature: Vec::new(),
         }
+    }
+
+    /// Whether this is exactly what this program was built with. Nothing else may go under the
+    /// release's name without a release signer's own signature.
+    pub fn is_builtin(&self) -> bool {
+        self.publisher == TemplatePublisher::Release
+            && self.custom_id.is_none()
+            && self.apply_grant.is_none()
+            && self.policy == self.template.policy()
     }
 
     /// The name of the signed document, distinct from its base policy.
@@ -590,7 +588,7 @@ impl TemplateDocument {
                 id.parse::<rtk_types::CapabilityId>().is_ok() && SpaceTemplate::named(id).is_none()
             }),
         };
-        if self.signature.len() != 64 || !named {
+        if !self.is_builtin() && self.signature.len() != 64 || !named {
             return Err(PolicyError::InvalidTemplate);
         }
         if self.policy.floor.without_separation() {

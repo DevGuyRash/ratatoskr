@@ -104,6 +104,9 @@ pub const ACTORS: &[ActorTrust] = &[
 /// §18.5. This applies equally to an embedded sequencer.
 pub const SEQUENCER_ASSURANCE: &str = "Sequencer equivocation (verified). A sequencer can give members conflicting orders. Members detect the conflict only when they compare their records. Until then it can go undetected.";
 
+/// §7.4: what renewed and deleted keys protect, and what they do not.
+pub const KEY_RENEWAL: &str = "Every device renews its keys here about once a week. That shuts out somebody who copied its keys and has lost access to it, and nobody who is still in it. An old message can't be opened with a device taken later once every device that received it has deleted its key. Secrets handed over here stay openable until they are revoked or their custodian's key changes.";
+
 pub const HOST_VISIBLE_METADATA: &[&str] = &[
     "The space ID.",
     "The sending principal and device (every submission is authenticated; no sender privacy from the host, §12.8).",

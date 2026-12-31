@@ -835,6 +835,11 @@ enum Command {
         /// Announce over mDNS that a sequencer is present on this network and how to reach it.
         #[arg(long)]
         announce_lan: bool,
+        /// Start nothing. Print the version and settings of every PostgreSQL server the
+        /// configuration names, as it runs now, for the deployment's records.
+        #[cfg(feature = "postgres")]
+        #[arg(long, requires = "config", conflicts_with_all = ["restored", "announce_lan"])]
+        describe_postgres: bool,
         /// Internal authenticated enrollment broker role.
         #[arg(long, hide = true, conflicts_with_all = ["config", "restored", "announce_lan"])]
         enrollment_child: bool,
@@ -2040,6 +2045,8 @@ fn execute(cli: Cli) -> Result<()> {
             config: Some(config),
             restored,
             announce_lan,
+            #[cfg(feature = "postgres")]
+            describe_postgres,
             parent_stdin,
             ..
         } => {
@@ -2057,6 +2064,17 @@ fn execute(cli: Cli) -> Result<()> {
                         service_error(error)
                     };
                     let config = rtk_broker::BrokerConfig::load(&config).map_err(failed)?;
+                    #[cfg(feature = "postgres")]
+                    if describe_postgres {
+                        let servers = config.describe_postgres().await.map_err(service_error)?;
+                        let record = serde_json::json!({
+                            "at": rtk_env::Clock::now(&rtk_env::SystemClock),
+                            "rtkd": env!("CARGO_PKG_VERSION"),
+                            "postgres": servers,
+                        });
+                        println!("{record:#}");
+                        return Ok(());
+                    }
                     if announce_lan && config.server.client_ca.is_none() {
                         // §5.1: a sequencer found on a local network is reached over mutual TLS.
                         return Err(Error::refused(
@@ -2972,6 +2990,16 @@ async fn run(
             .configure_operational_defaults(config.operational().clone())
             .await
             .map_err(service_error)?;
+        endpoint
+            .endpoint()
+            .configure_security_bounds(config.security_bounds()?)
+            .await
+            .map_err(service_error)?;
+        endpoint
+            .endpoint()
+            .configure_release_signers(config.release_signers().to_vec())
+            .await
+            .map_err(service_error)?;
         rtkd_core::consent::apply(&endpoint, &endpoint, config.consent()).await?;
         // As its org's identity authority, the daemon verifies a human's passkey assertions for
         // its configured WebAuthn relying party (§4.2); without one it enrolls no human.
@@ -3005,6 +3033,12 @@ async fn run(
         .await?;
         agents
             .configure_operational_defaults(config.operational())
+            .await?;
+        agents
+            .configure_security_bounds(config.security_bounds()?)
+            .await?;
+        agents
+            .configure_release_signers(config.release_signers())
             .await?;
         let delegates = rtkd_core::delegates::Delegates::default();
         delegates.open(&state_dir, &endpoint, &agents).await?;

@@ -38,6 +38,7 @@ on_both! {
     published_rights_end_at_the_deadline => rights_end;
     repeated_close_does_not_resolve_a_dispute => repeated_close;
     evidence_burns_only_after_the_dispute_window => dispute_close;
+    evidence_burns_after_the_windows_its_request_states => stated_windows;
     a_closed_space_takes_nothing_new_and_stays_closed => space_close;
     acknowledgments_burn_when_the_last_recipient_gave_one => after_ack;
 }
@@ -221,6 +222,56 @@ async fn dispute_close(env: Env) {
     owner.close().await;
     broker.stop().await;
 }
+
+/// PRD §6.5, §25 C1: the server counts what the request's signed header says.
+async fn stated_windows(env: Env) {
+    let clock = Arc::new(rtk_env::ManualClock::new(now()));
+    let broker = env
+        .start(Start {
+            clock: Some(clock.clone()),
+            ..Start::default()
+        })
+        .await;
+    let id = env.org.identity();
+    let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+    let space = create_space(&mut owner).await;
+    let windows = rtk_types::ClosingWindows {
+        acceptance: DurationMs::from_days(1),
+        dispute: DurationMs::from_days(2),
+    };
+    let request = Spec::request(EffectClass::E1);
+    let sent = post(&mut owner, space, 0, &request, |header| {
+        burns_on(header, BurnTrigger::OnDisputeClose);
+        header.claimed_state_change = Some(StateChange::Submit(windows));
+    })
+    .await
+    .unwrap();
+    for change in [StateChange::Claim, StateChange::Complete] {
+        let spec = Spec::claim(request.request, change, Generation(1));
+        post(&mut owner, space, 0, &spec, |_| {}).await.unwrap();
+    }
+    let target = sequenced(&sent).0;
+    for (waited, gone) in [
+        (
+            DurationMs::from_days(3).saturating_sub(DurationMs::from_mins(1)),
+            false,
+        ),
+        (DurationMs::from_mins(2), true),
+    ] {
+        clock.advance(waited);
+        owner.close().await;
+        owner = Client::connect(broker.addr, &env.ca, &id).await;
+        if gone {
+            burns(&mut owner, &broker.key, target).await;
+        } else {
+            settle().await;
+            assert_eq!(burned(&mut owner, &broker.key, target).await, None);
+        }
+    }
+    owner.close().await;
+    broker.stop().await;
+}
+
 fn clock_now(clock: &rtk_env::ManualClock) -> Timestamp {
     rtk_env::Clock::now(clock)
 }

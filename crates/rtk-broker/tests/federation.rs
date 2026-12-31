@@ -19,8 +19,8 @@ use rtk_broker::federation::{MAX_HOPS, Origin, Peer, PeerMessage, Route};
 use rtk_broker::wire::{
     Accepted, AuthorityAck, ChildSend, IdentityLog, IdentityLogRead, IdentityReceipt,
     IdentitySubmit, JoinCardRead, JoinEvidence, KtPublication, KtPublish, KtPublished,
-    OrgRootSubmit, ParentProof, PeerDirectoryRead, PeerDirectoryResult, PostModeration,
-    RevokeSubmit, SecretRevocationAck,
+    OrgRootSubmit, ParentProof, PeerDirectoryRead, PeerDirectoryResult, PingHook, PingHookAction,
+    PolicyChange, PostModeration, RevokeSubmit, SecretRevocationAck, WebhookDeclare,
 };
 use rtk_crypto::{KeyClass, OsRng, SigningKey, VerifyingKey};
 use rtk_proto::{
@@ -28,7 +28,7 @@ use rtk_proto::{
     Frame, Overloaded, Refused, RevocationId, RevocationTarget, Scope, SendAccepted, SessionId,
     SessionResume, Signed, SignedControllerStatement,
 };
-use rtk_types::{EffectClass, Generation, OrgId, Outcome, Seq, SpaceId};
+use rtk_types::{EffectClass, Generation, OrgId, Outcome, RegistrationId, Seq, SpaceId};
 
 on_both! {
     peered_brokers_carry_a_cross_org_space_both_ways => cross_org_space;
@@ -82,6 +82,7 @@ on_both! {
     journals_a_peer_does_not_send_leave_room_to_look_for_a_space => room_beside_journals;
     a_member_reads_a_journal_that_a_slow_partner_keeps => slow_partner_journal;
     a_real_partner_tells_no_private_space_from_a_missing_one => real_partner;
+    a_partners_member_declares_the_webhooks_its_own_endpoint_serves => partner_declares;
     the_next_answer_tells_no_private_space_from_a_missing_one => next_answer;
     a_removed_device_goes_on_at_once => removed_goes_on;
     answers_that_wait_for_a_device_are_bounded => answers_bounded;
@@ -1578,6 +1579,50 @@ async fn real_partner(env: Env) {
     }
     owner.close().await;
     outsider.close().await;
+    pair.a.stop().await;
+    pair.b.stop().await;
+}
+
+/// A member's own endpoint serves an egress or ingest webhook, also in a space of a partner. The
+/// partner's server records that it exists and whose it is. What it would have to send itself, a ping,
+/// it does not take from a member homed elsewhere, for it would learn the sink (§17.3, §18.7).
+async fn partner_declares(env: Env) {
+    let pair = Pair::new(&env).await;
+    let mut alice = Client::connect(pair.a.addr, &env.ca, &env.org.identity()).await;
+    let mut bob = Client::connect(pair.b.addr, &env.ca, &pair.b_org.identity()).await;
+    let (space, _) = space_with(&mut alice, &mut [&mut bob]).await;
+    let declared = |ingest| WebhookDeclare {
+        space,
+        registration: RegistrationId::from_bytes(random16()),
+        ingest,
+    };
+    let answer = bob.call(&declared(false)).await;
+    assert_eq!(refused(&answer), Outcome::PolicyDenied, "without the right");
+    let mut policy = rtk_broker::SpacePolicy::new_private(alice.id.principal);
+    policy.generation = Generation(2);
+    for role in policy.roles.values_mut() {
+        for right in [
+            rtk_broker::policy::rights::WEBHOOK_EGRESS,
+            rtk_broker::policy::rights::WEBHOOK_INGEST,
+            rtk_broker::policy::rights::WEBHOOK_PING,
+        ] {
+            role.insert(rtk_policy::Right::new(right).unwrap());
+        }
+    }
+    let changed = alice.call(&PolicyChange { space, policy }).await;
+    assert!(!changed.is::<Refused>(), "{:?}", changed.open::<Refused>());
+    for ingest in [false, true] {
+        let answer = bob.call(&declared(ingest)).await;
+        assert!(!answer.is::<Refused>(), "{:?}", answer.open::<Refused>());
+    }
+    let ping = PingHook {
+        space,
+        action: PingHookAction::Inspect(RegistrationId::from_bytes(random16())),
+    };
+    let answer = bob.call(&ping).await;
+    assert_eq!(refused(&answer), Outcome::PolicyDenied);
+    alice.close().await;
+    bob.close().await;
     pair.a.stop().await;
     pair.b.stop().await;
 }

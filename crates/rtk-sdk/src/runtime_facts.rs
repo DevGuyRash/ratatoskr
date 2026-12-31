@@ -168,6 +168,7 @@ pub(crate) fn refresh(
     facts: &mut ConfigFacts,
 ) -> Result<()> {
     facts.broker_consent = crate::broker_consent::disclosed(ctx.tx)?;
+    let polling = ctx.bounds()?.external_key_status_polling();
     facts.external_role_stale = crate::identity_bindings::live(ctx, ctx.principal()?)?
         .iter()
         .any(|binding| {
@@ -175,9 +176,9 @@ pub(crate) fn refresh(
                 && binding.compromised_since().is_none()
                 && binding.validity_start() <= ctx.now
                 && ctx.now < binding.expiry()
-                && binding.status_high_water().is_none_or(|at| {
-                    !at.is_fresh(ctx.now, rtk_types::defaults::EXTERNAL_KEY_STATUS_POLLING)
-                })
+                && binding
+                    .status_high_water()
+                    .is_none_or(|at| !at.is_fresh(ctx.now, polling))
         });
     facts.async_replication_only = crate::sequencer::partner(ctx.tx, space)?.is_none()
         && ctx

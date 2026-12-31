@@ -52,6 +52,8 @@ sudo -u ratatoskr rtkd server init --dir /srv/ratatoskr/server --domain example.
 
 `--domain` is your organization's name, and the part after `@` in your members' names. `--address` is where members reach the server, with `:PORT` unless it is 443. The broker listens on `[::]:PORT` by default. Use `--listen IP:PORT` to restrict it or select IPv4. `--member-address` changes where members connect. The last three options in the example are what every member can read about you. The directory's name has at most 80 bytes.
 
+**A reverse proxy that ends TLS in front of the broker** needs a client certificate that it shows the broker. Name that certificate's authority with `--proxy-ca FILE`. The broker then takes no connection but the proxy's. The certificate members see is the proxy's own, so add `--proxy-authority FILE` if it does not chain to a public authority. The connection file says that a proxy ends TLS, and members' devices then prove who they are without the TLS exporter, which would bind them to the proxy alone. The proxy is trusted to pass everything on and for nothing else. If you put a proxy in front of a running server later, or take it away, set or remove `proxy_ca` in the `[server]` table of `broker.toml`, run `rtkd server proxy --dir DIR`, restart, and hand the new connection file out: with the earlier one no device can connect.
+
 What encrypts the server’s metadata on disk? Choose `--encryption-layer` from `volume`, `storage-layer` and `none`. Give the actual method in `--at-rest-encryption` if applicable. How long can a deleted message survive in backups? Add `--backup-retention-days 14` for two weeks or use 0 for no backups. The maximum is 36,525 days. Omit either answer if unknown. Check the result with `rtkd server check`. Members see the signed declaration in `rtk security readers`, space inventories and message explanations. Without both an explicit layer and method and a retention bound, the server runs with §19 storage marked unqualified. This includes `none` and descriptions without a separate layer. A declaration reports operator practice. It cannot verify disk encryption, backup destruction or journal independence. To change it, edit `encryption_layer`, `at_rest_encryption` or `backup_retention_days` under `[operator]` in `broker/broker.toml` and restart.
 
 The signed audit records a device’s first publication under the transparency log’s scope and a recovery by code under the principal’s scope when the identity service accepts the recovery record. A recovery can still be contested. A sender reports grant issuance and declassification on the authenticated submission of the signed grant control or the weaker destination copy. The broker records this report on acceptance with the message reference, device and time. It learns neither the granted rights nor the selected sources from that report. Members verify the sealed decision. A broker cannot independently verify the contents of a sealed message or detect a sender that omits a report.
@@ -506,6 +508,10 @@ For a sequencer that changes address on the local network, configure [LAN discov
 
 Stop `rtkd server run` with Ctrl-C or through your service manager and start it again. Members reconnect by themselves, and what they wrote meanwhile arrives afterwards. To upgrade, stop it, make a backup, replace `rtk` and `rtkd` and start it. Upgrade the server before the members' machines. A backup from before the upgrade lets members read and no more, so it is no way back. Until the first signed release a new version may refuse the server's data: read its release notes first.
 
+### Replace the local server's TLS key
+
+A daemon that runs its own server on this machine keeps two TLS keys in `broker` in its state directory. Its clients accept both. If the first one may have been read by somebody else, stop the daemon, delete `broker/tls-key.pem` and start it again. The second key takes over and a new one is made to follow it. A server set up with `rtkd server init` uses `rtkd server certificate` instead.
+
 ### What runs out
 
 Most things renew themselves while the daemon of whoever holds them runs now and then. These need a person:
@@ -740,6 +746,10 @@ Before the first start of a new cluster, create one private file with `(umask 07
 Provision the operator’s initial log entry once. For Raft you can do this before the election by starting only the first broker with the shared stores, `cluster.seed`, the operator’s `bootstrap_kt` file and the single coordinator. Stop it, remove the bootstrap setting and configure the cluster before starting the nodes. The nodes replay one ordered log from the authority journal. They refuse admissions if they cannot verify it. Different histories from older development builds cannot be joined. Set up a new cluster with empty stores and fresh pins in that case.
 
 To move the operator after a node stops, stop its daemon, install the surviving node’s connection file with `rtk connect` after checking its fingerprint, then restart the same daemon with its existing state. The endpoint and broker key change. The organization, log key and VRF stay pinned. Allow the old leases to expire and Raft to elect a leader. A partition without a majority cannot grant a new Raft lease. If an enrollment was interrupted, repeat it with the original invitation on the original device.
+
+### Record the PostgreSQL servers you run on
+
+`rtkd broker --config broker.toml --describe-postgres` starts nothing. It prints the version and settings of each PostgreSQL server the configuration names, as it runs at that moment. Keep the output with the deployment's records and make a new one after changing the server. Settings that can hold a password, such as `primary_conninfo` and `archive_command`, are named without their value. The inventory of a release describes the server its tests ran on, never yours.
 
 ### Several brokers over one PostgreSQL database
 

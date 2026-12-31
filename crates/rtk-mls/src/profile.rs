@@ -6,26 +6,14 @@ use rtk_types::{Generation, Outcome};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
-/// Named policy, never a strongest-available algorithm negotiation.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum Profile {
-    #[default]
-    Standard,
-    LongTermConfidential,
-}
-impl Profile {
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Standard => "standard",
-            Self::LongTermConfidential => "long-term-confidential",
-        }
-    }
-    pub fn ciphersuite(self) -> Result<Ciphersuite, Error> {
-        match self {
-            Self::Standard => Ok(Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519),
-            Self::LongTermConfidential => Err(Error::UnsupportedProfile(self)),
-        }
+pub use rtk_types::CryptoProfile as Profile;
+
+/// The one suite of a profile, whether or not it is approved. A profile this build has no suite
+/// for is refused, never replaced by another.
+pub fn suite_of(profile: Profile) -> Result<Ciphersuite, Error> {
+    match profile {
+        Profile::Standard => Ok(Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519),
+        Profile::LongTermConfidential => Err(Error::UnsupportedProfile(profile)),
     }
 }
 
@@ -55,6 +43,47 @@ pub struct ApprovedProfiles {
     registry: ProfileRegistry,
 }
 impl ApprovedProfiles {
+    /// What this build can say of its own suites, until a release brings a signed registry. The
+    /// `standard` profile is fixed by §7.2 itself: a suite of RFC 9420. Nobody has recorded a run
+    /// against an independent implementation or a review of ours, so those two stay empty and
+    /// [`Self::missing`] names them. Fill one in only with the record it refers to.
+    pub fn of_this_build() -> Self {
+        Self {
+            registry: ProfileRegistry {
+                generation: Generation(1),
+                suites: vec![SuiteApproval {
+                    suite: u16::from(Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519),
+                    published_specification: "RFC 9420".into(),
+                    independent_interop: String::new(),
+                    review_record: String::new(),
+                }],
+            },
+        }
+    }
+    /// The records §7.2 asks for that the profile's suite does not have.
+    pub fn missing(&self, profile: Profile) -> Vec<&'static str> {
+        let Some(approval) = suite_of(profile)
+            .ok()
+            .and_then(|suite| self.approval(u16::from(suite)))
+        else {
+            return vec!["approved suite"];
+        };
+        [
+            (&approval.published_specification, "published specification"),
+            (
+                &approval.independent_interop,
+                "test against an independent implementation",
+            ),
+            (&approval.review_record, "independent review"),
+        ]
+        .into_iter()
+        .filter(|(record, _)| record.trim().is_empty())
+        .map(|(_, name)| name)
+        .collect()
+    }
+    fn approval(&self, suite: u16) -> Option<&SuiteApproval> {
+        self.registry.suites.iter().find(|s| s.suite == suite)
+    }
     pub fn verify(
         records: &[Signed<ProfileRegistry>],
         pins: &[VerifyingKey],
@@ -107,12 +136,9 @@ impl ApprovedProfiles {
         self.registry.generation
     }
     pub fn require(&self, profile: Profile) -> Result<Ciphersuite, Error> {
-        let cs = profile.ciphersuite()?;
-        if !self
-            .registry
-            .suites
-            .iter()
-            .any(|s| s.suite == u16::from(cs))
+        let cs = suite_of(profile)?;
+        if self.approval(u16::from(cs)).is_none()
+            || profile != Profile::Standard && !self.missing(profile).is_empty()
         {
             return Err(Error::UnsupportedProfile(profile));
         }

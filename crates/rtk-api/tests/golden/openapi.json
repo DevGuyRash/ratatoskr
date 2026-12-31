@@ -4014,6 +4014,11 @@
             ],
             "description": "Only the publisher's signature and identity are checked for these claims."
           },
+          "fetch_protection": {
+            "default": "",
+            "description": "How this read hid the reader from the host: `direct-fetch`, `user-set` for a relay entered by\nhand, or the condition under which a relay of a signed list does.",
+            "type": "string"
+          },
           "name": {
             "type": "string"
           },
@@ -11799,6 +11804,11 @@
         "properties": {
           "label": {
             "$ref": "#/components/schemas/ConfidentialityLabel"
+          },
+          "profile": {
+            "$ref": "#/components/schemas/CryptoProfile",
+            "default": "standard",
+            "description": "What this range was encrypted under. A later change does not protect it any better."
           },
           "reasons": {
             "items": {
@@ -36662,6 +36672,11 @@
           "policy_generation": {
             "$ref": "#/components/schemas/Generation"
           },
+          "profile": {
+            "$ref": "#/components/schemas/CryptoProfile",
+            "default": "standard",
+            "description": "What the space encrypts under now. `label_text` says what the profile protects against."
+          },
           "removal": {
             "anyOf": [
               {
@@ -37500,6 +37515,54 @@
         ],
         "type": "object"
       },
+      "TemplateSource": {
+        "description": "Who vouches for a template (PRD §6.15).",
+        "oneOf": [
+          {
+            "description": "Built into this program, whose release and its signers' signatures were verified here.",
+            "properties": {
+              "by": {
+                "const": "release",
+                "type": "string"
+              }
+            },
+            "required": [
+              "by"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Built into this program, whose release was not verified here.",
+            "properties": {
+              "by": {
+                "const": "program",
+                "type": "string"
+              }
+            },
+            "required": [
+              "by"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Signed by an organization's root key.",
+            "properties": {
+              "by": {
+                "const": "organization",
+                "type": "string"
+              },
+              "org": {
+                "$ref": "#/components/schemas/OrgId"
+              }
+            },
+            "required": [
+              "by",
+              "org"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "TemplateView": {
         "description": "Visible template parameters; additional policy remains signed in its own document.",
         "properties": {
@@ -37519,6 +37582,9 @@
           "id": {
             "$ref": "#/components/schemas/CapabilityId"
           },
+          "publisher": {
+            "$ref": "#/components/schemas/TemplateSource"
+          },
           "required_capabilities": {
             "items": {
               "$ref": "#/components/schemas/CapabilityId"
@@ -37530,6 +37596,7 @@
           "document",
           "id",
           "description",
+          "publisher",
           "confidentiality",
           "discoverability",
           "required_capabilities"

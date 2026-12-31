@@ -762,11 +762,11 @@ async fn recover(
                 Some(members) => members.len() == 1,
                 None => source.members.len() <= 2,
             };
-            let template = runtime.release_template(if alone {
+            let template = rtk_policy::TemplateDocument::builtin(if alone {
                 rtk_policy::SpaceTemplate::Solo
             } else {
                 source.template
-            })?;
+            });
             let proposed = endpoint
                 .propose_reinitialization(space, members, carry, template)
                 .await
@@ -975,10 +975,10 @@ pub(super) async fn confirm(
         } else {
             info.template
         };
-        if let Ok(template) = runtime.release_template(template)
-            && let Err(error) = endpoint
-                .propose_reinitialization(space, None, Vec::new(), template)
-                .await
+        let template = rtk_policy::TemplateDocument::builtin(template);
+        if let Err(error) = endpoint
+            .propose_reinitialization(space, None, Vec::new(), template)
+            .await
         {
             tracing::warn!(outcome = %error.outcome(), "recovery proposal unavailable after acknowledgment");
         }

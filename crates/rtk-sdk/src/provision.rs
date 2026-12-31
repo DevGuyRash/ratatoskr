@@ -31,6 +31,10 @@ pub struct RemoteBrokerProvision {
     /// Operator-approved addresses for the exact origin. Empty: the public addresses its name
     /// resolves to.
     pub addresses: Vec<IpAddr>,
+    /// A reverse proxy ends TLS in front of the broker (§4.9). `ca` and `addresses` are then the
+    /// proxy's.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub behind_proxy: bool,
 }
 
 impl RemoteBrokerProvision {
@@ -111,6 +115,8 @@ struct Broker {
     key: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     addresses: Vec<IpAddr>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    behind_proxy: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     certificate_authority: Option<String>,
 }
@@ -298,6 +304,7 @@ impl Connection {
                 address: self.broker.endpoint.clone(),
                 key: HEXLOWER.encode(&self.broker.broker.to_bytes()),
                 addresses: self.broker.addresses.clone(),
+                behind_proxy: self.broker.behind_proxy,
                 certificate_authority: authority_pem(&self.broker.ca),
             },
             log: Log {
@@ -387,6 +394,7 @@ impl Connection {
                 broker: verifying_key(&file.broker.key)?,
                 anchor,
                 addresses: file.broker.addresses,
+                behind_proxy: file.broker.behind_proxy,
             },
             kt: KtTrust {
                 origin: file.log.origin,
@@ -433,7 +441,8 @@ impl Connection {
                 response_bytes: rtk_proto::MAX_FRAME_LEN,
                 ..Default::default()
             },
-        ))
+        )
+        .behind_proxy(self.broker.behind_proxy))
     }
 
     /// Where the broker's log and operator statement are read, and the log's witnesses are asked

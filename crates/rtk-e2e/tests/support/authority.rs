@@ -979,6 +979,7 @@ impl Org {
             broker: rtk_sdk::local_broker::key(&broker).unwrap(),
             anchor,
             addresses: vec![std::net::Ipv4Addr::LOCALHOST.into()],
+            behind_proxy: false,
         };
         let kt = rtk_sdk::KtTrust {
             origin: format!("rtk.{}/kt/1", pins.namespace),

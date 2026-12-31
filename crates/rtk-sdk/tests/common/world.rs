@@ -234,9 +234,16 @@ pub async fn bare_space<P>(world: &World<P>) -> SpaceId {
 }
 
 pub async fn bare_space_of<P>(world: &World<P>, template: SpaceTemplate) -> SpaceId {
+    bare_space_from(world, world.pki.template(template)).await
+}
+
+pub async fn bare_space_from<P>(
+    world: &World<P>,
+    template: rtk_policy::TemplateDocument,
+) -> SpaceId {
     let endpoint = &world.alice.endpoint;
     let space = endpoint
-        .create_space(world.pki.template(template), SpaceKind::Group)
+        .create_space(template, SpaceKind::Group)
         .await
         .unwrap();
     endpoint.publish_space(&world.client, space).await.unwrap();

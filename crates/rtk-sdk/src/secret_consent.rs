@@ -21,7 +21,7 @@ use rtk_proto::{
 };
 use rtk_types::{
     CustodianClass, DeviceId, DurationMs, EnforcementClass, Generation, MessageRef, MraClass,
-    Outcome, PrincipalId, SecretHandleId, SpaceId, ThreadId, Timestamp, UseClass, defaults,
+    Outcome, PrincipalId, SecretHandleId, SpaceId, ThreadId, Timestamp, UseClass,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -495,7 +495,7 @@ pub(crate) fn answer_offer(
                 PERMITTED,
                 &permit,
                 &(
-                    ctx.clock.saturating_add(defaults::CONSENT_FRESHNESS),
+                    ctx.clock.saturating_add(ctx.bounds()?.consent_freshness()),
                     None::<MessageRef>,
                 ),
             )?;
@@ -507,7 +507,7 @@ pub(crate) fn answer_offer(
                 &(
                     sender,
                     secret,
-                    ctx.now.saturating_add(defaults::CONSENT_FRESHNESS),
+                    ctx.now.saturating_add(ctx.bounds()?.consent_freshness()),
                 ),
             )?;
         }
@@ -574,10 +574,11 @@ fn standing(
     recipient: PrincipalId,
     offered: &OfferedSecret,
 ) -> Result<Option<SecretConsent>> {
+    let freshness = ctx.bounds()?.consent_freshness();
     let Some(held) = ctx
         .tx
         .get::<SecretConsent>(CONSENT, &consent_key(space, device, secret))?
-        .filter(|held| held.at.is_fresh(ctx.now, defaults::CONSENT_FRESHNESS))
+        .filter(|held| held.at.is_fresh(ctx.now, freshness))
     else {
         return Ok(None);
     };
@@ -624,7 +625,7 @@ fn standing(
             || proof.handle != offered.handle
             || proof.generation != offered.generation
             || proof.uses != offered.uses
-            || !proof.at.is_fresh(ctx.now, defaults::CONSENT_FRESHNESS)
+            || !proof.at.is_fresh(ctx.now, freshness)
         {
             return Ok(None);
         }

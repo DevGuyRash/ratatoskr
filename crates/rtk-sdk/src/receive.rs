@@ -678,7 +678,7 @@ fn check_quote(ctx: &Ctx<'_>, record: &SpaceRecord, opened: &Opened) -> Result<(
                         }),
                         feed: &feed,
                         managed: &rtk_retention::derivatives::ManagedQuotes::default(),
-                        max_staleness: rtk_types::defaults::BURN_SYNC_MAX_STALENESS,
+                        max_staleness: ctx.bounds()?.burn_sync_max_staleness(),
                         devices: &roster,
                         broker_key: &crate::sequencer::key_at(
                             ctx,
@@ -842,7 +842,11 @@ fn check_request(
         // Admission uses the actual parent envelope and original sequencing time, before
         // validation receipts or request records can attest the contract (PRD §8.4).
         let envelope = crate::space_management::message_envelope(ctx.tx, record, header)?;
-        rtk_retention::policy::AcceptanceContract::c1(payload.deadline).check_evidence(
+        rtk_retention::policy::AcceptanceContract::evidence(
+            payload.deadline,
+            header.closing_windows(),
+        )
+        .check_evidence(
             &envelope,
             &header.burn_class,
             sequenced_at,
@@ -1022,6 +1026,12 @@ pub(crate) fn operation_authority_constraints(
         revocation_as_of,
     )
     .map_err(|error| error.outcome())?;
+    crate::capability::require_lifetime(
+        ctx,
+        &verification.rights,
+        verification.issued_at,
+        verification.expires,
+    )?;
     crate::governance::require_generation(ctx, record, verification.authority_generation, request)?;
     let role_rights = record.policy.rights_at(sender.principal, ctx.now);
     let rules = record.policy.rules(sender.principal).unwrap_or_default();
@@ -3398,6 +3408,7 @@ fn take_opened(
         }
         judge_item(ctx, record, opened, sender, Boundary::Dispatch)
     });
+    let revocations = ctx.bounds()?.revocation_feed_freshness();
     if !parted
         && !expired_here
         && let Ok(checked) = &judged
@@ -3481,9 +3492,7 @@ fn take_opened(
             if let Some(deadline) = deadline
                 && (facts::marks_in(ctx, record.space)?
                     .revocation
-                    .is_none_or(|(_, read)| {
-                        at.saturating_since(read) > rtk_types::defaults::REVOCATION_FEED_FRESHNESS
-                    })
+                    .is_none_or(|(_, read)| at.saturating_since(read) > revocations)
                     || (header.statement.budget_claim.is_some()
                         && header.statement.policy_generation
                             <= space::header_generation(ctx.tx, record)?

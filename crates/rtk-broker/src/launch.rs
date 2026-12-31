@@ -383,7 +383,57 @@ fn claim(directory: &std::path::Path) -> BrokerResult<()> {
         .map_err(unusable)
 }
 
+/// One PostgreSQL database of a deployment. Where it is stays out: the record goes to others.
+#[cfg(feature = "postgres")]
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct PostgresEvidence {
+    /// The parts of the configuration that name it.
+    pub used_for: Vec<&'static str>,
+    /// What it says of itself.
+    pub server: rtk_store_pg::ServerDescription,
+}
+
 impl BrokerConfig {
+    /// The PostgreSQL servers this deployment runs on, as they run now (§22.2): what each is used
+    /// for, its version and its settings. Empty for a deployment without PostgreSQL.
+    #[cfg(feature = "postgres")]
+    pub async fn describe_postgres(&self) -> BrokerResult<Vec<PostgresEvidence>> {
+        let mut uses: std::collections::BTreeMap<(&str, &std::path::Path), Vec<&'static str>> =
+            Default::default();
+        let mut used = |conninfo, ca, what| {
+            uses.entry((conninfo, ca)).or_default().push(what);
+        };
+        if let StoreConfig::Postgres { conninfo, ca, .. } = &self.store {
+            used(conninfo, ca, "store");
+        }
+        if let JournalTargets::Separate {
+            authority,
+            evidence,
+        } = self.journal.targets()?
+        {
+            for (target, what) in [
+                (authority, "journal.authority"),
+                (evidence, "journal.evidence"),
+            ] {
+                if let JournalTarget::Postgres { conninfo, ca } = target {
+                    used(conninfo, ca, what);
+                }
+            }
+        }
+        if let LeaseConfig::Postgres { conninfo, ca, .. } = &self.lease {
+            used(conninfo, ca, "lease");
+        }
+        let mut found = Vec::new();
+        for ((conninfo, ca), used_for) in uses {
+            let pool = crate::pg::pool(conninfo, &self.state_path(ca), 1)?;
+            found.push(PostgresEvidence {
+                used_for,
+                server: rtk_store_pg::describe_server(&pool).await?,
+            });
+        }
+        Ok(found)
+    }
+
     /// Check every configured primary before claiming a directory, declaring
     /// a restore, starting the operator or initializing any of the shards.
     pub async fn check_primary_layout(&self) -> BrokerResult<()> {

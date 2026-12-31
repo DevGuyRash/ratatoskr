@@ -862,10 +862,10 @@ async fn a_new_device_recovers_with_the_recovery_code_once_in_an_objection_windo
     assert_eq!(made.unwrap(), None);
     // Nobody is asked into a conversation this device could not open, and the refusal says why.
     let refused = async || {
-        let template = n_runtime.release_template(rtk_policy::SpaceTemplate::Direct);
+        let template = rtk_policy::TemplateDocument::builtin(rtk_policy::SpaceTemplate::Direct);
         let asked = n_runtime
             .endpoint()
-            .open_direct(template.unwrap(), f.members[0].principal(), true, None)
+            .open_direct(template, f.members[0].principal(), true, None)
             .await;
         match asked {
             Err(rtk_sdk::SdkError::Withheld(why)) => why,
@@ -1345,6 +1345,7 @@ async fn without_a_server_no_recovery_code_is_made_and_the_person_reads_why() {
         broker: rtk_sdk::local_broker::key(&broker).unwrap(),
         anchor: first.broker_anchor().await.unwrap(),
         addresses: vec![std::net::Ipv4Addr::LOCALHOST.into()],
+        behind_proxy: false,
     };
     std::fs::write(
         f.dirs[0].path().join("remote-broker.rce"),

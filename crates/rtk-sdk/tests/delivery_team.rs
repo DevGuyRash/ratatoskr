@@ -3065,6 +3065,37 @@ async fn acceptance_clock_skew(offset_millis: i64, busy: bool) {
     team.close().await;
 }
 
+/// PRD §6.5, §25 C1: the requester's deployment chooses how long a request can be accepted and
+/// disputed, and every member counts those windows, not its own.
+#[tokio::test]
+async fn every_member_counts_the_windows_the_requester_chose() {
+    let team = Team::new(177).await;
+    let (acceptance, dispute) = (DurationMs::from_days(2), DurationMs::from_days(3));
+    team.alice
+        .endpoint
+        .configure_operational_defaults(rtk_types::OperationalDefaults {
+            acceptance_deadline: acceptance,
+            dispute_window: dispute,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let request = team.submit().await;
+    team.complete(request).await;
+    for (waited, state) in [
+        (DurationMs::ZERO, RequestState::OperationallyClosed),
+        (acceptance, RequestState::Lapsed),
+        (dispute, RequestState::DisputeClosed),
+    ] {
+        team.clock.advance(waited);
+        for member in [&team.alice, &team.bob, &team.carol] {
+            let seen = member.endpoint.request_snapshot(team.space, request).await;
+            assert_eq!(seen.unwrap().unwrap().state, state);
+        }
+    }
+    team.close().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn only_the_workflow_owner_can_attest_completed_compensation() {
     use rtk_delivery::{CoordinationView, WorkflowStep, WorkflowStepState};

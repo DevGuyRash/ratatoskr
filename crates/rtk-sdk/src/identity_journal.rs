@@ -1624,7 +1624,7 @@ fn replay(
         root: root.as_ref(),
         bindings: &bindings,
         kt_head_at,
-        kt_max_staleness: rtk_types::defaults::KT_MAX_STALENESS,
+        kt_max_staleness: ctx.bounds()?.kt_max_staleness(),
         window: rtk_types::defaults::CONTROLLER_OBJECTION_WINDOW,
         suspect: &suspect,
         recorded: &recorded,

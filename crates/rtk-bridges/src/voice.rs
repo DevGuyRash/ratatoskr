@@ -349,6 +349,12 @@ impl<T: PlatformTransport> Bridge<T> {
             .consent_projections(config.space, speakers.clone())
             .await
             .map_err(mapped)?;
+        let freshness = self
+            .endpoint
+            .security_bounds()
+            .await
+            .map_err(mapped)?
+            .consent_freshness();
         // A voice has no policy of its own as a message does, so nothing here narrows it: its
         // speaker's projection decides.
         let policy = DerivativePolicy {
@@ -370,7 +376,7 @@ impl<T: PlatformTransport> Bridge<T> {
                             platform: config.platform.name().into(),
                         },
                         Some(config.id),
-                        rtk_types::defaults::CONSENT_FRESHNESS,
+                        freshness,
                     ),
                     Ok(DerivativeExportDecision::Allowed)
                 )

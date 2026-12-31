@@ -409,6 +409,7 @@ async fn registrations_digests_withholding_and_removal_survive_reopen() {
         bridge_auth(),
         &projections,
         now,
+        rtk_types::defaults::CONSENT_FRESHNESS,
     )
     .unwrap();
     let rendered = String::from_utf8(slack_request(&hidden, &mirror).unwrap().body).unwrap();
@@ -433,6 +434,7 @@ async fn registrations_digests_withholding_and_removal_survive_reopen() {
         bridge_auth(),
         &projections,
         now,
+        rtk_types::defaults::CONSENT_FRESHNESS,
     )
     .unwrap();
     store
@@ -472,6 +474,7 @@ async fn registrations_digests_withholding_and_removal_survive_reopen() {
         bridge_auth(),
         &projections,
         now,
+        rtk_types::defaults::CONSENT_FRESHNESS,
     )
     .unwrap();
     let bounded_body = String::from_utf8(slack_request(&bounded, &mirror).unwrap().body).unwrap();
@@ -485,8 +488,15 @@ async fn registrations_digests_withholding_and_removal_survive_reopen() {
         incoming.origin = MessageOrigin::BridgeAsserted {
             registration: origin,
         };
-        let delivery =
-            Delivery::mirror(&mirror, incoming, bridge_auth(), &projections, now).unwrap();
+        let delivery = Delivery::mirror(
+            &mirror,
+            incoming,
+            bridge_auth(),
+            &projections,
+            now,
+            rtk_types::defaults::CONSENT_FRESHNESS,
+        )
+        .unwrap();
         let request = slack_request(&delivery, &mirror).unwrap();
         assert_eq!(
             String::from_utf8_lossy(&request.body).contains(canary),
@@ -500,6 +510,7 @@ async fn registrations_digests_withholding_and_removal_survive_reopen() {
         bridge_auth(),
         &projections,
         now,
+        rtk_types::defaults::CONSENT_FRESHNESS,
     )
     .unwrap();
     assert!(
@@ -522,6 +533,7 @@ async fn registrations_digests_withholding_and_removal_survive_reopen() {
             authorization,
             &projections,
             now,
+            rtk_types::defaults::CONSENT_FRESHNESS,
         )
         .unwrap();
         for request in [
@@ -549,6 +561,7 @@ async fn registrations_digests_withholding_and_removal_survive_reopen() {
         bridge_auth(),
         &projections,
         now.saturating_add(DurationMs::from_hours(2)),
+        rtk_types::defaults::CONSENT_FRESHNESS,
     )
     .unwrap();
     assert!(
@@ -2560,6 +2573,7 @@ async fn platform_bounds_and_mms_urls_preserve_filtered_content() {
                 bridge_auth(),
                 &consent,
                 now,
+                rtk_types::defaults::CONSENT_FRESHNESS,
             )
             .unwrap()
         };
@@ -2687,6 +2701,7 @@ async fn platform_bounds_and_mms_urls_preserve_filtered_content() {
             bridge_auth(),
             &consent,
             now,
+            rtk_types::defaults::CONSENT_FRESHNESS,
         )
         .unwrap()
         .bound_request(&registration, "sender")

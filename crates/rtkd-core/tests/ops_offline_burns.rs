@@ -1234,7 +1234,7 @@ async fn nobody_burns_a_request_to_leave_or_a_certificate() {
 async fn the_ceiling_a_space_was_made_with_ends_a_control_that_names_none() {
     let mut away = Away::of_three().await;
     let (owner, template) = (&away.f.members[0], rtk_policy::SpaceTemplate::Team);
-    let template = owner.release_template(template).unwrap();
+    let template = rtk_policy::TemplateDocument::builtin(template);
     let mut policy = template.policy.clone();
     policy.andon_pre_wired = true;
     let ceiling = DurationMs::from_secs(20);

@@ -1321,12 +1321,11 @@ pub(crate) fn queue_checked(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<O
             .iter()
             .filter_map(|a| a.attachment.deadline(ctx.now))
             .min();
-        rtk_retention::policy::AcceptanceContract::c1(request.deadline).check_evidence(
-            &envelope,
-            &burn_class,
-            ctx.now,
-            end,
-        )?;
+        rtk_retention::policy::AcceptanceContract::evidence(
+            request.deadline,
+            ctx.operational()?.closing_windows(),
+        )
+        .check_evidence(&envelope, &burn_class, ctx.now, end)?;
     }
     // Protocol replies may be queued while a confirmation is pending; their content is
     // still held by the same preparation/transmission gate as an ordinary message.
@@ -1510,6 +1509,15 @@ pub(crate) fn queue_checked(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<O
             (Some(StateChange::FollowBurn { grant }), generation)
         }
         Some((change, generation)) => (Some(change), generation),
+        // Everybody counts the windows this deployment chose, so the request says so (§6.5).
+        None if kind == Kind::Request => {
+            let windows = ctx.operational()?.closing_windows();
+            (
+                (windows != rtk_types::ClosingWindows::default())
+                    .then_some(StateChange::Submit(windows)),
+                Generation(0),
+            )
+        }
         None => (None, Generation(0)),
     };
     let meta = SendMeta {
@@ -2922,11 +2930,13 @@ fn refresh_stale(ctx: &mut Ctx<'_>, entry: &mut OutboxEntry) -> Result<()> {
     store(ctx.tx, entry)
 }
 
-/// After a burn, commit a self-update so the epoch whose keys sealed the burned message ends
-/// and those keys are erased (§8.1). Waits while another commit of this device is pending.
+/// Commit a self-update: after a burn, so the epoch whose keys sealed the burned message ends and
+/// those keys are erased (§8.1), and on schedule, so that a copy of this device's keys stops
+/// opening the space (§7.4). Waits while another commit of this device is pending.
 fn erase(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
     let record = space::load(ctx.tx, space)?;
-    if !record.erasure_pending || record.pending_commit.is_some() || !record.is_followed() {
+    let owed = record.erasure_pending || record.leaf_renewal_due(ctx.inner.device, ctx.now);
+    if !owed || record.pending_commit.is_some() || !record.is_followed() {
         return Ok(());
     }
     defer_held_prepared(ctx, space)?;
@@ -3120,6 +3130,7 @@ fn sendable<T>(
         // record again, so tell those apart first.
         if !rotating
             && !space.erasure_pending
+            && !space.leaf_renewal_due(ctx.inner.device, ctx.now)
             && !ctx
                 .tx
                 .any_with_prefix(kind::OUTBOX_OPEN, space.space.as_bytes())?

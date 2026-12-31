@@ -281,6 +281,9 @@ pub struct LabelHistoryEntry {
     pub seq: Seq,
     #[schemars(with = "Via<ConfidentialityLabel>")]
     pub label: ConfidentialityLabel,
+    /// What this range was encrypted under. A later change does not protect it any better.
+    #[serde(default)]
+    pub profile: super::CryptoProfile,
     pub reasons: Vec<String>,
 }
 

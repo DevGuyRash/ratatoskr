@@ -1930,7 +1930,7 @@ impl Endpoint {
             let Some(held) = renewable_projection(ctx, space, me)? else {
                 return Ok(None);
             };
-            let half = rtk_types::defaults::CONSENT_FRESHNESS.as_millis() / 2;
+            let half = ctx.bounds()?.consent_freshness().as_millis() / 2;
             if held.value != DerivativeValue::Allow
                 || !record.is_operational()
                 || ctx.now.saturating_since(held.published_at).as_millis() < half
@@ -3642,9 +3642,10 @@ pub(crate) fn finish_item(ctx: &Ctx<'_>, arrival: MessageRef) -> Result<()> {
 }
 
 fn fresh_check(tx: &crate::store::Tx<'_>, key: &[u8], now: Timestamp) -> Result<bool> {
+    let bound = crate::operational::bounds(tx)?.burn_sync_max_staleness();
     Ok(tx
         .get::<Timestamp>(CHECKED, key)?
-        .is_some_and(|at| at.is_fresh(now, rtk_types::defaults::BURN_SYNC_MAX_STALENESS))
+        .is_some_and(|at| at.is_fresh(now, bound))
         && !tx.exists(VERIFIED, key)?
         && !tx.exists(BURNS, key)?)
 }
@@ -3922,9 +3923,12 @@ fn unwatch(tx: &crate::store::Tx<'_>, key: &[u8]) -> Result<()> {
     tx.delete(WATCH, key)
 }
 
-fn next_check(at: Timestamp) -> Timestamp {
-    let third = rtk_types::defaults::BURN_SYNC_MAX_STALENESS.as_millis() / 3;
-    at.saturating_add(DurationMs::from_millis(third + 1))
+fn next_check(tx: &crate::store::Tx<'_>, at: Timestamp) -> Result<Timestamp> {
+    let third = crate::operational::bounds(tx)?
+        .burn_sync_max_staleness()
+        .as_millis()
+        / 3;
+    Ok(at.saturating_add(DurationMs::from_millis(third + 1)))
 }
 
 fn check_at(tx: &crate::store::Tx<'_>, key: &[u8], due: Timestamp) -> Result<()> {
@@ -3952,7 +3956,7 @@ fn due_copies<T: Serialize + serde::de::DeserializeOwned>(
             Ok(copy) => copies.push(copy),
             Err(error) => {
                 tracing::warn!(outcome=%error.outcome(),"projection watch deferred");
-                check_at(tx, key, next_check(now))?;
+                check_at(tx, key, next_check(tx, now)?)?;
             }
         }
     }
@@ -4026,7 +4030,7 @@ impl BrokerClient {
                     unwatch(ctx.tx, &key)?;
                     return Ok(None);
                 };
-                check_at(ctx.tx, &key, next_check(ctx.now))?;
+                check_at(ctx.tx, &key, next_check(ctx.tx, ctx.now)?)?;
                 Ok(Some(held.header))
             })
             .await?
@@ -4072,7 +4076,7 @@ impl BrokerClient {
                     }
                     Ok(proof) => {
                         let at = proof.answer.statement.checked_at;
-                        if !at.is_fresh(ctx.now, rtk_types::defaults::BURN_SYNC_MAX_STALENESS)
+                        if !at.is_fresh(ctx.now, ctx.bounds()?.burn_sync_max_staleness())
                             || ctx
                                 .tx
                                 .get::<Timestamp>(CHECKED, &key)?
@@ -4082,7 +4086,7 @@ impl BrokerClient {
                             return Ok(None);
                         }
                         ctx.tx.put(CHECKED, &key, &at)?;
-                        check_at(ctx.tx, &key, next_check(at))?;
+                        check_at(ctx.tx, &key, next_check(ctx.tx, at)?)?;
                     }
                     Err(error) => {
                         ctx.tx.put(UNCONFIRMED, &key, &())?;
@@ -4473,7 +4477,7 @@ fn author_consent_at(
             &projections,
             kind,
             None,
-            rtk_types::defaults::CONSENT_FRESHNESS,
+            ctx.bounds()?.consent_freshness(),
         )?
     };
     if decision != rtk_policy::DerivativeExportDecision::Allowed {
@@ -4564,7 +4568,7 @@ fn a_backlog_cannot_extend_a_source_check() {
             let batch = due_copies::<u64>(tx, now, &Default::default())?;
             assert_eq!(batch.len(), 32);
             for id in batch {
-                check_at(tx, &id.to_be_bytes(), next_check(now))?;
+                check_at(tx, &id.to_be_bytes(), next_check(tx, now)?)?;
             }
         }
         assert!(!fresh_check(tx, &last, now)?);
@@ -4592,7 +4596,7 @@ fn only_overdue_copies_are_polled_oldest_first() {
             tx.put(WATCH, &key, &copy)?;
             let checked = Timestamp::from_millis(1_000_000 - age);
             tx.put(CHECKED, &key, &checked)?;
-            check_at(tx, &key, next_check(checked))?;
+            check_at(tx, &key, next_check(tx, checked)?)?;
         }
         assert_eq!(due_copies::<u64>(tx, now, &Default::default())?, [3, 2]);
         Ok(())

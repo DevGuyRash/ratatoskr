@@ -140,7 +140,7 @@ const MAX_RESTRICTED_REGISTERS: usize = 256;
 /// join it.
 pub(crate) fn policy_shape(ctx: &Ctx<'_>, policy: &SpacePolicy, group: &GroupPolicy) -> Result<()> {
     // PC-13 also applies before a fork can request approval or a policy can be queued.
-    group.profile.ciphersuite()?;
+    rtk_mls::suite_of(group.profile)?;
     if policy.tightenings.iter().any(|r| !r.valid()) {
         return Err(Outcome::PolicyDenied.into());
     }

@@ -1028,3 +1028,29 @@ async fn members_can_require_their_implemented_optional_mechanisms() {
     a.close().await;
     b.close().await;
 }
+
+/// PRD §23.4: whose withdrawal counts is what the deployment's configuration says, and changes
+/// with it.
+#[tokio::test]
+async fn a_release_signer_the_deployment_names_withdraws() {
+    let pki = common::system_pki();
+    let alice = Member::enroll(&pki, 9811, PrincipalKind::Human).await;
+    let signer = SigningKey::generate(&mut SeededRng::from_u64(9812), KeyClass::ReleaseSigner);
+    let signed = Signed::sign(
+        CapabilityWithdrawal {
+            capability: "locator".parse().unwrap(),
+            withdrawn_at: pki.now(),
+            reason: "found broken".into(),
+        },
+        &signer,
+    )
+    .unwrap();
+    let withdraw = || alice.endpoint.withdraw_capability(signed.clone());
+    assert!(withdraw().await.is_err());
+    alice
+        .endpoint
+        .configure_release_signers(vec![signer.verifying_key()])
+        .await
+        .unwrap();
+    assert!(withdraw().await.unwrap());
+}

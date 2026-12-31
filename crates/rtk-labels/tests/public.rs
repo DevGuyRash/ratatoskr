@@ -109,6 +109,7 @@ fn base_input() -> LabelInputs {
         member_embedded_sequencer: false,
         operator: OperatorStatementEffects::default(),
         violated_bounds: BTreeSet::new(),
+        profile: Default::default(),
     }
 }
 

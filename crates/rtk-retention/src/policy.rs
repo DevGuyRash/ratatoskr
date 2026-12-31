@@ -2,8 +2,8 @@
 
 use rtk_proto::HeaderBurnClass;
 use rtk_types::{
-    BurnClass, BurnTrigger, DurationMs, Generation, Outcome, PrincipalId, RetentionClass,
-    Timestamp, defaults,
+    BurnClass, BurnTrigger, ClosingWindows, DurationMs, Generation, Outcome, PrincipalId,
+    RetentionClass, Timestamp,
 };
 use serde::{Deserialize, Serialize};
 
@@ -67,7 +67,7 @@ impl Envelope {
     ) -> Result<Self, Error> {
         let ceiling = match ceiling {
             Ceiling::Default if burn_enabled => {
-                Some(default_ceiling(floor, defaults::BURN_CEILING)?)
+                Some(default_ceiling(floor, rtk_types::defaults::BURN_CEILING)?)
             }
             Ceiling::Default | Ceiling::Infinite => None,
             Ceiling::Finite(c) => Some(c),
@@ -479,23 +479,23 @@ pub fn tighten(original: &HeaderBurnClass, additional: &HeaderBurnClass) -> Head
 pub struct AcceptanceContract {
     pub independently_reproducible: bool,
     pub request_deadline: Timestamp,
-    pub acceptance_deadline: DurationMs,
-    pub dispute_window: DurationMs,
+    pub windows: ClosingWindows,
 }
 
 impl AcceptanceContract {
-    pub fn c1(request_deadline: Timestamp) -> Self {
+    /// Evidence that stays reproducible until a request due at `request_deadline` can no longer be
+    /// disputed.
+    pub fn evidence(request_deadline: Timestamp, windows: ClosingWindows) -> Self {
         Self {
             independently_reproducible: true,
             request_deadline,
-            acceptance_deadline: defaults::ACCEPTANCE_DEADLINE,
-            dispute_window: defaults::DISPUTE_WINDOW,
+            windows,
         }
     }
     pub fn retain_until(&self) -> Result<Timestamp, Error> {
         add(
-            add(self.request_deadline, self.acceptance_deadline)?,
-            self.dispute_window,
+            add(self.request_deadline, self.windows.acceptance)?,
+            self.windows.dispute,
         )
     }
 

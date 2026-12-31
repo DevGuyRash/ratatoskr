@@ -612,7 +612,7 @@ fn check_head(
         || cursor.generation > value.head.generation
         || !value
             .at
-            .is_fresh(ctx.now, rtk_types::defaults::REVOCATION_FEED_FRESHNESS)
+            .is_fresh(ctx.now, ctx.bounds()?.revocation_feed_freshness())
     {
         return Err(gap());
     }

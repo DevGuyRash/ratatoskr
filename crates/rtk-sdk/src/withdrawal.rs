@@ -22,6 +22,7 @@ use crate::{Endpoint, Result, SdkError};
 /// The domain control that carries a withdrawal into a space.
 pub(crate) const CONTROL: &str = "rtk-sdk.withdrawal";
 const WITHDRAWALS: &[u8] = b"capability-withdrawals";
+const RELEASE_SIGNERS: &[u8] = b"release-signers";
 
 /// The withdrawals this endpoint applied.
 pub(crate) fn withdrawals(tx: &Tx<'_>) -> Result<Withdrawals> {
@@ -60,11 +61,21 @@ pub(crate) fn require_mandatory(tx: &Tx<'_>) -> Result<()> {
     Ok(())
 }
 
+/// The release signers this deployment named, and those the endpoint was opened with.
+pub(crate) fn release_signers(ctx: &Ctx<'_>) -> Result<Vec<rtk_crypto::VerifyingKey>> {
+    let mut signers: Vec<rtk_crypto::VerifyingKey> = ctx
+        .tx
+        .get(kind::SINGLETON, RELEASE_SIGNERS)?
+        .unwrap_or_default();
+    signers.extend(ctx.inner.trust.release_signers.iter().cloned());
+    Ok(signers)
+}
+
 /// Apply `signed`; when it withdrew something new here, keep it and pass it into every space
 /// this endpoint belongs to.
 fn apply(ctx: &mut Ctx<'_>, signed: &Signed<CapabilityWithdrawal>) -> Result<bool> {
     let mut current = withdrawals(ctx.tx)?;
-    let fresh = current.apply(signed, &ctx.inner.trust.release_signers)?;
+    let fresh = current.apply(signed, &release_signers(ctx)?)?;
     if fresh {
         ctx.tx.put(kind::SINGLETON, WITHDRAWALS, &current)?;
         crate::identity_journal::broadcast(ctx, CONTROL, &rtk_codec::to_vec(signed)?)?;
@@ -119,6 +130,16 @@ pub(crate) fn receive(ctx: &mut Ctx<'_>, bytes: &[u8]) -> Result<()> {
 }
 
 impl Endpoint {
+    /// Take the release signers the deployment names, in place of those named before. A withdrawal
+    /// applied under an earlier one stays.
+    pub async fn configure_release_signers(
+        &self,
+        signers: Vec<rtk_crypto::VerifyingKey>,
+    ) -> Result<()> {
+        self.run(move |ctx| ctx.tx.put(kind::SINGLETON, RELEASE_SIGNERS, &signers))
+            .await
+    }
+
     /// Apply a release signer's withdrawal of a broken mechanism (§23.4). Returns whether it
     /// withdrew something not withdrawn here before; either way the mechanism is refused from
     /// now on.

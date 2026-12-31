@@ -58,7 +58,7 @@ pub struct TrustAnchors {
     pub org_roots: Vec<OrgRoot>,
     /// The home broker's key: it signs annotations, broker receipts and session challenges.
     pub broker: VerifyingKey,
-    /// Release signers for built-in space templates.
+    /// Release signers, beside those of [`Endpoint::configure_release_signers`].
     pub release_signers: Vec<VerifyingKey>,
 }
 
@@ -1222,7 +1222,7 @@ impl Endpoint {
     ) -> Result<()> {
         self.run_changed(move |ctx| {
             let log = crate::partner::OrgLog::own(&ctx.inner.trust);
-            let max_age = rtk_types::defaults::KT_MAX_STALENESS;
+            let max_age = ctx.bounds()?.kt_max_staleness();
             let Some(head) =
                 crate::transparency::judge_checkpoint(ctx, &log, &checkpoint, &consistency)?
             else {

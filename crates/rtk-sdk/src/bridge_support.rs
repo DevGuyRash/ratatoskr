@@ -953,13 +953,14 @@ impl Endpoint {
                 return crate::derivation::publish_withdrawal(ctx, &record);
             }
             let waits = crate::derivation::renewable_projection(ctx, space, me)?.is_none();
+            let half = ctx.bounds()?.consent_freshness().as_millis() / 2;
             let aged = old.as_ref().is_some_and(|old| {
                 !waits
                     && ctx
                         .now
                         .as_millis()
                         .saturating_sub(old.published_at.as_millis())
-                        >= rtk_types::defaults::CONSENT_FRESHNESS.as_millis() / 2
+                        >= half
             });
             if named == held && (named.is_empty() || !aged) {
                 return Ok(None);

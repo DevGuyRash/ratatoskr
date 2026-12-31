@@ -816,7 +816,7 @@ async fn round<G: Gate + 'static>(
         credential: handle,
     };
     let spaces = role.config.spaces.clone();
-    let pair_template = runtime.release_template(rtk_policy::SpaceTemplate::Team)?;
+    let pair_template = rtk_policy::TemplateDocument::builtin(rtk_policy::SpaceTemplate::Team);
     let reads = if role.config.inbound.is_some() {
         None
     } else if role.platform == BridgePlatform::Slack {

@@ -615,7 +615,7 @@ fn opened(
     feed.check_gate(
         rtk_retention::feed::GatedAction::GatewayDerivative,
         ctx.now,
-        rtk_types::defaults::BURN_SYNC_MAX_STALENESS,
+        ctx.bounds()?.burn_sync_max_staleness(),
     )?;
     if held.header.statement.burn_class.is_per_principal() {
         return Ok(Err(Outcome::NotVisible));

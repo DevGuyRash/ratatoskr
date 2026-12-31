@@ -327,6 +327,7 @@ async fn certified(org: &mut Org) -> (Offline, RemoteBrokerProvision, Watched, P
         broker: rtk_sdk::local_broker::key(&broker).unwrap(),
         anchor,
         addresses: vec![std::net::Ipv4Addr::LOCALHOST.into()],
+        behind_proxy: false,
     };
     let origin = format!("rtk.{}/kt/1", pins.namespace);
     let binary = rtk_testkit::bin_path("rtkd", "rtkd");

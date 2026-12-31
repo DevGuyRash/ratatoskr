@@ -1005,6 +1005,7 @@ pub fn space_view(info: &rtk_sdk::SpaceInfo) -> rtk_api::dto::SpaceView {
         space: info.space,
         name: info.name.clone(),
         confidentiality: info.confidentiality,
+        profile: info.profile.into(),
         discoverability: info.discoverability,
         label: info.label,
         policy_generation: info.policy_generation,

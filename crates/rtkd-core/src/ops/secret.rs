@@ -1198,6 +1198,12 @@ async fn plan_record(
         .map_err(domain)?
         .retention_ceiling;
     let created_at = endpoint.endpoint().now();
+    let revocation_freshness = endpoint
+        .endpoint()
+        .security_bounds()
+        .await
+        .map_err(domain)?
+        .revocation_feed_freshness();
     let mut policy = policy_from_input(
         metadata,
         principal,
@@ -1206,6 +1212,7 @@ async fn plan_record(
         slot,
         // Whether another host builds the cell is for its custodian to say at the use.
         !local || !matches!(info.t_cell, rtk_custodian::TCellStatus::Unavailable { .. }),
+        revocation_freshness,
         custodian,
     )
     .await?;
@@ -1356,7 +1363,16 @@ async fn plan_record(
         )
         .await
         .map_err(domain)?;
-    let bundle = crate::secret_state::policy_bundle(&policy, &issuer, endpoint.endpoint().now())?;
+    let bundle = crate::secret_state::policy_bundle(
+        &policy,
+        &issuer,
+        endpoint.endpoint().now(),
+        endpoint
+            .endpoint()
+            .security_bounds()
+            .await
+            .map_err(domain)?,
+    )?;
     let request = IngestRequest {
         space: metadata.space,
         display_name: metadata.display_name.clone(),
@@ -1492,6 +1508,11 @@ pub(crate) async fn plan_deposit(
                 &held.policy,
                 &crate::secret_state::issuer(keys.as_ref(), &held)?,
                 endpoint.endpoint().now(),
+                endpoint
+                    .endpoint()
+                    .security_bounds()
+                    .await
+                    .map_err(domain)?,
             )?;
             record = held;
         }
@@ -1733,6 +1754,7 @@ pub(super) async fn classify(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn policy_from_input(
     input: &rtk_api::dto::SecretMetadataInput,
     principal: rtk_types::PrincipalId,
@@ -1740,6 +1762,7 @@ async fn policy_from_input(
     previous: Option<&UsePolicy>,
     slot: &Slot,
     t_cell: bool,
+    revocation_freshness: rtk_types::DurationMs,
     custodian: &crate::custody::CustodianPeer,
 ) -> Result<UsePolicy> {
     // Veiled execution needs the T-CELL hardware cell (§7.11). Creating a secret that can never
@@ -1855,7 +1878,7 @@ async fn policy_from_input(
         require_attested: input.policy.require_attested,
         q_l: input.policy.q_l,
         carry_key: None,
-        revocation_freshness: rtk_types::defaults::REVOCATION_FEED_FRESHNESS,
+        revocation_freshness,
     })
 }
 
@@ -2490,7 +2513,7 @@ pub fn render_activation(
         let _ = writeln!(
             text,
             "Whoever else has it stops within {} minutes after you take it back on the device you share it from. A server that hides this from them on purpose can keep them going for up to {} hours. They also have to stop when that device was off for that long.",
-            rtk_types::defaults::REVOCATION_FEED_FRESHNESS.as_millis() / 60_000,
+            policy.revocation_freshness.as_millis() / 60_000,
             rtk_sdk::SECRET_WORD_LASTS.as_millis() / 3_600_000,
         );
     }
@@ -3513,6 +3536,12 @@ async fn confirm_reveal(
         decision.recipient,
         holder,
         now,
+        endpoint
+            .endpoint()
+            .security_bounds()
+            .await
+            .map_err(domain)?
+            .longest_token(true),
     )?;
     let evidence = if peer(context)?.stands_apart() {
         let found = recipients::evidence(&endpoint, decision.recipient, confirmed.device).await?;
