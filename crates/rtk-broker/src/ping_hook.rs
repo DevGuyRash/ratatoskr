@@ -14,6 +14,7 @@ use crate::{
     wire::{self, PingHookAction, PingHookStatus},
 };
 use rtk_crypto::OsRng;
+use rtk_env::log::{Step, note};
 use rtk_proto::{DedupKey, Scope};
 use rtk_store::{JournalApplier, JournalStore, PrimaryStore};
 use rtk_types::{
@@ -525,8 +526,14 @@ where
         let mut wait = ROUND;
         loop {
             let result = round(&broker, kept, id).await;
-            // A partner that cannot be reached is asked less often.
-            let away = |error: &BrokerError| error.outcome() == Outcome::TargetUnavailable;
+            // A partner that cannot be reached is asked less often, and so is a space that gives the
+            // owner no right to it now: a role can give it back, and the pings go on by themselves.
+            let away = |error: &BrokerError| {
+                matches!(
+                    error.outcome(),
+                    Outcome::TargetUnavailable | Outcome::PolicyDenied
+                )
+            };
             wait = match result.as_ref().is_err_and(away) {
                 true => (wait * 2).min(LONGEST_ROUND),
                 false => ROUND,
@@ -535,11 +542,20 @@ where
                 Ok(true) => {}
                 Ok(false) => break,
                 Err(error)
-                    if matches!(error.outcome(), Outcome::NotFound | Outcome::PolicyDenied)
+                    if error.outcome() == Outcome::NotFound
                         || broker.member_hooks.not_admitted(kept, &error.outcome()) =>
                 {
                     tracing::debug!(space = %kept, "ping registration no longer authorized");
                     break;
+                }
+                Err(error) if error.outcome() == Outcome::PolicyDenied => {
+                    note!(
+                        Debug,
+                        Step::Delivery,
+                        "ping registration waits for its right",
+                        space = kept,
+                        outcome = Outcome::PolicyDenied
+                    );
                 }
                 Err(error) => tracing::warn!(space = %kept, %error, "retrying ping round"),
             }
@@ -670,6 +686,9 @@ where
         space: hook.registration.config().space,
         kept,
     };
+    if partner_hook::ended(shared, kept, id, &hook.owner).await? {
+        return Ok(false);
+    }
     live(shared, place, &hook, Ask::Standing).await?;
     let now = shared.now();
     let mut changed = false;

@@ -8,6 +8,7 @@ use crate::{
     wire::{self, MemberHookAction, MemberHookStatus},
 };
 use rtk_crypto::OsRng;
+use rtk_env::log::{Step, note};
 use rtk_proto::{RegistrationKind, Signed};
 use rtk_store::{JournalApplier, JournalStore, PrimaryStore, SequencedTxn, StateTable};
 use rtk_types::{DeviceId, DurationMs, Generation, MessageRef, OpClass, Outcome, SpaceId};
@@ -735,11 +736,22 @@ where
                 Ok(None) => break,
                 Ok(Some(online)) => online,
                 Err(ref e)
-                    if matches!(e.outcome(), Outcome::NotFound | Outcome::PolicyDenied)
+                    if e.outcome() == Outcome::NotFound
                         || broker.member_hooks.not_admitted(kept, &e.outcome()) =>
                 {
                     tracing::debug!(space=%kept,"member transport no longer authorized");
                     break;
+                }
+                // `visit` ends what was removed or revoked. A role can give the right back.
+                Err(ref e) if e.outcome() == Outcome::PolicyDenied => {
+                    note!(
+                        Debug,
+                        Step::Delivery,
+                        "member transport waits for its right",
+                        space = kept,
+                        outcome = Outcome::PolicyDenied
+                    );
+                    false
                 }
                 Err(e) => {
                     tracing::warn!(space=%kept,%e,"retrying member transport");
@@ -794,11 +806,7 @@ where
         kept,
     };
     if binding.registration.state(shared.now()) != State::Verified
-        || authority(shared)
-            .registration_removed(kept, cfg.id)
-            .await?
-            .is_some()
-        || shared.is_revoked(cfg.registrant, device).await?
+        || partner_hook::ended(shared, kept, cfg.id, &binding.owner()).await?
     {
         binding
             .save(shared, place, Some(bytes), false, false)
@@ -938,7 +946,6 @@ where
                     if carries_body {
                         messages.push((message.header.statement, annotation.delivered_at));
                     } else {
-                        use rtk_env::log::{Step, note};
                         note!(
                             Debug,
                             Step::Delivery,

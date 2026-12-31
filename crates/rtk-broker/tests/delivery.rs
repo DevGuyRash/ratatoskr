@@ -29,6 +29,7 @@ on_both! {
     sender_heads_recover_after_upgrade => sender_upgrade;
     concurrent_preparations_share_one_sender_position => sender_position;
     member_transport_recovers_the_cursor_and_preserves_burn_and_epoch_order => member_transport;
+    pings_go_on_when_the_right_to_them_comes_back => returned_ping_right;
     legacy_burn_pages_redact_delivery_history_without_rewriting_the_journal => legacy_burn_page;
     legal_holds_supersede_old_ceilings_and_replay_before_expiry => hold_before_automatic_expiry;
     automatic_time_triggers_retain_checkable_proofs => automatic_time_burn;
@@ -4401,6 +4402,97 @@ async fn member_transport(env: Env) {
         Outcome::PolicyDenied
     );
     bob.close().await;
+    broker.stop().await;
+}
+
+/// PRD §10.6, §12.2: a ping goes out by its registration's capability. While that right is taken away
+/// none does, and once a role gives it back they go on, without a restart or a new registration.
+async fn returned_ping_right(env: Env) {
+    use rtk_broker::wire::{
+        PingHook, PingHookAction as Action, PingHookStatus, PolicyChange, SpaceCreate, SpaceCreated,
+    };
+    let sink = rtk_testkit::WebhookSink::start(&env.ca).await;
+    let network = rtk_net::Network::https(
+        &[sink.url()],
+        &[env.ca.cert_der().to_vec()],
+        &[(
+            sink.url().trim_end_matches("/hook").to_owned(),
+            vec!["127.0.0.1".parse().unwrap()],
+        )],
+        std::sync::Arc::new(rtk_env::SystemClock),
+    )
+    .unwrap();
+    let broker = env
+        .start(Start {
+            member_network: Some(network),
+            ..Start::default()
+        })
+        .await;
+    let owner = env.org.identity();
+    let mut client = Client::connect(broker.addr, &env.ca, &owner).await;
+    let space = rtk_types::SpaceId::from_bytes(random16());
+    let policy = |generation, pings: bool| {
+        let mut policy = rtk_broker::SpacePolicy::new_private(owner.principal);
+        policy.generation = Generation(generation);
+        if pings {
+            let ping = rtk_policy::Right::new("webhook:register:ping").unwrap();
+            policy.roles.get_mut("owner").unwrap().insert(ping);
+        }
+        policy
+    };
+    open_or_refusal::<SpaceCreated>(
+        &client
+            .call(&SpaceCreate {
+                space,
+                epoch: 0,
+                policy: policy(1, true),
+                retention: None,
+            })
+            .await,
+    )
+    .unwrap();
+    let id = rtk_types::RegistrationId::from_bytes(random16());
+    let request = |action| PingHook { space, action };
+    let declared = open_or_refusal::<PingHookStatus>(
+        &client
+            .call(&request(Action::Declare {
+                registration: id,
+                sink_url: sink.url(),
+                expires: now().saturating_add(DurationMs::from_hours(1)),
+                signing: Default::default(),
+                kind: false,
+                wake_granted: false,
+            }))
+            .await,
+    )
+    .unwrap();
+    sink.install_challenge(
+        format!("/.well-known/ratatoskr-sink/{id}"),
+        declared.challenge.unwrap().token,
+    );
+    open_or_refusal::<PingHookStatus>(&client.call(&request(Action::Verify(id))).await).unwrap();
+
+    let taken = PolicyChange {
+        space,
+        policy: policy(2, false),
+    };
+    open_or_refusal::<AuthorityAck>(&client.call(&taken).await).unwrap();
+    let spec = Spec {
+        policy_generation: Generation(2),
+        ..Spec::text()
+    };
+    let said = message(&owner, space, 0, &spec, b"while the right is away");
+    open_or_refusal::<SendAccepted>(&client.call(&said).await).unwrap();
+    // Longer than a round, so the worker has met the refusal.
+    tokio::time::sleep(std::time::Duration::from_secs(12)).await;
+    assert!(sink.deliveries().is_empty());
+    let returned = PolicyChange {
+        space,
+        policy: policy(3, true),
+    };
+    open_or_refusal::<AuthorityAck>(&client.call(&returned).await).unwrap();
+    sink.wait_for(1, std::time::Duration::from_secs(90)).await;
+    client.close().await;
     broker.stop().await;
 }
 
