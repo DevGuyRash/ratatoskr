@@ -2803,6 +2803,11 @@ pub(crate) fn for_release(
                             header: held.header,
                             annotation: held.annotation,
                         }));
+                    } else if matches!(body.payload, Payload::Request(_))
+                        && let Some(parent) = entry.meta.parent_request
+                    {
+                        let held = crate::request::require(ctx.tx, entry.space, parent)?;
+                        crate::safety::require_current(ctx, &held)?;
                     }
                     send_audit(ctx, entry.space, &body.payload)
                 },

@@ -5886,6 +5886,37 @@ async fn that_members_hold_one_state_does_not_show_what_one_took_back() {
     deliver_altered(t, agent, &[], withhold).await;
     common::confirm_growth(agent, t.space).await;
     assert!(!w.knows_the_limit().await);
+    assert_eq!(
+        agent
+            .endpoint
+            .begin_handling(t.space, w.request)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyInputStale
+    );
+    let begin = rtk_delivery::CoordinationCommand::BeginStep {
+        workflow: w.later_request,
+        request: w.request,
+        generation: rtk_types::Generation(1),
+        resume: false,
+    };
+    assert_eq!(
+        agent
+            .endpoint
+            .coordinate(t.space, begin)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyInputStale
+    );
+    assert_eq!(
+        submits(t, agent, Some(w.request))
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyInputStale
+    );
     assert_eq!(w.starts(w.forbidden).await, Err(Outcome::NotVisible));
     w.starts(w.later).await.unwrap();
 

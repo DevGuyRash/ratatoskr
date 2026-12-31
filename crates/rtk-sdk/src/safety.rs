@@ -499,6 +499,22 @@ pub(crate) fn may_be_constrained(ctx: &Ctx<'_>, message: MessageRef) -> Result<b
     }
     Ok(!whole && crate::missed::lacks_a_withdrawal(ctx.tx, message.space)?)
 }
+/// Only for a local decision to start or delegate. A missing copy here
+/// cannot change what a step already sequenced means to the other members.
+pub(crate) fn require_current(ctx: &Ctx<'_>, held: &crate::request::RequestRecord) -> Result<()> {
+    if may_be_constrained(ctx, held.message())? {
+        rtk_env::log::note!(
+            Refused,
+            rtk_env::log::Step::Policy,
+            "request may lack an inherited restriction",
+            space = held.space,
+            outcome = Outcome::PolicyInputStale
+        );
+        return Err(Outcome::PolicyInputStale.into());
+    }
+    boundary(ctx, held.space, held.request_id())
+}
+
 /// Whether the request in `message`, or one it comes from, was asked before something this device may
 /// have missed for good when it was let in again. Then it may have been restricted or withdrawn, no copy
 /// will say so, and it has to be asked again ([`crate::missed`]). One that comes from a request not known

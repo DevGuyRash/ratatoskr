@@ -457,6 +457,9 @@ impl Endpoint {
                     return Err(Outcome::PolicyDenied.into());
                 }
                 let held = crate::request::require(ctx.tx, space, request)?;
+                if !resume {
+                    crate::safety::require_current(ctx, &held)?;
+                }
                 let work = if resume {
                     crate::dispatch::revalidate_execution(ctx, &record, held.message())?
                 } else if crate::safety::asked_before(ctx, held.message())? {
