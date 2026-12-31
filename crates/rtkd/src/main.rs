@@ -1748,9 +1748,14 @@ fn execute(cli: Cli) -> Result<()> {
                 &state_dir, &channel, &install,
             ))?;
             let now = rtk_env::Clock::now(&rtk_env::SystemClock);
-            eprintln!("{}", accepted.describe(now));
-            serde_json::to_writer(std::io::stdout().lock(), &accepted)
-                .map_err(|_| Error::refused(Outcome::Failed, "release acceptance output"))
+            // One line for each program: an update of a user install brings all of them.
+            for accepted in accepted {
+                eprintln!("{}", accepted.describe(now));
+                let line = serde_json::to_string(&accepted)
+                    .map_err(|_| Error::refused(Outcome::Failed, "release acceptance output"))?;
+                println!("{line}");
+            }
+            Ok(())
         }
         #[cfg(windows)]
         Command::StartService { state_dir } => {
@@ -2940,6 +2945,14 @@ async fn run(
         // Without a separated custodian; `current_classes` adds what one earns now. No cell runs
         // beside a remote one (§7.11 T-CELL).
         let (changes, _) = tokio::sync::watch::channel(0);
+        let release_signers = config.release_signers(&state_dir)?;
+        log::note!(
+            Info,
+            Step::Start,
+            "who vouches for this build here",
+            signers = release_signers.keys.len(),
+            threshold = release_signers.threshold
+        );
         let config_store = rtkd_core::config::ConfigStore::open(
             state_dir.join("daemon.toml"),
             config.clone(),
@@ -2950,7 +2963,8 @@ async fn run(
                 )
                 .map_err(|error| Error::refused(error.outcome(), "configuration compute pool"))?,
             ),
-        )?;
+        )?
+        .with_release_signers(release_signers.clone());
         #[cfg(feature = "notify")]
         let enroll = match &bridge {
             Some(role) => role.enroll_as()?,
@@ -3012,7 +3026,7 @@ async fn run(
             .map_err(service_error)?;
         endpoint
             .endpoint()
-            .configure_release_signers(config.release_signers().to_vec())
+            .configure_release_signers(release_signers.keys.clone())
             .await
             .map_err(service_error)?;
         rtkd_core::consent::apply(&endpoint, &endpoint, config.consent()).await?;
@@ -3053,7 +3067,7 @@ async fn run(
             .configure_security_bounds(config.security_bounds()?)
             .await?;
         agents
-            .configure_release_signers(config.release_signers())
+            .configure_release_signers(&release_signers.keys)
             .await?;
         let delegates = rtkd_core::delegates::Delegates::default();
         delegates.open(&state_dir, &endpoint, &agents).await?;

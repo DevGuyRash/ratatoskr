@@ -98,14 +98,16 @@ impl Endpoint {
             };
             ctx.tx.put(kind::SINGLETON, CLIENT_RELEASE, &verified)?;
             let conforms = trust.ceremony.is_some_and(|(config, manifest)| {
-                trust.signers.keys.iter().any(|key| {
-                    manifest
-                        .verify(key, &verified.digest, &config)
-                        .is_ok_and(|checked| {
-                            rtk_labels::require_capability("ceremony.frontend", Some(&checked))
-                                .is_ok()
-                        })
-                })
+                manifest
+                    .verify_threshold(
+                        &trust.signers.keys,
+                        usize::from(trust.signers.threshold),
+                        &verified.digest,
+                        &config,
+                    )
+                    .is_ok_and(|checked| {
+                        rtk_labels::require_capability("ceremony.frontend", Some(&checked)).is_ok()
+                    })
             });
             ctx.inner.ceremony_client.store(conforms, Ordering::Release);
             Ok(verified)

@@ -37,6 +37,15 @@ pub enum Step {
         #[arg(long, requires = "reviews")]
         reviews_sha256: Option<String>,
     },
+    /// Join what the signers printed for one evidence manifest into the file an installation takes.
+    Evidence {
+        /// The signers in force, as `rtkd release signers` wrote them.
+        #[arg(long)]
+        signers: PathBuf,
+        /// One output of `sign-evidence`; give this once for each signer.
+        #[arg(long = "part", required = true)]
+        parts: Vec<PathBuf>,
+    },
     /// Sign a package you rebuilt, as a release version of one line.
     Sign {
         #[arg(long)]
@@ -292,6 +301,9 @@ pub fn run(step: Step) -> Result<()> {
             &sha256,
             reviews.as_deref().zip(reviews_sha256.as_deref()),
         )?),
+        Step::Evidence { signers, parts } => {
+            print(&desk::join_evidence(&read(&signers)?, read_all(&parts)?)?)
+        }
         Step::SignerKey { state_dir } => print(&desk::signer_key(&state_dir)?),
         Step::Sign {
             state_dir,

@@ -1,6 +1,6 @@
 # Local use of registered capabilities
 
-PRD §23.4. The registry is in `rtk-types/src/capabilities`. The release signers are those the daemon's configuration names under `trust.release_signers`. A signer's statement reaches an endpoint through `capability.withdraw` or a sealed withdrawal control. Both enter `rtk-sdk/src/withdrawal.rs::apply`. The persistent set and the permanent registry withdrawals meet in `rtk-policy/src/withdrawal.rs::Withdrawals::check`. A refused use reports `capability-withdrawn:<id>`. A device can still inspect state and ask to end service.
+PRD §23.4. The registry is in `rtk-types/src/capabilities`. The release signers are those the daemon's configuration names under `trust.release_signers`. Where it names none, they are those in force in the release channel that installed the daemon. A signer's statement reaches an endpoint through `capability.withdraw` or a sealed withdrawal control. Both enter `rtk-sdk/src/withdrawal.rs::apply`. The persistent set and the permanent registry withdrawals meet in `rtk-policy/src/withdrawal.rs::Withdrawals::check`. A refused use reports `capability-withdrawn:<id>`. A device can still inspect state and ask to end service.
 
 Paths below are relative to each crate's `src`. The SDK is `rtk-sdk`, the daemon is `rtkd-core`, and the broker is `rtk-broker`.
 

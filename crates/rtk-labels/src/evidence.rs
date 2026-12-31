@@ -143,6 +143,9 @@ pub struct EvidenceManifest {
     pub results: Vec<ResultRecord>,
     /// The release authority's signature over every field above.
     pub signature: Option<Signature>,
+    /// Those of the other release signers over the same fields (§7.8: k of n sign a release).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cosignatures: Vec<Signature>,
 }
 
 /// Named high-risk groups from §23.3. A manifest lists all of them, including those not run.
@@ -547,6 +550,7 @@ impl EvidenceManifest {
             bound_parameters,
             results: Vec::new(),
             signature: None,
+            cosignatures: Vec::new(),
         }
     }
     pub fn add_capability(&mut self, evidence: CapabilityEvidence) {
@@ -604,7 +608,60 @@ impl EvidenceManifest {
     fn signing_view(&self) -> Self {
         let mut view = self.clone();
         view.signature = None;
+        view.cosignatures.clear();
         view
+    }
+
+    /// Join what other release signers signed of the same manifest. One that says anything else is
+    /// refused, whatever its signature.
+    pub fn cosign(&mut self, other: Self) -> Result<(), Error> {
+        if other.signing_view() != self.signing_view() {
+            return Err(Error::invalid(
+                "the signers signed different evidence manifests",
+            ));
+        }
+        self.cosignatures
+            .extend(other.signature.into_iter().chain(other.cosignatures));
+        Ok(())
+    }
+
+    /// [`Self::verify`] for the release's own rule (§7.8): at least `threshold` of the pinned
+    /// `release_keys` signed this manifest. A signer counts once.
+    pub fn verify_threshold(
+        &self,
+        release_keys: &[VerifyingKey],
+        threshold: usize,
+        expected_build_hash: &[u8; 32],
+        expected_configuration: &str,
+    ) -> Result<VerifiedManifest, Error> {
+        // As many signatures as there can be signers; more is no manifest of a release.
+        const MAX_COSIGNATURES: usize = 32;
+        if self.cosignatures.len() > MAX_COSIGNATURES {
+            return Err(Error::invalid("too many evidence manifest signatures"));
+        }
+        let mut single = self.signing_view();
+        let mut signers = BTreeSet::new();
+        let mut verified = None;
+        for signature in self.signature.iter().chain(&self.cosignatures) {
+            single.signature = Some(signature.clone());
+            let Some(key) = release_keys
+                .iter()
+                .find(|key| single.verify_signature(key).is_ok())
+            else {
+                continue;
+            };
+            if signers.insert(key.to_bytes()) && verified.is_none() {
+                verified = Some(single.verify(key, expected_build_hash, expected_configuration)?);
+            }
+        }
+        verified
+            .filter(|_| signers.len() >= threshold.max(1))
+            .ok_or_else(|| {
+                Error::new(
+                    Outcome::SignatureInvalid,
+                    "evidence manifest lacks the threshold of the release signers",
+                )
+            })
     }
 
     /// Validate the manifest's shape. This method intentionally does not authorize claims: the

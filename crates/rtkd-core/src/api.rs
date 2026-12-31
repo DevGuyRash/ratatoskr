@@ -980,7 +980,7 @@ impl AgentDirectory {
             .map_err(crate::ops::domain)?;
         endpoint
             .endpoint()
-            .configure_release_signers(context.config.active_release_signers().to_vec())
+            .configure_release_signers(context.config.active_release_signers().keys.clone())
             .await
             .map_err(crate::ops::domain)?;
         crate::consent::apply(&endpoint, owner, context.config.active_consent()).await?;

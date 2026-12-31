@@ -277,6 +277,46 @@ pub(crate) async fn refresh(
     configuration: &Path,
     destination: &Path,
 ) -> Result<Verified> {
+    prepare(held, configuration, destination).await?.put().await
+}
+
+/// A release that was fetched and checked, and lies beside the file it will replace. Until
+/// [`Prepared::put`], what is installed goes on running.
+pub(crate) struct Prepared {
+    pending: tempfile::NamedTempFile,
+    destination: PathBuf,
+    verified: Verified,
+    /// No other update of this installation runs in between.
+    _lock: Arc<std::fs::File>,
+}
+impl Prepared {
+    /// Put the release in place.
+    pub(crate) async fn put(self) -> Result<Verified> {
+        crate::custody::pool()?
+            .submit(move || {
+                self.pending
+                    .persist(&self.destination)
+                    .map_err(|e| e.error)?;
+                rtk_crypto::private_fs::sync_directory(directory(&self.destination))?;
+                Ok(self.verified)
+            })
+            .map_err(domain)?
+            .await
+            .map_err(domain)?
+    }
+}
+fn directory(file: &Path) -> &Path {
+    file.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+/// Fetch what the channel offers and check it as [`refresh`] does, without replacing anything.
+pub(crate) async fn prepare(
+    held: &Held,
+    configuration: &Path,
+    destination: &Path,
+) -> Result<Prepared> {
     let configuration = configuration.to_owned();
     let pool = crate::custody::pool()?;
     let config: ReleaseConfiguration = pool
@@ -351,7 +391,6 @@ pub(crate) async fn refresh(
     let destination = destination.to_owned();
     let now = clock.now();
     pool.submit(move || -> Result<_> {
-        let _lock = lock;
         let package: ReleasePackage = rtk_codec::from_slice_with_limits(
             &response.body,
             rtk_codec::Limits {
@@ -388,6 +427,15 @@ pub(crate) async fn refresh(
                     "existing installation needs its installer artifact pin",
                 ));
             }
+        } else if destination.exists()
+            && !channel
+                .wrote(&rtk_crypto::sha256(&std::fs::read(&destination)?))
+                .map_err(domain)?
+        {
+            return Err(Error::refused(
+                Outcome::PolicyDenied,
+                "the file to replace was not written by an update; move it away first",
+            ));
         }
         let ReleasePackage {
             update,
@@ -403,11 +451,7 @@ pub(crate) async fn refresh(
             consistency,
         };
         let evidence = accept(&mut channel, &config.trust, &record, &artifact, now)?;
-        let parent = destination
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let mut pending = tempfile::NamedTempFile::new_in(parent)?;
+        let mut pending = tempfile::NamedTempFile::new_in(directory(&destination))?;
         use std::io::Write;
         #[cfg(unix)]
         use std::os::unix::fs::PermissionsExt;
@@ -417,12 +461,18 @@ pub(crate) async fn refresh(
             .as_file()
             .set_permissions(std::fs::Permissions::from_mode(0o755))?;
         pending.as_file().sync_all()?;
-        pending.persist(&destination).map_err(|e| e.error)?;
-        rtk_crypto::private_fs::sync_directory(parent)?;
-        Ok(Verified {
-            artifact: record.update.artifact,
-            evidence,
-            new_trust: (*channel.trust() != before).then(|| channel.trust().origin.clone()),
+        channel
+            .record_written(record.update.artifact.digest)
+            .map_err(domain)?;
+        Ok(Prepared {
+            pending,
+            verified: Verified {
+                artifact: record.update.artifact,
+                evidence,
+                new_trust: (*channel.trust() != before).then(|| channel.trust().origin.clone()),
+            },
+            destination,
+            _lock: lock,
         })
     })
     .map_err(domain)?

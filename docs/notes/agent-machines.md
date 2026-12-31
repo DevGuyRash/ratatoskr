@@ -44,14 +44,9 @@ The launcher admits the installation's services and custodians, which the kernel
 
 ## The image
 
-It is named `localhost/ratatoskr-agent:latest`, which no registry can serve. It holds the agents' programs, and the Linux `rtkd` and `rtk` of the same release for the machine's processor:
+It is named `localhost/ratatoskr-agent:latest`, which no registry can serve. It holds the agents' programs, and the Linux `ratatoskr` package of the same release for the machine's processor.
 
-```dockerfile
-FROM docker.io/library/debian:stable-slim
-COPY rtkd rtk /usr/local/bin/
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates git
-# Install your agent's program here.
-```
+The recipe is [`packaging/agent-image/Containerfile`](../../packaging/agent-image/Containerfile). Every `ratatoskr` package has it in `share/ratatoskr/agent-image`. Copy it to a directory of your own, put the verified Linux package beside it as `ratatoskr.deb`, and add your agents' programs. No release ships a finished image, because it would lack them.
 
 Build it with `container build -t localhost/ratatoskr-agent:latest .` on macOS (after `container system start`), or with `wslc build -t localhost/ratatoskr-agent:latest .` on Windows. The `command` in `agents.toml` then names a program of the image.
 

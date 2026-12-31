@@ -1224,9 +1224,36 @@ fn write(directory: &Path, name: &str, bytes: &[u8]) -> Result<()> {
 }
 
 /// Installer input for the evidence operation (§23.2).
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 pub struct SignedEvidence {
     pub manifest: rtk_labels::EvidenceManifest,
+}
+
+/// Join what the signers signed of one evidence manifest (PRD §7.8: k of n). Each part is the
+/// output of [`sign_evidence`]; parts that say different things are refused, and so is a result
+/// that the signers in force would not believe.
+pub fn join_evidence(
+    signers: &rtk_kt::ReleaseSignerSet,
+    parts: Vec<SignedEvidence>,
+) -> Result<SignedEvidence> {
+    let mut parts = parts.into_iter();
+    let mut whole = parts
+        .next()
+        .ok_or_else(|| Error::malformed("no signed evidence was given"))?;
+    for part in parts {
+        whole.manifest.cosign(part.manifest).map_err(domain)?;
+    }
+    let (build, configuration) = (whole.manifest.build_hash, &whole.manifest.configuration);
+    whole
+        .manifest
+        .verify_threshold(
+            &signers.keys,
+            usize::from(signers.threshold),
+            &build,
+            configuration,
+        )
+        .map_err(domain)?;
+    Ok(whole)
 }
 
 /// Promote only a file the signer inspected independently. The ephemeral collector key

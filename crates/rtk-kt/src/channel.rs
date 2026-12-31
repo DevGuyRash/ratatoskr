@@ -58,6 +58,8 @@ fn store<T: Serialize>(connection: &Connection, key: &str, value: &T) -> Result<
     Ok(())
 }
 /// The digests of the trusts that changes replaced here, oldest first.
+/// The digests of the files the updater put in place.
+const WRITTEN: &str = "written";
 const REPLACED: &str = "replaced-trusts";
 fn trust_digest(trust: &ReleaseTrust) -> Result<[u8; 32], KtError> {
     Ok(rtk_crypto::sha256(&rtk_codec::to_vec(trust)?))
@@ -68,6 +70,9 @@ fn trust_digest(trust: &ReleaseTrust) -> Result<[u8; 32], KtError> {
 pub struct ReleaseHistory {
     current: ReleaseTrust,
     replaced: Vec<[u8; 32]>,
+    /// The signers in force, once a rotation replaced those `current` names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rotated: Option<ReleaseSignerSet>,
 }
 
 /// A local installer's source of accepted trust changes, independent of the broker.
@@ -92,25 +97,8 @@ impl MonitorChannel {
                 Ok(pin.clone())
             }
         };
-        let snapshot;
-        let history = match self {
-            Self::System(history) => history.as_ref(),
-            Self::Database(path) => {
-                if !path
-                    .try_exists()
-                    .map_err(|_| KtError::ReleaseSignatureInvalid)?
-                {
-                    return unchanged();
-                }
-                let connection =
-                    Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-                connection.execute_batch("BEGIN")?;
-                let Some(trust) = stored(&connection, "trust")? else {
-                    return unchanged();
-                };
-                snapshot = ReleaseChannel { connection, trust }.history()?;
-                &snapshot
-            }
+        let Some(history) = self.snapshot()? else {
+            return unchanged();
         };
         if !history.has_trusted(pin)? {
             return unchanged();
@@ -121,6 +109,36 @@ impl MonitorChannel {
             return Err(KtError::ReleaseSignatureInvalid);
         }
         Ok(history.current.clone())
+    }
+
+    /// The release signers in force for this installation, if a release channel installed it.
+    pub fn signers(&self) -> Result<Option<ReleaseSignerSet>, KtError> {
+        Ok(self.snapshot()?.map(|history| {
+            let history = history.into_owned();
+            history.rotated.unwrap_or(history.current.signers)
+        }))
+    }
+
+    fn snapshot(&self) -> Result<Option<std::borrow::Cow<'_, ReleaseHistory>>, KtError> {
+        use std::borrow::Cow;
+        let path = match self {
+            Self::System(history) => return Ok(Some(Cow::Borrowed(history.as_ref()))),
+            Self::Database(path) => path,
+        };
+        if !path
+            .try_exists()
+            .map_err(|_| KtError::ReleaseSignatureInvalid)?
+        {
+            return Ok(None);
+        }
+        let connection =
+            Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        connection.execute_batch("BEGIN")?;
+        let Some(trust) = stored(&connection, "trust")? else {
+            return Ok(None);
+        };
+        let history = ReleaseChannel { connection, trust }.history()?;
+        Ok(Some(Cow::Owned(history)))
     }
 }
 
@@ -171,6 +189,7 @@ impl ReleaseChannel {
         Ok(ReleaseHistory {
             current: self.trust.clone(),
             replaced: stored(&self.connection, REPLACED)?.unwrap_or_default(),
+            rotated: Some(self.signers()?).filter(|signers| *signers != self.trust.signers),
         })
     }
 
@@ -267,6 +286,26 @@ impl ReleaseChannel {
                     .map_err(Into::into)
             })
             .transpose()
+    }
+
+    /// Whether an update may replace a file with these contents: it wrote them, or the installer
+    /// did. A file somebody else put there stays (§7.8).
+    pub fn wrote(&self, digest: &[u8; 32]) -> Result<bool, KtError> {
+        let written: Vec<[u8; 32]> = stored(&self.connection, WRITTEN)?.unwrap_or_default();
+        Ok(written.contains(digest)
+            || self.accepted()?.is_some_and(|a| a.digest == *digest)
+            || self.installed_artifact()?.is_some_and(|a| a.digest == *digest))
+    }
+
+    /// Remember the contents of a file before it is put in place. An interrupted update leaves
+    /// either the file before it or this one, and both are known.
+    pub fn record_written(&mut self, digest: [u8; 32]) -> Result<(), KtError> {
+        const KEPT: usize = 16;
+        let mut written: Vec<[u8; 32]> = stored(&self.connection, WRITTEN)?.unwrap_or_default();
+        written.retain(|known| *known != digest);
+        written.push(digest);
+        written.drain(..written.len().saturating_sub(KEPT));
+        store(&self.connection, WRITTEN, &written)
     }
 
     /// The version authority is a verified update or the signed installer's pinned artifact.

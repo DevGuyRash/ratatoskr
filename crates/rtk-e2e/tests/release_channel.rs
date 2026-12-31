@@ -233,7 +233,74 @@ async fn native_installer_verifies_delivered_bytes_and_persisted_downgrade_autho
         "{}",
         String::from_utf8_lossy(&accepted.stderr)
     );
-    assert_eq!(std::fs::read(existing).unwrap(), newest.artifact);
+    assert_eq!(std::fs::read(&existing).unwrap(), newest.artifact);
+    // What somebody else put there since stays, also when the updater has a history.
+    std::fs::write(&existing, b"written by hand").unwrap();
+    let fifth = package(&mut log, 5, b"release five", None);
+    channel.serve(&fifth);
+    let refused = first_update().output().await.unwrap();
+    assert!(!refused.status.success());
+    assert_eq!(std::fs::read(&existing).unwrap(), b"written by hand");
+    std::fs::remove_file(&existing).unwrap();
+    assert!(first_update().output().await.unwrap().status.success());
+    assert_eq!(std::fs::read(&existing).unwrap(), fifth.artifact);
+    channel.stop().await;
+}
+
+/// §7.8, §7.11: a user install has two programs with a release line each. Updating the daemon with
+/// the channel files of its package brings both.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_update_of_the_daemon_brings_the_cell_init_of_the_same_package() {
+    let binary = tokio::task::spawn_blocking(|| rtk_testkit::bin_path("rtkd", "rtkd"))
+        .await
+        .unwrap();
+    let mut log = RecordLog::open("release.example/log".into(), MemoryStore::new()).unwrap();
+    let first = package(&mut log, 1, b"release one", None);
+    let mut channel = Channel::start(&first).await;
+    let directory = rtk_testkit::private_tempdir().unwrap();
+    let channels = directory.path().join("channels");
+    std::fs::create_dir(&channels).unwrap();
+    // One served file stands for both lines.
+    for line in ["rtkd", "rtk-cell-init"] {
+        std::fs::write(
+            channels.join(format!("{line}.rce")),
+            rtk_codec::to_vec(&channel.configuration).unwrap(),
+        )
+        .unwrap();
+    }
+    let state = directory.path().join("state");
+    let bin = state.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let update = || {
+        rtkd(
+            &binary,
+            &[
+                "release-update",
+                "--state-dir",
+                state.to_str().unwrap(),
+                "--channel",
+                channels.join("rtkd.rce").to_str().unwrap(),
+                "--install",
+                bin.join("rtkd").to_str().unwrap(),
+            ],
+        )
+    };
+    update().unwrap();
+    assert_eq!(std::fs::read(bin.join("rtkd")).unwrap(), first.artifact);
+    let second = package(&mut log, 2, b"release two", None);
+    channel.serve(&second);
+    let printed = String::from_utf8(update().unwrap()).unwrap();
+    assert_eq!(printed.lines().count(), 2, "{printed}");
+    for program in ["rtkd", "rtk-cell-init"] {
+        assert_eq!(std::fs::read(bin.join(program)).unwrap(), second.artifact);
+    }
+    // One that cannot be replaced leaves both as they are.
+    std::fs::write(bin.join("rtk-cell-init"), b"written by hand").unwrap();
+    let third = package(&mut log, 3, b"release three", None);
+    channel.serve(&third);
+    assert!(update().is_err());
+    assert_eq!(std::fs::read(bin.join("rtkd")).unwrap(), second.artifact);
     channel.stop().await;
 }
 
