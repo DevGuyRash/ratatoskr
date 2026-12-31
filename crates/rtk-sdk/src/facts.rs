@@ -749,15 +749,6 @@ impl PrincipalFacts {
                     .iter()
                     .filter(|entry| entry.rotation.statement.rotated_at <= at)
                     .map(|entry| entry.after_certificates),
-            )
-            .chain(
-                self.rotations
-                    .iter()
-                    .enumerate()
-                    .filter(|(index, entry)| {
-                        entry.rotation.rotated_at <= at || names(*index, entry)
-                    })
-                    .map(|(_, entry)| entry.after_certificates),
             );
         let known = changed.fold(admitted, usize::max);
         self.chain.truncate(known);
@@ -767,22 +758,35 @@ impl PrincipalFacts {
         self.recovery_changes.retain(|entry| {
             entry.after_certificates < known || entry.rotation.statement.rotated_at <= at
         });
-        // A new key is no later than what it signed.
-        let mut signers: Vec<_> = (self.removals.iter().map(|entry| entry.signer))
+        // A rotation in a space precedes its journal entry. The reader's
+        // certificate count when it arrived says nothing about unrelated
+        // admissions or removals. Place it in the prefix of its own device,
+        // including each predecessor required by a signature in this prefix.
+        let devices: BTreeSet<_> = self
+            .chain
+            .iter()
+            .map(|entry| entry.certificate.statement.device)
+            .collect();
+        let mut signers: std::collections::HashSet<_> = self
+            .chain
+            .iter()
+            .map(|entry| entry.signer)
+            .chain(self.removals.iter().map(|entry| entry.signer))
             .chain(self.recovery_changes.iter().map(|entry| entry.signer))
             .collect();
-        let mut signed = BTreeSet::new();
         for (index, entry) in self.rotations.iter().enumerate().rev() {
-            if signers.contains(&entry.rotation.new_key) {
-                signed.insert(index);
-                signers.push(entry.rotation.old_key);
+            let rotation = &entry.rotation;
+            if names(index, entry)
+                || rotation.rotated_at <= at
+                || signers.contains(&rotation.new_key)
+            {
+                signers.insert(rotation.new_key);
+                signers.insert(rotation.old_key);
             }
         }
-        let mut index = 0;
-        self.rotations.retain(|entry| {
-            let named = names(index, entry) || signed.contains(&index);
-            index += 1;
-            named || entry.after_certificates < known || entry.rotation.rotated_at <= at
+        self.rotations.retain_mut(|entry| {
+            entry.after_certificates = entry.after_certificates.min(known);
+            devices.contains(&entry.rotation.device) && signers.contains(&entry.rotation.new_key)
         });
         Ok(self)
     }
