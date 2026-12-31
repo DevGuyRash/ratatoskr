@@ -609,7 +609,7 @@ async fn custodian(home: &std::path::Path) -> rtk_custodian::Custodian {
         },
         cells: rtk_custodian::CellBackend::Unavailable,
         rng: Box::new(rtk_crypto::OsRng),
-        gate_minted_lifetime: rtk_custodian::CustodianConfig::DEFAULT_GATE_MINTED_LIFETIME,
+        bounds: rtk_types::SecurityBounds::default(),
         designations: Default::default(),
         reviewed_adapters: Default::default(),
     })

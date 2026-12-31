@@ -363,6 +363,7 @@ async fn expel(env: Env) {
     // seconds even if the member makes no further request. A must still expel.
     let veto = rtk_proto::Signed::sign(
         rtk_identity::DeviceControllerVeto {
+            signer: member.key.verifying_key(),
             principal,
             change: [7; 32],
         },
