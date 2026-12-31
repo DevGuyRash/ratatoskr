@@ -246,7 +246,11 @@ impl SpacePolicy {
         ]
         .into_iter()
         // A web link's plaintext is readable at a gateway, so L3 is granted on its own.
-        .chain(rights::LINKS.into_iter().filter(|right| !right.ends_with("L3")))
+        .chain(
+            rights::LINKS
+                .into_iter()
+                .filter(|right| !right.ends_with("L3")),
+        )
         .filter_map(|right| Right::new(right).ok())
         .collect();
         let member: BTreeSet<Right> = [
