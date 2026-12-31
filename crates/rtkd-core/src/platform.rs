@@ -260,6 +260,26 @@ impl ServiceSeparation {
         }
         Ok(Self { _private: () })
     }
+    /// The service's authenticated peer must be `custodian`, an account that is neither this one's nor
+    /// root's, in a process namespace this one cannot see into (§17.5, the container row). That no
+    /// volume is shared is part of what its statement has to be accepted for.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn observe_container(
+        peer: &rtk_ipc::AuthenticatedStream,
+        custodian: u32,
+    ) -> Result<Self> {
+        let own = nix::unistd::geteuid().as_raw();
+        let uid = peer.peer_credentials().uid;
+        if own == 0 || uid == 0 || uid == own || uid != custodian {
+            return Err(Error::absent("the custodian does not run as its own user"));
+        }
+        if !crate::service::container::hidden(peer) {
+            return Err(Error::absent(
+                "the custodian's container shares its processes with this one",
+            ));
+        }
+        Ok(Self { _private: () })
+    }
     /// The service's authenticated peer must be another account than this one and than the
     /// administrators, and the only one its key-store directory lets in (§17.5, the system row of
     /// Windows). No key values are opened, read, or serialized.
@@ -462,7 +482,7 @@ pub fn classify(host: &HostProbe, context: ClassContext<'_>) -> PlatformReport {
     };
     let sc2_reason: String = match (host.platform, install) {
         (_, InstallType::Container) => {
-            "separate-container custodian construction is not built".into()
+            "no separate-container custodian was found: its container, its account and the volume of its keys must be its own".into()
         }
         (Platform::Linux, InstallType::User) => x2_reason.clone(),
         (Platform::Linux | Platform::MacOs | Platform::FreeBsd, InstallType::System) => {

@@ -1,0 +1,35 @@
+# The image whose containers separate the custodian from the endpoint (PRD §17.5 "Containers").
+#
+# The build context is a directory with the files of one release: rtkd, rtk, release.rce,
+# release-trust.rce and conformance.rce. Leave the last one out and the custodian reports SC-3.
+#
+#   docker build --file packaging/container/Containerfile --tag localhost/ratatoskr RELEASE
+#   podman build --file packaging/container/Containerfile --tag localhost/ratatoskr RELEASE
+#
+# Build the next version from this one (--build-arg BASE=localhost/ratatoskr): the image then
+# refuses a release that its signers have withdrawn or that is older than the one it holds.
+ARG BASE=docker.io/library/debian:trixie-slim
+
+FROM ${BASE} AS base
+USER 0
+RUN id operator >/dev/null 2>&1 || useradd --uid 1000 --create-home operator
+RUN test -e /etc/ssl/certs/ca-certificates.crt \
+    || { apt-get update && apt-get install --yes --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*; }
+
+FROM docker.io/library/debian:trixie-slim AS installer
+RUN apt-get update \
+    && apt-get install --yes --no-install-recommends systemd
+COPY --from=base / /image/
+COPY . /release/
+RUN chmod 0755 /release/rtkd /release/rtk \
+    && set -- --operator operator --executable /release/rtkd --release /release/release.rce \
+    && for option in release-trust conformance; do \
+         if [ -e "/release/$option.rce" ]; then set -- "$@" "--$option" "/release/$option.rce"; fi; \
+       done \
+    && /release/rtkd install --system --container --root /image "$@" \
+    && install -m 0755 /release/rtk /image/usr/local/bin/rtk
+
+FROM scratch
+COPY --from=installer /image/ /
+ENV PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ENTRYPOINT ["/opt/ratatoskr/rtkd"]

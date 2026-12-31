@@ -59,6 +59,8 @@ pub enum CustodianConstruction {
     /// A virtual service account of its own under the Windows service manager.
     WindowsServiceAccount,
     LinuxConfinement,
+    /// A container of its own, apart from the endpoint's.
+    LinuxContainer,
     Absent,
 }
 /// The construction of [`CustodianConstruction::LinuxIdentity`], as reports and the release
@@ -70,6 +72,9 @@ pub const MACOS_SERVICE_IDENTITY: &str = "macos-system-service-identity";
 pub const FREEBSD_SERVICE_IDENTITY: &str = "freebsd-system-service-identity";
 /// The same for [`CustodianConstruction::WindowsServiceAccount`].
 pub const WINDOWS_SERVICE_ACCOUNT: &str = "windows-virtual-service-account";
+
+/// The same for [`CustodianConstruction::LinuxContainer`].
+pub const LINUX_CONTAINER: &str = "linux-separate-container";
 
 /// Namespaces, Landlock and a system-call filter on Linux.
 pub const LINUX_CONFINEMENT: &str = "linux-userns-landlock-seccomp";
@@ -110,7 +115,7 @@ pub const PLATFORM_TABLE: &[PlatformRow] = &[
         platform: Platform::Linux,
         install: InstallType::Container,
         tier_one: true,
-        custodian: CustodianConstruction::Absent,
+        custodian: CustodianConstruction::LinuxContainer,
         sandbox: Some(LINUX_CONFINEMENT),
     },
     PlatformRow {
@@ -270,6 +275,9 @@ pub fn classify(
         Some(CustodianConstruction::LinuxConfinement) => (confinement.is_some(), LINUX_CONFINEMENT),
         Some(CustodianConstruction::LinuxIdentity) => {
             (custody == CustodianClass::Sc2, LINUX_SERVICE_IDENTITY)
+        }
+        Some(CustodianConstruction::LinuxContainer) => {
+            (custody == CustodianClass::Sc2, LINUX_CONTAINER)
         }
         Some(CustodianConstruction::MacOsIdentity) => {
             (custody == CustodianClass::Sc2, MACOS_SERVICE_IDENTITY)

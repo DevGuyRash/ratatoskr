@@ -137,8 +137,8 @@ impl BoundUses {
             .payload
             .clone()
             .ok_or_else(|| Error::refused(Outcome::CeremonyRequired, "credential activation"))?;
-        if let (Some(_), Some(peer)) = (context.confined(), &context.custodian) {
-            // An ordinary install takes S2 only for a cell of a confined agent.
+        if let (Some(_), Some(peer)) = (context.confined().await, &context.custodian) {
+            // An ordinary install takes S2 only in a cell that its keys are kept from.
             let now = context.endpoint()?.endpoint().now();
             let cell = self.cell(context, gate, now).await?;
             peer.accept_in_cell(payload, record.facts.clone(), cell.id)
@@ -174,7 +174,7 @@ impl BoundUses {
         now: Timestamp,
     ) -> Result<Cell> {
         let principal = context.endpoint()?.principal();
-        let confined = context.confined();
+        let confined = context.confined().await;
         let whose = (principal, confined.is_some());
         let mut cells = self.cells.lock().await;
         if let Some(cell) = cells.get(&whose)
@@ -313,6 +313,7 @@ impl BoundUses {
         let carried = crate::secret_reception::carry_feed(
             &runtime,
             gate,
+            record.space,
             handle,
             record.policy.carry_key.as_ref().map(|_| record.gift),
         )

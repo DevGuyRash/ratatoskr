@@ -1,0 +1,74 @@
+# The custodian and the endpoint, each in a container of its own (PRD §17.5 "Containers"):
+#
+#   docker compose --file packaging/container/compose.yaml up --detach
+#   podman compose --file packaging/container/compose.yaml up --detach
+#
+# SC-2 needs all of what is here: two accounts, two process namespaces, and the volume `custody` in
+# no container but the custodian's. The two sides check it on every call, and say what is missing.
+name: ratatoskr
+
+x-service: &service
+  image: ${RATATOSKR_IMAGE:-localhost/ratatoskr}
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  tmpfs: [/tmp]
+
+services:
+  # Gives each account its directories and seeds, and ends. It is the only container with a
+  # privilege, and it has no network.
+  volumes:
+    <<: *service
+    command: [container-volumes]
+    user: "0:0"
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER]
+    network_mode: none
+    volumes:
+      - seeds:/etc/ratatoskr/credentials
+      - operator:/etc/ratatoskr/operator
+      - custody:/var/lib/rtk-custodian
+      - endpoint:/var/lib/rtk-endpoint
+      - custodian-socket:/run/rtk-custodian
+      - endpoint-socket:/run/rtk-endpoint
+      - custodian-seeds:/run/rtk-seeds/endpoint-custodian
+      - endpoint-seeds:/run/rtk-seeds/endpoint
+
+  custodian:
+    <<: *service
+    command: [custodian, --service, endpoint]
+    user: rtk-custodian
+    restart: unless-stopped
+    depends_on:
+      volumes:
+        condition: service_completed_successfully
+    volumes:
+      - custody:/var/lib/rtk-custodian
+      - custodian-socket:/run/rtk-custodian
+      - custodian-seeds:/run/rtk-seeds/endpoint-custodian:ro
+
+  endpoint:
+    <<: *service
+    command: [run, --service]
+    user: rtk-endpoint
+    restart: unless-stopped
+    depends_on:
+      volumes:
+        condition: service_completed_successfully
+      custodian:
+        condition: service_started
+    volumes:
+      - endpoint:/var/lib/rtk-endpoint
+      - custodian-socket:/run/rtk-custodian
+      - endpoint-socket:/run/rtk-endpoint
+      - endpoint-seeds:/run/rtk-seeds/endpoint:ro
+      - operator:/etc/ratatoskr/operator:ro
+
+volumes:
+  seeds:
+  operator:
+  custody:
+  endpoint:
+  custodian-socket:
+  endpoint-socket:
+  custodian-seeds:
+  endpoint-seeds:

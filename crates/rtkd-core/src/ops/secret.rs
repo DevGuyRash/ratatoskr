@@ -3681,6 +3681,7 @@ async fn confirm_reveal(
         crate::secret_reception::carry_feed(
             &endpoint,
             peer,
+            record.space,
             record.policy.handle,
             record.policy.carry_key.as_ref().map(|_| record.gift),
         )

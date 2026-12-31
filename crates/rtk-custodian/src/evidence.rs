@@ -80,6 +80,17 @@ pub(crate) struct Watch {
 }
 
 impl Watch {
+    /// The same where the space's history goes on after `end` under another server. What the former
+    /// one listed later was never said, but a stop that was seen stays until somebody lifts it.
+    pub(crate) fn until(mut self, end: Seq) -> Self {
+        for raised in self.raised.values_mut() {
+            *raised = (*raised).min(end);
+        }
+        self.unsure.retain(|seq, _| *seq <= end);
+        self.through = self.through.min(end);
+        self
+    }
+
     fn take(&mut self, seq: Seq, act: &Act) {
         act_on(&mut self.stops, act);
         if act.state.engaged() {
@@ -732,7 +743,7 @@ impl Custodian {
         let sequencer = if proof.space == record.space {
             record.sequencer.unwrap_or(home)
         } else {
-            home
+            self.followed(&proof.space).map_or(home, |at| at.key)
         };
         let external = proof
             .verify(&sequencer, &key)

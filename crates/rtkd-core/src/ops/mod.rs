@@ -120,13 +120,47 @@ impl DispatchContext {
         Ok(())
     }
 
-    /// Whether this work is for an agent that the launcher confined on an ordinary install: the
-    /// custodian runs as its own user, and it reaches neither the custodian's process nor its files
-    /// (§17.5 "Linux, user install"). Whoever else asks there is another program of that user.
-    pub(crate) fn confined(&self) -> Option<crate::custody::Confined> {
-        matches!(self.custodian, Some(CustodianPeer::Local(_)))
-            .then(|| crate::custody::Confined::of(&self.classes))
-            .flatten()
+    /// Whether this work is for somebody whom the custodian of an ordinary install is kept from: an
+    /// agent that the launcher confined, or anybody while every agent of this account is confined
+    /// ([`crate::custody::ConfinedPeer`]). The custodian runs as its own user there, and a confined agent
+    /// reaches neither its process nor its files (§17.5 "Linux, user install").
+    pub(crate) async fn confined(&self) -> Option<crate::custody::Confined> {
+        if !matches!(self.custodian, Some(CustodianPeer::Local(_))) {
+            return None;
+        }
+        if let Some(confined) = crate::custody::Confined::of(&self.classes) {
+            return Some(confined);
+        }
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "freebsd",
+            windows
+        ))]
+        if let Some(peer) = self.lifecycle.confinement.get() {
+            return peer.holds().await;
+        }
+        None
+    }
+
+    /// A program that the launcher does not confine acts here as the agent `who`.
+    pub(crate) fn unconfined_agent(&self, who: &str) {
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "freebsd",
+            windows
+        ))]
+        if let Some(peer) = self.lifecycle.confinement.get() {
+            peer.unconfined(who);
+        }
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "freebsd",
+            windows
+        )))]
+        let _ = who;
     }
 
     /// The daemon's own part in work somebody asked it for: what it does later by itself is judged by
@@ -135,8 +169,11 @@ impl DispatchContext {
     pub(crate) fn own(&self) -> Self {
         let mut own = self.clone();
         own.caller = None;
-        if own.confined().is_some() {
+        if matches!(own.custodian, Some(CustodianPeer::Local(_)))
+            && crate::custody::Confined::of(&own.classes).is_some()
+        {
             own.classes.custodian = rtk_types::CustodianClass::Sc3;
+            own.classes.enforcement = rtk_types::EnforcementClass::X1;
         }
         own
     }
@@ -176,13 +213,28 @@ impl DispatchContext {
         {
             classes.custodian = class;
         }
-        if self.confined().is_some() {
+        if self.confined().await.is_some() {
             classes.custodian = rtk_types::CustodianClass::Sc2;
             classes.construction_id = Some(rtk_labels::platform::LINUX_CONFINEMENT.into());
             classes.s2_guidance = None;
             classes
                 .unavailable
                 .retain(|id| !id.as_str().starts_with("secret.s2."));
+            return classes;
+        }
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "freebsd",
+            windows
+        ))]
+        if let Some(peer) = self.lifecycle.confinement.get()
+            && let Some(reason) = peer.shortfall().await
+        {
+            let guidance = classes.s2_guidance.unwrap_or_default();
+            classes.s2_guidance = Some(format!(
+                "{guidance} It is refused to the daemon itself, for sharing, webhooks and bridges, because {reason}."
+            ).trim_start().to_owned());
         }
         classes
     }
@@ -517,11 +569,22 @@ async fn dispatch_scoped(
             // An activated agent acts for the principal that was woken, at the class its run
             // really has (PRD §12.6).
             activated = Some(run.endpoint.principal());
+            if run.class.enforcement != rtk_types::EnforcementClass::X2 {
+                context.unconfined_agent(&run.endpoint.principal().to_string());
+            }
             scoped.endpoint = Some(run.endpoint);
             scoped.state_dir = run.state_dir;
             scoped.classes.enforcement = run.class.enforcement;
             scoped.classes.custodian = run.class.custodian;
         } else if let Some((endpoint, state_dir)) = context.agents.endpoint(caller.token).await {
+            // An agent that the launcher confines has a credential of its run, never this one. With
+            // `up` the operator makes the agent.
+            if operation != OperationId::Up {
+                context.unconfined_agent(
+                    &crate::api::agent_name(&state_dir)
+                        .unwrap_or_else(|| endpoint.principal().to_string()),
+                );
+            }
             scoped.endpoint = Some(endpoint);
             scoped.state_dir = state_dir;
         } else if context.agents.is_managed().await && !context.agents.is_owner(caller.token).await

@@ -526,7 +526,7 @@ pub(crate) async fn usable_custody(context: &DispatchContext) -> Result<()> {
     {
         return Err(Error::refused(
             Outcome::UnsupportedForRecipient,
-            "a webhook's shared secret needs a custodian under its own service identity: use a system install, or a key pair (ed25519)",
+            "a webhook's shared secret needs a custodian under its own service identity: use a system install, an ordinary Linux install that confines every agent (`rtk daemon status` says what is missing), or a key pair (ed25519)",
         ));
     }
     Ok(())

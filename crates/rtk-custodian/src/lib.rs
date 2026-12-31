@@ -85,6 +85,7 @@ mod envelope;
 mod error;
 mod evidence;
 mod feed;
+pub mod follow;
 mod grant;
 #[cfg(all(feature = "cell-hypervisor", target_os = "linux"))]
 mod hypervisor;
@@ -122,7 +123,7 @@ pub mod verifier;
 
 pub use bridge::ServedBridge;
 pub use cells::{CellBackend, TCellStatus};
-pub use conformance::{ConformanceInput, ConformanceStatement};
+pub use conformance::{CONFINEMENT, ConformanceInput, ConformanceStatement};
 pub use custodian::{Custodian, CustodianConfig};
 pub use envelope::{LeakGrant, PolicyBundle};
 pub use error::{Error, Result};

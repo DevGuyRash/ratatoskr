@@ -221,13 +221,21 @@ impl Custodian {
     async fn accept_one(
         &self,
         payload: SecretPayload,
-        facts: AcceptFacts,
+        mut facts: AcceptFacts,
         custody: rtk_secrets::custody::Custody,
         mode: rtk_secrets::custody::CarryMode,
         restored: bool,
         bundle: PolicyBundle,
     ) -> Result<SecretHandle> {
         let now = self.now();
+        // It may have been given before its space moved.
+        if let Some(at) = self.followed(&facts.space)
+            && facts
+                .sequencer
+                .is_none_or(|key| at.former.iter().any(|(_, former)| *former == key))
+        {
+            facts.sequencer = Some(at.key);
+        }
         let policy = bundle.policy.clone();
         self.check_bridge_policy(&policy, facts.origin)?;
         policy.validate(now)?;

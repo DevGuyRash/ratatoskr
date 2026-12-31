@@ -918,12 +918,14 @@ async fn settle_received(
             }
             let payload = payload.clone();
             received.refresh_standing(endpoint.endpoint()).await?;
-            match custodian
-                .gate(GateCall::Accept {
-                    payload,
-                    facts: received.facts.clone(),
-                })
-                .await?
+            match crate::secret_reception::take_in(
+                context,
+                endpoint,
+                custodian,
+                payload,
+                received.facts.clone(),
+            )
+            .await?
             {
                 GateAnswer::Accepted(_) => Ok(()),
                 // It lost what was spent of the secret with its store, and gives nothing back.

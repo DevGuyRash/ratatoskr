@@ -576,7 +576,7 @@ impl crate::BrokerClient {
     }
 
     /// One answer to the custodian's question, and whether this device could show all it names.
-    async fn custodian_page(
+    pub(crate) async fn custodian_page(
         &self,
         query: rtk_proto::endpoint_feeds::FeedQuery,
     ) -> Result<(CustodianPage, bool)> {
@@ -596,7 +596,8 @@ impl crate::BrokerClient {
                     return Err(Outcome::PolicyDenied.into());
                 }
                 let at = route(ctx, space)?;
-                if !feed_spaces(ctx, at.as_ref(), None)?.contains(&space) {
+                let moved = crate::succession::current(ctx.tx, space)?.map(|_| space);
+                if !feed_spaces(ctx, at.as_ref(), moved)?.contains(&space) {
                     return Err(Outcome::PolicyDenied.into());
                 }
                 let cap = rtk_proto::caps::SIGNATURE_BINDING
@@ -627,8 +628,9 @@ impl crate::BrokerClient {
         let shown = self
             .endpoint
             .run(move |ctx| {
+                let moved = crate::succession::current(ctx.tx, space)?.map(|_| space);
                 if route(ctx, space)? != at
-                    || !feed_spaces(ctx, at.as_ref(), None)?.contains(&space)
+                    || !feed_spaces(ctx, at.as_ref(), moved)?.contains(&space)
                 {
                     return Err(Outcome::NotAdmitted.into());
                 }

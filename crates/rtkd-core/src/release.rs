@@ -33,6 +33,9 @@ pub struct ReleaseConfiguration {
     pub addresses: Vec<IpAddr>,
 }
 
+/// The release signers' conformance record, beside an installation's `release.db`.
+pub(crate) const CONFORMANCE: &str = "conformance.rce";
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ReleasePackage {
     pub update: rtk_kt::ReleaseUpdate,
@@ -43,6 +46,9 @@ pub struct ReleasePackage {
     pub consistency: BTreeMap<u64, Vec<u8>>,
     #[serde(with = "serde_bytes")]
     pub artifact: Vec<u8>,
+    /// The signers' record of what this build's custodian earns on an ordinary install (§25 F2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conformance: Option<rtk_sdk::installation::ConformanceRecord>,
 }
 
 /// The largest package, and so the largest executable, the channel delivers.
@@ -283,6 +289,26 @@ fn domain(error: impl HasOutcome) -> Error {
     Error::refused(error.outcome(), "release channel")
 }
 
+/// Keep the record that came with the installed release, or none if it came without.
+fn keep_conformance(
+    records: &Path,
+    conformance: Option<&rtk_sdk::installation::ConformanceRecord>,
+) -> Result<()> {
+    let path = records.join(CONFORMANCE);
+    let Some(conformance) = conformance else {
+        return match std::fs::remove_file(path) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
+            _ => Ok(()),
+        };
+    };
+    use std::io::Write;
+    let mut pending = tempfile::NamedTempFile::new_in(records)?;
+    pending.write_all(&rtk_codec::to_vec(conformance).map_err(domain)?)?;
+    pending.as_file().sync_all()?;
+    pending.persist(path).map_err(|error| error.error)?;
+    Ok(())
+}
+
 /// One installation's release records, held by the only process that may change it. Accepting a
 /// release, putting its program in place and running it are one step to every other update:
 /// otherwise an update that accepted an older release could put it over a newer one.
@@ -430,6 +456,7 @@ pub(crate) async fn refresh(
             trust_changes,
             consistency,
             artifact,
+            conformance,
         } = package;
         let record = ReleaseRecord {
             update,
@@ -454,6 +481,8 @@ pub(crate) async fn refresh(
         pending.as_file().sync_all()?;
         pending.persist(&destination).map_err(|e| e.error)?;
         rtk_crypto::private_fs::sync_directory(parent)?;
+        // The custodian checks it against this channel's signers at its next start.
+        keep_conformance(&state, conformance.as_ref())?;
         Ok(Verified {
             artifact: record.update.artifact,
             evidence,

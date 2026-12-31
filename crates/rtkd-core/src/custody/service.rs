@@ -17,7 +17,7 @@ use super::{
 use crate::{
     Error, Result,
     platform::ServiceSeparation,
-    service::{CONSTRUCTION, Installation, Service, credential, notify_ready},
+    service::{Installation, Service, credential, notify_ready},
     supervisor::token_from_entropy,
 };
 use rtk_ipc::{AuthenticatedStream, ClientToken, IpcListener, PeerAuthorization};
@@ -64,6 +64,12 @@ fn whole(installation: &Installation, service: Service) -> Result<()> {
     if rtk_ipc::current_user_id() != installation.custodian_uid(service)? || !private {
         return Err(Error::absent(
             "the custodian's keys are not private to its own user",
+        ));
+    }
+    #[cfg(target_os = "linux")]
+    if installation.in_container() && crate::service::container::custody_volume().is_none() {
+        return Err(Error::absent(
+            "the custodian's keys are on no volume of their own",
         ));
     }
     Ok(())
@@ -122,7 +128,7 @@ pub async fn run_service(service: Service, stop: impl Future<Output = ()>) -> Re
             recorded(
                 installation.conformance(),
                 CustodianClass::Sc2,
-                CONSTRUCTION,
+                installation.construction(),
                 build,
             )
         },
@@ -255,6 +261,10 @@ async fn serve_call(
             .statement
             .digest()
             .map_err(domain)?;
+    // A client whose processes this custodian could see would see its processes as well (§17.5).
+    #[cfg(target_os = "linux")]
+    let evidence =
+        evidence && (!installation.in_container() || crate::service::container::hidden(&stream));
     let mut established = evidence;
     if established {
         let installation = installation.clone();
@@ -385,14 +395,20 @@ impl ServicePeer {
         let whole = tokio::task::spawn_blocking(move || installation.verify())
             .await
             .map_err(|_| Error::refused(Outcome::Failed, "installation check"))?;
-        let separation = if self.container {
-            Err(Error::absent(
-                "separate-container custodian construction is not built",
-            ))
+        let separation = if self.container != self.installation.in_container() {
+            Err(Error::absent(if self.container {
+                "this installation is in one container with its custodian; run the image that `rtkd install --container` makes"
+            } else {
+                "this installation is made for containers and does not run in one"
+            }))
         } else {
             whole.and_then(|()| {
                 if self.service == Service::Gateway {
                     self.installation.verify_gateway_account()?;
+                }
+                #[cfg(target_os = "linux")]
+                if self.container {
+                    return ServiceSeparation::observe_container(&stream, self.custodian);
                 }
                 #[cfg(unix)]
                 let observed = ServiceSeparation::observe_account(
@@ -469,13 +485,17 @@ impl ServicePeer {
     /// signer recorded as proved with that build.
     fn accept(&self, info: &CustodianInfo) -> Result<[u8; 32]> {
         self.installation.conformance()?;
+        #[cfg(target_os = "linux")]
+        if self.installation.in_container() {
+            crate::service::container::sees_no_custody(info.volume.as_deref())?;
+        }
         let statement = info
             .conformance
             .verify(&info.identity.statement_key)
             .map_err(|_| Error::absent("the custodian's conformance statement is not its own"))?;
         if statement.custodian_key != info.identity.custodian_key
             || statement.build_digest != self.installation.build()
-            || statement.constructions != [CONSTRUCTION]
+            || statement.constructions != [self.installation.construction()]
             || statement.claimed != CustodianClass::Sc2
             || statement.earned_once_published != CustodianClass::Sc2
         {

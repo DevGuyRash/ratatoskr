@@ -1260,7 +1260,10 @@ async fn ticket_reservation_is_bound_once_and_enrollment_is_probationary() {
                 &broker,
             )
         };
-        assert_eq!(reconcile().await.unwrap_err().outcome(), Outcome::NotAdmitted);
+        assert_eq!(
+            reconcile().await.unwrap_err().outcome(),
+            Outcome::NotAdmitted
+        );
         assert_eq!(store.inspect(id(n)).await.unwrap().redemptions(), 0);
         // The creator's retry of a lost answer is no second redemption.
         for _ in 0..2 {
@@ -1286,7 +1289,10 @@ async fn ticket_reservation_is_bound_once_and_enrollment_is_probationary() {
         let first = answer(b"approval", device()).await;
         assert_eq!(first.is_ok(), verb == LinkVerb::Enroll);
         if verb == LinkVerb::Enroll {
-            assert_eq!(reconcile().await.unwrap_err().outcome(), Outcome::NotAdmitted);
+            assert_eq!(
+                reconcile().await.unwrap_err().outcome(),
+                Outcome::NotAdmitted
+            );
         }
         assert_eq!(answer(b"late", device()).await.is_ok(), first.is_ok());
         assert!(

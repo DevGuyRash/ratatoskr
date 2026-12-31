@@ -461,6 +461,100 @@ fn a_transparent_group_protects_bundles_after_restart_without_its_home() {
     });
 }
 
+/// §18.4, §7.11: the custodian of a member's secrets knows its organization's server and nobody else.
+/// It takes the move by what the member's device kept of the former server and of the vote. That the
+/// secrets are then used on the successor's word is
+/// `a_secret_follows_its_space_to_the_server_its_members_appointed`.
+#[test]
+fn a_custodian_takes_the_move_its_member_took() {
+    use rtk_custodian::protocol::{GateAnswer, GateCall};
+    run_journey(|| async {
+        let world = World::new().await;
+        let first = world.start(world.env.seed, None).await.unwrap();
+        let a = Seat::new(&world.env, &world.pki, &first, 9268).await;
+        let owner = &a.member.endpoint;
+        let template = world.pki.template(rtk_policy::SpaceTemplate::Team);
+        let space = owner
+            .create_space(template, SpaceKind::Group)
+            .await
+            .unwrap();
+        owner.publish_space(&a.client, space).await.unwrap();
+        name_successor(&a, space).await;
+        // No secret of the space exists yet. One that is made after the move needs the same proof.
+        let query = rtk_proto::endpoint_feeds::FeedQuery {
+            control_after: Some(Seq(u64::MAX)),
+            nonce: [7; 32],
+            device: a.member.device,
+            spaces: vec![space],
+            cursors: vec![],
+        };
+        let page = a.client.custodian_feed(query).await.unwrap();
+        assert!(
+            page.openings.is_some(),
+            "naming a successor signs the grants"
+        );
+        assert!(owner.moved_from_home(space).await.unwrap().is_empty());
+        a.client.register_endpoint_state().await.unwrap();
+        a.client.stop().await.unwrap();
+        first.shutdown().await;
+        let second = moves(&world, &a, space, SECOND).await;
+
+        let moves = owner.moved_from_home(space).await.unwrap();
+        assert_eq!(moves.len(), 1);
+        let mut answers = Vec::new();
+        for server in [world.pki.broker.verifying_key(), second.verifying_key()] {
+            let home = rtk_testkit::private_tempdir().unwrap();
+            let custodian = custodian(home.path()).await;
+            custodian.pin_feed(server).unwrap();
+            let moves = moves.clone();
+            let call = GateCall::Follow { space, moves };
+            answers.push(rtk_custodian::serve::answer_gate(&custodian, call).await);
+        }
+        let stranger = GateAnswer::Refused(Outcome::SignatureInvalid);
+        assert_eq!(answers, [GateAnswer::Done, stranger]);
+        second.shutdown().await;
+    });
+}
+
+async fn custodian(home: &std::path::Path) -> rtk_custodian::Custodian {
+    use std::num::NonZeroUsize;
+    let clock = Arc::new(rtk_env::SystemClock);
+    rtk_custodian::Custodian::open(rtk_custodian::CustodianConfig {
+        deployment_keys: None,
+        verifier: None,
+        store: rtk_custodian::StoreConfig::Sqlite(home.join("custodian.db")),
+        key_store: Arc::new(rtk_crypto::MemoryKeyStore::new()),
+        clock: clock.clone(),
+        network: None,
+        compute: Arc::new(
+            rtk_crypto::ComputePool::new(NonZeroUsize::MIN, NonZeroUsize::new(16).unwrap())
+                .unwrap(),
+        ),
+        conformance: rtk_custodian::ConformanceInput {
+            issued_at: rtk_env::Clock::now(&*clock),
+            facts: rtk_secrets::custody::Conformance {
+                claimed: rtk_types::CustodianClass::Sc3,
+                signed_build_statement: false,
+                kt_digest_bound: false,
+                every_construction_listed: false,
+                reproducible_harness_pass: false,
+                pinned_vendor_attestation: false,
+                key_build_binding: false,
+                attested_until: None,
+            },
+            build_digest: [7; 32],
+            constructions: vec![],
+        },
+        cells: rtk_custodian::CellBackend::Unavailable,
+        rng: Box::new(rtk_crypto::OsRng),
+        gate_minted_lifetime: rtk_custodian::CustodianConfig::DEFAULT_GATE_MINTED_LIFETIME,
+        designations: Default::default(),
+        reviewed_adapters: Default::default(),
+    })
+    .await
+    .unwrap()
+}
+
 #[test]
 fn one_missing_file_is_withheld_alone() {
     run_journey(|| async { files_part_ways(World::new().await, true).await });

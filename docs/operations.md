@@ -395,7 +395,7 @@ Use `rtk computer add` on the first computer and `rtk computer join` on the new 
 
 ### Secrets on a machine of their own
 
-On an ordinary installation every program of your account can read what the agents there use. On Linux a [system install](../crates/rtkd-core/README.md#linux-system-install) keeps such secrets away from them. So does a custodian on another machine: [set one up and put a secret into it](../crates/rtkd-core/README.md#custodian-on-another-machine).
+On an ordinary installation every program of your account can read what the agents there use. On Linux a [system install](../crates/rtkd-core/README.md#linux-system-install) keeps such secrets away from them, and so does a custodian in [a container of its own](../crates/rtkd-core/README.md#containers) or on another machine: [set one up and put a secret into it](../crates/rtkd-core/README.md#custodian-on-another-machine).
 
 If your organization marks destinations as production or able to mint authority, [install its policy on the custodian](#custody-policy-for-destinations-and-issuers) before creating a secret.
 
@@ -408,6 +408,20 @@ Every program that runs releases one charged symbol 15 seconds after readiness. 
 For `secret use` and `run`, the daemon allows 90 seconds including authorization and recording the result. The command line and MCP wait at least 95 seconds for the reply.
 
 A system update that removes the running kernel’s image can leave veiled uses answering `capability-absent`. Restart the computer to run the newly installed kernel.
+
+### Secrets on one computer with your agents
+
+On an ordinary Linux install Ratatoskr can receive secrets from others, answer webhooks with a shared secret and run a bridge while it keeps every agent of your account away from the custodian. `rtk daemon status` shows `SC-2` then. Otherwise it says what is missing:
+
+- Give every agent under `[agents]` a `command` and a `workspace` outside the state directory, and leave out `confined = false`.
+- Run the daemon outside a container, on a kernel that allows unprivileged user namespaces.
+- Install a signed release whose signers confirmed this construction for it.
+
+Start agents only through Ratatoskr. If a program outside confinement acts as one of your agents, it could have read the custodian's key. From then on nobody can send you more, and the daemon stops using the secrets by itself. They stay where they are, and confined agents can go on using them. After you removed the cause, `rtk custodian rotate` makes a new key and the rest resumes.
+
+A program that uses your own login counts as you. Ratatoskr cannot tell it apart, so do not hand your login to an agent.
+
+A bridge runs as a program of its own. Set `agents_of = "/path/to/state"` in its configuration to the state directory of the daemon that starts your agents. Without it, the bridge does not use its credential on an ordinary install.
 
 ### Forward calls for others
 

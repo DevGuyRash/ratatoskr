@@ -74,6 +74,7 @@ pub fn package(
     let index = log.append(leaf.clone()).unwrap();
     let checkpoint = witnessed(log, now);
     ReleasePackage {
+        conformance: None,
         update: ReleaseUpdate {
             signatures: vec![
                 sign_release(&key(7, KeyClass::ReleaseSigner), ORIGIN, 0, &artifact).unwrap(),

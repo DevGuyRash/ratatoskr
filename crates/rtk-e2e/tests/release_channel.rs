@@ -868,8 +868,9 @@ fn separate_signers_a_log_and_running_witnesses_publish_what_an_installation_acc
     // Two signers say that a proof of exactly this program lets it earn SC-2.
     let program = path("package3");
     let digest = |bytes: &[u8]| data_encoding::HEXLOWER.encode(&rtk_crypto::sha256(bytes));
-    let prove = |build: String| {
-        let proof = serde_json::json!({"passed": true, "construction": "fixture", "build": build});
+    let prove = |construction: &str, build: String| {
+        let proof =
+            serde_json::json!({"passed": true, "construction": construction, "build": build});
         std::fs::write(path("proof.json"), proof.to_string()).unwrap();
     };
     let conform = |party: &str, issued_at: Option<&str>| {
@@ -892,9 +893,9 @@ fn separate_signers_a_log_and_running_witnesses_publish_what_an_installation_acc
             serde_json::from_slice::<serde_json::Value>(&printed).unwrap()
         })
     };
-    prove(digest(b"another build"));
+    prove("fixture", digest(b"another build"));
     assert!(conform("s1", None).is_err());
-    prove(digest(b"package bytes 3"));
+    prove("fixture", digest(b"package bytes 3"));
     let issued = conform("s1", None).unwrap()["conformance"]["issued_at"].to_string();
     let join = || {
         run(&[
@@ -921,6 +922,25 @@ fn separate_signers_a_log_and_running_witnesses_publish_what_an_installation_acc
             &trust.signers,
         )
         .unwrap();
+
+    // §17.5 "Linux, user install": one for ordinary installs travels with the release, also when it
+    // is only witnessed again, and an update leaves it for the custodian. No other does.
+    let joined = path("conformance.rce");
+    let with_record = || publish(&["--conformance", &joined]);
+    assert!(with_record().is_err(), "a record of another construction");
+    assert!(packed().conformance.is_none());
+    prove(rtk_custodian::CONFINEMENT, digest(b"package bytes 3"));
+    let issued = conform("s1", None).unwrap()["conformance"]["issued_at"].to_string();
+    conform("s2", Some(&issued)).unwrap();
+    join().unwrap();
+    with_record().unwrap();
+    publish(&[]).unwrap();
+    assert_eq!(update("channel.rce", "home").unwrap(), "package bytes 3");
+    let kept = std::path::Path::new(&path("home")).join("conformance.rce");
+    assert_eq!(
+        std::fs::read(&kept).unwrap(),
+        std::fs::read(&joined).unwrap()
+    );
 
     // One signer is compromised: the two that stay replace it.
     let next = save(

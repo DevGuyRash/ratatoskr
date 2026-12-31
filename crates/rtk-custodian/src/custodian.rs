@@ -91,6 +91,8 @@ pub(crate) struct Inner {
     pub remote_backup: std::sync::OnceLock<rtk_crypto::X25519Public>,
     /// What root pinned to check named keys with ([`Custodian::pin_keys`]).
     pub pins: std::sync::RwLock<Option<crate::KeyPins>>,
+    /// The spaces followed to another server, as the committed state has them.
+    pub followed: std::sync::RwLock<crate::follow::Spaces>,
     #[cfg(feature = "test-support")]
     recipients_vouched: std::sync::atomic::AtomicBool,
     pub cells: CellBackend,
@@ -245,6 +247,7 @@ impl Custodian {
                     #[cfg(feature = "remote-custodian")]
                     remote_backup: Default::default(),
                     pins: Default::default(),
+                    followed: Default::default(),
                     feed_key: Default::default(),
                     partners: Default::default(),
                     #[cfg(feature = "test-support")]
@@ -296,6 +299,7 @@ impl Custodian {
         // During handover only the command may resume. Settlement would
         // require another write against the retiring set.
         let halted = durable.halted.is_some() || durable.handover.is_some();
+        let followed = std::sync::RwLock::new(durable.state.meta.followed.clone());
         let inner = Arc::new(Inner {
             #[cfg(feature = "adapter-platform")]
             platform_sessions: Default::default(),
@@ -319,6 +323,7 @@ impl Custodian {
             #[cfg(feature = "remote-custodian")]
             remote_backup: Default::default(),
             pins: Default::default(),
+            followed,
             feed_key: Default::default(),
             partners: Default::default(),
             #[cfg(feature = "test-support")]
@@ -532,7 +537,7 @@ impl Custodian {
 
     /// The custody class and basis this custodian can honestly report now (§25 F2).
     pub fn custody(&self) -> Custody {
-        if self.conformance_withheld() {
+        if self.conformance_withheld() || self.inner.conformance.toward_confined_only() {
             return Custody {
                 class: rtk_types::CustodianClass::Sc3,
                 basis: rtk_secrets::custody::ClassBasis::Declared,
@@ -556,7 +561,8 @@ impl Custodian {
         {
             return true;
         }
-        self.inner.conformance.facts.claimed == rtk_types::CustodianClass::Sc3
+        (self.inner.conformance.facts.claimed == rtk_types::CustodianClass::Sc3
+            || self.inner.conformance.toward_confined_only())
             && !self.stands_apart()
     }
 

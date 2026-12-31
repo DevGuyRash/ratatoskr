@@ -202,9 +202,34 @@ async fn state_custodian(
     custodian: &CustodianPeer,
 ) -> bool {
     let stated = async {
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "freebsd",
+            windows
+        ))]
+        let confined = context.lifecycle.confinement.get();
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "freebsd",
+            windows
+        ))]
+        if let Some(peer) = confined
+            && context.agents.installation_of(endpoint).await.is_none()
+        {
+            return peer.certify(endpoint.endpoint()).await;
+        }
         let info = custodian.describe().await?;
         // What a remote one earns shows in its answer.
         let class = match custodian.published_class() {
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "freebsd",
+                windows
+            ))]
+            Some(_) if let Some(peer) = confined => peer.class().await,
             Some(class) => class,
             None if context.agents.installation_of(endpoint).await.is_none() => return Ok(()),
             None => context.current_classes().await.custodian,
@@ -237,9 +262,22 @@ use rtk_sdk::secret_driver::waits;
 /// When a carried gift was tried last, and whether its giver's word was there.
 type Tried = std::collections::BTreeMap<MessageRef, (tokio::time::Instant, bool)>;
 
+/// Whether what others sent waits for this custodian's class. An ordinary install that never stated
+/// one refuses instead, so that the sender learns it.
 async fn withheld(context: &DispatchContext, custodian: &CustodianPeer) -> bool {
-    !matches!(custodian, CustodianPeer::Local(_))
-        && context.current_classes().await.custodian == CustodianClass::Sc3
+    if matches!(custodian, CustodianPeer::Local(_)) {
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "freebsd",
+            windows
+        ))]
+        if let Some(peer) = context.lifecycle.confinement.get() {
+            return peer.awaits().await;
+        }
+        return false;
+    }
+    context.current_classes().await.custodian == CustodianClass::Sc3
 }
 
 /// Maintain order within a space without serializing independent partners.
@@ -616,7 +654,7 @@ async fn accept(
         secret_state::save_received(&context.state_dir, &received)?;
     }
     if !at_first_use(endpoint, custodian, gift.creator) {
-        match custodian.gate(GateCall::Accept { payload, facts }).await? {
+        match take_in(context, endpoint, custodian, payload, facts).await? {
             GateAnswer::Accepted(_) => {}
             GateAnswer::Refused(Outcome::DecryptFailed)
                 if custodian.describe().await?.identity.custodian_key != identity.custodian_key =>
@@ -642,6 +680,45 @@ async fn accept(
     received.facts.held_before = !at_first_use(endpoint, custodian, gift.creator);
     secret_state::save_received(&context.state_dir, &received)?;
     Ok(handle)
+}
+
+/// Hand a secret to `custodian`. One on an ordinary install takes S2 only in a cell that its keys are
+/// kept from, which this daemon has while every agent of the account is confined (§17.5).
+pub(crate) async fn take_in(
+    context: &DispatchContext,
+    endpoint: &EndpointRuntime,
+    custodian: &CustodianPeer,
+    payload: rtk_proto::SecretPayload,
+    facts: rtk_custodian::protocol::AcceptFacts,
+) -> Result<GateAnswer> {
+    // A rotated generation names the server that the space has now.
+    rtk_sdk::secret_driver::follow_space(
+        endpoint.endpoint(),
+        &crate::secret_register::Transport(custodian),
+        facts.space,
+    )
+    .await
+    .map_err(feed_error)?;
+    let Some(confined) = context.confined().await else {
+        return custodian.gate(GateCall::Accept { payload, facts }).await;
+    };
+    let key =
+        rtk_crypto::SigningKey::generate(&mut rand_core::OsRng, rtk_crypto::KeyClass::Session);
+    let until = endpoint
+        .endpoint()
+        .now()
+        .saturating_add(rtk_types::DurationMs::from_mins(1));
+    let (cell, _) = custodian
+        .isolated_cell(confined, endpoint.principal(), key.verifying_key(), until)
+        .await?;
+    let taken = custodian.accept_in_cell(payload, facts, cell).await;
+    if let Err(error) = custodian.gate(GateCall::DestroyCell { cell }).await {
+        tracing::debug!(target: "rtk_service", %error, "the cell of a delivery ends by its time");
+    }
+    match taken {
+        Ok(handle) => Ok(GateAnswer::Accepted(handle)),
+        Err(error) => Ok(GateAnswer::Refused(error.outcome())),
+    }
 }
 
 /// Whether a secret of `creator`'s reaches this custodian only with its first use: one that runs as
@@ -697,8 +774,11 @@ async fn refresh_held(context: &DispatchContext, endpoint: &EndpointRuntime, pee
     }
     held.sort_unstable_by_key(|(space, (handle, _))| (*space, *handle));
     held.dedup();
-    by_space(held, |(handle, gift)| async move {
-        if let Err(error) = carry_feed(endpoint, &Scheduled(peer), handle, gift).await
+    let held = held
+        .into_iter()
+        .map(|(space, (handle, gift))| (space, (space, handle, gift)));
+    by_space(held, |(space, handle, gift)| async move {
+        if let Err(error) = carry_feed(endpoint, &Scheduled(peer), space, handle, gift).await
             && error.outcome() != Outcome::NotFound
         {
             tracing::info!(target:"rtk_service",outcome=%error.outcome(),"a custodian journal page waits");
@@ -713,6 +793,7 @@ async fn refresh_held(context: &DispatchContext, endpoint: &EndpointRuntime, pee
 pub(crate) async fn carry_feed(
     endpoint: &EndpointRuntime,
     peer: &impl crate::bound_use::UseGate,
+    space: rtk_types::SpaceId,
     handle: SecretHandleId,
     gift: Option<SecretGift>,
 ) -> Result<()> {
@@ -730,19 +811,27 @@ pub(crate) async fn carry_feed(
             _ => return Err(Error::malformed("gift standing reply")),
         }
     }
-    rtk_sdk::secret_driver::carry_feed(
-        &crate::secret_register::Transport(peer),
-        handle,
-        |query| async move {
+    let gate = crate::secret_register::Transport(peer);
+    let carry = || {
+        rtk_sdk::secret_driver::carry_feed(&gate, handle, |query| async move {
             let broker = endpoint
-                .sequencer()
+                .sequencer_for(space)
                 .await
                 .map_err(|e| rtk_sdk::SdkError::from(e.outcome()))?;
             broker.custodian_feed(query).await
-        },
-    )
-    .await
-    .map_err(feed_error)
+        })
+    };
+    let Err(error) = carry().await else {
+        return Ok(());
+    };
+    if !rtk_sdk::secret_driver::may_have_moved(&error)
+        || !rtk_sdk::secret_driver::follow_space(endpoint.endpoint(), &gate, space)
+            .await
+            .map_err(feed_error)?
+    {
+        return Err(feed_error(error));
+    }
+    carry().await.map_err(feed_error)
 }
 
 pub(crate) fn feed_error(error: rtk_sdk::SdkError) -> Error {

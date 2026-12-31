@@ -32,6 +32,26 @@ impl Progress {
     pub(crate) fn authority(&self) -> Option<&crate::evidence::Authority> {
         self.evidence.authority.as_ref().filter(|_| self.complete)
     }
+
+    /// The same delivery at the successor `key`, whose log goes on after `end`. The stops seen so
+    /// far stay. Everything else is asked anew.
+    pub(crate) fn moved(self, key: VerifyingKey, end: Seq, nonce: [u8; 32]) -> Self {
+        let watch = self.evidence.watch.map(|watch| watch.until(end));
+        let evidence = crate::evidence::Step::new(watch);
+        Self {
+            key,
+            next: FeedQuery {
+                control_after: Some(evidence.after),
+                nonce,
+                cursors: vec![],
+                ..self.next
+            },
+            log: self.log.min(end),
+            read: None,
+            complete: false,
+            evidence,
+        }
+    }
 }
 
 /// Only the maker can advance this clock. The exact policy names the
@@ -109,6 +129,14 @@ impl Custodian {
     // advance even the first cursor without the completed admission below.
     fn reader_key(&self, record: &HandleRecord, home: VerifyingKey) -> Result<VerifyingKey> {
         let key = record.sequencer.unwrap_or(home);
+        // Of a space that moved, only the successor speaks, and nobody else for the successor.
+        if let Some(followed) = self.followed(&record.space) {
+            return if key == followed.key {
+                Ok(key)
+            } else {
+                Err(Outcome::NotAdmitted.into())
+            };
+        }
         if key != home
             && !self
                 .inner
@@ -274,7 +302,7 @@ impl Custodian {
         openings: Option<Box<rtk_proto::custody::Openings>>,
     ) -> Result<GateAnswer> {
         let home = self.feed_key()?.ok_or(Outcome::PolicyInputStale)?;
-        let (key, query, recipient, before) = self
+        let (key, partner, query, recipient, before) = self
             .read(|state, _| {
                 let record = state.handles.get(&handle).ok_or(Outcome::NotFound)?;
                 let key = self.reader_key(record, home)?;
@@ -290,6 +318,7 @@ impl Custodian {
                     .principal;
                 Ok((
                     key,
+                    key != home && self.followed(&record.space).is_none(),
                     progress.next.clone(),
                     recipient,
                     progress.evidence.clone(),
@@ -300,7 +329,7 @@ impl Custodian {
         let at = self.now();
         let (page, evidence) = self
             .compute(move || -> Result<_> {
-                if key != home {
+                if partner {
                     let receipt = admission.as_ref().ok_or(Outcome::NotAdmitted)?;
                     let [space] = query.spaces.as_slice() else {
                         return Err(Outcome::NotAdmitted.into());

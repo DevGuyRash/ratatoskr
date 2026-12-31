@@ -11,6 +11,8 @@ mod deployment;
 mod enrollment;
 #[path = "../../rtkd-core/tests/support/member_daemon.rs"]
 mod member_daemon;
+#[path = "../examples/release-records.rs"]
+mod release_records;
 #[path = "../../rtk-sdk/tests/common/mod.rs"]
 mod sdk;
 mod support;
@@ -218,6 +220,261 @@ async fn a_credential_goes_to_no_recipient_whose_custody_does_not_allow_it() {
         party.stop().await;
     }
     supervisor.shutdown().await.unwrap();
+}
+
+/// The release signers' record for `rtkd` on an ordinary Linux install, as an update leaves it in
+/// `state` (§25 F2).
+fn proved(state: &std::path::Path, rtkd: &std::path::Path, desk: &release_records::Desk) {
+    drop(rtk_kt::ReleaseChannel::open(state.join("release.db"), desk.trust().unwrap()).unwrap());
+    let record = desk
+        .conformance(rtk_sdk::installation::BuildConformance {
+            sha256: rtk_crypto::sha256(&std::fs::read(rtkd).unwrap()),
+            constructions: [rtk_custodian::CONFINEMENT.to_owned()].into(),
+            cell_init: None,
+            proof: [0; 32],
+            issued_at: rtk_env::Clock::now(&rtk_env::SystemClock),
+        })
+        .unwrap();
+    std::fs::write(
+        state.join("conformance.rce"),
+        rtk_codec::to_vec(&record).unwrap(),
+    )
+    .unwrap();
+}
+
+/// §17.5 "Linux, user install", §25 F2: two people with ordinary installs share a secret while the
+/// recipient's agents are all confined. As soon as a program outside confinement acts as an agent
+/// there, the class ends: what is held stays held and is not used, what was on its way waits, nobody
+/// can send more, and a new custodian key brings the class back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ordinary_installs_share_a_secret_while_every_agent_is_confined() {
+    use rtkd_core::custody::{ConfinedPeer, Separated};
+    let rtkd = support::binary("rtkd", "rtkd").await;
+    let world = deployment::Deployment::start().await;
+    let desk_home = rtk_testkit::private_tempdir().unwrap();
+    let desk = release_records::Desk::open(desk_home.path()).unwrap();
+    let homes = [(); 2].map(|()| rtk_testkit::private_tempdir().unwrap());
+    // The recipient's release came with the signers' record. The giver's custodian stands for one
+    // that serves a bridge beside the recipient's daemon and goes by that daemon's word.
+    proved(homes[1].path(), &rtkd, &desk);
+    ConfinedPeer::agents_of(homes[0].path(), Some(homes[1].path())).unwrap();
+    let mut supervisors = Vec::new();
+    let mut roles = Vec::new();
+    for home in &homes {
+        let supervisor = Supervisor::start_in(
+            SupervisorPlan::user(&rtkd),
+            RestartPolicy {
+                max_restarts: 0,
+                start_timeout: Duration::from_secs(180),
+                ..Default::default()
+            },
+            Arc::new(rtk_env::SystemClock),
+            home.path().to_owned(),
+        )
+        .unwrap();
+        let mut role = supervisor.role(ProcessRole::Custodian).unwrap();
+        role.wait_running().await.unwrap();
+        supervisors.push(supervisor);
+        roles.push(role);
+    }
+    let held = || KeyCustody::PrincipalHeld;
+    let mut giver = world.member(9401, PrincipalKind::Human, held()).await;
+    let phone = giver.link_device(&world.pki, 9402).await;
+    let taker = world.member(9403, PrincipalKind::Human, held()).await;
+    let mut a = Party::start(&world, giver, Some(CustodianPeer::Local(roles[0].clone()))).await;
+    let mut b = Party::start(&world, taker, Some(CustodianPeer::Local(roles[1].clone()))).await;
+    sdk::introduce(&a.member, &b.member).await;
+
+    let context = b.daemon.context.clone();
+    let runtime = context.endpoint.clone().unwrap();
+    let bridge = {
+        let peer = ConfinedPeer::open(roles[0].clone(), homes[0].path().to_owned(), true).unwrap();
+        let (peer, own) = (Arc::new(peer), &a.daemon.context);
+        let runtime = own.endpoint.clone().unwrap();
+        drop(
+            (*runtime)
+                .clone()
+                .with_custodian(Separated::Confined(peer.clone())),
+        );
+        peer.watch(runtime.clone(), own.agents.clone(), own.config.clone());
+        assert!(own.lifecycle.confinement.set(peer).is_ok());
+        runtime
+    };
+    let confined =
+        Arc::new(ConfinedPeer::open(roles[1].clone(), homes[1].path().to_owned(), false).unwrap());
+    drop(
+        (*runtime)
+            .clone()
+            .with_custodian(Separated::Confined(confined.clone())),
+    );
+    confined.watch(
+        runtime.clone(),
+        context.agents.clone(),
+        context.config.clone(),
+    );
+    assert!(context.lifecycle.confinement.set(confined).is_ok());
+    let class = async || context.current_classes().await;
+    let first = class().await;
+    assert_eq!(first.custodian, CustodianClass::Sc3, "nothing is published");
+
+    let space = team(&world, &a, &[&b]).await;
+    // Certify, publish, and read the entry back, as the daemon's maintenance does.
+    let stated = async |a: &mut Party, b: &mut Party| {
+        for _ in 0..2 {
+            // The recipient's daemon first: the bridge asks what it says of the agents.
+            for runtime in [&runtime, &bridge] {
+                rtkd_core::identity::maintain(runtime).await.unwrap();
+            }
+            publish(&world, &mut [a, b]).await;
+        }
+        let entry = b.endpoint().kt_entry(None, 1).await.unwrap().unwrap();
+        entry.custodian_keys[0].custodian_class
+    };
+    assert_eq!(stated(&mut a, &mut b).await, CustodianClass::Sc2);
+    let now = class().await;
+    assert_eq!(now.custodian, CustodianClass::Sc2, "{now:?}");
+    assert_eq!(
+        now.construction_id.as_deref(),
+        Some(rtk_custodian::CONFINEMENT)
+    );
+    let bridged = a.daemon.context.current_classes().await.custodian;
+    assert_eq!(bridged, CustodianClass::Sc2);
+    for party in [&a, &b] {
+        let posture = world
+            .pki
+            .posture(party.endpoint(), 3, EnforcementClass::X1)
+            .await;
+        for reader in [&a, &b] {
+            let read = reader.endpoint().record_posture(posture.clone());
+            read.await.unwrap();
+        }
+    }
+    let posture = phone.endpoint.posture(phone.device).await.unwrap().unwrap();
+    b.endpoint().record_posture(posture).await.unwrap();
+    confer(&a, &a, space, &["secret:create", "secret:share"]).await;
+    confer(&a, &b, space, &["secret:use"]).await;
+
+    let to = b.member.principal;
+    let given = async |a: &Party| {
+        let mut key = [0; 32];
+        rand_core::RngCore::fill_bytes(&mut OsRng, &mut key);
+        let value = ["whsec", "_", &data_encoding::BASE64.encode(&key)].concat();
+        let mut metadata = credential(space, value.len(), &[(to, 3)], &[]);
+        metadata["kind"] = "mac-key".into();
+        metadata["policy"]["contained_uses"] = serde_json::json!([]);
+        metadata["policy"]["bound_uses"] = serde_json::json!([{
+            "adapter": "webhook-verify",
+            "operation": "verify",
+            "parameters": {
+                "msg_id": {"kind": "text", "max_bytes": 512},
+                "timestamp": {"kind": "integer", "min": 0, "max": 17_179_869_184_u64},
+                "signature": {"kind": "text", "max_bytes": 2048},
+            },
+            "charged": false,
+            "twin": null,
+            "destination": {
+                "kind": "origin", "origin": "https://hooks.example", "method": null,
+                "path_prefix": null,
+            },
+            "rate": {"uses": 1000, "per": 60_000},
+        }]);
+        let plan = replace(a, metadata, None).await?;
+        Ok::<_, Outcome>((give(a, &phone, plan, value.as_bytes()).await, key))
+    };
+    // What a run of `class` learns when it has a signature with `key` judged.
+    let judged = async |class, id: u8, handle, key: &[u8]| {
+        let now = b.endpoint().now();
+        let sent = now.as_millis() / 1000;
+        let body = b"built";
+        let signed = [format!("event-1.{sent}.").as_bytes(), body].concat();
+        let signature = data_encoding::BASE64.encode(&rtk_crypto::hmac_sha256(key, &signed));
+        let request = rtk_api::Request::SecretUse(SecretUseRequest {
+            space,
+            handle,
+            request: rtk_types::RequestId::from_bytes([id; 16]),
+            use_name: "bound:webhook-verify:verify".into(),
+            args: serde_json::json!({
+                "parameters": {
+                    "msg_id": "event-1",
+                    "timestamp": sent,
+                    "signature": format!("v1,{signature}"),
+                },
+                "content_base64": data_encoding::BASE64.encode(body),
+            }),
+            deadline: now.saturating_add(DurationMs::from_mins(3)),
+        });
+        let answer = context.dispatch_as_run_at(class, request).await;
+        answer
+            .map(|answer| answer["output"]["valid"].clone())
+            .map_err(|error| error.outcome())
+    };
+    let within = rtk_adapters::activation::RunClass {
+        enforcement: EnforcementClass::X2,
+        custodian: CustodianClass::Sc2,
+    };
+    let (handle, key) = given(&a).await.unwrap();
+    eventually("the ordinary install's custody", || async {
+        b.remaining(handle).await == Some(3)
+    })
+    .await;
+    // An agent that the launcher confined has it used, in a cell of its own, to the end.
+    assert_eq!(judged(within, 90, handle, &key).await, Ok(true.into()));
+    assert_eq!(judged(within, 91, handle, &[7; 32]).await, Ok(false.into()));
+    assert_eq!(b.remaining(handle).await, Some(1));
+
+    // Somebody starts an agent of this account without the launcher.
+    let class_of_run = rtk_adapters::activation::RunClass::UNCONFINED;
+    let list = rtk_api::Request::SpaceList(Default::default());
+    context
+        .dispatch_as_run_at(class_of_run, list)
+        .await
+        .unwrap();
+    let ended = class().await;
+    assert_eq!(ended.custodian, CustodianClass::Sc3);
+    let reason = ended.s2_guidance.unwrap();
+    assert!(reason.contains("rtk custodian rotate"), "{reason}");
+    let bridged = a.daemon.context.current_classes().await.custodian;
+    assert_eq!(
+        bridged,
+        CustodianClass::Sc3,
+        "the bridge's key lies as open"
+    );
+    assert_eq!(b.remaining(handle).await, Some(1), "it stays in custody");
+    assert_eq!(
+        judged(class_of_run, 92, handle, &key).await,
+        Err(Outcome::UnsupportedForRecipient)
+    );
+    assert_eq!(judged(within, 93, handle, &key).await, Ok(true.into()));
+    // KT still says SC-2 to the giver, so this one is sealed. It is not taken in.
+    let (late, _) = given(&a).await.unwrap();
+    eventually("the late gift to arrive", || async {
+        !b.endpoint().received_secrets().await.unwrap().is_empty()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(b.remaining(late).await, None);
+    assert!(!b.endpoint().received_secrets().await.unwrap().is_empty());
+    assert_eq!(stated(&mut a, &mut b).await, CustodianClass::Sc3);
+    let refused = given(&a).await.map(|(handle, _)| handle);
+    assert_eq!(refused, Err(Outcome::UnsupportedForRecipient));
+
+    // The key it could have read is worth nothing any more.
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    let peer = context.custodian.clone().unwrap();
+    peer.rotate(&runtime, Vec::new()).await.unwrap();
+    assert_eq!(stated(&mut a, &mut b).await, CustodianClass::Sc2);
+    assert_eq!(class().await.custodian, CustodianClass::Sc2);
+    eventually("the late gift, sealed again to the new key", || async {
+        b.remaining(late).await == Some(3)
+    })
+    .await;
+    assert_eq!(b.remaining(handle).await, Some(0));
+    for party in [a, b] {
+        party.stop().await;
+    }
+    for supervisor in supervisors {
+        supervisor.shutdown().await.unwrap();
+    }
 }
 
 /// Hold the next caller that comes to `point` while `call` runs into it. What is returned lets it

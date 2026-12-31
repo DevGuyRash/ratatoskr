@@ -74,6 +74,9 @@ use super::GatewayRelease;
 pub struct SystemInstaller {
     /// `/` installs and starts; another root prepares an offline image and starts nothing.
     pub root: PathBuf,
+    /// Make the image of services that each run in a container of their own ([`super::container`]):
+    /// below another `root`, without a service manager's definitions and without any seed.
+    pub container: bool,
     /// The existing account that operates the services through their local APIs.
     pub operator: Option<String>,
     /// The `rtkd` to install, and the release record (`ReleaseRecord`) of its exact bytes. Both are
@@ -349,10 +352,15 @@ impl SystemInstaller {
         let signers = channel.signers().map_err(|error| {
             Error::refused(rtk_types::HasOutcome::outcome(&error), "release signers")
         })?;
+        let construction = if self.container {
+            rtk_labels::platform::LINUX_CONTAINER
+        } else {
+            super::CONSTRUCTION
+        };
         let covers = |bytes: &[u8]| -> Result<ConformanceRecord> {
             let record: ConformanceRecord = decoded(bytes)?;
             record
-                .check(super::CONSTRUCTION, digest, &signers)
+                .check(construction, digest, &signers)
                 .map_err(|_| {
                     Error::refused(
                         Outcome::SignatureInvalid,
@@ -506,6 +514,10 @@ impl SystemInstaller {
             operator: operator.to_owned(),
         })?;
         for file in generated.files {
+            // An image has no service manager, only accounts.
+            if self.container && file.relative_path.starts_with("systemd") {
+                continue;
+            }
             let path = Path::new(manager::DEFINITIONS).join(file.relative_path);
             let mode = mode(&path);
             put(path, file.text.into_bytes(), mode);
@@ -517,8 +529,22 @@ impl SystemInstaller {
     pub fn apply(&self) -> Result<()> {
         let root = self.root.as_path();
         privilege(root)?;
+        if self.container {
+            #[cfg(target_os = "linux")]
+            super::container::check_image(root)?;
+            #[cfg(not(target_os = "linux"))]
+            return Err(Error::absent("container images hold Linux"));
+        }
         let _lock = lock(root)?;
         let mut old = read_receipt(root)?;
+        if old
+            .as_ref()
+            .is_some_and(|old| old.container != self.container)
+        {
+            return Err(Error::denied(
+                "an installation stays what it is: an image is made with --container each time, and nothing else is",
+            ));
+        }
         if old
             .as_ref()
             .is_some_and(|old| old.progress == Progress::Removing)
@@ -586,6 +612,7 @@ impl SystemInstaller {
             Error::refused(rtk_types::HasOutcome::outcome(&error), "release signers")
         })?;
         let mut receipt = Receipt::new(operator, signers);
+        receipt.container = self.container;
         receipt.services = services.iter().map(|service| service.name()).collect();
         for (path, put) in &plan {
             receipt
@@ -611,7 +638,8 @@ impl SystemInstaller {
         let live = root == Path::new("/");
         let upgrade = old
             .as_ref()
-            .filter(|old| old.progress == Progress::Complete);
+            // An image that cannot be made is not made: the one before it is whole, and holds no store.
+            .filter(|old| old.progress == Progress::Complete && !self.container);
         if let Some(old) = upgrade
             && let Err(error) = prepare(root, old, &known)
         {
@@ -803,6 +831,10 @@ impl SystemInstaller {
             Error::refused(Outcome::Failed, "installation interrupted after its files")
         })?;
         manager::prepare_accounts(root, services)?;
+        if self.container {
+            // Whoever has the image must not have the seeds: each start makes its own once.
+            return Ok(());
+        }
         credentials(root, services, operator)?;
         manager::reload(root)?;
         manager::enable(root, services)
@@ -1073,7 +1105,7 @@ fn restore_state(root: &Path, services: &BTreeSet<Service>) -> Result<()> {
 }
 
 /// The operator's credential for each service, readable by that account alone.
-fn credentials(root: &Path, services: &BTreeSet<Service>, operator: u32) -> Result<()> {
+pub(super) fn credentials(root: &Path, services: &BTreeSet<Service>, operator: u32) -> Result<()> {
     mkdir(&within(root, Path::new(CREDENTIALS)), 0o700)?;
     mkdir(&within(root, Path::new(OPERATOR)), 0o755)?;
     for service in services {

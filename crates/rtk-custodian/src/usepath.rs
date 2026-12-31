@@ -3019,7 +3019,8 @@ impl Custodian {
                 now,
             )?;
             let me = self.inner.keys.named_in(&record.bundle.policy);
-            if record.advance_register(me, own, terminal, items)? {
+            let former = self.followed(&record.space).map_or(vec![], |at| at.former);
+            if record.advance_register(me, own, &former, terminal, items)? {
                 txn.put_handle(passport.statement.handle, record.clone());
             }
             Ok(reserve_progress(&record, &command))
@@ -3076,6 +3077,7 @@ impl HandleRecord {
         &mut self,
         me: CustodianId,
         own: rtk_crypto::VerifyingKey,
+        former: &[(rtk_types::Seq, rtk_crypto::VerifyingKey)],
         terminal: rtk_types::Seq,
         items: &[ReserveProofItem],
     ) -> Result<bool> {
@@ -3097,7 +3099,20 @@ impl HandleRecord {
         }
         let mut custodians = self.signers();
         custodians.insert(me, own);
-        log.replay_page(&self.bundle.policy, &broker, &custodians, terminal, &fresh)?;
+        // Each server signed the part of the log that was its own.
+        let mut rest = fresh.as_slice();
+        for (end, key) in former {
+            let own = rest.partition_point(|item| item.annotation.statement.seq <= *end);
+            let (part, later) = rest.split_at(own);
+            if !part.is_empty() {
+                let end = terminal.min(*end);
+                log.replay_page(&self.bundle.policy, key, &custodians, end, part)?;
+            }
+            rest = later;
+        }
+        if !rest.is_empty() {
+            log.replay_page(&self.bundle.policy, &broker, &custodians, terminal, rest)?;
+        }
         self.spend = Some(log);
         Ok(true)
     }

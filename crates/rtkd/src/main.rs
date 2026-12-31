@@ -850,6 +850,11 @@ enum Command {
     #[cfg(any(target_os = "macos", target_os = "freebsd", windows))]
     #[command(hide = true)]
     SandboxLauncher,
+    /// Give the services of a container image their directories and seeds, once and as root, before
+    /// their containers start (§17.5).
+    #[cfg(target_os = "linux")]
+    #[command(hide = true)]
+    ContainerVolumes,
     /// Managed custodian role; bootstrap is received on the supervisor's private pipe.
     Custodian {
         /// Run as the installed custodian of this service, under its own user (§17.5).
@@ -1069,6 +1074,10 @@ struct InstallArgs {
     system: bool,
     #[arg(long, default_value = "/")]
     root: PathBuf,
+    /// Make a container image below --root instead of an installation: its services each run in a
+    /// container of their own, as packaging/container/compose.yaml starts them.
+    #[arg(long, conflicts_with_all = ["stage", "uninstall", "agent_image"])]
+    container: bool,
     /// Only write the generated units and account files to this new directory.
     #[arg(long)]
     stage: Option<PathBuf>,
@@ -1350,6 +1359,8 @@ fn execute(cli: Cli) -> Result<()> {
         Command::AgentStarter => runtime()?.block_on(rtkd_core::agent::starter::run()),
         #[cfg(any(target_os = "macos", target_os = "freebsd", windows))]
         Command::SandboxLauncher => launcher(),
+        #[cfg(target_os = "linux")]
+        Command::ContainerVolumes => rtkd_core::service::container::prepare(),
         #[cfg(any(unix, windows))]
         Command::Device { step } => runtime()?.block_on(async {
             use rtkd_core::second_device;
@@ -2359,7 +2370,7 @@ fn run_service(service: Service, bridge: Option<BridgeRole>) -> Result<()> {
     )?;
     let config = daemon_config(&state)?;
     let seed = rtkd_core::service::credential("api")?;
-    #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
     rtkd_core::service::await_custodian(service)?;
     let custodian = Arc::new(rtkd_core::custody::ServicePeer::open(service)?);
     runtime()?.block_on(run(
@@ -2510,8 +2521,17 @@ fn install(args: InstallArgs) -> Result<()> {
         if args.uninstall {
             return rtkd_core::service::uninstall(&args.root);
         }
+        #[cfg(windows)]
+        if args.container {
+            return Err(Error::refused(
+                Outcome::CapabilityAbsent,
+                "container images are made on Linux",
+            ));
+        }
         rtkd_core::service::SystemInstaller {
             root: args.root,
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
+            container: args.container,
             operator: args.operator,
             executable: args.executable,
             release: args.release,
@@ -2917,6 +2937,16 @@ async fn run(
             outcome = Outcome::CapabilityAbsent
         );
     }
+    #[cfg(target_os = "linux")]
+    {
+        #[cfg(feature = "notify")]
+        let beside = bridge
+            .as_ref()
+            .and_then(|role| role.config.agents_of.as_deref());
+        #[cfg(not(feature = "notify"))]
+        let beside = None;
+        rtkd_core::custody::ConfinedPeer::agents_of(&state_dir, beside)?;
+    }
     // With a remote custodian and no authority, nothing is supervised.
     let supervisor = if plan.children.is_empty() {
         None
@@ -2938,6 +2968,8 @@ async fn run(
     };
     let stopping = tokio::sync::Notify::new();
     let serve = async {
+        #[cfg(target_os = "linux")]
+        let mut confinement = None;
         let (custodian_peer, mut peers) = match &remote {
             #[cfg(any(
                 target_os = "linux",
@@ -2958,6 +2990,14 @@ async fn run(
             None => {
                 let custodian = supervised(ProcessRole::Custodian)?;
                 let peer = rtkd_core::custody::CustodianPeer::Local(custodian.clone());
+                #[cfg(target_os = "linux")]
+                {
+                    confinement = Some(Arc::new(rtkd_core::custody::ConfinedPeer::open(
+                        custodian.clone(),
+                        state_dir.clone(),
+                        bridge.is_some(),
+                    )?));
+                }
                 (peer, vec![(ProcessRole::Custodian, custodian)])
             }
             #[cfg(feature = "remote-custodian")]
@@ -3044,6 +3084,13 @@ async fn run(
                 endpoint.with_custodian(rtkd_core::custody::Separated::Remote(remote.clone()))
             }
             _ => endpoint,
+        };
+        #[cfg(target_os = "linux")]
+        let endpoint = match &confinement {
+            Some(peer) => {
+                endpoint.with_custodian(rtkd_core::custody::Separated::Confined(peer.clone()))
+            }
+            None => endpoint,
         };
         endpoint
             .endpoint()
@@ -3165,6 +3212,15 @@ async fn run(
             caller: None,
             lifecycle,
         });
+        #[cfg(target_os = "linux")]
+        if let Some(peer) = confinement {
+            peer.watch(
+                endpoint.clone(),
+                context.agents.clone(),
+                context.config.clone(),
+            );
+            let _ = context.lifecycle.confinement.set(peer);
+        }
         context.agents.attach().await;
         context.resume_endpoints().await;
         context.resume_calls().await;
