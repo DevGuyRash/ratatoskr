@@ -566,6 +566,13 @@ impl<U: ShlinkUse> Shortener<U> {
         {
             return Err(denied());
         }
+        if mode == "unlisted" {
+            rtk_env::log::note!(
+                Info,
+                rtk_env::log::Step::Disclosure,
+                "calling an unlisted personal shortener under its dedicated signed policy"
+            );
+        }
         parameters.insert("hosting".into(), Parameter::Text(mode.clone()));
         Ok((clause, parameters))
     }

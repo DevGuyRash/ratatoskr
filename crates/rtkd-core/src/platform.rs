@@ -92,6 +92,15 @@ fn container_evidence(cgroup: &str, mountinfo: &str, pid_one: &str) -> bool {
         })
         || !matches!(pid_one.trim(), "" | "init" | "systemd")
 }
+/// A jail that something else made is a container here.
+#[cfg(target_os = "freebsd")]
+pub(crate) fn container_detected() -> bool {
+    std::process::Command::new("/sbin/sysctl")
+        .args(["-n", "security.jail.jailed"])
+        .env_clear()
+        .output()
+        .is_ok_and(|output| output.stdout.trim_ascii() != b"0")
+}
 /// macOS runs no containers of its own: what is one there runs Linux in a virtual machine.
 #[cfg(target_os = "macos")]
 pub(crate) fn container_detected() -> bool {
@@ -423,36 +432,54 @@ pub fn classify(host: &HostProbe, context: ClassContext<'_>) -> PlatformReport {
     let delegate = match context.delegate {
         DelegatePlacement::Member => (DelegateClass::D3, "member-endpoint"),
         DelegatePlacement::RemoteGateway => (DelegateClass::Gd, "remote-scoped-gateway"),
-        DelegatePlacement::Local if confined => {
-            (DelegateClass::D1, "linux-userns-landlock-seccomp")
-        }
+        DelegatePlacement::Local if confined => (DelegateClass::D1, x.construction_id),
         _ => (DelegateClass::D2, "none"),
     };
     let delegate = reported(delegate.0, delegate_isolation(delegate.0), delegate.1);
-    let x2_reason = if row.is_some_and(|row| row.sandbox_built) {
-        match &host.sandbox.failed_layer {
-            Some(layer) => format!("Linux sandbox construction failed at {layer}"),
-            None => "no completed Linux sandbox launch for this agent".into(),
+    let x2_reason: String = match (row.and_then(|row| row.sandbox), &host.sandbox.failed_layer) {
+        (Some(platform::LINUX_CONFINEMENT), Some(layer)) => {
+            format!("Linux sandbox construction failed at {layer}")
         }
-    } else {
-        match host.platform {
-            Platform::MacOs => "macOS Virtualization framework agent VM is not built",
-            Platform::Windows => "Windows Hyper-V/WSL2 agent confinement is not built",
+        (Some(platform::LINUX_CONFINEMENT), None) => {
+            "no completed Linux sandbox launch for this agent".into()
+        }
+        (Some(platform::FREEBSD_JAIL), Some(layer)) => format!("no jail for agents: {layer}"),
+        (Some(platform::FREEBSD_JAIL), None) => {
+            "no completed launch of this agent in a jail".into()
+        }
+        (Some(_), Some(layer)) => format!("no virtual machine for agents: {layer}"),
+        (Some(_), None) => "no completed launch of this agent in a virtual machine".into(),
+        (None, _) => match host.platform {
+            Platform::Windows if install == InstallType::User => {
+                "Windows user installs cannot confine agents"
+            }
             Platform::FreeBsd => {
-                "FreeBSD jail/VNET agent confinement is not built (next-tier platform)"
+                "FreeBSD confines agents only in a system install, whose launcher makes the jails"
             }
             _ => "agent confinement is not built for this platform",
         }
-        .into()
+        .into(),
     };
     let sc2_reason: String = match (host.platform, install) {
-        (_, InstallType::Container) => "separate-container custodian construction is not built".into(),
+        (_, InstallType::Container) => {
+            "separate-container custodian construction is not built".into()
+        }
         (Platform::Linux, InstallType::User) => x2_reason.clone(),
-        (Platform::Linux | Platform::MacOs, InstallType::System) => "dedicated rtk-custodian peer and private key store not established".into(),
-        (Platform::MacOs, InstallType::User) => "macOS user installs cannot separate custody from same-user agents".into(),
-        (Platform::Windows, InstallType::User) => "Windows user installs cannot separate custody from same-user agents".into(),
-        (Platform::Windows, _) => "the custodian's virtual service account and private key store not established".into(),
-        (Platform::FreeBsd, _) => "FreeBSD dedicated-user/Capsicum custodian construction is not built (next-tier platform)".into(),
+        (Platform::Linux | Platform::MacOs | Platform::FreeBsd, InstallType::System) => {
+            "dedicated rtk-custodian peer and private key store not established".into()
+        }
+        (Platform::MacOs, InstallType::User) => {
+            "macOS user installs cannot separate custody from same-user agents".into()
+        }
+        (Platform::Windows, InstallType::User) => {
+            "Windows user installs cannot separate custody from same-user agents".into()
+        }
+        (Platform::Windows, _) => {
+            "the custodian's virtual service account and private key store not established".into()
+        }
+        (Platform::FreeBsd, _) => {
+            "FreeBSD user installs cannot separate custody from same-user agents".into()
+        }
         _ => "local custodian separation is not built for this platform".into(),
     };
     let s2_guidance = (install == InstallType::User
@@ -461,7 +488,7 @@ pub fn classify(host: &HostProbe, context: ClassContext<'_>) -> PlatformReport {
         .then_some(match host.platform {
             Platform::MacOs => "The programs of your account can reach your keys. S2 needs a system install, which an administrator makes with rtk install --system, or a remote custodian (SC-1), set up on another machine with `rtkd remote-custodian`.",
             Platform::Windows => "The programs of your account can reach your keys. S2 needs a system install for an account that does not administer this computer, which an administrator makes with rtk install --system, or a remote custodian (SC-1), set up on another machine with `rtkd remote-custodian`.",
-            _ => "rtk install --system (when supported) or a remote custodian (SC-1) provides S2. System installation is unavailable in this build; set up a custodian on another machine with `rtkd remote-custodian`.",
+            _ => "The programs of your account can reach your keys. S2 needs a system install, which an administrator makes with rtk install --system, or a remote custodian (SC-1), set up on another machine with `rtkd remote-custodian`.",
         });
     PlatformReport {
         platform: host.platform,

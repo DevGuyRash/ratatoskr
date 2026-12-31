@@ -107,6 +107,27 @@ impl Endpoint {
         .await
     }
 
+    /// The provisioned origin serves an appointed sequencer. A home or
+    /// partner signature at this address cannot speak for the replacement.
+    pub async fn record_successor_operator(
+        &self,
+        space: SpaceId,
+        signed: rtk_kt::SignedOperatorStatement,
+        origin: String,
+    ) -> Result<()> {
+        let origin = rtk_net::Origin::parse(&origin)
+            .map_err(|_| crate::SdkError::from(Outcome::Malformed))?;
+        let origin = origin.as_str().to_owned();
+        self.run_changed(move |ctx| {
+            let key = crate::succession::current(ctx.tx, space)?.ok_or(Outcome::Fenced)?;
+            signed.verify(&key)?;
+            save(ctx, Some(space), key, signed, None, None)?;
+            ctx.tx
+                .put("label-successor-origin", space.as_bytes(), &(key, origin))
+        })
+        .await
+    }
+
     pub async fn record_operator_statement(
         &self,
         space: SpaceId,
@@ -136,6 +157,9 @@ pub(crate) struct Route {
     home_reference: String,
     sequencer: VerifyingKey,
     others: Vec<(VerifyingKey, String)>,
+    appointed: bool,
+    dedicated: bool,
+    origin: Option<String>,
     forwarders: Vec<rtk_broker::wire::Forwarder>,
 }
 
@@ -187,6 +211,19 @@ impl Route {
                 }
             }
         }
+        let pair = crate::pair_service::original(ctx.tx, space)?;
+        let dedicated = pair.is_some();
+        let appointed = sequencer != home
+            && pair != Some(sequencer)
+            && crate::succession::current(ctx.tx, space)? == Some(sequencer);
+        let origin = if appointed || dedicated {
+            ctx.tx
+                .get::<(VerifyingKey, String)>("label-successor-origin", space.as_bytes())?
+                .filter(|(key, _)| *key == sequencer)
+                .map(|(_, origin)| origin)
+        } else {
+            None
+        };
         let home_reference = match ctx.tx.get::<String>(HOME_ORIGIN, &home.to_bytes())? {
             Some(origin) => format!("{origin}/v1/operator-statement"),
             None => ctx
@@ -202,6 +239,9 @@ impl Route {
             home_reference,
             sequencer,
             others,
+            appointed,
+            dedicated,
+            origin,
             forwarders: ctx
                 .tx
                 .get::<rtk_broker::wire::Forwarders>(FORWARDERS, space.as_bytes())?
@@ -277,22 +317,48 @@ impl Route {
 
     pub(crate) fn disclosure(&self) -> Vec<String> {
         let mut lines = Vec::new();
-        if self.home != self.sequencer || !self.others.is_empty() || !self.forwarders.is_empty() {
-            lines.push(exposure(
-                self.home != self.sequencer,
-                BrokerId::from_key(&self.sequencer),
+        let id = BrokerId::from_key(&self.sequencer);
+        let home = BrokerId::from_key(&self.home);
+        let origin = self.origin.as_deref().unwrap_or("");
+        if self.dedicated {
+            let role = if self.appointed {
+                "Member-appointed replacement"
+            } else {
+                "Dedicated pair server"
+            };
+            lines.push(format!(
+                "{role} {id:?} sees membership, who writes and when, and sealed control headers. Operator statement {origin}/v1/operator-statement"
+            ));
+            lines.push(format!(
+                "Your home broker {home:?} continues to serve other spaces. Operator statement {}",
+                self.home_reference
+            ));
+        } else if self.appointed {
+            // The provisioned address now serves the successor's statement.
+            lines.push(format!(
+                "The members appointed a replacement in your organization. It runs this space as sequencer {id:?}. It sees membership, who writes and when, and sealed control headers."
+            ));
+            lines.push(format!(
+                "Appointed sequencer {id:?} — operator statement {origin}/v1/operator-statement"
+            ));
+            lines.push(format!(
+                "Your home broker {home:?} is retired from this space."
+            ));
+        } else {
+            if self.home != self.sequencer || !self.others.is_empty() || !self.forwarders.is_empty()
+            {
+                lines.push(exposure(self.home != self.sequencer, id));
+            }
+            let role = if self.home == self.sequencer {
+                "Your home broker and sequencer"
+            } else {
+                "Your home broker"
+            };
+            lines.push(format!(
+                "{role} {home:?} — operator statement {}",
+                self.home_reference
             ));
         }
-        let role = if self.home == self.sequencer {
-            "Your home broker and sequencer"
-        } else {
-            "Your home broker"
-        };
-        lines.push(format!(
-            "{role} {:?} — operator statement {}",
-            BrokerId::from_key(&self.home),
-            self.home_reference
-        ));
         for (key, origin) in &self.others {
             let role = if *key == self.sequencer {
                 "Sequencer"
@@ -585,7 +651,7 @@ pub(crate) fn storage_facts(ctx: &crate::endpoint::Ctx<'_>, space: SpaceId) -> R
             "broker-storage-v2",
             &home.to_bytes(),
         )?;
-    let mut facts = Vec::new();
+    let mut facts = vec![rtk_broker::blob::FILE_DISCLOSURE.to_owned()];
     let brokers = if home == sequencer {
         vec![("home broker and sequencer", home)]
     } else {

@@ -48,7 +48,17 @@ impl crate::BrokerClient {
     /// Stage only decoded evidence, checking every link before using the signed end.
     /// Bound the disposable copy independently of the durable recovery path.
     pub(crate) async fn diagnostic_replay(&self, space: SpaceId) -> Result<DiagnosticReplay> {
-        let nonce = self.endpoint.run(move |ctx| Ok(ctx.random())).await?;
+        let (nonce, heads) = self
+            .endpoint
+            .run(move |ctx| Ok((ctx.random(), appointed(ctx.tx, space)?)))
+            .await?;
+        // Keep only the voted positions and their immediate successors. Recheck
+        // the current appointments at application, as with durable replay.
+        let needed: std::collections::BTreeSet<_> = heads
+            .iter()
+            .flat_map(|head| [head.position, head.position.saturating_add(1)])
+            .collect();
+        let mut checkpoints = std::collections::BTreeMap::new();
         let mut cursor = JournalHead::genesis(Scope::Space(space));
         let mut events = Vec::new();
         let mut remaining = 64 * 1024 * 1024_usize;
@@ -59,6 +69,9 @@ impl crate::BrokerClient {
             }
             cursor = rtk_proto::verify_chain(&cursor, &entries)?;
             for entry in &entries {
+                if needed.contains(&entry.position()) {
+                    checkpoints.insert(entry.position(), entry.head());
+                }
                 if let Some(event) =
                     rtk_broker::endpoint_evidence::evidence_event(entry).map_err(|_| gap())?
                 {
@@ -74,6 +87,7 @@ impl crate::BrokerClient {
                     cursor,
                     proof,
                     events,
+                    checkpoints,
                 });
             }
             if entries.is_empty() || cursor.position > proof.statement.head.position {
@@ -117,6 +131,9 @@ const CURSOR: &str = "evidence-cursor";
 const NONCE: &str = "evidence-challenge";
 const COMPLETE: &str = "evidence-complete";
 const LAST_COMPLETE: &str = "evidence-last-complete";
+// Installed by the same transaction as the sequencer switch. Preserve
+// the prefixes across restarts and subsequent longer journal replays.
+const APPOINTED: &str = "evidence-appointments";
 const PENDING: &str = "evidence-pending";
 pub(crate) const OUTCOME: &str = "recovered-outcome";
 pub(crate) const ATTEMPT: &str = "recovered-attempt";
@@ -232,6 +249,89 @@ fn gap() -> SdkError {
         reason: Some(UnknownReason::EvidenceGap),
     })
 }
+fn appointed(tx: &crate::store::Tx<'_>, space: SpaceId) -> Result<Vec<JournalHead>> {
+    Ok(tx.get(APPOINTED, space.as_bytes())?.unwrap_or_default())
+}
+
+/// Reject a known rollback before asking for approval. A longer head alone
+/// proves no ancestry. Check that at replay before accepting any events.
+pub(crate) fn check_appointment(
+    tx: &crate::store::Tx<'_>,
+    space: SpaceId,
+    offered: JournalHead,
+) -> Result<()> {
+    if offered.position == 0 && offered.hash != rtk_proto::EntryHash::GENESIS {
+        return Err(rtk_broker::succession::HistoryGap::Evidence { position: 0 }.into());
+    }
+    let last = tx.get::<EvidenceHead>(LAST_COMPLETE, space.as_bytes())?;
+    for head in last
+        .map(|proof| proof.head)
+        .into_iter()
+        .chain(appointed(tx, space)?)
+    {
+        if offered.position < head.position
+            || offered.generation < head.generation
+            || (offered.position == head.position && offered.hash != head.hash)
+        {
+            return Err(rtk_broker::succession::HistoryGap::Evidence {
+                position: head.position,
+            }
+            .into());
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn install_appointment(
+    tx: &crate::store::Tx<'_>,
+    space: SpaceId,
+    mut head: JournalHead,
+    generation: Generation,
+) -> Result<()> {
+    // The incoming lease is already fenced at g+1, even if the journal
+    // received no new entries. Invalidate any unfinished old-key replay.
+    resume_in(tx, space)?;
+    head.generation = generation;
+    let mut heads = appointed(tx, space)?;
+    if let Some(last) = tx.get::<EvidenceHead>(LAST_COMPLETE, space.as_bytes())?
+        && last.head.position < head.position
+    {
+        heads.push(last.head);
+    }
+    heads.push(head);
+    tx.put(APPOINTED, space.as_bytes(), &heads)
+}
+
+/// The staging rows are an authenticated consecutive chain from genesis.
+/// Its length and final signature cannot establish that it contains an
+/// earlier head. Compare the actual row at each retained position.
+fn verify_prefix(
+    ctx: &Ctx<'_>,
+    value: &EvidenceHead,
+    entry: impl Fn(u64) -> Result<JournalHead>,
+) -> Result<()> {
+    let space = value.space;
+    for head in appointed(ctx.tx, space)? {
+        if head.position > value.head.position || head.generation > value.head.generation {
+            return Err(gap());
+        }
+        if head.position != 0 {
+            let prior = entry(head.position)?;
+            if prior.hash != head.hash || prior.generation > head.generation {
+                return Err(gap());
+            }
+        } else if head.hash != rtk_proto::EntryHash::GENESIS {
+            return Err(gap());
+        }
+        if head.position < value.head.position
+            && entry(head.position + 1)?.generation < head.generation
+        {
+            return Err(gap());
+        }
+    }
+    Ok(())
+}
+
 /// A restarted process must read the journal again; persisted completeness cannot prove that
 /// no work happened after a whole-machine snapshot.
 pub(crate) fn resume(tx: &crate::store::Tx<'_>) -> Result<()> {
@@ -256,6 +356,34 @@ pub(crate) fn complete_after(ctx: &Ctx<'_>, space: SpaceId, since: Timestamp) ->
     let proof: Option<EvidenceHead> = ctx.tx.get(COMPLETE, space.as_bytes())?;
     Ok(proof.is_some_and(|head| !head.at.is_ahead_of(ctx.now) && head.at > since))
 }
+/// The sequencer lists every still-open claim of this device. Only a complete
+/// reading after expiry can settle its absence. No gap may cover this request.
+pub(crate) fn closed_since(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    request: RequestId,
+    expiry: Timestamp,
+) -> Result<bool> {
+    let proof: Option<EvidenceHead> = ctx.tx.get(COMPLETE, space.as_bytes())?;
+    let closed = proof.is_some_and(|head| {
+        head.at > expiry
+            && !head.at.is_ahead_of(ctx.now)
+            && !head.gaps.contains(&request)
+            && !head.claims.contains_key(&request)
+    });
+    if closed {
+        rtk_env::log::note!(
+            Debug,
+            rtk_env::log::Step::Journal,
+            "complete replay no longer lists the expired claim",
+            space,
+            request,
+            expiry
+        );
+    }
+    Ok(closed)
+}
+
 pub(crate) fn covers(
     ctx: &Ctx<'_>,
     space: SpaceId,
@@ -384,6 +512,15 @@ impl Endpoint {
                     .get(CURSOR, value.space.as_bytes())?
                     .ok_or_else(gap)?;
                 check_head(ctx, value, nonce, cursor)?;
+                verify_prefix(ctx, value, |position| {
+                    ctx.tx
+                        .get::<JournalEntry>(
+                            PENDING,
+                            &crate::store::seq_key(value.space, rtk_types::Seq(position)),
+                        )?
+                        .map(|entry| entry.head())
+                        .ok_or_else(gap)
+                })?;
                 if let Some(witnessed) = witnessed {
                     // A journal is witnessed by the witnesses of its own broker's log.
                     let log = match crate::sequencer::partner(ctx.tx, value.space)? {
@@ -413,7 +550,14 @@ impl Endpoint {
             let next = self
                 .run(move |ctx| {
                     let nonce: Option<[u8; 32]> = ctx.tx.get(NONCE, value.space.as_bytes())?;
-                    if nonce != Some(value.nonce) {
+                    let cursor: JournalHead = ctx
+                        .tx
+                        .get(CURSOR, value.space.as_bytes())?
+                        .ok_or_else(gap)?;
+                    if nonce != Some(value.nonce)
+                        || cursor.position != value.head.position
+                        || cursor.hash != value.head.hash
+                    {
                         return Err(gap());
                     }
                     let page = ctx.tx.scan_after::<JournalEntry>(
@@ -489,6 +633,7 @@ pub(crate) struct DiagnosticReplay {
     cursor: JournalHead,
     proof: Signed<EvidenceHead>,
     events: Vec<(rtk_types::Seq, EvidenceEvent)>,
+    checkpoints: std::collections::BTreeMap<u64, JournalHead>,
 }
 
 impl DiagnosticReplay {
@@ -498,6 +643,9 @@ impl DiagnosticReplay {
             return Err(gap());
         }
         check_head(ctx, value, Some(self.nonce), self.cursor)?;
+        verify_prefix(ctx, value, |position| {
+            self.checkpoints.get(&position).copied().ok_or_else(gap)
+        })?;
         ctx.tx.delete(COMPLETE, space.as_bytes())?;
         ctx.tx.put(NONCE, space.as_bytes(), &value.nonce)?;
         for (position, event) in self.events {

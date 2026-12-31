@@ -19,6 +19,10 @@ where
     // acquire a lease, advance a fence or publish a new witnessed head (§8.1, §19).
     for scope in shared.journals.authority.scopes().await? {
         let Scope::Space(space) = scope else { continue };
+        if shared.appointed.is_some_and(|only| only != space) && shared.archive_for(space).is_none()
+        {
+            continue;
+        }
         match stored_deadline(shared, space).await {
             Ok(Some(at)) => {
                 shared
@@ -29,6 +33,9 @@ where
             }
             Ok(None) => {}
             Err(error) => retry(shared, space, &error),
+        }
+        if shared.archive_for(space).is_some() {
+            continue;
         }
         if let Err(error) = crate::member_hook::recover(shared, space).await {
             tracing::warn!(%space,%error,"member transport recovery deferred");
@@ -330,6 +337,11 @@ where
                     .map_err(|e| BrokerError::from_outcome(&e))?;
             }
         }
+        // The after-ack path sequences an acknowledgment notice before a
+        // burn. An archive cannot publish that notice or accept new acks.
+        if self.shared.archive_for(self.space).is_some() {
+            return Ok(Fired::waits(due));
+        }
         let recipients = crate::acknowledgment::recipients(record, target.seq, &self.roster);
         if !recipients.is_empty()
             && let Some(bytes) = self
@@ -445,7 +457,7 @@ where
         let mut from = Seq(1);
         let mut requested = targets;
         // Individual burns revalidate their inputs at journal commit too.
-        loop {
+        'scan: loop {
             let page = match requested.as_mut() {
                 Some(requested) => {
                     let Some(seq) = requested.pop_first() else {
@@ -492,6 +504,12 @@ where
                 break;
             }
             for item in page {
+                if shared
+                    .archive_for(self.space)
+                    .is_some_and(|a| item.seq > a.through)
+                {
+                    break 'scan;
+                }
                 from = Seq(item
                     .seq
                     .0
@@ -526,8 +544,10 @@ where
                     .event
                     .as_ref()
                     .map_or_else(TriggerFacts::default, |(facts, _)| *facts);
+                let class =
+                    rtk_retention::policy::timed_class(&self.policy.tightenings, item.seq, header);
                 let decision = copy
-                    .evaluate(&envelope, &header.burn_class, now, facts)
+                    .evaluate(&envelope, &class, now, facts)
                     .map_err(|e| BrokerError::from_outcome(&e))?;
                 let authorization = match (decision.burn, fired.event) {
                     (BurnDecision::Delete(BurnCause::Ceiling), _) => BurnAuthorization::Ceiling {
@@ -559,7 +579,7 @@ where
                         };
                         let at = rtk_retention::policy::next_deadline(
                             &envelope,
-                            &header.burn_class,
+                            &class,
                             record.accepted_at(),
                             None,
                             pending,
@@ -622,9 +642,9 @@ where
                     None
                 };
                 history.wake_denied = record.wake_denied();
-                history.sign_burn(header.sender_device, now, shared.keys.signing(), ceiling)?;
+                history.sign_burn(header, now, shared.keys.signing(), ceiling)?;
                 drop(tx);
-                let slot = self.notice_slot(now);
+                let slot = self.burn_slot(now);
                 // Another authorization may have come first.
                 let acknowledgments = fired.acknowledgments.filter(|_| {
                     matches!(
@@ -641,14 +661,14 @@ where
                         crate::journal::AuthorityData {
                             delivery: Some(history),
                             burn_proof: Some(Box::new((tombstone, annotation))),
-                            notice: Some(slot),
+                            notice: slot,
                             acknowledgments,
                             ..Default::default()
                         },
                         move |tx| inputs.validate(tx),
                     )
                     .await?;
-                if matches!(outcome, rtk_store::AppendOutcome::Committed(_)) {
+                if slot.is_some() && matches!(outcome, rtk_store::AppendOutcome::Committed(_)) {
                     self.unpublished += 1;
                     // Taking the lease may have cleared it since the scan began.
                     self.notices_pending = true;

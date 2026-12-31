@@ -628,7 +628,10 @@ where
     J: JournalStore + Clone + 'static,
 {
     use futures::{StreamExt, TryStreamExt};
-    let scopes = journal.scopes().await?;
+    let scopes = match shared.appointed {
+        Some(space) => vec![rtk_proto::Scope::Space(space)],
+        None => journal.scopes().await?,
+    };
     let reads = scopes.into_iter().map(|scope| async move {
         shared.check_running()?;
         let head = journal.head(scope).await?;

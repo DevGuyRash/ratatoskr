@@ -138,6 +138,7 @@ pub(crate) fn replace(directory: &Path, name: &str, contents: &[u8]) -> Result<(
     feature = "remote-custodian",
     target_os = "linux",
     target_os = "macos",
+    target_os = "freebsd",
     windows
 ))]
 pub(crate) fn recipient_pins(

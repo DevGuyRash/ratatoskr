@@ -328,6 +328,20 @@ impl PasskeyKind {
     }
 }
 
+/// Public role snapshot when the credential was signed (§4.1, §4.11).
+/// Never substitutes for the live journal, status monitor and KT checks.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CredentialRole {
+    /// Commitment to the exact external key including its provider, if any.
+    pub key: ControllerKeyId,
+    /// Only this purpose was granted.
+    pub role: crate::BindingRole,
+    /// Inclusive start of the two-way binding.
+    pub valid_from: Timestamp,
+    /// Exclusive end, independently of credential renewal.
+    pub expires: Timestamp,
+}
+
 /// A principal credential (§4.1), issued by the identity authority.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrincipalCredential {
@@ -341,6 +355,9 @@ pub struct PrincipalCredential {
     /// Kind only, never the credential ID of the first-device authenticator (§4.11).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enrollment_passkey: Option<PasskeyKind>,
+    /// Public attributes as issued. Status sources and private proofs stay with the monitor.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub external_roles: Vec<CredentialRole>,
     /// The principal.
     pub principal_id: PrincipalId,
     /// Its kind.

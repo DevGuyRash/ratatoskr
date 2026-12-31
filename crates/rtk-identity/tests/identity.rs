@@ -661,6 +661,7 @@ fn device_link_requires_a_set_member_and_nonempty_derived_sas() {
     };
     let offer = Signed::sign(
         LinkOffer {
+            client_class: ClientClass::Native,
             invitation: invitation.digest().unwrap(),
             device: new_device,
             device_key: new_key.verifying_key(),
@@ -671,6 +672,24 @@ fn device_link_requires_a_set_member_and_nonempty_derived_sas() {
     .unwrap();
     verify_link_offer(&invitation, &offer, Timestamp::from_millis(1)).unwrap();
     assert!(verify_link_offer(&invitation, &offer, Timestamp::from_millis(3)).is_err());
+    let mut browser = offer.statement.clone();
+    browser.client_class = ClientClass::HostTrusting;
+    assert_ne!(
+        link_comparison(&invitation, &browser),
+        link_comparison(&invitation, &offer.statement)
+    );
+    let browser = Signed::sign(browser, &new_key).unwrap();
+    verify_link_offer(&invitation, &browser, Timestamp::from_millis(1)).unwrap();
+    assert!(
+        device_set
+            .admit_certificate(
+                issued.clone(),
+                &approving_key.verifying_key(),
+                &DeviceProof::link(&invitation, &browser),
+                Timestamp::from_millis(3)
+            )
+            .is_err()
+    );
     let evidence = DeviceProof::link(&invitation, &offer);
     let mut other = invitation.clone();
     other.nonce[0] += 1;
@@ -1502,6 +1521,7 @@ fn org_enrollment_is_pinned_and_refused_for_human_principals() {
         IdentityError::NotAdmitted
     );
     let credential = PrincipalCredential {
+        external_roles: Vec::new(),
         enrollment_passkey: None,
         reissued: false,
         home_nonce: None,

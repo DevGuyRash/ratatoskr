@@ -8,7 +8,7 @@ pub(super) async fn room_links(
     exported: &mut rtk_labels::ledger::ExportedObjects,
 ) -> Result<std::collections::BTreeMap<rtk_types::LinkId, rtk_links::endpoint::LiveLink>> {
     let live = runtime
-        .sequencer()
+        .sequencer_for(space)
         .await?
         .link_inventory(space)
         .await
@@ -70,6 +70,7 @@ pub(super) async fn dispatch(
                     {
                         exported_objects.push_str("\nL3 registrations still require the gateway’s checks for each reader.");
                     }
+                    inventory.shorteners.retain(|id, _| live.contains_key(id));
                     for (id, link) in live {
                         exported_objects.push_str(&format!(
                             "\n{id} {} {:?} {:?}, {}, expires {}",
@@ -91,6 +92,12 @@ pub(super) async fn dispatch(
                 rtk_api::dto::SpaceInventoryResult {
                     declared_destinations: {
                         let mut text = inventory.plaintext.render();
+                        for (link, origin) in &inventory.shorteners {
+                            text.push_str(&format!(
+                                "\n{link} {}",
+                                rtk_links::machine::shortener_notice(origin)
+                            ));
+                        }
                         for event in &inventory.egress_changes {
                             for path in &event.paths {
                                 text.push_str(&format!(
@@ -210,7 +217,7 @@ pub(super) async fn dispatch(
                 .await
                 .map_err(domain)?;
             let seq = runtime
-                .sequencer()
+                .sequencer_for(input.space)
                 .await?
                 .wait_accepted(outbox, std::time::Duration::from_secs(30))
                 .await
@@ -223,7 +230,7 @@ pub(super) async fn dispatch(
                 .await
                 .map_err(domain)?;
             let seq = runtime
-                .sequencer()
+                .sequencer_for(input.space)
                 .await?
                 .wait_accepted(outbox, std::time::Duration::from_secs(30))
                 .await
@@ -255,7 +262,7 @@ pub(super) async fn dispatch(
                 .await
                 .map_err(domain)?;
             let seq = runtime
-                .sequencer()
+                .sequencer_for(input.space)
                 .await?
                 .wait_accepted(outbox, std::time::Duration::from_secs(30))
                 .await

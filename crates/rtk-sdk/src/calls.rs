@@ -1124,7 +1124,11 @@ fn queue_control(
         compose.wake = WakeLevel::None;
     }
     compose.audience = rtk_proto::Audience::Principals(everyone);
-    crate::outbox::queue(ctx, compose)
+    let id = crate::outbox::queue(ctx, compose)?;
+    if matches!(command, CallCommand::Start { .. }) {
+        ctx.tx.put(crate::outbox::CALL_START, &id.0, &false)?;
+    }
+    Ok(id)
 }
 
 /// `speaking_visible` feeds the label's LR-17 reduction while visible speaking is selected, and
@@ -1290,7 +1294,19 @@ impl Endpoint {
     /// Take back a start nobody waits for any more. `false` if the sequencer may have it: once it
     /// is accepted, the call has to be ended.
     pub async fn withdraw_call_start(&self, id: OutboxId) -> Result<bool> {
-        self.run_changed(move |ctx| crate::outbox::withdraw(ctx, id, Outcome::TimedOut))
+        self.run_changed(move |ctx| {
+            if !ctx.tx.exists(crate::outbox::CALL_START, &id.0)? {
+                return Ok(false);
+            }
+            crate::outbox::withdraw(ctx, id, Outcome::TimedOut)
+        })
+        .await
+    }
+
+    /// The forwarder owner gives up even if a copy may already have left.
+    /// Stop local retries, preserving an uncertain link for late acceptance.
+    pub async fn abandon_call_start(&self, id: OutboxId) -> Result<crate::OutboxStatus> {
+        self.run_changed(move |ctx| crate::outbox::abandon_start(ctx, id))
             .await
     }
 
@@ -1517,6 +1533,27 @@ fn content_hold(
 ) -> Result<Option<(Outcome, Option<ProposalId>)>> {
     use crate::outbox::SendGate;
     let record = space::load(ctx.tx, space)?;
+    // A starter can end their call without administrative rights. Only their controls
+    // since the announcement can do so. Any administrator's mute is a space-wide hole.
+    let mut uncertain =
+        crate::receive::behind(ctx, space)? || crate::missed::hole(ctx.tx, space)?.is_some();
+    if !uncertain
+        && let Some(state) = ctx.tx.get::<CallSession>(STATE, space.as_bytes())?
+        && let Some(owner) = crate::facts::principal_of(ctx.tx, state.call.owner())?
+    {
+        uncertain =
+            crate::missed::may_have_taken_back(ctx.tx, space, owner, state.announcement.seq)?;
+    }
+    if uncertain {
+        use rtk_env::log::{Step, note};
+        note!(
+            Refused,
+            Step::Media,
+            "missing controls may have ended the call or muted this device",
+            space
+        );
+        return Ok(Some((Outcome::PolicyInputStale, None)));
+    }
     if let Some(outcome) = crate::verification::hold(ctx, &record)? {
         return Ok(Some((outcome, None)));
     }

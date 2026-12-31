@@ -1663,7 +1663,27 @@ impl Extensions {
         endpoint: &Endpoint,
         client: &BrokerClient,
     ) -> Looked {
-        looked_up(self, operation, permit, endpoint, client).await
+        let answer = looked_up(self, operation, permit).await;
+        if matches!(answer, Looked::Missing)
+            && let Err(outcome) =
+                super::effect::resume(endpoint, client, self, operation, permit).await
+        {
+            tracing::debug!(%outcome, "extension continuation deferred");
+        }
+        answer
+    }
+
+    /// The caller already holds the original request lock. Never enter
+    /// continuation or issue a new permit under an appointment.
+    pub(crate) async fn original_receipt(
+        &self,
+        operation: &rtk_wasm::OperationDescriptor,
+        permit: &rtk_sdk::EffectPermit,
+    ) -> Option<rtk_sdk::Shown> {
+        match looked_up(self, operation, permit).await {
+            Looked::Shown(shown) => Some(shown),
+            Looked::Missing | Looked::Unanswered => None,
+        }
     }
 
     /// Stop every instance and retire what it declared. A declaration that cannot be retired

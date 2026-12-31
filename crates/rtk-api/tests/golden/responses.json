@@ -1284,6 +1284,7 @@
             "infrastructure": "Example Cloud"
           }
         ],
+        "trust_floor": "external",
         "untrusted_note": "Please admit me",
         "who": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa, a service of another organization (org:aaaaaaaaaaaaaaaaaaaaaaaaaa)"
       },
@@ -1319,6 +1320,7 @@
                 "infrastructure": "Example Cloud"
               }
             ],
+            "trust_floor": "external",
             "untrusted_note": "Please admit me",
             "who": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa, a service of another organization (org:aaaaaaaaaaaaaaaaaaaaaaaaaa)"
           }
@@ -8365,6 +8367,8 @@
         "mode": "repeatable",
         "public_url": "https://broker.example/link",
         "revoked": false,
+        "sharing_notice": "A fetch does not prove opening or decryption.",
+        "skipped": 0,
         "verb": "view"
       },
       "status": "completed"
@@ -8382,6 +8386,8 @@
         "mode": "repeatable",
         "public_url": "https://broker.example/link",
         "revoked": false,
+        "sharing_notice": "A fetch does not prove opening or decryption.",
+        "skipped": 0,
         "verb": "view"
       },
       "status": "completed"
@@ -8401,6 +8407,8 @@
             "mode": "repeatable",
             "public_url": "https://broker.example/link",
             "revoked": false,
+            "sharing_notice": "A fetch does not prove opening or decryption.",
+            "skipped": 0,
             "verb": "view"
           }
         ],
@@ -8456,7 +8464,8 @@
             "burn_label": null
           }
         ],
-        "next_cursor": "page-2"
+        "next_cursor": "page-2",
+        "skipped": 0
       },
       "status": "completed"
     },
@@ -8519,7 +8528,8 @@
             "burn_label": null
           }
         ],
-        "next_cursor": "page-2"
+        "next_cursor": "page-2",
+        "skipped": 0
       },
       "status": "completed"
     },
@@ -8862,7 +8872,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.message.send/12"
+    "schema": "cli.json.message.send/13"
   },
   "notice.cancel": {
     "operation": "notice.cancel",
@@ -9084,6 +9094,8 @@
         "mode": "repeatable",
         "public_url": "https://broker.example/link",
         "revoked": false,
+        "sharing_notice": "A fetch does not prove opening or decryption.",
+        "skipped": 0,
         "verb": "view"
       },
       "status": "completed"
@@ -10323,7 +10335,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.space.recover/1"
+    "schema": "cli.json.space.recover/2"
   },
   "space.recovery": {
     "operation": "space.recovery",
@@ -10358,6 +10370,11 @@
             "request": "request:aaaaaaaaaaaaaaaaaaaaaaaaaa"
           }
         ],
+        "lost_files": {
+          "guidance": "Where a file does not open, ask whoever shared it to share it again.",
+          "missing": 1,
+          "withheld": 2
+        },
         "recovered_from": {
           "agreed": 6,
           "carried": [
@@ -10389,6 +10406,20 @@
       "status": "completed"
     },
     "schema": "cli.json.space.remove/4"
+  },
+  "space.succession": {
+    "operation": "space.succession",
+    "reply": {
+      "result": {
+        "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "current": "0000000000000000000000000000000000000000000000000000000000000000",
+        "successors": [],
+        "vote": null,
+        "guidance": "Ask the creator to name a replacement."
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.space.succession/1"
   },
   "space.update": {
     "operation": "space.update",

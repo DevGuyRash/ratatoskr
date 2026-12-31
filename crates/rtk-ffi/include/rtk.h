@@ -80,6 +80,30 @@ rtk_result rtk_client_connect(rtk_handle client, rtk_handle connector);
  */
 rtk_result rtk_client_call(rtk_handle client, const uint8_t *data, size_t len);
 
+/* A client of the running daemon. JSON document {"state_dir":..., "agent":...},
+ * both optional; the environment names the daemon without a directory. Input
+ * rules as rtk_client_call. No daemon is started. value is a client handle.
+ */
+rtk_result rtk_daemon_open(const uint8_t *data, size_t len);
+
+/* secret.put and secret.restore with the value they store. Both ranges follow
+ * the input rules of rtk_client_call. The value goes to the custodian only and
+ * is in no answer. The library wipes its copy; wipe yours after the call.
+ */
+rtk_result rtk_client_secret(rtk_handle client, const uint8_t *data, size_t len,
+                             const uint8_t *secret, size_t secret_len);
+
+/* Answers of a streaming registry operation. value is an owned stream handle:
+ * cancel with rtk_stream_cancel, release with rtk_free, both before the client.
+ */
+rtk_result rtk_answers_open(rtk_handle client, const uint8_t *data, size_t len);
+
+/* Waits at most timeout_ms (RTK_MAX_WAIT_MS). value is an owned JSON buffer, or
+ * zero with code 0 when none came in time. Ended or cancelled:
+ * target-unavailable. A concurrent wait on the same stream: overloaded.
+ */
+rtk_result rtk_answers_next(rtk_handle answers, uint32_t timeout_ms);
+
 /* value is a byte count, NOT a handle. */
 rtk_result rtk_buffer_len(rtk_handle buffer);
 

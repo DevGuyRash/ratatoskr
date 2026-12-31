@@ -29,7 +29,7 @@ use crate::{
     secret_confirmation::DeviceInput,
 };
 use rtk_authority::OrgConfiguration;
-use rtk_crypto::{FileKeyStore, KeyClass, KeyStore, OsRng, SigningKey, VerifyingKey};
+use rtk_crypto::{KeyClass, KeyStore, OsRng, SigningKey, VerifyingKey};
 use rtk_identity::{
     IdentityAuthorityKeyCertificate, OrgNamespace, OrgRootRotation, OrgRootStatement, OrgSigners,
     RootCompromiseStatement, SignedOrgRootRotation,
@@ -227,14 +227,24 @@ fn now() -> Timestamp {
     rtk_env::Clock::now(&rtk_env::SystemClock)
 }
 
-fn held(keys: &FileKeyStore, name: &'static str) -> Result<SigningKey> {
-    keys.signing_key(name)
+fn held(directory: &Path) -> Result<SigningKey> {
+    if let Some(key) = crate::provider::offline(directory, ROOT, KeyClass::OrgRoot)? {
+        return Ok(key);
+    }
+    let name = ROOT;
+    key_store(directory)?
+        .signing_key(name)
         .map_err(domain)?
         .ok_or_else(|| Error::refused(Outcome::NotFound, name))
 }
 
 /// The key `name` in `directory`, made there first if the directory has none.
 pub(crate) fn made(directory: &Path, name: &str, class: KeyClass) -> Result<SigningKey> {
+    if class == KeyClass::OrgRoot
+        && let Some(key) = crate::provider::offline(directory, name, class)?
+    {
+        return Ok(key);
+    }
     let keys = key_store(directory)?;
     if let Some(key) = keys.signing_key(name).map_err(domain)? {
         return Ok(key);
@@ -281,7 +291,7 @@ pub async fn certify(directory: &Path) -> Result<()> {
     let mut input = DeviceInput::stdin();
     let line = input.text(MAX_TEXT, "new org").await?;
     let new: NewOrg = serde_json::from_slice(&line).map_err(|_| Error::malformed("new org"))?;
-    let root = held(key_store(directory)?.as_ref(), ROOT)?;
+    let root = held(directory)?;
     // One root is one org.
     let digest = rtk_crypto::sha256(&root.verifying_key().to_bytes());
     let org = OrgId::from_bytes(
@@ -479,7 +489,7 @@ fn extended(current: &OrgTrust, root: &SigningKey, expiry: Timestamp) -> Result<
 pub async fn renew(directory: &Path) -> Result<()> {
     let mut input = DeviceInput::stdin();
     let current: OrgTrust = carried(&mut input, "trust", "org trust").await?;
-    let root = held(key_store(directory)?.as_ref(), ROOT)?;
+    let root = held(directory)?;
     if root.verifying_key() != current.anchor.root {
         return Err(Error::refused(
             Outcome::PolicyDenied,
@@ -535,7 +545,7 @@ pub async fn rotate(
 ) -> Result<()> {
     let mut input = DeviceInput::stdin();
     let current: OrgTrust = carried(&mut input, "trust", "org trust").await?;
-    let old = held(key_store(directory)?.as_ref(), ROOT)?;
+    let old = held(directory)?;
     if old.verifying_key() != current.anchor.root {
         return Err(Error::refused(
             Outcome::PolicyDenied,
@@ -684,6 +694,14 @@ pub async fn compromise(directory: &Path, since: Timestamp) -> Result<()> {
     declare(&mut input, statement, &root).await
 }
 
+/// Publish templates using the current offline root (§6.15).
+#[cfg(any(unix, windows))]
+pub async fn templates(directory: &Path, out: &Path) -> Result<()> {
+    let mut input = DeviceInput::stdin();
+    let (anchor, root) = present(&mut input, directory).await?;
+    crate::templates::sign(&mut input, &anchor, &root, out).await
+}
+
 /// Sign the list of the org's partners with the root in `directory` ([`crate::partners`]).
 #[cfg(any(unix, windows))]
 pub async fn partners(directory: &Path, files: &[std::path::PathBuf], out: &Path) -> Result<()> {
@@ -697,7 +715,7 @@ pub async fn partners(directory: &Path, files: &[std::path::PathBuf], out: &Path
 /// The anchor of the org whose trust a person hands in, and its present root from `directory`.
 async fn present(input: &mut DeviceInput, directory: &Path) -> Result<(TrustAnchor, SigningKey)> {
     let current: OrgTrust = carried(input, "trust", "org trust").await?;
-    let root = held(key_store(directory)?.as_ref(), ROOT)?;
+    let root = held(directory)?;
     if root.verifying_key() != current.anchor.root {
         return Err(Error::refused(
             Outcome::PolicyDenied,
@@ -929,7 +947,12 @@ pub async fn repin(place: Pinned<'_>, told: &str) -> Result<()> {
             pinned_in(file, &pin.anchor)?
         }
         Pinned::State(state) => {
-            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "freebsd",
+                windows
+            ))]
             if crate::service::administered(state)?.is_some() {
                 return Err(Error::refused(
                     Outcome::PolicyDenied,

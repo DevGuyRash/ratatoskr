@@ -455,7 +455,7 @@ Redaction marker is terminal: the excerpt is never re-materialized, including fr
 
 Replies
 
-1. A reply's `reply_to` is a single sealed reference `{space, seq, header_digest}`; the public header is unchanged and has no reply field, so the broker learns nothing about reply structure beyond what it already sees: the space, the thread, the sender, and the audience.
+1. A reply's `reply_to` is a single sealed reference `{space, seq, header_digest}`; the public header is unchanged and has no reply field. Request ancestry, routing and reuse of a file can suggest relationships without disclosing `reply_to` (§3.3).
 2. A reply's `header_digest` MUST match the target's signed header for the reply to resolve; otherwise `target-mismatch`, flagged, no quote rendered.
 3. A reply MUST target the same space; a cross-space reference is a cross-post or a locator, never a reply.
 4. A cross-thread reply renders with a cross-thread marker and does not change the reply's own thread.
@@ -525,7 +525,7 @@ Approvals, reactions, progress
 
 Inventory derivations
 
-53. Only the author's principal may supersede its own text-kind message; `request`, `approval`, `secret`, and typed messages cannot be superseded; superseded versions stay in history marked superseded and burn with their own class.
+53. Only the author's principal may supersede its own text-kind message; `request`, `approval`, `secret`, and typed messages cannot be superseded; superseded versions stay in history marked superseded and burn with their own class. Superseding or forwarding a file creates a separate use under §7.9.
 54. No approval bound to an old operation digest carries over to a changed request.
 55. Timers are endpoint-local, fire late at restart marked `late`, and have no failover or cross-device ownership.
 56. Search is local; the index is plaintext at rest and burn clears it; the broker searches only transparent spaces and directory cards.

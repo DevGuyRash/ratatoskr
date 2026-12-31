@@ -114,17 +114,15 @@ pub(super) async fn synchronize(
             "the evidence journal of {space} was not read ({why}): what other executors did there since it last was is not included"
         )
     };
-    let client = match runtime.sequencer().await {
-        Ok(client) => client,
-        Err(error) => {
-            return spaces
-                .iter()
-                .map(|space| missing(space, error.outcome()))
-                .collect();
-        }
-    };
     let mut unread = Vec::new();
     for space in spaces {
+        let client = match runtime.sequencer_for(*space).await {
+            Ok(client) => client,
+            Err(error) => {
+                unread.push(missing(space, error.outcome()));
+                continue;
+            }
+        };
         match tokio::time::timeout_at(deadline, client.synchronize_evidence(*space)).await {
             Ok(Ok(())) => {
                 match tokio::time::timeout_at(deadline, client.refresh_disclosure_links(*space))
@@ -327,7 +325,7 @@ async fn live_handles(
     let mut handles = Vec::new();
     let read = async {
         let live = runtime
-            .sequencer()
+            .sequencer_for(space)
             .await?
             .link_inventory(space)
             .await
@@ -1056,6 +1054,9 @@ async fn guarantees(
     let facts = endpoint.checked_conditions(space).await.map_err(domain)?;
 
     let entries = match &selected {
+        Some(id) if id == "burn-and-expiry" => catalog()
+            .filter(|entry| rtk_labels::guarantees::BURN_GUARANTEES.contains(&entry.id))
+            .collect(),
         Some(id) => vec![lookup(id).ok_or_else(|| Error::refused(Outcome::NotFound, "guarantee"))?],
         None => catalog().collect(),
     };

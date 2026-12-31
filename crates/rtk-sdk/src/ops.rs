@@ -650,12 +650,26 @@ pub(crate) fn current_register(
     space: SpaceId,
     register: &str,
 ) -> Result<std::result::Result<Option<RegisterValue>, Outcome>> {
+    register_through(ctx, space, register, None)
+}
+
+// Only accepted writes appear in this log. Replay the checked prefix
+// with all subsequent burns still in force, including for older values.
+fn register_through(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    register: &str,
+    through: Option<Seq>,
+) -> Result<std::result::Result<Option<RegisterValue>, Outcome>> {
     if let Err(outcome) = receive::verdict(crate::withdrawal::require_named(ctx.tx, "register"))? {
         return Ok(Err(outcome));
     }
     let key = register_key(space, register);
     loop {
-        let log = register_log(ctx.tx, &key)?;
+        let mut log = register_log(ctx.tx, &key)?;
+        if let Some(end) = through {
+            log.writes.retain(|(seq, _, _)| *seq <= end);
+        }
         let current = register_state(&log, register).current().cloned();
         if let Some(sink) = ctx.inner.trace.get() {
             let input = rtk_delivery::trace::Input::Register(
@@ -972,7 +986,15 @@ pub(crate) fn apply_sequenced(
                     return Ok(Some(void(error)?));
                 }
             }
-            crate::consent::PUBLISHED_CONTROL if !history_only => {
+            crate::consent::PUBLISHED_CONTROL => {
+                // Only a newer projection can replace the one already held.
+                rtk_env::log::note!(
+                    Debug,
+                    rtk_env::log::Step::Consent,
+                    "checking contact publication in sequence",
+                    message,
+                    history_only
+                );
                 crate::consent::apply_published(ctx, record.space, sender, bytes)?;
             }
             crate::approval::REVOKE_CONTROL
@@ -1207,14 +1229,14 @@ pub(crate) fn apply_sequenced(
                 let said = crate::governance::Said::Narrowing;
                 crate::governance::consent_said(ctx.tx, message, sender, device, said)?;
             }
-            crate::identity_journal::IDENTITY_CONTROL if !history_only && !own => {
+            crate::identity_journal::IDENTITY_CONTROL if !own => {
                 if let Err(error) =
                     crate::identity_journal::receive(ctx, record.space, sender, bytes)
                 {
                     tracing::info!(target: "rtk_sdk", outcome = %error.outcome(), "ignored an identity notice");
                 }
             }
-            crate::identity_link::DEVICE_SET_CONTROL if !history_only && !own => {
+            crate::identity_link::DEVICE_SET_CONTROL if !own => {
                 if let Err(error) = crate::identity_link::receive(ctx, sender, bytes) {
                     tracing::info!(target: "rtk_sdk", outcome = %error.outcome(), "ignored a device-set notice");
                 }
@@ -1752,18 +1774,10 @@ pub(crate) fn limits_of(
     space: &SpaceRecord,
     held: &receive::MessageRecord,
 ) -> Result<(rtk_proto::HeaderBurnClass, rtk_types::RetentionClass)> {
-    let header = &held.header.statement;
-    let sequenced_at = held.annotation.statement.delivered_at;
     // This device's clock may run behind the sequencer's.
-    let now = ctx.now.max(sequenced_at);
-    let retention = crate::space_management::message_envelope(ctx.tx, space, header)?.retention;
+    let now = ctx.now.max(held.annotation.statement.delivered_at);
     let (triggers, retention) = rtk_retention::derivatives::inherit(
-        &[rtk_retention::derivatives::SourceClass {
-            source: held.reference(),
-            sequenced_at,
-            burn: header.burn_class.clone(),
-            retention,
-        }],
+        &[crate::space_management::source_class(ctx.tx, space, held)?],
         now,
     )?;
     let mut triggers = triggers.triggers().to_vec();
@@ -2748,9 +2762,12 @@ impl Endpoint {
         space: SpaceId,
         register: String,
     ) -> Result<Option<RegisterValue>> {
-        self.run_changed(move |ctx| current_register(ctx, space, &register))
-            .await?
-            .map_err(SdkError::Outcome)
+        self.run_changed(move |ctx| {
+            let (source, through) = crate::succession::read_prefix(ctx, space)?;
+            register_through(ctx, source, &register, through)
+        })
+        .await?
+        .map_err(SdkError::Outcome)
     }
 
     /// Read a register's sequenced write references without decrypting unrelated history.
@@ -2766,6 +2783,7 @@ impl Endpoint {
             return Err(Outcome::Malformed.into());
         }
         self.run(move |ctx| {
+            let (space, through) = crate::succession::read_prefix(ctx, space)?;
             let record = space::load(ctx.tx, space)?;
             if !record.policy.holds_at(ctx.principal()?, "read", ctx.now) {
                 return Err(Outcome::NotVisible.into());
@@ -2792,6 +2810,9 @@ impl Endpoint {
                         key.get(16..24).unwrap_or_default(),
                         "register index key",
                     )?));
+                    if through.is_some_and(|end| seq > end) {
+                        return Ok(refs);
+                    }
                     if let Some(held) = receive::message(ctx.tx, space, seq)? {
                         refs.push(held.reference());
                         if refs.len() == limit {
@@ -3545,6 +3566,7 @@ impl Endpoint {
     /// this one included, deletes its copy when it applies the feed.
     pub async fn request_burn(&self, message: MessageRef) -> Result<Signed<BurnRequest>> {
         self.run(move |ctx| {
+            crate::succession::retention_route(ctx.tx, message)?;
             let sequenced_at = check_burn(ctx, message)?;
             // Members hold it against the sequencer when a burn was asked for before the message or
             // after the burn, by the sequencer's own time. Whatever this device's clock says (§3.9),
@@ -4061,7 +4083,7 @@ pub(crate) fn reply_state(ctx: &Ctx<'_>, reply: MessageRef) -> Result<ReplyState
         }),
         _ => None,
     };
-    let sequencer = crate::sequencer::key(ctx, target.space)?;
+    let sequencer = crate::sequencer::key_at(ctx, target.space, target.seq)?;
     let relaxed = match &target_held {
         Some(source) => crate::derivation::relaxed(ctx, target, source.sender, Some(reply.seq))?
             .map(|policy| policy.quote),
@@ -4233,6 +4255,7 @@ pub(crate) fn parent_record(
     parent: RequestId,
 ) -> Result<crate::request::RequestRecord> {
     if let Some(record) = crate::request::load(ctx.tx, space, parent)? {
+        crate::safety::require_constraints(ctx, record.message())?;
         return Ok(record);
     }
     let mut found = None;
@@ -4257,9 +4280,7 @@ pub(crate) fn parent_record(
     let held = found.ok_or(Outcome::DependencyMissing)?;
     crate::sequencer::verify_item(ctx, &held.annotation)?;
     crate::safety::boundary(ctx, held.space, parent)?;
-    if crate::safety::may_be_constrained(ctx, held.message())? {
-        return Err(Outcome::PolicyInputStale.into());
-    }
+    crate::safety::require_constraints(ctx, held.message())?;
     Ok(held)
 }
 

@@ -436,7 +436,7 @@ pub struct JoinRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<Via<SpaceId>>")]
     pub space: Option<SpaceId>,
-    /// Redeem a join link instead of asking (§13.5).
+    /// Supply an L0 handle to request admission or a guest ticket to redeem (§13.5).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link: Option<JoinLinkInput>,
     /// The caller agreed to what the refusal of a partner's link told it. Nothing is sent to anybody
@@ -1255,6 +1255,9 @@ pub struct IdentityVetoRequest {
 /// Public key material and its declared roles, never private material.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct KeyView {
+    /// Claimed OpenPGP issuers. Only the space's exact named key may satisfy admission.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub certification_statements: Vec<String>,
     pub forge_advisories: Vec<String>,
     pub signer_disclosure: Option<String>,
     pub fingerprint: Option<String>,

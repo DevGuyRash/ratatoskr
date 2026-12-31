@@ -154,7 +154,7 @@ pub(super) async fn fill(
             && entry.view.sink_url.is_some()
             && !entry.revoked =>
         {
-            let client = runtime.sequencer().await?;
+            let client = runtime.sequencer_for(entry.view.space).await?;
             let status = ping(&client, entry.view.space, PingHookAction::Inspect(id)).await?;
             entry.view.last_ping_possible_duplicates =
                 status
@@ -443,7 +443,7 @@ async fn register_ping(
             "a ping is a duplicate-tolerant notify webhook for all activity",
         ));
     }
-    let client = runtime.sequencer().await?;
+    let client = runtime.sequencer_for(input.space).await?;
     let id = fresh();
     let now = runtime.endpoint().now();
     let config = config(runtime, &input, id, Kind::Ping, sink(&input)?, now)?;
@@ -503,7 +503,7 @@ async fn register_egress(
         return Err(Error::malformed("egress webhook"));
     }
     let endpoint = runtime.endpoint();
-    let client = runtime.sequencer().await?;
+    let client = runtime.sequencer_for(input.space).await?;
     // One's own approval of what one registers never counts, nor an agent's (PRD §6.9).
     let approvable = endpoint
         .people_can_approve(input.space, vec![runtime.principal()])
@@ -867,7 +867,7 @@ async fn register_ingest(
         dropped: Vec::new(),
     };
     ingest.registration(now)?;
-    let client = runtime.sequencer().await?;
+    let client = runtime.sequencer_for(input.space).await?;
     route_ingest(runtime, input.space, id, provider, false).await?;
     declare(&client, input.space, id, true).await?;
     announce_ingest(context, runtime, &client, &input, ingest).await?;
@@ -917,7 +917,7 @@ async fn register_host_ingest(
     );
     let key = profile.key.map(|WebhookPublicKey::Ed25519 { hex }| hex);
     let expires = expiry(&input, now)?;
-    let client = runtime.sequencer().await?;
+    let client = runtime.sequencer_for(input.space).await?;
     route_ingest(runtime, input.space, id, provider, true).await?;
     let status = host_ingest(
         &client,
@@ -1108,7 +1108,7 @@ pub(super) async fn verify(context: &DispatchContext, entry: Observed) -> Result
             ));
         }
         None if entry.view.kind == WebhookKind::Ping && entry.view.sink_url.is_some() => {
-            let client = runtime.sequencer().await?;
+            let client = runtime.sequencer_for(entry.view.space).await?;
             ping(&client, entry.view.space, PingHookAction::Verify(id)).await?;
         }
         None => return Err(Error::refused(Outcome::NotFound, "webhook registration")),
@@ -1192,7 +1192,7 @@ pub(super) async fn rotate(
                     ));
                 }
                 let key = input.key.map(|WebhookPublicKey::Ed25519 { hex }| hex);
-                let client = runtime.sequencer().await?;
+                let client = runtime.sequencer_for(ingest.space).await?;
                 let status = host_ingest(
                     &client,
                     ingest.space,
@@ -1234,7 +1234,7 @@ pub(super) async fn rotate(
         }
         None if entry.view.kind == WebhookKind::Ping && entry.view.sink_url.is_some() => {
             generated()?;
-            let client = runtime.sequencer().await?;
+            let client = runtime.sequencer_for(entry.view.space).await?;
             let status = ping(&client, entry.view.space, PingHookAction::Rotate(id)).await?;
             let mut view = super::get(context, id).await?.view;
             view.secret = status.secret;

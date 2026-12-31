@@ -494,6 +494,17 @@ fn record(tx: &Tx<'_>, store: &str, notice: &IdentityNotice) -> Result<bool> {
     }
 }
 
+/// Index only authenticated journal receipts, never the signer's clock or
+/// arrival time. The signed removal identifies the exact historical transition.
+const REMOVAL_RECEIPT: &str = "device-removal-receipt";
+
+pub(crate) fn removal_receipt(
+    tx: &Tx<'_>,
+    removal: &Signed<rtk_identity::DeviceSetRemoval>,
+) -> Result<Option<Timestamp>> {
+    tx.get(REMOVAL_RECEIPT, &rtk_codec::to_vec(removal)?)
+}
+
 /// The journal notices this endpoint holds for `principal`, in position order.
 pub(crate) fn entries_of(
     tx: &Tx<'_>,
@@ -1431,6 +1442,24 @@ fn take_on(
     let mut new = Vec::with_capacity(notices.len());
     for notice in notices {
         new.push(record(ctx.tx, store, notice)?);
+        if let Ok(Some(IdentityEvent::Record(IdentityRecord::DeviceSet(
+            DeviceSetChange::Removed { removal, .. },
+        )))) = IdentityEvent::from_authority(&notice.event)
+        {
+            let at = notice.receipt.statement.sequenced_at;
+            if removal_receipt(ctx.tx, &removal)?.is_none_or(|held| at < held) {
+                ctx.tx
+                    .put(REMOVAL_RECEIPT, &rtk_codec::to_vec(&removal)?, &at)?;
+                rtk_env::log::note!(
+                    Debug,
+                    rtk_env::log::Step::Journal,
+                    "dated device removal by signed journal receipt",
+                    principal,
+                    device = removal.statement.device,
+                    at
+                );
+            }
+        }
     }
     let fresh: Vec<_> = (notices.iter().zip(&new))
         .filter(|(_, new)| **new)

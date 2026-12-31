@@ -17,13 +17,13 @@
 //!   restrict anybody is no hole. Everything else that rights follow from is one. A wider consent to
 //!   derivatives that the controllers known here did not sign is no gap: the state holds the decision
 //!   with what counts until it is verified, the same for everybody. So as long as there
-//!   is no hole, this device knows everybody's rights as the members do, but for the two cases that the
-//!   notes name under *Limits*. What somebody without a right sends is void whatever is missing, and
+//!   is no hole, this device knows everybody's rights as the members do. A missing change can
+//!   also alter which rights fit the size limit. What somebody without a right sends is void whatever is missing, and
 //!   holds up nobody.
 //! * **Only the content ends it.** The signed header commits to it, so a copy proves itself, whoever
 //!   hands it over. Nobody's word does, nor silence, nor time, nor that all say they lack it too.
 //! * **A copy takes effect in its place.** The state from before the first gap is kept, and what was
-//!   sequenced since is judged again after it. That works until a commit follows.
+//!   sequenced since is judged again after it. Only a verified key refresh can be crossed.
 //! * **Otherwise the device comes back.** It takes the members' whole state by a readmission with a
 //!   fresh leaf ([`crate::rejoin`]). It asks for one after such a commit, once nobody may hold a copy
 //!   any more, and after [`UNTIL`], and it stops only when the commit that lets it in is sequenced.
@@ -338,6 +338,7 @@ fn missing_restrictions(tx: &Tx<'_>, space: SpaceId) -> Result<BTreeMap<Seq, Mis
     let mut found = inherited(tx, space)?;
     for (seq, gap) in gaps(tx, space)? {
         if gap.takes_away
+            && !gap.partial
             && let Some(author) = gap.sender
             && let Some(message) = receive::message(tx, space, seq)?
         {
@@ -359,8 +360,16 @@ struct Gap {
     epoch: u64,
     /// Whose header it is, if the header is that member's.
     sender: Option<PrincipalId>,
+    /// A frame the sender did not supply, with a possible effect on shared state.
+    /// Keep its author through handoffs even after the header is out of reach.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unread: Option<DeviceId>,
     /// Whether it may have taken something away.
     takes_away: bool,
+    /// A signed audience omitted a member at this position. A copy restriction
+    /// must reach the whole roster. Older records stay conservative.
+    #[serde(default)]
+    partial: bool,
     /// Whether its sender could restrict others there, by what this device knows of the state before it.
     restricts: bool,
     /// Whether it may have taken something from somebody else than its sender gave it to: it takes away,
@@ -553,6 +562,20 @@ fn shared_from(tx: &Tx<'_>, space: SpaceId, seq: Seq) -> Result<()> {
 pub(crate) fn any(tx: &Tx<'_>, space: SpaceId) -> Result<bool> {
     Ok(gaps(tx, space)?.values().any(|gap| !gap.agreed))
 }
+/// A missing whole-audience change identified in the original handoff.
+/// A return can ask explicitly for a state that covers this position.
+pub(crate) fn inherited_gap(tx: &Tx<'_>, space: SpaceId) -> Result<Option<Seq>> {
+    Ok(gaps(tx, space)?.into_iter().find_map(|(seq, gap)| {
+        (gap.epoch == 0 && !gap.agreed && gap.unread.is_some()).then_some(seq)
+    }))
+}
+
+pub(crate) fn still_missing(tx: &Tx<'_>, space: SpaceId, seq: Seq) -> Result<bool> {
+    Ok(tx
+        .get::<Gap>(MISSED, &seq_key(space, seq))?
+        .is_some_and(|gap| !gap.agreed))
+}
+
 /// Whether this device keeps the state from before a missing control, to go back to.
 pub(crate) fn goes_back(tx: &Tx<'_>, space: SpaceId) -> Result<bool> {
     tx.exists(BEFORE, space.as_bytes())
@@ -573,13 +596,9 @@ pub(crate) fn lacks(tx: &Tx<'_>, space: SpaceId, seq: Seq) -> Result<bool> {
 /// here only if nothing was missing before `certified`. Then only an earlier certificate of the issuer's
 /// own may be missing, and what others sent says nothing about it.
 ///
-/// A member who may only send must not be able to hold anybody's agents. So a gap that a handoff named
-/// does not count for either, because it does not say whose it is, nor one that a holder who lacks
-/// nothing has settled. Nor does it unsettle a key that something of a known sender reached this device
-/// before and did not open: where the host is honest it opened for nobody, and no copy would end it.
-///
-/// Where it is not settled, every gap counts, whoever sent it: it may be the certificate by which the key
-/// is somebody else's.
+/// A full audience frame withheld by the host may have been the first certificate,
+/// even if a handoff already carried a later key. A broken frame signed by a
+/// send-only member cannot create that uncertainty for other issuers.
 pub(crate) fn lacks_key_of(
     tx: &Tx<'_>,
     space: SpaceId,
@@ -587,22 +606,41 @@ pub(crate) fn lacks_key_of(
     seq: Seq,
 ) -> Result<bool> {
     let gaps = gaps(tx, space)?;
-    let open = |gap: &Gap| !gap.agreed && gap.epoch != 0;
+    let open = |gap: &Gap| !gap.agreed && (gap.epoch != 0 || gap.unread.is_some()) && !gap.partial;
     let unread = |gap: &Gap| open(gap) && !(gap.by_sender && gap.sender.is_some());
     let settled = certified.is_some_and(|at| !gaps.range(..at).any(|(_, gap)| unread(gap)));
     let mut earlier = gaps.range(..seq);
+    if tx.exists(UNREAD_MORE, space.as_bytes())? {
+        return Ok(true);
+    }
     if !settled {
         return Ok(earlier.next().is_some() || tx.exists(MORE, space.as_bytes())?);
     }
     for (at, gap) in earlier.filter(|(_, gap)| open(gap)) {
-        let sent =
-            receive::message(tx, space, *at)?.map(|held| held.header.statement.sender_device);
-        if gap.sender.is_none() || sent == Some(issuer) {
+        let sent = match gap.unread {
+            Some(device) => Some(device),
+            None if gap.sender.is_none() => return Ok(true),
+            None => {
+                receive::message(tx, space, *at)?.map(|held| held.header.statement.sender_device)
+            }
+        };
+        if sent == Some(issuer) {
             return Ok(true);
         }
     }
     Ok(false)
 }
+/// State is capped on its encoded size. A missing whole-space edit can
+/// consume or free room. A sender's own undecodable frame consumes none.
+pub(crate) fn uncertain_size(tx: &Tx<'_>, space: SpaceId, before: Seq) -> Result<bool> {
+    Ok(gaps(tx, space)?.range(..before).any(|(_, gap)| {
+        !gap.agreed
+            && !gap.partial
+            && (gap.unread.is_some() || gap.epoch != 0 && (!gap.by_sender || gap.sender.is_none()))
+    }) || tx.exists(UNREAD_MORE, space.as_bytes())?)
+}
+const UNREAD_MORE: &str = "unlisted-state-changes";
+
 /// A holder that lacks nothing stated the state this device held at the start of `epoch`. What was
 /// missing before that made no difference, unless it is a hole: that one ends by its content alone.
 pub(crate) fn agreed(tx: &Tx<'_>, space: SpaceId, epoch: u64) -> Result<()> {
@@ -612,6 +650,7 @@ pub(crate) fn agreed(tx: &Tx<'_>, space: SpaceId, epoch: u64) -> Result<()> {
             tx.put(MISSED, &seq_key(space, seq), &gap)?;
         }
     }
+    tx.delete(UNREAD_MORE, space.as_bytes())?;
     tx.delete(MORE, space.as_bytes())
 }
 
@@ -673,7 +712,8 @@ pub(crate) fn passed_over(tx: &Tx<'_>, space: SpaceId, seq: Seq) -> Result<()> {
 /// skipped, and each control it went on without that may have taken something away, may have concerned
 /// a request from before it, also where the members' states agreed: what somebody took back from their
 /// own request is no part of them. One that was away and missed nothing has nothing to ask again.
-pub(crate) fn comes_back(tx: &Tx<'_>, record: &SpaceRecord, commit: Seq) -> Result<()> {
+pub(crate) fn comes_back(ctx: &mut Ctx<'_>, record: &SpaceRecord, commit: Seq) -> Result<()> {
+    let tx = ctx.tx;
     let space = record.space;
     let skipped = record.cursor.0.saturating_add(1) < commit.0;
     let last = match skipped {
@@ -684,6 +724,7 @@ pub(crate) fn comes_back(tx: &Tx<'_>, record: &SpaceRecord, commit: Seq) -> Resu
             .map(|(seq, _)| seq),
     };
     if let Some(last) = last {
+        crate::link_join::missed_withdrawal(ctx, space)?;
         passed_over(tx, space, last)?;
     }
     if tx.exists(ANEW, space.as_bytes())? {
@@ -767,7 +808,7 @@ pub(crate) fn may_have_forbidden_copies(
     }
     for (seq, gap) in gaps(tx, space)? {
         let counts = match gap.sender {
-            _ if !gap.takes_away => false,
+            _ if !gap.takes_away || gap.partial => false,
             None => leaves,
             Some(sender) if sender == author => match receive::message(tx, space, seq)? {
                 Some(held) => {
@@ -838,9 +879,9 @@ pub(crate) fn note(
     }
     let takes_away = sender.is_none() || header.statement.op_class == OpClass::Control;
     // What is of the space's state goes to every member, though it may name each of them.
-    if !takes_away
-        && !state_control::is_for_all(&header.statement.audience, &space::roster(ctx, space)?)
-    {
+    let partial = signed
+        && !state_control::is_for_all(&header.statement.audience, &space::roster(ctx, space)?);
+    if !takes_away && partial {
         return Ok(());
     }
     let restricts = restricts(&record, sender, at);
@@ -848,7 +889,9 @@ pub(crate) fn note(
     let gap = Gap {
         epoch: with_mls_read(ctx, |p, v| Ok(Group::from_space(space).info(p, v)?.epoch))?,
         sender,
+        unread: (signed && !received && !partial).then_some(header.statement.sender_device),
         takes_away,
+        partial,
         restricts,
         hole,
         by_sender: received,
@@ -861,6 +904,15 @@ pub(crate) fn note(
         let before = (seq, crate::newcomer::cut(ctx, space)?);
         ctx.tx.put(BEFORE, space.as_bytes(), &before)?;
     }
+    rtk_env::log::note!(
+        Debug,
+        rtk_env::log::Step::Control,
+        "control missing at the original audience",
+        space,
+        seq,
+        partial,
+        hole
+    );
     ctx.tx.put(MISSED, &seq_key(space, seq), &gap)?;
     if hole && !behind {
         share(ctx.tx, &record, seq)?;
@@ -943,12 +995,19 @@ pub(crate) fn epoch_started(tx: &Tx<'_>, space: SpaceId) -> Result<()> {
 pub(crate) struct Missed {
     named: BTreeSet<Seq>,
     more: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    unread: BTreeMap<Seq, DeviceId>,
+    #[serde(default)]
+    unread_more: bool,
 }
 impl Missed {
     /// What a test makes a device say.
     #[cfg(feature = "test-support")]
     pub(crate) fn naming(named: BTreeSet<Seq>) -> Self {
-        Self { named, more: false }
+        Self {
+            named,
+            ..Self::default()
+        }
     }
     pub(crate) fn is_empty(&self) -> bool {
         self.named.is_empty() && !self.more
@@ -993,13 +1052,21 @@ pub(crate) fn stated(tx: &Tx<'_>, space: SpaceId, epoch: u64) -> Result<Missed> 
     let gaps = gaps(tx, space)?;
     let mut before = gaps
         .into_iter()
-        .filter(|(_, gap)| gap.epoch < epoch && !gap.agreed)
-        .map(|(seq, _)| seq);
-    let named = before.by_ref().take(NAMED).collect();
-    Ok(Missed {
-        named,
-        more: before.next().is_some() || tx.exists(MORE, space.as_bytes())?,
-    })
+        .filter(|(_, gap)| gap.epoch < epoch && !gap.agreed);
+    let mut said = Missed::default();
+    for (seq, gap) in before.by_ref().take(NAMED) {
+        said.named.insert(seq);
+        if let Some(device) = gap.unread {
+            said.unread.insert(seq, device);
+        }
+    }
+    said.more = tx.exists(MORE, space.as_bytes())?;
+    said.unread_more = tx.exists(UNREAD_MORE, space.as_bytes())?;
+    for (_, gap) in before {
+        said.more = true;
+        said.unread_more |= gap.unread.is_some();
+    }
+    Ok(said)
 }
 /// This device takes the state its committer handed it at `commit`, and what is `handed` as missing in
 /// it, a `hole` among that if the committer had one: its newcomer may lack the same stop. What it went
@@ -1031,13 +1098,20 @@ pub(crate) fn replace(
         true => ctx.tx.put(MORE, space.as_bytes(), &())?,
         false => ctx.tx.delete(MORE, space.as_bytes())?,
     }
+    if handed.more && handed.unread_more {
+        ctx.tx.put(UNREAD_MORE, space.as_bytes(), &())?;
+    } else {
+        ctx.tx.delete(UNREAD_MORE, space.as_bytes())?;
+    }
     let named = handed.named.iter().take(NAMED).copied();
     for seq in named.chain(hole).filter(|seq| *seq < commit) {
         let hole = hole == Some(seq);
         let gap = Gap {
             epoch: 0,
             sender: None,
+            unread: handed.unread.get(&seq).copied(),
             takes_away: hole,
+            partial: false,
             restricts: hole,
             hole,
             by_sender: true,
@@ -1135,6 +1209,7 @@ pub(crate) fn due(
             // when nobody can send the message itself any longer.
             if !gap.by_sender
                 && gap.takes_away
+                && !gap.partial
                 && gap.sender.is_some()
                 && crate::governance::published(ctx.tx, space, *seq)?.is_none()
             {
@@ -1532,7 +1607,7 @@ pub(crate) fn given(
 }
 
 /// Judge the controls of the space's state at `positions` once more, in their order and at their
-/// times, on the state as it is now. No commit lies among them. One that this device read and could not
+/// times, on the state as it is now. Only verified renewals may lie among them. One that this device read and could not
 /// judge before is a gap no longer if it can now. Of one that it still lacks it is asked again whether
 /// its sender could restrict others there ([`settle`]). What became of `requests` follows each position.
 fn judge_again(
@@ -1562,6 +1637,18 @@ fn judge_position(ctx: &mut Ctx<'_>, space: SpaceId, position: u64) -> Result<()
         if gap.takes_away && gap.restricts {
             share(ctx.tx, &record, Seq(position))?;
         }
+    }
+    if held.status == MessageStatus::Commit
+        && ctx.tx.exists(crate::space_management::RENEWAL, &key)?
+    {
+        let annotation = &held.annotation.statement;
+        return crate::newcomer::renewed_again(
+            ctx,
+            space,
+            Seq(position),
+            annotation.delivered_at,
+            annotation.epoch.saturating_add(1),
+        );
     }
     if held.header.statement.kind != Kind::Control
         || matches!(held.status, MessageStatus::Commit | MessageStatus::Burned)

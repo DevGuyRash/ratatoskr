@@ -54,12 +54,22 @@ pub(crate) fn start(tx: &Tx<'_>, space: SpaceId, device: DeviceId) -> Result<()>
     Ok(())
 }
 
-/// How far back a device can still say what its sender chains were.
+/// Recent positions can be answered without walking authenticated headers.
 const REMEMBERED: u64 = 256;
 /// What each recent item changed in a space's chains: the sender's head before it.
 const STEP: &str = "sender-chain-step";
 /// The position a space's chains start at here, where that is not the beginning.
 const START: &str = "sender-chain-start";
+const ADMISSION: &str = "sender-chain-admission";
+
+/// The checkpoint whose signer and MLS authenticator were checked while
+/// accepting this stay's Welcome. No pre-admission messages are disclosed.
+pub(crate) fn admission(
+    tx: &Tx<'_>,
+    space: SpaceId,
+) -> Result<Option<rtk_broker::succession::fresh::Admission>> {
+    tx.get(ADMISSION, space.as_bytes())
+}
 
 /// Start chains from a checkpoint's heads.
 pub(crate) fn start_from(tx: &Tx<'_>, space: SpaceId, heads: &[ChainHead]) -> Result<()> {
@@ -104,13 +114,68 @@ pub(crate) fn heads_at(
 ) -> Result<Option<Vec<ChainHead>>> {
     let cursor = crate::space::load(tx, space)?.cursor;
     let start = tx.get::<Seq>(START, space.as_bytes())?.unwrap_or(Seq(0));
-    if position > cursor || position < start || cursor.0.saturating_sub(position.0) >= REMEMBERED {
+    if position > cursor || position < start {
         return Ok(None);
     }
     let mut now: std::collections::BTreeMap<DeviceId, ChainHead> = heads(tx, space)?
         .into_iter()
         .map(|head| (head.sender, head))
         .collect();
+    if cursor.0 - position.0 >= REMEMBERED {
+        // The rolling cache is an optimization. For an older checkpoint,
+        // walk the intact local journal backwards. Each authenticated
+        // header names its predecessor. Verify the link against the known
+        // successor before moving back. Broker notices advance no chain.
+        for n in (position.0 + 1..=cursor.0).rev() {
+            let seq = Seq(n);
+            let Some(at) = crate::receive::shown(tx, space, seq)? else {
+                return Ok(None);
+            };
+            let Some((sender, index)) = crate::space_archive::sender_position(tx, space, seq)?
+            else {
+                let Some(notice) = tx.get::<rtk_broker::wire::NoticeDeliver>(
+                    crate::native_broker::NOTICE,
+                    &seq_key(space, seq),
+                )?
+                else {
+                    return Ok(None);
+                };
+                if notice.annotation != at {
+                    return Ok(None);
+                }
+                continue;
+            };
+            let (Some(row), Some(next)) = (
+                crate::receive::message(tx, space, seq)?,
+                now.get_mut(&sender),
+            ) else {
+                return Ok(None);
+            };
+            let header = &row.header;
+            let previous = header.statement.prev_link;
+            if index == 0
+                || next.position != index
+                || header.statement.sender_device != sender
+                || header.statement.space != space
+                || at.statement.space != space
+                || at.statement.seq != seq
+                || header.digest()? != at.statement.header_digest
+                || previous.next(index, header)? != next.link
+            {
+                return Ok(None);
+            }
+            if index == 1 {
+                if previous != ChainLink::GENESIS {
+                    return Ok(None);
+                }
+                now.remove(&sender);
+            } else {
+                next.position = index - 1;
+                next.link = previous;
+            }
+        }
+        return Ok(Some(now.into_values().collect()));
+    }
     let later = tx.scan_after::<(DeviceId, ChainState)>(
         STEP,
         space.as_bytes(),
@@ -136,7 +201,7 @@ pub(crate) fn heads_at(
 
 /// The authenticator of the group's current epoch.
 pub(crate) fn authenticator(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<[u8; 32]> {
-    let authenticator = crate::endpoint::with_mls(ctx, |p, _| {
+    let authenticator = crate::endpoint::with_space_mls(ctx, space, |p, _| {
         Ok(rtk_mls::Group::from_space(space).epoch_authenticator(p)?)
     })?;
     authenticator
@@ -218,7 +283,7 @@ pub(crate) fn checkpoint(
         heads.push(own);
     }
     heads.sort_by_key(|head| head.sender);
-    let epoch = crate::endpoint::with_mls(ctx, |p, v| {
+    let epoch = crate::endpoint::with_space_mls(ctx, space, |p, v| {
         Ok(rtk_mls::Group::from_space(space).info(p, v)?.epoch)
     })?;
     let epoch_authenticator = authenticator(ctx, space)?;
@@ -231,6 +296,7 @@ pub(crate) fn checkpoint(
             epoch_authenticator,
             signer: ctx.inner.device,
             readmission: readmission(ctx, space)?,
+            burns: None,
         },
         ctx.inner.keys().signing(),
     )?)
@@ -241,12 +307,13 @@ pub(crate) fn checkpoint(
 pub(crate) fn accept_checkpoint(
     ctx: &mut Ctx<'_>,
     checkpoint: &rtk_proto::Signed<Checkpoint>,
+    header: &SignedHeader,
     inviter_key: &rtk_crypto::VerifyingKey,
     space: SpaceId,
     position: Seq,
 ) -> Result<()> {
     let statement = checkpoint.verify(inviter_key)?;
-    let (epoch, authenticator) = crate::endpoint::with_mls(ctx, |p, v| {
+    let (epoch, authenticator) = crate::endpoint::with_space_mls(ctx, space, |p, v| {
         let group = rtk_mls::Group::from_space(space);
         Ok((group.info(p, v)?.epoch, group.epoch_authenticator(p)?))
     })?;
@@ -265,5 +332,13 @@ pub(crate) fn accept_checkpoint(
     // Nothing of an earlier stay in the space joins on to these heads.
     ctx.tx.delete_prefix(STEP, space.as_bytes())?;
     ctx.tx.put(START, space.as_bytes(), &position)?;
+    ctx.tx.put(
+        ADMISSION,
+        space.as_bytes(),
+        &rtk_broker::succession::fresh::Admission {
+            checkpoint: checkpoint.clone(),
+            header: header.clone(),
+        },
+    )?;
     start_from(ctx.tx, space, &statement.chain_heads)
 }

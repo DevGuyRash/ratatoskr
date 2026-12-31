@@ -899,6 +899,7 @@ impl Member {
         };
         let credential = Signed::sign(
             PrincipalCredential {
+                external_roles: Vec::new(),
                 enrollment_passkey: None,
                 reissued: matches!(origin, EnrollmentOrigin::Reissued),
                 home_nonce: home_bound.then_some(nonce),

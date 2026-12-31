@@ -1008,3 +1008,38 @@ async fn a_forwarder_cannot_send_the_members_to_another_address() {
     a.close().await;
     t.close().await;
 }
+
+/// An acceptance on the other side of a silent connection is not a
+/// successful withdrawal, even if the caller's deadline has passed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lost_start_answer_reports_uncertainty_and_ends_a_late_call() {
+    let t = Team::new().await;
+    let a = Socket::start(&t.a, t.ac.clone(), &t.pki).await;
+    t.gate.hold();
+    let answer = a.call::<api_ops::CallStart>(&start_request(&t, true)).await;
+    assert!(
+        reported(&answer, Outcome::OutcomeUnknown { reason: None }),
+        "{answer:?}"
+    );
+    let calls = t.b.endpoint.call_sessions().await.unwrap();
+    let announcement = calls
+        .into_iter()
+        .find(|(space, _)| *space == t.space)
+        .unwrap()
+        .1
+        .unwrap()
+        .announcement;
+    // Lose the broker session too. The stored log must settle the
+    // outstanding start after reconnect without sending it a second time.
+    t._broker.cut();
+    t.gate.release();
+    common::eventually(&t.b.endpoint, || async {
+        t.b.endpoint
+            .call_session(announcement)
+            .await
+            .is_ok_and(|s| !s.call.is_active())
+    })
+    .await;
+    a.close().await;
+    t.close().await;
+}

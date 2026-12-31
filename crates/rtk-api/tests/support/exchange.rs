@@ -102,6 +102,7 @@ pub fn exchange(client: &LocalClient, request: Request) -> Exchanged<'_> {
         Request::SpaceFork(args) => unary::<ops::SpaceFork>(client, args),
         Request::SpaceRecovery(args) => unary::<ops::SpaceRecovery>(client, args),
         Request::SpaceRecover(args) => unary::<ops::SpaceRecover>(client, args),
+        Request::SpaceSuccession(args) => unary::<ops::SpaceSuccession>(client, args),
         Request::ReportOffer(args) => unary::<ops::ReportOffer>(client, args),
         Request::ReportDeclare(args) => unary::<ops::ReportDeclare>(client, args),
         Request::ReportRecipients(args) => unary::<ops::ReportRecipients>(client, args),

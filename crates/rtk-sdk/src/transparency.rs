@@ -210,6 +210,147 @@ pub struct TransparencyStatus {
     pub at: Timestamp,
     pub alerts: Vec<MonitorAlert>,
     pub operator_changes: Vec<OperatorChange>,
+    /// Both log signatures remain inspectable after selecting a witnessed branch.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forks: Vec<LogFork>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogFork {
+    pub left: CheckpointNote,
+    pub right: CheckpointNote,
+    pub selected: Option<rtk_kt::LogHead>,
+}
+
+impl LogFork {
+    pub fn id(&self) -> Result<String> {
+        let digest = rtk_proto::tagged_digest("ratatoskr.log-fork", &(&self.left, &self.right))?;
+        Ok(data_encoding::HEXLOWER.encode(&digest[..16]))
+    }
+
+    pub fn description(&self) -> String {
+        let head = self.left.head();
+        let hex = &data_encoding::HEXLOWER;
+        format!(
+            "Key log {} signed conflicting roots {} and {} at size {}. Admissions wait for independent witnesses.",
+            head.origin,
+            hex.encode(&head.root),
+            hex.encode(&self.right.head().root),
+            head.size
+        )
+    }
+}
+
+const RESOLVED: &str = "witness-resolved-fork";
+type Observation = (String, CheckpointNote, Vec<u8>);
+
+/// A direct quorum must cover the fork position. Neither an earlier prefix
+/// nor a log operator acting as its own witness may resolve a conflict.
+/// The ordinary monitor separately checks continuity from the accepted pin.
+fn resolve(
+    ctx: &crate::endpoint::Ctx<'_>,
+    log: &OrgLog,
+    checkpoint: &CheckpointNote,
+    direct: &[Observation],
+    proofs: &[Vec<u8>],
+) -> Result<bool> {
+    let Some((left, right)) = log.conflict(ctx.tx)? else {
+        return Ok(false);
+    };
+    let trust = &log.kt;
+    let size = left.head().size;
+    if trust.witnesses.is_member_operated() || checkpoint.head().size < size {
+        return Ok(false);
+    }
+    let covers = |note: &CheckpointNote| {
+        note.head() == checkpoint.head()
+            || proofs.iter().any(|proof| {
+                rtk_kt::verify_consistency(note.head(), checkpoint.head(), proof).is_ok()
+            })
+    };
+    let (winner, other) = match (covers(&left), covers(&right)) {
+        (true, false) => (&left, &right),
+        (false, true) => (&right, &left),
+        _ => return Ok(false),
+    };
+    // A second quorum on the other root is not cured by its signatures aging out.
+    if rtk_kt::evaluate_freshness(
+        other,
+        None,
+        &[],
+        &trust.witnesses,
+        ctx.now,
+        rtk_types::DurationMs::from_millis(u64::MAX),
+        &trust.origin,
+        &trust.log_key,
+    )?
+    .require_fresh(ctx.now)
+    .is_ok()
+    {
+        return Ok(false);
+    }
+    let votes: Vec<_> = direct
+        .iter()
+        .filter(|(_, note, _)| note.head().size >= size)
+        .cloned()
+        .collect();
+    let observed = rtk_kt::evaluate_observed_freshness(
+        checkpoint,
+        None,
+        &[],
+        &trust.witnesses,
+        Some(&votes),
+        ctx.now,
+        rtk_types::defaults::KT_MAX_STALENESS,
+        &trust.origin,
+        &trust.log_key,
+    )?;
+    if observed.require_fresh(ctx.now).is_err() {
+        return Ok(false);
+    }
+    let selected = Some(winner.head().clone());
+    let key = rtk_proto::tagged_digest("ratatoskr.log-fork", &(&left, &right))?;
+    ctx.tx.put(
+        RESOLVED,
+        &key,
+        &LogFork {
+            left,
+            right,
+            selected,
+        },
+    )?;
+    ctx.tx
+        .delete(kind::SINGLETON, &log.key(crate::partner::CONFLICT))?;
+    rtk_env::log::note!(
+        Debug,
+        rtk_env::log::Step::Control,
+        "independent witnesses selected one key log history for new admissions",
+        size
+    );
+    Ok(true)
+}
+
+fn reported(
+    ctx: &crate::endpoint::Ctx<'_>,
+    mut status: TransparencyStatus,
+) -> Result<TransparencyStatus> {
+    for (_, (left, right)) in ctx
+        .tx
+        .scan::<(CheckpointNote, CheckpointNote)>(kind::SINGLETON, crate::partner::CONFLICT)?
+    {
+        status.forks.push(LogFork {
+            left,
+            right,
+            selected: None,
+        });
+    }
+    status.forks.extend(
+        ctx.tx
+            .scan::<LogFork>(RESOLVED, &[])?
+            .into_iter()
+            .map(|(_, fork)| fork),
+    );
+    Ok(status)
 }
 
 /// One verified transition seen by this monitor (§3.8). The checkpoint dates
@@ -301,9 +442,11 @@ pub(crate) fn record_conflict(
     right: CheckpointNote,
 ) -> Result<TransparencyStatus> {
     let evidence = log.key(crate::partner::CONFLICT);
-    ctx.tx.put(kind::SINGLETON, &evidence, &(left, right))?;
+    if !ctx.tx.exists(kind::SINGLETON, &evidence)? {
+        ctx.tx.put(kind::SINGLETON, &evidence, &(left, right))?;
+    }
     halt(ctx, log.partner())?;
-    status(ctx)
+    reported(ctx, status(ctx)?)
 }
 
 /// The fresh head a checkpoint of `log` shows, as the log's pinned witnesses signed it: it extends
@@ -365,6 +508,7 @@ fn halt(ctx: &mut crate::endpoint::Ctx<'_>, partner: Option<OrgId>) -> Result<()
             at: ctx.now,
             alerts: Vec::new(),
             operator_changes: Vec::new(),
+            forks: Vec::new(),
         });
     status.state = MonitorState::Contradicted;
     status.at = ctx.now;
@@ -415,6 +559,7 @@ fn status(ctx: &crate::endpoint::Ctx<'_>) -> Result<TransparencyStatus> {
             at: ctx.now,
             alerts: Vec::new(),
             operator_changes: Vec::new(),
+            forks: Vec::new(),
         }))
 }
 
@@ -508,7 +653,7 @@ impl Endpoint {
             let (trust, expected, old) = self.monitoring_inputs().await?;
             let mut checkpoint = fetch_checkpoint(network, broker).await?;
             let mut consistency = match &old {
-                Some(old) if old.head() != checkpoint.head() => {
+                Some(old) if old.head().size < checkpoint.head().size => {
                     fetch_consistency(network, broker, old.head()).await?
                 }
                 _ => Vec::new(),
@@ -547,55 +692,13 @@ impl Endpoint {
                 };
                 checkpoint = newer;
             }
-            let hash = data_encoding::HEXLOWER.encode(&rtk_crypto::sha256(trust.origin.as_bytes()));
-            use futures::{StreamExt, stream};
-            // A member-operated log has no witness to reach: its broker dated the checkpoint.
-            let witnesses = match trust.witnesses.is_member_operated() {
-                true => &[],
-                false => trust.witnesses.witnesses.as_slice(),
-            };
-            let mut direct: Vec<_> = stream::iter(witnesses.iter().cloned())
-                .map(|witness| {
-                    let network = network.clone();
-                    let hash = hash.clone();
-                    let checkpoint = &checkpoint;
-                    async move {
-                        let bytes = fetch(
-                            &network,
-                            &format!(
-                                "{}/{hash}/checkpoint",
-                                witness.cosigning_endpoint.trim_end_matches('/')
-                            ),
-                            Vec::new(),
-                        )
-                        .await
-                        .ok()?;
-                        let observed = CheckpointNote::from_note(bytes).ok()?;
-                        let proof = if observed.head() == checkpoint.head() {
-                            Vec::new()
-                        } else {
-                            fetch_consistency(&network, broker, observed.head())
-                                .await
-                                .ok()?
-                        };
-                        Some((witness.name, observed, proof))
-                    }
-                })
-                .buffer_unordered(8)
-                .filter_map(std::future::ready)
-                .collect()
-                .await;
-            if trust.witnesses.is_member_operated() {
-                direct.extend(
-                    trust
-                        .witnesses
-                        .witnesses
-                        .iter()
-                        .map(|host| (host.name.clone(), checkpoint.clone(), Vec::new())),
-                );
-            }
+            let direct = observations(network, broker, &trust, &checkpoint).await;
+            let conflict = self
+                .run(|ctx| OrgLog::own(&ctx.inner.trust).conflict(ctx.tx))
+                .await?;
+            let proofs = fork_proofs(network, broker, conflict, &checkpoint).await;
             let status = self
-                .monitor_transparency_with_prefixes(checkpoint, consistency, lookup, direct)
+                .monitor_with_fork_proofs(checkpoint, consistency, lookup, direct, proofs)
                 .await?;
             Ok(status)
         }
@@ -674,10 +777,14 @@ impl Endpoint {
         source: &KtSource,
     ) -> Result<()> {
         let (network, broker) = (&source.network, source.broker.as_str());
-        let known = self
+        let (known, trust, conflict) = self
             .run(move |ctx| {
                 let log = crate::partner::log_of(ctx.tx, &ctx.inner.trust, org)?;
-                crate::verification::known_kt_head(ctx.tx, &log)
+                Ok((
+                    crate::verification::known_kt_head(ctx.tx, &log)?,
+                    log.kt.clone(),
+                    log.conflict(ctx.tx)?,
+                ))
             })
             .await?;
         let checkpoint = CheckpointNote::from_note(
@@ -689,14 +796,25 @@ impl Endpoint {
             .await?,
         )?;
         let consistency = match known {
-            Some(known) if known.head() != checkpoint.head() => {
+            Some(known) if known.head().size < checkpoint.head().size => {
                 fetch_consistency(network, broker, known.head()).await?
             }
             _ => Vec::new(),
         };
+        let direct = if conflict.is_some() {
+            observations(network, broker, &trust, &checkpoint).await
+        } else {
+            Vec::new()
+        };
+        let proofs = fork_proofs(network, broker, conflict, &checkpoint).await;
         self.run_changed(move |ctx| {
             let log = crate::partner::log_of(ctx.tx, &ctx.inner.trust, org)?;
             if judge_checkpoint(ctx, &log, &checkpoint, &consistency)?.is_none() {
+                return Ok(Err(Outcome::PolicyDenied));
+            }
+            if log.conflict(ctx.tx)?.is_some()
+                && !resolve(ctx, &log, &checkpoint, &direct, &proofs)?
+            {
                 return Ok(Err(Outcome::PolicyDenied));
             }
             crate::verification::keep_verified(ctx.tx, &log, &checkpoint)?;
@@ -1058,7 +1176,7 @@ impl Endpoint {
     }
 
     pub async fn transparency_status(&self) -> Result<TransparencyStatus> {
-        self.run(|ctx| status(ctx)).await
+        self.run(|ctx| reported(ctx, status(ctx)?)).await
     }
 
     /// Every direct observation must have an actual timely signature from its pinned witness.
@@ -1090,6 +1208,18 @@ impl Endpoint {
         consistency: Vec<u8>,
         lookup: rtk_kt::LookupResponse,
         direct: Vec<(String, CheckpointNote, Vec<u8>)>,
+    ) -> Result<TransparencyStatus> {
+        self.monitor_with_fork_proofs(checkpoint, consistency, lookup, direct, Vec::new())
+            .await
+    }
+
+    async fn monitor_with_fork_proofs(
+        &self,
+        checkpoint: CheckpointNote,
+        consistency: Vec<u8>,
+        lookup: rtk_kt::LookupResponse,
+        direct: Vec<Observation>,
+        mut proofs: Vec<Vec<u8>>,
     ) -> Result<TransparencyStatus> {
         self.run_changed(move |ctx| {
             let log = OrgLog::own(&ctx.inner.trust);
@@ -1133,13 +1263,16 @@ impl Endpoint {
                         at: ctx.now,
                         alerts: Vec::new(),
                         operator_changes: Vec::new(),
+                        forks: Vec::new(),
                     });
             for alert in alerts {
                 if !status.alerts.contains(&alert) {
                     status.alerts.push(alert);
                 }
             }
-            if status.state != MonitorState::Contradicted {
+            proofs.push(consistency);
+            let resumed = resolve(ctx, &log, &checkpoint, &direct, &proofs)?;
+            if resumed || status.state != MonitorState::Contradicted {
                 status.state = if status.alerts.is_empty() {
                     MonitorState::Fresh
                 } else {
@@ -1172,7 +1305,7 @@ impl Endpoint {
             crate::verification::witnessed(ctx.tx, marks.kt_witnesses)?;
             crate::verification::judge_waiting(ctx)?;
             crate::bundle::release_synchronized(ctx)?;
-            Ok(Ok(status))
+            Ok(Ok(reported(ctx, status)?))
         })
         .await?
         .map_err(SdkError::Outcome)
@@ -1377,6 +1510,82 @@ fn decode_lookup(bytes: &[u8]) -> Result<rtk_kt::LookupResponse> {
 }
 
 /// The proof that the log's present head extends `from`.
+async fn observations(
+    network: &rtk_net::Network,
+    broker: &str,
+    trust: &crate::KtTrust,
+    checkpoint: &CheckpointNote,
+) -> Vec<Observation> {
+    let hash = data_encoding::HEXLOWER.encode(&rtk_crypto::sha256(trust.origin.as_bytes()));
+    use futures::{StreamExt, stream};
+    // A member-operated log has no witness to reach: its broker dated the checkpoint.
+    let witnesses = match trust.witnesses.is_member_operated() {
+        true => &[],
+        false => trust.witnesses.witnesses.as_slice(),
+    };
+    let mut direct: Vec<_> = stream::iter(witnesses.iter().cloned())
+        .map(|witness| {
+            let network = network.clone();
+            let hash = hash.clone();
+
+            async move {
+                let bytes = fetch(
+                    &network,
+                    &format!(
+                        "{}/{hash}/checkpoint",
+                        witness.cosigning_endpoint.trim_end_matches('/')
+                    ),
+                    Vec::new(),
+                )
+                .await
+                .ok()?;
+                let observed = CheckpointNote::from_note(bytes).ok()?;
+                let proof = if observed.head() == checkpoint.head() {
+                    Vec::new()
+                } else {
+                    fetch_consistency(&network, broker, observed.head())
+                        .await
+                        .ok()?
+                };
+                Some((witness.name, observed, proof))
+            }
+        })
+        .buffer_unordered(8)
+        .filter_map(std::future::ready)
+        .collect()
+        .await;
+    if trust.witnesses.is_member_operated() {
+        direct.extend(
+            trust
+                .witnesses
+                .witnesses
+                .iter()
+                .map(|host| (host.name.clone(), checkpoint.clone(), Vec::new())),
+        );
+    }
+
+    direct
+}
+
+async fn fork_proofs(
+    network: &rtk_net::Network,
+    broker: &str,
+    conflict: Option<(CheckpointNote, CheckpointNote)>,
+    checkpoint: &CheckpointNote,
+) -> Vec<Vec<u8>> {
+    let mut proofs = Vec::new();
+    if let Some((left, right)) = conflict {
+        for note in [left, right] {
+            if note.head().size < checkpoint.head().size
+                && let Ok(proof) = fetch_consistency(network, broker, note.head()).await
+            {
+                proofs.push(proof);
+            }
+        }
+    }
+    proofs
+}
+
 async fn fetch_consistency(
     network: &rtk_net::Network,
     broker: &str,

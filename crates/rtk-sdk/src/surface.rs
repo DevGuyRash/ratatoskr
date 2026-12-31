@@ -114,8 +114,7 @@ impl Endpoint {
 
     /// Take one permitted view of a `view-once` or `after-n-reads` message (§8.4): the attempt is
     /// recorded durably before the content is returned, and the content is never returned again.
-    /// Where this principal's devices share the count, [`crate::BrokerClient::claim_view`] comes
-    /// first.
+    /// Where the broker counts the views, [`crate::BrokerClient::claim_view`] comes first.
     pub async fn take_view(&self, message: MessageRef) -> Result<MessageView> {
         self.run_changed(move |ctx| {
             let (held, view) = match taken(ctx, message)? {
@@ -1008,11 +1007,12 @@ impl Endpoint {
             let question = crate::ops::held_question(ctx, &held)?;
             let (ask, _) = preview(ctx, &held, &question, &record)?;
             let ceremony_required = ctx.inner.registry.resolve(&question.op).ceremony_required;
-            let excluded = [held.requester];
+            let requester = crate::approval::excluded_requester(&record, &held);
+            let excluded = requester.as_slice();
             let approvers = if ceremony_required {
-                crate::approval::named_people(ctx, &record, &excluded)?
+                crate::approval::named_people(ctx, &record, excluded)?
             } else {
-                crate::approval::named_approvers(&record, &excluded, ctx.now)
+                crate::approval::named_approvers(&record, excluded, ctx.now)
             };
             let (questions, answers) = observed_answers(ctx, &question, ask.generation)?;
             Ok(Ok(dto::ApprovalStatusView {

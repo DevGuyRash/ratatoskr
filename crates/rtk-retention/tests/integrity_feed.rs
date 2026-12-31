@@ -6,6 +6,34 @@ use rtk_types::{BurnTrigger::*, DurationMs, Generation, HasOutcome, Outcome, Seq
 use std::collections::BTreeSet;
 
 #[test]
+fn a_new_sequencer_can_burn_an_old_message_but_the_retired_signer_cannot() {
+    let f = Fixture::new([AtTime { at: day(1) }]);
+    let old = f.tombstone(
+        BurnAuthorization::TimeBased {
+            sequenced_at: time(0),
+            fired_at: day(1),
+        },
+        day(1),
+    );
+    let key = rtk_crypto::SigningKey::generate(
+        &mut rtk_crypto::SeededRng::from_u64(81),
+        rtk_crypto::KeyClass::Broker,
+    );
+    let fresh = Signed::sign(old.statement.clone(), &key).unwrap();
+    let mut context = f.context();
+    let current = key.verifying_key();
+    context.broker_key = &current;
+    assert!(verify_tombstone(&fresh, &context).is_err());
+    let terms = [(Seq(1), f.broker_public)];
+    context.prior_sequencers = &terms;
+    verify_tombstone(&fresh, &context).unwrap();
+    assert!(verify_tombstone(&old, &context).is_err());
+    let wrong = [(Seq(0), f.broker_public)];
+    context.prior_sequencers = &wrong;
+    assert!(verify_tombstone(&fresh, &context).is_err());
+}
+
+#[test]
 fn all_seven_tombstone_authorizations_reject_forgery() {
     // 1. Time-based: bind both sequencer times and reject premature firing.
     let f = Fixture::new([AtTime { at: day(1) }]);
@@ -338,6 +366,7 @@ fn sender_chain_detects_dropped_middle_and_withheld_final_across_burns() {
     assert_contradicted(append_chain(&mut verifier, Seq(3), &headers[2], &f));
     let checkpoint = Checkpoint {
         readmission: None,
+        burns: None,
         space: space(),
         position: Seq(4),
         chain_heads: vec![chain.head()],
@@ -401,6 +430,7 @@ fn checkpoints_require_all_members_and_compaction_resumes_chain() {
     chain.append_tombstone(&t, &f.devices).unwrap();
     let checkpoint = Checkpoint {
         readmission: None,
+        burns: None,
         space: space(),
         position: Seq(1),
         chain_heads: vec![chain.head()],
@@ -725,6 +755,7 @@ fn compaction_does_not_admit_a_signed_header_from_a_different_chain_branch() {
     append_chain(&mut chain, Seq(1), &f.header, &f).unwrap();
     let checkpoint = Checkpoint {
         readmission: None,
+        burns: None,
         space: space(),
         position: Seq(1),
         chain_heads: vec![chain.head()],
@@ -812,6 +843,7 @@ fn incomplete_verification_inputs_and_clock_skew_are_stale_not_contradicted() {
     let checkpoint = Signed::sign(
         Checkpoint {
             readmission: None,
+            burns: None,
             space: space(),
             position: Seq(1),
             chain_heads: vec![],
@@ -837,6 +869,7 @@ fn checkpoint_comparison_uses_the_covered_prefix_of_a_live_chain() {
     append_chain(&mut chain, Seq(1), &f.header, &f).unwrap();
     let checkpoint = Checkpoint {
         readmission: None,
+        burns: None,
         space: space(),
         position: Seq(1),
         chain_heads: vec![chain.head()],

@@ -89,6 +89,9 @@ struct Current {
 
 /// This signer's public key, made on first use. The key never leaves `state`.
 pub fn signer_key(state: &Path) -> Result<VerifyingKey> {
+    if let Some(key) = crate::provider::offline(state, "release-signer", KeyClass::ReleaseSigner)? {
+        return Ok(key.verifying_key());
+    }
     let keys = crate::custody::key_store(&state.join("release-signer"))?;
     if let Some(key) = keys.signing_key(SIGNER_KEY).map_err(domain)? {
         return Ok(key.verifying_key());
@@ -99,6 +102,9 @@ pub fn signer_key(state: &Path) -> Result<VerifyingKey> {
 }
 
 fn signer(state: &Path) -> Result<SigningKey> {
+    if let Some(key) = crate::provider::offline(state, "release-signer", KeyClass::ReleaseSigner)? {
+        return Ok(key);
+    }
     let directory = state.join("release-signer");
     if !directory.is_dir() {
         return Err(Error::refused(Outcome::NotFound, "release signer key"));

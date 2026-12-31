@@ -234,6 +234,21 @@ impl PostgresPrimaryStore {
             )
             .await
             .map_err(pg_error)?;
+        let blocked = client
+            .query_opt(
+                "SELECT 1 FROM registers WHERE space_id=$1 AND (key=$2 OR (key=$3 AND value<>$4)) LIMIT 1",
+                &[
+                    &space_bytes(space),
+                    &rtk_store::pending_transfer().0.as_slice(),
+                    &rtk_store::designated_broker().0.as_slice(),
+                    &holder.as_bytes().as_slice(),
+                ],
+            )
+            .await
+            .map_err(pg_error)?;
+        if blocked.is_some() {
+            return Err(StoreError::Fenced);
+        }
         if let Some(row) = row {
             let current = Generation(i64_u64(row.get::<_, i64>(0), "generation")?);
             let current_holder: Vec<u8> = row.get(1);
@@ -520,6 +535,20 @@ impl PrimaryStore for PostgresPrimaryStore {
             let _ = client.batch_execute("ROLLBACK").await;
             return Err(StoreError::Fenced);
         }
+        if client
+            .query_opt(
+                "SELECT 1 FROM registers WHERE space_id=$1 AND key=$2",
+                &[
+                    &space_bytes(space),
+                    &rtk_store::pending_transfer().0.as_slice(),
+                ],
+            )
+            .await
+            .map_err(pg_error)?
+            .is_some()
+        {
+            return Err(StoreError::Fenced);
+        }
         check_restore(&client, false).await?;
         Ok(PgSequencedTxn {
             _turn: turn,
@@ -542,6 +571,52 @@ pub struct PgSequencedTxn {
     _turn: writers::Turn,
 }
 impl SequencedTxn for PgSequencedTxn {
+    async fn transfer_space(
+        mut self,
+        holder: BrokerId,
+        next: Seq,
+        appointment: Vec<u8>,
+    ) -> StoreResult<()> {
+        // Changing the writer is an E1 decision even without a message.
+        self.require_e1().await?;
+        let generation = self.lease.generation.next().ok_or(StoreError::Fenced)?;
+        if !self.items.is_empty() || self.lease.holder == holder {
+            return Err(StoreError::Fenced);
+        }
+        self.put(
+            StateTable::Registers,
+            rtk_store::pending_transfer(),
+            appointment,
+        )
+        .await?;
+        self.put(
+            StateTable::Registers,
+            rtk_store::designated_broker(),
+            holder.as_bytes().to_vec(),
+        )
+        .await?;
+        let space = self.space;
+        let client = self.client.as_ref().ok_or(StoreError::Fenced)?;
+        check_restore(client, true).await?;
+        let changed = client
+            .execute(
+                "UPDATE sequencer SET generation=$2, holder_id=$3 WHERE space_id=$1 AND next_seq=$4",
+                &[
+                    &space_bytes(space),
+                    &u64_i64(generation.0, "generation")?,
+                    &holder.as_bytes().as_slice(),
+                    &u64_i64(next.0, "sequence")?,
+                ],
+            )
+            .await
+            .map_err(pg_error)?;
+        if changed != 1 {
+            return Err(StoreError::Fenced);
+        }
+        self.lease = SequencerLease::new(generation, holder);
+        self.commit().await.map(|_| ())
+    }
+
     async fn journal_values(
         &mut self,
         kind: JournalKind,
@@ -1286,6 +1361,7 @@ impl rtk_store::ObjectJournalIndex for PostgresObjectIndex {
 }
 
 pub struct PgApplyTxn {
+    require_e1: bool,
     client: Option<TransactionClient>,
     next_ping: tokio::time::Instant,
     kind: JournalKind,
@@ -1381,6 +1457,7 @@ impl JournalApplier for PostgresPrimaryStore {
             check_restore(&client, true).await?;
         }
         Ok(PgApplyTxn {
+            require_e1: false,
             client: Some(client),
             next_ping: tokio::time::Instant::now() + PING_INTERVAL,
             kind,
@@ -1514,7 +1591,9 @@ impl ApplyTxn for PgApplyTxn {
     }
 
     async fn require_e1(&mut self) -> StoreResult<()> {
-        TransactionClient::require_e1(&mut self.client).await
+        TransactionClient::require_e1(&mut self.client).await?;
+        self.require_e1 = true;
+        Ok(())
     }
 
     async fn apply_sequenced(
@@ -1851,7 +1930,7 @@ impl ApplyTxn for PgApplyTxn {
             .ok_or(StoreError::Backend(
                 "primary transaction unavailable".into(),
             ))?
-            .commit()
+            .commit_sequenced(self.require_e1)
             .await
     }
 }

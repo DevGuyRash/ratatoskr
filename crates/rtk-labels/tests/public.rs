@@ -1347,6 +1347,12 @@ fn guarantee_evidence_uses_registered_capabilities() {
     )
     .unwrap();
     assert_eq!(view.assurance, Some(guarantees::AssuranceLevel::Enforced));
+    for id in ["burn-and-expiry", "burn-key-erasure"] {
+        let view =
+            guarantees::evaluate(id, &Bounds::ok(), &BTreeSet::new(), Some(&verified)).unwrap();
+        assert_eq!(view.assurance, None);
+        assert_eq!(view.evidence_label, "unproven in this build");
+    }
     let claim = verified.claim(&claim_capability, "enforced").unwrap();
     assert_eq!(claim.capability, claim_capability);
     assert!(
@@ -2036,7 +2042,18 @@ fn normative_catalogs_and_status_registries_are_complete() {
     for field in ["space ID", "log position", "deletion", "deadline"] {
         assert!(carry.exposed.contains(field));
     }
-    assert_eq!(rtk_labels::guarantees::GUARANTEES.len(), 28);
+    assert_eq!(rtk_labels::guarantees::GUARANTEES.len(), 30);
+    assert!(rtk_labels::HOST_VISIBLE_METADATA.iter().any(|entry| {
+        entry.contains("couriers see file presence")
+            && entry.contains("ordered references")
+            && entry.contains("deadline")
+            && entry.contains("readable backups")
+    }));
+    assert!(
+        rtk_labels::HOST_VISIBLE_METADATA
+            .iter()
+            .any(|entry| entry.contains("transfer operators") && entry.contains("timing"))
+    );
     assert!(!rtk_labels::HOST_INVISIBLE.is_empty());
     assert!(!rtk_labels::HOST_CAPABILITIES.is_empty());
     assert!(
@@ -2074,6 +2091,8 @@ fn normative_catalogs_and_status_registries_are_complete() {
         "receipts",
         "budgets-cost-14-3",
         "burn-and-expiry",
+        "burn-receipts",
+        "burn-key-erasure",
         "exposure",
         "human-ceremonies",
         "wake",
@@ -4258,5 +4277,26 @@ fn current_presentation_keeps_the_same_epoch_barrier_as_sequenced_history() {
     assert_eq!(
         history.ranges()[0].decision.label,
         rtk_types::ConfidentialityLabel::Sealed
+    );
+}
+
+#[test]
+fn matrix_relay_distinguishes_the_operator_and_recipients_from_the_homeserver() {
+    let label = rtk_labels::bridge_assurance(rtk_proto::BridgeMode::RelaySealed, true, "matrix");
+    assert_eq!(
+        label.plaintext_recipients,
+        ["bridge operator", "Matrix recipients"]
+    );
+    assert!(
+        label
+            .statement
+            .contains("Matrix homeservers see ciphertext")
+    );
+    assert!(label.statement.contains("room membership"));
+    assert!(label.statement.contains("Deletion is not guaranteed"));
+    assert!(
+        label
+            .statement
+            .contains("do not establish a Ratatoskr identity")
     );
 }

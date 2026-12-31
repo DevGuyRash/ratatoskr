@@ -125,11 +125,16 @@ pub(crate) fn check_evidence(
             return Err(Outcome::BurnConflictsAcceptanceContract.into());
         }
         let envelope = crate::space_management::message_envelope(ctx.tx, &space, header)?;
-        contract.check(
-            &envelope,
-            &held.header.statement.burn_class,
-            held.annotation.statement.delivered_at,
-        )?;
+        let accepted = held.annotation.statement.delivered_at;
+        let first_file_end = if header.file_commitment.is_some() {
+            if !held.has_content() {
+                return Err(Outcome::BurnConflictsAcceptanceContract.into());
+            }
+            crate::receive::held_body(ctx.tx, &held)?.first_file_end(accepted)
+        } else {
+            None
+        };
+        contract.check_evidence(&envelope, &header.burn_class, accepted, first_file_end)?;
         if let Some(tombstone) = ctx.tx.get::<Signed<rtk_proto::Tombstone>>(
             "burn-tombstone",
             &crate::store::seq_key(target.space, target.seq),
@@ -368,22 +373,17 @@ impl Endpoint {
             for item in &signed.statement.evidence {
                 let (available, burned) = match cited_message(ctx, item)? {
                     Some(target) => match crate::dispatch::retention_gate(ctx, target)? {
-                        Ok(()) => (
-                            crate::receive::message(ctx.tx, target.space, target.seq)?.is_some_and(
-                                |m| {
-                                    m.has_content()
-                                        && m.header
-                                            .statement
-                                            .retention_class
-                                            .attachment_deadline()
-                                            .is_none_or(|at| ctx.clock < at)
-                                },
-                            ) && !ctx.tx.exists(
-                                crate::attachment::ERASED,
-                                &crate::store::seq_key(target.space, target.seq),
-                            )?,
-                            false,
-                        ),
+                        Ok(()) => {
+                            let held = crate::receive::held(ctx.tx, target)?;
+                            let end = if held.has_content() {
+                                crate::receive::held_body(ctx.tx, &held)?
+                                    .first_file_end(held.annotation.statement.delivered_at)
+                            } else {
+                                None
+                            };
+                            let ended = end.is_some_and(|at| ctx.clock >= at);
+                            (held.has_content() && !ended, ended)
+                        }
                         Err(Outcome::TargetBurned | Outcome::BurnedBeforeDelivery) => (false, true),
                         Err(_) => (false, false),
                     },

@@ -496,7 +496,12 @@ async fn make_answer(
     Ok((text(&answer)?, answer.code()?))
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    windows
+))]
 pub(crate) fn require_root() -> Result<()> {
     // On Windows the service itself tells an administrator by the pipe they could open.
     #[cfg(unix)]
@@ -509,7 +514,12 @@ pub(crate) fn require_root() -> Result<()> {
 }
 
 /// The local API of the installed `service`, for root alone.
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    windows
+))]
 fn as_root(service: crate::service::Service) -> Result<rtk_api::LocalClient> {
     require_root()?;
     let access = crate::service::Access::load(service)?;
@@ -521,7 +531,12 @@ fn as_root(service: crate::service::Service) -> Result<rtk_api::LocalClient> {
 }
 
 /// What the service completed, or its refusal with the reason on the error output.
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    windows
+))]
 async fn asked_as_root<O: rtk_api::Operation>(
     service: crate::service::Service,
     request: &O::Request,
@@ -589,7 +604,12 @@ fn checked_handover(answered: &Answer, handover: &str) -> Result<Handover> {
 /// As root, admit a device of the installed `service`'s own principal (§17.5): the answer that
 /// device printed comes on the input, and what to carry back is printed. This executable is root's
 /// own, where `rtk` may lie in a directory the agents write to.
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    windows
+))]
 pub async fn admit_as_root(service: crate::service::Service, code: String) -> Result<()> {
     // Nobody else is asked for the answer or told to wait.
     require_root()?;
@@ -646,7 +666,12 @@ pub async fn admit_as_root(service: crate::service::Service, code: String) -> Re
 
 /// As root, remove a device of the installed `service`'s own principal, also the one its person
 /// decides on: when that is lost, nobody else could.
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    windows
+))]
 pub async fn revoke_as_root(
     service: crate::service::Service,
     device: rtk_types::DeviceId,
@@ -661,7 +686,12 @@ pub async fn revoke_as_root(
 }
 
 /// As root, expel `member` from the organization that the installed `service` runs.
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    windows
+))]
 pub async fn expel_as_root(
     service: crate::service::Service,
     member: rtk_types::PrincipalId,
@@ -680,7 +710,12 @@ pub async fn expel_as_root(
 /// As root, object to the recovery of the installed `service`'s principal that is shown under
 /// `proposal` (§4.6). An objection stops whoever recovered from deciding for good, so on a system
 /// install it is root's or the person's own device's, and no agent's.
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    windows
+))]
 pub async fn object_as_root(
     service: crate::service::Service,
     proposal: rtk_types::ProposalId,
@@ -1110,6 +1145,18 @@ pub(crate) async fn second_device(state: &Path) -> Result<EndpointRuntime> {
 /// signed statement goes to the daemon's `consent` or `controller` operation. One about the person's
 /// consent is signed sealed: what it says goes along beside it, and only to the person's own devices.
 pub async fn sign_statement(state: &Path) -> Result<()> {
+    sign_with(state, None, None).await
+}
+
+/// A controller agent can co-sign any supported statement. An attester signs only
+/// the opposite direction of a role binding, never as a controller.
+pub async fn sign_with(state: &Path, signer: Option<&Path>, attest: Option<&Path>) -> Result<()> {
+    let signer = signer
+        .map(crate::external_signing::Agent::read)
+        .transpose()?;
+    let attest = attest
+        .map(crate::external_signing::Agent::read)
+        .transpose()?;
     let runtime = second_device(state).await?;
     let mut input = DeviceInput::stdin();
     let line = input
@@ -1225,19 +1272,39 @@ pub async fn sign_statement(state: &Path) -> Result<()> {
     // A recovery window can end while the person is reading the statement.
     let set = endpoint.controller_set().await.map_err(domain)?;
     let keys = held_in(&runtime, &set)?;
-    if keys.is_empty() {
+    if keys.is_empty() && signer.is_none() {
         return Err(Error::refused(
             Outcome::SeparationRequired,
             "this device holds no current controller key for this principal. If you recovered this device, repeat `rtk enroll --admit-recovery` with the same handover and give the latest answer to `rtkd recovery finish` to see whether anyone objected and which keys count.",
         ));
     }
-    let signed =
+    let mut signed =
         SignedControllerStatement::sign_ed25519(statement, &keys.iter().collect::<Vec<_>>())
             .map_err(domain)?;
-    drop(keys);
-    print(&serde_json::json!({
-        "statement": rtk_api::dto::Rce::new(&signed).map_err(domain)?,
-    }))
+    if let Some(agent) = signer {
+        if !set.keys().contains(&agent.key) {
+            return Err(Error::denied("the selected signer is not a controller"));
+        }
+        let signature = agent.controller(&signed.statement).await?;
+        signed
+            .signatures
+            .push((agent.key.id().map_err(domain)?, signature));
+        rtk_env::log::note!(
+            Info,
+            rtk_env::log::Step::Admission,
+            "verified controller statement returned by the selected signing agent"
+        );
+    }
+    let mut reply =
+        serde_json::json!({"statement":rtk_api::dto::Rce::new(&signed).map_err(domain)?});
+    if let Some(agent) = attest {
+        let key = keys
+            .first()
+            .ok_or_else(|| Error::denied("the controller direction needs a local controller"))?;
+        let evidence = agent.evidence(&signed.statement, key).await?;
+        reply["evidence"] = serde_json::json!(rtk_api::dto::Rce::new(&evidence).map_err(domain)?);
+    }
+    print(&reply)
 }
 
 pub(crate) async fn read() -> Result<String> {

@@ -1445,6 +1445,9 @@ impl EffectRunner {
         resume: Option<&EffectPermit>,
     ) -> Result<EffectOutcome> {
         let _guard = self.lock(space, request).await;
+        if self.endpoint.retired_destination(space).await?.is_some() {
+            return Err(Outcome::Fenced.into());
+        }
         if let Some(asked) = resume {
             let Some((current, settlement::Question::Open)) =
                 self.question(client, space, request).await?
@@ -2868,6 +2871,15 @@ fn needs_person(
     if crate::rejoin::resync_held(ctx.tx, space)? {
         return Ok(true);
     }
+    inconclusive_replay(ctx, space, request, attempt)
+}
+
+fn inconclusive_replay(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    request: RequestId,
+    attempt: AttemptId,
+) -> Result<bool> {
     // A sealed copy is not the journal, nor is what an earlier replay showed: an attempt that the
     // journal just replayed does not hold shows that it lost some or was replaced.
     let effect = crate::outbound::effect_id(ctx.tx, space, request)?;
@@ -3920,6 +3932,35 @@ impl<S: ExternalSystem> Run<'_, S> {
                 ))
                 .await?;
         }
+        // A webhook executes in a private carrier. Give the original
+        // audience a signed declaration before calling out, without exposing
+        // the private space, request, target URL or execution evidence.
+        if let Some(signed) = &log.disclosure
+            && signed.statement.path == DisclosurePath::Webhook
+            && let DisclosedObject::Message(source) = signed.statement.object
+            && source.space != log.space
+        {
+            let mut declaration = signed.statement.clone();
+            declaration.space = source.space;
+            let declared = Signed::sign(declaration, self.endpoint().keys().signing())?;
+            let (thread, audience) = self
+                .endpoint()
+                .run(move |ctx| {
+                    let held = crate::receive::held(ctx.tx, source)?;
+                    Ok((held.header.statement.thread, held.header.statement.audience))
+                })
+                .await?;
+            let mut copy = Compose::new(
+                source.space,
+                thread,
+                Payload::Control(ControlPayload::Domain {
+                    name: DISCLOSURE_CONTROL.into(),
+                    body: rtk_codec::to_vec(&declared)?,
+                }),
+            );
+            copy.audience = audience;
+            self.endpoint().send(copy).await?;
+        }
         if let (Some(contract), Some(window)) = (&log.extension, window) {
             let mut copy = Compose::new(
                 log.space,
@@ -3969,6 +4010,9 @@ impl<S: ExternalSystem> Run<'_, S> {
                 let mut stored =
                     read_log(ctx, &key)?.ok_or_else(|| crate::store::missing("attempt log"))?;
                 let current = stored.record.as_ref().map(|r| r.statement.attempt_id);
+                if crate::succession::retired(ctx.tx, space)? {
+                    return Err(Outcome::Fenced.into());
+                }
                 if stored.revision != log.revision
                     || current != Some(attempt)
                     || stored.call_started == Some(attempt)
@@ -5073,6 +5117,10 @@ pub(crate) fn record_disclosure(ctx: &Ctx<'_>, signed: &Signed<DisclosureIntent>
                 verify_stored_attempt(ctx, &attempt)?;
                 if attempt.statement.attempt_id == d.attempt_id
                     && attempt.statement.executor == d.actor
+                    // A declaration can also be in the original audience's space.
+                    // Only its actual carrier holds this attempt.
+                    && attempt.statement.effect_id
+                        == crate::outbound::effect_id(tx, d.space, attempt.statement.request_id)?
                 {
                     found = Some(attempt);
                     break;
@@ -5351,6 +5399,7 @@ pub(crate) fn begun(ctx: &Ctx<'_>, held: &RequestRecord) -> Result<Begun> {
     let read = match held.claim {
         Some(own) if other.is_none() => {
             crate::evidence::covers(ctx, space, request, own.generation)?
+                || crate::evidence::closed_since(ctx, space, request, own.expires())?
         }
         claim => {
             let since = claim.map_or(Timestamp::from_millis(0), |claim| claim.expires());

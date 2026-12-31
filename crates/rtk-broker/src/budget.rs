@@ -280,3 +280,87 @@ pub(crate) async fn settle<T: SequencedTxn>(
         .await?;
     Ok((reserved as u64, settled as u64, disputed as u64)) // Each total is bounded by the u64 ceiling.
 }
+
+/// PRD §§14.3, 18.4. Compute the uncommitted allowance under the old
+/// writer fence. A disputed call still costs its maximum. No reservation
+/// ID, usage report or permission changes scope.
+pub(crate) async fn remaining<T: SequencedTxn>(
+    tx: &mut T,
+    name: &str,
+    slice: &BudgetSlice,
+) -> BrokerResult<BudgetSlice> {
+    allowance(slice, &rows(tx, name).await?)
+}
+
+fn allowance(slice: &BudgetSlice, snapshot: &Snapshot) -> BrokerResult<BudgetSlice> {
+    let headroom = ledger(slice, snapshot)?.headroom();
+    let occupied = snapshot
+        .rows
+        .iter()
+        .filter(|r| r.status == Status::Reserved)
+        .count();
+    let free = slice
+        .concurrency
+        .checked_sub(
+            u32::try_from(occupied).map_err(|_| BrokerError::refused(Outcome::BudgetDenied))?,
+        )
+        .ok_or_else(|| BrokerError::refused(Outcome::BudgetDenied))?;
+    // The policy format requires at least one slot. Keep the monetary
+    // ceiling closed if every slot is occupied by old work.
+    Ok(BudgetSlice {
+        ceiling: if free == 0 { 0 } else { headroom },
+        concurrency: free.max(1),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_dispute_and_an_open_call_each_count_once_after_recovery() {
+        let row = |id: u8, status: Status, maximum, charged| Row {
+            id: AttemptId::from_bytes([id; 16]),
+            owner: PrincipalId::from_bytes([1; 16]),
+            operation: EffectId::from_bytes([id; 32]),
+            maximum,
+            at: Timestamp::UNIX_EPOCH,
+            status,
+            settled: charged,
+            disputed: charged,
+        };
+        let saved = Snapshot {
+            settled: 13,
+            rows: vec![
+                row(1, Status::Reserved, 7, 0),
+                row(2, Status::Disputed, 11, 11),
+            ],
+        };
+        let slice = BudgetSlice {
+            ceiling: 50,
+            concurrency: 3,
+        };
+        assert_eq!(
+            allowance(&slice, &saved).unwrap(),
+            BudgetSlice {
+                ceiling: 19,
+                concurrency: 2
+            }
+        );
+        let full = BudgetSlice {
+            concurrency: 1,
+            ..slice
+        };
+        assert_eq!(allowance(&full, &saved).unwrap().ceiling, 0);
+        assert!(
+            allowance(
+                &BudgetSlice {
+                    ceiling: 30,
+                    ..full
+                },
+                &saved
+            )
+            .is_err()
+        );
+    }
+}

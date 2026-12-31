@@ -340,3 +340,75 @@ async fn saturation_does_not_switch_refusals_to_the_runtime_clock() {
     })
     .await;
 }
+
+on_both! {
+    only_refused_cursor_reads_spend_session_and_account_limits => refused_cursors;
+}
+
+async fn refused_cursors(env: Env) {
+    let clock = Arc::new(rtk_env::ManualClock::new(now()));
+    let mut start = Start {
+        clock: Some(clock.clone()),
+        ..Start::default()
+    };
+    start.rates.refused_cursors = Rate {
+        count: 3,
+        per_ms: 5000,
+    };
+    start.rates.refused_cursors_per_session = Rate {
+        count: 2,
+        per_ms: 5000,
+    };
+    let broker = env.start(start).await;
+    let id = env.org.identity();
+    let mut first = Client::connect(broker.addr, &env.ca, &id).await;
+    let mut other = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let private = create_space(&mut other).await;
+    let missing = SpaceId::from_bytes(random16());
+    let read = |space| CursorRead {
+        space,
+        after: Seq(0),
+        max: 0,
+    };
+    // A returning device visits more spaces than either refusal allowance.
+    for _ in 0..8 {
+        let space = create_space(&mut first).await;
+        assert_eq!(
+            first
+                .call(&read(space))
+                .await
+                .open::<CursorEnd>()
+                .unwrap()
+                .space,
+            space
+        );
+    }
+    for space in [private, missing] {
+        assert_eq!(refused(&first.call(&read(space)).await), Outcome::NotFound);
+    }
+    let limited = first.call(&read(private)).await;
+    assert_eq!(refused(&limited), Outcome::Overloaded);
+    assert_eq!(first.call(&read(missing)).await.body, limited.body);
+
+    // Another device gets a new session but inherits both account charges.
+    let second_id = env.org.device_of(id.principal);
+    let mut second = Https::new(broker.addr, &env.ca);
+    second.establish(&second_id).await.unwrap();
+    let ask = |space| second.frames(vec![Frame::wrap(1, &read(space)).unwrap()]);
+    assert_eq!(refused(&ask(missing).await[0]), Outcome::NotFound);
+    for space in [private, missing] {
+        assert_eq!(ask(space).await[0].body, limited.body);
+    }
+    assert_eq!(
+        refused(&other.call(&read(missing)).await),
+        Outcome::NotFound
+    );
+    clock.advance(rtk_types::DurationMs::from_millis(5000));
+    assert_eq!(
+        refused(&first.call(&read(private)).await),
+        Outcome::NotFound
+    );
+    first.close().await;
+    other.close().await;
+    broker.stop().await;
+}

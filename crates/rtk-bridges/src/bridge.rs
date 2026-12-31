@@ -31,7 +31,12 @@ pub struct Provision {
     pub private_repository: bool,
 }
 
+/// The daemon owns the sessions and their maintenance for the life of the endpoint.
+pub type PairSessions =
+    Arc<tokio::sync::Mutex<std::collections::BTreeMap<SpaceId, Arc<BrokerClient>>>>;
+
 pub struct Bridge<T> {
+    pairs: Option<PairSessions>,
     pub(crate) endpoint: Endpoint,
     pub(crate) client: Arc<BrokerClient>,
     pub(crate) store: BridgeStore,
@@ -84,6 +89,7 @@ impl<T> Bridge<T> {
         milestones: Milestones,
     ) -> Self {
         Self {
+            pairs: None,
             endpoint,
             client,
             store,
@@ -97,6 +103,41 @@ impl<T> Bridge<T> {
             kt: None,
             media: None,
         }
+    }
+    /// Supply the daemon's space-scoped sessions. Carrier work always stays on home.
+    pub fn with_pair_sessions(mut self, pairs: PairSessions) -> Self {
+        self.pairs = Some(pairs);
+        self
+    }
+
+    pub(crate) async fn client_for(&self, space: SpaceId) -> Result<Arc<BrokerClient>> {
+        if self
+            .endpoint
+            .pair_service(space)
+            .await
+            .map_err(mapped)?
+            .is_none()
+        {
+            return Ok(self.client.clone());
+        }
+        let pairs = self
+            .pairs
+            .as_ref()
+            .ok_or(Error(Outcome::TargetUnavailable))?;
+        // The endpoint just created this space. Its change wakes the daemon
+        // that starts the session. Never fall back to sending it over home.
+        tokio::time::timeout(WAIT, async {
+            loop {
+                let active = pairs.lock().await.get(&space).cloned();
+                if let Some(client) = active {
+                    client.connected(WAIT).await.map_err(mapped)?;
+                    return Ok(client);
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .map_err(|_| Error(Outcome::TargetUnavailable))?
     }
     /// Read attachers' key-transparency lookups from `kt` when the ones held are stale.
     pub fn with_kt(mut self, kt: Option<rtk_sdk::KtSource>) -> Self {
@@ -141,7 +182,7 @@ impl<T> Bridge<T> {
             .map_err(mapped)
     }
 
-    /// Attachments this bridge holds, adopted and not yet detached.
+    /// Attachments this bridge holds, including ended ones with outstanding deletion watches.
     pub async fn attachments(&self) -> Result<Vec<RegistrationId>> {
         self.store.attachments().await
     }
@@ -783,8 +824,8 @@ impl<T> Bridge<T> {
 fn declaration_mode_relay(declaration: &Declaration) -> bool {
     matches!(
         &declaration.destination.kind,
-        rtk_labels::inventory::DestinationKind::Bridge { mode, .. }
-            if *mode == rtk_proto::BridgeMode::RelaySealed
+        rtk_labels::inventory::DestinationKind::Bridge { mode, platform }
+            if platform=="email" && *mode == rtk_proto::BridgeMode::RelaySealed
     )
 }
 

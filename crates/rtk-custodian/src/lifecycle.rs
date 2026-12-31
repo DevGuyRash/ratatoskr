@@ -204,6 +204,8 @@ impl Custodian {
             .platform_sessions
             .retire(handle, generation)
             .await?;
+        #[cfg(feature = "adapter-platform-matrix")]
+        self.retire_matrix(handle, generation).await?;
         Ok(())
     }
 
@@ -266,6 +268,8 @@ impl Custodian {
             .platform_sessions
             .retire(handle, Generation(u64::MAX))
             .await?;
+        #[cfg(feature = "adapter-platform-matrix")]
+        self.retire_matrix(handle, Generation(u64::MAX)).await?;
         Ok(())
     }
 

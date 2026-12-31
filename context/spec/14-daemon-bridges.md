@@ -27,7 +27,7 @@ Each process holds only what its job needs. Processes talk over authenticated lo
 |---|---|---|---|
 | **Endpoint** | Device keys, MLS state, the local store | The local API | Loads network-capable extension code (§16.6), holds a custodian key, or receives a secret value, including during creation |
 | **Custodian** | Custodian keys, secret envelopes, budget slices, and bound-use adapters (§7.11) | The use API, to the gate only; the ingest API, to a local creator only | Returns a value to any caller, except a `reveal` that a ceremony authorized (§20.1) |
-| **Embedded broker** (optional, §5.1) | Ciphertext, headers, journals | The wire protocol | Holds an endpoint key |
+| **Embedded broker** (optional, §5.1) | Ciphertext, headers, journals, broker keys and §3.3 metadata | The wire protocol | Holds an endpoint key |
 | **Gateway** (optional, §17.4) | MLS keys for its delegates' scope, and its own custodian | REST, SSE, MCP, instruction pages | Shares memory with the endpoint |
 | **Bridges** (optional, §17.6) | Platform credentials, as handles used through the custodian's bound adapters; MLS keys only for mirror and relay-sealed attachments | Platform connections | Receives a secret envelope |
 | **Sandbox launcher** (X2, §12.6) | Nothing persistent | Launches confined agent runs, with per-process secret mounts | Runs agent code with access to any key |
@@ -42,7 +42,7 @@ Process-to-process edges from the PRD's diagram (normative data flow):
 - Custodian → Sandbox launcher: "bound adapters build requests; contained uses substitute inside the gate, mounts per process".
 - Endpoint → Gateway (optional): "delegate scope checks, ledger before every reply".
 - Endpoint → Bridge processes (optional): "declared plaintext recipients for mirror and relay-sealed, ledger before every post".
-- Endpoint → Embedded broker (optional): "ciphertext and headers only".
+- Endpoint → Embedded broker (optional): "ciphertext, headers, journals, broker keys and §3.3 metadata".
 - Endpoint ⇒ Remote broker: "wire protocol over TLS, endpoints dial out".
 - Gateway ⇒ R1 agents: "HTTPS with delegate credentials".
 - Bridges ⇒ chat, mail, forge, and phone platforms: "platform APIs, under the network policy".
@@ -467,7 +467,7 @@ All operations are reachable from every surface (§2.5) with identical typed out
 6. The git-over-SSH path MUST use the sidecar as SSH client, never an agent socket.
 7. The Endpoint process MUST NOT load network-capable extension code, hold a custodian key, or receive a secret value (including during creation).
 8. The Custodian MUST NOT return a value to any caller except a `reveal` that a ceremony authorized; its use API MUST be exposed to the gate only and its ingest API to a local creator only.
-9. The Embedded broker MUST NOT hold an endpoint key; it holds only ciphertext, headers, journals.
+9. The Embedded broker MUST NOT hold an endpoint key; it holds only ciphertext, headers, journals, broker keys and §3.3 metadata.
 10. The Gateway MUST NOT share memory with the Endpoint.
 11. A Bridge process MUST NOT receive a secret envelope; it holds platform credentials only as handles used through the custodian's bound adapters, and MLS keys only for mirror and relay-sealed attachments.
 12. The Sandbox launcher MUST hold nothing persistent and MUST NOT run agent code with access to any key; secret mounts are per process.

@@ -76,6 +76,23 @@ pub enum TypedDecision {
     /// CER-7c: acknowledging a contradiction.
     AcknowledgeContradiction(ContradictionDecision),
     Reinitialize(crate::ReinitializationDecision),
+    /// Appoint a fresh destination. Each member still has to join separately.
+    FreshAppointment(
+        rtk_broker::succession::fresh::Plan,
+        Option<rtk_broker::blob::FileRecovery>,
+    ),
+    FreshMembership(rtk_broker::succession::fresh::Plan, u64),
+    /// CER-7c. Appoint a replacement at the verified tip (§18.4).
+    Succession {
+        previous: rtk_proto::BrokerId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        inspected_at: Option<Timestamp>,
+        /// What the inspection said about the files of earlier messages.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        files: Option<rtk_broker::blob::FileRecovery>,
+        rule: String,
+        statement: rtk_delivery::SuccessionStatement,
+    },
     /// CER-7d: acknowledging an evidence-gap decision.
     AcknowledgeEvidenceGap(EvidenceGapDecision),
     /// CER-7d: what is recorded about a request whose evidence has a gap.
@@ -173,9 +190,11 @@ impl TypedDecision {
             TypedDecision::DestinationGrowth(_) => CeremonyClass::DestinationGrowth,
             TypedDecision::Incoming(_) | TypedDecision::AirlockAsk(_) => CeremonyClass::AirlockAsk,
             TypedDecision::IntroductionAccept(_) => CeremonyClass::IntroductionAccept,
-            TypedDecision::AcknowledgeContradiction(_) | TypedDecision::Reinitialize(_) => {
-                CeremonyClass::AcknowledgeContradiction
-            }
+            TypedDecision::AcknowledgeContradiction(_)
+            | TypedDecision::Reinitialize(_)
+            | TypedDecision::FreshMembership(..)
+            | TypedDecision::FreshAppointment(..)
+            | TypedDecision::Succession { .. } => CeremonyClass::AcknowledgeContradiction,
             TypedDecision::AcknowledgeEvidenceGap(_) | TypedDecision::ReconcileEvidenceGap(_) => {
                 CeremonyClass::AcknowledgeEvidenceGap
             }
@@ -362,6 +381,24 @@ fn render_disputed(members: &BTreeSet<PrincipalId>) -> String {
     for member in members {
         text.push_str(&format!("This device disagreed with a statement or a change of principal {member}. That proves nothing against them: the broker, another member or this device can be what is wrong.\n"));
     }
+    text
+}
+
+fn binding_vote(statement: &rtk_delivery::SuccessionStatement) -> String {
+    let mut text = String::new();
+    if let Some(choice) = &statement.selection {
+        let voters = choice
+            .voters
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        text.push_str(&format!(
+            "Attempt {} needs the votes of {voters}. ",
+            choice.attempt
+        ));
+    }
+    text.push_str("Your vote binds you until the named server issues a signed receipt that this decision has never begun and never will. There is no timeout. If that server is lost, recover it or start a separate conversation without claiming to continue this one. Appoint it?\n");
     text
 }
 
@@ -618,6 +655,85 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
                 intro.sender, intro.space
             ));
         }
+        TypedDecision::FreshAppointment(plan, _) | TypedDecision::FreshMembership(plan, _) => {
+            let at = plan.statement.anchor.seq.0;
+            let members = plan
+                .members
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            text.push_str(&format!(
+                "Replace broker {} with broker {} at generation {}. Continue space {} as fresh space {}.\nI checked the common history through {} (checkpoint {}). The proposed members are {}. Each must agree separately before joining.\n",
+                hex(plan.previous.as_bytes()), hex(plan.statement.new_broker.as_bytes()),
+                plan.statement.generation.0, plan.statement.space, plan.destination, at, hex(&plan.statement.anchor.hash), members
+            ));
+            if let Some(fork) = plan.fork {
+                text.push_str(&format!("The old server signed conflicting records at position {}. Keep both records.\n", fork.0));
+            }
+            if at < plan.end.0 {
+                text.push_str(&format!("Leave out positions {} through {}. Those messages will not appear in the new history.\n", at + 1, plan.end.0));
+            }
+            if !plan.left_out.is_empty() {
+                let omitted = plan
+                    .left_out
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                text.push_str(&format!(
+                    "The members left out ({omitted}) cannot join the recovered group later.\n"
+                ));
+            }
+            text.push_str(&format!("{} will put this group together. Existing budget balances remain with the original journal. No money is reissued.\n",plan.organizer));
+            text.push_str("Only the agreed devices can join. You cannot add a new device or replace a lost one in this group. To include anyone else or use another device, start another group on a working home service and invite people there.\n");
+            text.push_str("The new space starts private, by invitation only. The creator stays the same. The organizer may bring each named device into this group exactly once. This gives no continuing right to invite. No organizer gains rights. The approval threshold, retention, role limits and expiry dates stay in force. The new space drops old grants, export exceptions, automatic admission, public listings, invitations, report recipients and successor lists. Old links and drop boxes stay with the old space.\n");
+            text.push_str("Entering the new space abandons any unanswered membership change or key renewal in the old space.\n");
+            text.push_str("The old server can never take the conversation back. The operator can close the old space and open the agreed destination. Each person needs a new admission. Keep the original journals. An outside action may already have happened. Never repeat it on the strength of this agreement. ");
+            if let TypedDecision::FreshMembership(_, pending) = decision {
+                let noun = if *pending == 1 { "send" } else { "sends" };
+                text.push_str(&format!("This device has {pending} pending {noun} in the old space. On entry, messages that never left it will be reported as not sent. Delivery of unanswered sends will be reported as unknown. Nothing queued here will move to the new space. "));
+                let eligible = plan
+                    .eligible
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let needed = plan
+                    .statement
+                    .selection
+                    .as_ref()
+                    .ok_or(Outcome::PolicyDenied)?
+                    .voters
+                    .len();
+                text.push_str(&format!("The eligible voters are {eligible}. Appointment requires {needed} votes. Your agreement is separate from a vote. "));
+                text.push_str("Join with exactly these people at this checkpoint? Your approval lasts one hour. Old links and drop boxes do not move. Each item in the archive keeps its original access rules and burn duties.\n");
+            } else {
+                if let TypedDecision::FreshAppointment(_, files) = decision {
+                    text.push_str(&crate::succession::files_ahead(files.as_ref()));
+                    text.push(' ');
+                }
+                text.push_str(&binding_vote(&plan.statement));
+            }
+        }
+        TypedDecision::Succession {
+            previous,
+            inspected_at,
+            files,
+            rule,
+            statement,
+        } => {
+            let files = crate::succession::files_ahead(files.as_ref());
+            let inspected = match inspected_at {
+                Some(at) => format!("At {} the replacement reported checking the full sequence, both journals and the signed audit record. That inspection expires after five minutes. Installation checks the stores again.", at.rfc3339()),
+                None => "This proposal covers the ordering checkpoint only. No signed inspection of the journals or audit records was supplied.".into(),
+            };
+            text.push_str(&format!(
+                "Appoint broker {} to sequence space {} in place of broker {} at generation {}.\nThis device checked every position it received through {} (checkpoint {}). No positions are being discarded. The replacement takes over the files of these messages. {files} {inspected} {rule} Once installed, the old server can never take this space back. If you enabled push, this device will register its token with the replacement. {}",
+                hex(statement.new_broker.as_bytes()), statement.space, hex(previous.as_bytes()),
+                statement.generation.0, statement.anchor.seq.0, hex(&statement.anchor.hash), binding_vote(statement),
+            ));
+        }
         TypedDecision::Reinitialize(recovery) => {
             let plan = &recovery.plan;
             let agreed = &plan.checkpoint.statement;
@@ -659,7 +775,7 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
                 text.push_str("  none\n");
             }
             let policy = &plan.template.policy;
-            text.push_str(&format!("The new space starts from {}. Confidentiality: {:?}; discoverability: {:?}; joining: {:?}; label it aims at: {:?}. Everybody but its owner joins as an ordinary member.\nSettings do not carry over: the old space's retention limits, approval threshold, declared moderator and how recently members must have compared their views return to what the template says, and its owner sets them again.\n", plan.template.template.id(), policy.confidentiality, policy.discoverability, policy.join_mode, policy.min_label));
+            text.push_str(&format!("The new space starts from {}. Confidentiality: {:?}; discoverability: {:?}; joining: {:?}; label it aims at: {:?}. Everybody but its owner joins as an ordinary member.\nSettings do not carry over: the old space's retention limits, approval threshold, declared moderator and how recently members must have compared their views return to what the template says, and its owner sets them again.\n", plan.template.id(), policy.confidentiality, policy.discoverability, policy.join_mode, policy.min_label));
             text.push_str("The old space stays as it is. No role, grant, emergency stop, approval, claim, effect key or message key carries over: raise a stop again in the new space if it still has to hold.\n");
         }
         TypedDecision::AcknowledgeContradiction(contradiction) => {
@@ -922,6 +1038,14 @@ impl Endpoint {
     /// A pending proposal this endpoint's human must decide, with its rendering and digest.
     pub async fn proposal(&self, id: ProposalId) -> Result<RenderedProposal> {
         self.run(move |ctx| {
+            // A saved ballot remains readable while the home server is gone.
+            // Looking up unrelated growth would require a live roster.
+            let saved = pending(ctx.tx, id)?;
+            if let Some(p) = &saved
+                && p.class != CeremonyClass::DestinationGrowth
+            {
+                return render(p);
+            }
             // A send that a growth pauses leaves nothing behind, so its proposal is made again from
             // the growth itself; that also asks anew once the last time to confirm it lapsed.
             let proposal = match crate::space::pending_growth(ctx, id)? {
@@ -929,7 +1053,7 @@ impl Endpoint {
                     keep(ctx.tx, &proposal)?;
                     proposal
                 }
-                None => pending(ctx.tx, id)?.ok_or(SdkError::Outcome(Outcome::NotFound))?,
+                None => saved.ok_or(SdkError::Outcome(Outcome::NotFound))?,
             };
             render(&proposal)
         })
@@ -1018,6 +1142,44 @@ pub(crate) fn render_arguments(value: &HumanApprovalDecision) -> Result<String> 
         return Ok(format!("Unsigned argument: {amount}\n"));
     }
     match value.approval.op_id.as_str() {
+        "link:create:L3" => {
+            let link: rtk_links::machine::Declaration = rtk_codec::from_slice(&value.args)?;
+            if link.level != rtk_types::LinkLevel::L3
+                || link.space != value.approval.space_id
+                || link.scope != value.scope
+            {
+                return Err(Outcome::TargetMismatch.into());
+            }
+            let gateway = link.gateway.as_ref().ok_or(Outcome::Malformed)?;
+            let ApprovalScope::Resolved(items) = &link.scope else {
+                return Err(Outcome::Malformed.into());
+            };
+            let sources = items
+                .iter()
+                .map(|(seq, header_digest)| rtk_types::MessageRef {
+                    space: link.space,
+                    seq: *seq,
+                    header_digest: *header_digest,
+                })
+                .collect::<Vec<_>>();
+            Ok(format!(
+                "L3 {:?} link {} by {}. Gateway {} at {:?}, operator {:?}, infrastructure {:?}. Retrieval {:?}, uses {:?}, expires {}. Receiver {:?}. {} messages omitted. {}\nSources:\n{}",
+                link.verb,
+                link.link,
+                link.creator,
+                gateway.principal,
+                gateway.origin,
+                gateway.declaration.operator,
+                gateway.declaration.infrastructure,
+                link.mode,
+                link.uses,
+                link.expiry.rfc3339(),
+                link.receiver.as_ref().map(|receiver| receiver.principal),
+                link.skipped.len(),
+                link.sharing_notice(),
+                render_sources(&sources)
+            ))
+        }
         "fork" | "cross-post" => {
             let plan: crate::ExportSelection = rtk_codec::from_slice(&value.args)?;
             Ok(format!(
@@ -1071,6 +1233,16 @@ pub(crate) fn operation_scope(
     request: rtk_types::MessageRef,
 ) -> Result<ApprovalScope> {
     let sources = match op {
+        "link:create:L3" => {
+            let link: rtk_links::machine::Declaration = rtk_codec::from_slice(args)?;
+            if link.space != request.space
+                || link.level != rtk_types::LinkLevel::L3
+                || !matches!(&link.scope, ApprovalScope::Resolved(items) if items.len() <= rtk_links::machine::MAX_GATEWAY_SOURCES)
+            {
+                return Err(Outcome::TargetMismatch.into());
+            }
+            return Ok(link.scope);
+        }
         "fork" | "cross-post" => {
             Some(rtk_codec::from_slice::<crate::ExportSelection>(args)?.sources)
         }

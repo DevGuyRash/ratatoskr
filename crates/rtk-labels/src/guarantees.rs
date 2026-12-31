@@ -120,13 +120,18 @@ pub struct BridgeAssurance {
     pub plaintext_recipients: Vec<String>,
     pub properties: Vec<AssuranceProperty>,
 }
+/// PRD §25 E3. The approval and inventory use the same disclosure.
+pub const MATRIX_RELAY_LABEL: &str = "The bridge operator and Matrix recipients can read the messages and files. Matrix homeservers see ciphertext, room membership, sender and device identifiers, timing, sizes, event relationships and redactions. Deletion is not guaranteed. Matrix devices do not establish a Ratatoskr identity.";
+
 pub fn bridge_assurance(
     mode: BridgeMode,
     host_operated: bool,
     platform: impl Into<String>,
 ) -> BridgeAssurance {
     let platform = platform.into();
+    let matrix = mode == BridgeMode::RelaySealed && platform.eq_ignore_ascii_case("matrix");
     let statement = match mode {
+        BridgeMode::RelaySealed if matrix => MATRIX_RELAY_LABEL.into(),
         BridgeMode::Notify => format!("fixed-schema activity metadata reaches {platform}"),
         BridgeMode::Mirror => format!("plaintext reaches the bridge operator and {platform}"),
         BridgeMode::RelaySealed => format!(
@@ -136,6 +141,9 @@ pub fn bridge_assurance(
     let plaintext_recipients = match mode {
         BridgeMode::Notify => vec![],
         BridgeMode::Mirror => vec!["bridge operator".into(), platform.clone()],
+        BridgeMode::RelaySealed if matrix => {
+            vec!["bridge operator".into(), "Matrix recipients".into()]
+        }
         BridgeMode::RelaySealed => vec!["bridge operator".into()],
     };
     let mut properties = vec![
@@ -145,8 +153,8 @@ pub fn bridge_assurance(
                 BridgeMode::RelaySealed => "What the platform receives: ciphertext plus the listed unprotected fields",
                 BridgeMode::Mirror => "What the platform receives: declared exposure; no confidentiality from the platform",
             }.into(),
-            assurance: if mode == BridgeMode::Mirror { AssuranceLevel::NotProvided } else { AssuranceLevel::Enforced },
-            holds: mode != BridgeMode::Mirror,
+            assurance: if matrix { AssuranceLevel::Unavailable } else if mode == BridgeMode::Mirror { AssuranceLevel::NotProvided } else { AssuranceLevel::Enforced },
+            holds: !matrix && mode != BridgeMode::Mirror,
         },
         AssuranceProperty {
             name: "Per-author platform opt-in, identity ceilings, and command confirmation at compliant endpoints".into(),
@@ -768,8 +776,8 @@ pub const GUARANTEES: &[CatalogEntry] = &[
     },
     CatalogEntry {
         id: "burn-and-expiry",
-        assurance: AssuranceLevel::Advisory,
-        statement: "Burn = compliant deletion, signed deletion claims, and cryptographic erasure conditional on all key copies destroyed. **Never** deletion provable against a hostile host. Managed-quote deletion converges for compliant endpoints that sync the burn feed, and is bounded by a staleness window otherwise (§8.5), within §3.9's bound.",
+        assurance: AssuranceLevel::Enforced,
+        statement: "Deletion is enforced within compliant software and advisory against hostile parties. The broker and endpoints retire ciphertext, plaintext, keys and queue entries. Managed quotes follow the burn feed within the freshness bound.",
         scope: "burn, expiry, and managed copies",
         issuer: "compliant endpoints and the burn feed",
         failure_mode: "a hostile host retains a copy despite a deletion claim",
@@ -781,6 +789,42 @@ pub const GUARANTEES: &[CatalogEntry] = &[
         detection_does_not_cover: "host-held copies and unsynced endpoints",
         maximum_overshoot: "no bound",
         bounds: &[Param::BurnSyncMaxStaleness],
+        // Journal order and signatures do not establish deletion.
+        capabilities: &[],
+    },
+    CatalogEntry {
+        id: "burn-receipts",
+        assurance: AssuranceLevel::Advisory,
+        statement: "Signed deletion claims are advisory. A receipt identifies who claimed to delete which copy and when. A valid chain cannot prove deletion.",
+        scope: "signed deletion receipts",
+        issuer: "the broker or recipient device",
+        failure_mode: "a signer claims deletion while retaining a copy",
+        component: "burn receipts",
+        conditions: &[],
+        detector: "members",
+        procedure: "check the signer, object and time on the receipt",
+        detection_latency: "when the receipt arrives",
+        detection_does_not_cover: "the truth of a signed deletion claim",
+        maximum_overshoot: "no bound",
+        bounds: &[],
+        capabilities: &[],
+    },
+    CatalogEntry {
+        id: "burn-key-erasure",
+        assurance: AssuranceLevel::EnforcedConditional,
+        statement: "Cryptographic erasure is enforced-conditional. Retained ciphertext becomes unreadable only once every recipient, archive, backup and custodian has destroyed every relevant key and the MLS epoch has advanced.",
+        scope: "ciphertext retained after a burn",
+        issuer: "each holder of a decryption key",
+        failure_mode: "a recipient or backup retains key material",
+        component: "message and epoch key deletion",
+        conditions: &["all decryption keys and derivation secrets were destroyed everywhere"],
+        detector: "each endpoint for its own copies",
+        procedure: "check local erasure and MLS epoch advancement",
+        detection_latency: "after key destruction and epoch advancement",
+        detection_does_not_cover: "other devices and uncontrolled copies",
+        maximum_overshoot: "no bound",
+        bounds: &[],
+        // No registered capability attests destruction of all key copies.
         capabilities: &[],
     },
     CatalogEntry {
@@ -852,6 +896,9 @@ pub const GUARANTEES: &[CatalogEntry] = &[
         capabilities: &[],
     },
 ];
+/// The original burn question covers all three §8.1 guarantees.
+pub const BURN_GUARANTEES: [&str; 3] = ["burn-and-expiry", "burn-receipts", "burn-key-erasure"];
+
 pub fn catalog() -> impl Iterator<Item = &'static CatalogEntry> {
     GUARANTEES.iter()
 }

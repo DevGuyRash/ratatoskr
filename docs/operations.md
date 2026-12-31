@@ -354,6 +354,8 @@ In `rtk explain key`, read `holds` for the observation at the current key transp
 
 The key panel lists both statements for each attestation and the dates they cover. They show control at signing time. They do not establish a person’s identity or current authority.
 
+See [local signing agents](notes/external-signing.md) for first-device enrollment, generating both signatures on a signing device, and offline PKCS#11 keys.
+
 To associate an SSH or OpenPGP key without granting authority, use `rtk key bind` with a signed `RoleBinding` whose purpose (the `role` field) is `identity-attestation`. Supply both signatures in `evidence` and confirm the proposal. A contact can request `rtk key list` for your principal and compare `fingerprint` with the SSH SHA256 fingerprint or the hexadecimal OpenPGP signing fingerprint they already know. Check the validity dates and revocation flag. The contact sees the witnessed publication without the monitor URLs.
 
 The first-device entry describes the passkey at enrollment. A device-bound credential cannot be backed up by its authenticator. A sync-capable credential may have no reported backup yet. A synced credential depends on account recovery at the sync provider. For a cloud signer, use the `cloud-kms` material with the Ed25519 public `key` and declared `operator`. The KMS operator can sign whenever its policy allows. Ratatoskr cannot see changes to that policy. A generic external signer leaves its custody unspecified.
@@ -530,6 +532,16 @@ This procedure needs a trusted founder machine while the drive is connected. For
 
 **Keep the server's clock right,** and check it before `rtkd server init`. If somebody changes their devices or keys while it is more than an hour off, and changes them again after it was set right, their identity can stop working, and nothing repairs it ([details](FOLLOWUPS.md#clocks-and-long-absence)).
 
+### File storage and recovery
+
+The sequencing broker learns the ordered references, reuse and deadlines even on submissions it opens and refuses. Members can read the sealed names, content keys and media types. A relay or bundle courier sees file presence. Anyone handling transfers sees references, times and sizes and can draw inferences from them. Name every storage, transfer, backup and recovery operator in the deployment disclosure. Include proxy log lifetimes and the encryption actually used. The broker writes no separate transfer log. Do not log request bodies at a proxy.
+
+A draft is available only to its uploading device for at most 14 days from the first byte. Keep local source files until acceptance. Member introductions have a separate purpose and a fixed audience and expire within 28 days of the first byte. Cancellation closes access. A signed message can use up to 64 files. Relative file deadlines start at acceptance. Each read after acceptance needs the particular message and its current ciphertext authority. A global burn closes its uses without waiting for a device. An independent use can last indefinitely without a ceiling. A floor or hold can keep inaccessible bytes. So the broker's signed receipt for a deleted message says when its files are left out of that claim. An hourly sweep forgets ended associations and retires released instances before unlinking them. Keep the primary, journals, clocks and storage available. Investigate warnings about delayed sweeps or removal exceeding 24 hours. Check storage versions, caches and replicas too.
+
+Use a single consistent private volume for the active `blobs` tree on every node sharing a PostgreSQL primary. It must support locking, durable rename and synchronous visibility of writes and removals. Two running brokers never share an identity: the older one closes. A broker with another identity can enforce holds and remove drafts, but cannot read which message uses a file. It serves those files only after a succession has handed them over. Do not serve stale replicas or start an empty volume as a replacement. A node that cannot verify current authority must stop transfers and cleanup. Restrict access to `blobs/keys` to serving nodes. Do not snapshot this directory into routine backups. The server rotates the private sealing key every 21 days. Its validity ends 28 days from the start of the slot. Instructions can travel for seven days from sealing. Retirement follows seven days after expiry. A final move carries the active rotation. Keep the old machine fenced and retire the old copy.
+
+Restore the primary with its messages and encrypted file registers together. Restore the chunk volume and replay both journals before serving or removing files. Do not restore a second list of associations. The broker closes old view attempts, checks surviving chunks and withholds drafts, cards and uses it cannot establish. A file accepted since the backup can be lost even if its bytes survive. A fresh upload must use fresh encryption. Check the restore report for withheld and missing counts and deferred cleanup. Keep withheld bytes through the greatest retention floor since the backup measured from fencing, or from restore start if there was no earlier fence. The broker logs `cleanup of withheld files deferred` with the date when it starts and whenever the date changes, and `withheld files released` once they can go. Longer duties still apply. Broker backups may retain ciphertext and file associations for up to the declared backup period after removal. Keep the broker seed separate from database access. A readable server backup can expose those associations.
+
 ### Check a device after restoring a backup
 
 Run `rtk daemon status` and read `device_checkpoint`. Compare `local` with `broker` (the last startup comparison) and `member` (the highest signed count returned by another reader). A missing count means no evidence. Each reader saves a signed count for its peers and returns it through the server. The daemon checks cached replies at startup and keeps asking while connected. If nobody saw the newer count or the server withholds replies, two matching backups can still conceal a loss.
@@ -601,7 +613,7 @@ Afterwards:
 - Somebody enrolled after the backup goes on, and you can remove them as soon as their daemon was connected once.
 - Make a new backup and a new copy of the heads.
 
-**What members notice.** Their daemons connect again by themselves, and each message from before the backup arrives once. A device can learn how far the conversation went from the server’s signed list of deletions, even before it receives the last message. If the server now reports a shorter conversation, the device reports `broker-record-regressed`. When the device has seen a longer history, `rtk space recovery SPACE` shows the missing positions from the number after `broker` through `held`. Equal numbers mean only the server has reported a loss. Ask the operator whether the server was restored and whether the missing record can come back.
+**What members notice.** Restoring a backup loses later messages and the minimum and maximum times those messages set for their files. Their daemons connect again by themselves, and each message from before the backup arrives once. A device can learn how far the conversation went from the server’s signed list of deletions, even before it receives the last message. If the server now reports a shorter conversation, the device reports `broker-record-regressed`. When the device has seen a longer history, `rtk space recovery SPACE` shows the missing positions from the number after `broker` through `held`. Equal numbers mean only the server has reported a loss. Ask the operator whether the server was restored and whether the missing record can come back.
 
 A space loss holds outgoing messages in that space. A device loss holds them in every space. Either stops new E2 and E3 work through this broker until the loss is resolved. If the operator confirms a permanent loss, acknowledge each affected scope separately.
 
@@ -1073,6 +1085,10 @@ Plan around these. [The register](FOLLOWUPS.md#setting-up-a-server) has the rest
 - **A lost disk ends the server,** unless it was set up with [its journals in an object store](#come-back-after-the-disk-is-lost). Then you set up a new one and invite everybody again. Even with the store, messages since the last backup are lost. A space cannot move to another server either.
 - **People on the servers of two organizations cannot share a space.**
 - **Nobody tells you that somebody asks to join a space.** You have to look: `rtk join list`.
+
+### Join requests
+
+To extend the join window beyond its 14-day default, set `airlock-window` in the endpoints’ `[bounds]` and `airlock_window_ms` in the broker’s `[limits]` to the same duration. For example, use `"21d"` and `1814400000` for three weeks. A deciding endpoint refuses a requested lifetime beyond its own window. The broker bounds storage independently.
 
 ### Moderate directory cards
 

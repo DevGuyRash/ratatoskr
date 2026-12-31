@@ -204,6 +204,11 @@ pub struct SessionResume {
     pub cursors: Vec<Cursor>,
 }
 
+impl SessionResume {
+    /// Maximum number of distinct spaces in one resume request.
+    pub const MAX_CURSORS: usize = 1_024;
+}
+
 /// Close the session, with the typed reason when there is one.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionClose {

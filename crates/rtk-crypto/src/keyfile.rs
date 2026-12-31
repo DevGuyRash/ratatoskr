@@ -68,7 +68,7 @@ impl MachineId {
         MachineId(bytes)
     }
 
-    /// Detect the systemd/D-Bus machine ID on Linux, the hardware UUID on macOS or the Windows
+    /// Detect the systemd/D-Bus machine ID on Linux, the hardware UUID on macOS, the host UUID on FreeBSD or the Windows
     /// installation GUID.
     pub fn detect() -> Result<Self, KeyStoreError> {
         if cfg!(target_os = "linux") {
@@ -88,6 +88,13 @@ impl MachineId {
             && !id.trim().is_empty()
         {
             return Ok(MachineId(id.trim().as_bytes().to_vec()));
+        }
+        // `rc.d/hostid` keeps it from start to start.
+        #[cfg(target_os = "freebsd")]
+        if let Ok(text) = fs::read_to_string("/etc/hostid")
+            && !text.trim().is_empty()
+        {
+            return Ok(MachineId(text.trim().as_bytes().to_vec()));
         }
         // The C interface to it is unsafe; Apple ships this tool with every system.
         #[cfg(target_os = "macos")]
@@ -566,7 +573,7 @@ fn encode_entries(state: &State) -> Result<Zeroizing<Vec<u8>>, KeyStoreError> {
                 rtk_codec::write_bytes(&mut out, b"Signing");
                 let class = rtk_codec::to_vec(&key.class()).map_err(CryptoError::from)?;
                 out.extend_from_slice(&class);
-                out.extend_from_slice(key.seed().as_ref());
+                out.extend_from_slice(key.seed()?.as_ref());
             }
             Entry::Agreement(secret) => {
                 rtk_codec::write_bytes(&mut out, b"Agreement");

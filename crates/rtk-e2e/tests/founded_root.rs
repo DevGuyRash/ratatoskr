@@ -1049,3 +1049,45 @@ async fn offline_founder_keeps_serving_and_changes_authority() {
             .any(|notice| !notice.lapsed && notice.remedy.contains("rtkd org-root renew"))
     );
 }
+
+/// The offline operator publishes, and a running endpoint reads and applies
+/// the template using the public CLI (§6.15).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_operator_confirms_the_template_before_anyone_can_apply_it() {
+    let mut operator = Daemon::start_person().await;
+    attach_own(&operator).await;
+    let binary = operator.executable().to_owned();
+    let state = operator.state.path().to_owned();
+    drop(operator.process.take());
+    let out = state.join("templates.rce");
+    let args = [
+        "templates",
+        "--state-dir",
+        state.to_str().unwrap(),
+        "--out",
+        out.to_str().unwrap(),
+    ];
+    let name = "template.notes";
+    let mut policy = rtk_policy::SpaceTemplate::Solo.policy();
+    policy.webhooks_allowed = false;
+    let list = json!([{"publish": {"id": name, "base": "solo", "policy": policy}}]).to_string();
+    assert!(step(&binary, &args, Some(&list), false, None).is_err());
+    assert!(!out.exists());
+    let printed = step(&binary, &args, Some(&list), true, None).unwrap();
+    assert_eq!(printed[0]["templates"], 1);
+    operator.restart().await;
+    attach_own(&operator).await;
+    let get = json!({"template":name}).to_string();
+    let view = done(&operator, &["template", "get", "--args", &get]).await;
+    assert!(text(&view["description"]).contains(text(&printed[0]["organization"])));
+    let create = json!({"create": {
+        "name":"Private notes", "template":name,
+        "confidentiality":"sealed", "discoverability":"private", "required_capabilities":[]
+    }})
+    .to_string();
+    let made = done(&operator, &["template", "apply", "--args", &create]).await;
+    assert_eq!(made["template_policy"]["webhooks_allowed"], false);
+    let read = json!({"space":made["space"]}).to_string();
+    let held = done(&operator, &["space", "get", "--args", &read]).await;
+    assert_eq!(held["template_policy"]["webhooks_allowed"], false);
+}

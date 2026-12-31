@@ -11,9 +11,23 @@ publish.workspace = true
 [lib]
 crate-type = ["rlib", "staticlib", "cdylib"]
 
+# What an endpoint in the host's process can do, as in the shipped `rtkd`. What needs a process of
+# its own stays out. A small frontend builds with `--no-default-features`.
+[features]
+default = ["calls", "lan", "notify", "ohttp", "openpgp"]
+calls = ["rtkd-core/calls"]
+lan = ["rtkd-core/lan"]
+notify = ["rtkd-core/notify"]
+ohttp = ["rtkd-core/ohttp"]
+openpgp = ["rtkd-core/openpgp"]
+
 [dependencies]
 rtk-sdk.workspace = true
 rtkd-core.workspace = true
+rtk-cli = { workspace = true, default-features = false }
+rtk-ipc.workspace = true
+rtk-crypto.workspace = true
+zeroize.workspace = true
 rtk-api.workspace = true
 rtk-env.workspace = true
 rtk-types.workspace = true
@@ -28,7 +42,6 @@ tokio = { workspace = true, features = ["rt-multi-thread"] }
 [dev-dependencies]
 proptest.workspace = true
 tempfile.workspace = true
-rtk-crypto.workspace = true
 rtk-codec.workspace = true
 rtk-delivery.workspace = true
 rtk-retention.workspace = true
@@ -38,7 +51,6 @@ rtk-net.workspace = true
 rtk-kt.workspace = true
 rtk-store-pg.workspace = true
 rtk-testkit.workspace = true
-rtk-ipc.workspace = true
 deadpool-postgres.workspace = true
 tokio-postgres.workspace = true
 tokio-rustls.workspace = true
@@ -56,7 +68,6 @@ rusqlite.workspace = true
 ct-merkle.workspace = true
 rcgen.workspace = true
 sha2.workspace = true
-zeroize.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 tokio-util = { workspace = true, features = ["codec"] }
 

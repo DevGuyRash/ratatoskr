@@ -155,6 +155,9 @@ pub mod ops {
     pub const OVERLOADED: &str = "overloaded";
 }
 
+/// Maximum total attachments on one message, checked before upload (§7.9).
+pub const MAX_ATTACHMENTS: usize = 64;
+
 /// Metadata reported with the authenticated send (§9.3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SendAudit {
@@ -177,6 +180,9 @@ pub struct ParentProof {
 /// state generation rides along, signed with the frame batch (§4.6).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SendMessage {
+    /// Submission only. Never copied into delivery or deduplication.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_instruction: Option<crate::Signed<crate::files::FileInstruction>>,
     /// The sender's account of the sealed decision, effective on acceptance.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audit: Option<SendAudit>,

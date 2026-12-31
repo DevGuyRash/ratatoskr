@@ -169,8 +169,8 @@ mod transparent;
 pub use consent_review::{ConsentReview, ConsentUnderReview};
 pub use transparency::{KT_CHECKPOINT_PATH, KT_LOOKUP_PATH, kt_lookup_proof, kt_lookup_request};
 pub use transparency::{
-    KtSource, MonitorState, OperatorChange, OperatorObservation, TransparencyStatus, alert_id,
-    describe_alert,
+    KtSource, LogFork, MonitorState, OperatorChange, OperatorObservation, TransparencyStatus,
+    alert_id, describe_alert,
 };
 mod gateway_inventory;
 mod governance;
@@ -223,11 +223,14 @@ mod missed;
 mod monetary;
 mod native_broker;
 mod newcomer;
+pub mod pair_service;
 mod partner;
 pub mod provision;
 mod sequencer;
+mod succession;
 pub use native_broker::UnpublishedSpace;
 pub use partner::{MAX_PARTNERS, PartnerList, PartnerOrg};
+pub use succession::{FreshArchive, FreshDraft, files_ahead};
 mod state_control;
 #[cfg(feature = "test-support")]
 pub use newcomer::FalseState;

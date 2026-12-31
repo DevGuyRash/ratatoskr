@@ -453,8 +453,15 @@ impl Endpoint {
                 Some(reference),
                 made_at,
                 ctx.inner.keys().signing(),
+                ctx.rng,
             )
             .map_err(mapped)?;
+            rtk_env::log::note!(
+                Debug,
+                rtk_env::log::Step::Admission,
+                "bound a fresh guest key to the membership offer",
+                space = target
+            );
             let name = Some(ticket.space_name.clone());
             let view = redemption_view(ctx, &declaration, &redemption.statement, None, name)?;
             // The broker counts the exchange's day, and says when it ends once it took this up.
@@ -689,6 +696,27 @@ pub(crate) fn withdraw_earlier(
                 end_yes(ctx, held.declaration.link, request, true)?;
             }
             _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// A readmission cannot restore the unrecorded withdrawal of an earlier
+/// invitation (§13.8). Bar the same redemption even if the old exchange
+/// lapsed while we were away. Fresh invitations use a new link.
+pub(crate) fn missed_withdrawal(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
+    for (_, held) in ctx.tx.scan::<Waiting>(WAITING, &[])? {
+        if rtk_links::ticket::target_space(&held.declaration) == space
+            && held.invited_until.is_some()
+            && matches!(held.decision, Some(Decision::Admit | Decision::Lapsed))
+        {
+            rtk_env::log::note!(
+                Debug,
+                rtk_env::log::Step::Control,
+                "ending earlier link invitation after possible withdrawal",
+                space
+            );
+            refuse(ctx, held)?;
         }
     }
     Ok(())
@@ -957,12 +985,17 @@ impl BrokerClient {
         &self,
         consume: Signed<rtk_links::wire::ConsumeTicket>,
         reply: Option<Vec<u8>>,
+        check_only: bool,
     ) -> Result<()> {
         self.domain_request(
             // As for a poll, whichever level the link has.
             crate::links::capability(LinkLevel::L1)?,
             tickets::CONSUME.into(),
-            tickets::TicketConsume { consume, reply },
+            tickets::TicketConsume {
+                consume,
+                reply,
+                check_only,
+            },
         )
         .await?;
         Ok(())
@@ -1010,7 +1043,9 @@ impl BrokerClient {
                 let credential = TicketCredential::parse(credential).map_err(mapped)?;
                 // The creator judges this card once, and bars for good whom it does not prove.
                 let claim = rtk_codec::to_vec(&IdentityCard::own_proven(ctx)?)?;
-                let mut submission = TicketSubmission::new(&credential, held.redemption, claim);
+                let mut submission =
+                    TicketSubmission::new(&credential, held.redemption, claim, ctx.rng)
+                        .map_err(mapped)?;
                 if destination(ctx, &held.origin, held.declaration.creator)? != held.partner {
                     return Err(Outcome::TargetMismatch.into());
                 }

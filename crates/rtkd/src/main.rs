@@ -1,5 +1,6 @@
 //! The headless daemon's synchronous re-exec boundary and process entry points (§17.5).
 #![forbid(unsafe_code)]
+#![recursion_limit = "256"]
 
 use clap::{Parser, Subcommand};
 use rtk_env::log::{self, Program, Step};
@@ -44,6 +45,9 @@ enum DeviceStep {
         /// Optional file holding the signed handover from the daemon's org-sign-in step.
         #[arg(long, requires = "oidc")]
         handover: Option<PathBuf>,
+        /// Local agent selection file for a two-way SSH or OpenPGP identity attestation.
+        #[arg(long)]
+        attest: Option<PathBuf>,
     },
     /// Say whether the recovery code on your paper, which you type, is the one that a message names by
     /// its key. Only on a computer of your own where no agent runs. The code is kept nowhere, but what
@@ -62,7 +66,12 @@ enum DeviceStep {
     /// On the daemon's machine, as root: admit the first device of an installed service, whose
     /// answer comes on the input. Its operator cannot, because their agents hold the same
     /// credential.
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        windows
+    ))]
     Admit {
         /// The installed service: `endpoint` or `bridge-<platform>`.
         #[arg(long)]
@@ -73,7 +82,12 @@ enum DeviceStep {
     },
     /// On the daemon's machine, as root: remove a device of an installed service's principal,
     /// also the one its person decides on. Everybody else has to be confirmed on that device.
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        windows
+    ))]
     Revoke {
         /// The installed service: `endpoint` or `bridge-<platform>`.
         #[arg(long)]
@@ -84,7 +98,12 @@ enum DeviceStep {
     },
     /// On the daemon's machine, as root: expel a member of the organization an installed service
     /// runs, for good. Everybody else has to confirm `rtk enroll --expel`.
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        windows
+    ))]
     Expel {
         /// The installed service: `endpoint` or `bridge-<platform>`.
         #[arg(long)]
@@ -94,7 +113,12 @@ enum DeviceStep {
     },
     /// On the daemon's machine, as root: object to a recovery of an installed service's principal,
     /// within its 72 hours. The person's own device does that with `rtkd recovery object`.
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        windows
+    ))]
     Object {
         /// The installed service: `endpoint` or `bridge-<platform>`.
         #[arg(long)]
@@ -129,6 +153,12 @@ enum DeviceStep {
     Sign {
         #[arg(long)]
         state_dir: PathBuf,
+        /// Add a controller signature from the agent named in this local file.
+        #[arg(long)]
+        signer: Option<PathBuf>,
+        /// Return both key-bind signatures for this role binding using the selected agent.
+        #[arg(long)]
+        attest: Option<PathBuf>,
     },
 }
 /// The code is shown and typed here, and nowhere else.
@@ -178,6 +208,9 @@ enum RecoveryStep {
     Change {
         #[command(flatten)]
         sealed: SealedCode,
+        /// Rotate to a fresh PKCS#11 recovery signer instead of a printed code.
+        #[arg(long)]
+        next_signer: Option<PathBuf>,
     },
     /// Agree with the code to the removal of a device: the text of `rtk enroll --remove-with-code`
     /// comes on the input, with the code typed after it. Shows the code that replaces it.
@@ -194,7 +227,12 @@ enum RecoveryStep {
     },
     /// As administrator, give one backup and its private key directly to the empty
     /// installed custodian. It restarts to adopt them. Keep the key away from agents.
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        windows
+    ))]
     RestoreCustody {
         #[arg(long)]
         service: String,
@@ -227,6 +265,9 @@ enum RecoveryStep {
 #[cfg(any(unix, windows))]
 #[derive(clap::Args)]
 struct SealedCode {
+    /// Local selection for the Ed25519 recovery key in force on a PKCS#11 provider.
+    #[arg(long, conflicts_with = "sealed")]
+    signer: Option<PathBuf>,
     /// A file that `rtkd recovery seal` wrote. Your security key opens it.
     #[arg(long, value_name = "FILE")]
     sealed: Option<PathBuf>,
@@ -385,6 +426,18 @@ enum OrgRootStep {
         #[arg(long)]
         out: PathBuf,
         ids: Vec<String>,
+    },
+    /// Sign a JSON list of space templates or publisher grants read from standard input.
+    Templates {
+        /// The present root's directory. Supply the org trust on the first line.
+        #[arg(long, required_unless_present = "state_dir")]
+        key_dir: Option<PathBuf>,
+        /// The stopped daemon that founded the org.
+        #[arg(long, conflicts_with = "key_dir")]
+        state_dir: Option<PathBuf>,
+        /// Install the resulting file as templates.rce in the endpoint state directory.
+        #[arg(long)]
+        out: PathBuf,
     },
     /// Sign the whole list of partner organizations, whose people yours may share spaces with, from
     /// the connection files their operators handed out. Without a file the list is empty and
@@ -640,17 +693,32 @@ enum Command {
     Token {
         #[arg(long)]
         #[cfg_attr(
-            any(target_os = "linux", target_os = "macos", windows),
+            any(
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "freebsd",
+                windows
+            ),
             arg(required_unless_present = "service")
         )]
         #[cfg_attr(
-            not(any(target_os = "linux", target_os = "macos", windows)),
+            not(any(
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "freebsd",
+                windows
+            )),
             arg(required = true)
         )]
         state_dir: Option<PathBuf>,
         /// Administer this installed service (`endpoint`, `bridge-<platform>`) with the
         /// operator's own credential instead of a seed on stdin (§17.5 system install).
-        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "freebsd",
+            windows
+        ))]
         #[arg(long, conflicts_with_all = ["state_dir", "token_stdin"])]
         service: Option<String>,
         /// Revoke this agent instead of minting a new identity.
@@ -666,17 +734,32 @@ enum Command {
     Run {
         #[arg(long)]
         #[cfg_attr(
-            any(target_os = "linux", target_os = "macos", windows),
+            any(
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "freebsd",
+                windows
+            ),
             arg(required_unless_present = "service")
         )]
         #[cfg_attr(
-            not(any(target_os = "linux", target_os = "macos", windows)),
+            not(any(
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "freebsd",
+                windows
+            )),
             arg(required = true)
         )]
         state_dir: Option<PathBuf>,
         /// Run as the installed endpoint service: its identity, state, credentials and
         /// custodian come from the system install (§17.5).
-        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "freebsd",
+            windows
+        ))]
         #[arg(long, conflicts_with_all = ["state_dir", "config", "token_stdin", "token_file"])]
         service: bool,
         #[arg(long)]
@@ -717,14 +800,29 @@ enum Command {
     #[command(hide = true)]
     AgentKeeper,
     /// Start the agents that messages wake, in this session, for the installed endpoint service
-    /// (§17.5 system install). `rtkd-starter.service` of your user services runs it. What it
-    /// starts is in `~/.config/ratatoskr/agents.toml`.
-    #[cfg(target_os = "linux")]
+    /// (§17.5 system install). On Linux `rtkd-starter.service` of your user services runs it. What
+    /// it starts is in your own `agents.toml`: see the operator guide for its place.
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        windows
+    ))]
     AgentStarter,
+    /// Start the machines without a network that tools and agents are confined in, as the installed
+    /// service that does only this (§17.5).
+    #[cfg(any(target_os = "macos", target_os = "freebsd", windows))]
+    #[command(hide = true)]
+    SandboxLauncher,
     /// Managed custodian role; bootstrap is received on the supervisor's private pipe.
     Custodian {
         /// Run as the installed custodian of this service, under its own user (§17.5).
-        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "freebsd",
+            windows
+        ))]
         #[arg(long)]
         service: Option<String>,
     },
@@ -770,6 +868,7 @@ enum Command {
     },
     ExtHost,
     /// Compact burned headers after every current member has signed the same checkpoint.
+    /// The server and any journal partners retain deleted headers without message text.
     #[cfg(any(unix, windows))]
     CompactTombstones {
         #[arg(long)]
@@ -902,7 +1001,12 @@ enum Command {
     /// Install, upgrade or remove the Linux system install as root, or stage its files for
     /// review (§17.5). Options left out of an upgrade keep what is installed.
     Install(Box<InstallArgs>),
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        windows
+    ))]
     #[command(hide = true)]
     GatewayService,
 }
@@ -947,6 +1051,10 @@ struct InstallArgs {
     /// The rtk-cell-init that record names, for veiled uses.
     #[arg(long)]
     cell_init: Option<PathBuf>,
+    /// On macOS and Windows: the saved image `localhost/ratatoskr-agent:latest`, in which tools that
+    /// use a secret and confined delegates run. Without it neither is confined there.
+    #[arg(long)]
+    agent_image: Option<PathBuf>,
     /// The release trust to pin: signers and threshold, log and witnesses. Required for a first
     /// installation. Afterwards only a release whose signers changed the trust brings another, and
     /// one named here has to be that.
@@ -1002,26 +1110,29 @@ fn main() {
     std::process::exit(code);
 }
 /// The Windows service that `command` is run as, and the installed service it is or whose
-/// custodian it is.
+/// custodian it is, if it is one of them.
 #[cfg(windows)]
-fn windows_service(command: &Command) -> Result<Option<(String, Service)>> {
+fn windows_service(command: &Command) -> Result<Option<(String, Option<Service>)>> {
     Ok(match command {
-        Command::GatewayService => Some((Service::Gateway.user(), Service::Gateway)),
-        Command::Run { service: true, .. } => Some((Service::Endpoint.user(), Service::Endpoint)),
+        Command::GatewayService => Some((Service::Gateway.user(), Some(Service::Gateway))),
+        Command::Run { service: true, .. } => {
+            Some((Service::Endpoint.user(), Some(Service::Endpoint)))
+        }
         Command::Bridge {
             service: true,
             platform,
             ..
         } => {
             let service = Service::parse(&format!("bridge-{platform}"))?;
-            Some((service.user(), service))
+            Some((service.user(), Some(service)))
         }
         Command::Custodian {
             service: Some(service),
         } => {
             let service = Service::parse(service)?;
-            Some((service.custodian_user(), service))
+            Some((service.custodian_user(), Some(service)))
         }
+        Command::SandboxLauncher => Some((rtkd_core::service::LAUNCHER.into(), None)),
         _ => None,
     })
 }
@@ -1084,13 +1195,18 @@ fn execute(cli: Cli) -> Result<()> {
         ));
     }
     #[cfg(any(unix, windows))]
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        windows
+    ))]
     if let Command::Custodian {
         service: Some(service),
     } = &cli.command
     {
         let service = rtkd_core::service::Service::parse(service)?;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         rtkd_core::process::prepare_service()?;
         rtk_crypto::log::init(Program::Custodian, Some(service.custodian_state()));
         return runtime()?.block_on(async {
@@ -1128,11 +1244,26 @@ fn execute(cli: Cli) -> Result<()> {
         ));
     }
     let (program, state) = match &cli.command {
-        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "freebsd",
+            windows
+        ))]
         Command::Run { service: true, .. } => (Program::Daemon, Some(Service::Endpoint.state())),
-        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "freebsd",
+            windows
+        ))]
         Command::GatewayService => (Program::Gateway, Some(Service::Gateway.state())),
-        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "freebsd",
+            windows
+        ))]
         Command::Bridge {
             service: true,
             platform,
@@ -1147,8 +1278,15 @@ fn execute(cli: Cli) -> Result<()> {
         Command::Witness { .. } => (Program::Witness, None),
         #[cfg(any(unix, windows))]
         Command::AgentKeeper => (Program::Keeper, None),
-        #[cfg(target_os = "linux")]
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "freebsd",
+            windows
+        ))]
         Command::AgentStarter => (Program::Starter, None),
+        #[cfg(any(target_os = "macos", target_os = "freebsd", windows))]
+        Command::SandboxLauncher => (Program::Keeper, None),
         #[cfg(feature = "remote-custodian")]
         Command::RemoteCustodian { .. } => (Program::Custodian, None),
         _ => (Program::Daemon, None),
@@ -1159,8 +1297,15 @@ fn execute(cli: Cli) -> Result<()> {
         Command::Server { step } => runtime()?.block_on(server::run(step)),
         #[cfg(any(unix, windows))]
         Command::AgentKeeper => rtkd_core::agent::keeper::run(),
-        #[cfg(target_os = "linux")]
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "freebsd",
+            windows
+        ))]
         Command::AgentStarter => runtime()?.block_on(rtkd_core::agent::starter::run()),
+        #[cfg(any(target_os = "macos", target_os = "freebsd", windows))]
+        Command::SandboxLauncher => launcher(),
         #[cfg(any(unix, windows))]
         Command::Device { step } => runtime()?.block_on(async {
             use rtkd_core::second_device;
@@ -1174,29 +1319,52 @@ fn execute(cli: Cli) -> Result<()> {
                     state_dir,
                     invitation,
                     handover,
+                    attest,
                     ..
                 } => {
-                    if let Some(invitation) = invitation {
-                        rtkd_core::first_device::enroll_from_file(&state_dir, &invitation).await
-                    } else {
-                        rtkd_core::first_device::org_sign_in(&state_dir, handover.as_deref()).await
-                    }
+                    rtkd_core::first_device::enroll(
+                        &state_dir,
+                        invitation.as_deref(),
+                        handover.as_deref(),
+                        attest.as_deref(),
+                    )
+                    .await
                 }
                 DeviceStep::CheckCode { key } => rtkd_core::recovery::check_code(&key).await,
                 DeviceStep::Join { state_dir } => second_device::join(&state_dir).await,
-                #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+                #[cfg(any(
+                    target_os = "linux",
+                    target_os = "macos",
+                    target_os = "freebsd",
+                    windows
+                ))]
                 DeviceStep::Admit { service, code } => {
                     second_device::admit_as_root(Service::parse(&service)?, code).await
                 }
-                #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+                #[cfg(any(
+                    target_os = "linux",
+                    target_os = "macos",
+                    target_os = "freebsd",
+                    windows
+                ))]
                 DeviceStep::Revoke { service, device } => {
                     second_device::revoke_as_root(Service::parse(&service)?, device).await
                 }
-                #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+                #[cfg(any(
+                    target_os = "linux",
+                    target_os = "macos",
+                    target_os = "freebsd",
+                    windows
+                ))]
                 DeviceStep::Expel { service, member } => {
                     second_device::expel_as_root(Service::parse(&service)?, member).await
                 }
-                #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+                #[cfg(any(
+                    target_os = "linux",
+                    target_os = "macos",
+                    target_os = "freebsd",
+                    windows
+                ))]
                 DeviceStep::Object { service, proposal } => {
                     second_device::object_as_root(Service::parse(&service)?, proposal).await
                 }
@@ -1211,13 +1379,19 @@ fn execute(cli: Cli) -> Result<()> {
                 DeviceStep::Reveal { state_dir, .. } => {
                     rtkd_core::secret_confirmation::confirm_device(&state_dir, true).await
                 }
-                DeviceStep::Sign { state_dir } => second_device::sign_statement(&state_dir).await,
+                DeviceStep::Sign {
+                    state_dir,
+                    signer,
+                    attest,
+                } => {
+                    second_device::sign_with(&state_dir, signer.as_deref(), attest.as_deref()).await
+                }
             }
         }),
         #[cfg(feature = "remote-custodian")]
         Command::RemoteCustodian { step } => {
             // Its keys and secrets are in no core dump, and no other process of its user reads them.
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             rtkd_core::process::prepare_service()?;
             runtime()?.block_on(remote_custodian(step))
         }
@@ -1226,10 +1400,20 @@ fn execute(cli: Cli) -> Result<()> {
             match step {
                 RecoveryStep::Save { state_dir } => rtkd_core::recovery::save(&state_dir).await,
                 RecoveryStep::Use { state_dir, sealed } => {
+                    let provider = sealed.signer.clone();
                     let sealed = sealed.kept();
                     match state_dir {
-                        None => rtkd_core::recovery::spend(sealed.as_ref()).await,
-                        Some(state) => rtkd_core::recovery::replace(&state, sealed.as_ref()).await,
+                        None => {
+                            rtkd_core::recovery::spend(sealed.as_ref(), provider.as_deref()).await
+                        }
+                        Some(state) => {
+                            rtkd_core::recovery::replace(
+                                &state,
+                                sealed.as_ref(),
+                                provider.as_deref(),
+                            )
+                            .await
+                        }
                     }
                 }
                 RecoveryStep::Seal {
@@ -1246,16 +1430,31 @@ fn execute(cli: Cli) -> Result<()> {
                 RecoveryStep::Object { state_dir, remove } => {
                     rtkd_core::appeal::object_here(&state_dir, remove).await
                 }
-                RecoveryStep::Change { sealed } => {
-                    rtkd_core::recovery::change(sealed.kept().as_ref()).await
+                RecoveryStep::Change {
+                    sealed,
+                    next_signer,
+                } => {
+                    let provider = sealed.signer.clone();
+                    rtkd_core::recovery::change(
+                        sealed.kept().as_ref(),
+                        provider.as_deref(),
+                        next_signer.as_deref(),
+                    )
+                    .await
                 }
                 RecoveryStep::Settle { sealed } => {
-                    rtkd_core::recovery::settle(sealed.kept().as_ref()).await
+                    let provider = sealed.signer.clone();
+                    rtkd_core::recovery::settle(sealed.kept().as_ref(), provider.as_deref()).await
                 }
                 RecoveryStep::BackupKey { principal } => {
                     rtkd_core::recovery::backup_key(principal).await
                 }
-                #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+                #[cfg(any(
+                    target_os = "linux",
+                    target_os = "macos",
+                    target_os = "freebsd",
+                    windows
+                ))]
                 RecoveryStep::RestoreCustody {
                     service,
                     backup,
@@ -1376,6 +1575,15 @@ fn execute(cli: Cli) -> Result<()> {
                     (None, Some(state)) => {
                         rtkd_core::founded_root::destinations(&state, generation, &ids, &out).await
                     }
+                    (None, None) => Err(which("--key-dir or --state-dir")),
+                },
+                OrgRootStep::Templates {
+                    key_dir,
+                    state_dir,
+                    out,
+                } => match (key_dir, state_dir) {
+                    (Some(keys), _) => org_root::templates(&keys, &out).await,
+                    (None, Some(state)) => rtkd_core::founded_root::templates(&state, &out).await,
                     (None, None) => Err(which("--key-dir or --state-dir")),
                 },
                 OrgRootStep::Partners {
@@ -1653,28 +1861,53 @@ fn execute(cli: Cli) -> Result<()> {
         #[cfg(any(unix, windows))]
         Command::Token {
             state_dir,
-            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "freebsd",
+                windows
+            ))]
             service,
             revoke,
             principal,
             token_stdin,
         } => {
-            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "freebsd",
+                windows
+            ))]
             let installed = service
                 .map(|name| {
                     rtkd_core::service::Access::load(rtkd_core::service::Service::parse(&name)?)
                 })
                 .transpose()?;
-            #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+            #[cfg(not(any(
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "freebsd",
+                windows
+            )))]
             let installed: Option<std::convert::Infallible> = None;
             let (socket, uid, header) = match installed {
-                #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+                #[cfg(any(
+                    target_os = "linux",
+                    target_os = "macos",
+                    target_os = "freebsd",
+                    windows
+                ))]
                 Some(access) => (
                     access.socket,
                     access.server_uid,
                     rtk_ipc::BearerToken::from_authorization(access.authorization)?,
                 ),
-                #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+                #[cfg(not(any(
+                    target_os = "linux",
+                    target_os = "macos",
+                    target_os = "freebsd",
+                    windows
+                )))]
                 Some(never) => match never {},
                 None => {
                     let state_dir = state_dir
@@ -1720,7 +1953,12 @@ fn execute(cli: Cli) -> Result<()> {
                 }
             })
         }
-        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "freebsd",
+            windows
+        ))]
         Command::Run { service: true, .. } => run_service(Service::Endpoint, None),
         Command::Run {
             state_dir,
@@ -1871,7 +2109,12 @@ fn execute(cli: Cli) -> Result<()> {
             }
         }
         Command::Install(args) => install(*args),
-        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "freebsd",
+            windows
+        ))]
         Command::GatewayService => {
             runtime()?.block_on(rtkd_core::custody::gateway_service(async {
                 let _ = shutdown_signal().await;
@@ -1902,7 +2145,12 @@ fn execute(cli: Cli) -> Result<()> {
             #[cfg(all(any(unix, windows), feature = "notify"))]
             {
                 if service {
-                    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+                    #[cfg(any(
+                        target_os = "linux",
+                        target_os = "macos",
+                        target_os = "freebsd",
+                        windows
+                    ))]
                     {
                         let service = Service::Bridge(platform);
                         let role = rtkd_core::bridge_role::Role {
@@ -1914,7 +2162,12 @@ fn execute(cli: Cli) -> Result<()> {
                         role.platform()?;
                         return run_service(service, Some(role));
                     }
-                    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+                    #[cfg(not(any(
+                        target_os = "linux",
+                        target_os = "macos",
+                        target_os = "freebsd",
+                        windows
+                    )))]
                     return Err(Error::refused(
                         Outcome::CapabilityAbsent,
                         "system service installation on this platform",
@@ -2023,7 +2276,12 @@ type BridgeRole = std::convert::Infallible;
 
 /// Run `service` as its installed unit does: with its own user's state, the seeds it was handed,
 /// what the administrator configured for it, and the custodian installed for it.
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    windows
+))]
 fn run_service(service: Service, bridge: Option<BridgeRole>) -> Result<()> {
     let state = service.state();
     rtkd_core::service::adopt(service, "broker", &state.join("remote-broker.rce"))?;
@@ -2036,7 +2294,7 @@ fn run_service(service: Service, bridge: Option<BridgeRole>) -> Result<()> {
     )?;
     let config = daemon_config(&state)?;
     let seed = rtkd_core::service::credential("api")?;
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "freebsd"))]
     rtkd_core::service::await_custodian(service)?;
     let custodian = Arc::new(rtkd_core::custody::ServicePeer::open(service)?);
     runtime()?.block_on(run(
@@ -2051,13 +2309,28 @@ fn run_service(service: Service, bridge: Option<BridgeRole>) -> Result<()> {
         shutdown_signal(),
     ))
 }
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    windows
+))]
 type InstalledCustodian = (Service, Arc<rtkd_core::custody::ServicePeer>);
-#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    windows
+)))]
 type InstalledCustodian = std::convert::Infallible;
 
 /// The names an option repeats as `NAME=FILE`.
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    windows
+))]
 fn named<T: Ord>(
     values: Vec<String>,
     parse: impl Fn(&str) -> Result<T>,
@@ -2085,21 +2358,36 @@ fn install(args: InstallArgs) -> Result<()> {
             "install requires --system",
         ));
     }
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        windows
+    ))]
     let bridges = named(args.bridges, |name| {
         match ProcessRole::parse(&["bridge".into(), name.into()])? {
             ProcessRole::Bridge(platform) => Ok(platform),
             _ => Err(Error::refused(Outcome::Malformed, "bridge platform")),
         }
     })?;
-    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        windows
+    )))]
     if args.gateway_executable.is_some() {
         return Err(Error::refused(
             Outcome::CapabilityAbsent,
             "installed gateway custody is unavailable on this platform",
         ));
     }
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        windows
+    ))]
     let gateway = args
         .gateway_executable
         .zip(args.gateway_release)
@@ -2109,11 +2397,26 @@ fn install(args: InstallArgs) -> Result<()> {
             trust: args.gateway_release_trust,
         });
     if let Some(stage) = args.stage {
-        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "freebsd",
+            windows
+        ))]
         let bridges = bridges.into_keys().map(Service::Bridge);
-        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "freebsd",
+            windows
+        )))]
         let bridges = std::iter::empty();
-        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "freebsd",
+            windows
+        ))]
         let bridges = bridges.chain(gateway.map(|_| Service::Gateway));
         return rtkd_core::service::SystemInstall::native(
             &rtkd_core::service::SystemInstallRequest {
@@ -2122,12 +2425,22 @@ fn install(args: InstallArgs) -> Result<()> {
                     .unwrap_or_else(|| format!("{}/rtkd", rtkd_core::service::PREFIX).into()),
                 services: std::iter::once(Service::Endpoint).chain(bridges).collect(),
                 cells: false,
+                launcher: false,
+                operator: args
+                    .operator
+                    .clone()
+                    .unwrap_or_else(|| "operator-account".into()),
             },
         )?
         .write(&stage)
         .map(|_| ());
     }
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        windows
+    ))]
     {
         if args.uninstall {
             return rtkd_core::service::uninstall(&args.root);
@@ -2139,8 +2452,14 @@ fn install(args: InstallArgs) -> Result<()> {
             release: args.release,
             conformance: args.conformance,
             cell_init: args.cell_init,
+            agent_image: args.agent_image,
             release_trust: args.release_trust,
-            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "freebsd",
+                windows
+            ))]
             gateway,
             bridges,
             networks: named(args.networks, Service::parse)?,
@@ -2151,7 +2470,12 @@ fn install(args: InstallArgs) -> Result<()> {
         }
         .apply()
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        windows
+    )))]
     Err(Error::refused(
         Outcome::CapabilityAbsent,
         "system service installation on this platform",
@@ -2265,6 +2589,16 @@ async fn shutdown_or_parent(parent_stdin: bool) -> std::io::Result<()> {
     }
 }
 
+/// The installed sandbox launcher, until its service manager stops it.
+#[cfg(any(target_os = "macos", target_os = "freebsd", windows))]
+fn launcher() -> Result<()> {
+    runtime()?.block_on(rtkd_core::sandbox::launcher::run(
+        async {
+            let _ = shutdown_signal().await;
+        },
+        rtkd_core::service::notify_ready,
+    ))
+}
 async fn shutdown_signal() -> std::io::Result<()> {
     #[cfg(unix)]
     {
@@ -2527,7 +2861,12 @@ async fn run(
     let stopping = tokio::sync::Notify::new();
     let serve = async {
         let (custodian_peer, mut peers) = match &remote {
-            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "freebsd",
+                windows
+            ))]
             None if installed.is_some() => {
                 let Some((_, peer)) = &installed else {
                     unreachable!("an installed custodian")
@@ -2608,11 +2947,17 @@ async fn run(
         #[cfg(any(
             target_os = "linux",
             target_os = "macos",
+            target_os = "freebsd",
             windows,
             feature = "remote-custodian"
         ))]
         let endpoint = match &custodian_peer {
-            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "freebsd",
+                windows
+            ))]
             rtkd_core::custody::CustodianPeer::Service(peer) => {
                 endpoint.with_custodian(rtkd_core::custody::Separated::Service(peer.clone()))
             }
@@ -2666,7 +3011,12 @@ async fn run(
         agents.apply_consent(config.consent()).await?;
         // Every store opened under this version. What follows attaches to a broker and acts for its
         // principals: from here on an upgrade is not taken back.
-        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "freebsd",
+            windows
+        ))]
         if let Some((service, custodian)) = &installed {
             custodian.installation().mark_serving(*service)?;
         }
@@ -2722,7 +3072,7 @@ async fn run(
             lifecycle,
         });
         context.agents.attach().await;
-        context.resume_joins().await;
+        context.resume_endpoints().await;
         context.resume_calls().await;
         // A bridge process serves its platform's attachments through its custodian, and nothing
         // else: a bridge is no recipient of notices, attaches no bridges and has no note-to-self
@@ -2838,7 +3188,12 @@ async fn run(
         let socket = config.api_socket(&state_dir);
         let caller = rtk_ipc::current_user_id();
         // An installed service serves its operator's account, not its own (§4.9).
-        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "freebsd",
+            windows
+        ))]
         let (socket, caller) = match &installed {
             Some((service, custodian)) => (
                 service.api_socket(),
@@ -2851,16 +3206,31 @@ async fn run(
         let _shared = share_token
             .then(|| rtkd_core::api::SharedToken::publish(&state_dir, &bootstrap))
             .transpose()?;
-        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "freebsd",
+            windows
+        ))]
         let api = if installed.is_some() {
             LocalApi::bind_installed(&socket, caller, tokens, executor, config.loopback()).await?
         } else {
             LocalApi::bind(&socket, caller, tokens, executor, config.loopback()).await?
         };
-        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "freebsd",
+            windows
+        )))]
         let api = LocalApi::bind(&socket, caller, tokens, executor, config.loopback()).await?;
         // An installed service starts nothing itself: its operator's session does (§17.5).
-        #[cfg(target_os = "linux")]
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "freebsd",
+            windows
+        ))]
         let host = match &installed {
             Some((service @ Service::Endpoint, custodian)) => {
                 let operator = custodian.installation().operator_uid();
@@ -2871,13 +3241,12 @@ async fn run(
             }
             _ => rtkd_core::agent::Host::Here,
         };
-        // No starter runs on macOS and Windows, and the service's own account must start no agent.
-        #[cfg(any(target_os = "macos", windows))]
-        let host = match &installed {
-            Some(_) => rtkd_core::agent::Host::Nowhere,
-            None => rtkd_core::agent::Host::Here,
-        };
-        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "freebsd",
+            windows
+        )))]
         let host = rtkd_core::agent::Host::Here;
         // Agents are woken only by a daemon that stays: one that a single command owns would end
         // the agent with itself (PRD §11.7). Wakes it receives stay due for the next. A shared
@@ -2890,7 +3259,12 @@ async fn run(
             Some(rtkd_core::agent::AgentWorker::start(context.clone(), host).await?)
         };
         // An installed service has no session behind it to attach its broker.
-        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "freebsd",
+            windows
+        ))]
         let attaching = if installed.is_some() {
             rtkd_core::service::notify_ready()?;
             let runtime = context.endpoint()?;
@@ -3004,7 +3378,12 @@ async fn run(
         context.delegates.shutdown().await;
         context.close_joins().await;
         context.lifecycle.shutdown.cancel();
-        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "freebsd",
+            windows
+        ))]
         if let Some(attaching) = attaching {
             let _ = attaching.await;
         }

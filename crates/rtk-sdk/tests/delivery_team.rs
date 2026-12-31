@@ -837,6 +837,51 @@ async fn an_interrupt_write_failure_preserves_the_delivery_for_retry() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unread_acceptance_is_recovered_from_a_member() {
+    let mut team = Team::new(7925).await;
+    let request = team.submit().await;
+    team.complete(request).await;
+    team.c.close().await;
+    let evidence = vec![AcceptanceEvidence::ArtifactHash([17; 32])];
+    let id = team
+        .alice
+        .endpoint
+        .accept_request(team.space, request, evidence.clone())
+        .await
+        .unwrap();
+    let seq = team.a.wait_accepted(id, WAIT).await.unwrap();
+    let carol = &team.carol.endpoint;
+    let cursor = carol.space_info(team.space).await.unwrap().cursor;
+    for mut item in team.broker.log(team.space).await {
+        if item.annotation.statement.seq > cursor {
+            if item.annotation.statement.seq == seq {
+                item.mls.clear();
+            }
+            carol.process_delivery(item).await.unwrap();
+        }
+    }
+    assert!(
+        carol
+            .acceptance_evidence(team.space, request)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    team.c = BrokerClient::start(carol.clone(), team.broker.connector());
+    team.c.connected(WAIT).await.unwrap();
+    carol.request_state_confirmations().await.unwrap();
+    eventually(carol, || async {
+        carol
+            .acceptance_evidence(team.space, request)
+            .await
+            .unwrap()
+            .is_some_and(|proof| proof.statement.statement.evidence == evidence)
+    })
+    .await;
+    team.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn acceptance_controls_share_evidence_and_dispute_state() {
     let team = Team::new(7920).await;
     for control in 0..3 {
@@ -1012,6 +1057,79 @@ async fn burned_locator_keeps_the_signed_acceptance_and_attests_the_loss() {
     team.close().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_file_end_attests_loss_without_revoking_acceptance() {
+    let team = Team::new(7961).await;
+    let alice = &team.alice.endpoint;
+    for relative in [false, true] {
+        let request = team.submit().await;
+        team.complete(request).await;
+        let mut compose = rtk_sdk::Compose::new(
+            team.space,
+            team.main_thread().await,
+            rtk_proto::Payload::Text(rtk_proto::TextPayload {
+                text: "retained citation".into(),
+                supersedes: None,
+            }),
+        );
+        let file = alice
+            .prepare_attachment(
+                team.space,
+                std::io::Cursor::new(b"proof".to_vec()),
+                "proof".into(),
+                "text/plain".into(),
+                5,
+                &team.a,
+            )
+            .await
+            .unwrap();
+        let life = DurationMs::from_secs(8);
+        compose.attachments.push(if relative {
+            file.expire_after(life).unwrap()
+        } else {
+            file.expire_at(team.pki.now().saturating_add(life)).unwrap()
+        });
+        let id = alice.send(compose).await.unwrap();
+        team.through(team.a.wait_accepted(id, WAIT).await.unwrap())
+            .await;
+        let source = alice.sent_ref(id).await.unwrap();
+        team.clock.advance(DurationMs::from_secs(4));
+        let id = alice
+            .accept_result(
+                team.space,
+                request,
+                vec![AcceptanceEvidence::Message(source)],
+            )
+            .await
+            .unwrap();
+        team.through(team.a.wait_accepted(id, WAIT).await.unwrap())
+            .await;
+        let before = alice
+            .acceptance_evidence(team.space, request)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(before.evidence[0].available);
+        team.clock.advance(DurationMs::from_secs(4));
+        let after = alice
+            .acceptance_evidence(team.space, request)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(before.statement, after.statement);
+        assert!(!after.evidence[0].available);
+        assert!(
+            after.evidence[0]
+                .attestation
+                .as_ref()
+                .unwrap()
+                .contains("content no longer available")
+        );
+        assert!(alice.body(source).await.unwrap().attachments[0].erased);
+    }
+    team.close().await;
+}
+
 async fn completed_with_contract(seed: u64) -> (Team, RequestId) {
     let team = Team::new(seed).await;
     let thread = team
@@ -1121,8 +1239,22 @@ async fn both_acceptance_controls_enforce_the_reproducible_evidence_contract() {
             supersedes: None,
         }),
     );
-    short.retention =
-        rtk_types::RetentionClass::new(DurationMs::ZERO, Some(DurationMs::from_hours(1)));
+    short.attachments.push(
+        team.alice
+            .endpoint
+            .prepare_attachment(
+                team.space,
+                std::io::Cursor::new(b"evidence".to_vec()),
+                "item".into(),
+                "text/plain".into(),
+                100,
+                &team.a,
+            )
+            .await
+            .unwrap()
+            .expire_after(DurationMs::from_hours(1))
+            .unwrap(),
+    );
     let id = team.alice.endpoint.send(short).await.unwrap();
     team.through(team.a.wait_accepted(id, WAIT).await.unwrap())
         .await;

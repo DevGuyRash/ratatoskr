@@ -317,6 +317,7 @@ The pinned provider forces duplicate crate versions that cannot converge within 
 
 - **Version · license:** 0.1.3 · `MIT OR Apache-2.0`; new crates beneath it: `ciborium` 0.2.2, `ciborium-io` 0.2.2 and `ciborium-ll` 0.2.2 (`Apache-2.0`), `half` 2.7.1 (`MIT OR Apache-2.0`) and `crunchy` 0.2.4 (`MIT`).
 - **Why:** the adopted WebAuthn verifier (§4.11, §22.6 "Passkeys") that authenticates a human to the identity authority for first-device enrollment (§4.2): `rtk-crypto` feature `webauthn` wraps it as `WebAuthnRelyingParty`, which checks a passkey assertion's client data (type, challenge, exact origin), relying-party ID hash, user-presence and user-verification flags, COSE key and ES256 signature; `rtkd-core` installs it for the relying party in the daemon configuration's `[webauthn]` table. The wrapper keeps the profile's allowed list to ES256 keys in their canonical COSE encoding, always requires user verification, refuses authenticator data that is not a complete assertion envelope (its extension map is read with `ciborium`, below; `passkey-auth` reads the extension data only when bytes follow the fixed part) and passes no ceremony state or clock in (the challenge is the enrollment statement's digest).
+- **Approval pending** under §22.6. Before accepting this substitution, require independent review of the integration and interoperability evidence from real authenticators, including user verification, origin and relying-party checks, replay and malformed assertion refusals. The vectors in `rtk-crypto/tests/webauthn.rs` are part of that evidence. They cannot establish hardware interoperability or provide an independent review.
 - **Substitution:** §22.6 names `webauthn-rs` for passkeys. This build adopts `passkey-auth` in its place for the reasons below; the substitution is a flagged decision for the owner, recorded with the adopted components in docs/ARCHITECTURE.md and docs/notes/misc-protocols.md.
 - **Alternatives considered:** `webauthn-rs` 0.5, which §22.6 names, needs OpenSSL through `webauthn-rs-core` (no OpenSSL license decision exists, `deny.toml`) and is MPL-2.0, which §22.1 admits only case by case; its OpenSSL-free 0.6 line is unreleased. `webauthn_rp` 0.3 has `unsafe` code of its own and brings `rsa` and `p384`. A first-party verifier is excluded by §4.11 ("Ratatoskr writes no ... WebAuthn ... code of its own").
 - **Attack surface:** privileged position — verifies attacker-supplied assertions for the identity authority, holds no secret; unsafe/native — `#![forbid(unsafe_code)]` in its own source; `half` beneath it has 84 `unsafe` sites (bit-level float conversions, used by `ciborium` for CBOR half floats); no native code; reachable code — base64url and JSON client data, the binary authenticator data, CBOR COSE keys (the wrapper accepts only the canonical ES256 encoding before CBOR parsing), DER ECDSA signatures through `p256`; publishers — 104 crates beneath it, nearly all already in the tree (`p256` and `ed25519-dalek`, `x509-cert`, `url`, `serde_json`, `base64`, `rand` 0.8, `sha2` 0.10); maintenance — a young single-author project in its 0.1 series, small and focused; ownership — Sriram (marirs). It is unvetted under §22.4.
@@ -402,7 +403,7 @@ At the upgrade in docs/FOLLOWUPS.md, which removes both versions and with them t
 - **Why:** the async runtime for every I/O edge (§22.6 A-05, ED-14): one task per connection, one actor per space, bounded channels, processes and signals.
 - **Alternatives considered:** `async-std` (discontinued); `smol` (smaller ecosystem for hyper/axum/tokio-postgres).
 - **Attack surface:** privileged position — owns sockets, files, child processes and signals; unsafe/native — 1,035 `unsafe` sites (I/O drivers, schedulers, `mio`, `libc`); reachable code — the network and process I/O paths; publishers — 13 crates beneath it; maintenance — very active, security policy and fast releases; ownership — tokio-rs organization.
-- **Features:** `default-features = false` (its defaults are empty); `rt-multi-thread`, `macros`, `net`, `io-util`, `time`, `sync`, `signal`, `fs`, `process`; `test-util` in `rtk-net`'s dev-dependencies and the dev-only `rtk-testkit` for controlled-time tests with real I/O. `rtk-net` runs its connection futures under the caller's task and spawns no detached connection tasks. `rtk-store` uses it for bounded shard and session channels, asynchronous responses and bounded WAL-reader work; `rtk-store-pg` uses its timer to keep a transaction alive during journal I/O.
+- **Features:** `default-features = false` (its defaults are empty); `rt-multi-thread`, `macros`, `net`, `io-util`, `time`, `sync`, `signal`, `fs`, `process`; `io-std` in `rtkd-core` for the guest of an agent's virtual machine; `test-util` in `rtk-net`'s dev-dependencies and the dev-only `rtk-testkit` for controlled-time tests with real I/O. `rtk-net` runs its connection futures under the caller's task and spawns no detached connection tasks. `rtk-store` uses it for bounded shard and session channels, asynchronous responses and bounded WAL-reader work; `rtk-store-pg` uses its timer to keep a transaction alive during journal I/O.
 
 ### `tokio-util`
 
@@ -636,6 +637,33 @@ At the upgrade in docs/FOLLOWUPS.md, which removes both versions and with them t
 - **Version convergence:** the reviewed `mdns-sd` 0.13.11 requires `socket2` 0.5 (resolved to 0.5.10) and `if-addrs` 0.13 (resolved to 0.13.4), which respectively require `windows-sys` 0.52.0 and 0.59.0. Tokio and hyper-util require `socket2` 0.6, and the current network stack uses `windows-sys` 0.61.2. These upstream requirements cannot unify within the adopted versions; `deny.toml` records only the three exact older versions, so additional duplicates still fail the policy. The Windows bindings are target-specific; the socket dependency is used by the optional LAN feature.
 
 ## Storage
+
+### `matrix-sdk-crypto`
+
+- **Version and license** 0.19.1, Apache-2.0. Matrix Rust SDK implements §25 E3 with vodozemac 0.11.2 (Apache-2.0). No optional features in production. The SDK enables vodozemac defaults, libolm compatibility, precomputed tables, experimental session configuration and legacy PK encryption. No key backup or forwarding service is configured.
+- **Why** The SDK crypto machine handles Olm, Megolm, signatures, device queries, and encrypted attachments. The full client would bring a separate network path. The SDK SQLite backend in 0.21.0 requires rusqlite 0.43 which cannot link beside 0.44. The custodian instead provides CryptoStore on its existing SQLite connection. The 0.19.1 release avoids unrelated updates to Tokio and the rest of the locked graph.
+- **Review record (§22.4)** See [the compiled record](../crates/rtk-custodian/src/adapter/platform/matrix-review.json). Independent reviewer and date remain empty. Open items include the review of custody, device verification, key lifetime, logging, cross-platform behavior and interoperability. Track RustSec and Matrix security releases under the emergency update window. Require a renewed record and rerun store, interoperability and teardown checks for changes. The local RustSec entries for Matrix crypto, vodozemac, Ruma identifier validation, rmp-serde and imbl-sized-chunks list these selected releases as patched. No claim of an independent audit.
+- **Transitive licensing** as_variant 1.3.0 (enum matching), eyeball 0.8.8, eyeball-im 0.9.1 and readlock 0.1.11 (observable state), imbl 7.1.0 and imbl-sized-chunks 0.2.0 (persistent collections) are unmodified MPL-2.0 dependencies. Include each notice and source location in the distribution. No SDK SQLite, xxhash-rust or Boost license exception remains. Exact duplicate versions and their callers are in deny.toml.
+
+### `matrix-sdk-common`
+
+Apache-2.0, 0.19.1, no default features. SDK response types and store lease generation are required by the SDK interface. Same Matrix maintainers and release schedule as the machine. Both handle remote data inside the custodian.
+
+### `ruma`
+
+MIT, 0.17.2, client-api-c plus SDK compatibility features. Ruma provides Matrix protocol types for key requests, raw events and identifiers, avoiding independent wire parsers. Keep the SDK-compatible version and patched ruma-identifiers-validation 0.14.1 or newer. Ruma maintainers own the parser surface.
+
+### `async-trait`
+
+MIT or Apache-2.0, 0.1.92, defaults off. The SDK CryptoStore interface requires this macro's boxed future signatures. It expands at build time and receives no runtime secrets.
+
+### `matrix-sdk-test`
+
+Apache-2.0, 0.19.1, defaults off, development only. SDK-maintained fixtures for the published CryptoStore suites, together with the crypto crate's testing feature. They do not qualify a deployment.
+
+### `assert_matches`
+
+MIT or Apache-2.0, 1.5.0, defaults off, development only. Assertion macros used by the SDK store suite. No production input or runtime access.
 
 ### `rusqlite`
 
@@ -946,7 +974,7 @@ The workspace declaration of `rtk-broker` disables its default features so embed
 
 ### `rtk-ffi` surface reuse
 
-The C ABI reuses the workspace's `serde`/`serde_json` for a closed, size-bounded frontend grammar and `tokio` with `rt-multi-thread` for one owned runtime per endpoint. Operation outcomes come directly from `rtk-api`; cryptography, key custody, storage, identity, network policy and protocol decisions remain in their existing crates. No additional external dependency or generator is introduced. `include/rtk.h` is handwritten and checked by a compiled C client and a C++ header compilation; using the installed C compiler in tests avoids shipping a binding generator or C build dependency. The FFI's unsafe surface is limited to exported symbols, borrowed input/output byte ranges and synchronous callbacks; it does not construct handles from raw pointers or expose Rust allocation ownership.
+The C ABI reuses the workspace's `serde`/`serde_json` for a closed, size-bounded frontend grammar and `tokio` with `rt-multi-thread` for one owned runtime per endpoint. Operation outcomes come directly from `rtk-api`; cryptography, key custody, storage, identity, network policy and protocol decisions remain in their existing crates. No additional external dependency is introduced. `examples/bindings.rs` generates the Python, Swift and Kotlin bindings from the registry. `include/rtk.h` is handwritten and checked by a compiled C client and a C++ header compilation; using the installed C compiler in tests avoids shipping a binding generator or C build dependency. The FFI's unsafe surface is limited to exported symbols, borrowed input/output byte ranges and synchronous callbacks; it does not construct handles from raw pointers or expose Rust allocation ownership.
 
 ## Windows local transport (§4.9 and §17.5)
 

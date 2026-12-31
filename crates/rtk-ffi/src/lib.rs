@@ -11,6 +11,7 @@
 //! thread, never on a runtime worker, and may call client operations. There are no detached
 //! FFI workers: each client owns its runtime and SDK broker driver; free closes and joins it.
 
+mod api;
 mod driver;
 mod handles;
 mod operations;
@@ -141,9 +142,51 @@ fn sdk_error(slot: handles::Reservation, error: SdkError) -> Result<RtkResult, O
     Ok(RtkResult::reported(error.outcome(), value))
 }
 
+/// What one client holds. A client of a daemon has no endpoint of its own.
+#[derive(Default)]
 struct Session {
-    endpoint: Endpoint,
+    endpoint: Option<Endpoint>,
+    /// Set where this library opened the endpoint: it takes part in the operations' broker use.
+    opened: Option<Arc<rtkd_core::endpoint::EndpointRuntime>>,
+    operations: Option<api::Operations>,
     broker: Option<driver::Driver>,
+}
+
+impl Session {
+    fn endpoint(&self) -> Result<&Endpoint, Outcome> {
+        self.endpoint.as_ref().ok_or(Outcome::CapabilityAbsent)
+    }
+
+    fn connect<C: Connector>(&mut self, runtime: &Runtime, connector: C) -> Result<(), Outcome> {
+        let endpoint = self.endpoint()?.clone();
+        if self.broker.is_some() {
+            return Err(Outcome::CasConflict);
+        }
+        let _enter = runtime.enter();
+        if let Some(opened) = &self.opened
+            && runtime.block_on(opened.broker_status()).is_some()
+        {
+            return Err(Outcome::CasConflict);
+        }
+        let driver = driver::Driver::start(endpoint, connector);
+        if let Some(opened) = &self.opened {
+            runtime
+                .block_on(opened.attach_client(driver.client().clone()))
+                .map_err(|error| error.outcome())?;
+        }
+        self.broker = Some(driver);
+        Ok(())
+    }
+}
+
+fn client_runtime() -> Result<Runtime, Outcome> {
+    tokio::runtime::Builder::new_multi_thread()
+        .thread_stack_size(rtk_env::STACK)
+        .worker_threads(1)
+        .max_blocking_threads(2)
+        .enable_all()
+        .build()
+        .map_err(|_| Outcome::Failed)
 }
 
 struct Client {
@@ -168,6 +211,12 @@ impl Client {
         if let Some(mut session) = session.take() {
             if let Some(broker) = session.broker.take() {
                 self.runtime.block_on(broker.close());
+            }
+            if let Some(api::Operations::InProcess(context)) = session.operations.take() {
+                self.runtime.block_on(context.close_joins());
+            }
+            if let Some(opened) = session.opened.take() {
+                self.runtime.block_on(opened.shutdown());
             }
             drop(session);
         }
@@ -222,24 +271,10 @@ pub fn prepare_enrollment_token(token: Arc<EnrollmentToken>) -> Result<u64, Outc
     handles::insert(Resource::Token(token))
 }
 
-#[cfg(any(unix, windows))]
-fn open_bootstrapped_endpoint(path: &Path) -> Result<Endpoint, Outcome> {
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .thread_stack_size(rtk_env::STACK)
-        .worker_threads(1)
-        .max_blocking_threads(2)
-        .enable_all()
-        .build()
-        .map_err(|_| Outcome::Failed)?;
-    let endpoint = runtime
-        .block_on(rtkd_core::endpoint::EndpointRuntime::open(path))
-        .map_err(|error| error.outcome())?;
-    Ok(endpoint.endpoint().clone())
-}
-
-#[cfg(not(any(unix, windows)))]
-fn open_bootstrapped_endpoint(_path: &Path) -> Result<Endpoint, Outcome> {
-    Err(Outcome::CapabilityAbsent)
+fn open_bootstrapped_endpoint(path: &Path) -> Result<Configuration, Outcome> {
+    let runtime = client_runtime()?;
+    let endpoint = runtime.block_on(api::InProcess::open(path))?;
+    Ok(Configuration::Opened(Box::new(endpoint), runtime))
 }
 
 #[derive(Deserialize)]
@@ -282,9 +317,7 @@ pub unsafe extern "C" fn rtk_endpoint_open(data: *const u8, len: usize) -> RtkRe
             return Err(Outcome::Malformed);
         }
         let endpoint = open_bootstrapped_endpoint(Path::new(text))?;
-        let configuration = handles::insert(Resource::Configuration(Mutex::new(Some(
-            Configuration::Attached(endpoint),
-        ))))?;
+        let configuration = handles::insert(Resource::Configuration(Mutex::new(Some(endpoint))))?;
         Ok(RtkResult::success(configuration))
     })
 }
@@ -312,6 +345,38 @@ pub unsafe extern "C" fn rtk_connector_wss(data: *const u8, len: usize) -> RtkRe
     })
 }
 
+/// Return a client of the daemon that runs for an installation. The document is
+/// `{"state_dir": …, "agent": …}`, both optional: without a directory the environment names the
+/// daemon and its credential, as it does for `rtk`. The library starts no daemon.
+///
+/// # Safety
+/// As [`rtk_connector_wss`].
+// SAFETY: Unique symbol; declaration matches include/rtk.h.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rtk_daemon_open(data: *const u8, len: usize) -> RtkResult {
+    boundary(|| {
+        outside_runtime()?;
+        // SAFETY: The C caller owns and keeps the documented byte range readable during this call.
+        let bytes = unsafe { input(data, len)? };
+        let address =
+            serde_json::from_slice::<api::DaemonAddress>(bytes).map_err(|_| Outcome::Malformed)?;
+        let slot = handles::Reservation::new()?;
+        let runtime = client_runtime()?;
+        let daemon = runtime.block_on(address.connect())?;
+        let client = Client {
+            session: Mutex::new(Some(Session {
+                operations: Some(api::Operations::Daemon(daemon)),
+                ..Session::default()
+            })),
+            streams: AtomicUsize::new(0),
+            runtime,
+        };
+        Ok(RtkResult::success(
+            slot.finish(Resource::Client(Arc::new(client)))?,
+        ))
+    })
+}
+
 /// Return the ABI revision compiled into this library.
 // SAFETY: Unique symbol; declaration matches include/rtk.h.
 #[unsafe(no_mangle)]
@@ -326,12 +391,7 @@ pub fn connect<C: Connector>(client: u64, connector: C) -> Result<(), Outcome> {
     let client = handles::client(client)?;
     let mut session = lock(&client.session)?;
     let session = session.as_mut().ok_or(Outcome::TargetUnavailable)?;
-    if session.broker.is_some() {
-        return Err(Outcome::CasConflict);
-    }
-    let _enter = client.runtime.enter();
-    session.broker = Some(driver::Driver::start(session.endpoint.clone(), connector));
-    Ok(())
+    session.connect(&client.runtime, connector)
 }
 
 /// Create one client from a provisioned configuration. `value` is an owned client handle.
@@ -345,17 +405,26 @@ pub extern "C" fn rtk_client_create(configuration: u64) -> RtkResult {
             return Err(Outcome::Malformed);
         };
         let slot = handles::Reservation::new()?;
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .thread_stack_size(rtk_env::STACK)
-            .worker_threads(1)
-            .max_blocking_threads(2)
-            .enable_all()
-            .build()
-            .map_err(|_| Outcome::Failed)?;
         let config = lock(config)?.take().ok_or(Outcome::Malformed)?;
-        let endpoint = match config {
-            Configuration::Attached(endpoint) => endpoint,
+        let (runtime, session) = match config {
+            Configuration::Opened(opened, runtime) => (
+                runtime,
+                Session {
+                    endpoint: Some(opened.runtime.endpoint().clone()),
+                    operations: Some(api::Operations::InProcess(opened.context)),
+                    opened: Some(opened.runtime),
+                    broker: None,
+                },
+            ),
+            Configuration::Attached(endpoint) => (
+                client_runtime()?,
+                Session {
+                    endpoint: Some(endpoint),
+                    ..Session::default()
+                },
+            ),
             Configuration::New(pair, reopen) => {
+                let runtime = client_runtime()?;
                 let (store, config) = *pair;
                 let result = if reopen {
                     runtime.block_on(Endpoint::open(store, config))
@@ -363,16 +432,19 @@ pub extern "C" fn rtk_client_create(configuration: u64) -> RtkResult {
                     runtime.block_on(Endpoint::create(store, config))
                 };
                 match result {
-                    Ok(endpoint) => endpoint,
+                    Ok(endpoint) => (
+                        runtime,
+                        Session {
+                            endpoint: Some(endpoint),
+                            ..Session::default()
+                        },
+                    ),
                     Err(error) => return sdk_error(slot, error),
                 }
             }
         };
         let client = Client {
-            session: Mutex::new(Some(Session {
-                endpoint,
-                broker: None,
-            })),
+            session: Mutex::new(Some(session)),
             streams: AtomicUsize::new(0),
             runtime,
         };
@@ -402,13 +474,12 @@ fn connect_handle(client_id: u64, connector_id: u64) -> Result<(), Outcome> {
     };
     let mut session = lock(&client.session)?;
     let session = session.as_mut().ok_or(Outcome::TargetUnavailable)?;
+    session.endpoint()?;
     if session.broker.is_some() {
         return Err(Outcome::CasConflict);
     }
     let connector = lock(connector)?.take().ok_or(Outcome::Malformed)?;
-    let _enter = client.runtime.enter();
-    session.broker = Some(driver::Driver::start(session.endpoint.clone(), connector));
-    Ok(())
+    session.connect(&client.runtime, connector)
 }
 
 /// Execute a UTF-8 JSON frontend operation. `value`, when nonzero, is an owned JSON buffer.
@@ -426,16 +497,23 @@ pub unsafe extern "C" fn rtk_client_call(client: u64, data: *const u8, len: usiz
         // SAFETY: The C caller owns and keeps the documented byte range readable during this call.
         let bytes = unsafe { input(data, len)? };
         let text = std::str::from_utf8(bytes).map_err(|_| Outcome::Malformed)?;
+        if names_operation(text)? {
+            return registry_call(client, text, None);
+        }
         let request =
             serde_json::from_str::<operations::Request>(text).map_err(|_| Outcome::Malformed)?;
         let client = handles::client(client)?;
         let mut session = lock(&client.session)?;
         let session = session.as_mut().ok_or(Outcome::TargetUnavailable)?;
+        let endpoint = session.endpoint()?;
         let slot = handles::Reservation::new()?;
         let ping = matches!(request, operations::Request::ReceivePushPing {});
         let result = client.runtime.block_on(operations::execute(
-            &session.endpoint,
-            session.broker.as_ref().map(driver::Driver::client),
+            endpoint,
+            session
+                .broker
+                .as_ref()
+                .map(|broker| broker.client().as_ref()),
             request,
         ));
         // SDK flush is a bounded, nonblocking hint. Outbox persistence is the authority.
@@ -452,6 +530,134 @@ pub unsafe extern "C" fn rtk_client_call(client: u64, data: *const u8, len: usiz
             }
             Err(error) => sdk_error(slot, error),
         }
+    })
+}
+
+/// Whether the document is a request of the operation registry (`{"operation": …}`) instead of one
+/// of this library's own small grammar (`{"op": …}`).
+fn names_operation(text: &str) -> Result<bool, Outcome> {
+    #[derive(Deserialize)]
+    struct Named {
+        #[serde(default)]
+        operation: Option<serde::de::IgnoredAny>,
+    }
+    serde_json::from_str::<Named>(text)
+        .map(|named| named.operation.is_some())
+        .map_err(|_| Outcome::Malformed)
+}
+
+/// Carry out one of the registry's operations. The buffer holds its whole answer, also of a
+/// refusal; `outcome` repeats what the answer reports.
+fn registry_call(
+    client: u64,
+    text: &str,
+    secret: Option<zeroize::Zeroizing<Vec<u8>>>,
+) -> Result<RtkResult, Outcome> {
+    let request = rtk_api::Request::from_json(text.as_bytes()).map_err(|error| error.outcome())?;
+    let client = handles::client(client)?;
+    let session = lock(&client.session)?;
+    let session = session.as_ref().ok_or(Outcome::TargetUnavailable)?;
+    // An endpoint the host provisioned itself has no installation the operations could act on.
+    let operations = session
+        .operations
+        .clone()
+        .ok_or(Outcome::CapabilityAbsent)?;
+    let slot = handles::Reservation::new()?;
+    let answer = client.runtime.block_on(operations.call(request, secret))?;
+    if let Some(broker) = &session.broker {
+        broker.flush();
+    }
+    let reported = api::outcome(&answer)?;
+    let handle = buffer(slot, answer)?;
+    Ok(match reported {
+        Some(outcome) => RtkResult::reported(outcome, handle),
+        None => RtkResult::success(handle),
+    })
+}
+
+/// Carry out `secret.put` or `secret.restore` with the value it stores. The value goes to the
+/// custodian's ingest API and nowhere else; it is in no answer and no log. The library wipes its
+/// copy; the caller wipes its own.
+///
+/// # Safety
+/// As [`rtk_client_call`], for both ranges.
+// SAFETY: Unique symbol; declaration matches include/rtk.h.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rtk_client_secret(
+    client: u64,
+    data: *const u8,
+    len: usize,
+    secret: *const u8,
+    secret_len: usize,
+) -> RtkResult {
+    boundary(|| {
+        outside_runtime()?;
+        // SAFETY: The C caller owns and keeps the documented byte range readable during this call.
+        let bytes = unsafe { input(data, len)? };
+        // SAFETY: The same contract holds for the value's own range.
+        let secret = zeroize::Zeroizing::new(unsafe { input(secret, secret_len)? }.to_vec());
+        let text = std::str::from_utf8(bytes).map_err(|_| Outcome::Malformed)?;
+        registry_call(client, text, Some(secret))
+    })
+}
+
+/// Open the answers of one of the registry's streaming operations, such as `inbox.watch`.
+/// `value` is an owned stream handle for [`rtk_answers_next`].
+///
+/// # Safety
+/// As [`rtk_client_call`].
+// SAFETY: Unique symbol; declaration matches include/rtk.h.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rtk_answers_open(client: u64, data: *const u8, len: usize) -> RtkResult {
+    boundary(|| {
+        outside_runtime()?;
+        // SAFETY: The C caller owns and keeps the documented byte range readable during this call.
+        let bytes = unsafe { input(data, len)? };
+        let request = rtk_api::Request::from_json(bytes).map_err(|error| error.outcome())?;
+        let client = handles::client(client)?;
+        let session = lock(&client.session)?;
+        let operations = session
+            .as_ref()
+            .ok_or(Outcome::TargetUnavailable)?
+            .operations
+            .clone()
+            .ok_or(Outcome::CapabilityAbsent)?;
+        let slot = handles::Reservation::new()?;
+        let answers = client.runtime.block_on(api::AnswerStream::open(
+            client.clone(),
+            operations,
+            request,
+        ))?;
+        Ok(RtkResult::success(
+            slot.finish(Resource::Answers(Arc::new(answers)))?,
+        ))
+    })
+}
+
+/// Wait at most `timeout_ms` for the next answer. `value` is an owned JSON buffer, or zero when
+/// none came in time. A stream that ended or was cancelled answers `target-unavailable`.
+// SAFETY: Unique symbol; declaration matches include/rtk.h.
+#[unsafe(no_mangle)]
+pub extern "C" fn rtk_answers_next(answers: u64, timeout_ms: u32) -> RtkResult {
+    boundary(|| {
+        outside_runtime()?;
+        if timeout_ms > MAX_WAIT_MS {
+            return Err(Outcome::Malformed);
+        }
+        let resource = handles::get(answers)?;
+        let Resource::Answers(answers) = &*resource else {
+            return Err(Outcome::Malformed);
+        };
+        let slot = handles::Reservation::new()?;
+        let Some(answer) = answers.next(Duration::from_millis(u64::from(timeout_ms)))? else {
+            return Ok(RtkResult::success(0));
+        };
+        let reported = api::outcome(&answer)?;
+        let handle = buffer(slot, answer)?;
+        Ok(match reported {
+            Some(outcome) => RtkResult::reported(outcome, handle),
+            None => RtkResult::success(handle),
+        })
     })
 }
 
@@ -529,7 +735,7 @@ pub extern "C" fn rtk_stream_create(client: u64) -> RtkResult {
         let client = handles::client(client)?;
         let session = lock(&client.session)?;
         let session = session.as_ref().ok_or(Outcome::TargetUnavailable)?;
-        let changes = session.endpoint.changes();
+        let changes = session.endpoint()?.changes();
         client.streams.fetch_add(1, Ordering::AcqRel);
         let (cancelled, _) = watch::channel(false);
         let stream = EventStream {
@@ -614,7 +820,13 @@ pub unsafe extern "C" fn rtk_stream_poll(
 #[unsafe(no_mangle)]
 pub extern "C" fn rtk_stream_cancel(stream: u64) -> RtkResult {
     boundary(|| {
-        handles::stream(stream)?.cancelled.send_replace(true);
+        match &*handles::get(stream)? {
+            Resource::Stream(stream) => {
+                stream.cancelled.send_replace(true);
+            }
+            Resource::Answers(answers) => answers.cancel(),
+            _ => return Err(Outcome::Malformed),
+        }
         Ok(RtkResult::success(0))
     })
 }
@@ -633,6 +845,12 @@ pub extern "C" fn rtk_free(handle: u64) -> RtkResult {
         let resource = handles::get(handle)?;
         match &*resource {
             Resource::Client(client) => client.close()?,
+            Resource::Answers(answers) => {
+                if !answers.idle() {
+                    return Err(Outcome::Overloaded);
+                }
+                answers.cancel();
+            }
             Resource::Stream(stream) => {
                 let _poll = match stream.state.try_lock() {
                     Ok(guard) => guard,

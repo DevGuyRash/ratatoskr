@@ -546,6 +546,10 @@ struct TemplatePolicySchema {
     pub webhooks_allowed: bool,
     #[schemars(default)]
     pub single_thread: bool,
+    #[schemars(default)]
+    pub disabled_link_levels: Vec<Via<LinkLevel>>,
+    #[schemars(default)]
+    pub admission_certifier: Option<String>,
     pub discoverability: Via<Discoverability>,
     pub confidentiality: Via<Confidentiality>,
     pub join_mode: Via<rtk_proto::JoinMode>,

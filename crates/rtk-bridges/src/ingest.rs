@@ -685,7 +685,9 @@ impl Ingest {
                 .slack_mentions(&message.account.workspace, &message.text)
                 .await?;
         }
-        if let Some(link) = self.identities.linked(&message.account).await? {
+        if !registration.config().matrix_relay()
+            && let Some(link) = self.identities.linked(&message.account).await?
+        {
             message.trust = Trust::Linked {
                 principal: link.principal,
                 via: "bridge".into(),
@@ -797,7 +799,9 @@ impl Ingest {
                 .slack_mentions(&message.account.workspace, &message.text)
                 .await?;
         }
-        if let Some(link) = self.identities.linked(&message.account).await? {
+        if !registration.config().matrix_relay()
+            && let Some(link) = self.identities.linked(&message.account).await?
+        {
             message.trust = Trust::Linked {
                 principal: link.principal,
                 via: "bridge".into(),

@@ -3436,6 +3436,7 @@ where
         &federation.router,
         &session,
         frame,
+        None,
     )
     .await
 }

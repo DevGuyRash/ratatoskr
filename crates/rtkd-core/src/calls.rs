@@ -20,6 +20,7 @@ use crate::{
     config::{CALL_STREAM_BPS, CallConfig},
     endpoint::EndpointRuntime,
 };
+use futures::{StreamExt, stream::FuturesUnordered};
 use rtk_api::{OperationId, Request, dto};
 use rtk_calls::{
     driver::Component,
@@ -124,6 +125,8 @@ struct Envelope {
     op: OperationId,
     act: Act,
     response: oneshot::Sender<Result<Turn>>,
+    /// Present on the first turn of a start. Covers the gap between turns too.
+    caller: Option<oneshot::Receiver<()>>,
 }
 
 /// The endpoint owns the actor, its bounded queue, and every component it starts.
@@ -137,7 +140,7 @@ impl CallDriver {
     pub(crate) fn start(runtime: EndpointRuntime, config: CallConfig) -> Result<Self> {
         let directory = match &config.component_directory {
             Some(path) => path.clone(),
-            None => std::env::current_exe()?
+            None => crate::process::program()?
                 .parent()
                 .ok_or_else(|| Error::malformed("component directory"))?
                 .to_path_buf(),
@@ -156,6 +159,7 @@ impl CallDriver {
         let mut tasks = JoinSet::new();
         tasks.spawn(async move {
             // What the daemon left behind when it last went away is settled first.
+            let mut callers = FuturesUnordered::new();
             let mut watchdog = tokio::time::interval(WATCHDOG);
             watchdog.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
@@ -163,11 +167,26 @@ impl CallDriver {
                     _ = stopped.changed() => break,
                     request = requests.recv() => match request {
                         Some(request) => {
-                            let turn = worker.turn(request.op, request.act).await;
+                            if request.op == OperationId::CallStart && request.response.is_closed() {
+                                continue;
+                            }
+                            let turn = worker.turn(request.op, request.act, &request.response).await;
+                            if let (Some(caller), Ok(Turn::Wait { id, then: Then::Started(space) })) =
+                                (request.caller, &turn)
+                            {
+                                let (space, id) = (*space, *id);
+                                callers.push(async move { (space, id, caller.await.is_ok()) });
+                            }
                             let _ = request.response.send(turn);
                         }
                         None => break,
                     },
+                    Some((space, id, answered)) = callers.next(), if !callers.is_empty() => {
+                        if answered {
+                            continue;
+                        }
+                        worker.lost_caller(space, id).await;
+                    }
                     changed = changes.changed() => {
                         if changed.is_err() {
                             break;
@@ -187,17 +206,55 @@ impl CallDriver {
         })
     }
     pub async fn dispatch(&self, op: OperationId, request: Request) -> Result<Value> {
+        let (mut receipt, mut caller) = if op == OperationId::CallStart {
+            let (tx, rx) = oneshot::channel();
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
         let mut act = Act::Begin(Box::new(request));
         loop {
             let (response, turn) = oneshot::channel();
-            self.sender
-                .try_send(Envelope { op, act, response })
-                .map_err(|_| Error::refused(Outcome::Overloaded, "call queue"))?;
-            let turn = turn
-                .await
-                .map_err(|_| Error::refused(Outcome::TargetUnavailable, "call driver stopped"))??;
+            let settling_start = matches!(
+                &act,
+                Act::Settled {
+                    then: Then::Started(_),
+                    ..
+                }
+            );
+            let request = Envelope {
+                op,
+                act,
+                response,
+                caller: caller.take(),
+            };
+            let stopped = || {
+                Error::refused(
+                    if settling_start {
+                        Outcome::OutcomeUnknown { reason: None }
+                    } else {
+                        Outcome::TargetUnavailable
+                    },
+                    "call driver stopped",
+                )
+            };
+            if settling_start {
+                // The start is already queued. Finish its decision even if
+                // a burst of other operations filled the actor's mailbox.
+                self.sender.send(request).await.map_err(|_| stopped())?;
+            } else {
+                self.sender
+                    .try_send(request)
+                    .map_err(|_| Error::refused(Outcome::Overloaded, "call queue"))?;
+            }
+            let turn = turn.await.map_err(|_| stopped())??;
             match turn {
-                Turn::Done(value) => return Ok(value),
+                Turn::Done(value) => {
+                    if let Some(receipt) = receipt.take() {
+                        let _ = receipt.send(());
+                    }
+                    return Ok(value);
+                }
                 Turn::Wait { id, then } => {
                     let deadline = match then {
                         Then::Local(_) => LOCAL_DEADLINE,
@@ -226,6 +283,7 @@ impl CallDriver {
             .send(Envelope {
                 op: OperationId::CallAudioRead,
                 act: Act::Voice(announcement, frames, told),
+                caller: None,
                 response,
             })
             .await
@@ -306,6 +364,7 @@ struct LiveCall {
     call: CallId,
     /// Only the daemon that started the call controls its forwarder.
     forwarder: Option<Component>,
+    start_id: Option<OutboxId>,
     media: Option<Media>,
     /// Devices whose offer the forwarder has answered.
     negotiated: BTreeMap<DeviceId, Negotiated>,
@@ -334,6 +393,7 @@ impl LiveCall {
         Self {
             call,
             forwarder: None,
+            start_id: None,
             media: None,
             negotiated: BTreeMap::new(),
             quiet: false,
@@ -384,8 +444,6 @@ struct Starting {
     forwarder: Component,
     local: std::net::SocketAddr,
     id: OutboxId,
-    /// Whoever asked for the call was told that it did not start.
-    given_up: bool,
 }
 
 struct Worker {
@@ -533,12 +591,17 @@ impl Worker {
         queued.map(|_| ())
     }
 
-    async fn turn(&mut self, op: OperationId, act: Act) -> Result<Turn> {
+    async fn turn(
+        &mut self,
+        op: OperationId,
+        act: Act,
+        response: &oneshot::Sender<Result<Turn>>,
+    ) -> Result<Turn> {
         match act {
             Act::Begin(request) if op != request.operation() => {
                 Err(Error::malformed("call operation mismatch"))
             }
-            Act::Begin(request) => self.begin(op, *request).await,
+            Act::Begin(request) => self.begin(op, *request, response).await,
             Act::Settled { then, id, result } => self.settled(op, then, id, result).await,
             #[cfg(all(unix, feature = "voice"))]
             Act::Voice(announcement, frames, told) => {
@@ -575,12 +638,17 @@ impl Worker {
         }
     }
 
-    async fn begin(&mut self, op: OperationId, request: Request) -> Result<Turn> {
+    async fn begin(
+        &mut self,
+        op: OperationId,
+        request: Request,
+        response: &oneshot::Sender<Result<Turn>>,
+    ) -> Result<Turn> {
         match request {
             Request::CallList(input) => self.list(op, &input).await,
             Request::CallStart(input) => match self.held(op, input.space).await? {
                 Some(refusal) => Ok(refusal),
-                None => self.start(input).await,
+                None => self.start(input, response).await,
             },
             Request::CallJoin(input) => match self.held(op, input.announcement.space).await? {
                 Some(refusal) => Ok(refusal),
@@ -705,20 +773,36 @@ impl Worker {
         op: OperationId,
         then: Then,
         id: OutboxId,
-        result: Result<MessageRef>,
+        mut result: Result<MessageRef>,
     ) -> Result<Turn> {
+        if let Then::Started(space) = &then
+            && result.is_err()
+        {
+            // Decide under the same fence as admission and late acceptance.
+            // Do this in the worker, before it can serve a lost start.
+            match self.endpoint().abandon_call_start(id).await {
+                Ok(OutboxStatus::Accepted { .. }) => {
+                    result = self.endpoint().sent_ref(id).await.map_err(domain);
+                }
+                status => {
+                    self.stop_start(*space, id).await;
+                    result = match status {
+                        Ok(OutboxStatus::Failed(Outcome::TimedOut)) => result,
+                        Ok(OutboxStatus::Failed(outcome)) => {
+                            Err(Error::refused(outcome, "call start"))
+                        }
+                        _ => Err(Error::refused(
+                            Outcome::OutcomeUnknown { reason: None },
+                            "call start could not be confirmed",
+                        )),
+                    };
+                }
+            }
+        }
         self.sync().await;
         match then {
             Then::Started(space) => {
-                let announcement = match result {
-                    Ok(announcement) => announcement,
-                    Err(error) => {
-                        if error.outcome() == Outcome::TimedOut {
-                            self.give_up_start(space, id).await;
-                        }
-                        return Err(error);
-                    }
-                };
+                let announcement = result?;
                 if let Some(live) = self.calls.get(&space)
                     && live.forwarder.is_none()
                     && let Some(outcome) = &live.held
@@ -817,9 +901,37 @@ impl Worker {
         done(op, crate::ops::thread::page(calls, input)?)
     }
 
+    // The API future disappeared before taking its answer. The forwarder
+    // might already have moved into the live call by the time we run.
+    async fn lost_caller(&mut self, space: SpaceId, id: OutboxId) {
+        let _ = self.endpoint().abandon_call_start(id).await;
+        self.stop_start(space, id).await;
+        if let Some(live) = self.calls.get_mut(&space)
+            && live.start_id == Some(id)
+        {
+            live.stop().await;
+        }
+        self.sync().await;
+    }
+
+    async fn stop_start(&mut self, space: SpaceId, id: OutboxId) {
+        if self
+            .starting
+            .get(&space)
+            .is_some_and(|start| start.id == id)
+            && let Some(start) = self.starting.remove(&space)
+        {
+            let _ = start.forwarder.stop().await;
+        }
+    }
+
     /// Bind the forwarder and announce the call with its address. The forwarder is handed the
     /// call once the sequencer accepted it, however long that takes.
-    async fn start(&mut self, input: dto::CallStartRequest) -> Result<Turn> {
+    async fn start(
+        &mut self,
+        input: dto::CallStartRequest,
+        response: &oneshot::Sender<Result<Turn>>,
+    ) -> Result<Turn> {
         let bandwidth = self.bandwidth()?;
         if self.starting.contains_key(&input.space) {
             return Err(Error::refused(
@@ -839,6 +951,11 @@ impl Worker {
                 bind: (bind_ip, 0).into(),
             })
             .await;
+        rtk_env::failpoints::rendezvous("calls.before_start_queue").await;
+        if response.is_closed() {
+            let _ = forwarder.stop().await;
+            return Err(Error::refused(Outcome::TimedOut, "call request expired"));
+        }
         let queued = match bound {
             // Every participant sends to this address: only the agreed one, whoever forwards.
             Ok(Response::Ready { local, .. }) if local.ip() == bind_ip => self
@@ -870,7 +987,6 @@ impl Worker {
                         forwarder,
                         local,
                         id,
-                        given_up: false,
                     },
                 );
                 self.flush().await;
@@ -883,20 +999,6 @@ impl Worker {
                 let _ = forwarder.stop().await;
                 Err(error)
             }
-        }
-    }
-    /// The caller was told that the call did not start, so it must not ring when the sequencer is
-    /// reached again. A start the sequencer may have already is ended as soon as it says so.
-    async fn give_up_start(&mut self, space: SpaceId, id: OutboxId) {
-        let withdrawn = self.endpoint().withdraw_call_start(id).await;
-        let Some(starting) = self.starting.get_mut(&space).filter(|held| held.id == id) else {
-            return;
-        };
-        starting.given_up = true;
-        if withdrawn.is_ok_and(|withdrawn| withdrawn)
-            && let Some(starting) = self.starting.remove(&space)
-        {
-            let _ = starting.forwarder.stop().await;
         }
     }
     /// The call running in `space`, if there is one.
@@ -1424,11 +1526,6 @@ impl Worker {
             let Some(mut starting) = self.starting.remove(&space) else {
                 continue;
             };
-            if starting.given_up {
-                // The pass ends a call of this device's that has no forwarder.
-                let _ = starting.forwarder.stop().await;
-                continue;
-            }
             let served = async {
                 let announcement = self.endpoint().sent_ref(id).await.map_err(domain)?;
                 let state = self.session(announcement).await?;
@@ -1447,6 +1544,7 @@ impl Worker {
                 Ok(state) => {
                     let mut live = self.take(&state).await;
                     live.forwarder = Some(starting.forwarder);
+                    live.start_id = Some(id);
                     self.calls.insert(space, live);
                 }
                 // Refused, or announced and not to be served: the pass ends a call of this
@@ -1749,6 +1847,7 @@ impl Worker {
             live.stop().await;
         }
         for (_, starting) in std::mem::take(&mut self.starting) {
+            let _ = self.endpoint().abandon_call_start(starting.id).await;
             let _ = starting.forwarder.stop().await;
         }
         let own = self.device();

@@ -96,6 +96,10 @@ impl BridgeAttachment {
     fn render(&self, space: SpaceId) -> Result<String> {
         let (platform, _) = platform(&self.platform)?;
         let (mode, statement) = match self.mode {
+            BridgeMode::RelaySealed if self.platform == "matrix" => (
+                "relay-sealed",
+                rtk_labels::guarantees::MATRIX_RELAY_LABEL.to_owned(),
+            ),
             BridgeMode::RelaySealed => (
                 "relay-sealed",
                 format!("{RELAY_LABEL} Visible to mail providers: {UNPROTECTED_FIELDS}."),
@@ -492,7 +496,10 @@ pub(crate) fn can_answer(
         EGRESS_OP => decidable::<EgressWebhook>(request, asker, member, ctx.now),
         _ => match crate::request::load(ctx.tx, space, request.request)? {
             Some(held) => {
-                held.requester != member && held.result.is_none() && ctx.now < held.deadline
+                let record = space::load(ctx.tx, space)?;
+                approval::excluded_requester(&record, &held) != Some(member)
+                    && held.result.is_none()
+                    && ctx.now < held.deadline
             }
             None => {
                 crate::safety::header_record(ctx, space, request.request)?
@@ -839,6 +846,27 @@ impl Endpoint {
         self.run(move |ctx| {
             space::load(ctx.tx, space)?;
             standing(ctx, space)
+        })
+        .await
+    }
+
+    /// Attachments that could have carried this message, including those
+    /// since detached. For burn disclosure only, never for authorization.
+    pub async fn bridges_at_send(&self, message: MessageRef) -> Result<Vec<BridgeAttachment>> {
+        self.run(move |ctx| {
+            let held = crate::receive::message(ctx.tx, message.space, message.seq)?
+                .filter(|held| held.reference() == message)
+                .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+            let at = held.annotation.statement.delivered_at;
+            let mut rows = ctx
+                .tx
+                .scan::<HeldAttachment>(ANNOUNCED, message.space.as_bytes())?;
+            rows.extend(ctx.tx.scan(PAST, message.space.as_bytes())?);
+            Ok(rows
+                .into_iter()
+                .filter(|(_, row)| row.covers(message, at))
+                .map(|(_, row)| row.attachment)
+                .collect())
         })
         .await
     }

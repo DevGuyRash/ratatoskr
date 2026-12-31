@@ -514,7 +514,9 @@ async fn lifecycle(env: Env) {
     broker.stop().await;
     env.before_first_audit();
 
-    let broker = env.start(Start::default()).await;
+    let mut restart = Start::default();
+    restart.rates.link_fetches.count = 4;
+    let broker = env.start(restart).await;
     let replay = broker.audited(space).await;
     for made in [&repeatable, &once, &live] {
         for kind in [AuditKind::LinkCreated, AuditKind::Declassified] {
@@ -545,6 +547,30 @@ async fn lifecycle(env: Env) {
             .await;
         assert_eq!(reply.status, 404, "ended links stay ended after a restart");
     }
+    let limited = https
+        .request("GET", &url(live.declaration.link), Vec::new(), &[])
+        .await;
+    assert_eq!(limited.status, 429);
+    assert_eq!(limited.headers["referrer-policy"], "no-referrer");
+    assert_eq!(limited.headers["x-robots-tag"], "noindex");
+    let mut other = Https::new(broker.addr, &env.ca);
+    other.local_address = Some([127, 0, 0, 2].into());
+    // One successful read before the three ended links, then three from a new address.
+    for _ in 0..3 {
+        assert_eq!(
+            other
+                .request("GET", &url(live.declaration.link), Vec::new(), &[])
+                .await
+                .status,
+            200
+        );
+    }
+    let exhausted = other
+        .request("GET", &url(live.declaration.link), Vec::new(), &[])
+        .await;
+    assert_eq!(exhausted.status, 404);
+    assert_eq!(exhausted.headers["referrer-policy"], "no-referrer");
+    assert_eq!(exhausted.headers["x-robots-tag"], "noindex");
     broker.stop().await;
 }
 

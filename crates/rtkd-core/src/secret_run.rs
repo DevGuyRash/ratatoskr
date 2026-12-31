@@ -12,7 +12,7 @@ pub(crate) async fn run(
     context: Arc<DispatchContext>,
     behalf: Option<Arc<Live>>,
 ) -> Result<Value> {
-    #[cfg(all(target_os = "linux", feature = "egress-proxy"))]
+    #[cfg(all(any(unix, windows), feature = "egress-proxy"))]
     {
         use rtk_types::HasOutcome;
         match Box::pin(implementation::run(input, context, behalf)).await {
@@ -22,7 +22,7 @@ pub(crate) async fn run(
             }
         }
     }
-    #[cfg(not(all(target_os = "linux", feature = "egress-proxy")))]
+    #[cfg(not(all(any(unix, windows), feature = "egress-proxy")))]
     {
         let _ = (input, behalf);
         context.endpoint()?;
@@ -30,20 +30,25 @@ pub(crate) async fn run(
             OperationId::Run,
             Outcome::CapabilityAbsent,
             None,
-            Some("credential routing requires the built Linux sandbox and egress proxy"),
+            Some("credential routing requires a build with the egress proxy"),
         )
     }
 }
 
-#[cfg(all(target_os = "linux", feature = "egress-proxy"))]
+#[cfg(all(any(unix, windows), feature = "egress-proxy"))]
+mod tool;
+
+#[cfg(all(any(unix, windows), feature = "egress-proxy"))]
 pub(crate) mod implementation {
-    use super::*;
+    use super::{
+        tool::{PROGRAMS, Tool},
+        *,
+    };
     use crate::Error;
     use crate::ops::domain;
     use crate::{
-        platform::{AgentPlacement, ClassContext, classify, probe_host},
         provider_budget::{self, ProviderBudget},
-        sandbox::{SandboxLauncher, SandboxRequest, ToolBootstrap},
+        sandbox::{SandboxRequest, ToolBootstrap},
         secret_proxy::{ProxyConnection, ProxyEvent, ProxyRequest},
     };
     use rtk_crypto::{KeyClass, OsRng, SigningKey};
@@ -57,7 +62,6 @@ pub(crate) mod implementation {
     use rtk_types::{DurationMs, EnforcementClass, HasOutcome, MraClass, RequestId, UseClass};
     use std::{
         collections::BTreeMap,
-        path::{Path, PathBuf},
         sync::{
             Mutex, PoisonError,
             atomic::{AtomicBool, AtomicU64, Ordering},
@@ -1277,20 +1281,9 @@ pub(crate) mod implementation {
         }
         crate::secret_ends::require_standing(&endpoint, record.gift).await?;
         let revoked = endpoint.revoked_among(record.sources.clone()).await?;
-        let executable = if Path::new(&input.command[0]).is_absolute() {
-            PathBuf::from(&input.command[0])
-        } else {
-            ["/usr/bin", "/bin"]
-                .into_iter()
-                .map(|path| Path::new(path).join(&input.command[0]))
-                .find(|path| path.is_file())
-                .ok_or_else(|| Error::refused(Outcome::NotFound, "tool executable"))?
-        };
-        let mut request = SandboxRequest::new(executable);
+        let mut request = SandboxRequest::new(Tool::executable(&input.command[0])?);
         request.args = input.command[1..].to_vec();
-        request
-            .environment
-            .insert("PATH".into(), "/usr/bin:/bin".into());
+        request.environment.insert("PATH".into(), PROGRAMS.into());
         request.environment.insert("LANG".into(), "C".into());
         // Validates the environment name and origin before any process is started.
         let sandbox = match &origin {
@@ -1308,29 +1301,7 @@ pub(crate) mod implementation {
                 request
             }
         };
-        // E cells never run on the custodian's L-cell cores (§7.11 T-CELL).
-        let launcher = SandboxLauncher::new(std::env::current_exe()?)
-            .excluding_cores(peer.describe().await?.cell_cores);
-        let (gate, child_gate) = std::os::unix::net::UnixStream::pair()?;
-        gate.set_read_timeout(Some(WAIT))?;
-        gate.set_write_timeout(Some(WAIT))?;
-        let (host, mut child, listener) = tokio::task::spawn_blocking(move || {
-            let host = probe_host(&launcher)?;
-            let child = launcher.launch_proxy(sandbox, child_gate)?;
-            let listener = crate::descriptor::receive(&gate)
-                .map_err(|error| Error::refused(error.outcome(), "sandbox proxy listener"))?;
-            Ok::<_, Error>((host, child, (listener, gate)))
-        })
-        .await
-        .map_err(|_| Error::refused(Outcome::Failed, "sandbox launch task"))??;
-        let (listener, mut gate) = listener;
-        let report = classify(
-            &host,
-            ClassContext {
-                agent: AgentPlacement::Confined(child.evidence()?),
-                ..Default::default()
-            },
-        );
+        let (mut tool, report) = Tool::launch(&peer, sandbox).await?;
         report.require_s2()?;
         // The caller's floor: a run never starts below the enforcement class it asked for.
         if report.x.class < input.enforcement {
@@ -1348,7 +1319,7 @@ pub(crate) mod implementation {
         );
         let (cell, attestation) = peer
             .isolated_cell(
-                &mut child,
+                tool.evidence()?,
                 endpoint.principal(),
                 key.verifying_key(),
                 expires,
@@ -1374,7 +1345,7 @@ pub(crate) mod implementation {
             }
             // The session owns the tool's output socket: stdout and stderr reach this endpoint
             // only scrubbed by the custodian (§7.11 scrubbing, §17.5).
-            let proxy = peer.proxy(ProxyRequest { on_behalf_of: binding.behalf.as_ref().map(|live| live.delegate.principal), handle: mount.handle, use_name: binding.clauses[0].name.clone(), cell_key: binding.key.verifying_key(), expires }, listener, gate.try_clone()?).await?;
+            let proxy = tool.open(&peer, ProxyRequest { on_behalf_of: binding.behalf.as_ref().map(|live| live.delegate.principal), handle: mount.handle, use_name: binding.clauses[0].name.clone(), cell_key: binding.key.verifying_key(), expires }).await?;
             let ca = format!("-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n", data_encoding::BASE64.encode(&proxy.info.ca_der));
             let address = format!("http://{}", proxy.info.address);
             // A typed mount's variable names where the tool sends `secret.use`: its session's
@@ -1383,9 +1354,8 @@ pub(crate) mod implementation {
                 Some(_) => proxy.info.placeholder.clone(),
                 None => format!("{address}{}", rtk_custodian::sidecar::TYPED_USE_PATH),
             };
-            let environment = BTreeMap::from([("PATH".into(), "/usr/bin:/bin".into()), ("LANG".into(), "C".into()), (mount.environment_name.clone(), mounted), ("HTTPS_PROXY".into(), address.clone()), ("https_proxy".into(), address), ("CURL_CA_BUNDLE".into(), "/tmp/rtk-proxy-ca.pem".into()), ("SSL_CERT_FILE".into(), "/tmp/rtk-proxy-ca.pem".into()), ("REQUESTS_CA_BUNDLE".into(), "/tmp/rtk-proxy-ca.pem".into())]);
-            ToolBootstrap { environment, files: BTreeMap::from([("rtk-proxy-ca.pem".into(), ca)]) }.send(&mut gate)?;
-            drop(gate);
+            let environment = BTreeMap::from([("PATH".into(), PROGRAMS.into()), ("LANG".into(), "C".into()), (mount.environment_name.clone(), mounted), ("HTTPS_PROXY".into(), address.clone()), ("https_proxy".into(), address), ("CURL_CA_BUNDLE".into(), "/tmp/rtk-proxy-ca.pem".into()), ("SSL_CERT_FILE".into(), "/tmp/rtk-proxy-ca.pem".into()), ("REQUESTS_CA_BUNDLE".into(), "/tmp/rtk-proxy-ca.pem".into())]);
+            tool.release(&proxy, &ToolBootstrap { environment, files: BTreeMap::from([("rtk-proxy-ca.pem".into(), ca)]) }).await?;
             let deadline = tokio::time::Instant::now() + proxy.info.request_deadline();
             let mut pending = next_event(proxy.clone());
             let ended = async {
@@ -1395,7 +1365,7 @@ pub(crate) mod implementation {
                 }
             };
             tokio::pin!(ended);
-            let (output, refusals) = loop {
+            let (output, exit, refusals) = loop {
                 tokio::select! {
                     // A use that is under way is finished and recorded first.
                     () = &mut ended => return Err(Error::denied("the delegate has ended")),
@@ -1415,15 +1385,14 @@ pub(crate) mod implementation {
                                 binding.next_request();
                                 return Err(binding.peer.refusal(outcome));
                             }
-                            break (scrubbed.output, scrubbed.refusals);
+                            break (scrubbed.output, scrubbed.exit, scrubbed.refusals);
                         }
                     },
                 }
             };
-            let status = child.wait()?;
-            Ok((status.code(), String::from_utf8_lossy(&output).into_owned(), refusals))
+            Ok((tool.exit(exit)?, String::from_utf8_lossy(&output).into_owned(), refusals))
         }.await;
-        let terminated = child.terminate();
+        let terminated = tool.end();
         let destroyed = peer.gate(GateCall::DestroyCell { cell }).await;
         let recorded = steps.finish().await;
         let ended = result.and_then(|ended| {

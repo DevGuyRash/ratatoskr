@@ -281,7 +281,7 @@ pub enum ActionKind {
     Secret(SecretInput),
     Admission(Box<rtk_identity::AdmissionRequest>),
     Template {
-        document: rtk_policy::TemplateDocument,
+        document: Box<rtk_policy::TemplateDocument>,
         publisher_key: rtk_crypto::VerifyingKey,
         rights: BTreeSet<Right>,
         controller: rtk_policy::ControllerProfile,

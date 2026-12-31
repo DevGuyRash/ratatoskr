@@ -238,7 +238,7 @@ impl Endpoint {
         .await
     }
 
-    /// Every ledger entry of `message`'s space that took the message out of the group: the
+    /// Every readable ledger entry that took the message out of the group: the
     /// message itself, a range of its thread that includes it, or the whole space (§7.10).
     pub async fn message_disclosures(&self, message: MessageRef) -> Result<DisclosureAnswer> {
         self.run(move |ctx| Self::message_disclosures_in(ctx, message))
@@ -534,81 +534,153 @@ pub(crate) fn disclosures(
 ) -> Result<DisclosureAnswer> {
     let message = held.reference();
     let thread = held.header.statement.thread;
-    let (mut ledger, _) = crate::label_state::ledger(ctx.tx, message.space)?;
-    crate::links::observe(ctx, message.space, &mut ledger)?;
+    // The effect and the exposed object can live in different spaces.
+    // Never apply a private carrier's thread or whole-space entries to the source.
+    let me = ctx.principal()?;
+    let mut carriers = std::collections::BTreeSet::from([message.space]);
+    let mut declared = Vec::new();
+    for (_, intent) in ctx
+        .tx
+        .scan::<rtk_proto::Signed<rtk_proto::DisclosureIntent>>("disclosure-intent", &[])?
+    {
+        if intent.statement.object == rtk_proto::DisclosedObject::Message(message) {
+            carriers.insert(intent.statement.space);
+            if intent.statement.space == message.space
+                && intent.statement.path == rtk_proto::DisclosurePath::Webhook
+            {
+                declared.push(intent);
+            }
+        }
+    }
+    let mut observations = Vec::new();
+    let mut sinks = Vec::new();
+    let period = ctx.operational()?.ledger_detail_retention;
     let mut paths = Vec::new();
     let mut entries = Vec::new();
     let mut unknown_link_scope = false;
-    for entry in ledger.entries() {
-        let intent = entry.intent();
-        let applies = match &intent.object {
-            rtk_proto::DisclosedObject::Message(target) => *target == message,
-            rtk_proto::DisclosedObject::ThreadRange {
-                thread: range,
-                from,
-                to,
-            } => *range == thread && (*from..=*to).contains(&message.seq),
-            rtk_proto::DisclosedObject::Space => match &intent.path {
-                rtk_proto::DisclosurePath::HostEnlistment(_)
-                | rtk_proto::DisclosurePath::HostIngest => false,
-                rtk_proto::DisclosurePath::Link(level) => {
-                    let included = crate::links::includes_message(
-                        ctx.tx,
-                        intent,
-                        *level,
-                        entry.exported_object(),
-                        message,
-                    )?;
-                    unknown_link_scope |= included.is_none() && entry.counts_as_exposure();
-                    included == Some(true)
-                }
-                _ => true,
-            },
-        };
-        if !applies {
-            continue;
-        }
-        let access = crate::ledger_retention::access(ctx, intent)?;
-        if !access.permits() {
-            continue;
-        }
-        let mut view = ledger
-            .visible_entry(intent.ledger_id, access)
-            .map_err(|error| SdkError::Outcome(error.outcome()))?;
-        // Narrow the display copy only. The signed intent stays unchanged.
-        if matches!(intent.path, rtk_proto::DisclosurePath::Link(_)) {
-            view.intent.object = rtk_proto::DisclosedObject::Message(message);
-        }
-        entries.push(view);
-        if entry.counts_as_exposure() {
-            paths.push(&intent.path);
-        }
-    }
-    let retention_period = ctx.operational()?.ledger_detail_retention;
-    let mut answer = DisclosureAnswer::new(&entries, ledger.broker_observation_views());
-    for (line, view) in answer.declared.iter_mut().zip(&entries) {
-        use rtk_labels::ledger::ExportedObjectId;
-        let Some(entry) = ledger.entry(view.intent.ledger_id) else {
+    for space in carriers {
+        let Some(record) = space::find(ctx.tx, space)? else {
             continue;
         };
-        let retention = entry.retention(ctx.now, None);
-        if retention
-            .final_at
-            .zip(retention.exposure_end)
-            .is_some_and(|(a, b)| a.max(b).saturating_add(retention_period) <= ctx.now)
+        let member = record.policy.holds_at(me, "read", ctx.now);
+        let inspect_disclosure = record.policy.holds_at(me, "inspect:disclosure", ctx.now);
+        if !inspect_disclosure
+            && (!member || matches!(held.status, crate::receive::MessageStatus::NotAddressed))
         {
             continue;
         }
-        match view.exported_object {
-            Some(ExportedObjectId::Link(link)) => {
-                let count = crate::links::redemption_count(ctx, message.space, link)?;
-                line.recipient_class =
-                    format!("holders of link {link} ({count} recorded redemption requests)");
+        let (mut ledger, _) = crate::label_state::ledger(ctx.tx, space)?;
+        crate::links::observe(ctx, space, &mut ledger)?;
+        observations.extend(ledger.broker_observation_views());
+        for entry in ledger.entries() {
+            let intent = entry.intent();
+            if space != message.space
+                && intent.object != rtk_proto::DisclosedObject::Message(message)
+            {
+                continue;
             }
-            Some(ExportedObjectId::Registration(id)) => {
-                line.recipient_class = crate::registrations::recipient(ctx, message.space, id)?;
+            let applies = match &intent.object {
+                rtk_proto::DisclosedObject::Message(target) => *target == message,
+                rtk_proto::DisclosedObject::ThreadRange {
+                    thread: range,
+                    from,
+                    to,
+                } => *range == thread && (*from..=*to).contains(&message.seq),
+                rtk_proto::DisclosedObject::Space => match &intent.path {
+                    rtk_proto::DisclosurePath::HostEnlistment(_)
+                    | rtk_proto::DisclosurePath::HostIngest => false,
+                    rtk_proto::DisclosurePath::Link(level) => {
+                        let included = crate::links::includes_message(
+                            ctx.tx,
+                            intent,
+                            *level,
+                            entry.exported_object(),
+                            message,
+                        )?;
+                        unknown_link_scope |= included.is_none() && entry.counts_as_exposure();
+                        included == Some(true)
+                    }
+                    _ => true,
+                },
+            };
+            if !applies {
+                continue;
             }
-            None => {}
+            let access = crate::ledger_retention::access(ctx, intent)?;
+            if !access.permits() {
+                continue;
+            }
+            let mut view = ledger
+                .visible_entry(intent.ledger_id, access)
+                .map_err(|error| SdkError::Outcome(error.outcome()))?;
+            // Narrow the display copy only. The signed intent stays unchanged.
+            if matches!(intent.path, rtk_proto::DisclosurePath::Link(_)) {
+                view.intent.object = rtk_proto::DisclosedObject::Message(message);
+            }
+            let retention = entry.retention(ctx.now, None);
+            let expired = retention
+                .final_at
+                .zip(retention.exposure_end)
+                .is_some_and(|(a, b)| a.max(b).saturating_add(period) <= ctx.now);
+            if !expired && let Some(object) = view.exported_object {
+                use rtk_labels::ledger::ExportedObjectId;
+                let name = match object {
+                    ExportedObjectId::Link(link) => {
+                        let count = crate::links::redemption_count(ctx, space, link)?;
+                        format!("holders of link {link} ({count} recorded redemption requests)")
+                    }
+                    ExportedObjectId::Registration(id) => {
+                        crate::registrations::recipient(ctx, space, id)?
+                    }
+                };
+                sinks.push((entries.len(), name));
+            } else if matches!(intent.recipient_class, rtk_proto::RecipientClass::NamedSink)
+                && let Ok(rtk_labels::DetailView::Full(sink)) =
+                    crate::ledger_retention::detail(ctx, space, intent.ledger_id)
+            {
+                let name = sink
+                    .url
+                    .split(['?', '#'])
+                    .next()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&sink.identity);
+                sinks.push((entries.len(), format!("named sink {name}")));
+            }
+            entries.push(view);
+            if entry.counts_as_exposure() {
+                paths.push(intent.path.clone());
+            }
+        }
+    }
+    // A member may have only the executor's sealed declaration.
+    // A matching attempt in a readable carrier supersedes that copy.
+    for signed in declared {
+        let intent = &signed.statement;
+        if entries
+            .iter()
+            .any(|e| e.intent.ledger_id == intent.ledger_id && e.intent.actor == intent.actor)
+            || matches!(held.status, crate::receive::MessageStatus::NotAddressed)
+        {
+            continue;
+        }
+        signed.verify(&crate::evidence::historical_signer(
+            ctx,
+            intent.actor,
+            &signed,
+        )?)?;
+        paths.push(intent.path.clone());
+        entries.push(rtk_labels::ledger::DisclosureEntryView {
+            intent: signed.statement,
+            exported_object: None,
+            state: rtk_proto::DisclosureState::Possible,
+            revoked_at: None,
+            resolution: None,
+        });
+    }
+    let mut answer = DisclosureAnswer::new(&entries, observations);
+    for (index, name) in sinks {
+        if let Some(line) = answer.declared.get_mut(index) {
+            line.recipient_class = name;
         }
     }
     if crate::derivation::pending_deletion(ctx, message)? {
@@ -625,11 +697,22 @@ pub(crate) fn disclosures(
     answer
         .limits
         .push("A burn cannot recall these copies if made. Other exposures may be unknown.".into());
+    if held.header.statement.file_commitment.is_some() {
+        answer
+            .limits
+            .push(rtk_retention::limits::FILES_REMAIN.into());
+    }
     let limits = rtk_retention::limits::applicable(
         &held.header.statement.kind,
         crate::burn::quoted(ctx.tx, message)?,
-        paths,
+        &paths,
     );
     answer.limits.extend(limits.into_iter().map(str::to_owned));
+    answer
+        .limits
+        .push(rtk_retention::limits::CHAIN_LIMIT.into());
+    answer
+        .limits
+        .push(rtk_retention::limits::WITHHOLDING_LIMIT.into());
     Ok(answer)
 }

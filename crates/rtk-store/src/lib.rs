@@ -507,9 +507,28 @@ pub trait PrimaryStore: Send + Sync {
     ) -> impl Future<Output = StoreResult<Self::Txn>> + Send;
 }
 
+/// Reserved space registers for §18.4. A transfer blocks ordinary leases until
+/// authority replay applies the decision and clears the pending appointment.
+pub fn pending_transfer() -> DedupKey {
+    DedupKey(rtk_crypto::sha256(b"ratatoskr.store.pending-transfer"))
+}
+pub fn designated_broker() -> DedupKey {
+    DedupKey(rtk_crypto::sha256(b"ratatoskr.store.designated-broker"))
+}
+
 /// Methods available on a backend's sequenced transaction.
 /// Cancelling an in-flight operation invalidates this transaction.
 pub trait SequencedTxn: Sized + Send {
+    /// If the locked tip is unchanged, commit a pending appointment and advance
+    /// the holder by exactly one generation in this transaction (§18.4, §19).
+    fn transfer_space(
+        self,
+        _holder: BrokerId,
+        _next: Seq,
+        _appointment: Vec<u8>,
+    ) -> impl Future<Output = StoreResult<()>> + Send {
+        async { Err(StoreError::Refused(Outcome::CapabilityAbsent)) }
+    }
     /// Read applied journal records for this space or a non-space scope without borrowing
     /// another writer or pool connection. The broker settles blocked scopes first.
     fn journal_values(

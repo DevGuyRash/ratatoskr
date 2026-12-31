@@ -32,6 +32,8 @@ pub struct JoinRequestView {
     pub destinations: Vec<DeclaredDestination>,
     /// The requester's own words, at the lowest trust floor.
     pub untrusted_note: String,
+    /// Provenance of the note, independent of the identity checks above.
+    pub trust_floor: super::TrustFloorView,
     #[schemars(with = "Via<Timestamp>")]
     pub expires: Timestamp,
     /// Somebody approved it, and nobody came in by it yet: `join.approve` with `approve` false

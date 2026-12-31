@@ -143,7 +143,9 @@ pub(crate) fn verify(
     creator: PrincipalId,
     signed: &Signed<AuthoritySnapshot>,
 ) -> Result<()> {
-    if !crate::governance::signed_by(ctx, creator, |key| Ok(signed.verify(key).map(|_| ())?))? {
+    if !crate::governance::signed_by(ctx, creator, |key| Ok(signed.verify(key).map(|_| ())?))?
+        && !crate::succession::agreed_snapshot(ctx, space, signed)?
+    {
         return Err(Outcome::PolicyDenied.into());
     }
     check(ctx, space, &signed.statement)
@@ -190,7 +192,10 @@ fn validate_rules(
         .clone()
         .unwrap_or_else(|| record.policy.rights_at(principal, ctx.now));
     for grant in &rules.grants {
-        if grant.grantee != principal
+        if matches!(
+            grant.target,
+            rtk_policy::GrantTarget::TemplatePublisher { .. }
+        ) || grant.grantee != principal
             || grant.issued_at > ctx.now.saturating_add(crate::governance::CLOCK_SKEW)
         {
             return Err(Outcome::PolicyDenied.into());
@@ -568,7 +573,16 @@ pub(crate) fn may(
     principal: PrincipalId,
     right: &Right,
 ) -> Result<bool> {
-    if !record.policy.holds_at(principal, right.as_str(), ctx.now) {
+    may_at(record, principal, right, ctx.now)
+}
+
+pub(crate) fn may_at(
+    record: &SpaceRecord,
+    principal: PrincipalId,
+    right: &Right,
+    at: Timestamp,
+) -> Result<bool> {
+    if !record.policy.holds_at(principal, right.as_str(), at) {
         return Ok(false);
     }
     let rules = rules_of(record, principal);
@@ -579,7 +593,7 @@ pub(crate) fn may(
     Ok(!rules
         .as_ref()
         .is_some_and(|rules| rules.restrictions.stops(right.as_str()))
-        && InheritedConstraints::new(constraints_on(record, principal, ctx.now)).permits(
+        && InheritedConstraints::new(constraints_on(record, principal, at)).permits(
             &operation,
             rules.as_ref().and_then(|rules| rules.member.as_ref()),
             rtk_types::EffectClass::E1,

@@ -176,7 +176,6 @@ where
             ceiling_at: None,
             locked: false,
             gateway_accepted: false,
-            approval_required: false,
             approved_scope: None,
             confirmed_scope: None,
         },
@@ -205,7 +204,7 @@ where
             .append_cas(
                 scope,
                 head.position + 1,
-                SequencerLease::new(Generation(1), broker),
+                SequencerLease::new(head.generation, broker),
                 head.hash,
                 journal_event.dedup_key().unwrap(),
                 journal_event.to_body().unwrap(),

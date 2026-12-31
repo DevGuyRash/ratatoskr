@@ -115,6 +115,18 @@ pub fn own_installer() -> Option<PathBuf> {
 pub(super) fn service_directory(name: &str) -> PathBuf {
     data().join("services").join(name)
 }
+/// The Windows service of the sandbox launcher, and its account's name.
+pub const LAUNCHER: &str = "rtk-launcher";
+/// The path that names the pipe the sandbox launcher takes orders on.
+pub fn launcher_socket() -> PathBuf {
+    service_directory(LAUNCHER)
+        .join("run")
+        .join("launcher.sock")
+}
+/// The saved image of the machines it starts.
+pub(crate) fn agent_image() -> PathBuf {
+    prefix().join("agent-image.tar")
+}
 /// The full SID of a service's virtual account, which exists as long as the service does.
 pub(super) fn service_account(name: &str) -> Result<String> {
     rtk_ipc::account_named(&format!(r"NT SERVICE\{name}"))
@@ -136,6 +148,13 @@ impl Service {
         service_directory(&self.user())
             .join("run")
             .join("rtkd.sock")
+    }
+    /// The path that names the pipe it takes in the starter of its operator by
+    /// ([`crate::agent::starter`]).
+    pub fn starter_socket(self) -> PathBuf {
+        service_directory(&self.user())
+            .join("run")
+            .join("starter.sock")
     }
     /// The directory the keys of the custodian that serves it are under: private to that
     /// custodian's account, and what a client observes to verify that they are.
@@ -334,6 +353,26 @@ impl Installation {
     pub fn operator_uid(&self) -> u32 {
         self.operator
     }
+    /// Whether `uid` is an account of this installation's services and custodians.
+    pub(crate) fn is_service(&self, uid: u32) -> bool {
+        self.launcher_clients()
+            .is_ok_and(|accounts| accounts.contains(&uid))
+    }
+    /// The account of the sandbox launcher, where this installation has one.
+    pub(crate) fn launcher_uid(&self) -> Result<u32> {
+        if !self.receipt.files.contains_key(&agent_image()) {
+            return Err(Error::absent(super::NO_AGENT_IMAGE));
+        }
+        Ok(rtk_ipc::account_id(&service_account(LAUNCHER)?)?)
+    }
+    /// Who may order a machine.
+    pub(crate) fn launcher_clients(&self) -> Result<Vec<u32>> {
+        let mut accounts = Vec::new();
+        for service in self.receipt.services()? {
+            accounts.extend([self.service_uid(service)?, self.custodian_uid(service)?]);
+        }
+        Ok(accounts)
+    }
     /// The account of the custodian that serves `service`.
     pub fn custodian_uid(&self, service: Service) -> Result<u32> {
         self.account(service, &service.custodian_user())
@@ -418,7 +457,7 @@ impl Installation {
 
     /// Whether this process runs the installed executable, which only administrators can replace.
     pub fn verify_self(&self) -> Result<()> {
-        let own = std::env::current_exe()?.canonicalize()?;
+        let own = crate::process::program()?.canonicalize()?;
         if own != executable().canonicalize()? || file_digest(File::open(own)?)? != self.build {
             return Err(Error::absent(
                 "this process is not running the installed executable",
@@ -545,8 +584,8 @@ pub fn administered(state: &Path) -> Result<Option<Service>> {
 struct Work {
     /// The Windows service's name.
     name: String,
-    /// The installed service it is, or whose custodian it is.
-    service: Service,
+    /// The installed service it is, or whose custodian it is. The sandbox launcher is neither.
+    service: Option<Service>,
     body: Box<dyn FnOnce() -> Result<()> + Send>,
 }
 static WORK: Mutex<Option<Work>> = Mutex::new(None);
@@ -605,7 +644,9 @@ fn service_main(_: Vec<OsString>) {
         return;
     };
     let _ = STATUS.set(handle);
-    let _ = SERVING.set(work.service);
+    if let Some(service) = work.service {
+        let _ = SERVING.set(service);
+    }
     report(ServiceState::StartPending, 0);
     let ended = std::thread::Builder::new()
         .stack_size(rtk_env::STACK)
@@ -633,7 +674,7 @@ fn service_main(_: Vec<OsString>) {
 /// the service manager stops it.
 pub fn run_as_service(
     name: String,
-    service: Service,
+    service: Option<Service>,
     body: impl FnOnce() -> Result<()> + Send + 'static,
 ) -> Result<()> {
     *WORK.lock().unwrap_or_else(PoisonError::into_inner) = Some(Work {

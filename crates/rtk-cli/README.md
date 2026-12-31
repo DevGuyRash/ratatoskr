@@ -177,7 +177,7 @@ The installed service runs under an account of its own and starts nothing in you
    pass_environment = ["CODEX_HOME"]   # further variables of your session
    ```
 
-3. `systemctl --user enable --now rtkd-starter`
+3. `systemctl --user enable --now rtkd-starter`. On macOS and Windows the installer has done this.
 
 The service never names a program, and a `command` in its configuration starts nothing. Until your session is there, wakes wait in the inbox and `rtk --service endpoint adapter status` says so. An agent ends with your session. To have agents woken while you are not logged in, an administrator runs `loginctl enable-linger` for your account. After you point `agents.toml` at another program because one failed to start, the next try can take up to five minutes. An agent started this way counts as X0, also when it is confined: that it is confined is only your account's word to the service. A confined agent's workspace must not hold `~/.config/ratatoskr`, and it finds `rtk` where the `PATH` of your session has it.
 
@@ -438,7 +438,7 @@ Closing introductions with `rtk consent broker-filter` keeps out strangers. A me
 
 If a declared custodian uses a device operated by an organization, the space label and `rtk archive read` name that organization. Principal-held keys do not give the principal’s home organization access.
 
-An archive starts with opt-in. Shortening its retention cannot admit messages that were ineligible when sent. A new default burn trigger applies to future messages. Lowering the ceiling below an archived message’s lifetime deletes its wrapped key on compliant devices, even if the restriction is later lifted.
+An archive starts with opt-in. Shortening its retention cannot admit messages that were ineligible when sent. A new default burn trigger applies to future messages. To give existing messages the same time limit, set `existing_messages` to `confirm-irreversible` in `rtk space policy-set-envelope --args`; `preview` only shows the warning. This cannot be undone. It reaches back to the last message your device had when you confirmed, and it deletes the archived copies of those messages at once, imported ones too. Messages after that point stay archived if they were eligible when sent. Lowering the ceiling below an archived message’s lifetime deletes its wrapped key on compliant devices, even if the restriction is later lifted.
 
 `rtk archive read` shows what a space's custodians archived, including messages sent before you joined or while a restored device was away. It says `complete` once every custodian that could have more has answered; until then `unanswered` names those still to answer, and `owed` counts the messages nobody has accounted for. `omitted` counts what the custodians say is not archived, such as controls and messages with a burn class. A custodian runs `rtk archive rotate` to destroy the key its burned entries were wrapped to.
 

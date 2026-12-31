@@ -80,6 +80,14 @@ fn reference_ssh_and_openpgp_attestations_create_verified_external_bindings() {
             direction: "controller-to-external",
         };
         let controller_signature = controller.sign(ATTESTATION, &body).unwrap();
+        let (direction, request) =
+            IdentityAttestation::agent_request(principal(), &key, at(1), at(1000), &controller)
+                .unwrap();
+        assert_eq!(
+            direction,
+            AttestationSignature::Ed25519(controller_signature)
+        );
+        assert_eq!(request, bytes);
         assert_eq!(
             signed_bytes(
                 ATTESTATION,

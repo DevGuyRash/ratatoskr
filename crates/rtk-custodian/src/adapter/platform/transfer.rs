@@ -130,6 +130,20 @@ pub(super) fn object(status: u16, body: &[u8]) -> Result<Value> {
     }
     serde_json::from_slice(body).map_err(|_| fixed_error())
 }
+/// Escape control tokens before applying Slack's truncation threshold. Upload
+/// links are already URLs and must not be escaped a second time.
+pub fn slack_text<'a>(text: &str, links: impl IntoIterator<Item = &'a str>) -> Option<String> {
+    let mut rendered = text
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    for link in links {
+        rendered.push('\n');
+        rendered.push_str(link);
+    }
+    (rendered.chars().count() <= 40_000).then_some(rendered)
+}
+
 fn slack_response(body: &[u8]) -> Result<()> {
     let json: Value =
         serde_json::from_slice(body).map_err(|_| Error::unknown("unreadable Slack response"))?;
@@ -303,7 +317,7 @@ impl Custodian {
             request_bytes: MAX_DOCUMENT,
             // A sync also carries what other servers put into their invitations.
             response_bytes: if plan.platform == "matrix"
-                && matches!(plan.request, Request::Poll { .. })
+                && path.starts_with("/_matrix/client/v3/sync?")
             {
                 super::matrix::MAX_SYNC
             } else {
@@ -549,9 +563,7 @@ impl Custodian {
             .await;
         }
         // A Matrix user ID begins with `@`; every other address there is a room.
-        if let Request::Post { target, .. }
-        | Request::Upload { target, .. }
-        | Request::Delete { target, .. } = &plan.request
+        if let Request::Post { target, .. } | Request::Upload { target, .. } = &plan.request
             && plan.platform == "matrix"
             && target.starts_with('@')
         {
@@ -672,11 +684,28 @@ impl Custodian {
                 self.telegram_updates(plan, dest, value, received, cursor.as_deref())
                     .await
             }
-            Request::Messages { room, from, to } => {
-                self.matrix_messages(plan, dest, value, received, room, from, to)
+            Request::Messages {
+                room,
+                from,
+                to,
+                invited,
+            } => {
+                self.matrix_messages(plan, dest, value, received, room, from, to, *invited)
                     .await
             }
             Request::Delete { target, post } => {
+                let (target, post) = if plan.platform == "matrix" {
+                    let (room, events) = post.split_once(' ').ok_or_else(outside)?;
+                    if room.is_empty()
+                        || events.is_empty()
+                        || (!target.starts_with('@') && room != target)
+                    {
+                        return Err(outside());
+                    }
+                    (room, events)
+                } else {
+                    (target.as_str(), post.as_str())
+                };
                 self.delete_parts(plan, dest, value, received, target, post)
                     .await
             }
@@ -797,16 +826,18 @@ impl Custodian {
                 let mut text = text.clone();
                 let (path, body, content_type) = match plan.platform.as_str() {
                     "slack" => {
-                        // Platform control tokens must remain literal mirrored prose.
-                        text = text
-                            .replace('&', "&amp;")
-                            .replace('<', "&lt;")
-                            .replace('>', "&gt;");
-                        for uploaded in &uploads {
-                            if let Some(url) = uploaded.get("url").and_then(Value::as_str) {
-                                text.push_str(&format!("\n{url}"));
+                        let links = uploads
+                            .iter()
+                            .filter_map(|file| file.get("url").and_then(Value::as_str));
+                        text = slack_text(&text, links).ok_or_else(|| {
+                            if uploads.is_empty() {
+                                outside()
+                            } else {
+                                Error::unknown(
+                                    "Slack text with uploaded links exceeds the message limit",
+                                )
                             }
-                        }
+                        })?;
                         (
                             "/api/chat.postMessage".into(),
                             json_bytes(
@@ -1064,6 +1095,8 @@ impl Custodian {
     ) -> Result<Value> {
         match plan.platform.as_str() {
             "matrix" => {
+                self.matrix_require_plaintext(plan, dest, value, received, target)
+                    .await?;
                 let (status, body) = self
                     .matrix_upload(plan, dest, value, received, file)
                     .await?;

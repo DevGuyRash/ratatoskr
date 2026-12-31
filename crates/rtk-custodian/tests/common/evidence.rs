@@ -85,6 +85,7 @@ fn header(
         space: space(),
         thread: rtk_types::ThreadId::from_bytes([8; 16]),
         sender_device: device_of(sender),
+        file_commitment: None,
         kind,
         op_class,
         request_id,
@@ -209,6 +210,7 @@ impl SignedSpace {
         let space = q.spaces[0];
         let snapshot = FeedSnapshot {
             custody: Some(self.head(space)),
+            home: None,
             nonce: q.nonce,
             device: q.device,
             spaces: q.spaces,

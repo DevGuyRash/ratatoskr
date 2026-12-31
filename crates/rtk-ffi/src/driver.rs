@@ -3,26 +3,27 @@
 use rtk_proto::{Frame, FrameTransport, TransportError};
 use rtk_sdk::{BrokerClient, Connector, Endpoint, Result};
 use rtk_types::Outcome;
+use std::sync::Arc;
 use tokio::sync::watch;
 
 pub(crate) struct Driver {
-    client: BrokerClient,
+    client: Arc<BrokerClient>,
     stop: watch::Sender<bool>,
 }
 
 impl Driver {
     pub(crate) fn start<C: Connector>(endpoint: Endpoint, connector: C) -> Self {
         let (stop, receiver) = watch::channel(false);
-        let client = BrokerClient::start(
+        let client = Arc::new(BrokerClient::start(
             endpoint,
             ClosingConnector {
                 inner: connector,
                 stop: receiver,
             },
-        );
+        ));
         Self { client, stop }
     }
-    pub(crate) fn client(&self) -> &BrokerClient {
+    pub(crate) fn client(&self) -> &Arc<BrokerClient> {
         &self.client
     }
     pub(crate) fn flush(&self) {
@@ -30,7 +31,8 @@ impl Driver {
     }
     pub(crate) async fn close(self) {
         self.stop.send_replace(true);
-        self.client.close().await;
+        // Refused only when the driver has ended already.
+        let _ = self.client.stop().await;
     }
 }
 

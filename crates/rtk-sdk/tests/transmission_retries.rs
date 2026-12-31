@@ -441,11 +441,152 @@ async fn explicit_overload_refusals_do_not_consume_the_ambiguous_attempt_cap() {
     client.close().await;
 }
 
+// Stop one authenticated session immediately after transmitting its first
+// message. The other session can finish a complete pass before it resumes.
+struct Pause<T>(T, Option<Arc<tokio::sync::Notify>>);
+
+impl<C: rtk_sdk::Connector> rtk_sdk::Connector for Pause<C> {
+    type Transport = Pause<C::Transport>;
+    async fn connect(&mut self) -> rtk_sdk::Result<(Self::Transport, Option<[u8; 32]>)> {
+        let (wire, exporter) = self.0.connect().await?;
+        Ok((Pause(wire, self.1.take()), exporter))
+    }
+}
+impl<T: rtk_proto::FrameTransport> rtk_proto::FrameTransport for Pause<T> {
+    fn max_frame_len(&self) -> usize {
+        self.0.max_frame_len()
+    }
+    async fn recv(&mut self) -> Result<rtk_proto::Frame, rtk_proto::TransportError> {
+        self.0.recv().await
+    }
+    async fn send(&mut self, frame: rtk_proto::Frame) -> Result<(), rtk_proto::TransportError> {
+        let message = rtk_sdk::SessionBatch::open(&frame).is_ok_and(|batch| {
+            batch
+                .statement
+                .frames
+                .iter()
+                .any(|f| f.is::<rtk_proto::SendMessage>())
+        });
+        self.0.send(frame).await?;
+        if message && let Some(gate) = self.1.take() {
+            gate.notified().await;
+        }
+        Ok(())
+    }
+}
+
+// A pre-existing pin isolates the send-window test from voting. The end-to-end
+// succession test obtains this state through both principals' actual approvals.
+fn pin_route(member: &Member, space: rtk_types::SpaceId, old: &Pki, new: &Pki) {
+    #[derive(serde::Serialize)]
+    struct Move {
+        eligible: std::collections::BTreeSet<rtk_proto::BrokerId>,
+        previous: rtk_crypto::VerifyingKey,
+        successor: rtk_crypto::VerifyingKey,
+        installed: rtk_proto::Signed<rtk_broker::succession::Installed>,
+    }
+    let successor = new.broker.verifying_key();
+    let statement = rtk_delivery::SuccessionStatement {
+        selection: None,
+        space,
+        new_broker: rtk_proto::BrokerId::from_key(&successor),
+        generation: rtk_types::Generation(1),
+        anchor: rtk_delivery::Anchor {
+            seq: rtk_types::Seq(0),
+            hash: [0; 32],
+        },
+    };
+    let installed = rtk_proto::Signed::sign(
+        rtk_broker::succession::Installed(statement, member.endpoint.now(), successor),
+        &new.broker,
+    )
+    .unwrap();
+    let db = rusqlite::Connection::open(&member.db).unwrap();
+    db.execute(
+        "INSERT INTO sdk_records(kind,key,value) VALUES('succession-moves',?1,?2)",
+        rusqlite::params![
+            space.as_bytes(),
+            rtk_codec::to_vec(&vec![Move {
+                eligible: [rtk_proto::BrokerId::from_key(&successor)].into(),
+                previous: old.broker.verifying_key(),
+                successor,
+                installed
+            }])
+            .unwrap()
+        ],
+    )
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn after_restart_a_push_reads_only_the_pinging_servers_spaces() {
+    let clock = ManualClock::new(Timestamp::from_millis(1_800_000_000_000));
+    let pki = Pki::new(Arc::new(clock.clone()));
+    let mut next = Pki::new(Arc::new(clock));
+    next.broker = rtk_crypto::SigningKey::generate(
+        &mut rtk_crypto::SeededRng::from_seed([72; 32]),
+        rtk_crypto::KeyClass::Broker,
+    );
+    let home = pki.sqlite_broker();
+    let other = next.sqlite_broker();
+    let mut member = Member::enroll(&pki, 8914, PrincipalKind::Human).await;
+    let make = async || {
+        member
+            .endpoint
+            .create_space(
+                pki.template(rtk_policy::SpaceTemplate::Solo),
+                SpaceKind::Solo,
+            )
+            .await
+            .unwrap()
+    };
+    let (stayed, moved) = (make().await, make().await);
+    pin_route(&member, moved, &pki, &next);
+    member
+        .reopen_with_wake(
+            &pki,
+            rtk_sdk::WakeLimits {
+                per_sender: 8,
+                per_recipient: 8,
+                window: DurationMs::from_secs(60),
+            },
+        )
+        .await;
+    let local = BrokerClient::start(member.endpoint.clone(), home.connector());
+    let successor =
+        BrokerClient::start_successor(member.endpoint.clone(), other.connector(), moved);
+    local.connected(WAIT).await.unwrap();
+    successor.connected(WAIT).await.unwrap();
+    // Automatic resume can consume a one-shot refusal. Observe the actual
+    // cursor requests on each connection, after outstanding reads finish.
+    local.read_through(stayed, WAIT).await.unwrap();
+    successor.read_through(moved, WAIT).await.unwrap();
+    for (client, broker, expected) in [(&local, &home, stayed), (&successor, &other, moved)] {
+        let _ = broker.take_cursor_reads(member.device).await;
+        assert_eq!(
+            client.receive_push_ping(WAIT).await.unwrap(),
+            rtk_sdk::PingDecision::Fetch
+        );
+        assert_eq!(
+            broker.take_cursor_reads(member.device).await,
+            [expected].into()
+        );
+    }
+    local.close().await;
+    successor.close().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unanswered_live_send_can_be_redriven_after_its_horizon() {
     let clock = ManualClock::new(Timestamp::from_millis(1_800_000_000_000));
     let pki = Pki::new(Arc::new(clock.clone()));
-    let broker = pki.sqlite_broker();
+    let home = pki.sqlite_broker();
+    let mut next = Pki::new(Arc::new(clock.clone()));
+    next.broker = rtk_crypto::SigningKey::generate(
+        &mut rtk_crypto::SeededRng::from_seed([76; 32]),
+        rtk_crypto::KeyClass::Broker,
+    );
+    let broker = next.sqlite_broker();
     let member = Member::enroll(&pki, 8904, PrincipalKind::Human).await;
     retry::set_retry_policy(&member, policy(100, DurationMs::from_secs(1)));
     let space = member
@@ -458,7 +599,22 @@ async fn an_unanswered_live_send_can_be_redriven_after_its_horizon() {
         .unwrap();
     let thread = member.endpoint.space_info(space).await.unwrap().main_thread;
     broker.overload_sends(100, true);
-    let client = BrokerClient::start(member.endpoint.clone(), broker.connector());
+    let other = member
+        .endpoint
+        .create_space(
+            pki.template(rtk_policy::SpaceTemplate::Solo),
+            SpaceKind::Solo,
+        )
+        .await
+        .unwrap();
+    assert_ne!(space, other);
+    pin_route(&member, space, &pki, &next);
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let client = BrokerClient::start_successor(
+        member.endpoint.clone(),
+        Pause(broker.connector(), Some(gate.clone())),
+        space,
+    );
     client.connected(WAIT).await.unwrap();
     let submission = rtk_types::RequestId::from_bytes([94; 16]);
     let id = member
@@ -494,10 +650,23 @@ async fn an_unanswered_live_send_can_be_redriven_after_its_horizon() {
         .redrive_submission(space, submission)
         .await
         .unwrap();
+    let beside = BrokerClient::start(member.endpoint.clone(), home.connector());
+    beside.connected(WAIT).await.unwrap();
+    let elsewhere = member.endpoint.space_info(other).await.unwrap().main_thread;
+    let independent = member
+        .endpoint
+        .send_text(other, elsewhere, "home".into())
+        .await
+        .unwrap();
+    beside.wait_accepted(independent, WAIT).await.unwrap();
+    assert_eq!(home.send_attempts(), 1);
+    assert_eq!(broker.send_attempts(), 1);
+    gate.notify_one();
     client.flush();
     client.wait_accepted(id, WAIT).await.unwrap();
     client.wait_accepted(later, WAIT).await.unwrap();
     assert_eq!(broker.send_attempts(), 3);
+    beside.close().await;
     client.close().await;
 }
 

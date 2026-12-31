@@ -51,6 +51,9 @@ fn judge(ctx: &mut Ctx<'_>, space: SpaceId, entry: &Entry, log: Log) -> Result<J
         return Ok(Judged::Verified(None));
     };
     let seq = tombstone.statement.seq;
+    if crate::succession::archive(ctx.tx, space)?.is_some_and(|(_, through, _)| seq > through) {
+        return Ok(Judged::Verified(None));
+    }
     if crate::receive::message(ctx.tx, space, seq)?.is_none() {
         // The log has not brought the message, or passed it before this device joined.
         let ahead = seq > crate::space::load(ctx.tx, space)?.cursor;
@@ -94,7 +97,10 @@ fn refuse(ctx: &mut Ctx<'_>, space: SpaceId, entry: &Entry, seq: Seq) -> Result<
 
 /// Whether the log is applied past everything decided at `time`.
 pub(crate) fn passed(ctx: &Ctx<'_>, space: SpaceId, time: Timestamp) -> Result<bool> {
-    Ok(crate::receive::applied_until(ctx.tx, space)?.is_some_and(|at| at > time))
+    // The opening fixed the entire applicable policy prefix. No later
+    // source message can change the decision or release a parked proof.
+    Ok(crate::succession::retired(ctx.tx, space)?
+        || crate::receive::applied_until(ctx.tx, space)?.is_some_and(|at| at > time))
 }
 
 /// Whether any burn arrived ahead of the log and still waits for it.
@@ -223,7 +229,7 @@ fn settle_one(
     log: Log,
 ) -> Result<std::result::Result<(), Outcome>> {
     entry
-        .verify(&crate::sequencer::key(ctx, space)?)
+        .verify(&crate::succession::retention_key(ctx, space)?)
         .map_err(|_| crate::store::corrupt("unverified burn"))?;
     let Some((tombstone, annotation)) = &entry.statement.proof else {
         ctx.tx.delete(UNVERIFIED, key)?;
@@ -256,6 +262,23 @@ fn settle_one(
     ctx.tx.delete(WAITING, &message)?;
     ctx.tx.delete(PENDING, &message)?;
     Ok(Ok(()))
+}
+
+/// Neither a failed read nor a notice without its deletion proof
+/// establishes a complete burn feed (§8.5).
+pub(crate) fn pending(ctx: &Ctx<'_>, space: SpaceId) -> Result<bool> {
+    Ok(unread(ctx.tx, space)?
+        || ctx.tx.any_with_prefix(PENDING, space.as_bytes())? && !closed(ctx.tx, space)?)
+}
+
+/// Revisit outstanding old-writer proofs in the replacement's signed
+/// projection. Keep the old feed floor, waiting markers and all erasures.
+pub(crate) fn retire(tx: &crate::store::Tx<'_>, space: SpaceId) -> Result<()> {
+    if tx.any_with_prefix(UNVERIFIED, space.as_bytes())? {
+        tx.delete_prefix(UNVERIFIED, space.as_bytes())?;
+        tx.delete("native-burn-private-anchors-v2", space.as_bytes())?;
+    }
+    Ok(())
 }
 
 /// Judge again what waited.
@@ -437,7 +460,7 @@ pub(crate) fn finish(
 
 /// What a complete replay of a space's deletions covers.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Coverage {
+pub(crate) enum Coverage {
     /// The broker signs how long the log is.
     Whole,
     /// The broker lost messages of the space. Every deletion is there.
@@ -498,12 +521,18 @@ impl BrokerClient {
     /// Replay the burn feeds of the spaces the own broker sequences. Those of a partner's are read
     /// with the rest of what its broker says ([`Self::follow_partners`]).
     pub async fn synchronize_burns(&self) -> Result<()> {
+        let scope = self.successor_space;
         let spaces = self
             .endpoint
-            .run(|ctx| {
+            .run(move |ctx| {
+                let (route, _) = crate::succession::Route::load(ctx, scope)?;
                 let mut spaces = Vec::new();
                 for record in crate::space::all(ctx.tx)? {
-                    if record.is_followed()
+                    if (route.serves(record.space)
+                        || route
+                            .archive
+                            .is_some_and(|(source, _)| source == record.space))
+                        && record.is_followed()
                         && crate::sequencer::partner(ctx.tx, record.space)?.is_none()
                         && !crate::native_broker::is_unpublished(ctx.tx, record.space)?
                     {
@@ -519,6 +548,13 @@ impl BrokerClient {
     pub(crate) async fn synchronize_burns_in(&self, spaces: Vec<SpaceId>) -> Result<()> {
         for space in spaces {
             let result = self.synchronize_space_burns(space).await;
+            // Persist the failure on either route. A scoped caller has no
+            // unrelated work and needs the cause before trying again.
+            let failure = result
+                .as_ref()
+                .err()
+                .filter(|_| self.successor_space == Some(space))
+                .map(HasOutcome::outcome);
             let told = self
                 .endpoint
                 .run_changed(move |ctx| {
@@ -556,6 +592,12 @@ impl BrokerClient {
                     Ok(told)
                 })
                 .await?;
+            if let Some(outcome) = failure {
+                return Err(SdkError::RecoveryStep {
+                    outcome,
+                    reason: "The sequencer could not verify this space’s burn history. Ask its operator to check continuity of the authority journal and member feed, then refresh again.",
+                });
+            }
             if let (Some(loss), Some(status)) = (told, self.status_tx.upgrade()) {
                 crate::client::publish_regression(&status, space, loss);
             }
@@ -564,7 +606,10 @@ impl BrokerClient {
     }
 
     /// Replay the deletions of one space, and whether the broker signs how long its log is.
-    async fn synchronize_space_burns(&self, space: rtk_types::SpaceId) -> Result<Coverage> {
+    pub(crate) async fn synchronize_space_burns(
+        &self,
+        space: rtk_types::SpaceId,
+    ) -> Result<Coverage> {
         let lock = {
             let mut locks = self
                 .endpoint
@@ -684,7 +729,7 @@ impl BrokerClient {
             let (complete, loss) = self
                 .endpoint
                 .run_changed(move |ctx| {
-                    let sequencer = crate::sequencer::key(ctx, space)?;
+                    let sequencer = crate::succession::retention_key(ctx, space)?;
                     let page = answer.read(&sequencer)?;
                     if page.query.space != query.space
                         || page.query.after != query.after
@@ -842,6 +887,16 @@ impl BrokerClient {
                         return Err(Outcome::PolicyInputStale.into());
                     }
                     ctx.tx.put(kind::BURN_FEED, space.as_bytes(), &feed)?;
+                    if complete && through > query.after {
+                        rtk_env::log::note!(
+                            Debug,
+                            rtk_env::log::Step::Journal,
+                            "comparing newly applied burn prefix",
+                            space,
+                            through
+                        );
+                        crate::verification::judge_waiting(ctx)?;
+                    }
                     Ok(Ok((complete, loss)))
                 })
                 .await?

@@ -15,6 +15,7 @@ calls = ["dep:rtk-calls"]
 # Hooks that let a test play a dishonest member (a committer that lies in the state it hands over).
 # The tests that need them run with this feature, which rtk-e2e enables in a workspace-wide run.
 test-support = []
+test-clock = ["rtk-env/test-clock"]
 acme = ["rtk-net/acme"]
 ohttp = ["rtk-net/ohttp", "dep:rustls"]
 openpgp = ["rtk-identity/openpgp"]

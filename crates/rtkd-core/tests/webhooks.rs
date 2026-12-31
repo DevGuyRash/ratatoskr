@@ -2460,6 +2460,21 @@ async fn egress() {
             .is_empty()
     );
 
+    // The author has no access to the executor's private request.
+    awaited("the signed exposure in the source space", || async {
+        r.base
+            .bob
+            .endpoint
+            .message_disclosures(sent)
+            .await
+            .is_ok_and(|answer| {
+                answer
+                    .declared
+                    .iter()
+                    .any(|line| line.path == "webhook" && line.state == "possible")
+            })
+    })
+    .await;
     let waiting = r.undelivered(id, undecided).await.unwrap();
     assert_eq!(waiting.state, WebhookUndeliveredState::Retrying);
     assert_eq!(waiting.reason, Some(Outcome::PolicyStaleSyncRequired));
@@ -3137,7 +3152,27 @@ async fn burned() {
         let request = r.base.alice.endpoint.request_burn(message).await.unwrap();
         r.base.a.burn(request).await.unwrap();
     };
-    burn(settled).await;
+    let burned = completed(
+        r.alice
+            .call::<ops::Burn>(&rtk_api::dto::BurnRequest {
+                message: settled,
+                preserve_for_report: None,
+            })
+            .await
+            .reply,
+    );
+    let history = burned.disclosures.unwrap();
+    let webhooks: Vec<_> = history
+        .declared
+        .iter()
+        .filter(|entry| entry.path == "webhook")
+        .collect();
+    let [webhook] = webhooks.as_slice() else {
+        panic!("the source declaration and solo delivery are one exposure");
+    };
+    assert_eq!(webhook.state, "possible");
+    assert!(history.summary().contains(&r.url));
+    assert!(!history.summary().contains("secret plan"));
     awaited("the words to be gone", || async {
         !r.keeps("first secret")
     })

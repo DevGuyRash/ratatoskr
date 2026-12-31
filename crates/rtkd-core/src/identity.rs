@@ -118,6 +118,7 @@ async fn maintain_endpoint(
     #[cfg(any(
         target_os = "linux",
         target_os = "macos",
+        target_os = "freebsd",
         windows,
         feature = "remote-custodian"
     ))]
@@ -180,6 +181,7 @@ async fn maintain_endpoint(
     #[cfg(any(
         target_os = "linux",
         target_os = "macos",
+        target_os = "freebsd",
         windows,
         feature = "remote-custodian"
     ))]
@@ -208,7 +210,12 @@ async fn maintain_endpoint(
     {
         tracing::warn!(target: "rtk_service", %error, "the organization did not declare this device");
     }
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        windows
+    ))]
     if custodian_published
         && let Some(peer) = runtime.installed_custodian()
         && peer.checks_keys()
@@ -320,6 +327,17 @@ async fn declare(
         }
     }
     Ok(any)
+}
+
+/// Retry unfinished changes before preparing another removal. Each
+/// client covers only its installed spaces, independently of home (§18.4).
+pub(crate) async fn maintain_memberships(endpoint: &Endpoint, client: &BrokerClient) {
+    if let Err(error) = endpoint.finish_native_changes(client).await {
+        tracing::warn!(target: "rtk_service", outcome = %error.outcome(), "unanswered changes of spaces were not looked for");
+    }
+    if let Err(error) = endpoint.remove_departed(client).await {
+        tracing::warn!(target: "rtk_service", outcome = %error.outcome(), "revoked members were not looked for");
+    }
 }
 
 /// [`maintain`] for an endpoint, its sequencer session and the identity-authority key it holds.
@@ -2201,6 +2219,17 @@ pub(crate) async fn enroll_link(
     let shutdown = &context.lifecycle.shutdown;
     let endpoint = runtime.endpoint();
     let operation = OperationId::Enroll;
+    let class = context.caller.and_then(|c| c.frontend).map_or(
+        rtk_types::ClientClass::Native,
+        crate::frontend::FrontendClass::client_class,
+    );
+    if class == rtk_types::ClientClass::HostTrusting
+        && !matches!(link, EnrollLink::Offer { .. } | EnrollLink::Install { .. })
+    {
+        return Err(Error::denied(
+            "A hosted browser can link only through a compared host-trusting offer. Use an installed client for other enrollment ceremonies.",
+        ));
+    }
     match link {
         EnrollLink::OrgSignIn => completed(
             operation,
@@ -2301,12 +2330,17 @@ pub(crate) async fn enroll_link(
                 .change_recovery_code(&client, rotation.clone())
                 .await
                 .map_err(domain)?;
+            let without_backup = rotation.statement.backup_key.is_none();
             let note = if endpoint
                 .recovery_rotation_current(runtime.principal(), rotation)
                 .await
                 .map_err(domain)?
             {
-                "The new recovery code counts from now on. The old one still opens the backups made with it: make a new backup with the new code first, and only then destroy the old code and the old backups."
+                if without_backup {
+                    "The new recovery signer is in force. It supplied no backup key. Make a new backup under a passphrase before retiring your old code."
+                } else {
+                    "The new recovery code counts from now on. The old one still opens the backups made with it: make a new backup with the new code first, and only then destroy the old code and the old backups."
+                }
             } else {
                 EARLIER_CODE
             };
@@ -2353,7 +2387,10 @@ pub(crate) async fn enroll_link(
             let invitation = invitation
                 .decode()
                 .map_err(|_| Error::malformed("link invitation"))?;
-            let (offer, code) = endpoint.link_offer(invitation).await.map_err(link_error)?;
+            let (offer, code) = endpoint
+                .link_offer_for(invitation, class)
+                .await
+                .map_err(link_error)?;
             completed(
                 operation,
                 EnrollmentResult {
@@ -2959,9 +2996,14 @@ pub(crate) async fn enroll_link(
             install(runtime, shutdown, approval).await
         }
         EnrollLink::Install { approval } => {
-            let approval = approval
+            let approval: rtk_identity::LinkApproval = approval
                 .decode()
                 .map_err(|_| Error::malformed("link approval"))?;
+            if approval.certificate.statement.client_class != class {
+                return Err(Error::denied(
+                    "This certificate was approved for a different client class.",
+                ));
+            }
             install(runtime, shutdown, approval).await
         }
     }

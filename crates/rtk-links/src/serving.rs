@@ -90,7 +90,9 @@ impl<T: ApplyTxn> InventoryRows<T> {
             if d.link != id || d.space != self.space || d.expiry != expiry {
                 return Err(Error::new(Outcome::Fenced, "link index mismatch"));
             }
-            if row.state(self.now) == State::Live {
+            if row.state(self.now) == State::Live
+                && !crate::tickets::creator_left(&mut self.tx, &row).await?
+            {
                 return Ok(Some(row));
             }
         }
@@ -227,6 +229,7 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
         if let Some(ciphertext) = ciphertext {
             tx.put(box_key(id), ciphertext).await?;
         }
+        crate::tickets::bind_stay(&mut tx, &row.declaration).await?;
         index_link(
             &mut tx,
             row.declaration.space,
@@ -301,6 +304,7 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
                     *row.ips.entry(ip).or_default() += count;
                 }
             }
+            project_departure(&mut tx, &mut row).await?;
             rows.push(row);
         }
         Ok(rows)
@@ -362,6 +366,7 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
                 *row.ips.entry(ip).or_default() += count;
             }
         }
+        project_departure(&mut tx, &mut row).await?;
         Ok(Some(row))
     }
     /// Returns a uniform response after the same fixed response-time floor for all hidden
@@ -421,6 +426,7 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
             .await?
             .ok_or_else(Error::hidden)?;
         let mut row: LinkRecord = decode(&bytes)?;
+        project_departure(&mut tx, &mut row).await?;
         row.check(facts, now)?;
         if required.is_some() && required != row.view_kind {
             return Ok(pages::response(406, "text/plain", Vec::new()));
@@ -893,6 +899,15 @@ fn receipt_key(id: LinkId, redemption: u32) -> Result<DedupKey> {
         &(id, redemption),
     )?))
 }
+/// A departure is already sequenced. Project it even for a creator whose
+/// restored database predates the link, without overwriting a consumption.
+async fn project_departure(tx: &mut impl ApplyTxn, row: &mut LinkRecord) -> Result<()> {
+    if row.state == State::Live && crate::tickets::creator_left(tx, row).await? {
+        row.state = State::ServingRevoked;
+    }
+    Ok(())
+}
+
 pub fn row_key(id: LinkId) -> DedupKey {
     key(b"ratatoskr.link.row/1", id)
 }

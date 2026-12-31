@@ -976,6 +976,7 @@ impl Endpoint {
                     .run(move |ctx| crate::link_refusal::often(ctx, request))
                     .await?;
             let waiting = match &result {
+                Err(error @ crate::SdkError::CardsPending) => Some(error.to_string()),
                 Err(crate::SdkError::Link(error)) if error.reason == INVITE_WITHHELD => {
                     Some(INVITE_WITHHELD.to_owned())
                 }
@@ -1182,6 +1183,7 @@ impl Endpoint {
                     let until = match client.submit_redemption(link).await {
                         Ok(TicketAnswer::Reserved { until }) => Some(until),
                         Ok(TicketAnswer::Consumed { .. }) => None,
+                        Ok(TicketAnswer::OutcomeUnknown) => return Err(Outcome::Malformed.into()),
                         // The broker may have opened the exchange at an earlier try. It says there,
                         // to this device alone, what became of it since.
                         Err(error) if error.outcome() == Outcome::NotFound => {
@@ -1282,7 +1284,9 @@ impl Endpoint {
                     judged => judged?,
                 }
                 let ask = async {
-                    let answer = client.consume_ticket((**consume).clone(), None).await;
+                    let answer = client
+                        .consume_ticket((**consume).clone(), None, false)
+                        .await;
                     if answer.is_ok() {
                         rtk_env::failpoint!("link.after_use")?;
                     }
@@ -1509,6 +1513,10 @@ impl Endpoint {
                         }
                         if let Some(pending) = accepted(ctx, &invitation)? {
                             let offer = crate::JoinOffer {
+                                certification: crate::identity_bindings::certification(
+                                    ctx,
+                                    &invitation.statement.policy.policy,
+                                )?,
                                 egress: crate::egress::prepared_for(ctx, &invitation.statement)?,
                                 permission: space::journal_permission(
                                     ctx,

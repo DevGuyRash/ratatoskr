@@ -478,6 +478,44 @@ async fn a_code_hands_over_to_the_next_one() {
             .len(),
         2
     );
+    // A device and the current code can also rotate to a non-exportable signer.
+    let token = rtk_crypto::SigningKey::generate(
+        &mut SeededRng::from_u64(879),
+        rtk_crypto::KeyClass::RecoverySigner,
+    );
+    let token_key = token.verifying_key();
+    let change = signed(
+        RecoveryKeyRotation {
+            backup_key: None,
+            principal,
+            new_key: token_key,
+            old_key: Some(last.verifying_key()),
+            rotated_at: in_force().await.not_before,
+        },
+        &last,
+    );
+    alice
+        .endpoint
+        .change_recovery_code(&client, change)
+        .await
+        .unwrap();
+    let asked = in_force().await;
+    assert_eq!(asked.signer, token_key);
+    let replacement = fresh(33);
+    let request = RecoveryKeyRotation {
+        backup_key: None,
+        principal,
+        new_key: replacement.verifying_key(),
+        old_key: Some(token_key),
+        rotated_at: asked.not_before,
+    };
+    let authorized = rtk_proto::Signed::sign(request, &token).unwrap();
+    alice
+        .endpoint
+        .change_recovery_code(&client, authorized)
+        .await
+        .unwrap();
+    assert_eq!(in_force().await.signer, replacement.verifying_key());
     client.close().await;
 }
 

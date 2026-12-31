@@ -285,8 +285,9 @@ pub(crate) fn access(
         && !inspect_disclosure
         && match &intent.object {
             DisclosedObject::Message(message) => {
-                message.space == space
-                    && crate::receive::message(ctx.tx, space, message.seq)?
+                crate::space::find(ctx.tx, message.space)?
+                    .is_some_and(|source| source.policy.holds_at(principal, "read", ctx.now))
+                    && crate::receive::message(ctx.tx, message.space, message.seq)?
                         .is_some_and(|held| held.reference() == *message && visible_object(&held))
             }
             DisclosedObject::ThreadRange { thread, from, to } => {

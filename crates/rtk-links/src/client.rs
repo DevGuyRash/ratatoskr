@@ -4,6 +4,54 @@ use rtk_net::{HttpRequest, Limits, Network, SendProgress};
 use rtk_types::Outcome;
 use zeroize::Zeroizing;
 
+/// The machine-readable L0 page (§13.9). These are discovery hints. A requester
+/// must verify the admission key against the current signed space card before use.
+pub const HANDLE: &str = "application/vnd.ratatoskr.admission-handle";
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct AdmissionHandle {
+    pub link: rtk_types::LinkId,
+    pub space: rtk_types::SpaceId,
+    pub key: rtk_crypto::X25519Public,
+}
+
+pub async fn fetch_handle(
+    network: &Network,
+    url: &crate::urls::PublicLinkUrl,
+) -> Result<AdmissionHandle> {
+    let mut request = HttpRequest::new(
+        http::Method::GET,
+        url.destination()?,
+        Zeroizing::new(vec![]),
+    );
+    request
+        .headers
+        .insert(http::header::ACCEPT, http::HeaderValue::from_static(HANDLE));
+    let response = network
+        .send(
+            request,
+            Limits {
+                response_bytes: 4096,
+                ..Default::default()
+            },
+            SendProgress::default(),
+        )
+        .await?;
+    if response.status != http::StatusCode::OK
+        || response
+            .headers
+            .get(http::header::CONTENT_TYPE)
+            .is_none_or(|value| value != HANDLE)
+    {
+        return Err(Error::hidden());
+    }
+    let handle: AdmissionHandle = rtk_codec::from_slice(&response.body)?;
+    if handle.link != url.id() {
+        return Err(Error::new(Outcome::TargetMismatch, "admission handle"));
+    }
+    Ok(handle)
+}
+
 /// A message reader only accepts a sealed snapshot. On POST also send the selector as
 /// the body so a broker unaware of this request cannot mistake it for an empty redemption.
 pub const SNAPSHOT_BOX: &str = "application/vnd.ratatoskr.snapshot+age";
@@ -51,6 +99,22 @@ pub async fn fetch_box(
     .await
 }
 
+/// Resolve a short name before checking the requested identifier. A caller can then
+/// choose the final origin's network and reject a mismatch before a consuming POST.
+pub async fn resolve_box(network: &Network, url: &mut OpenUrl) -> Result<()> {
+    if url.verify_final_origin().is_err() {
+        let location =
+            shortener_location(network, url.destination().clone(), Limits::default()).await?;
+        url.redirect(&location)?;
+        rtk_env::log::note!(
+            Debug,
+            rtk_env::log::Step::Disclosure,
+            "resolved short link to pinned origin"
+        );
+    }
+    url.verify_final_origin()
+}
+
 /// Native fetchers provide their accepted OHTTP route and disclosure callback (§5, A4).
 /// The existing URL, size, origin and box parser guards remain shared with direct opening.
 pub async fn fetch_box_with<F, Fut>(
@@ -67,11 +131,7 @@ where
         response_bytes: linkbox::MAX_BOX_BYTES,
         ..Limits::default()
     };
-    if url.verify_final_origin().is_err() {
-        let location = shortener_location(network, url.destination().clone(), limits).await?;
-        url.redirect(&location)?;
-    }
-    url.verify_final_origin()?;
+    resolve_box(network, url).await?;
     let method = if redeem {
         http::Method::POST
     } else {

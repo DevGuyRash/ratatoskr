@@ -100,6 +100,14 @@ impl Endpoint {
                 return Err(Outcome::NotVisible.into());
             }
             let info = crate::space::info(ctx, space)?;
+            if record
+                .policy
+                .policy
+                .disabled_link_levels
+                .contains(&input.level)
+            {
+                return Err(Outcome::PolicyDenied.into());
+            }
             input.target_confidentiality = info.confidentiality;
             input.target_host_confidential =
                 info.label == rtk_types::ConfidentialityLabel::HostConfidential;
@@ -215,7 +223,7 @@ impl Endpoint {
         mut compose: crate::Compose,
         copies: Vec<(MessageRef, usize)>,
         max_bytes: u64,
-        deadlines: Vec<rtk_types::Timestamp>,
+        mut deadlines: Vec<rtk_types::Timestamp>,
         key: rtk_types::RequestId,
         intent: [u8; 32],
     ) -> Result<Option<(SendPreview, EndpointPreview)>> {
@@ -224,8 +232,10 @@ impl Endpoint {
                 return Ok(None);
             }
             for (source, index) in copies {
-                crate::attachment::copy_source(ctx, source, index, compose.space, max_bytes)?
-                    .map_err(SdkError::Outcome)?;
+                let copy =
+                    crate::attachment::copy_source(ctx, source, index, compose.space, max_bytes)?
+                        .map_err(SdkError::Outcome)?;
+                deadlines.extend(copy.expires_at);
                 compose.derived_from.insert(source);
             }
             preview_in(ctx, compose, deadlines).map(Some)
@@ -295,6 +305,9 @@ fn send_in(
     mut compose: crate::Compose,
     attachment_deadlines: Vec<rtk_types::Timestamp>,
 ) -> Result<(SendPreview, Delivery, rtk_wake::WakeRequest)> {
+    if compose.attachments.len().max(attachment_deadlines.len()) > rtk_proto::MAX_ATTACHMENTS {
+        return Err(Outcome::Malformed.into());
+    }
     let space = compose.space;
     let to = compose.thread;
     let record = crate::space::load(ctx.tx, space)?;
@@ -355,9 +368,13 @@ fn send_in(
         if crate::transparent::travels(&record, &kind)? {
             return Err(Outcome::PolicyDenied.into());
         }
-        if let Err(error) =
-            crate::attachment::check_deadline(&record, envelope.retention, at, ctx.now)
-        {
+        if let Err(error) = crate::attachment::check_deadline(
+            &record,
+            envelope.retention,
+            at,
+            ctx.now,
+            class.hide_until_floor,
+        ) {
             let outcome = rtk_types::HasOutcome::outcome(&error);
             if !conflicts.contains(&outcome) {
                 conflicts.push(outcome);

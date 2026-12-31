@@ -282,7 +282,7 @@ impl Inner {
                 Value::Null,
             );
         }
-        if text.is_empty() || text.encode_utf16().count() > 4096 {
+        if text.is_empty() || text.chars().count() > 4096 {
             return refused(
                 400,
                 "Bad Request: message text is empty or too long",

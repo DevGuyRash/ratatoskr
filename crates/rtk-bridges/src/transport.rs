@@ -7,7 +7,8 @@ use rtk_sdk::{CallResult, EffectPermit, ExternalResponse};
 use rtk_types::{Outcome, SecretHandleId};
 use std::{future::Future, path::PathBuf, sync::Arc};
 
-use rtk_custodian::adapter::platform::{Output, Profile, Request};
+use rtk_custodian::adapter::platform::{Output, Profile, Relay, Request};
+const SEALED_FILE: &str = "https://matrix.invalid/encrypted/";
 /// Builds the authenticated passport using current gate/cell/policy facts. The request
 /// grammar, public routing and journal permit are independently checked before IPC.
 pub trait BoundUseAuthorizer: Send + Sync {
@@ -366,7 +367,21 @@ impl<A: BoundUseAuthorizer, G: Gate> crate::ingest::AttachmentSource
         &self,
         file: &crate::ingest::IncomingFile,
     ) -> Result<zeroize::Zeroizing<Vec<u8>>> {
-        let request = if self.transport.profile.platform == "telegram" {
+        let request = if self.transport.profile.platform == "matrix"
+            && let Some(path) = file.url.strip_prefix(SEALED_FILE)
+        {
+            let encoded = format!("token={path}");
+            let (_, token) = url::form_urlencoded::parse(encoded.as_bytes())
+                .next()
+                .ok_or(crate::Error(Outcome::Malformed))?;
+            let (registration, room, event) =
+                serde_json::from_str(&token).map_err(crate::error::malformed)?;
+            Request::MatrixRelay {
+                registration,
+                room,
+                action: Relay::File { event },
+            }
+        } else if self.transport.profile.platform == "telegram" {
             let id = file
                 .url
                 .strip_prefix("https://telegram.invalid/file/")
@@ -575,6 +590,7 @@ struct Position {
     acknowledge: Option<String>,
     resume: Option<rtk_custodian::adapter::platform::Cursor>,
     poll: Option<String>,
+    known: Known,
     mail: Option<(u32, u32)>,
 }
 pub enum Progress {
@@ -586,7 +602,7 @@ pub enum Progress {
     /// The session cannot be resumed: its position is forgotten.
     Ended,
     /// Where the next poll starts, or nowhere in particular.
-    Poll(Option<String>),
+    Poll(Option<String>, Known),
     Mail(u32, u32),
 }
 
@@ -613,6 +629,28 @@ impl<A: BoundUseAuthorizer, G: Gate> CustodianInbound<A, G> {
 }
 impl<A: BoundUseAuthorizer, G: Gate> crate::inbound::InboundSource for CustodianInbound<A, G> {
     type Ack = Progress;
+    async fn retire(&self, registration: &crate::registration::Registration) -> Result<()> {
+        let config = registration.config();
+        let request = Request::MatrixRelay {
+            registration: config.id,
+            room: config.target.clone(),
+            action: Relay::End,
+        };
+        let (status, _) = self
+            .transport
+            .use_bound(
+                config
+                    .credential
+                    .ok_or(crate::Error(Outcome::CapabilityAbsent))?,
+                request,
+                None,
+            )
+            .await?;
+        if status != 200 {
+            return Err(Outcome::TargetUnavailable.into());
+        }
+        Ok(())
+    }
     async fn next(
         &self,
         registration: &crate::registration::Registration,
@@ -672,10 +710,7 @@ impl<A: BoundUseAuthorizer, G: Gate> crate::inbound::InboundSource for Custodian
                 }
             }
             "matrix" | "telegram" => {
-                let known_key = crate::store::key("poll-known", &source)?;
-                let before: poll::Known =
-                    self.store.get(known_key.clone()).await?.unwrap_or_default();
-                let mut known = before.clone();
+                let mut known = position.known.clone();
                 // One bot's updates are read on the turn of any of its attachments.
                 let mut targets = std::collections::BTreeSet::new();
                 for id in self.store.attachments().await? {
@@ -687,22 +722,33 @@ impl<A: BoundUseAuthorizer, G: Gate> crate::inbound::InboundSource for Custodian
                         Err(error) => return Err(error),
                     }
                 }
-                let batch = self
-                    .transport
-                    .poll(
-                        self.credential,
-                        &source,
-                        &config.namespace,
-                        &targets,
-                        position.poll.clone(),
-                        &mut known,
-                        now,
-                    )
-                    .await?;
-                // Kept before the position moves past the message that told of it.
-                if known != before {
-                    self.store.put(known_key, known).await?;
-                }
+                let batch = if config.matrix_relay() {
+                    if config.credential != Some(self.credential) {
+                        return Err(Outcome::TargetMismatch.into());
+                    }
+                    self.transport
+                        .relay_poll(
+                            self.credential,
+                            config,
+                            &source,
+                            position.poll.clone(),
+                            &mut known,
+                            now,
+                        )
+                        .await?
+                } else {
+                    self.transport
+                        .poll(
+                            self.credential,
+                            &source,
+                            &config.namespace,
+                            &targets,
+                            position.poll.clone(),
+                            &mut known,
+                            now,
+                        )
+                        .await?
+                };
                 let mut items: Vec<_> = batch
                     .events
                     .into_iter()
@@ -715,11 +761,14 @@ impl<A: BoundUseAuthorizer, G: Gate> crate::inbound::InboundSource for Custodian
                     )
                     .collect();
                 match items.last_mut() {
-                    Some(last) => last.1 = Progress::Poll(batch.next_cursor),
+                    Some(last) => last.1 = Progress::Poll(batch.next_cursor, known),
                     // Nothing to receipt: the cursor can move at once.
-                    None if position.poll != batch.next_cursor => {
-                        self.commit_position(registration, vec![Progress::Poll(batch.next_cursor)])
-                            .await?;
+                    None if position.poll != batch.next_cursor || known != position.known => {
+                        self.commit_position(
+                            registration,
+                            vec![Progress::Poll(batch.next_cursor, known)],
+                        )
+                        .await?;
                     }
                     None => {}
                 }
@@ -773,7 +822,10 @@ impl<A: BoundUseAuthorizer, G: Gate> CustodianInbound<A, G> {
                         position.resume = resume;
                     }
                 }
-                Progress::Poll(cursor) => position.poll = cursor,
+                Progress::Poll(cursor, known) => {
+                    position.poll = cursor;
+                    position.known = known;
+                }
                 Progress::Mail(uid, validity) => position.mail = Some((uid, validity)),
             }
         }

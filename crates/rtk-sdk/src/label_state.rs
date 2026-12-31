@@ -38,6 +38,8 @@ pub struct LabelStateSnapshot {
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct SpaceInventories {
+    /// Public origins receiving click metadata through declared short links.
+    pub shorteners: BTreeMap<rtk_types::LinkId, String>,
     pub current: rtk_labels::LabelDecision,
     pub operator_statements: Vec<String>,
     pub declarations: Vec<(Seq, Signed<rtk_labels::inventory::EgressDeclaration>)>,
@@ -546,6 +548,7 @@ pub(crate) fn inputs(
         kt: space_kt(ctx, policy, group, &marks)?,
         release_trust_independent: crate::conformance::release_verified(ctx.tx)?,
         member_embedded_sequencer: crate::sequencer::partner(ctx.tx, space)?.is_none()
+            && crate::succession::current(ctx.tx, space)?.is_none()
             && crate::operator_labels::embedded(ctx.tx)?,
         operator,
         violated_bounds: BTreeSet::new(),
@@ -628,7 +631,12 @@ pub(crate) fn snapshot(
             .map(|(_, path)| path)
             // Gateways and shorteners feed the label. Thousands of inert
             // link placeholders must not crowd the actual label inputs out of a Welcome.
-            .filter(|path| path.destination.is_some() || path.shortened)
+            .filter(|path| {
+                path.destination.is_some()
+                    || ((path.shortened || path.shortener.is_some())
+                        && !path.revoked
+                        && path.expires > ctx.now)
+            })
             .collect(),
         declarations: ctx
             .tx
@@ -1124,7 +1132,24 @@ pub(crate) fn inventories(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<SpaceInve
     operator_statements.extend(crate::transparency::operator_history(ctx)?);
     let mut exported = ledger.exports_without_registrations(ctx.now);
     crate::registrations::count(ctx, space, &signed_declarations, &mut exported)?;
+    let mut shorteners = BTreeMap::new();
+    for (_, path) in ctx
+        .tx
+        .scan::<crate::StandingPath>("standing-plaintext-path", space.as_bytes())?
+    {
+        if !path.revoked
+            && path.expires > ctx.now
+            && let Some(name) = path.shortener
+            && let rtk_labels::ledger::ExportedObjectId::Link(id) = path.id
+            && let Ok(origin) = rtk_net::Origin::parse(&name)
+            && origin.as_str() == name
+            && name.starts_with("https://")
+        {
+            shorteners.insert(id, name);
+        }
+    }
     Ok(SpaceInventories {
+        shorteners,
         current,
         operator_statements,
         declarations: signed_declarations,

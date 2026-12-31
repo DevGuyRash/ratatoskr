@@ -28,6 +28,13 @@ impl BoundAdapter for Adapter {
         {
             return Err(outside());
         }
+        // A different implementation may expose this same narrow HTTP interface.
+        // Never infer isolation or select it under a key issued for a shared service.
+        if matches!(input.params.get("hosting"),Some(rtk_secrets::policy::Parameter::Text(mode)) if mode=="unlisted")
+            && !matches!(input.clause.parameters.get("hosting"),Some(rtk_secrets::policy::ParameterRule::Enumeration(modes)) if modes.len()==1 && modes.contains("unlisted"))
+        {
+            return Err(outside());
+        }
         let operation = shlink::Operation::parse(input.operation.name, input.params)?;
         let (method, path, body) = match operation {
             shlink::Operation::Create(params) => {

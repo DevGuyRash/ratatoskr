@@ -976,7 +976,21 @@ async fn takeover_at<P, J>(
         for amount in 8..11 {
             others.push(effect_request(&alice, &[&bob, &carol], &a, space, op, amount).await);
         }
+        // The device itself held a lease but never started this effect.
+        // After expiry, the complete listing no longer includes the claim.
+        if op == CHARGE_E2 {
+            EffectRunner::new(carol.endpoint.clone())
+                .claim(&c, space, others[1], Generation(1))
+                .await
+                .unwrap();
+        }
         c.close().await;
+        if op == CHARGE_E2 {
+            clock.advance(DurationMs::from_mins(11));
+            for member in [&alice, &bob, &carol] {
+                member.endpoint.apply_feeds(pki.feeds(2)).await.unwrap();
+            }
+        }
         miss_a_limit(pki, broker, (&alice, &a), &carol, (space, others[0])).await;
         c = BrokerClient::start(carol.endpoint.clone(), connector());
         c.connected(WAIT).await.unwrap();
@@ -1082,7 +1096,16 @@ async fn takeover_at<P, J>(
 
     // Bob's lease runs out; Carol takes the claim at the next fencing generation.
     clock.advance(DurationMs::from_mins(11));
-    carol.endpoint.apply_feeds(pki.feeds(2)).await.unwrap();
+    let position = if between == Between::RefusedFirst && op == CHARGE_E2 {
+        3
+    } else {
+        2
+    };
+    carol
+        .endpoint
+        .apply_feeds(pki.feeds(position))
+        .await
+        .unwrap();
     if between == Between::RefusedFirst {
         // Bob's claim of the one he began lapsed. Whatever Alice reads of the journal, before the requests are
         // over and after, she is not told to ask for one of them again.

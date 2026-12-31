@@ -148,9 +148,13 @@ pub(crate) fn stands(
 ) -> Result<()> {
     let me = ctx.principal()?;
     let asked = exchange.filter(|of| of.link.is_none());
-    record
-        .policy
-        .invitation_right(me, asked.is_some(), ctx.now)?;
+    if exchange.is_some()
+        || !crate::succession::agreed_add(ctx.tx, record.space, ctx.inner.device, person, None)?
+    {
+        record
+            .policy
+            .invitation_right(me, asked.is_some(), ctx.now)?;
+    }
     // Whoever the evidence named stays out of the space its members went on in (§7.7).
     let excluded = record
         .policy

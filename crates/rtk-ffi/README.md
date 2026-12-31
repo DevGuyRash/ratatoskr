@@ -1,6 +1,6 @@
 # Ratatoskr C ABI
 
-`rtk-ffi` implements PRD §17.5's C library surface over `rtk-sdk`. Build `cargo build -p rtk-ffi`; link `librtk_ffi.so`/`.dylib`/`.dll` or `librtk_ffi.a` and include `include/rtk.h`. The checked C11/C++11 header is handwritten to avoid adding a build-time parser dependency. This ABI exposes endpoint bootstrap, enrollment, spaces, text messages, local receive and coalescing events. The Rust SDK remains the domain implementation.
+`rtk-ffi` implements PRD §17.5's C library surface over `rtk-sdk`. Build `cargo build -p rtk-ffi`; link `librtk_ffi.so`/`.dylib`/`.dll` or `librtk_ffi.a` and include `include/rtk.h`. The checked C11/C++11 header is handwritten to avoid adding a build-time parser dependency. It exposes every operation of the registry, as the CLI, the local API and MCP do, and a small grammar of its own for embedded frontends. The Rust SDK remains the domain implementation.
 
 ## Provisioning and ownership
 
@@ -12,9 +12,24 @@ The Rust host may still call `prepare(EndpointStore, EndpointConfig, reopen)` an
 
 The host provisions WSS through `prepare_connector(WssConnector)` using `rtk-net`'s network policy and pinned TLS roots, then C calls `rtk_client_connect`. Other SDK `Connector` implementations, including authenticated IPC, can be attached by the host with `rtk_ffi::connect`. One broker driver belongs to each client. Offline sends remain in the SDK's durable outbox. Driver creation does not promise broker authentication or message acceptance. The host's existing clones and independently started drivers remain the host's responsibility.
 
-`prepare_enrollment_token(Arc<EnrollmentToken>)` produces a handle usable only in `enrollment-proof`; the zeroizing token cannot be read through `rtk_buffer_copy` or serialized. Free it when enrollment completes; the host can retain its `Arc` until the authority has redeemed the ticket. Enrollment proof, device certificate and identity are public signed records. Secret messages returned by `receive` use the SDK's `SealedBodyView`, which carries the non-secret handle and removes secret envelopes, policy bytes and attachment keys. The FFI emits only `secret.handle` for secrets and `kind` and `name` for internal domain controls, redacting their opaque body bytes because they can carry key-distribution artifacts. Cancel, andon, attempt and outcome-details controls retain their public fields. There is no secret import/export, arbitrary signing, recovery-code or raw-key operation in this ABI.
+`prepare_enrollment_token(Arc<EnrollmentToken>)` produces a handle usable only in `enrollment-proof`; the zeroizing token cannot be read through `rtk_buffer_copy` or serialized. Free it when enrollment completes; the host can retain its `Arc` until the authority has redeemed the ticket. Enrollment proof, device certificate and identity are public signed records. Secret messages returned by `receive` use the SDK's `SealedBodyView`, which carries the non-secret handle and removes secret envelopes, policy bytes and attachment keys. The FFI emits only `secret.handle` for secrets and `kind` and `name` for internal domain controls, redacting their opaque body bytes because they can carry key-distribution artifacts. Cancel, andon, attempt and outcome-details controls retain their public fields. The small grammar has no secret import/export, arbitrary signing, recovery-code or raw-key operation.
 
 Handles are process-local `uint64_t` IDs, never raw addresses, never reused. The table accepts at most 1024 live resources; callers must free input resources, clients, streams and response buffers. A wrong kind, stale handle or double free returns `malformed`. Zero free is a no-op. Returned buffers are immutable, length delimited UTF-8 JSON, copied into caller-owned memory; the library never frees a caller allocation. Requests and responses are bounded by `rtk-api`'s 8 MiB limit. Bad UTF-8, trailing JSON, unknown operation fields/operations, oversized lengths and null nonempty inputs are refused. Signed records inside requests use their owning SDK types' decoding and validation. C remains responsible for readable/writable allocations; arbitrary invalid addresses cannot be made safe by an FFI library.
+
+## Every operation
+
+`rtk_client_call` takes the registry's own request, `{"operation": "bridge.attach", "arguments": {…}}`, and returns the registry's whole answer, also for a refusal. The fixed `outcome` repeats what the answer reports. Two kinds of client answer it:
+
+- `rtk_daemon_open` returns a client of the daemon that runs for an installation: `{"state_dir": …, "agent": …}`, both optional. Without a directory the environment names the daemon and its credential, as for `rtk`. The library starts no daemon. Everything `rtk` can ask is available here, secrets included.
+- `rtk_endpoint_open` carries the endpoint in this process. It holds no custodian and starts no other process, so operations that need one are refused. This program's executable is never started as `rtkd`.
+
+An endpoint the Rust host provisioned itself has no installation, so registry requests answer `capability-absent` there. A daemon client answers the small grammar below the same way.
+
+`rtk_client_secret` carries out `secret.put` and `secret.restore` with the value. The library passes it to the custodian's ingest API alone and wipes its copy. `rtk_answers_open` and `rtk_answers_next` read the answers of streaming operations such as `inbox.watch`. Cancel with `rtk_stream_cancel`, release with `rtk_free`.
+
+## Other languages
+
+`cargo run -p rtk-ffi --example bindings -- DIRECTORY` writes bindings for Python (`ctypes`), Swift (with a module map) and Kotlin (JNA), with one method for every operation, and the header they need. They are generated from the registry and aren't kept in the repository. No release ships the library or its bindings yet.
 
 ## Calls and outcomes
 

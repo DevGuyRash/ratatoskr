@@ -131,6 +131,11 @@ impl Destination {
                     escaped_text(platform),
                     escaped_text(&self.name)
                 ),
+                BridgeMode::RelaySealed if platform.eq_ignore_ascii_case("matrix") => format!(
+                    "Matrix \"{}\" via relay-sealed bridge. {}",
+                    escaped_text(&self.name),
+                    crate::guarantees::MATRIX_RELAY_LABEL
+                ),
                 BridgeMode::RelaySealed => format!(
                     "{} \"{}\" via relay-sealed bridge",
                     escaped_text(platform),

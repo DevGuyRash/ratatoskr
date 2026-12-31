@@ -54,7 +54,7 @@ const MAX_REFUSED: usize = 64;
 const MAX_WAITING: usize = 256;
 /// The most reservations one poll returns.
 const MAX_TASKS: usize = 8;
-/// The body of a redemption `POST`. Never logged: it carries the bearer credential.
+/// The body of a redemption `POST`. Never logged: it carries the sealed Biscuit presentation.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TicketSubmission {
@@ -84,13 +84,26 @@ impl TicketSubmission {
         credential: &TicketCredential,
         redemption: Signed<Redemption>,
         claim: Vec<u8>,
-    ) -> Self {
-        Self {
+        rng: &mut dyn rtk_crypto::Rng,
+    ) -> Result<Self> {
+        let proof = Self::presentation(&redemption, &claim)?;
+        let credential = credential.present(proof, rng)?;
+        Ok(Self {
             partner: None,
             credential: credential.expose_for_redemption().to_string(),
             redemption,
             claim,
+        })
+    }
+    fn presentation(redemption: &Signed<Redemption>, claim: &[u8]) -> Result<[u8; 32]> {
+        if claim.len() > MAX_CLAIM {
+            return Err(Error::hidden());
         }
+        rtk_proto::tagged_digest(
+            "ratatoskr.link.ticket-presentation/1",
+            &(redemption, rtk_crypto::sha256(claim)),
+        )
+        .map_err(|_| Error::hidden())
     }
     pub fn encode(&self) -> Result<Zeroizing<Vec<u8>>> {
         Ok(Zeroizing::new(rtk_codec::to_vec(self)?))
@@ -114,6 +127,9 @@ pub enum TicketAnswer {
     /// The ticket is reserved for this device and its creator has not decided. The broker alone
     /// says until when: the exchange is over for both sides at that time.
     Reserved { until: Timestamp },
+    /// Only the authenticated holder of a consumed enrollment can learn this. Its
+    /// creator was lost before an answer arrived. A principal may already exist.
+    OutcomeUnknown,
     /// The creator consumed it. An enrollment gets its approval here, once it is made; a join
     /// continues in the exchange its redemption opened.
     Consumed {
@@ -152,6 +168,9 @@ pub struct TicketTask {
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TicketConsume {
+    /// A restored endpoint asks only whether this exact use already committed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub check_only: bool,
     pub consume: Signed<ConsumeTicket>,
     #[serde(with = "serde_bytes")]
     pub reply: Option<Vec<u8>>,
@@ -351,6 +370,39 @@ impl PackageUse {
 /// Who created the link of each reservation that waits in a space, and when that reservation ends.
 type Waiting = BTreeMap<RequestId, (DeviceId, Timestamp)>;
 
+/// Last Remove of this device in this space, including Remove + Add on a fresh
+/// leaf (§4.6). Written with the roster, even if no link is known to the device.
+pub fn departure_key(device: DeviceId) -> DedupKey {
+    DedupKey(rtk_crypto::sha256(
+        &[b"ratatoskr.link.departure/1".as_slice(), device.as_bytes()].concat(),
+    ))
+}
+
+fn stay_key(link: LinkId) -> DedupKey {
+    key(b"ratatoskr.link.enrollment-stay/1", link)
+}
+
+/// Bind an enrollment to the creating device's current stay in the room. A retry
+/// of creation must never update this binding.
+pub(crate) async fn bind_stay(
+    tx: &mut impl ApplyTxn,
+    d: &crate::machine::Declaration,
+) -> Result<()> {
+    if d.verb == LinkVerb::Enroll
+        && let Some(seq) = read::<Seq>(tx, departure_key(d.device)).await?
+    {
+        write(tx, stay_key(d.link), &seq).await?;
+    }
+    Ok(())
+}
+
+pub(crate) async fn creator_left(tx: &mut impl ApplyTxn, row: &LinkRecord) -> Result<bool> {
+    let d = row.declaration();
+    Ok(d.verb == LinkVerb::Enroll
+        && read::<Seq>(tx, departure_key(d.device)).await?
+            != read::<Seq>(tx, stay_key(d.link)).await?)
+}
+
 async fn read<T: serde::de::DeserializeOwned + Serialize>(
     tx: &mut impl ApplyTxn,
     key: DedupKey,
@@ -454,26 +506,29 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
             return Err(Error::new(Outcome::Overloaded, "link rate limit"));
         }
         let credential = submission.credential()?;
+        let proof = TicketSubmission::presentation(&submission.redemption, &submission.claim)?;
         let signed = submission.redemption.clone();
         let claim = submission.claim.clone();
         let request = compute
             .submit(move || Redemption::verify(&signed).cloned())?
             .await??;
         let mut tx = self.current().await?;
-        let now = self.clock.now();
         let row: LinkRecord = read(&mut tx, row_key(request.link))
             .await?
             .ok_or_else(Error::hidden)?;
         let join = row.declaration.verb == LinkVerb::JoinGuest;
         if !(join || row.declaration.verb == LinkVerb::Enroll)
-            || row
-                .credential_hash
-                .is_none_or(|hash| !credential.matches(&hash))
             || join != request.key_package.is_some()
-            || claim.len() > MAX_CLAIM
         {
             return Err(Error::hidden());
         }
+        let root = row.credential_hash.ok_or_else(Error::hidden)?;
+        let declaration = row.declaration.clone();
+        compute
+            .submit(move || credential.verify(root, &declaration, proof))?
+            .await??;
+        let now = self.clock.now();
+        let lost = creator_left(&mut tx, &row).await?;
         let exchange = request.exchange()?;
         let mut state: TicketState = read(&mut tx, state_key(request.link))
             .await?
@@ -488,7 +543,8 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
             // A consumed use still answers its own redeemer until the ticket would have expired,
             // so that a lost answer can be fetched again. A revoked ticket answers nobody, but for
             // the device an enrollment consumed it for: a principal may exist by then.
-            let served = now < row.declaration.expiry
+            let served = !lost
+                && now < row.declaration.expiry
                 && state.holds(exchange, now)
                 && (row.check(facts, now).is_ok()
                     || holder.consumed && row.state(now) == State::Consumed);
@@ -499,12 +555,19 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
             let until = state.until(exchange, &row);
             return if answers {
                 Ok(Reservation {
-                    answer: holder.answer(until),
+                    answer: if enrolled && lost && holder.reply.is_none() {
+                        TicketAnswer::OutcomeUnknown
+                    } else {
+                        holder.answer(until)
+                    },
                     until,
                 })
             } else {
                 Err(Error::hidden())
             };
+        }
+        if lost {
+            return Err(Error::hidden());
         }
         row.check(facts, now)?;
         let uses = usize::try_from(row.declaration.uses.unwrap_or(1)).unwrap_or(usize::MAX);
@@ -611,6 +674,10 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
                 kept.remove(exchange);
                 continue;
             };
+            if creator_left(&mut tx, &row).await? {
+                kept.remove(exchange);
+                continue;
+            };
             if tasks.len() < MAX_TASKS {
                 tasks.push(TicketTask {
                     until: state.until(*exchange, &row),
@@ -697,9 +764,18 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
             })
             .ok_or_else(Error::unused)?;
         if holder.consumed {
+            // An answer posted after the restored snapshot is final. Do not ask
+            // the authority for a second credential. A handover went with the use.
+            if signed.check_only && reply.is_none() && holder.reply.is_some() {
+                return Err(Error::unused());
+            }
             return Ok(());
         }
-        if !state.holds(exchange, now)
+        if signed.check_only {
+            return Err(Error::unused());
+        }
+        if creator_left(&mut tx, &row).await?
+            || !state.holds(exchange, now)
             || grant.expiry <= now
             || row.effective_state(facts, now) != State::Live
         {

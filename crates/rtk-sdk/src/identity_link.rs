@@ -101,7 +101,7 @@ pub(crate) fn complete_link(
             device: offer.statement.device,
             principal,
             device_key: offer.statement.device_key,
-            client_class: ClientClass::Native,
+            client_class: offer.statement.client_class,
             // A service's operator holds the keys of every device it links (§4.1).
             key_custody: identity.certificate.statement.key_custody.clone(),
             admitted_by: Admitter::Device(ctx.inner.device),
@@ -137,7 +137,21 @@ pub(crate) fn complete_link(
     )?;
     ctx.tx
         .delete(kind::LINK_INVITATION, &invitation.digest()?)?;
-    tracing::info!(target: "rtk_sdk", device = %offer.statement.device, "device linked");
+    if offer.statement.client_class == ClientClass::HostTrusting {
+        rtk_env::log::note!(
+            Info,
+            rtk_env::log::Step::Admission,
+            "linked host-trusting device under the compared browser offer",
+            device = offer.statement.device
+        );
+    } else {
+        rtk_env::log::note!(
+            Info,
+            rtk_env::log::Step::Admission,
+            "linked native device under the compared offer",
+            device = offer.statement.device
+        );
+    }
     Ok(approval)
 }
 
@@ -209,6 +223,15 @@ impl Endpoint {
         &self,
         invitation: LinkInvitation,
     ) -> Result<(Signed<LinkOffer>, String)> {
+        self.link_offer_for(invitation, ClientClass::Native).await
+    }
+
+    /// Answer for the class established by the local connection, never a request argument.
+    pub async fn link_offer_for(
+        &self,
+        invitation: LinkInvitation,
+        client_class: ClientClass,
+    ) -> Result<(Signed<LinkOffer>, String)> {
         self.run(move |ctx| {
             if ctx.now >= invitation.expires {
                 return Err(SdkError::Identity(
@@ -217,6 +240,7 @@ impl Endpoint {
             }
             let offer = Signed::sign(
                 LinkOffer {
+                    client_class,
                     invitation: invitation.digest()?,
                     device: ctx.inner.device,
                     device_key: ctx.inner.keys().verifying_key(),
@@ -225,8 +249,11 @@ impl Endpoint {
                 ctx.inner.keys().signing(),
             )?;
             let code = rtk_identity::link_comparison(&invitation, &offer.statement);
-            ctx.tx
-                .put(kind::LINK_ANSWERED, &invitation.digest()?, &invitation)?;
+            ctx.tx.put(
+                kind::LINK_ANSWERED,
+                &invitation.digest()?,
+                &(invitation, client_class),
+            )?;
             Ok((offer, code))
         })
         .await
@@ -271,6 +298,7 @@ impl Endpoint {
                 if invitation.digest()? != offer.statement.invitation
                     || certificate.principal != principal
                     || certificate.device != offer.statement.device
+                    || certificate.client_class != offer.statement.client_class
                     || certificate.device_key != offer.statement.device_key
                     || certificate.admitted_by != Admitter::Device(ctx.inner.device)
                     || approval.certificate_signer != invitation.approving_key
@@ -332,10 +360,11 @@ impl Endpoint {
                 }
                 let answered = ctx
                     .tx
-                    .scan::<LinkInvitation>(kind::LINK_ANSWERED, &[])?
+                    .scan::<(LinkInvitation, ClientClass)>(kind::LINK_ANSWERED, &[])?
                     .into_iter()
-                    .any(|(_, invitation)| {
-                        invitation.principal == certificate.principal
+                    .any(|(_, (invitation, class))| {
+                        class == certificate.client_class
+                            && invitation.principal == certificate.principal
                             && invitation.approving_key == approval.certificate_signer
                             && certificate.admitted_by
                                 == Admitter::Device(invitation.approving_device)

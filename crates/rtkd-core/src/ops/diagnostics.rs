@@ -193,28 +193,40 @@ async fn preflight(
         && let Some(space) = preflight_space(&input.action)
     {
         let runtime = context.endpoint()?;
-        match runtime.sequencer().await {
-            Ok(client) => match client
-                .preview_current_spaces(
+        // Each space can have a different sequencer. Keep a single deadline
+        // for reaching all of them, and evaluate under the primary's fresh
+        // snapshot only if every other read also completed (§17.6).
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        let refresh = async {
+            for destination in others {
+                let client = runtime.sequencer_for(destination).await?;
+                client
+                    .preview_current(
+                        destination,
+                        deadline.saturating_duration_since(tokio::time::Instant::now()),
+                        std::future::ready(()),
+                    )
+                    .await
+                    .map_err(domain)?;
+            }
+            runtime.sequencer_for(space).await
+        };
+        match tokio::time::timeout_at(deadline, refresh).await {
+            Ok(Ok(client)) => match client
+                .preview_current(
                     space,
-                    &others,
-                    std::time::Duration::from_secs(10),
+                    deadline.saturating_duration_since(tokio::time::Instant::now()),
                     evaluate_preflight(operation, input.clone(), context),
                 )
                 .await
+                .map_err(domain)
             {
                 Ok(answer) => return answer,
-                Err(error)
-                    if matches!(
-                        error.outcome(),
-                        Outcome::TargetUnavailable
-                            | Outcome::TimedOut
-                            | Outcome::JournalUnavailable
-                    ) => {}
-                Err(error) => return Err(domain(error)),
+                Err(error) if offline(&error) => {}
+                Err(error) => return Err(error),
             },
-            Err(error) if offline(&error) => {}
-            Err(error) => return Err(error),
+            Ok(Err(error)) if !offline(&error) => return Err(error),
+            _ => {}
         }
     }
     evaluate_preflight(operation, input, context).await
@@ -722,14 +734,7 @@ async fn explain(
                 kind: Some(rtk_api::dto::RegistrationKind::Link(declaration.verb)),
                 mode: Some(rtk_api::dto::RegistrationMode::Link(declaration.mode)),
                 // The shortener operator is named in the link's disclosure (§13.7).
-                declaration: [
-                    Some(declaration.audience().to_owned()),
-                    declaration.shortener_disclosure(),
-                ]
-                .into_iter()
-                .flatten()
-                .collect::<Vec<_>>()
-                .join(" "),
+                declaration: declaration.sharing_notice(),
                 deliveries: vec![],
                 notices: vec![],
                 redemptions: observed.redemptions,
@@ -747,7 +752,20 @@ async fn explain(
                 verb: declaration.verb,
                 retrieval: declaration.mode,
                 registration: registration_report(observed.revoked),
-                fetches: Default::default(),
+                fetches: observed
+                    .ip_classes
+                    .iter()
+                    .map(|(class, count)| {
+                        use rtk_explain::explain::CoarseIpClass;
+                        let class = match class.as_str() {
+                            "public" => CoarseIpClass::Public,
+                            "private" => CoarseIpClass::Private,
+                            "oblivious" => CoarseIpClass::Oblivious,
+                            _ => CoarseIpClass::Unknown,
+                        };
+                        (class, *count)
+                    })
+                    .collect(),
             });
             if input.diagram {
                 result.mermaid = Some(
@@ -1156,7 +1174,7 @@ async fn published_end(
         return None;
     };
     let page: rtk_broker::wire::AuthorityHeads = runtime
-        .sequencer()
+        .sequencer_for(space)
         .await
         .ok()?
         .request(
@@ -1195,12 +1213,28 @@ pub(super) async fn committed_revocation(
     runtime: &EndpointRuntime,
     id: rtk_proto::RevocationId,
 ) -> Result<(rtk_proto::JournalHead, rtk_identity::RevocationRecord)> {
-    let client = runtime.sequencer().await?;
-    let mut scopes = vec![rtk_proto::Scope::Principal(runtime.principal())];
     let spaces = runtime.endpoint().spaces().await.map_err(domain)?;
-    scopes.extend(spaces.into_iter().map(rtk_proto::Scope::Space));
+    let scopes = std::iter::once(rtk_proto::Scope::Principal(runtime.principal()))
+        .chain(spaces.into_iter().map(rtk_proto::Scope::Space));
+    let mut unavailable = None;
     for scope in scopes {
-        for (head, event) in authority_pages(&client, scope).await? {
+        let page = async {
+            let client = match scope {
+                rtk_proto::Scope::Space(space) => runtime.sequencer_for(space).await?,
+                _ => runtime.sequencer().await?,
+            };
+            authority_pages(&client, scope).await
+        }
+        .await;
+        let entries = match page {
+            Ok(entries) => entries,
+            Err(error) if offline(&error) => {
+                unavailable = Some(error);
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        for (head, event) in entries {
             if let Some(rtk_proto::AuthorityEvent::Revocation {
                 id: held,
                 target,
@@ -1220,7 +1254,7 @@ pub(super) async fn committed_revocation(
             }
         }
     }
-    Err(Error::refused(Outcome::NotFound, "committed revocation"))
+    Err(unavailable.unwrap_or_else(|| Error::refused(Outcome::NotFound, "committed revocation")))
 }
 /// A link's declaration and what the broker observed of it, in whichever space holds it.
 pub(super) async fn observed_link(
@@ -1230,8 +1264,21 @@ pub(super) async fn observed_link(
     rtk_broker::wire::LinkDiagnostic,
     rtk_links::machine::Declaration,
 )> {
-    let client = runtime.sequencer().await?;
-    for space in runtime.endpoint().spaces().await.map_err(domain)? {
+    let endpoint = runtime.endpoint();
+    let spaces = match endpoint.link_scope(link).await.map_err(domain)? {
+        Some(space) => vec![space],
+        None => endpoint.spaces().await.map_err(domain)?,
+    };
+    let mut unavailable = None;
+    for space in spaces {
+        let client = match runtime.sequencer_for(space).await {
+            Ok(client) => client,
+            Err(error) if offline(&error) => {
+                unavailable = Some(error);
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
         match client.link_observations(space, link).await {
             Ok(found) => {
                 let declaration: rtk_links::machine::Declaration =
@@ -1243,10 +1290,16 @@ pub(super) async fn observed_link(
                 return Ok((found, declaration));
             }
             Err(error) if matches!(error.outcome(), Outcome::NotFound | Outcome::NotVisible) => {}
-            Err(error) => return Err(domain(error)),
+            Err(error) => {
+                let error = domain(error);
+                if !offline(&error) {
+                    return Err(error);
+                }
+                unavailable = Some(error);
+            }
         }
     }
-    Err(Error::refused(Outcome::NotFound, "link"))
+    Err(unavailable.unwrap_or_else(|| Error::refused(Outcome::NotFound, "link")))
 }
 pub(super) async fn secret_panel(
     context: &DispatchContext,
@@ -1444,6 +1497,7 @@ async fn explain_endpoint(
                 .find(|key| key.id().is_ok_and(|key| key == id.into()))
                 .ok_or_else(|| Error::refused(Outcome::NotFound, "controller key"))?;
             result.key = Some(rtk_api::dto::KeyView {
+                certification_statements: Vec::new(),
                 forge_advisories: Vec::new(),
                 signer_disclosure: None,
                 fingerprint: None,
@@ -1606,7 +1660,7 @@ async fn explain_endpoint(
         });
     }
     let wake = matches!(input.target, rtk_api::dto::ExplainTarget::Wake(_));
-    let client = match runtime.sequencer().await {
+    let client = match runtime.sequencer_for(message.space).await {
         Ok(client) => Some(client),
         Err(error) if offline(&error) => None,
         Err(error) => return Err(error),
@@ -1645,7 +1699,8 @@ async fn explain_endpoint(
     let mut device_receipts = Vec::new();
     for receipt in &receipts {
         // §9.2. The SDK verified the broker's deletion claim. Its tombstone is
-        // in burns below, and its expiry outcomes belong alongside other denials.
+        // in burns below, its expiry outcomes belong alongside other denials, and
+        // the detail says that it leaves out the bytes of files.
         if matches!(receipt.issuer(), rtk_proto::Issuer::Broker(_))
             && receipt.kind() == rtk_proto::ReceiptKind::Burned
         {
@@ -1851,6 +1906,10 @@ async fn explain_endpoint(
                 if !queue_claims.is_empty() {
                     detail["queue_deletions"] = serde_json::to_value(queue_claims)
                         .map_err(|_| Error::malformed("queue deletions"))?;
+                }
+                if receipts.iter().any(rtk_proto::Receipt::files_remain) {
+                    detail["files_after_deletion"] =
+                        Value::String(rtk_retention::limits::FILES_REMAIN.into());
                 }
                 if let Some(proof) = endpoint.view_tombstone(message).await.map_err(domain)? {
                     detail["view_tombstone"] = serde_json::to_value(proof)
@@ -2151,7 +2210,7 @@ async fn current_value(
         .visible_message(reference)
         .await
         .map_err(domain)?;
-    state_value(input.space, &input.register, &message)?
+    state_value(&input.register, &message)?
         .ok_or_else(|| Error::refused(Outcome::NotVisible, "register value"))
 }
 
@@ -2189,7 +2248,7 @@ async fn state_values(
                 }
                 Err(error) => return Err(domain(error)),
             };
-            if let Some(value) = state_value(input.space, &input.register, &message)? {
+            if let Some(value) = state_value(&input.register, &message)? {
                 values.push(value);
                 if values.len() > input.limit as usize {
                     return Ok(values);
@@ -2202,7 +2261,6 @@ async fn state_values(
 }
 
 fn state_value(
-    space: rtk_types::SpaceId,
     register: &str,
     message: &VisibleMessage,
 ) -> Result<Option<rtk_api::dto::StateValue>> {
@@ -2213,7 +2271,7 @@ fn state_value(
         return Ok(None);
     }
     Ok(Some(rtk_api::dto::StateValue {
-        space,
+        space: message.message.space,
         register: write.register.clone(),
         seq: message.message.seq,
         author: message.author,
@@ -2609,6 +2667,7 @@ async fn preflight_other(
     let mut capability = None;
     let (op, args, kind) = match &input.action {
         PreflightAction::Link(link) => {
+            let (mode, expiry) = super::link::serving_defaults(&runtime, link).await?;
             let gateway = super::link::gateway_of(link)?;
             if link.shortener.is_some() {
                 super::link::shortener_of(link, &context.current_classes().await)?;
@@ -2620,8 +2679,8 @@ async fn preflight_other(
                     rtk_policy::LinkRequest {
                         level: link.level,
                         verb: link.verb,
-                        retrieval: link.mode,
-                        expiry: Some(link.expiry),
+                        retrieval: mode,
+                        expiry: Some(expiry),
                         ceiling_rights: link.rights.iter().cloned().collect(),
                         reader: rtk_types::ReachClass::R3,
                         approve_on_redeem: link
@@ -2641,7 +2700,7 @@ async fn preflight_other(
             registration = Some(RegistrationPrediction {
                 level: Some(link.level),
                 kind: Some(RegistrationKind::Link(link.verb)),
-                mode: Some(RegistrationMode::Link(link.mode)),
+                mode: Some(RegistrationMode::Link(mode)),
                 readers: link.gateway.into_iter().collect(),
                 disclosure: match link.level {
                     rtk_types::LinkLevel::L0 => "instructions only",

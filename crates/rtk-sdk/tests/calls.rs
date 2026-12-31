@@ -1842,6 +1842,57 @@ fn call_policy_control_has_a_pinned_canonical_layout() {
     assert_eq!(rtk_codec::to_vec(&decoded).unwrap(), bytes);
 }
 
+#[tokio::test]
+async fn a_speaker_goes_quiet_while_a_mute_is_missing() {
+    use rtk_sdk::calls::CallStanding;
+    let t = Team::new().await;
+    let announcement = t.start().await;
+    t.rights(t.b.principal, false, true).await;
+    t.command(&t.b, &t.bc, t.join_command(&t.b, announcement).await)
+        .await;
+    let standing = async || t.b.endpoint.call_standing(announcement).await.unwrap();
+    assert_eq!(standing().await, CallStanding::Speaking);
+    t.gate_b.hold();
+    let mute = |muted| CallCommand::Mute {
+        announcement,
+        device: t.b.device,
+        muted,
+    };
+    let sent =
+        t.a.endpoint
+            .call_command(t.space, t.thread, mute(true))
+            .await
+            .unwrap();
+    let seq = t.ac.wait_accepted(sent, WAIT).await.unwrap();
+    let cursor = t.b.endpoint.space_info(t.space).await.unwrap().cursor;
+    for mut item in t._broker.log(t.space).await {
+        if item.annotation.statement.seq > cursor {
+            if item.annotation.statement.seq == seq {
+                item.mls.clear();
+            }
+            t.b.endpoint.process_delivery(item).await.unwrap();
+        }
+    }
+    assert_eq!(
+        standing().await,
+        CallStanding::Listening {
+            outcome: Outcome::PolicyInputStale,
+            proposal: None
+        }
+    );
+    let media = t.b.endpoint.prepare_call_media(announcement).await;
+    assert_eq!(media.err().unwrap().outcome(), Outcome::PolicyInputStale);
+    t.gate_b.release();
+    t.b.endpoint.request_state_confirmations().await.unwrap();
+    eventually(&t.b.endpoint, || async {
+        standing().await == CallStanding::Muted
+    })
+    .await;
+    t.command(&t.a, &t.ac, mute(false)).await;
+    assert_eq!(standing().await, CallStanding::Speaking);
+    t.close().await;
+}
+
 /// An administrator mutes B. B does not unmute itself, and comes back muted when it leaves and joins
 /// again, until the administrator lets it speak. A mute of its own B lifts itself.
 #[tokio::test]
@@ -1953,6 +2004,7 @@ async fn a_start_given_up_on_rings_nowhere_later() {
     let start = start.await.unwrap();
     assert!(t.b.endpoint.withdraw_call_start(start).await.unwrap());
     assert!(!t.b.endpoint.withdraw_call_start(start).await.unwrap());
+    t.b.reopen(&t.pki).await;
     let back = BrokerClient::start(t.b.endpoint.clone(), t._broker.connector());
     t.bc = std::sync::Arc::new(back);
     let said = t.b.endpoint.send_text(space, thread, "hello".into()).await;
@@ -2036,4 +2088,89 @@ async fn external_forwarding_requires_a_durable_disclosure_before_connection() {
     })
     .await;
     t.close().await;
+}
+
+/// Reopening the database loses the process that owned the forwarder.
+/// Neither an unsent start nor one whose export has an unknown outcome
+/// may be sent by the new process. Only the former may be unlinked.
+#[tokio::test]
+async fn reopening_an_endpoint_never_redials_a_lost_forwarder() {
+    use rtk_sdk::OutboxStatus;
+    use rtk_types::WakeLevel;
+    use std::sync::Arc;
+
+    for exported in [false, true] {
+        let mut t = Team::new().await;
+        t.rights(t.b.principal, true, true).await;
+        let away = std::mem::replace(&mut t.bc, t.ac.clone());
+        let Ok(away) = Arc::try_unwrap(away) else {
+            panic!("client still shared")
+        };
+        away.close().await;
+        let before = t.sequenced_by(t.b.device).await.len();
+        let id =
+            t.b.endpoint
+                .call_start(
+                    t.space,
+                    t.thread,
+                    start_command(),
+                    WakeLevel::Normal,
+                    Default::default(),
+                )
+                .await
+                .unwrap();
+        if exported {
+            assert!(
+                t.b.endpoint
+                    .outbox_batch(128)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|(at, _)| *at == id)
+            );
+        }
+        // No clean shutdown, cancellation or flush before reopening.
+        t.b.reopen(&t.pki).await;
+        let expected = if exported {
+            Outcome::OutcomeUnknown { reason: None }
+        } else {
+            Outcome::TimedOut
+        };
+        assert_eq!(
+            t.b.endpoint.outbox_status(id).await.unwrap(),
+            OutboxStatus::Failed(expected.clone())
+        );
+        assert!(
+            !t.b.endpoint
+                .outbox_batch(128)
+                .await
+                .unwrap()
+                .iter()
+                .any(|(at, _)| *at == id)
+        );
+        t.bc = Arc::new(BrokerClient::start(
+            t.b.endpoint.clone(),
+            t._broker.connector(),
+        ));
+        t.bc.connected(WAIT).await.unwrap();
+        assert_eq!(
+            t.bc.wait_accepted(id, WAIT).await.unwrap_err().outcome(),
+            expected
+        );
+        if !exported {
+            let next =
+                t.b.endpoint
+                    .send_text(t.space, t.thread, "still connected".into())
+                    .await
+                    .unwrap();
+            t.bc.wait_accepted(next, WAIT).await.unwrap();
+        }
+        t.settled().await;
+        assert_eq!(
+            t.sequenced_by(t.b.device).await.len(),
+            before + usize::from(!exported)
+        );
+        assert!(t.a.endpoint.call_sessions().await.unwrap().is_empty());
+        t.close().await;
+    }
 }

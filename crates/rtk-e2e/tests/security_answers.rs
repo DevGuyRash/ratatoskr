@@ -112,16 +112,19 @@ async fn every_security_question_has_a_typed_answer_from_the_cli_and_the_local_a
             .await,
     );
     let mut creation = LinkCreateRequest {
+        receive_for: None,
+        drop_offer: None,
         passphrase_transfer: None,
         uses: None,
         shortener: None,
         space,
         level: rtk_types::LinkLevel::L1,
         verb: rtk_policy::LinkVerb::View,
-        mode: rtk_policy::RetrievalMode::Repeatable,
+        mode: Some(rtk_policy::RetrievalMode::Repeatable),
         messages: vec![shared, second],
-        expiry: rtk_env::Clock::now(&rtk_env::SystemClock)
-            .saturating_add(DurationMs::from_hours(2)),
+        expiry: Some(
+            rtk_env::Clock::now(&rtk_env::SystemClock).saturating_add(DurationMs::from_hours(2)),
+        ),
         rights: vec![],
         gateway: None,
         approval: None,
@@ -544,8 +547,30 @@ async fn every_security_question_has_a_typed_answer_from_the_cli_and_the_local_a
         .await;
     assert!(matches!(
         guarantee.answer(),
-        TypedAnswer::Guarantee(answer) if answer.guarantees.len() == 1
+        TypedAnswer::Guarantee(answer) if answer.guarantees.len() == 3
     ));
+    for phrase in [
+        "enforced within compliant software",
+        "advisory",
+        "enforced-conditional",
+    ] {
+        assert!(guarantee.text().contains(phrase), "{}", guarantee.text());
+    }
+    let trace = completed(
+        asked
+            .daemon
+            .call::<ops::Explain>(&ExplainRequest {
+                target: ExplainTarget::Message(shared),
+                diagram: false,
+            })
+            .await,
+    );
+    let detail = trace.detail.unwrap().to_string();
+    assert!(
+        detail.contains("indistinguishable from ordinary delay"),
+        "{detail}"
+    );
+    assert!(detail.contains("does not show deletion"), "{detail}");
 
     // The custodian answers for a secret and the authority journal for a revocation: a handle
     // or an ID that names neither is an error, not an empty answer.

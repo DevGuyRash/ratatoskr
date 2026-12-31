@@ -180,7 +180,7 @@ fn label_line(policy: &crate::SpacePolicy) -> String {
         Reporting::To(recipient) => &recipient.statement,
     };
     format!(
-        "Reporting: {}. Members can report messages to {} (device {}), who receives their plaintext, keeps a report for {} hours (longer only where the space has to) and stops receiving at {} (milliseconds since the epoch). The sequencer learns which messages the moderator checks. Declared onward disclosure policy: {:?}.{}",
+        "Reporting: {}. Members can report messages to {} (device {}), who receives their plaintext and every file key, including keys for expired files that may still open other copies, keeps a report for {} hours (longer only where the space has to) and stops receiving at {} (milliseconds since the epoch). The sequencer learns which messages the moderator checks. Declared onward disclosure policy: {:?}.{}",
         reporting_label(ReportingMode::Enabled),
         r.principal,
         r.device,
@@ -207,6 +207,9 @@ pub struct EncryptedReport {
     pub source: MessageRef,
     pub recipient: DeviceId,
     pub expires: Timestamp,
+    // RCE rejects an old packet when decoding the whole bundle, before
+    // verifying any item or recording evidence, even for mixed context.
+    #[serde(rename = "envelope_v2")]
     pub envelope: HpkeEnvelope,
 }
 /// What a member reports.
@@ -607,7 +610,11 @@ fn authenticated(
         },
     )]
     .into();
-    let sequencer = crate::sequencer::key(ctx, header.statement.space)?;
+    let sequencer = crate::sequencer::key_at(
+        ctx,
+        header.statement.space,
+        report.annotation().statement.seq,
+    )?;
     rtk_retention::report::verify_signed_report(&report, &roster, &sequencer)?;
     let digest = rtk_crypto::sha256(&rtk_codec::to_vec(report.annotation())?);
     Ok((report, sender, digest))
@@ -658,9 +665,14 @@ pub(crate) fn verify(ctx: &Ctx<'_>, packet: &EncryptedReport) -> Result<Verified
                 &header.statement.kind,
             )?,
         },
-        body: decoded
-            .as_ref()
-            .map(|body| SealedBodyView::of(body, None, None)),
+        body: decoded.as_ref().map(|body| {
+            let mut view = SealedBodyView::of(body, None, None);
+            for (file, source) in view.attachments.iter_mut().zip(&body.attachments) {
+                file.expires_at = source.deadline(statement.delivered_at);
+                file.erased = file.expires_at.is_some_and(|end| end <= ctx.clock);
+            }
+            view
+        }),
     })
 }
 
@@ -1062,20 +1074,28 @@ impl ExternalSystem for ReportSystem {
                     // was made: a record that is gone now is a fault of its storage.
                     let held = crate::receive::held(ctx.tx, plan.source)?;
                     crate::dispatch::report_gate(ctx, plan.source)?.map_err(SdkError::Outcome)?;
-                    let (_, body) = if held.has_content() {
-                        crate::receive::held_opened(ctx.tx, &held)?
+                    if crate::burn::redacted(ctx.tx, plan.source)? {
+                        return Err(Outcome::TargetBurned.into());
+                    }
+                    let key = crate::store::seq_key(plan.source.space, plan.source.seq);
+                    let body = if held.has_content() {
+                        crate::receive::held_body(ctx.tx, &held)?
                     } else {
-                        let key = crate::store::seq_key(plan.source.space, plan.source.seq);
+                        // Quarantined honesty failures retain the authenticated opening.
                         let bytes = ctx
                             .tx
                             .get_secret(EVIDENCE, &key)?
                             .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
-                        crate::receive::check_opening(ctx.tx, &held, bytes)?
+                        crate::store::stored_body(&bytes)?
                     };
-                    if body.has_timed_attachments() {
-                        return Err(Outcome::PolicyDenied.into());
-                    }
-                    let report = FrankedReport::from_body(body, held.header, held.annotation)?;
+                    let opening = body.encode()?;
+                    crate::receive::verify_held(&held, &body, &opening)?;
+                    let report = FrankedReport::from_parts(
+                        opening,
+                        body.franking_key,
+                        held.header,
+                        held.annotation,
+                    )?;
                     let expires = ctx
                         .now
                         .saturating_add(recipient.retention)

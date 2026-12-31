@@ -341,7 +341,7 @@ fn signed_template_preview_and_tampering_match_execution() {
         separation: ControllerSeparation::Cc2,
     };
     a.kind = ActionKind::Template {
-        document: template.clone(),
+        document: Box::new(template.clone()),
         publisher_key: key.verifying_key(),
         rights,
         controller,

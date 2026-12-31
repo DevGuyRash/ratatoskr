@@ -133,11 +133,14 @@ const OWNER: &str = "owner";
 
 /// The broker-enforced policy of one space.
 ///
-/// Its last two fields came later. Each is left out while it says what a policy without it meant, so
+/// Optional fields are left out while they say what a policy without them meant, so
 /// a policy stored before them is read, and written again as it was (§19).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(remote = "Self", deny_unknown_fields)]
 pub struct SpacePolicy {
+    /// Confirmed time limits for already sequenced messages (§8.3).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tightenings: Vec<rtk_retention::policy::Tightening>,
     /// The policy generation; each change is the previous generation plus one.
     pub generation: Generation,
     /// Roles by name, with the rights each grants.
@@ -178,6 +181,9 @@ pub struct SpacePolicy {
     /// Opaque commitment to the private grants for custody (§7.11).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custody: Option<Signed<rtk_proto::custody::GrantAnchor>>,
+    /// Eligible replacements and the electorate (§18.4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub succession: Option<crate::succession::Plan>,
     /// First instant at which a published right no longer counts (§8.4, §12.2).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub expires: BTreeMap<PrincipalId, BTreeMap<Right, Timestamp>>,
@@ -237,6 +243,7 @@ impl SpacePolicy {
         .filter_map(|right| Right::new(right).ok())
         .collect();
         Self {
+            tightenings: Vec::new(),
             generation: Generation(1),
             roles: BTreeMap::from([(OWNER.to_owned(), owner), ("member".to_owned(), member)]),
             assignments: BTreeMap::from([(creator, BTreeSet::from([OWNER.to_owned()]))]),
@@ -252,6 +259,7 @@ impl SpacePolicy {
             only_thread: None,
             awaiting_card: false,
             custody: None,
+            succession: None,
             expires: BTreeMap::new(),
             wake_limits: BTreeMap::new(),
         }
@@ -591,6 +599,9 @@ impl SpacePolicy {
 
     /// Check the policy's own invariants against the space it governs.
     pub fn validate(&self, space: SpaceId) -> BrokerResult<()> {
+        if let Some(plan) = &self.succession {
+            plan.validate(&self.lock)?;
+        }
         let listed = self.visibility == Discoverability::Listed;
         let card_ok = match &self.card {
             None => !listed,
@@ -605,7 +616,8 @@ impl SpacePolicy {
             }
         };
         let locked = self.locked();
-        if !card_ok
+        if self.tightenings.iter().any(|r| !r.valid())
+            || !card_ok
             || (self.awaiting_card
                 && (self.visibility != Discoverability::Unlisted || self.card.is_some()))
             || self.budgets.len() > 128
@@ -646,6 +658,11 @@ impl SpacePolicy {
             return Err(BrokerError::refused(Outcome::PolicyInputStale));
         }
         let held = current.rights_at(principal, at);
+        if !self.tightenings.starts_with(&current.tightenings)
+            || (self.tightenings != current.tightenings && !holds(&held, rights::ADMIN))
+        {
+            return Err(BrokerError::refused(Outcome::PolicyDenied));
+        }
         // Whether the space is transparent is fixed with its MLS group (§6.2).
         if self.lock != current.lock
             || self.confidentiality != current.confidentiality
