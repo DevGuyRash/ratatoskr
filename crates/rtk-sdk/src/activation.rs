@@ -402,7 +402,7 @@ pub(crate) fn dispatch_receipt(
     ctx: &Ctx<'_>,
     kind: ReceiptKind,
     message: MessageRef,
-    tier: Option<WakeTier>,
+    tier: WakeTier,
 ) -> Result<Signed<Receipt>> {
     let receipt = Receipt::new(
         kind,
@@ -410,10 +410,14 @@ pub(crate) fn dispatch_receipt(
         rtk_proto::Issuer::Device(ctx.inner.device),
         ctx.now,
     )?;
-    let receipt = match tier {
-        Some(tier) => receipt.delivered_by(tier)?,
-        None => receipt,
-    };
+    let receipt = receipt.delivered_by(tier)?;
+    rtk_env::log::note!(
+        Debug,
+        rtk_env::log::Step::Delivery,
+        "signing a dispatch receipt for the adapter that handled this message",
+        tier,
+        seq = message.seq
+    );
     Ok(Signed::sign(receipt, ctx.inner.keys().signing())?)
 }
 
@@ -621,7 +625,7 @@ fn attempted(ctx: &mut Ctx<'_>, message: MessageRef, tier: WakeTier) -> Result<(
     if limited(ctx.tx, message)? {
         return Ok(());
     }
-    let receipt = dispatch_receipt(ctx, ReceiptKind::DispatchAttempted, message, Some(tier))?;
+    let receipt = dispatch_receipt(ctx, ReceiptKind::DispatchAttempted, message, tier)?;
     dispatch::queue_receipt(ctx, receipt)
 }
 
@@ -670,7 +674,7 @@ fn fail(ctx: &mut Ctx<'_>, message: MessageRef, reason: Outcome) -> Result<()> {
 /// The content of `message` reached the agent's context through `tier` (a claim, §9.2).
 pub(crate) fn injected(ctx: &mut Ctx<'_>, message: MessageRef, tier: WakeTier) -> Result<()> {
     mark_presented(ctx.tx, message, tier)?;
-    let receipt = dispatch_receipt(ctx, ReceiptKind::InjectedIntoContext, message, Some(tier))?;
+    let receipt = dispatch_receipt(ctx, ReceiptKind::InjectedIntoContext, message, tier)?;
     dispatch::queue_receipt(ctx, receipt)
 }
 
@@ -896,8 +900,7 @@ impl Endpoint {
     pub async fn written_to_terminal(&self, message: MessageRef) -> Result<()> {
         self.run_changed(move |ctx| {
             handed_over(ctx.tx, message)?;
-            let receipt =
-                dispatch_receipt(ctx, ReceiptKind::WrittenToPty, message, Some(WakeTier::C))?;
+            let receipt = dispatch_receipt(ctx, ReceiptKind::WrittenToPty, message, WakeTier::C)?;
             dispatch::queue_receipt(ctx, receipt)
         })
         .await
@@ -1101,8 +1104,7 @@ impl Endpoint {
     /// Report that `message` was handed to the agent through `tier`, which proves no reading.
     pub async fn dispatch_attempted(&self, message: MessageRef, tier: WakeTier) -> Result<()> {
         self.run(move |ctx| {
-            let receipt =
-                dispatch_receipt(ctx, ReceiptKind::DispatchAttempted, message, Some(tier))?;
+            let receipt = dispatch_receipt(ctx, ReceiptKind::DispatchAttempted, message, tier)?;
             dispatch::queue_receipt(ctx, receipt)
         })
         .await

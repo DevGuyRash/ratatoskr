@@ -465,6 +465,11 @@ async fn after_n_reads_takes_one_acknowledged_view_at_a_time() {
         .filter(|r| r.statement.kind() == rtk_proto::ReceiptKind::DispatchAttempted)
         .collect();
     assert_eq!(attempts.len(), 2);
+    assert!(
+        attempts
+            .iter()
+            .all(|attempt| attempt.statement.tier() == Some(rtk_types::WakeTier::A))
+    );
     assert_ne!(attempts[0], attempts[1]);
     let rtk_proto::BurnAuthorization::PerPrincipal { view_claims } =
         proof.tombstone.burn_authorization

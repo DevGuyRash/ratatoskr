@@ -1562,7 +1562,7 @@ fn attempt(
 
 /// Steps 6 and 7 for one pending entry. `explicit` is a read of this one message; otherwise
 /// only a wakeful level dispatches, and an inbox-only message consumes nothing.
-/// `tier` is the wake tier of an agent outside this process. It is given the wake alone: whether
+/// For automatic dispatch, a named tier receives the wake alone: whether
 /// there is room for the content is known only later, so no limited view is spent on it (§8.4).
 /// Report a settled refusal on both automatic and explicit dispatch (§6.4).
 /// A pending dependency and a quiet inbox are not refusals.
@@ -1980,10 +1980,11 @@ fn evaluate_gate(
         return Err(Outcome::PolicyDenied.into());
     }
     let limited = validated.requires_dispatch_record();
-    if tier.is_some() && limited && !view_available(ctx, message)? {
+    let wake_only = !explicit && tier.is_some();
+    if wake_only && limited && !view_available(ctx, message)? {
         return Ok(Gate::Settled(InboxState::ViewConsumedUnconfirmed));
     }
-    let recorded = if tier.is_some() && limited {
+    let recorded = if wake_only && limited {
         None
     } else if validated.requires_dispatch_record() && active {
         // Text and attachments are components of the same unacknowledged view. The
@@ -2014,7 +2015,7 @@ fn evaluate_gate(
                         ctx,
                         ReceiptKind::DispatchAttempted,
                         message,
-                        None,
+                        tier.unwrap_or(rtk_types::WakeTier::A),
                     )?,
                 )
             }
@@ -2107,7 +2108,7 @@ fn evaluate_gate(
     } else {
         rtk_policy::InheritedConstraints::default()
     };
-    if tier.is_some() {
+    if wake_only {
         crate::handling::dispatch_succeeded(ctx, message)?;
         return Ok(Gate::Wake(Box::new(WokenMessage {
             message,
@@ -2273,6 +2274,15 @@ pub(crate) fn component(
     message: MessageRef,
     part: u64,
 ) -> Result<std::result::Result<Dispatched, Outcome>> {
+    component_for(ctx, message, part, rtk_types::WakeTier::A)
+}
+
+pub(crate) fn component_for(
+    ctx: &mut Ctx<'_>,
+    message: MessageRef,
+    part: u64,
+    tier: rtk_types::WakeTier,
+) -> Result<std::result::Result<Dispatched, Outcome>> {
     crate::recovery_evidence::require_ready(ctx)?;
     crate::withdrawal::require_mandatory(ctx.tx)?;
     let mut entry = inbox_entry(ctx.tx, message)?.ok_or(SdkError::Outcome(Outcome::NotFound))?;
@@ -2303,7 +2313,7 @@ pub(crate) fn component(
     if let Some(outcome) = refused {
         return Ok(Err(outcome));
     }
-    let gated = match attempt(ctx, &mut entry, true, part, None)? {
+    let gated = match attempt(ctx, &mut entry, true, part, Some(tier))? {
         Ok(gated) => gated,
         Err(outcome) => return Ok(Err(outcome)),
     };

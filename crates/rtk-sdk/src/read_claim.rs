@@ -7,7 +7,7 @@ use crate::{InboxState, Result, SdkError};
 pub use rtk_broker::read_claim::{ReadClaimGrant, ReadClaimRequest};
 use rtk_proto::{Receipt, ReceiptKind, ReceiptSubject, Signed};
 use rtk_retention::copy::ReadClaims;
-use rtk_types::{HasOutcome, MessageRef, Outcome};
+use rtk_types::{HasOutcome, MessageRef, Outcome, WakeTier};
 
 const INTENT: &str = "read-intent";
 const GRANT: &str = "read-grant";
@@ -34,6 +34,14 @@ pub(crate) fn take(ctx: &Ctx<'_>, message: MessageRef) -> Result<Option<ReadClai
 impl Endpoint {
     /// Prepare the exact receipt a broker claim service must serialize for this principal.
     pub async fn request_read_claim(&self, message: MessageRef) -> Result<ReadClaimRequest> {
+        self.read_claim_for(message, WakeTier::A).await
+    }
+
+    async fn read_claim_for(
+        &self,
+        message: MessageRef,
+        tier: WakeTier,
+    ) -> Result<ReadClaimRequest> {
         self.run(move |ctx| {
             let route = crate::succession::retention_route(ctx.tx, message)?;
             crate::succession::require_ready(ctx, route)?;
@@ -60,10 +68,11 @@ impl Endpoint {
             let receipt = match ctx.tx.get(INTENT, &key)? {
                 Some(receipt) => receipt,
                 None => {
-                    let receipt = crate::receive::device_receipt(
+                    let receipt = crate::activation::dispatch_receipt(
                         ctx,
                         ReceiptKind::DispatchAttempted,
                         message,
+                        tier,
                     )?;
                     ctx.tx.put(INTENT, &key, &receipt)?;
                     receipt
@@ -155,18 +164,24 @@ impl crate::BrokerClient {
     /// the count (§8.4). Nothing is shown yet: the view itself still records its attempt. A
     /// refusal says every view was taken, so this device's copy burns with them (§8.5).
     pub async fn claim_view(&self, message: MessageRef) -> Result<()> {
+        self.claim_view_for(message, WakeTier::A).await
+    }
+
+    pub(crate) async fn claim_view_for(&self, message: MessageRef, tier: WakeTier) -> Result<()> {
         if !self.endpoint.view_shared(message).await? {
             return Ok(());
         }
-        match self.claim_once(message).await {
+        match self.claim_once(message, tier).await {
             // The receipt this device kept was overtaken by a view on another one.
-            Err(error) if error.outcome() == Outcome::CasConflict => self.claim_once(message).await,
+            Err(error) if error.outcome() == Outcome::CasConflict => {
+                self.claim_once(message, tier).await
+            }
             answer => answer,
         }
     }
 
-    async fn claim_once(&self, message: MessageRef) -> Result<()> {
-        let request = self.endpoint.request_read_claim(message).await?;
+    async fn claim_once(&self, message: MessageRef, tier: WakeTier) -> Result<()> {
+        let request = self.endpoint.read_claim_for(message, tier).await?;
         let asked = request.receipt.clone();
         let answer = self
             .domain_request(

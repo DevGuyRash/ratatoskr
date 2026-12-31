@@ -13,7 +13,7 @@ use rtk_api::dto::{
     QuoteView, ReplyTargetState, ReplyView, ReportedMessage, TrustFloorView, ValueView,
 };
 use rtk_proto::{ControlPayload, ExternalPayload, Payload, PublicHeader};
-use rtk_types::{HasOutcome, MessageRef, Outcome, PrincipalId};
+use rtk_types::{HasOutcome, MessageRef, Outcome, PrincipalId, WakeTier};
 use serde::{Serialize, de::DeserializeOwned};
 
 /// The source of content derived from another space, which carries its own manifest.
@@ -116,8 +116,26 @@ impl Endpoint {
     /// recorded durably before the content is returned, and the content is never returned again.
     /// Where the broker counts the views, [`crate::BrokerClient::claim_view`] comes first.
     pub async fn take_view(&self, message: MessageRef) -> Result<MessageView> {
+        self.view_for(message, WakeTier::A).await
+    }
+
+    /// A tool explicitly opening a message (§17.1 tier E), even when a hook
+    /// or an activation told it that the message was waiting. The shared grant
+    /// binds the receipt before the view, so name the tier there too.
+    pub async fn take_inbox_view(
+        &self,
+        message: MessageRef,
+        client: Option<&crate::BrokerClient>,
+    ) -> Result<MessageView> {
+        if let Some(client) = client {
+            client.claim_view_for(message, WakeTier::E).await?;
+        }
+        self.view_for(message, WakeTier::E).await
+    }
+
+    async fn view_for(&self, message: MessageRef, tier: WakeTier) -> Result<MessageView> {
         self.run_changed(move |ctx| {
-            let (held, view) = match taken(ctx, message)? {
+            let (held, view) = match taken(ctx, message, tier)? {
                 Ok(view) => view,
                 Err(outcome) => return Ok(Err(outcome)),
             };
@@ -129,7 +147,7 @@ impl Endpoint {
 
     /// [`Self::take_view`] for a surface that shows the body itself, as [`Self::body`] returns it.
     pub async fn take_body(&self, message: MessageRef) -> Result<SealedBodyView> {
-        self.run_changed(move |ctx| Ok(taken(ctx, message)?.map(|(_, view)| view)))
+        self.run_changed(move |ctx| Ok(taken(ctx, message, WakeTier::A)?.map(|(_, view)| view)))
             .await?
             .map_err(SdkError::Outcome)
     }
@@ -248,11 +266,12 @@ impl Endpoint {
 fn taken(
     ctx: &mut Ctx<'_>,
     message: MessageRef,
+    tier: WakeTier,
 ) -> Result<std::result::Result<(MessageRecord, SealedBodyView), Outcome>> {
     if !crate::dispatch::view_available(ctx, message)? {
         return Ok(Err(Outcome::ViewConsumedUnconfirmed));
     }
-    if let Err(outcome) = crate::dispatch::component(ctx, message, 0)? {
+    if let Err(outcome) = crate::dispatch::component_for(ctx, message, 0, tier)? {
         return Ok(Err(outcome));
     }
     let (held, body) = match readable(ctx, message)? {
