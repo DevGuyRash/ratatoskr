@@ -575,10 +575,50 @@ async fn recover(
         } => {
             runtime.require_succession_route()?;
             let report = parse(&work, "Give the original operator’s signed work report.")?;
-            let proposal = rtk_sdk::EffectRunner::new(endpoint.clone())
+            let runner = rtk_sdk::EffectRunner::new(endpoint.clone());
+            let settled = |error: rtk_sdk::SdkError| match error.outcome() {
+                Outcome::CasConflict => Error::refused(
+                    Outcome::CasConflict,
+                    "This attempt is already settled another way, and that decision stands. Do not repeat the action.",
+                ),
+                _ => fresh_error(error),
+            };
+            if runner
+                .decided_original(space, attempt)
+                .await
+                .map_err(domain)?
+                && let Some(destination) =
+                    endpoint.archive_holder(space).await.map_err(fresh_error)?
+            {
+                let client = runtime.sequencer_for(destination).await?;
+                let receipt = runner
+                    .resend_original(&client, space, request, attempt, resolution)
+                    .await
+                    .map_err(settled)?;
+                return crate::api::completed(
+                    operation,
+                    SpaceRecoverResult {
+                        voters: vec![],
+                        space,
+                        proposal: None,
+                        handovers: handovers(vec![(runtime.principal(), receipt)])?,
+                    },
+                );
+            }
+            let proposal = runner
                 .review_original(space, request, attempt, resolution, report)
                 .await
-                .map_err(fresh_error)?;
+                .map_err(|error| match error.outcome() {
+                    Outcome::NotFound => Error::refused(
+                        Outcome::NotFound,
+                        "This page of the work report does not list the attempt. Give the page that the operator's list names beside it.",
+                    ),
+                    Outcome::PolicyDenied => Error::refused(
+                        Outcome::PolicyDenied,
+                        "You need permission to reconcile in both conversations, and only an action that cannot be looked up is decided by a person. Use the reconcile step for the others.",
+                    ),
+                    _ => settled(error),
+                })?;
             crate::api::reported(
                 operation,
                 Outcome::CeremonyRequired,

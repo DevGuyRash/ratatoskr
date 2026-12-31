@@ -311,7 +311,7 @@ async fn import(
         .await
         .map_err(domain)?;
     note!(
-        Wait,
+        Info,
         Step::Custodian,
         "custodian holds the deposit; waiting for redemption on the space's sequencer",
         space = space

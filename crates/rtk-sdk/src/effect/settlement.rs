@@ -1330,7 +1330,6 @@ impl EffectRunner {
         }
         let proposal = ceremony.confirmation.statement.proposal;
         let attempt = decision.attempt.ok_or(Outcome::Fenced)?;
-        let key = crate::evidence::outcome_key(space, attempt);
         let observed = self
             .endpoint
             .run_changed(move |ctx| {
@@ -1384,21 +1383,86 @@ impl EffectRunner {
                 Ok(saved)
             })
             .await?;
-        let receipt = self
-            .commit_original(client, space, &plan, &observed)
+        self.finish_original(client, space, &plan, observed)
+            .await
+            .map(|_| ())
+    }
+
+    /// Whether a person already decided about this attempt of a retired space here.
+    pub async fn decided_original(&self, space: SpaceId, attempt: AttemptId) -> Result<bool> {
+        let key = crate::evidence::outcome_key(space, attempt);
+        self.endpoint
+            .run(move |ctx| {
+                Ok(ctx
+                    .tx
+                    .get::<Observation>(OBSERVED, &key)?
+                    .is_some_and(|saved| saved.record.statement.ceremony.is_some()))
+            })
+            .await
+    }
+
+    /// Bring a person's saved decision to the new server. An interruption can outlast the proposal
+    /// it came from, so the same signed decision goes again and nobody has to decide twice.
+    pub async fn resend_original(
+        &self,
+        client: &BrokerClient,
+        space: SpaceId,
+        request: RequestId,
+        attempt: AttemptId,
+        resolution: Resolution,
+    ) -> Result<Signed<rtk_proto::ReconciliationCommit>> {
+        let _guard = self.lock(space, request).await;
+        let (plan, _) = self.endpoint.appointed_space(space).await?;
+        let key = crate::evidence::outcome_key(space, attempt);
+        let observed = self
+            .endpoint
+            .run(move |ctx| {
+                let saved: Observation = ctx.tx.get(OBSERVED, &key)?.ok_or(Outcome::NotFound)?;
+                let record = &saved.record.statement;
+                if record.request_id != request {
+                    return Err(Outcome::NotFound.into());
+                }
+                if record.resolution != resolution || record.ceremony.is_none() {
+                    return Err(Outcome::CasConflict.into());
+                }
+                Ok(saved)
+            })
             .await?;
+        self.finish_original(client, space, &plan, observed).await
+    }
+
+    async fn finish_original(
+        &self,
+        client: &BrokerClient,
+        space: SpaceId,
+        plan: &rtk_broker::succession::fresh::Plan,
+        observed: Observation,
+    ) -> Result<Signed<rtk_proto::ReconciliationCommit>> {
+        if let Some(receipt) = observed.receipt {
+            return Ok(receipt);
+        }
+        let receipt = self.commit_original(client, space, plan, &observed).await?;
+        let statement = &observed.record.statement;
+        let key = crate::evidence::outcome_key(space, statement.attempt_id);
+        let proposal = statement
+            .ceremony
+            .as_ref()
+            .ok_or(Outcome::Fenced)?
+            .confirmation
+            .statement
+            .proposal;
         self.endpoint
             .run_changed(move |ctx| {
                 let mut saved: Observation = ctx.tx.get(OBSERVED, &key)?.ok_or(Outcome::Fenced)?;
                 if saved.record != observed.record {
                     return Err(Outcome::CasConflict.into());
                 }
-                saved.receipt = Some(receipt);
+                saved.receipt = Some(receipt.clone());
                 ctx.tx.put(OBSERVED, &key, &saved)?;
                 ctx.tx.delete(kind::PROPOSAL, proposal.as_bytes())?;
                 ctx.tx.delete(ORIGINAL_REVIEW, proposal.as_bytes())?;
                 ctx.next_generation()?;
-                Ok(())
+                Ok(receipt)
             })
             .await
     }
