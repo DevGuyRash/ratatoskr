@@ -249,7 +249,12 @@ async fn authenticated_log_forks_stop_the_common_effect_and_secret_gate() {
     assert_eq!(
         alice
             .endpoint
-            .monitor_transparency(conflict, vec![], alice.facts.kt[0].lookup.clone(), vec![])
+            .monitor_transparency(
+                conflict.clone(),
+                vec![],
+                alice.facts.kt[0].lookup.clone(),
+                vec![]
+            )
             .await
             .unwrap()
             .state,
@@ -265,6 +270,60 @@ async fn authenticated_log_forks_stop_the_common_effect_and_secret_gate() {
             .outcome(),
         Outcome::PolicyDenied
     );
+    let proof = &alice.facts.kt[0];
+    let status = alice.endpoint.transparency_status().await.unwrap();
+    let fork = &status.forks[0];
+    for head in [proof.checkpoint.head(), conflict.head()] {
+        assert!(
+            fork.description()
+                .contains(&data_encoding::HEXLOWER.encode(&head.root))
+        );
+    }
+    assert!(fork.selected.is_none());
+    // The broker's own copy of a co-signed head is insufficient.
+    let poll = async |votes| {
+        alice
+            .endpoint
+            .monitor_transparency(
+                proof.checkpoint.clone(),
+                vec![],
+                proof.lookup.clone(),
+                votes,
+            )
+            .await
+    };
+    assert!(poll(Vec::new()).await.is_err());
+    assert_eq!(
+        alice.endpoint.transparency_status().await.unwrap().state,
+        MonitorState::Contradicted
+    );
+    let fresh = poll(direct(&proof.checkpoint)).await.unwrap();
+    assert_eq!(fresh.state, MonitorState::Fresh);
+    assert_eq!(
+        fresh.forks[0].selected.as_ref(),
+        Some(proof.checkpoint.head())
+    );
+    // Evidence still stops this space. New spaces use the witnessed history.
+    assert!(
+        alice
+            .endpoint
+            .secret_gate_state(space, "send".into())
+            .await
+            .is_err()
+    );
+    let new_space = alice
+        .endpoint
+        .create_space(
+            pki.template(rtk_policy::SpaceTemplate::Solo),
+            rtk_sdk::SpaceKind::Solo,
+        )
+        .await
+        .unwrap();
+    alice
+        .endpoint
+        .secret_gate_state(new_space, "send".into())
+        .await
+        .unwrap();
 }
 #[tokio::test]
 async fn a_conflicting_direct_observation_contradicts_even_without_a_witness_quorum() {
