@@ -900,7 +900,7 @@ fn steps(proof: &mut Proof, created: &mut Vec<String>) {
         ]);
         proof.install(&daemon)
     };
-    // The daemon fails before any service can act. Both programs must roll back together.
+    // A program that is no installer cannot install itself, and neither program changes.
     let failed = upgrade(release.options(2, &system("whoami.exe"), true), 2);
     assert_eq!(
         rtk_crypto::sha256(&fs::read(&gateway_installed).unwrap()),
@@ -910,13 +910,13 @@ fn steps(proof: &mut Proof, created: &mut Vec<String>) {
     assert_eq!(
         restored.as_ref().ok(),
         Some(&previous),
-        "rollback from installed rtkd: {failed}, file: {restored:?}"
+        "{failed}, file: {restored:?}"
     );
     assert!(
         failed["reply"]["reason"]
             .as_str()
             .unwrap()
-            .contains("the previous version is installed again"),
+            .contains("ended before it was done"),
         "{failed}"
     );
     assert_eq!(proof.up(), principal);
@@ -924,7 +924,54 @@ fn steps(proof: &mut Proof, created: &mut Vec<String>) {
     let next = proof.program("rtkd-next.exe");
     // Windows runs a program with something behind its end, which makes other bytes of it.
     fs::write(&next, [fs::read(&rtkd).unwrap(), b"next".to_vec()].concat()).unwrap();
-    result(upgrade(release.options(3, &next, true), 3));
+    let options = release.options(3, &next, true);
+    // The endpoint of the new version fails before it serves, and goes back by itself. The gateway
+    // served with the new version and stays with it.
+    let endpoint_runs = Service::Endpoint.program();
+    let was = fs::read(&endpoint_runs).unwrap();
+    let new = fs::read(&next).unwrap();
+    let key = format!(
+        r"HKLM:\SYSTEM\CurrentControlSet\Services\{}",
+        Service::Endpoint.user()
+    );
+    let environment = |action: &str| {
+        must(powershell().args([
+            "-Command",
+            &format!("$ErrorActionPreference = 'Stop'; {action}"),
+        ]));
+    };
+    environment(&format!(
+        "New-ItemProperty -Path '{key}' -Name Environment -PropertyType MultiString -Value 'RTK_FAILPOINTS=agents.open=error'"
+    ));
+    let failed = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for expected in [&new, &was] {
+                eventually("the endpoint's program", || {
+                    let now = fs::read(&endpoint_runs).unwrap_or_default();
+                    (now == *expected)
+                        .then_some(())
+                        .ok_or_else(|| "another one".to_owned())
+                });
+            }
+            environment(&format!(
+                "Remove-ItemProperty -Path '{key}' -Name Environment"
+            ));
+        });
+        upgrade(options.clone(), 3)
+    });
+    assert!(
+        failed["reply"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("the new version is installed, but not for endpoint:"),
+        "{failed}"
+    );
+    assert_eq!(fs::read(&endpoint_runs).unwrap(), was);
+    assert_eq!(fs::read(Service::Gateway.program()).unwrap(), new);
+    assert_eq!(proof.up(), principal);
+    proof.earns_sc2();
+    result(proof.install(&options));
+    assert_eq!(fs::read(&endpoint_runs).unwrap(), new);
     assert_eq!(
         rtk_crypto::sha256(&fs::read(&gateway_installed).unwrap()),
         rtk_crypto::sha256(&fs::read(candidate).unwrap())
@@ -934,7 +981,7 @@ fn steps(proof: &mut Proof, created: &mut Vec<String>) {
     proof.earns_sc2();
     proof.uses(&secret);
     proof.step(
-        "an upgrade keeps the identity and the secret, and both programs roll back together if startup fails before serving",
+        "an upgrade keeps the identity and the secret, and a service that does not come up with it goes back by itself",
     );
 
     // ---- An operator who administers the computer ----
@@ -964,6 +1011,22 @@ fn steps(proof: &mut Proof, created: &mut Vec<String>) {
         crate::installed_gateway::journey(OPERATOR, OTHER, fixture).await;
     });
     proof.step(crate::installed_gateway::PROOF);
+
+    // ---- One service goes ----
+    let before = pid(&custodian);
+    result(proof.install(&["--remove".into(), "gateway".into()]));
+    for path in [
+        Service::Gateway.directory(),
+        Service::Gateway.custody_root(),
+        gateway_installed.clone(),
+    ] {
+        assert!(!path.exists(), "{} is left", path.display());
+    }
+    assert_eq!(pid(&custodian), before, "the endpoint's custodian ran on");
+    assert_eq!(proof.up(), principal);
+    proof.earns_sc2();
+    proof.uses(&secret);
+    proof.step("one service is removed with its accounts, keys and files while the others run on");
 
     // ---- Removal ----
     refused(

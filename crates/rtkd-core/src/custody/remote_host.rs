@@ -58,6 +58,9 @@ struct Host {
     addresses: Vec<IpAddr>,
     listen: SocketAddr,
     identity: CustodianIdentity,
+    /// It serves a bridge, whose secrets have bound uses only (§17.5, §17.6).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    bridge: bool,
 }
 
 /// The daemon's client certificate, which it signed itself.
@@ -78,6 +81,8 @@ struct Grant {
     authority: Vec<u8>,
     pins: Vec<[u8; 32]>,
     identity: CustodianIdentity,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    bridge: bool,
 }
 
 /// What a person compares between the two screens: 80 bits, so that no other text can be made to
@@ -166,7 +171,9 @@ fn identity(certificate: &Path, key: &Path) -> Result<TlsIdentity> {
     .map_err(domain)
 }
 
-/// On the custodian's machine: make the custodian, whose use API is served at `url`.
+/// On the custodian's machine: make the custodian, whose use API is served at `url`. One for a
+/// `bridge` takes bound uses only, for as long as it exists.
+#[allow(clippy::too_many_arguments)] // Each is one option of the command.
 pub async fn init(
     state: &Path,
     url: &str,
@@ -175,6 +182,7 @@ pub async fn init(
     release_trust: Option<&Path>,
     conformance: Option<&Path>,
     key_source: KeySource,
+    bridge: bool,
 ) -> Result<()> {
     super::entry_socket(state)?;
     let files = directory(state);
@@ -274,6 +282,7 @@ pub async fn init(
         }),
         addresses,
         identity: opened.info.identity,
+        bridge,
     };
     // Last: without it nothing here counts as set up.
     write(
@@ -515,6 +524,7 @@ fn grant(files: &Path, host: Host, ownership: Option<rtk_custodian::Ownership>) 
             .map(|server| Ok(pin(&std::fs::read(files.join(format!("{server}.der")))?)?.0))
             .collect::<Result<_>>()?,
         identity: host.identity,
+        bridge: host.bridge || served_bridge(files)?.is_some(),
     };
     show(&grant, next)
 }
@@ -560,6 +570,7 @@ pub async fn connect(state: &Path, typed: &str, owner: Option<&str>) -> Result<(
         statement_key: hex(&grant.identity.statement_key.to_bytes()),
         client_certificate: path(CLIENT)?,
         client_key: path(CLIENT_KEY)?,
+        bridge: grant.bridge,
     };
     let configuration = state.join("daemon.toml");
     let text = match std::fs::read_to_string(&configuration) {
@@ -820,6 +831,8 @@ async fn serve_on(
     }
     if let Some(bridge) = served_bridge(&files)? {
         custodian.serve_only(bridge);
+    } else if host.bridge {
+        custodian.serve_bridge();
     }
     let path = files.join("recipients.toml");
     if path.try_exists()? {

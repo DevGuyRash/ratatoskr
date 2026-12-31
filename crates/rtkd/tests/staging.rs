@@ -30,7 +30,7 @@ fn staged_units_use_the_target_executable_and_reject_relative_paths() {
             let definition =
                 std::fs::read_to_string(stage.join(format!("org.ratatoskr.rtkd-{role}.plist")))
                     .unwrap();
-            let arguments: String = ["/opt/ratatoskr/rtkd"]
+            let arguments: String = ["/opt/ratatoskr/endpoint/rtkd"]
                 .into_iter()
                 .chain(command.split(' '))
                 .map(|argument| format!("<string>{argument}</string>"))
@@ -43,7 +43,7 @@ fn staged_units_use_the_target_executable_and_reject_relative_paths() {
                 .unwrap();
         assert!(
             unit.lines()
-                .any(|line| line == format!("ExecStart=/opt/ratatoskr/rtkd {command}"))
+                .any(|line| line == format!("ExecStart=/opt/ratatoskr/endpoint/rtkd {command}"))
         );
     }
 }

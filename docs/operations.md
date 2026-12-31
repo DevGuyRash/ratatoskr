@@ -720,7 +720,12 @@ The creator of a counted secret and its recipients compare the signed records of
 What to do:
 
 1. Whoever created the secret rotates the credential at its source, that is at the service that issued it. Only this ends what a custodian already holds.
-2. Whoever runs a custodian that was named sets up a new one with keys of its own. `rtk custodian rotate` is not enough, because the key it signs with stays the same. On an ordinary installation stop the daemon, move the folder `custodian` out of its state directory and start the daemon again. The secrets in it are gone from there, so put them in again.
+2. Whoever runs a custodian that was named sets up a new one with keys of its own. `rtk custodian rotate` is not enough, because the key it signs with stays the same.
+   - On an ordinary installation stop the daemon and run `rtkd recovery new-custodian --state-dir DIR`. It lists the secrets the custodian holds, with who created each, and changes nothing. Run it again with `--discard-secrets` and start the daemon.
+   - For an installed service the administrator runs `sudo /opt/ratatoskr/rtkd recovery new-custodian --service endpoint` (on Windows the installed `rtkd.exe` as administrator), and again with `--discard-secrets`. Leave the service running: its custodian restarts by itself.
+   - A custodian on another machine is set up anew there with [`remote-custodian init`](../crates/rtkd-core/README.md#custodian-on-another-machine) in an empty state directory and paired again.
+
+   The old custodian and every secret in it are gone afterwards, also from the disk, and nothing brings them back except a custody backup, which brings the old keys back too. Do not restore one here. Tell each creator on the list to rotate, then put the new values in.
 3. Agree over another channel who goes on. One of you runs `rtk space recover` with the step `propose` and names them in `members`.
 
 ### Get both journals back from a partner
@@ -1134,7 +1139,7 @@ After initialization, install `custody-policy.json` on each custodian that creat
 | Custodian | Policy file |
 |---|---|
 | User install | `STATE/custodian/custody-policy.json` under the local daemon's state directory |
-| Installed service on Linux or macOS | `/var/lib/rtk-custodian/SERVICE/custodian/custody-policy.json` |
+| Installed service on Linux or macOS | `/var/lib/rtk-custodian-SERVICE/custodian/custody-policy.json` |
 | Installed service on Windows | `%ProgramData%\Ratatoskr\services\rtk-custodian-SERVICE\state\custodian\custody-policy.json` |
 | Remote, including one serving a gateway | `STATE/custodian/custody-policy.json` on the custodian host, under the remote service's state directory |
 | Gateway with its bundled custodian | `STATE/custodian/custody-policy.json` under the gateway configuration's `state` directory |

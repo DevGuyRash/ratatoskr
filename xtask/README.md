@@ -43,6 +43,7 @@ CI also checks each shipped program's manifest against `claims.toml`, the defini
 [Make a release](../docs/RELEASING.md) has the whole procedure. These commands are the build's part in it.
 
 - `cargo xtask package <programs-dir> <output-dir> [<channels-dir>]` makes the package of each component from the programs `auditable` built, with the release channel its installations pin, and lists the digests in `packages.json`. The same inputs give the same bytes.
+- `cargo xtask installer <package.tar.gz> <output-dir>` makes the installer that macOS (`.pkg`) or Windows (`.msi`) opens, on that system, from the package made there. macOS brings `pkgbuild`. Windows needs the .NET SDK and WiX: `dotnet tool install --global wix --version 5.0.2`. Two runs differ in their bytes, but not in what they install.
 - `cargo xtask reproduce <programs-dir>` rebuilds `HEAD` from a fresh copy in `TMPDIR` and compares every program. It needs about 10 GB there and refuses uncommitted changes.
 - `cargo xtask release-archive <staging-dir> <output.tar>` makes the source archive: the checked vendor tree with its MPL sources, both first-party licenses and the notice set. Entries are sorted, with zero timestamps and normalized owners.
 - `cargo xtask notices <output-dir>` writes the license and notice set alone.

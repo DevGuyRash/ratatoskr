@@ -402,7 +402,6 @@ What was only shown against stand-ins is in the [release notes](RELEASE-NOTES.md
 - **Limits of restoring and of cells** (PRD §7.9, §7.11). A member of a shared deployment adopts no backup. A busy host can exceed the [40-second startup limit](operations.md#secrets-on-a-machine-of-their-own) and refuse a veiled use before delivery. Every other process of the host may share the cell's core, the contention the PRD calls T-SIDE. An agent started by a wake gets handles only, never a placeholder.
 - **Hardware counters in §25 A3.** The custodian can count with a device in place of its key file: `rtk-custodian/src/counter.rs` checks the attestation against the pinned vendor root, puts the binding into the published conformance statement and compares at every start. What is missing is a device. Somebody who has one supplies three things: a `CounterDriver` for it, its vendor's root, and a review saying that no reset, snapshot or support action turns it back or issues its identity again. `open_custodian` in `rtkd-core/src/custody.rs` then calls `HardwareCounter::attach` and `Custodian::open_counted`. Until then this build claims no hardware protection. Use [independent verifiers](operations.md#check-a-public-verifier) for a separate anchor.
 - **A count can be spent again after a disk snapshot** that brings back the custodian's store and its key file together (PRD §7.11 accepts that). A repeated use shows once its record reaches the creator or a recipient, and stops the space (§7.7; `rtk-sdk/src/secret_audit.rs`). What stays unseen: a custodian that never sends its record, one that was set up anew before an old record arrived, and a second conflict in a space that already stopped, of which only the history has the records. A creator who shares a counted secret with nobody has nobody else to compare with.
-- **No command sets up a new custodian** in place of one whose key was revoked (PRD §7.7). The [guide](operations.md#when-two-uses-claim-the-same-allowance) says how to do it by hand on an ordinary installation. That is from reading the code: the test shows only that a device accepts one with new keys.
 - **What a user or operator can notice of the custodian's limits** (PRD §7.11). None of these loses a value or uses one twice.
   - After a verifier change is reserved, only the same plan can finish it. If its new verifiers never answer, custody stays closed.
   - Sixteen services that answer slowly, each with a secret of its own, can hold up every other use for up to 30 seconds. Such a use is then answered `overloaded`, and nothing of it was sent. Ends of secrets do not wait for them.
@@ -414,16 +413,13 @@ What was only shown against stand-ins is in the [release notes](RELEASE-NOTES.md
 
 **Shown there:** only root can install, and only a properly signed release. An installation that was cut off is finished by the next run. A second device takes over the deciding keys, and a team space works on the installed service. SC-2 is reported once the record and the log entry exist, and not before. No other user, no agent under the operator's own account and no other service can read the custodian's keys, trace it, use its socket or replace what it runs, and nothing the operator's own token can ask for gives out a value or a key. The operator can give each service a credential that only that service can use, and it outlives the hour of its tokens. Damage takes the class away until it is repaired. A crash or restart keeps the secrets. Upgrades keep state and secrets, one that fails goes back, and an older version needs the signers' word. A bridge enrolls in an organization. The installed `rtkd run` sends a notice and the installed `rtkd bridge slack` mirrors both ways, by themselves, against a stand-in for Slack: what was said during a restart crosses once, and nothing crosses after a detach. A veiled use runs in a hardware cell. Removal leaves nothing behind.
 
+Written and not run yet, in the same test: the program that is being installed does the upgrade, a service that does not come up goes back by itself while the others stay, one that did not come to serve started no authority, one bridge is removed while the others run on, one custodian's account reaches nothing of another, and a bridge joins the organization that the installed endpoint founded. No test yet has an installed service use a custodian on another machine: that takes two guests. The [remote custodian's proof](../crates/rtk-e2e/tests/remote_custodian.rs) shows a user install doing it.
+
 Open:
 
 - **Installed bridges to anything but Slack** were not tried.
 - **A real host.** The guest is one kernel and one systemd version, without a security module, package manager, desktop or network.
-- **A bridge that is an organization of its own** cannot enter its operator's spaces. With a custodian on another machine the workers of bridges and notices have no path either.
 - **Two versions with different stores.** No two released versions exist, so going back was shown with files in place of a store.
-- **A release that changes what the installer writes.** The installed program upgrades and knows the units and accounts of its own version, so a release that cannot start without new ones is rolled back every time. *By hand:* put the new `rtkd` into a directory only root can write to, check it there, and run `install --system` with that file.
-- **One mark for all services.** When one service of a new version served and another cannot start, the new version stays, and the saved stores of both are given up.
-- **An authority or enrollment broker inside a service** starts before the service says that it serves, so going back could undo what it issued. The installer sets up neither.
-- **Removing one bridge** is not possible. `--uninstall` removes everything, with every key.
 
 ## macOS system install
 
@@ -433,7 +429,6 @@ The Linux, macOS and Windows installation tests exercise new uses after restarti
 
 Open:
 
-- **Full Disk Access opens the keys** through a snapshot of the disk, to any program that has it, also to one of an ordinary account. The files are the only place this version keeps them in. The installer says so; it cannot see which apps have that right. To do: wrap the custodian's keys with one in the Secure Enclave that only a program with our signature may use. That needs the [certificate](RELEASING.md#before-the-first-signed-release).
 - **Agents in a virtual machine were never run on a Mac or on Windows** (X2, PRD §17.5; [how it works](notes/agent-machines.md)). A test on Linux covers the guest, the connection and the refusals with a stand-in for the runtime. To do: on a Mac with Apple's `container` and on a Windows system install with WSL 2.9.3 or later, build the image, wake an agent, and look for a way out from inside. No release ships the image yet.
 - **`rtk run` with a secret and confined delegates (D1) were never run on macOS or Windows** (PRD §7.11, §12.5; [how it works](notes/agent-machines.md#who-starts-the-machine)). To do: install with `--agent-image` on both, then run a tool with a secret and look for the value in its output and for a way out, and start a delegate.
   - *Unknown:* whether Apple's `container` starts for root without a session, and whether `wslc` starts for a service's virtual account. `wslc` refuses LocalSystem for distributions, and nothing documents a service account. If it does not, the launcher answers `capability-absent`, and Windows needs an ordinary account made for it.
@@ -442,9 +437,7 @@ Open:
 - **FreeBSD service confinement** (PRD §17.5). The system installer creates service accounts and rc.d scripts. The launcher starts agents in VNET jails. Capsicum confinement is absent from this build. These paths still need validation on FreeBSD.
 - **No release ships the C library or its bindings.** Build and generate them as the [README](../crates/rtk-ffi/README.md#other-languages) says.
 - **App Sandbox doesn't confine our own services** (PRD §17.5). It needs a signature with entitlements, on a program apart from the one of user installs. See the [note](notes/service-confinement.md#macos).
-- **One custodian can look into another.** All run as `rtk-custodian`, and macOS has no setting without `unsafe` code that forbids a process of the same account to trace it, as Linux does. It matters only on an installation with bridges, whose custodian was taken over. A signature with Apple's hardened runtime closes it.
 - **Reports of a crash** go to `/Library/Logs/DiagnosticReports`, where an administrator's programs may read them. They hold the registers of the crashed process, and nobody has looked whether a piece of a key can be among them. Core dumps are off.
-- **Logs in `/var/log/ratatoskr` are not rotated.**
 - **Not in the proof:** a bridge, a restart of the machine, an organization's broker, an Intel Mac, and a person's second device on another Mac (the proof plays that one).
 
 ## Links

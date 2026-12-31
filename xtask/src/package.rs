@@ -49,8 +49,8 @@ pub const fn program(name: &'static str, package: &'static str) -> Program {
 pub const COMPONENTS: &[Component] = &[
     Component {
         name: "ratatoskr",
-        channels: &["ratatoskr", "rtkd", "rtk-gateway"],
-        linux_channels: &["rtk-cell-init", "release-trust"],
+        channels: &["ratatoskr", "rtkd", "rtk-gateway", "release-trust"],
+        linux_channels: &["rtk-cell-init"],
         programs: &[
             program("rtk", "rtk-cli"),
             program("rtk-mcp", "rtk-mcp"),
@@ -112,6 +112,27 @@ pub const COMPONENTS: &[Component] = &[
 ];
 
 impl Component {
+    /// Its archive for this system, where that is the package.
+    pub fn archive(&self) -> String {
+        format!("{}.tar.gz", self.named())
+    }
+    /// Its installer for this system, which is made from the archive.
+    pub fn installer(&self) -> String {
+        format!(
+            "{}.{}",
+            self.named(),
+            if cfg!(windows) { "msi" } else { "pkg" }
+        )
+    }
+    fn named(&self) -> String {
+        format!(
+            "{}-{}-{}-{}",
+            self.name,
+            env!("CARGO_PKG_VERSION"),
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        )
+    }
     /// The trust files it carries on this platform.
     pub fn channels(&self) -> impl Iterator<Item = &'static str> {
         let linux = self.linux_channels.iter();
@@ -289,10 +310,7 @@ pub fn all(
                 ar(&members),
             )
         } else {
-            (
-                format!("{}-{version}-{platform}.tar.gz", component.name),
-                tree,
-            )
+            (component.archive(), tree)
         };
         let mut add = |name, file: String, bytes: Vec<u8>| -> Result<(), String> {
             std::fs::write(output.join(&file), &bytes).map_err(|e| format!("{file}: {e}"))?;

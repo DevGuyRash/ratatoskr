@@ -4,11 +4,10 @@
 //! `plain` holds what FreeBSD has in common with it.
 use super::{
     Service,
-    launchd::STARTER,
     plain::{account, printed, ready_socket, serves, tool, within_time},
 };
 pub(super) use super::{
-    launchd::LAUNCHER,
+    launchd::{LAUNCHER, STARTER},
     plain::{
         account_exists, check_new_service, clear, copy_tree, hand_over, installable,
         prepare_accounts, settle_disk, take_back,
@@ -169,11 +168,12 @@ fn process(described: &str) -> Option<i32> {
         .and_then(|pid| pid.parse().ok())
 }
 
-/// What this construction does not stop, and only the person at this Mac can.
+/// What this construction does not stop, and only the person at this Mac can. The installer says it
+/// once, and the status for as long as the class stands (`docs/notes/macos-keys.md`).
+pub(crate) const STILL_REACHES_THE_KEYS: &str = "The services keep their keys under accounts of their own. Two things still open them to a program of your account: Full Disk Access, with which it reads them out of a snapshot of the disk, and an administrator's password. No program can see for you who has Full Disk Access. Open System Settings, Privacy & Security, Full Disk Access: it lists the apps that asked for it. Turn it off for your agents and for the terminal, editor or app that starts them, because each passes it on to what it starts.";
+
 pub(super) fn say_what_still_reaches_the_keys() {
-    eprintln!(
-        "rtkd: the services keep their keys under accounts of their own. Two things still open them to a program of your account: Full Disk Access, with which it reads them out of a snapshot of the disk, and an administrator's password. So give neither to your agents, nor to the terminal or app they run in (System Settings, Privacy & Security, Full Disk Access)"
-    );
+    eprintln!("rtkd: {STILL_REACHES_THE_KEYS}");
 }
 
 /// Ask `services` to stop, if they can be.
@@ -228,18 +228,16 @@ pub(super) fn retire(root: &Path, services: &BTreeSet<Service>) -> Result<()> {
     stop(root, services)
 }
 
-/// Start every service: the custodians, which act for nobody yet, and then each service in turn.
-/// One that does not come to serve fails here.
+/// Start every service, each after its custodian, which acts for nobody yet. One that does not come
+/// to serve fails here, after the others were started too.
 pub(super) fn start(_root: &Path, services: &BTreeSet<Service>) -> Result<()> {
-    for service in services {
+    super::each(services, |service| {
         begin(
             &service.custodian_launchd_label(),
             &service.custodian_socket(),
         )?;
-    }
-    for service in services {
-        begin(&service.launchd_label(), &ready_socket(*service))?;
-    }
+        begin(&service.launchd_label(), &ready_socket(service))
+    })?;
     if Path::new(SCRIPTS)
         .join(format!("{LAUNCHER}.plist"))
         .exists()

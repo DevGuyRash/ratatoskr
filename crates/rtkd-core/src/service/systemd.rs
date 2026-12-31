@@ -58,25 +58,14 @@ pub(super) fn account_exists(root: &Path, name: &str) -> Result<bool> {
     Ok(account(root, "passwd", name, 0)?.is_some() || account(root, "group", name, 0)?.is_some())
 }
 
-/// The accounts and directories that the files put in place name.
-pub(super) fn prepare_accounts(root: &Path, _services: &BTreeSet<Service>) -> Result<()> {
-    tool(
-        "systemd-sysusers",
-        &[
-            "--root".into(),
-            root.as_os_str().to_owned(),
-            within(root, Path::new("/etc/sysusers.d/ratatoskr.conf")).into_os_string(),
-        ],
-    )?;
-    tool(
-        "systemd-tmpfiles",
-        &[
-            "--root".into(),
-            root.as_os_str().to_owned(),
-            "--create".into(),
-            within(root, Path::new("/etc/tmpfiles.d/ratatoskr.conf")).into_os_string(),
-        ],
-    )
+/// The accounts that the files put in place name. Each unit makes its own directories.
+pub(super) fn prepare_accounts(root: &Path, services: &BTreeSet<Service>) -> Result<()> {
+    let mut arguments = vec!["--root".into(), root.as_os_str().to_owned()];
+    arguments.extend(services.iter().map(|service| {
+        let named = format!("/etc/sysusers.d/ratatoskr-{}.conf", service.name());
+        within(root, Path::new(&named)).into_os_string()
+    }));
+    tool("systemd-sysusers", &arguments)
 }
 
 /// systemd itself hands each unit its seeds.
@@ -130,26 +119,21 @@ pub(super) fn stop(root: &Path, services: &BTreeSet<Service>) -> Result<()> {
     Ok(())
 }
 
-/// Start every service: the custodians, which act for nobody yet, and then each service in turn.
-/// The units report readiness, so one that cannot serve fails here.
+/// Start every service, each after its custodian, which acts for nobody yet. The units report
+/// readiness, so one that cannot serve fails here. The others are started all the same: each stays
+/// with a new version or goes back by itself.
 pub(super) fn start(root: &Path, services: &BTreeSet<Service>) -> Result<()> {
     // An earlier failure must not count against this start's limit.
     let _ = systemctl(root, "reset-failed", &units(services));
-    let custodians: Vec<OsString> = services
-        .iter()
-        .map(|service| service.custodian_unit().into())
-        .collect();
-    systemctl(root, "start", &custodians)?;
-    for service in services {
-        let unit: OsString = service.unit().into();
-        systemctl(root, "start", std::slice::from_ref(&unit))?;
-        systemctl(root, "is-active", &[unit])?;
-    }
-    // `is-active` with several names succeeds if any one is active.
-    for unit in custodians {
-        systemctl(root, "is-active", &[unit])?;
-    }
-    Ok(())
+    super::each(services, |service| {
+        for unit in [service.custodian_unit(), service.unit()] {
+            let unit = [OsString::from(unit)];
+            systemctl(root, "start", &unit)?;
+            // One with several names succeeds if any of them is active.
+            systemctl(root, "is-active", &unit)?;
+        }
+        Ok(())
+    })
 }
 
 /// An account enables the starter in its own session ([`super::STARTER_UNIT`]).

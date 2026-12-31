@@ -226,14 +226,10 @@ pub struct ServiceSeparation {
 }
 impl ServiceSeparation {
     /// The service's authenticated peer UID and private key-store directory must belong to a
-    /// dedicated rtk-custodian account, distinct from the endpoint and root (§17.5, the system
+    /// dedicated custodian `account`, distinct from the endpoint and root (§17.5, the system
     /// rows of Linux and macOS). No key values are opened, read, or serialized.
     #[cfg(unix)]
-    pub fn observe(peer: &rtk_ipc::AuthenticatedStream, key_store: &Path) -> Result<Self> {
-        Self::observe_account(peer, key_store, "rtk-custodian")
-    }
-    #[cfg(unix)]
-    pub(crate) fn observe_account(
+    pub fn observe(
         peer: &rtk_ipc::AuthenticatedStream,
         key_store: &Path,
         account: &str,

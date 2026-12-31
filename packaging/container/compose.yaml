@@ -30,9 +30,9 @@ services:
     volumes:
       - seeds:/etc/ratatoskr/credentials
       - operator:/etc/ratatoskr/operator
-      - custody:/var/lib/rtk-custodian
+      - custody:/var/lib/rtk-custodian-endpoint
       - endpoint:/var/lib/rtk-endpoint
-      - custodian-socket:/run/rtk-custodian
+      - custodian-socket:/run/rtk-custodian-endpoint
       - endpoint-socket:/run/rtk-endpoint
       - custodian-seeds:/run/rtk-seeds/endpoint-custodian
       - endpoint-seeds:/run/rtk-seeds/endpoint
@@ -41,14 +41,14 @@ services:
   custodian:
     <<: *service
     command: [custodian, --service, endpoint]
-    user: rtk-custodian
+    user: rtk-custodian-endpoint
     restart: unless-stopped
     depends_on:
       volumes:
         condition: service_completed_successfully
     volumes:
-      - custody:/var/lib/rtk-custodian
-      - custodian-socket:/run/rtk-custodian
+      - custody:/var/lib/rtk-custodian-endpoint
+      - custodian-socket:/run/rtk-custodian-endpoint
       - custodian-seeds:/run/rtk-seeds/endpoint-custodian:ro
       - administered:/etc/ratatoskr/administered:ro
 
@@ -64,7 +64,7 @@ services:
         condition: service_started
     volumes:
       - endpoint:/var/lib/rtk-endpoint
-      - custodian-socket:/run/rtk-custodian
+      - custodian-socket:/run/rtk-custodian-endpoint
       - endpoint-socket:/run/rtk-endpoint
       - endpoint-seeds:/run/rtk-seeds/endpoint:ro
       - operator:/etc/ratatoskr/operator:ro
@@ -82,7 +82,7 @@ services:
     volumes:
       - seeds:/etc/ratatoskr/credentials:ro
       - operator:/etc/ratatoskr/operator:ro
-      - custodian-socket:/run/rtk-custodian
+      - custodian-socket:/run/rtk-custodian-endpoint
       - endpoint-socket:/run/rtk-endpoint
       - administered:/etc/ratatoskr/administered
 

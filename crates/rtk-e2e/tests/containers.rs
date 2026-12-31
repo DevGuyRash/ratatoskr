@@ -483,7 +483,7 @@ fn a_custodian_in_a_container_of_its_own_earns_sc2_until_the_endpoint_can_see_in
     let seen = deployment
         .compose()
         .args(keys)
-        .arg("/var/lib/rtk-custodian")
+        .arg("/var/lib/rtk-custodian-endpoint")
         .output()
         .unwrap();
     assert!(!seen.status.success() || seen.stdout.is_empty(), "{seen:?}");
