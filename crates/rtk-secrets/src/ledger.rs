@@ -176,6 +176,21 @@ impl LeakageLedger {
     pub fn available_bits(&self) -> f64 {
         (self.cap as f64 - self.spent_bits() - (self.reserved_factor() as f64).log2()).max(0.0)
     }
+    /// What can still be spent of `slice`, which may be less than its lineage has left.
+    pub fn slice_bits(&self, slice: SliceId) -> f64 {
+        let Some(s) = self.slices.get(&slice) else {
+            return 0.0;
+        };
+        let reserved: f64 = self
+            .reservations
+            .values()
+            .filter(|r| r.slice == slice)
+            .map(|r| (r.charge.factor() as f64).log2())
+            .sum();
+        (f64::from(s.cap) - (s.spent as f64).log2() - reserved)
+            .min(self.available_bits())
+            .max(0.0)
+    }
     pub fn recovery_probability(&self) -> f64 {
         2f64.powf(self.spent_bits() - self.h as f64).min(1.0)
     }

@@ -3174,6 +3174,8 @@ impl App {
                 let n = self
                     .minted
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                // GitHub takes its time, and the token's hour begins with its answer.
+                self.clock.advance(rtk_types::DurationMs::from_secs(2));
                 Reply::Json(201, json!({"token": Self::token(n)}))
             }
             _ => return None,

@@ -519,6 +519,7 @@ mod tests {
                 require_attested: false,
                 q_l: None,
                 carry_key: None,
+                leak_holders: None,
                 revocation_freshness: defaults::REVOCATION_FEED_FRESHNESS,
             },
             payload: Some(rtk_proto::SecretPayload {

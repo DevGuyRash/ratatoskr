@@ -1680,9 +1680,12 @@ pub async fn confirm_airlock(
 }
 
 /// A clock that runs as the system's does, by so many milliseconds off: what another machine takes the
-/// time to be. Clones run alike.
+/// time to be. Clones run alike. What it was advanced by has passed, and what it was set by has not.
 #[derive(Clone, Default)]
-pub struct OffClock(Arc<std::sync::atomic::AtomicI64>);
+pub struct OffClock(
+    Arc<std::sync::atomic::AtomicI64>,
+    Arc<std::sync::atomic::AtomicU64>,
+);
 impl OffClock {
     pub fn new(ms: i64) -> Self {
         let clock = Self::default();
@@ -1694,6 +1697,8 @@ impl OffClock {
             i64::try_from(by.as_millis()).unwrap(),
             std::sync::atomic::Ordering::SeqCst,
         );
+        self.1
+            .fetch_add(by.as_millis(), std::sync::atomic::Ordering::SeqCst);
     }
     pub fn set(&self, ms: i64) {
         self.0.store(ms, std::sync::atomic::Ordering::SeqCst);
@@ -1704,6 +1709,12 @@ impl Clock for OffClock {
         let right = rtk_env::SystemClock.now().as_millis();
         let off = self.0.load(std::sync::atomic::Ordering::SeqCst);
         Timestamp::from_millis(right.checked_add_signed(off).unwrap())
+    }
+    fn uptime(&self) -> rtk_types::Uptime {
+        let passed = self.1.load(std::sync::atomic::Ordering::SeqCst);
+        rtk_env::SystemClock
+            .uptime()
+            .later(DurationMs::from_millis(passed))
     }
 }
 

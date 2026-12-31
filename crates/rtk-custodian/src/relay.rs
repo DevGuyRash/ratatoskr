@@ -201,6 +201,7 @@ impl Custodian {
             &RelayContext {
                 observed_capabilities: &observed,
                 leakage: LeakTransfer {
+                    lineage: record.lineage,
                     source: record.leak_slice,
                     owner: self.inner.keys.ledger_owner(),
                     child: child_leak,

@@ -166,7 +166,13 @@ fn issuance_intent_unknown_outcome_and_quarantine_merge() {
 fn an_orphan_ends_at_the_issuers_bound_and_a_rejection_leaves_none() {
     let digest = policy().digest().unwrap();
     let day = DurationMs::from_mins(24 * 60);
-    let later = now().saturating_add(day);
+    // The issuer may have been asked up to a minute after the start.
+    let until = |bound| {
+        now()
+            .saturating_add(bound)
+            .saturating_add(DurationMs::from_mins(1))
+    };
+    let later = until(day);
     for lost in [false, true] {
         for bound in [None, Some(day)] {
             let mut b = IssuanceBook::default();
@@ -181,10 +187,7 @@ fn an_orphan_ends_at_the_issuers_bound_and_a_rejection_leaves_none() {
             if lost {
                 b.unknown_outcome(id).unwrap();
             }
-            assert_eq!(
-                b.orphan(lineage, now()),
-                Some(bound.map(|bound| now().saturating_add(bound)))
-            );
+            assert_eq!(b.orphan(lineage, now()), Some(bound.map(until)));
             assert!(b.authority_possibly_live(lineage, now()));
             assert_eq!(b.authority_possibly_live(lineage, later), bound.is_none());
             assert_eq!(b.orphan(lineage, later).is_some(), bound.is_none());
@@ -346,12 +349,20 @@ fn af5_monitor_is_stale_after_its_bound_until_an_authenticated_diff() {
     monitor.ensure_current(late).unwrap();
 }
 
+/// An issuer takes time to answer, so a token that lives as long as it may ends later than that
+/// after the start.
 #[test]
-fn completion_checks_actual_minted_expiry_against_intent_start() {
+fn completion_checks_actual_minted_expiry_against_the_answer() {
+    let answered = now().saturating_add(DurationMs::from_secs(20));
+    let bound = defaults::GATE_MINTED_AUTHORITY_LIFETIME;
     for expires in [
         None,
-        Some(now()),
-        Some(now().saturating_add(DurationMs::from_days(2))),
+        Some(answered),
+        Some(
+            answered
+                .saturating_add(bound)
+                .saturating_add(DurationMs::from_millis(1)),
+        ),
     ] {
         let mut book = IssuanceBook::default();
         start(&mut book, 1);
@@ -360,9 +371,11 @@ fn completion_checks_actual_minted_expiry_against_intent_start() {
             .unwrap();
         let mut emitted = handle(1);
         emitted.issuer_expires = expires;
-        assert!(book.complete(id, vec![emitted], &[], now()).is_err());
+        assert!(book.complete(id, vec![emitted], &[], answered).is_err());
         assert!(!book.targets_closure(AuthorityHandleId([1; 32])));
-        book.complete(id, vec![handle(1)], &[], now()).unwrap();
+        let mut whole = handle(1);
+        whole.issuer_expires = Some(answered.saturating_add(bound));
+        book.complete(id, vec![whole], &[], answered).unwrap();
     }
 }
 

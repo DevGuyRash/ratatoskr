@@ -13,7 +13,7 @@ use rtk_custodian::serve::{CreatorTokens, ServeConfig};
 use rtk_custodian::{Custodian, PolicyBundle, TCellStatus};
 use rtk_ipc::TokenRegistry;
 use rtk_proto::{IngestOrigin, UseEffect};
-use rtk_secrets::policy::{ContainedForm, UseClause, UseForm};
+use rtk_secrets::policy::{ContainedForm, Reveal, UseClause, UseForm};
 use rtk_types::{CustodianClass, DurationMs, EffectClass, MraClass, Outcome, SecretKind, UseClass};
 
 use zeroize::Zeroizing;
@@ -673,6 +673,40 @@ fn cancelled_import_publishes_before_another_handle_writes() {
                 IngestAnswer::Sealed { .. }
             ));
         });
+}
+
+/// §7.11, S3: a secret whose value may be shown says so on its handle, where it is given and where
+/// it is held, in the words of the PRD. One that is never shown makes no such statement.
+#[tokio::test]
+async fn a_handle_that_may_be_read_says_that_nothing_controls_its_reading() {
+    let env = Env::new();
+    let custodian = env.open().await;
+    let creator = Creator::new(1);
+    for reveal in [Reveal::Never, Reveal::Controller, Reveal::HumanRecipient] {
+        let key = custodian.identity().custodian_key;
+        let mut policy = policy_for_token(&creator, key, env.now());
+        policy.reveal = reveal;
+        let payload = import_payload(&custodian, &creator, &policy, &bearer(), env.now()).await;
+        let given = payload.handle.clone();
+        custodian
+            .accept(payload, creator.facts(IngestOrigin::Import))
+            .await
+            .unwrap();
+        let held = custodian.explain(policy.handle).await.unwrap().handle;
+        for handle in [&given, &held] {
+            let told = handle.labels().iter().filter(|label| {
+                label.ends_with(
+                    "readable (S3): Advisory, no bound. \"Directed not to read it\" is an instruction, not a control.",
+                )
+            });
+            assert_eq!(
+                told.count(),
+                usize::from(reveal != Reveal::Never),
+                "{:?}",
+                handle.labels()
+            );
+        }
+    }
 }
 
 /// SEC-7.11-REGISTER: the same value stored again joins the lineage it has (CI-3′), whatever its new
@@ -1960,7 +1994,7 @@ async fn a_reveal_is_sealed_to_the_confirming_devices_key_only() {
     let creator = Creator::new(1);
     let now = env.now();
     let mut policy = policy_for_token(&creator, key, now);
-    policy.reveal = rtk_secrets::policy::Reveal::Controller;
+    policy.reveal = Reveal::Controller;
     reveal_generation(&custodian, &creator, &policy, now).await;
     policy.generation.0 += 1;
     reveal_generation(&custodian, &creator, &policy, now).await;

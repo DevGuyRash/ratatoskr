@@ -1940,6 +1940,24 @@ impl Custodian {
                 .await;
         }
         let twin_gated = class == UseClass::Mediated(MraClass::Mra2) && record.twin.is_some();
+        // A mismatch left this read nothing to release. Only whether it succeeds would show, and
+        // that may be what differed: it is not made.
+        let policy = &record.bundle.policy;
+        let nothing_left = !twin_gated
+            && self
+                .read(|state, _| {
+                    Ok(state.twins.get(&request.handle).is_some_and(|gate| {
+                        gate.nothing_left()
+                            && gate.matches(&prepared.clause, record.lineage, policy.creator)
+                    }))
+                })
+                .await?;
+        if nothing_left {
+            let sealed = Release::Ready(crate::protocol::SEALED.to_vec(), false);
+            return self
+                .finish_use(record, request, &admitted, attempt, sealed)
+                .await;
+        }
         let result = if twin_gated {
             match self
                 .twin_read(record, request, &prepared, &admitted, value)
@@ -2712,6 +2730,8 @@ pub(crate) struct Received {
     /// A request was sent that may have taken effect: nothing received since proves otherwise.
     taken: std::sync::atomic::AtomicBool,
     refused: std::sync::atomic::AtomicBool,
+    /// The last request was answered, even if its answer was then refused or broke off.
+    answered: std::sync::atomic::AtomicBool,
 }
 
 impl Received {
@@ -2724,7 +2744,18 @@ impl Received {
             echo: std::sync::atomic::AtomicBool::new(false),
             taken: std::sync::atomic::AtomicBool::new(false),
             refused: Default::default(),
+            answered: Default::default(),
         }
+    }
+
+    /// The destination began to answer the last request.
+    pub(crate) fn answer(&self) {
+        self.answered
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub(crate) fn answered(&self) -> bool {
+        self.answered.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Whether what was sent so far may have taken effect at the destination (§10.2).
@@ -2736,6 +2767,8 @@ impl Received {
     /// [`Self::taken`] said before it, for [`Self::untaken`].
     pub(crate) fn sending(&self) -> bool {
         self.refused
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        self.answered
             .store(false, std::sync::atomic::Ordering::SeqCst);
         self.taken.swap(true, std::sync::atomic::Ordering::SeqCst)
     }

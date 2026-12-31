@@ -13,7 +13,7 @@ use rtk_proto::Signed;
 use rtk_secrets::custody::CarryMode;
 use rtk_secrets::epoch::{OperatorGuarantee, operator_guarantee};
 use rtk_secrets::labels::{HandleEvidence, handle_panel};
-use rtk_secrets::policy::UseForm;
+use rtk_secrets::policy::{UseForm, UsePolicy};
 use rtk_types::{
     CustodianClass, EnforcementClass, EvidenceStatus, Generation, Outcome, SecretHandle,
     SecretHandleId,
@@ -35,7 +35,7 @@ pub struct Explanation {
     /// The recipient whose custody and usage this panel describes.
     pub held_for: rtk_types::PrincipalId,
     /// Owner-signed metadata; the capability token and secret envelope are absent.
-    pub policy: rtk_secrets::policy::UsePolicy,
+    pub policy: UsePolicy,
     pub mode: CarryMode,
     pub creation: rtk_proto::IngestOrigin,
     pub importer: rtk_types::PrincipalId,
@@ -101,6 +101,20 @@ pub(crate) fn ledger_page<'a>(
         page.push(entry.clone());
     }
     Ok(page)
+}
+
+/// The ledger of the lineage this custodian registered `version` under. Its policy only proposes
+/// one: a value held here before stays in the lineage it has (CI-3′).
+fn registered_ledger<'a>(
+    state: &'a crate::state::State,
+    policy: &UsePolicy,
+    version: rtk_secrets::VersionId,
+) -> Option<&'a rtk_secrets::ledger::LeakageLedger> {
+    let registry = &state.registry;
+    let lineage = registry
+        .version(version)
+        .map_or(policy.lineage, |registered| registered.lineage);
+    registry.ledgers().get(&lineage)
 }
 
 impl Custodian {
@@ -364,7 +378,7 @@ impl Custodian {
     fn adapters_of<'a>(
         &self,
         state: &'a crate::state::State,
-        policy: &rtk_secrets::policy::UsePolicy,
+        policy: &UsePolicy,
         pair: Option<&crate::pair::Delivery>,
     ) -> std::collections::BTreeMap<String, rtk_secrets::machine::AdapterAdmission<'a>> {
         policy
@@ -393,7 +407,7 @@ impl Custodian {
     fn policy_labels(
         &self,
         state: &crate::state::State,
-        policy: &rtk_secrets::policy::UsePolicy,
+        policy: &UsePolicy,
         pair: Option<&crate::pair::Delivery>,
         version: rtk_secrets::VersionId,
     ) -> Vec<String> {
@@ -410,12 +424,7 @@ impl Custodian {
         let low = |ledger: &rtk_secrets::ledger::LeakageLedger| {
             ledger.tier() == rtk_secrets::ledger::Tier::L
         };
-        if state
-            .registry
-            .ledgers()
-            .get(&policy.lineage)
-            .is_some_and(low)
-        {
+        if registered_ledger(state, policy, version).is_some_and(low) {
             labels.push(crate::scrub::comparison_bound_label());
         }
         if state.registry.version(version).is_some_and(|issued| {
@@ -448,7 +457,7 @@ impl Custodian {
             rtk_secrets::labels::CHARGED_SCOPE.to_owned(),
         ];
         let pair = bundle.pair.as_deref();
-        if let Some(ledger) = state.registry.ledgers().get(&policy.lineage) {
+        if let Some(ledger) = registered_ledger(state, policy, version) {
             let adapters = self.adapters_of(state, policy, pair);
             labels.extend(rtk_secrets::labels::use_labels(
                 policy,
@@ -579,6 +588,8 @@ impl Custodian {
                 panel.handle = panel.handle.without_budget_evidence();
             }
             panel.handle = record.bundle.with_grant_labels(panel.handle);
+            // The other holders of the lineage have the rest.
+            panel.remaining_bits = ledger.slice_bits(record.leak_slice);
             Ok((panel, operator == OperatorGuarantee::Available))
         })
         .await
@@ -801,7 +812,7 @@ fn clear_staging(
     staged
 }
 
-fn carry_mode(policy: &rtk_secrets::policy::UsePolicy) -> CarryMode {
+fn carry_mode(policy: &UsePolicy) -> CarryMode {
     let contained =
         |clause: &rtk_secrets::policy::UseClause| matches!(clause.form, UseForm::Contained { .. });
     if policy.uses.iter().any(contained) {
@@ -815,7 +826,7 @@ fn carry_mode(policy: &rtk_secrets::policy::UsePolicy) -> CarryMode {
 /// ceiling"): the scope its issuer enforces, or the whole account where the issuer confirmed none
 /// narrower. Keys that open no account have none.
 fn authority_ceiling(
-    policy: &rtk_secrets::policy::UsePolicy,
+    policy: &UsePolicy,
     issued: Option<&crate::state::IssuerScope>,
 ) -> Option<String> {
     use rtk_types::SecretKind;

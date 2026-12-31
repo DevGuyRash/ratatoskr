@@ -2082,6 +2082,10 @@ async fn policy_from_input(
         require_attested: input.policy.require_attested,
         q_l: input.policy.q_l,
         carry_key: None,
+        // One budget for the whole life of a lineage: a rotation that keeps it divides nothing anew.
+        leak_holders: previous
+            .filter(|previous| previous.lineage == slot.lineage)
+            .map(UsePolicy::leak_holders),
         revocation_freshness,
     })
 }
@@ -3604,7 +3608,7 @@ pub fn render_reveal(
     use std::fmt::Write;
     let policy = &decision.policy;
     let mut text = format!(
-        "Reveal secret {} (policy generation {}, reveal {:?}) to principal {} on device {}, sealed to its reveal key {}. Once shown, the value is readable (S3). {} \"Directed not to read it\" is an instruction, not a control. Rotate the credential at its source afterwards.\n",
+        "Reveal secret {} (policy generation {}, reveal {:?}) to principal {} on device {}, sealed to its reveal key {}. Once shown, the value is readable (S3). {} Rotate the credential at its source afterwards.\n",
         policy.handle,
         policy.generation.0,
         policy.reveal,

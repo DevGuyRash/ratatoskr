@@ -749,6 +749,10 @@ impl Custodian {
         self.inner.clock.now()
     }
 
+    pub(crate) fn uptime(&self) -> rtk_types::Uptime {
+        self.inner.clock.uptime()
+    }
+
     pub(crate) fn key_store(&self) -> &dyn KeyStore {
         self.inner.key_store.as_ref()
     }

@@ -81,6 +81,36 @@ async fn a_secret_stands_though_its_holders_clock_is_a_little_behind() {
     assert_eq!(standing(&agent, gift).await, SecretStanding::Unknown);
 }
 
+/// §3.9, §7.11 "Offline": without the server a secret stands as long as what was read of its end is
+/// recent. Whoever sets the clock back gains nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_clock_set_back_gives_a_secret_no_more_time_without_the_server() {
+    let clock = sdk::OffClock::default();
+    let world = Deployment::start_on(std::sync::Arc::new(clock.clone())).await;
+    let creator = member(&world, 7313, PrincipalKind::Human).await;
+    let agent = member(&world, 7314, PrincipalKind::Agent).await;
+    introduce(&creator, &agent).await;
+    let (creators, agents) = (world.client(&creator).await, world.client(&agent).await);
+    let from: (&Member, &BrokerClient) = (&creator, &creators);
+    let space = world.team(from, &[(&agent, &agents)]).await;
+    let (_, gift) = give(from, space, 1, 1, &[&agent]).await;
+    read((&agent, &agents), &creator, space).await;
+    for client in [creators, agents] {
+        close_broker_client(client).await;
+    }
+    let used = async || {
+        let state = agent.endpoint.secret_use_state(gift).await;
+        state.map(drop).map_err(|error| error.outcome())
+    };
+    assert_eq!(used().await, Ok(()));
+    clock.advance(rtk_types::defaults::REVOCATION_FEED_FRESHNESS);
+    clock.advance(rtk_types::DurationMs::from_secs(1));
+    assert_eq!(used().await, Err(Outcome::PolicyInputStale));
+    clock.set(0);
+    assert_eq!(used().await, Err(Outcome::PolicyInputStale));
+    assert_eq!(standing(&agent, gift).await, SecretStanding::Unknown);
+}
+
 /// SEC-7.11-REVOKE-BURN: a holder was off while its creator burned an unrelated secret, rotated one
 /// without it and burned that message too, and rotated another with it and had the old message
 /// burned. The unrelated burn leaves its gift alone; it learns of the value it was left out of

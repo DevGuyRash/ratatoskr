@@ -18,6 +18,13 @@ pub const OTHER_BEARER: &str = "never given to your agent; secret from it only i
 pub const PASS_THROUGH: &str = "never given to your agent, but not secret from it if it tries";
 pub const DESTINATION_HOLDS_VALUE: &str = "the destination holds the value.";
 pub const BEARER_AUTHORITY: &str = "the destination holds independently exercisable authority until the issuer expires or revokes it.";
+/// Why a read is no longer compared with its twin's.
+pub const TWINS_DIFFERED: &str = "this secret and its twin were answered differently twice, so the destination's answers may tell something about the value.";
+/// What brings the comparison back.
+pub const NEW_PAIR: &str =
+    "To have reads compared again, replace the secret with a newly issued pair.";
+/// What the comparison cannot tell from an ordinary failure.
+pub const UNANSWERED_IS_NO_MISMATCH: &str = "a connection that ends before the destination answers counts as a failure, not as a difference. A destination could end one on purpose, and that isn't noticed.";
 pub const MRA3_CONDITION: &str = "mediated writes/twinless reads: reviewed, not tested (T-DNR)";
 pub const WRITE_RESIDUAL: &str = "write side effects: reviewed, not tested (T-ORP-CHANNEL)";
 pub const CHARGED_SCOPE: &str = "Q_L covers charged channels only: veiled output, C1, C3, C4, declared predicates, and charged mode; it does not cover uncharged MRA-1/2/3 mediated responses.";
@@ -49,7 +56,9 @@ pub fn carry_assurance(mode: CarryMode, reviewed: bool) -> &'static str {
         CarryMode::S2Contained => {
             "Containment; opacity none: reveal-equivalent against an agent that tries; unreviewed."
         }
-        CarryMode::S3 => "Advisory, no bound.",
+        CarryMode::S3 => {
+            "Advisory, no bound. \"Directed not to read it\" is an instruction, not a control."
+        }
     }
 }
 /// Who may have the value shown, where the policy lets anybody (§7.11, S3).
@@ -222,6 +231,21 @@ pub fn use_labels(
                     "worst admissible compared field p_f = {}",
                     bound.probability()
                 ));
+            }
+
+            if class == UseClass::Mediated(MraClass::Mra2) {
+                labels.push(format!("{}: {UNANSWERED_IS_NO_MISMATCH}", u.name));
+            }
+            if let Some(gate) = a
+                .twin
+                .filter(|gate| gate.fallback() && gate.matches(u, l.id(), p.creator))
+            {
+                let now = if gate.nothing_left() {
+                    "No more reads are made with it, and each one asked for answers `sealed`."
+                } else {
+                    "Its reads are no longer compared (MRA-3) and leave out what differed."
+                };
+                labels.push(format!("{}: {TWINS_DIFFERED} {now} {NEW_PAIR}", u.name));
             }
 
             if a.key_bound
