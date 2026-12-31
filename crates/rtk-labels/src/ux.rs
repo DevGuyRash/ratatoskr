@@ -542,11 +542,40 @@ pub struct ConsentLine {
     /// For a live allowance; `null` when its beginning is not known here.
     pub older_than_30_days: Option<bool>,
 }
+impl ConsentLine {
+    pub fn text(&self) -> String {
+        format!(
+            "{} {} for {} {}{}{}{}",
+            self.decision,
+            self.what,
+            self.who,
+            self.scope,
+            match self.expiry {
+                Some(expiry) if self.expired => format!(" (expired {})", when(expiry)),
+                Some(expiry) => format!(" (until {})", when(expiry)),
+                None => " (no expiry)".into(),
+            },
+            if self.grows_with_membership {
+                " (grows with membership)"
+            } else {
+                ""
+            },
+            if self.disclosed_to_host {
+                " (disclosed to host)"
+            } else {
+                ""
+            },
+        )
+    }
+}
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ConsentAnswer {
     /// Whether a manifest is in force; without one only the built-in defaults decide.
     pub manifest_version: Option<u64>,
     pub rules: Vec<ConsentLine>,
+    /// Rules the host was given and that the manifest no longer has, in words: the host still
+    /// knows them.
+    pub told_before: Vec<String>,
     pub bridge_opt_ins: Vec<String>,
     #[schemars(with = "Option<String>")]
     pub controller_separation: Option<ControllerSeparation>,
@@ -1036,33 +1065,14 @@ impl SecurityAnswer {
             answer
                 .rules
                 .iter()
-                .map(|rule| {
-                    format!(
-                        "{} {} for {} {}{}{}{}",
-                        rule.decision,
-                        rule.what,
-                        rule.who,
-                        rule.scope,
-                        match rule.expiry {
-                            Some(expiry) if rule.expired => format!(" (expired {})", when(expiry)),
-                            Some(expiry) => format!(" (until {})", when(expiry)),
-                            None => " (no expiry)".into(),
-                        },
-                        if rule.grows_with_membership {
-                            " (grows with membership)"
-                        } else {
-                            ""
-                        },
-                        if rule.disclosed_to_host {
-                            " (disclosed to host)"
-                        } else {
-                            ""
-                        },
-                    )
-                })
+                .map(ConsentLine::text)
                 .collect::<Vec<_>>()
                 .join("\n")
         };
+        if !answer.told_before.is_empty() {
+            text.push_str("\nThe host still knows these rules, which you have changed since: ");
+            text.push_str(&answer.told_before.join("; "));
+        }
         text.push_str("\nYour messages may cross: ");
         text.push_str(&if answer.bridge_opt_ins.is_empty() {
             "no bridge.".to_owned()

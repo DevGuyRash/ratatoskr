@@ -582,7 +582,7 @@ impl Endpoint {
                 })
                 .map(|inventory| inventory.statement.host_parties)
                 .unwrap_or_default();
-            crate::gateway_inventory::queue(ctx, declaration, host_parties, org)
+            crate::gateway_inventory::queue_whole(ctx, declaration, host_parties, org)
         })
         .await
     }

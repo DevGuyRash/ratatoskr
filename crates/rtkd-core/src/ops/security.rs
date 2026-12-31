@@ -480,33 +480,10 @@ async fn consent(runtime: &EndpointRuntime) -> Result<SecurityAnswer> {
     let allowances = endpoint.standing_allowances().await.map_err(domain)?;
     let now = endpoint.now();
     let told = endpoint.rules_told_to_broker().await.map_err(domain)?;
-    let mut unknown = Vec::new();
-    if let Some((version, told)) = &told {
-        let held = |rule| {
-            manifest
-                .as_ref()
-                .is_some_and(|manifest| manifest.rules.contains(rule))
-        };
-        let gone = told.iter().filter(|rule| !held(*rule)).count();
-        if gone > 0 {
-            unknown.push(format!(
-                "what {gone} rule{} said that the host was told and that you have changed since: the host still knows {}",
-                if gone == 1 { "" } else { "s" },
-                if gone == 1 { "it" } else { "them" },
-            ));
-        }
-        if *version > 1 {
-            unknown.push(
-                "which other rules the host was told earlier: this device keeps only the latest selection"
-                    .to_owned(),
-            );
-        }
-    }
     let mut opt_ins = Vec::new();
-    let mut rules = Vec::new();
-    for (index, rule) in manifest.iter().flat_map(|m| &m.rules).enumerate() {
+    let mut line = |index: Option<usize>, rule: &rtk_proto::ConsentRule| {
         use rtk_proto::{ConsentAction, ConsentDecision, ConsentScope, ConsentSubject};
-        let allowance = allowances.iter().find(|held| held.index == index);
+        let allowance = allowances.iter().find(|held| Some(held.index) == index);
         let expired = rule.expiry().is_some_and(|expiry| expiry < now);
         let what = match rule.action() {
             ConsentAction::Contact => "first contact",
@@ -531,8 +508,9 @@ async fn consent(runtime: &EndpointRuntime) -> Result<SecurityAnswer> {
         {
             opt_ins.push(bridge.clone());
         }
-        rules.push(ux::ConsentLine {
-            rule: u32::try_from(index).map_err(|_| Error::malformed("consent rule index"))?,
+        Ok(ux::ConsentLine {
+            rule: u32::try_from(index.unwrap_or_default())
+                .map_err(|_| Error::malformed("consent rule index"))?,
             who: match rule.subject() {
                 ConsentSubject::Principal(principal) => principal.to_string(),
                 ConsentSubject::Role { space, role } => {
@@ -563,18 +541,38 @@ async fn consent(runtime: &EndpointRuntime) -> Result<SecurityAnswer> {
             expiry: rule.expiry(),
             expired,
             // A broker filter is the one way a rule leaves this endpoint for the host.
-            disclosed_to_host: told.as_ref().is_some_and(|(_, told)| told.contains(rule)),
+            disclosed_to_host: told.contains(rule),
             grows_with_membership: allowance.is_some_and(|held| held.grows_with_membership),
             older_than_30_days: allowance.and_then(|held| held.older_than_30_days),
-        });
-    }
+        })
+    };
+    let held: &[_] = manifest.as_ref().map_or(&[], |manifest| &manifest.rules);
+    let rules = held
+        .iter()
+        .enumerate()
+        .map(|(index, rule)| line(Some(index), rule))
+        .collect::<Result<Vec<_>>>()?;
+    let told_before = told
+        .iter()
+        .filter(|rule| !held.contains(rule))
+        .map(|rule| {
+            Ok(ux::ConsentLine {
+                // The sentence it stands in says so.
+                disclosed_to_host: false,
+                ..line(None, rule)?
+            }
+            .text())
+        })
+        .collect::<Result<Vec<_>>>()?;
     let separation = weakest(&endpoint.controller_separation().await.map_err(domain)?);
     let answer = SecurityAnswer::consent(ux::ConsentAnswer {
         manifest_version: manifest.map(|manifest| manifest.version),
         rules,
+        told_before,
         bridge_opt_ins: opt_ins,
         controller_separation: separation,
     });
+    let mut unknown = Vec::new();
     if separation.is_none() {
         unknown.push(
             "where every controller key is held: nobody attested it, so assume your agent can reach one"

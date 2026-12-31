@@ -750,6 +750,21 @@ async fn operator_files_are_written_and_read_as_json(state: &std::path::Path) {
     }
     let (_, now) = run(&["show", "monitoring"], None).await;
     assert_eq!(now["value"]["broker"], "https://one.example");
+    // A file no program can read is shown as that and written anew, by who has seen it.
+    for broken in [&b"cut sh"[..], b""] {
+        std::fs::write(&file, broken).unwrap();
+        assert!(!run(&["write", "monitoring"], Some(&now)).await.0);
+        let (shown, mut held) = run(&["show", "monitoring"], None).await;
+        assert!(shown, "{held}");
+        assert!(held["value"].is_null() && held["digest"].is_string());
+        assert!(held["unreadable"].is_string(), "{held}");
+        assert!(!run(&["write", "monitoring"], Some(&held)).await.0);
+        assert_eq!(std::fs::read(&file).unwrap(), broken);
+        held["value"] = now["value"].clone();
+        let (written, stored) = run(&["write", "monitoring"], Some(&held)).await;
+        assert!(written, "{stored}");
+        assert_eq!(stored, now);
+    }
     // A link would be replaced by a file and its target left as it was.
     #[cfg(unix)]
     {

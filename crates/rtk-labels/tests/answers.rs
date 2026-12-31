@@ -227,10 +227,11 @@ fn the_text_of_a_consent_answer_names_expiry_host_disclosure_and_bridges() {
         grows_with_membership: false,
         older_than_30_days: None,
     };
-    let answer = |rules, bridge_opt_ins| {
+    let answer = |rules, told_before, bridge_opt_ins| {
         SecurityAnswer::consent(ConsentAnswer {
             manifest_version: Some(3),
             rules,
+            told_before,
             bridge_opt_ins,
             controller_separation: None,
         })
@@ -243,13 +244,16 @@ fn the_text_of_a_consent_answer_names_expiry_host_disclosure_and_bridges() {
     assert_eq!(
         answer(
             vec![rule(leap, false, true), rule(eve, true, false)],
+            vec![rule(None, false, false).text()],
             vec!["Slack bridges operated by Example".into()]
         ),
         "allow waking me for anyone everywhere (until 2024-02-29 12:30 UTC) (disclosed to host)\n\
          allow waking me for anyone everywhere (expired 2023-12-31 23:59 UTC)\n\
+         The host still knows these rules, which you have changed since: \
+         allow waking me for anyone everywhere (no expiry)\n\
          Your messages may cross: Slack bridges operated by Example"
     );
-    assert!(answer(vec![rule(None, false, false)], vec![]).ends_with("no bridge."));
+    assert!(answer(vec![rule(None, false, false)], vec![], vec![]).ends_with("no bridge."));
 }
 
 #[test]

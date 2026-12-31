@@ -19,6 +19,7 @@ use zeroize::Zeroizing;
 const BYTE_STRING: usize = 16;
 const PREFIX: &str = "base64:";
 const MAX_FILE: usize = 1024 * 1024;
+const UNREADABLE: &str = "the file does not hold what its programs read; write a whole new value";
 const CHANGED: &str = "the file changed since it was read; show it again";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,7 +52,12 @@ pub struct Shown {
     /// SHA-256 of the file this was read from, in hex; `null` when there is none. A write that
     /// names another file than the one in place changes nothing.
     pub digest: Option<String>,
+    /// `null` when there is no file, or none that these programs can read.
     pub value: Value,
+    /// Why there is no value although there is a file. A whole new value written with this
+    /// `digest` takes its place.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unreadable: Option<String>,
 }
 
 /// The only writer of one file among the programs that take this lock, from the moment it reads
@@ -159,12 +165,21 @@ impl OperatorFile {
     /// The file at `path`, as an operator reads it.
     pub fn show(self, path: &Path) -> Result<Shown> {
         let bytes = read(path)?;
+        let (value, unreadable) = match &bytes {
+            None => (Value::Null, None),
+            Some(bytes) => match self.value(bytes) {
+                Ok(value) => (value, None),
+                // It can still be replaced, and only by who has seen that it is broken.
+                Err(error) if error.outcome() == Outcome::Malformed => {
+                    (Value::Null, Some(UNREADABLE.to_owned()))
+                }
+                Err(error) => return Err(error),
+            },
+        };
         Ok(Shown {
             digest: digest(bytes.as_ref().map(|bytes| bytes.as_slice())),
-            value: match bytes {
-                Some(bytes) => self.value(&bytes)?,
-                None => Value::Null,
-            },
+            value,
+            unreadable,
         })
     }
 

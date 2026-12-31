@@ -4433,10 +4433,18 @@
               "$ref": "#/components/schemas/ConsentLine"
             },
             "type": "array"
+          },
+          "told_before": {
+            "description": "Rules the host was given and that the manifest no longer has, in words: the host still\nknows them.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           }
         },
         "required": [
           "rules",
+          "told_before",
           "bridge_opt_ins"
         ],
         "type": "object"
