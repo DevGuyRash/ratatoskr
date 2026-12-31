@@ -3476,7 +3476,7 @@ where
                     let signer = shared.keys.signing().clone();
                     crate::space::run_compute(&shared, move || {
                         let admission = entries
-                            .into_iter()
+                            .iter()
                             .find(|entry| {
                                 crate::identity_admission::permits(
                                     entry,
@@ -3487,9 +3487,10 @@ where
                                 )
                                 .is_ok()
                             })
+                            .cloned()
                             .ok_or_else(BrokerError::not_found)?;
                         Ok(Box::new(MembershipProof {
-                            attestation: Signed::sign(*question, &signer)?,
+                            attestation: Signed::sign((*question).clone(), &signer)?,
                             admission,
                         }))
                     })

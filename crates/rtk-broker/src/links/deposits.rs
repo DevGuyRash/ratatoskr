@@ -586,7 +586,8 @@ where
             rtk_env::log::note!(
                 Refused,
                 rtk_env::log::Step::Broker,
-                "secret deposit lacks a current home directory signature"
+                "secret deposit lacks a current home directory signature",
+                principal = depositor
             );
         }
         return Ok(signed && !shared.is_revoked(depositor, device).await?);

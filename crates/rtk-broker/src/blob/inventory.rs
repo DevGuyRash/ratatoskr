@@ -59,10 +59,30 @@ pub(super) struct Index {
 }
 
 pub(super) async fn read(
-    mut get: impl AsyncFnMut(DedupKey) -> StoreResult<Option<Vec<u8>>>,
+    tx: &mut impl rtk_store::SequencedTxn,
     only: Option<[u8; 32]>,
 ) -> BrokerResult<Index> {
-    let Some(root) = get(inventory_key()).await? else {
+    collect(tx, only, |tx, key| {
+        Box::pin(tx.get(StateTable::Registers, key))
+    })
+    .await
+}
+
+pub(super) async fn applied(tx: &mut impl ApplyTxn, only: Option<[u8; 32]>) -> BrokerResult<Index> {
+    collect(tx, only, |tx, key| {
+        Box::pin(tx.get_sequenced(StateTable::Registers, key))
+    })
+    .await
+}
+
+type Fetch<'a> = futures::future::BoxFuture<'a, StoreResult<Option<Vec<u8>>>>;
+
+async fn collect<T: Send>(
+    tx: &mut T,
+    only: Option<[u8; 32]>,
+    get: fn(&mut T, DedupKey) -> Fetch<'_>,
+) -> BrokerResult<Index> {
+    let Some(root) = get(tx, inventory_key()).await? else {
         return Ok(Index::default());
     };
     let mut stack = vec![(Vec::new(), root)];
@@ -80,7 +100,7 @@ pub(super) async fn read(
             child.push(digit);
             let at = key(&child);
             index.pages.push(at);
-            stack.push((child, page(get(at).await?, hash)?));
+            stack.push((child, page(get(tx, at).await?, hash)?));
         }
     }
     Ok(index)
