@@ -2716,6 +2716,53 @@ async fn a_first_refusal_below_a_refused_publication_ends_in_force() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_retry_of_an_old_refusal_cannot_close_the_intervening_opening() {
+    #[derive(serde::Serialize)]
+    struct Update {
+        projection: rtk_policy::ConsentProjection,
+        intent: Intent,
+    }
+    #[derive(serde::Serialize)]
+    enum Intent {
+        Repeat { after: u64 },
+    }
+
+    let t = Unconfirmed::new(5461).await;
+    let denial = t.decision(&t.bob).await;
+    t.widens(DerivativeValue::Allow).await;
+    let endpoint = &t.bob.endpoint;
+    let thread = endpoint.space_info(t.space).await.unwrap().main_thread;
+    let update = Update {
+        intent: Intent::Repeat { after: denial.cg },
+        projection: rtk_policy::ConsentProjection { cg: 4, ..denial },
+    };
+    let control = rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
+        name: "rtk-sdk.derivative-consent".into(),
+        body: rtk_codec::to_vec(&update).unwrap(),
+    });
+    let sent = endpoint
+        .send(rtk_sdk::Compose::new(t.space, thread, control))
+        .await
+        .unwrap();
+    let error = t.b.wait_accepted(sent, WAIT).await.unwrap_err();
+    assert_eq!(
+        rtk_types::HasOutcome::outcome(&error),
+        rtk_types::Outcome::PolicyDenied
+    );
+    t.arrives(
+        endpoint
+            .send_text(t.space, thread, "after retry".into())
+            .await
+            .unwrap(),
+    )
+    .await;
+    for member in [&t.bob, &t.alice] {
+        assert_eq!(t.holds(member).await, (4, DerivativeValue::Allow, true));
+    }
+    t.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_later_unconfirmed_signature_cannot_erase_an_equal_opening() {
     let t = Unconfirmed::new(5421).await;
     t.widens(DerivativeValue::Allow).await;

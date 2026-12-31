@@ -465,8 +465,15 @@ pub(crate) fn given_up(
     if (queued.principal, queued.space) != (ctx.principal()?, space) {
         return Ok(());
     }
-    let refuses =
-        widening.is_none_or(|widening| widening.takes_back) && intent(name, body).is_none();
+    let scope = intent(name, body);
+    if let Some(Intent::Bridges { removed, .. }) = &scope {
+        let mut known = Refusals::of(ctx, space)?;
+        for bridge in removed {
+            known.bridges.insert(*bridge, UNPUBLISHED);
+        }
+        ctx.tx.put(REFUSALS, space.as_bytes(), &known)?;
+    }
+    let refuses = widening.is_none_or(|widening| widening.takes_back) && scope.is_none();
     if refuses && !repeats(ctx, space, id)? {
         let before = last_published(ctx, space, queued.principal)?;
         let mut known = Refusals::of(ctx, space)?;
@@ -820,14 +827,14 @@ fn still_open(
         return Ok(None);
     }
     // Below a refused generation it lost to nothing that counts. Then it narrows the default.
-    let held = last_published(ctx, lost.space, lost.principal)?.unwrap_or_else(|| {
-        rtk_policy::ConsentProjection {
+    let held =
+        last_published(ctx, lost.space, lost.principal)?.unwrap_or(rtk_policy::ConsentProjection {
+            cg: floor(ctx, lost.space, lost.principal)?,
             value: DerivativeValue::default(),
             bridge_attachments: BTreeSet::new(),
             ..lost.clone()
-        }
-    });
-    if let Some(Intent::Bridges { removed }) = scoped {
+        });
+    if let Some(Intent::Bridges { removed, .. }) = scoped {
         lost.value = held.value;
         lost.bridge_attachments = held
             .bridge_attachments
@@ -929,6 +936,7 @@ enum Intent {
         after: u64,
     },
     Bridges {
+        added: BTreeSet<rtk_types::RegistrationId>,
         removed: BTreeSet<rtk_types::RegistrationId>,
     },
 }
@@ -969,7 +977,12 @@ pub(crate) fn queue_bridges(
         .difference(&projection.bridge_attachments)
         .copied()
         .collect();
-    queue_update(ctx, thread, projection, Intent::Bridges { removed })
+    let added = projection
+        .bridge_attachments
+        .difference(before)
+        .copied()
+        .collect();
+    queue_update(ctx, thread, projection, Intent::Bridges { added, removed })
 }
 
 /// What a [`WIDENING_CONTROL`] carries.
@@ -1100,17 +1113,15 @@ pub(crate) fn generation_seen(
         return Ok(());
     }
     let intent = intent(name, body);
-    if matches!(intent, Some(Intent::Repeat { .. })) {
-        // Never date a failed retry as a new refusal. Another opening can
-        // have taken the place it expected before the retry arrived.
-        return Ok(());
-    }
+    // Even an obsolete retry consumes its number. Never give the old
+    // decision a new date or take back an intervening opening.
+    let repeat = matches!(intent, Some(Intent::Repeat { .. }));
     let mut refused = refused;
     if let Some(before) = last_published(ctx, space, sender)? {
         if refused.cg <= before.cg && intent.is_some() {
             return Ok(());
         }
-        if let Some(Intent::Bridges { removed }) = intent {
+        if let Some(Intent::Bridges { removed, .. }) = intent {
             refused.value = before.value;
             refused.bridge_attachments = before
                 .bridge_attachments
@@ -1118,13 +1129,15 @@ pub(crate) fn generation_seen(
                 .copied()
                 .collect();
         }
-        let heard = (false, says_so(header) && !received_retry(ctx, header)?);
-        remember(ctx, Some(&before), &refused, widening.as_ref(), heard)?;
+        if !repeat {
+            let heard = (false, says_so(header) && !received_retry(ctx, header)?);
+            remember(ctx, Some(&before), &refused, widening.as_ref(), heard)?;
+        }
     }
     match recorded_projection(ctx.tx, space, sender)? {
         Some(held) if refused.cg > held.cg => {
             let mut proof = snapshot(ctx, held)?;
-            proof.take_back(&refused, says_so(header));
+            proof.take_back(&refused, !repeat && says_so(header));
             if proof.narrow.value == DerivativeValue::Deny {
                 proof.default_only = false;
             }
@@ -1172,7 +1185,7 @@ pub(crate) fn refused(
         Some(before) => before.cg,
         None => floor(ctx, space, sender)?,
     };
-    if let Some(Intent::Bridges { removed }) = &intent {
+    if let Some(Intent::Bridges { removed, .. }) = &intent {
         let Some(prior) = before.as_ref() else {
             return Ok(false);
         };
@@ -1261,10 +1274,19 @@ pub(crate) fn apply_consent(
             let later = next.cg > held.cg;
             let mut proof = snapshot(ctx, held)?;
             let before = proof.widest().clone();
-            if let Some(Intent::Bridges { removed }) = &intent {
+            if let Some(Intent::Bridges { added, removed }) = &intent {
+                if !added.is_subset(&next.bridge_attachments)
+                    || !removed.is_disjoint(&next.bridge_attachments)
+                {
+                    return Err(Outcome::HeaderMismatch.into());
+                }
                 next.value = before.value;
-                next.bridge_attachments
-                    .extend(before.bridge_attachments.difference(removed).copied());
+                next.bridge_attachments = before
+                    .bridge_attachments
+                    .difference(removed)
+                    .copied()
+                    .chain(added.iter().copied())
+                    .collect();
             }
             if later && proof.advance(&next, widening.clone(), says_so(header), bridges) {
                 hold(ctx, &proof)?;
