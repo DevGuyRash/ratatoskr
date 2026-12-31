@@ -14,7 +14,7 @@ use zeroize::Zeroizing;
 
 pub const LOSS_OF_CONTROL: &str =
     "this sink keeps what it receives. A burn-by hint is advisory, with no bound.";
-pub const RETENTION_NOTICE: &str = "A sink chooses its own retention. A burn during delivery can expose bytes for up to the burn feed staleness bound plus transmission time.";
+pub const RETENTION_NOTICE: &str = "A sink's own retention cannot be controlled. A burn during delivery can expose bytes for up to the burn feed staleness bound plus transmission time.";
 /// What a sink can do with a ping (PRD §17.3 "Ping webhook").
 pub const PING_NOTICE: &str = "A ping is a signal and authorizes nothing: whoever reads the space after it needs their own access, through a gateway their own delegate capability.";
 /// The least time for which a sink keeps the event IDs it has seen (PRD §17.3 "Replay inside the
