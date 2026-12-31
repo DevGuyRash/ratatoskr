@@ -195,18 +195,26 @@ pub(crate) mod implementation {
             let open = self.open.clone();
             open.fetch_add(1, Ordering::SeqCst);
             let task = tokio::spawn(async move {
+                let mut accounted = true;
                 for ledger in ledgers {
                     if crate::ops::secret::post_ledger(&endpoint, &client, space, &ledger)
                         .await
                         .is_err()
                     {
+                        accounted = false;
                         step.in_doubt();
                     }
                 }
                 match steps.settle(&client, step).await {
-                    Ok(()) => {
+                    Ok(()) if accounted => {
                         open.fetch_sub(1, Ordering::SeqCst);
                     }
+                    Ok(()) => rtk_env::log::note!(
+                        Warn,
+                        rtk_env::log::Step::Tool,
+                        "a use of a secret could not be entered in the ledger; it is recorded as unknown",
+                        outcome = Outcome::OutcomeUnknown { reason: None }
+                    ),
                     Err(error) => rtk_env::log::note!(
                         Warn,
                         rtk_env::log::Step::Tool,
