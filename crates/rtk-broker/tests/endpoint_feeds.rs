@@ -279,6 +279,19 @@ async fn same_number(env: Env) {
         answer.annotation.statement.seq.0,
         reply.annotation.statement.seq.0 + 1
     );
+    use rtk_broker::wire::{KeptReports, Report, ReportsRead};
+    open_or_refusal::<AuthorityAck>(&stranger.call(&burn(&other, space, &reply)).await).unwrap();
+    let read = ReportsRead { space, taken: 0 };
+    let page: KeptReports = open_or_refusal(&stranger.call(&read).await).unwrap();
+    assert!(
+        page.reports
+            .iter()
+            .any(|report| matches!(report, Report::Receipt(signed)
+        if signed.verify(&broker.key).unwrap().subject() ==
+            &rtk_proto::ReceiptSubject::Message(reply.annotation.statement.message_ref())))
+    );
+    let page: KeptReports = open_or_refusal(&member.call(&read).await).unwrap();
+    assert!(page.reports.is_empty());
     broker.stop().await;
 }
 

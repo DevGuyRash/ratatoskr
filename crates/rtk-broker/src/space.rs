@@ -1119,10 +1119,10 @@ async fn rebuild_heads(tx: &mut impl SequencedTxn, next: Seq) -> BrokerResult<()
     let mut erased = BTreeMap::new();
     let mut senders = BTreeMap::new();
     for n in (1..next.0).rev() {
-        let header = match tx.ciphertext(Seq(n)).await? {
+        let (slot, header) = match tx.ciphertext(Seq(n)).await? {
             Some(bytes) => match LogRecord::decode(&bytes)? {
-                LogRecord::Message(m) => m.header,
-                LogRecord::Commit(c) => c.header,
+                LogRecord::Message(m) => (m.sender_slot, m.header),
+                LogRecord::Commit(c) => (c.sender_slot, c.header),
                 LogRecord::Notice(notice) => {
                     if let Some(proof) = notice.burn_proof {
                         let tombstone = proof.0.statement;
@@ -1131,12 +1131,21 @@ async fn rebuild_heads(tx: &mut impl SequencedTxn, next: Seq) -> BrokerResult<()
                     continue;
                 }
             },
-            None => erased
-                .remove(&Seq(n))
-                .ok_or(BrokerError::Failed("missing sender history"))?,
+            None => {
+                let header = erased
+                    .remove(&Seq(n))
+                    .ok_or(BrokerError::Failed("missing sender history"))?;
+                let sender = tx
+                    .get(StateTable::Registers, crate::delivery_outcome::key(Seq(n)))
+                    .await?
+                    .map(|bytes| decode::<crate::delivery_outcome::DeliveryHistory>(&bytes))
+                    .transpose()?
+                    .and_then(|history| history.claim.map(|(slot, _)| slot));
+                (sender, header)
+            }
         };
         let entry = senders
-            .entry(header.statement.sender_device)
+            .entry(slot.unwrap_or(header.statement.sender_device))
             .or_insert((0u64, header));
         entry.0 += 1;
     }
@@ -4084,9 +4093,10 @@ where
         if let Some((sender, denial)) = exhaustion
             && let Some(owner) = self.roster.members.get(&sender)
         {
-            self.shared
-                .hub
-                .send((owner.principal, sender), &Frame::wrap(0, &denial)?);
+            self.shared.hub.send(
+                (owner.principal, owner.certificate.statement.device),
+                &Frame::wrap(0, &denial)?,
+            );
         }
         self.retention_next = retention_next;
         if closure.is_some() {
@@ -6484,7 +6494,10 @@ where
                     let receipts = vec![receipt];
                     let frame = Frame::wrap(0, &Receipts { receipts })?;
                     if let Some(owner) = self.roster.members.get(&sender) {
-                        self.shared.hub.send((owner.principal, sender), &frame);
+                        self.shared.hub.send(
+                            (owner.principal, owner.certificate.statement.device),
+                            &frame,
+                        );
                     }
                 }
             }
@@ -6515,9 +6528,10 @@ where
         crate::reports::keep(&mut txn, sender, &[denial.clone().into()]).await?;
         txn.commit().await?;
         if let Some(owner) = self.roster.members.get(&sender) {
-            self.shared
-                .hub
-                .send((owner.principal, sender), &Frame::wrap(0, &denial)?);
+            self.shared.hub.send(
+                (owner.principal, owner.certificate.statement.device),
+                &Frame::wrap(0, &denial)?,
+            );
         }
         Ok(())
     }
@@ -7419,6 +7433,7 @@ where
             .find(|item| item.seq == target.seq)
             .map(|item| LogRecord::decode(&item.ciphertext).map(|record| (item.generation, record)))
             .transpose()?;
+        let sender = found.as_ref().and_then(|(_, record)| record.sender());
         let wake_denied = found
             .as_ref()
             .is_some_and(|(_, record)| record.wake_denied());
@@ -7528,6 +7543,7 @@ where
         if let Some(proof) = &burn_proof {
             history.wake_denied = wake_denied;
             history.sign_burn(
+                sender.ok_or_else(BrokerError::not_found)?,
                 &proof.0.statement.signed_header.statement,
                 now,
                 shared.keys.signing(),

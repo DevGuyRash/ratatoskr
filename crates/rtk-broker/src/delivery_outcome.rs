@@ -40,6 +40,7 @@ impl DeliveryHistory {
 
     pub(crate) fn sign_burn(
         &mut self,
+        sender: DeviceId,
         header: &rtk_proto::PublicHeader,
         at: Timestamp,
         key: &rtk_crypto::SigningKey,
@@ -74,7 +75,7 @@ impl DeliveryHistory {
         }
         self.received.clear();
         self.acknowledged.clear();
-        self.claim = Some((header.sender_device, Signed::sign(receipt, key)?));
+        self.claim = Some((sender, Signed::sign(receipt, key)?));
         Ok(())
     }
 
