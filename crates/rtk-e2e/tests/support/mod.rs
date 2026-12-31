@@ -94,6 +94,23 @@ pub async fn binary(package: &'static str, name: &'static str) -> PathBuf {
         .unwrap()
 }
 
+/// The program a release ships, where the release job has built and audited it already (PRD §23.2:
+/// evidence belongs to the exact build). Everywhere else the one of the test profile.
+pub async fn released_binary(package: &'static str, name: &'static str) -> PathBuf {
+    let released = std::env::var_os("RTK_RELEASE_PLATFORM").and_then(|_| {
+        let file = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+        Some(
+            PathBuf::from(std::env::var_os("RTK_RESULTS_DIR")?)
+                .join("binaries")
+                .join(file),
+        )
+    });
+    match released {
+        Some(program) => program,
+        None => binary(package, name).await,
+    }
+}
+
 pub(super) async fn timed_binary(name: &'static str) -> PathBuf {
     tokio::task::spawn_blocking(move || {
         rtk_testkit::bin_path_with_features(name, name, &["test-clock"])
@@ -661,7 +678,6 @@ impl Daemon {
     /// Capture the running inode independently of the daemon's own evidence response. Artifact
     /// identity is fixed before restart; the response's configuration is the active deployment.
     pub async fn evidence_case(&self, case: &str, capabilities: &[&str]) -> EvidenceCase {
-        use rtk_env::Clock;
         let manifest = completed(
             self.call::<rtk_api::ops::Evidence>(&rtk_api::dto::Empty {})
                 .await,
@@ -679,6 +695,13 @@ impl Daemon {
             manifest.build_hash, hash,
             "the evidence API identifies the bytes actually running"
         );
+        EvidenceCase::begin(hash, &manifest.configuration, case, capabilities)
+    }
+}
+impl EvidenceCase {
+    /// A case for the program with these bytes in this configuration, unproven until it passed.
+    pub fn begin(hash: [u8; 32], configuration: &str, case: &str, capabilities: &[&str]) -> Self {
+        use rtk_env::Clock;
         let mut records = Vec::new();
         if let Some(directory) = std::env::var_os("RTK_RESULTS_DIR") {
             let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
@@ -687,7 +710,7 @@ impl Daemon {
                 .join(format!(
                     "{}-{}",
                     hex(&hash),
-                    hex(&rtk_crypto::sha256(manifest.configuration.as_bytes()))
+                    hex(&rtk_crypto::sha256(configuration.as_bytes()))
                 ));
             std::fs::create_dir_all(&scope).unwrap();
             static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -697,7 +720,7 @@ impl Daemon {
                     rtk_labels::evidence::ResultTarget::Capability(capability.parse().unwrap());
                 let run = rtk_labels::evidence::EvidenceRun {
                     build_hash: hash,
-                    configuration: manifest.configuration.clone(),
+                    configuration: configuration.to_owned(),
                     case: case.into(),
                     completed_at: rtk_env::SystemClock.now(),
                     target,
@@ -710,7 +733,7 @@ impl Daemon {
                 records.push((scope.join(format!("runtime-{}.rce", hex(&identity))), run));
             }
         }
-        let evidence = EvidenceCase {
+        let evidence = Self {
             records,
             finished: false,
         };

@@ -85,11 +85,16 @@ pub fn tools(cargo: &Path, root: &Path) -> Result<(), String> {
 /// result depends on the sources, the lockfile and the pinned toolchain, not on where the checkout,
 /// the target directory or Cargo's home are (§22.8), so that separate release signers can each
 /// rebuild what they sign.
+///
+/// The dependencies come from a vendor tree made from the lockfile and checked against it, never
+/// from what Cargo's cache holds (§22.2). It stays in the target directory. `notices` goes into
+/// every program, for those that are released alone (§25 B1).
 pub fn release_build(
     cargo: &Path,
     source: &Path,
     target: &Path,
     programs: &[&Program],
+    notices: Option<&Path>,
 ) -> Result<Vec<PathBuf>, String> {
     let source = source.canonicalize().map_err(|e| e.to_string())?;
     let home = match std::env::var_os("CARGO_HOME") {
@@ -108,6 +113,21 @@ pub fn release_build(
     }
     // The last map that fits wins, and the target directory may be inside the checkout.
     maps.push((target.clone(), "/target"));
+    let vendor = target.join("vendor");
+    match std::fs::remove_dir_all(&vendor) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            return Err(format!("cannot clear {}: {e}", vendor.display()));
+        }
+        _ => vendor_into(&source, &vendor)?,
+    }
+    maps.push((vendor.clone(), "/vendor"));
+    let quoted = serde_json::to_string(&vendor).map_err(|e| e.to_string())?;
+    let sources = [
+        "--config".to_owned(),
+        "source.crates-io.replace-with=\"checked\"".to_owned(),
+        "--config".to_owned(),
+        format!("source.checked.directory={quoted}"),
+    ];
     let map = |flag: &str| {
         maps.iter()
             .map(|(from, to)| format!("{flag}={}={to}", from.display()))
@@ -121,21 +141,24 @@ pub fn release_build(
     let mut paths = Vec::new();
     for program in programs {
         let features = program.features.join(",");
-        let tree = run(Command::new(cargo).current_dir(&source).args([
-            "tree",
-            "--offline",
-            "--locked",
-            "--package",
-            program.package,
-            "--features",
-            &features,
-            "--edges",
-            "normal",
-            "--prefix",
-            "none",
-            "--format",
-            "{p}|{f}",
-        ]))?;
+        let tree = run(Command::new(cargo)
+            .current_dir(&source)
+            .args([
+                "tree",
+                "--offline",
+                "--locked",
+                "--package",
+                program.package,
+                "--features",
+                &features,
+                "--edges",
+                "normal",
+                "--prefix",
+                "none",
+                "--format",
+                "{p}|{f}",
+            ])
+            .args(&sources))?;
         let found = fixtures(program, &String::from_utf8_lossy(&tree.stdout));
         if !found.is_empty() {
             return Err(format!(
@@ -157,8 +180,13 @@ pub fn release_build(
                 "--locked",
                 "--package",
                 program.package,
-                "--bin",
-                program.name,
+            ])
+            .args(if program.library {
+                vec!["--lib"]
+            } else {
+                vec!["--bin", program.name]
+            })
+            .args([
                 "--features",
                 &features,
                 "--release",
@@ -167,7 +195,12 @@ pub fn release_build(
                 &flags,
                 "--target-dir",
             ])
-            .arg(&target);
+            .arg(&target)
+            .args(&sources);
+        match notices {
+            Some(notices) => command.env("RTK_NOTICES", notices),
+            None => command.env_remove("RTK_NOTICES"),
+        };
         // The C and C++ of aws-lc, ring and SQLite name their files too. MSVC has no such flag.
         #[cfg(not(windows))]
         for variable in ["CFLAGS", "CXXFLAGS"] {
@@ -180,7 +213,12 @@ pub fn release_build(
                 },
             );
         }
-        paths.extend(executables(&run(&mut command)?.stdout)?);
+        let output = run(&mut command)?.stdout;
+        paths.extend(if program.library {
+            vec![library(&output, program)?]
+        } else {
+            executables(&output)?
+        });
     }
     Ok(paths)
 }
@@ -196,7 +234,8 @@ pub fn auditable(
 ) -> Result<Vec<PathBuf>, String> {
     tools(cargo, root)?;
     let advisory_ignores = advisory_ignores(root)?;
-    let executables = release_build(cargo, root, target, programs)?;
+    let notices = crate::notices::alone(root, target)?;
+    let executables = release_build(cargo, root, target, programs, Some(&notices))?;
     for binary in &executables {
         let binary_size = std::fs::metadata(binary)
             .map_err(|e| format!("cannot measure {} for audit: {e}", binary.display()))?
@@ -260,6 +299,19 @@ fn advisory_ignores(root: &Path) -> Result<Vec<String>, String> {
             Ok(id.to_owned())
         })
         .collect()
+}
+
+/// The dynamic library Cargo reports for `program`, which it lists as no executable.
+fn library(stdout: &[u8], program: &Program) -> Result<PathBuf, String> {
+    let name = program.file_name();
+    String::from_utf8_lossy(stdout)
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter_map(|message| message["filenames"].as_array().cloned())
+        .flatten()
+        .filter_map(|file| file.as_str().map(PathBuf::from))
+        .find(|file| file.file_name().is_some_and(|file| *file == *name))
+        .ok_or_else(|| format!("Cargo built no {name}"))
 }
 
 /// Extract Cargo's actual executable artifacts, rejecting successful-but-empty build output.

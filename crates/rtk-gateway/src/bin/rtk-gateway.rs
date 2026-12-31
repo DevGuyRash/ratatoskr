@@ -17,6 +17,7 @@ rtk-gateway declare CONFIG OPERATOR INFRASTRUCTURE   record who operates this ga
 rtk-gateway enroll CONFIG TICKET|@FILE               present an enrollment ticket; prints the claim
 rtk-gateway install CONFIG APPROVAL|@FILE            install the identity the claim was answered with
 rtk-gateway run CONFIG                               serve until stopped
+rtk-gateway notices                                  licenses and notices of everything in this program
 
 To the running gateway, on the same machine and as the same user:
 rtk-gateway status CONFIG
@@ -85,6 +86,7 @@ async fn dispatch(args: &[std::ffi::OsString]) -> Result<()> {
             env!("CARGO_PKG_VERSION"),
             rtk_sdk::services::env::evidence_reference()
         ),
+        ["notices"] => println!("{}", rtk_sdk::services::env::notices()),
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         ["installed-evidence"] => println!("{}", launch::installed_evidence().await?),
         #[cfg(any(target_os = "linux", target_os = "macos"))]

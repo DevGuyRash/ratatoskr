@@ -1,5 +1,6 @@
 //! PRD §21.4/§23.2: publish actual capability-bound results for exact artifact/configuration
 //! pairs. Ordinary test success never grants runtime-fault, interoperability or review status.
+pub mod components;
 pub mod reach;
 use rtk_crypto::{KeyClass, SigningKey, StatementClass};
 use rtk_labels::evidence::{
@@ -149,6 +150,26 @@ pub fn publish(
         output,
     )
 }
+/// The configuration every release program of this platform is built in.
+pub fn release_envelope() -> String {
+    format!(
+        "release;{}-{}",
+        std::env::consts::ARCH,
+        std::env::consts::OS
+    )
+}
+/// The configuration a release program's evidence is bound to. The gateway has a release line of its
+/// own, so its evidence names the broker and the endpoint build it was rehearsed against (§25 B2):
+/// `rtkd` beside it, which is both in the gateway journeys of `rtk-e2e`.
+pub fn release_configuration(base: &str, binary: &Path) -> Result<String, String> {
+    let endpoint = binary.with_file_name(format!("rtkd{}", std::env::consts::EXE_SUFFIX));
+    if binary.file_stem().is_none_or(|name| name != "rtk-gateway") || !endpoint.is_file() {
+        return Ok(base.to_owned());
+    }
+    let build = std::fs::read(&endpoint).map_err(|e| format!("{}: {e}", endpoint.display()))?;
+    let build = crate::supply::digest(&build);
+    Ok(format!("{base};broker=rtkd:{build};endpoint=rtkd:{build}"))
+}
 /// Publish every actual test/runtime artifact and the requested release binaries. Only exact
 /// build/configuration matches contribute records to a requested binary; absent matches remain
 /// explicitly unproven. Publication also runs after failure, preserving that primary failure.
@@ -202,10 +223,11 @@ pub fn publish_builds(
                 .and_then(|v| v.to_str())
                 .ok_or("non UTF-8 binary name")?;
             let build = rtk_crypto::sha256(&std::fs::read(binary).map_err(|e| e.to_string())?);
-            let key = (build, configuration.to_owned());
+            let configuration = release_configuration(configuration, binary)?;
+            let key = (build, configuration);
             let manifest = match actual.get(&key) {
                 Some(manifest) => manifest.clone(),
-                None => sign_records(build, configuration, Vec::new(), &signer)?,
+                None => sign_records(build, &key.1, Vec::new(), &signer)?,
             };
             save(
                 &manifest,
@@ -257,6 +279,13 @@ const PEERS: &[(&str, &str, &str, &str)] = &[
 ];
 
 const CASES: &[(&str, &str, &str, &str)] = &[
+    // §25 B4: speaking and silent senders leave identical traces at the forwarder.
+    (
+        "rtk-calls",
+        "transport",
+        "hidden_speaking_and_silence_have_identical_forwarder_traces",
+        "call.sframe",
+    ),
     (
         "rtk-types",
         "bounds",

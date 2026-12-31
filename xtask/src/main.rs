@@ -331,14 +331,12 @@ fn conclude(parts: &[Part], results: &std::path::Path, failures: Vec<String>) ->
         }
         binaries.push(binary);
     }
-    let configuration = format!(
-        "release;{}-{}",
-        std::env::consts::ARCH,
-        std::env::consts::OS
-    );
+    let configuration = evidence::release_envelope();
     // Only the capability-bound cases actually run can contribute implementation evidence.
     // Publish backend gaps even after failed tests, preserving the primary test error.
     evidence::publish_builds(&binaries, &configuration, results, judged)?;
+    let metadata = inventory::metadata(&workspace::root())?;
+    evidence::components::publish(&metadata, &binaries, results)?;
     report(
         "claims",
         claims::check_published(&workspace::root(), results, &binaries)?,
@@ -393,11 +391,28 @@ fn release_packages(programs: &str, output: &str, channels: Option<String>) -> S
     if channels.is_none() {
         println!("xtask package: no channels given, so these packages pin no release channel");
     }
+    // The bindings are generated from the registry and kept nowhere (§17.5, "Library").
+    let bindings = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let directory = bindings
+        .path()
+        .to_str()
+        .ok_or("a temporary path is no UTF-8")?;
+    cargo(&[
+        "run",
+        "--locked",
+        "--package",
+        "rtk-ffi",
+        "--example",
+        "bindings",
+        "--",
+        directory,
+    ])?;
     let made = package::all(
         &root,
         &inventory::metadata(&root)?,
         package::COMPONENTS,
         programs.as_ref(),
+        bindings.path(),
         channels.as_deref().map(std::path::Path::new),
         output.as_ref(),
     )?;

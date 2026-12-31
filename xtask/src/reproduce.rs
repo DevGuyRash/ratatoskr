@@ -2,7 +2,7 @@
 //! program with the one already built. A release signer runs this on their own machine before
 //! signing; the release workflow runs it before anyone is asked to.
 
-use crate::{package, supply};
+use crate::{notices, package, supply};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -27,11 +27,14 @@ pub fn check(root: &Path, published: &Path) -> Result<Vec<String>, String> {
     let source = copy.path().join("source");
     std::fs::create_dir(&source).map_err(|e| e.to_string())?;
     export(root, "HEAD", &source)?;
+    let target = copy.path().join("rebuilt-target");
+    let notices = notices::alone(&source, &target)?;
     let rebuilt = supply::release_build(
         &supply::cargo_path(),
         &source,
-        &copy.path().join("rebuilt-target"),
+        &target,
         &package::programs(),
+        Some(&notices),
     )?;
     compare(&rebuilt, published)
 }

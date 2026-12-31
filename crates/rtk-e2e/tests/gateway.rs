@@ -98,6 +98,10 @@ async fn an_operator_brings_a_gateway_into_service_and_takes_it_out_again() {
     let ca = rtk_testkit::TestCa::new();
     let organization = Organization::start().await;
     let mut gateway = GatewayService::new(&organization.connection(), &ca).await;
+    let evidence = gateway.evidence_case(
+        "an_operator_brings_a_gateway_into_service_and_takes_it_out_again",
+        &["reach.r1"],
+    );
 
     // B2: nothing runs before the operator said who operates it, and nothing before enrollment.
     let undeclared = gateway.ask("run", &[]).unwrap_err();
@@ -336,6 +340,7 @@ async fn an_operator_brings_a_gateway_into_service_and_takes_it_out_again() {
         !log.windows(URL_MARKER.len())
             .any(|w| w == URL_MARKER.as_bytes())
     );
+    evidence.passed();
 }
 
 /// §13.5, §17.4 (R1): somebody who can send a header and a body, and nothing else, leaves a message
@@ -345,6 +350,10 @@ async fn a_header_only_client_leaves_a_message_in_a_drop_box_of_the_gateway() {
     let ca = rtk_testkit::TestCa::new();
     let organization = Organization::start().await;
     let mut gateway = GatewayService::new(&organization.connection(), &ca).await;
+    let evidence = gateway.evidence_case(
+        "a_header_only_client_leaves_a_message_in_a_drop_box_of_the_gateway",
+        &["reach.r1"],
+    );
     gateway.ask("declare", &[OPERATOR, INFRASTRUCTURE]).unwrap();
     let principal = enroll(&organization, &gateway);
     gateway.start().await;
@@ -498,6 +507,7 @@ async fn a_header_only_client_leaves_a_message_in_a_drop_box_of_the_gateway() {
     let third = curl.deposit(path, Some(authorization), "one too many", None);
     assert_eq!(third.0, 404);
     gateway.stop().await;
+    evidence.passed();
 }
 
 /// Leave `space`: another member has to carry it out, and then it is done.

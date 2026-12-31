@@ -3,6 +3,7 @@
 //! compares them with the build's own evidence manifest, in both directions. A capability that is
 //! not listed ships as "unproven in this build" (§23.2).
 
+use crate::evidence::{release_configuration, release_envelope};
 use rtk_labels::evidence::{EvidenceKind, EvidenceManifest, ResultTarget, RunOutcome};
 use rtk_types::{CapabilityId, Outcome};
 use serde::Deserialize;
@@ -245,11 +246,7 @@ pub fn check_published(
             .and_then(|bytes| serde_json::from_slice(&bytes).map_err(|e| e.to_string()))
             .map_err(|e| format!("{}: {e}", path.display()))?;
         let hash = rtk_crypto::sha256(&std::fs::read(program).map_err(|e| e.to_string())?);
-        let configuration = format!(
-            "release;{}-{}",
-            std::env::consts::ARCH,
-            std::env::consts::OS
-        );
+        let configuration = release_configuration(&release_envelope(), program)?;
         published
             .manifest
             .verify(&published.verification_key, &hash, &configuration)

@@ -643,6 +643,8 @@ enum RemoteStep {
 }
 #[derive(Subcommand)]
 enum Command {
+    /// Print the licenses and notices of this program and everything in it.
+    Notices,
     /// Keep this daemon's secrets with a custodian on another machine (SC-1, §17.5).
     #[cfg(feature = "remote-custodian")]
     RemoteCustodian {
@@ -1301,6 +1303,10 @@ fn execute(cli: Cli) -> Result<()> {
     };
     rtk_crypto::log::init(program, state);
     match cli.command {
+        Command::Notices => {
+            println!("{}", rtk_env::notices());
+            Ok(())
+        }
         #[cfg(all(any(unix, windows), feature = "broker"))]
         Command::Server { step } => runtime()?.block_on(server::run(step)),
         #[cfg(any(unix, windows))]
