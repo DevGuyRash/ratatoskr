@@ -489,7 +489,10 @@ fn a_custodian_takes_the_move_its_member_took() {
             cursors: vec![],
         };
         let page = a.client.custodian_feed(query).await.unwrap();
-        assert!(page.openings.is_some(), "naming a successor signs the grants");
+        assert!(
+            page.openings.is_some(),
+            "naming a successor signs the grants"
+        );
         assert!(owner.moved_from_home(space).await.unwrap().is_empty());
         a.client.register_endpoint_state().await.unwrap();
         a.client.stop().await.unwrap();

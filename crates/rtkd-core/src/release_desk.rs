@@ -624,7 +624,7 @@ pub async fn publish(
     let now = clock.now();
     let (log, heads, checkpoint, index, current, history) = pool
         .submit({
-            let (trust, state) = (trust.clone(), state.to_owned());
+            let (trust, state, directory) = (trust.clone(), state.to_owned(), directory.clone());
             move || -> Result<_> {
                 let key = own_log_key(&state, &trust)?;
                 let (current, history) = accept(&directory, &trust, release, rotation, now)?;

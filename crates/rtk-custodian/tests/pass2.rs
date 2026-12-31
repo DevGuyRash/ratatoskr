@@ -2038,9 +2038,8 @@ async fn a_secret_follows_its_space_to_the_server_its_members_appointed() {
     let (p, clause) = pass_through_policy(&custodian, &creator, fake.destination(), 5, env.now());
     let value = data_encoding::HEXLOWER.encode(&random32());
     import(&custodian, &creator, &p, value.as_bytes(), env.now()).await;
-    let server = || {
-        rtk_crypto::SigningKey::generate(&mut rtk_crypto::OsRng, rtk_crypto::KeyClass::Broker)
-    };
+    let server =
+        || rtk_crypto::SigningKey::generate(&mut rtk_crypto::OsRng, rtk_crypto::KeyClass::Broker);
     let (former, successor, stranger) = (server(), server(), server());
     custodian.pin_feed(former.verifying_key()).unwrap();
     let mut signed = SignedSpace::default();
@@ -2104,7 +2103,10 @@ async fn a_secret_follows_its_space_to_the_server_its_members_appointed() {
     for (what, call) in [
         ("one vote of two", moved(&former, &successor, &[1])),
         ("one voter twice", moved(&former, &successor, &[1, 1])),
-        ("a member without a vote", moved(&former, &successor, &[1, 3])),
+        (
+            "a member without a vote",
+            moved(&former, &successor, &[1, 3]),
+        ),
         ("a server nobody named", moved(&former, &stranger, &[1, 2])),
         ("a page of its own", moved(&successor, &successor, &[1, 2])),
     ] {
@@ -2113,7 +2115,10 @@ async fn a_secret_follows_its_space_to_the_server_its_members_appointed() {
     assert_eq!(read(&custodian, &former).await.0, GateAnswer::Done);
 
     let follow = moved(&former, &successor, &[1, 2]);
-    assert_eq!(answer_gate(&custodian, follow.clone()).await, GateAnswer::Done);
+    assert_eq!(
+        answer_gate(&custodian, follow.clone()).await,
+        GateAnswer::Done
+    );
     assert_ne!(
         session.request(&fake.origin, "/resource").await,
         200,

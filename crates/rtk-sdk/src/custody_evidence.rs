@@ -632,9 +632,10 @@ fn page_due(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<bool> {
         .into_iter()
         .map(|member| member.device)
         .collect();
-    Ok(page.statement.custody.is_none_or(|head| {
-        head.anchor != signed || !head.members.keys().eq(members.iter())
-    }))
+    Ok(page
+        .statement
+        .custody
+        .is_none_or(|head| head.anchor != signed || !head.members.keys().eq(members.iter())))
 }
 
 /// A page names grants or a control that this device cannot show.
@@ -688,7 +689,10 @@ impl crate::BrokerClient {
                                 && crate::sequencer::partner(ctx.tx, space)?.is_none()
                         }
                     };
-                    if served && ctx.inner.read_to_end.contains(&space, None) && page_due(ctx, space)? {
+                    if served
+                        && ctx.inner.read_to_end.contains(&space, None)
+                        && page_due(ctx, space)?
+                    {
                         spaces.push(space);
                     }
                 }

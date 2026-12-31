@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// One move of a space from a server to its successor, as an endpoint that took part shows it.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Moved {
     /// A page of the space's signed evidence from the former server.
     #[serde(with = "serde_bytes")]
@@ -147,11 +147,7 @@ impl Custodian {
             former: Vec::new(),
         });
         let now = self
-            .compute(move || {
-                moves
-                    .iter()
-                    .try_fold(from, |at, step| at.step(space, step))
-            })
+            .compute(move || moves.iter().try_fold(from, |at, step| at.step(space, step)))
             .await??;
         let Some((end, _)) = now.former.last().copied() else {
             return Ok(GateAnswer::Done);

@@ -296,6 +296,7 @@ impl Custodian {
         // During handover only the command may resume. Settlement would
         // require another write against the retiring set.
         let halted = durable.halted.is_some() || durable.handover.is_some();
+        let followed = std::sync::RwLock::new(durable.state.meta.followed.clone());
         let inner = Arc::new(Inner {
             #[cfg(feature = "adapter-platform")]
             platform_sessions: Default::default(),
@@ -317,7 +318,7 @@ impl Custodian {
             #[cfg(feature = "remote-custodian")]
             remote_backup: Default::default(),
             pins: Default::default(),
-            followed: std::sync::RwLock::new(durable.state.meta.followed.clone()),
+            followed,
             feed_key: Default::default(),
             partners: Default::default(),
             #[cfg(feature = "test-support")]
