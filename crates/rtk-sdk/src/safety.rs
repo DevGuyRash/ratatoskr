@@ -226,6 +226,9 @@ fn store_tree(ctx: &Ctx<'_>, space: SpaceId, tree: &CancellationTree) -> Result<
         if old != next {
             ctx.tx.delete(RETIRED, &crate::request::key(space, id))?;
             ctx.tx.put(NODE, &crate::request::key(space, id), &next)?;
+            if old.1.is_none() && next.1.is_some() {
+                changed(ctx, space, id)?;
+            }
         }
     }
     Ok(())
@@ -361,6 +364,23 @@ pub(crate) fn record_header(
         effective = effective.attenuate(verified.as_set().iter().cloned());
     }
     ctx.tx.put(CONSTRAINTS, &key, &effective)?;
+    if h.sender_device == ctx.inner.device
+        && annotation.statement.proven_parent.is_some()
+        && let Some(parent) = h.parent_request
+        && let Some(origin) = ctx
+            .tx
+            .get::<SpaceId>(crate::ops::FOREIGN_PARENT, &h.idempotency_key.0)?
+    {
+        follow(
+            ctx,
+            Forward {
+                origin,
+                parent,
+                space: h.space,
+                child: h.request_id,
+            },
+        )?;
+    }
     if let Some(report) = ctx
         .tx
         .get::<rtk_delivery::ForceCloseRecord>("force-close-report", &key)?
@@ -493,7 +513,11 @@ pub(crate) fn may_be_constrained(ctx: &Ctx<'_>, message: MessageRef) -> Result<b
     let (known, whole) = lineage(ctx, message)?;
     for held in known {
         let (requester, given) = (held.requester, held.message.seq);
-        if crate::missed::may_have_taken_back(ctx.tx, message.space, requester, given)? {
+        if ctx.tx.exists(
+            FORWARD_PENDING,
+            &crate::request::key(message.space, held.header.statement.request_id),
+        )? || crate::missed::may_have_taken_back(ctx.tx, message.space, requester, given)?
+        {
             return Ok(true);
         }
     }
@@ -1065,6 +1089,130 @@ impl Endpoint {
     }
 }
 
+// Only the device which sent the child holds its proof binding. Relay through
+// ordinary requester controls, so a recipient never needs the parent's space
+// keys, and no cancellation reason or cleanup plan crosses the boundary.
+const FORWARD: &str = "foreign-request-children";
+const FORWARD_PENDING: &str = "foreign-request-update";
+const FORWARD_SENT: &str = "foreign-request-outbox";
+
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+struct Forward {
+    origin: SpaceId,
+    parent: RequestId,
+    space: SpaceId,
+    child: RequestId,
+}
+
+fn follow(ctx: &Ctx<'_>, link: Forward) -> Result<()> {
+    let child = crate::request::key(link.space, link.child);
+    let mut ancestor = Some(link.parent);
+    let mut seen = std::collections::BTreeSet::new();
+    while let Some(id) = ancestor {
+        if !seen.insert(id) {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        let mut key = crate::request::key(link.origin, id);
+        key.extend_from_slice(&child);
+        ctx.tx.put(FORWARD, &key, &link)?;
+        ancestor = asked(ctx, link.origin, id)?.and_then(|held| held.local_parent);
+    }
+    // Include a change ordered between signing the child and getting its receipt.
+    ctx.tx.put(FORWARD_PENDING, &child, &link)
+}
+
+fn changed(ctx: &Ctx<'_>, space: SpaceId, request: RequestId) -> Result<()> {
+    for (_, link) in ctx
+        .tx
+        .scan::<Forward>(FORWARD, &crate::request::key(space, request))?
+    {
+        ctx.tx.put(
+            FORWARD_PENDING,
+            &crate::request::key(link.space, link.child),
+            &link,
+        )?;
+    }
+    Ok(())
+}
+
+fn queue_constraints(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    request: RequestId,
+    additional: std::collections::BTreeSet<rtk_policy::Constraint>,
+) -> Result<OutboxId> {
+    let thread = crate::space::load(ctx.tx, space)?.main_thread;
+    crate::outbox::queue(
+        ctx,
+        Compose::new(
+            space,
+            thread,
+            Payload::Control(ControlPayload::Domain {
+                name: CONSTRAINT_CONTROL.into(),
+                body: rtk_codec::to_vec(&(request, additional))?,
+            }),
+        ),
+    )
+}
+
+/// Reconcile from durable state, including after rejection, restart or a
+/// second tightening during a send. Never roll a parent back on a send error.
+pub(crate) fn forward_changes(ctx: &mut Ctx<'_>) -> Result<()> {
+    ctx.recover_records(FORWARD_PENDING, |ctx, key| {
+        let Some(Forward {
+            origin,
+            parent,
+            space,
+            child,
+        }) = ctx.tx.get(FORWARD_PENDING, key)?
+        else {
+            return Ok(());
+        };
+        if let Some(id) = ctx.tx.get::<OutboxId>(FORWARD_SENT, key)? {
+            if crate::outbox::load(ctx.tx, id)?.is_some_and(|entry| entry.waits()) {
+                return Ok(());
+            }
+            ctx.tx.delete(FORWARD_SENT, key)?;
+        }
+        if cancelled(ctx.tx, space, child)? {
+            return ctx.tx.delete(FORWARD_PENDING, key);
+        }
+        let stop = cancelled(ctx.tx, origin, parent)?;
+        let id = if stop {
+            queue_control(
+                ctx,
+                space,
+                Command::Cancel {
+                    request: child,
+                    cleanup: Vec::new(),
+                    reason: "Parent request cancelled".into(),
+                },
+            )?
+        } else {
+            let inherited = constraints(ctx, origin, parent)?;
+            let present = constraints(ctx, space, child)?;
+            let delta: std::collections::BTreeSet<_> = inherited
+                .as_set()
+                .difference(present.as_set())
+                .take(1024)
+                .cloned()
+                .collect();
+            if delta.is_empty() {
+                return ctx.tx.delete(FORWARD_PENDING, key);
+            }
+            queue_constraints(ctx, space, child, delta)?
+        };
+        rtk_env::log::note!(
+            Info,
+            rtk_env::log::Step::Policy,
+            "queued an inherited request restriction across spaces",
+            space,
+            cancelled = stop
+        );
+        ctx.tx.put(FORWARD_SENT, key, &id)
+    })
+}
+
 pub(crate) const CONSTRAINT_CONTROL: &str = "rtk-sdk.request-constraints";
 pub(crate) fn receive_constraints(
     ctx: &Ctx<'_>,
@@ -1085,7 +1233,8 @@ pub(crate) fn receive_constraints(
         CONSTRAINTS,
         &crate::request::key(space, request),
         &current.attenuate(additional),
-    )
+    )?;
+    changed(ctx, space, request)
 }
 impl Endpoint {
     pub async fn add_request_constraints(
@@ -1099,18 +1248,7 @@ impl Endpoint {
             if additional.len() > 1024 {
                 return Err(Outcome::Malformed.into());
             }
-            let thread = crate::space::load(ctx.tx, space)?.main_thread;
-            crate::outbox::queue(
-                ctx,
-                Compose::new(
-                    space,
-                    thread,
-                    Payload::Control(ControlPayload::Domain {
-                        name: CONSTRAINT_CONTROL.into(),
-                        body: rtk_codec::to_vec(&(request, additional))?,
-                    }),
-                ),
-            )
+            queue_constraints(ctx, space, request, additional)
         })
         .await
     }

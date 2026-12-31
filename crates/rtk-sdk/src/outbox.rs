@@ -3069,6 +3069,7 @@ fn sendable<T>(
     if crate::contradiction::device_lost(ctx.tx)? {
         return Ok(Vec::new());
     }
+    crate::safety::forward_changes(ctx)?;
     let mut out = Vec::new();
     let rotating = crate::device_rotation::under_way(ctx.tx)?;
     let mut spaces = space::all(ctx.tx)?;
