@@ -5884,7 +5884,7 @@ fn accept_welcome_by(ctx: &mut Ctx<'_>, mut welcome: Welcome, asked: Asked) -> R
         if !(returns(ctx.tx, record)? || joins_again) || commit_seq <= record.cursor {
             return Err(SdkError::Outcome(Outcome::CasConflict));
         }
-        crate::missed::comes_back(ctx.tx, record, commit_seq)?;
+        crate::missed::comes_back(ctx, record, commit_seq)?;
         // Nor does what was written under rights that may be gone go out under the new ones.
         if joins_again || behind.is_some() {
             crate::removal::forget(ctx.tx, statement.space)?;

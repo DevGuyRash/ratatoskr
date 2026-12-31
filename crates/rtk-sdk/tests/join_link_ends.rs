@@ -1800,7 +1800,14 @@ async fn end_invitations_bars_a_lapsed_guest_still_being_told() {
     withdrawn(Withdrawal::AfterLapse).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_return_without_the_withdrawal_still_bars_the_guest() {
+    let _turn = turn().await;
+    withdrawn(Withdrawal::Return).await;
+}
+
 enum Withdrawal {
+    Return,
     Here,
     HereAfterRestart,
     Elsewhere,
@@ -1811,7 +1818,7 @@ enum Withdrawal {
 
 async fn withdrawn(when: Withdrawal) {
     let away = !matches!(when, Withdrawal::Here);
-    let withheld = matches!(when, Withdrawal::Withheld);
+    let withheld = matches!(when, Withdrawal::Withheld | Withdrawal::Return);
     let elsewhere = withheld || matches!(when, Withdrawal::Elsewhere | Withdrawal::Removal);
     let clock = common::OffClock::new(if away { -90_000_000 } else { 0 });
     let mut world = clocked_world(&clock).await;
@@ -1858,7 +1865,7 @@ async fn withdrawn(when: Withdrawal) {
             .unwrap();
         Some(bob_client.wait_accepted(removed, WAIT).await.unwrap())
     } else if elsewhere {
-        empower(&world, space, &bob, &["space:admin"]).await;
+        empower(&world, space, &bob, &["space:admin", "invite"]).await;
         common::stopped(&world.client).await;
         let sent = bob
             .endpoint
@@ -1942,8 +1949,22 @@ async fn withdrawn(when: Withdrawal) {
                 alice.drive_pending_joins(&world.client).await.unwrap();
             }
             *of.lock().unwrap() = None;
-            let asked = alice.request_state_confirmations().await.unwrap();
-            assert!(!asked.is_empty());
+            if matches!(when, Withdrawal::Return) {
+                let (other, connection) = stranger(&world, 457).await;
+                common::introduce(&bob, &other).await;
+                common::introduce(&world.alice, &other).await;
+                common::join(&world.pki, &bob, &bob_client, &other, space).await;
+                common::eventually(alice, || async { alice.rejoin_request(space, bob.principal).await.is_ok() }).await;
+                let request = alice.rejoin_request(space, bob.principal).await.unwrap();
+                let pending = bob.endpoint.readmit(request).await.unwrap();
+                bob_client.wait_accepted(pending.commit, WAIT).await.unwrap();
+                let welcome = bob.endpoint.welcome(pending).await.unwrap();
+                alice.accept_welcome(welcome).await.unwrap();
+                connection.stop().await.ok();
+            } else {
+                let asked = alice.request_state_confirmations().await.unwrap();
+                assert!(!asked.is_empty());
+            }
             common::eventually(alice, || async { !held().await }).await;
         }
     }

@@ -693,7 +693,8 @@ pub(crate) fn passed_over(tx: &Tx<'_>, space: SpaceId, seq: Seq) -> Result<()> {
 /// skipped, and each control it went on without that may have taken something away, may have concerned
 /// a request from before it, also where the members' states agreed: what somebody took back from their
 /// own request is no part of them. One that was away and missed nothing has nothing to ask again.
-pub(crate) fn comes_back(tx: &Tx<'_>, record: &SpaceRecord, commit: Seq) -> Result<()> {
+pub(crate) fn comes_back(ctx: &mut Ctx<'_>, record: &SpaceRecord, commit: Seq) -> Result<()> {
+    let tx = ctx.tx;
     let space = record.space;
     let skipped = record.cursor.0.saturating_add(1) < commit.0;
     let last = match skipped {
@@ -704,6 +705,7 @@ pub(crate) fn comes_back(tx: &Tx<'_>, record: &SpaceRecord, commit: Seq) -> Resu
             .map(|(seq, _)| seq),
     };
     if let Some(last) = last {
+        crate::link_join::missed_withdrawal(ctx, space)?;
         passed_over(tx, space, last)?;
     }
     if tx.exists(ANEW, space.as_bytes())? {
