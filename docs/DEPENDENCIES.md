@@ -223,11 +223,11 @@ The pinned provider forces duplicate crate versions that cannot converge within 
 
 ### `argon2`
 
-- **Version · license:** 0.5.3 · `MIT OR Apache-2.0`
+- **Version · license:** 0.6.0 · `MIT OR Apache-2.0`
 - **Why:** Argon2id for passphrase wraps within the §3.9 bounds (default 256 MiB, 3 passes; at least 64 MiB and 3 passes) and the key-file KeyStore (SP-3).
 - **Alternatives considered:** `rust-argon2` (less maintained); scrypt/bcrypt (bcrypt is excluded by SP-3).
-- **Attack surface:** privileged position — derives keys from passphrases, with parameters read from wrapped key files that callers must bound to §3.9 before use; unsafe/native — 2 `unsafe` sites; reachable code — memory-hard loop sized by parameters; publishers — 25 crates beneath it; maintenance — active; ownership — RustCrypto organization.
-- **Features:** `default-features = false`; `zeroize`. `rtk-crypto` hashes with `hash_password_into_with_memory` in its own zeroized block buffer, so the default `alloc`, `password-hash` and `rand` are unused.
+- **Attack surface:** privileged position — derives keys from passphrases, with parameters read from wrapped key files that callers must bound to §3.9 before use; unsafe/native — 13 `unsafe` sites, in its block memory and its AVX2 path; reachable code — memory-hard loop sized by parameters; publishers — 25 crates beneath it; maintenance — active; ownership — RustCrypto organization.
+- **Features:** `default-features = false`; `zeroize`. `rtk-crypto` hashes with `hash_password_into_with_memory` in its own zeroized block buffer, so the default `alloc`, `password-hash` and `getrandom` are unused.
 
 ### `zeroize`
 
@@ -733,10 +733,10 @@ MIT or Apache-2.0, 1.5.0, defaults off, development only. Assertion macros used 
 
 ### `nix`
 
-- **Version · license:** 0.30.1 · `MIT`
+- **Version · license:** 0.31.3 · `MIT`
 - **Why:** safe wrappers for user/mount/PID/network namespaces, signals, sockets and process control in the supervisor and sandbox (`rtkd-core`), and for the peer credentials (`SO_PEERCRED`, `getpeereid`) and effective-uid checks `rtk-ipc` authenticates local peers with, so first-party code stays `#![forbid(unsafe_code)]`; the standard library does not yet expose peer credentials on the pinned toolchain (`docs/notes/linux-sandbox.md`). Unix private-file readers use the existing no-follow and nonblocking open flags to check the same descriptor they read.
 - **Alternatives considered:** `rustix` (no namespace and mount coverage comparable for this use); `libc` directly (would need `unsafe`).
-- **Attack surface:** privileged position — performs privileged process and namespace operations; unsafe/native — 1,033 `unsafe` sites (it is the FFI layer) and a build script; reachable code — only the wrappers called; publishers — 6 crates beneath it; maintenance — active; ownership — nix-rust organization.
+- **Attack surface:** privileged position — performs privileged process and namespace operations; unsafe/native — 878 `unsafe` sites (it is the FFI layer) and a build script; reachable code — only the wrappers called; publishers — 6 crates beneath it; maintenance — active; ownership — nix-rust organization.
 - **Features:** `default-features = false` (its defaults are empty); `user` and `socket`, the two `rtk-ipc` uses. `rtk-adapters` uses `user` for directory ownership and adds `fs` in its own manifest for no-follow opens and per-directory writer locking, and `signal` for the process group of an activated agent. `rtkd-core` adds `sched`, `process`, `signal`, `fs`, `mount` and `resource` on supported targets; `ptrace` and `uio` are test-only probes. Its namespace keeper creates PID 1 with a second safe `Command` re-exec, never a first-party unsafe fork. `/usr/bin/ip` (iproute2) is the documented external helper for bringing loopback up before confinement; no veth or default route is created.
 - **T-CELL:** `rtk-custodian`'s `cell-hypervisor` feature adds `sched`, to keep each veiled cell's QEMU process on the hardware threads of one reserved physical core, and `term`, for the cell init (`rtk-cell-init`) to put its serial channel in raw mode inside the virtual machine.
 - **Gateway process ownership:** Tokio's owned pipe receiver sets the custodian's inherited parent pipe nonblocking, observes EOF and stops the custodian if the gateway dies. This avoids a detached blocking stdin reader or first-party unsafe descriptor handling; it does not claim process isolation above SC-3.
@@ -769,7 +769,7 @@ MIT or Apache-2.0, 1.5.0, defaults off, development only. Assertion macros used 
 
 - **Version · license:** 1.11.0 · `MIT OR Apache-2.0`
 - **Why:** property tests for every parser of untrusted input (architecture §3.1 rule 8, ED-12), including `rtk-net`'s destination, certificate and OHTTP parsers; dev-dependency only.
-- **Alternatives considered:** `quickcheck` (weaker shrinking); `arbitrary` with `cargo-fuzz` (complements it for fuzzing; not a replacement for in-suite properties).
+- **Alternatives considered:** `quickcheck` (weaker shrinking); `arbitrary` with `cargo-fuzz` (needs a nightly toolchain and links libFuzzer, whose NCSA license the project does not allow; campaigns use AFL++ from outside instead, see `docs/FUZZING.md`).
 - **Attack surface:** privileged position — none (tests only, never in a shipped binary); unsafe/native — 7 `unsafe` sites; reachable code — test-time only; publishers — 27 crates beneath it; maintenance — active; ownership — proptest-rs organization.
 - **Features:** `default-features = false`; `std` (strategies from regular expressions). The default `fork`, `timeout` and `bit-set` are unused.
 
