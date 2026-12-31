@@ -21,16 +21,17 @@ const UNKEYED: &str = "test.net.dispatch";
 
 // PB1 and PB2 precede the external action, so neither supplies the restore precondition.
 // PB3 and PB4 distinguish an unfinished attempt from a recorded outcome. PB5 also
-// exercises a tolerated duplicate after a lost answer, before the restore.
+// exercises a tolerated duplicate after a lost answer, before the restore. In the unsynced
+// cases nobody restored anything: the broker's volume acknowledged writes and lost them (§15.4).
 macro_rules! cases {
-    ($($name:ident, $backend:ident, $pb:literal);+ $(;)?) => {$(
+    ($($name:ident, $backend:ident, $pb:literal $(, $loss:ident)?);+ $(;)?) => {$(
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
         async fn $name() {
             for (package, name) in [("rtk-cli","rtk"), ("rtkd","rtkd"), ("rtk-broker","rtk-broker")] {
                 support::binary(package, name).await;
             }
             let start = std::time::Instant::now();
-            let result = tokio::time::timeout(Duration::from_secs(240), journey(Backend::$backend, $pb)).await;
+            let result = tokio::time::timeout(Duration::from_secs(240), journey(Backend::$backend, $pb, [$(Loss::$loss,)? Loss::Restore][0])).await;
             eprintln!("{} after binary setup: {:?}", stringify!($name), start.elapsed());
             result.expect(concat!(stringify!($name), " exceeded 240 seconds; see last step"));
         }
@@ -47,9 +48,22 @@ cases! {
     postgres_pb3, Postgres, 3;
     postgres_pb4, Postgres, 4;
     postgres_pb5, Postgres, 5;
+    sqlite_pb3_unsynced, Sqlite, 3, Unsynced;
+    sqlite_pb5_unsynced, Sqlite, 5, Unsynced;
+    postgres_pb3_unsynced, Postgres, 3, Unsynced;
 }
 
-async fn journey(backend: Backend, pb: u8) {
+/// How the broker comes to go on from its earlier files.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Loss {
+    /// Its operator restored a backup, and says so.
+    Restore,
+    /// Its volume lost everything since the last write that truly reached the disk. It
+    /// starts again as after any other crash: nothing tells it.
+    Unsynced,
+}
+
+async fn journey(backend: Backend, pb: u8, loss: Loss) {
     eprintln!("PB{pb} {backend:?}: provision A, B, broker and independent journals");
     let env = Env::new(backend)
         .await
@@ -303,7 +317,8 @@ async fn journey(backend: Backend, pb: u8) {
     let broker = storage::restart(&env, address, None, false, "Serving").await;
     denied(&env, address, &phone).await;
     let _broker = if pb >= 3 {
-        eprintln!("restore the pre-attempt primary; lost evidence = {lost}");
+        let told = loss == Loss::Restore;
+        eprintln!("back to the pre-attempt primary; told = {told}, lost evidence = {lost}");
         journals
             .wait_for_heads(space, phone.principal, u64::try_from(prior).unwrap())
             .await;
@@ -317,7 +332,7 @@ async fn journey(backend: Backend, pb: u8) {
             &env,
             address,
             None,
-            true,
+            told,
             if lost { "FailClosed" } else { "Serving" },
         )
         .await;

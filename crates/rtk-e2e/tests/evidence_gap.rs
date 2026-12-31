@@ -149,11 +149,10 @@ async fn post_backup_attempt_postgres() {
     boundary(Backend::Postgres, true).await;
 }
 
-async fn boundary(backend: Backend, rollback: bool) {
-    let Some(env) = Env::new(backend).await else {
-        return;
-    };
-    let (pki, anchor) = pki::broker_pki(&env);
+/// Two members of one space, connected to a broker over the stores of `env`. It listens at the same
+/// address whenever it is started again with these options.
+async fn connected(env: &Env) -> (Pair, common::TestBroker, Start) {
+    let (pki, anchor) = pki::broker_pki(env);
     let owner = sdk::Member::enroll(&pki, 7901, PrincipalKind::Human).await;
     let executor = sdk::Member::enroll(&pki, 7902, PrincipalKind::Agent).await;
     let options = Start {
@@ -221,6 +220,15 @@ async fn boundary(backend: Backend, rollback: bool) {
         worker,
         space,
     };
+    (pair, broker, options)
+}
+
+async fn boundary(backend: Backend, rollback: bool) {
+    let Some(env) = Env::new(backend).await else {
+        return;
+    };
+    let (pair, broker, options) = connected(&env).await;
+    let space = pair.space;
     let journaled = async || {
         env.journal_head(common::Db::Evidence, Scope::Space(space))
             .await
@@ -352,4 +360,129 @@ async fn boundary(backend: Backend, rollback: bool) {
     pair.author.close().await;
     pair.worker.close().await;
     broker.stop().await;
+}
+
+/// The name of a mount namespace this test was started in, set by its first run.
+const OUTER: &str = "RTK_TEST_PARENT_MNT";
+
+/// What fills a volume until it is dropped.
+struct Ballast(std::path::PathBuf);
+impl Ballast {
+    fn fill(volume: &std::path::Path) -> Self {
+        let ballast = Self(volume.join("ballast"));
+        let mut file = std::fs::File::create(&ballast.0).unwrap();
+        let full = std::io::copy(&mut std::io::repeat(0), &mut file).unwrap_err();
+        assert_eq!(full.kind(), std::io::ErrorKind::StorageFull);
+        ballast
+    }
+}
+impl Drop for Ballast {
+    fn drop(&mut self) {
+        std::fs::remove_file(&self.0).unwrap();
+    }
+}
+
+/// §10.3, §15.4. The volume with the broker's stores and journals has no room left. An executor
+/// whose attempt cannot be recorded does not act, a message that cannot be kept is refused to its
+/// sender's face, and once there is room the same broker goes on: the effect happens once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_full_volume_stops_an_effect_before_it_happens() {
+    let namespace = std::fs::read_link("/proc/self/ns/mnt").unwrap();
+    let Some(outer) = std::env::var_os(OUTER) else {
+        // Only a mount namespace of its own lets a test without rights have a volume of its own.
+        let scratch = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new("unshare")
+            .args(["--map-root-user", "--mount", "--propagation", "private"])
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .arg("--nocapture")
+            .env(OUTER, namespace)
+            .env("TMPDIR", scratch.path())
+            .env("RTK_TEST_PASSED", scratch.path().join("passed"))
+            .status()
+            .unwrap();
+        assert!(status.success() && scratch.path().join("passed").exists());
+        return;
+    };
+    assert_ne!(namespace, std::path::Path::new(&outer));
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let volume = env.dir.path();
+    let mounted = std::process::Command::new("mount")
+        .args(["-t", "tmpfs", "-o", "size=128m,mode=0700", "small"])
+        .arg(volume)
+        .status()
+        .unwrap();
+    assert!(mounted.success());
+
+    let (pair, broker, options) = connected(&env).await;
+    let space = pair.space;
+    let journaled = async || {
+        env.journal_head(common::Db::Evidence, Scope::Space(space))
+            .await
+            .position
+    };
+    let sink = NoAnswer(AtomicUsize::new(0));
+    let request = pair.submit().await;
+    let runner = EffectRunner::new(pair.executor.endpoint.clone());
+    runner
+        .claim(&pair.worker, space, request, Generation(1))
+        .await
+        .unwrap();
+    let before = journaled().await;
+    let owner = &pair.owner.endpoint;
+    let thread = owner.space_info(space).await.unwrap().main_thread;
+    let say = async |text: &str| {
+        let sent = owner.send_text(space, thread, text.into()).await;
+        pair.author.wait_accepted(sent.unwrap(), WAIT).await
+    };
+
+    let ballast = Ballast::fill(volume);
+    let run = async || runner.run(&pair.worker, space, request, &sink).await;
+    let refused = run().await;
+    assert!(refused.is_err(), "{refused:?}");
+    assert_eq!(sink.0.load(Ordering::SeqCst), 0, "acted without a record");
+    let unkept = say("no room for this").await;
+    assert!(unkept.is_err(), "{unkept:?}");
+    drop(ballast);
+    assert_eq!(journaled().await, before, "a refused attempt was recorded");
+
+    let outcome = tokio::time::timeout(WAIT, async {
+        loop {
+            match run().await {
+                Ok(outcome) => break outcome,
+                Err(_) => assert_eq!(sink.0.load(Ordering::SeqCst), 0),
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the broker goes on when there is room");
+    assert_eq!(outcome, EffectOutcome::OutcomeUnknown { reason: None });
+    assert_eq!(sink.0.load(Ordering::SeqCst), 1);
+    let kept = say("room again").await.unwrap();
+    let recorded = journaled().await;
+    assert!(recorded > before);
+
+    // What was acknowledged on that volume is there after a restart, and nothing else is.
+    broker.stop().await;
+    let broker = env.start(options).await;
+    assert_eq!(broker.mode, rtk_broker::ServingMode::Serving);
+    assert!(broker.report.closed_spaces.is_empty());
+    pair.reads_the_journal().await;
+    pair.worker.connected(WAIT).await.unwrap();
+    assert_eq!(journaled().await, recorded);
+    let again = run().await.unwrap();
+    assert_eq!(again, EffectOutcome::OutcomeUnknown { reason: None });
+    assert_eq!(sink.0.load(Ordering::SeqCst), 1, "the effect ran twice");
+    let executor = &pair.executor.endpoint;
+    sdk::eventually(executor, || async {
+        let inbox = executor.inbox().await.unwrap();
+        inbox.iter().any(|entry| entry.message.seq == kept)
+    })
+    .await;
+
+    pair.author.close().await;
+    pair.worker.close().await;
+    broker.stop().await;
+    std::fs::write(std::env::var_os("RTK_TEST_PASSED").unwrap(), "").unwrap();
 }
