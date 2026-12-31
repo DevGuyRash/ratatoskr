@@ -1534,7 +1534,7 @@ mod tests {
         assert!(!sealed.windows(proof.len()).any(|at| at == proof));
         let framed = |bytes: &[u8]| {
             let mut framed = Vec::new();
-            rtk_codec::write_bytes(&mut framed, bytes).unwrap();
+            rtk_codec::write_bytes(&mut framed, bytes);
             framed
         };
         let held = |replica: &Replica| {

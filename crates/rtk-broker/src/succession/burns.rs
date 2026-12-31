@@ -32,6 +32,26 @@ fn checked(
     commitment(original)
 }
 
+/// What stood at the places that a burn emptied.
+#[derive(Default)]
+pub(super) struct Erased {
+    /// Each message that burned. All of them have to be missing from the log.
+    messages: BTreeMap<Seq, [u8; 32]>,
+    /// The receipts of such a message. They stay until its tombstone is reduced (§8.6).
+    receipts: BTreeMap<Seq, [u8; 32]>,
+}
+
+impl Erased {
+    pub(super) fn remove(&mut self, seq: Seq) -> Option<[u8; 32]> {
+        self.messages
+            .remove(&seq)
+            .or_else(|| self.receipts.remove(&seq))
+    }
+    pub(super) fn is_accounted(&self) -> bool {
+        self.messages.is_empty()
+    }
+}
+
 /// Inspect only on encountering a gap. Recover no message, just its
 /// original commitment, from the exact applied journal prefix.
 pub(super) async fn load(
@@ -40,7 +60,7 @@ pub(super) async fn load(
     compute: &ComputePool,
     head: JournalHead,
     source: &Source,
-) -> BrokerResult<BTreeMap<Seq, [u8; 32]>> {
+) -> BrokerResult<Erased> {
     let Scope::Space(space) = head.scope else {
         return Err(fenced());
     };
@@ -53,7 +73,7 @@ pub(super) async fn load(
     let current = keys
         .current
         .unwrap_or(source.policy.succession.as_ref().ok_or_else(denied)?.origin);
-    let mut erased = BTreeMap::new();
+    let mut erased = Erased::default();
     let mut at = JournalHead::genesis(head.scope);
     while at.position < head.position {
         let count = (head.position - at.position).min(128);
@@ -83,6 +103,14 @@ pub(super) async fn load(
             {
                 return Err(fenced());
             }
+            if let Some(published) = data.burned.and_then(|burned| burned.receipts)
+                && erased
+                    .receipts
+                    .insert(published.seq, published.item)
+                    .is_some()
+            {
+                return Err(fenced());
+            }
             // The entry was made under the same signature and holds the commitment itself, also once
             // its proof is gone (§8.6).
             let digest = match (data.burned, data.burn_proof) {
@@ -98,7 +126,7 @@ pub(super) async fn load(
                     return Err(HistoryGap::Unverified { position: seq.0 }.into());
                 }
             };
-            if erased.insert(seq, digest).is_some() {
+            if erased.messages.insert(seq, digest).is_some() {
                 return Err(fenced());
             }
         }

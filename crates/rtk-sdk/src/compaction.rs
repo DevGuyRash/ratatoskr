@@ -131,6 +131,7 @@ fn reduce(ctx: &Ctx<'_>, key: &[u8], left: &CompactTombstone) -> Result<()> {
     ctx.tx.delete("burn-tombstone", key)?;
     ctx.tx.delete("burn-annotation", key)?;
     ctx.tx.delete("native-burn-notice", key)?;
+    crate::acknowledgment::forget(ctx.tx, key)?;
     crate::request_close::compact(ctx.tx, key)?;
     ctx.tx.delete(kind::MESSAGE, key)
 }

@@ -572,6 +572,197 @@ async fn copy_follows(predecessor: bool) {
     second.shutdown().await;
 }
 
+/// PRD §8.6, §18.4. A message that burned once everybody had read it leaves only its number and link.
+/// The receipts it burned by are gone from the server too, and both members still find its whole
+/// record in order when another server takes over.
+#[test]
+fn the_receipts_of_a_reduced_deletion_are_accounted_for_at_the_move() {
+    run_journey(|| receipts_reduced(false));
+}
+
+/// The same with a server that was restored from before the message (§19).
+#[test]
+fn the_receipts_of_a_reduced_deletion_are_accounted_for_after_a_restore() {
+    run_journey(|| receipts_reduced(true));
+}
+
+/// The receipts that the log of `space` publishes.
+async fn published(primary: &SqlitePrimaryStore, space: SpaceId) -> Vec<rtk_proto::Receipts> {
+    let log = primary.read_space_from(space, Seq(1), 4096).await.unwrap();
+    log.iter()
+        .filter_map(
+            |item| match rtk_broker::wire::LogRecord::decode(&item.ciphertext).unwrap() {
+                rtk_broker::wire::LogRecord::Notice(notice) => match notice.notice {
+                    rtk_broker::wire::Notice::Acknowledged {
+                        acknowledgments, ..
+                    } => Some(rtk_proto::Receipts {
+                        receipts: acknowledgments,
+                    }),
+                    _ => None,
+                },
+                _ => None,
+            },
+        )
+        .collect()
+}
+
+async fn receipts_reduced(restored: bool) {
+    let mut world = World::new().await;
+    let first = world.start(world.env.seed, None).await.unwrap();
+    let mut a = Seat::new(&world.env, &world.pki, &first, 9271).await;
+    let mut b = Seat::new(&world.env, &world.pki, &first, 9272).await;
+    sdk::introduce(&a.member, &b.member).await;
+    let owner = &a.member.endpoint;
+    let template = world.pki.template(rtk_policy::SpaceTemplate::Team);
+    let space = owner
+        .create_space(template, SpaceKind::Group)
+        .await
+        .unwrap();
+    owner.publish_space(&a.client, space).await.unwrap();
+    joins(&a, &b, space).await;
+    // Both have to agree to the move, so both check the whole record.
+    let role = rtk_sdk::RoleWrite {
+        role: "deputy".into(),
+        expected: Generation(0),
+        rights: [rtk_policy::Right::new("space:admin").unwrap()].into(),
+        constraints: Default::default(),
+        holders: [b.member.principal].into(),
+        parents: Vec::new(),
+        expires: None,
+        reason: "second administrator".into(),
+        stop: Default::default(),
+    };
+    let id = owner
+        .write_role(space, role, rtk_sdk::RoleMutation::Create)
+        .await
+        .unwrap();
+    let seq = a.client.wait_accepted(id, sdk::WAIT).await.unwrap();
+    a.sees(space, seq, &[]).await;
+    let change = rtk_sdk::space_management::PolicyChange {
+        retention_options: Some(rtk_sdk::space_management::RetentionOptions {
+            allowed_triggers: [rtk_sdk::space_management::TriggerKind::AfterAck].into(),
+            compact_tombstones: true,
+            force_mls_update: false,
+            reporting: true,
+        }),
+        ..Default::default()
+    };
+    let generation = owner.space_info(space).await.unwrap().policy_generation;
+    let changed = owner.change_space_policy(space, generation, change).await;
+    let seq = a.client.wait_accepted(changed.unwrap().0, sdk::WAIT).await;
+    a.sees(space, seq.unwrap(), &[]).await;
+    name_successor(&a, space).await;
+    let kept = a.say(space, "stays").await;
+    b.sees(space, kept, &["stays"]).await;
+    let older = common::older_primary(&world.env).await;
+
+    let thread = owner.space_info(space).await.unwrap().main_thread;
+    let text = rtk_proto::TextPayload {
+        text: "burns once it is read".into(),
+        supersedes: None,
+    };
+    let mut compose = rtk_sdk::Compose::new(space, thread, rtk_proto::Payload::Text(text));
+    compose.burn = Some(rtk_proto::HeaderBurnClass {
+        triggers: rtk_types::BurnClass::new([rtk_types::BurnTrigger::AfterAck]),
+        hide_until_floor: false,
+    });
+    let id = owner.send(compose).await.unwrap();
+    a.client.wait_accepted(id, sdk::WAIT).await.unwrap();
+    let gone = owner.sent_ref(id).await.unwrap();
+    let reader = &b.member.endpoint;
+    sdk::eventually(reader, || async { reader.body(gone).await.is_ok() }).await;
+    reader.acknowledge(gone).await.unwrap();
+    b.client.flush();
+    for seat in [&a, &b] {
+        let endpoint = &seat.member.endpoint;
+        sdk::eventually(endpoint, || async {
+            seat.client.synchronize_burns().await.unwrap();
+            endpoint.erasure(gone).await.unwrap() != rtk_sdk::Erasure::Held
+        })
+        .await;
+    }
+    let told = published(&world.primary, space).await;
+    let [told] = &told[..] else {
+        panic!("the log publishes what the deletion follows from: {told:?}")
+    };
+    let [receipt] = &told.receipts[..] else {
+        panic!("one other device read it: {told:?}")
+    };
+    let receipt = rtk_codec::to_vec(receipt).unwrap();
+
+    sdk::eventually(owner, || async {
+        for seat in [&a, &b] {
+            seat.client.agree_to_compact().await.unwrap();
+        }
+        published(&world.primary, space).await.is_empty()
+    })
+    .await;
+    let main = Stores::main(&world.env);
+    let held = [common::SqlParam::Bytes(receipt)];
+    for (what, sql) in [
+        (
+            "log",
+            "SELECT count(*) FROM space_log WHERE instr(ciphertext,$1)>0",
+        ),
+        (
+            "receipts",
+            "SELECT count(*) FROM receipts WHERE instr(value,$1)>0",
+        ),
+    ] {
+        let found = world
+            .env
+            .query_count_in(&main, common::Db::Primary, sql, &held);
+        assert_eq!(found.await, 0, "{what}");
+    }
+    let end = async |seat: &Seat| {
+        let info = seat.member.endpoint.space_info(space).await.unwrap();
+        info.cursor
+    };
+    let log = world.primary.read_space_from(space, Seq(1), 4096).await;
+    let last = log.unwrap().last().unwrap().seq;
+    for seat in [&a, &b] {
+        seat.client.synchronize_burns().await.unwrap();
+        sdk::eventually(&seat.member.endpoint, || async { end(seat).await >= last }).await;
+        seat.client.register_endpoint_state().await.unwrap();
+        seat.client.stop().await.unwrap();
+    }
+    first.shutdown().await;
+    if restored {
+        world.primary = SqlitePrimaryStore::open(world.env.path(&older.primary)).unwrap();
+        let again = world.start(world.env.seed, None).await.unwrap();
+        assert!(
+            again.restore_report().closed_spaces.is_empty(),
+            "nothing is missing"
+        );
+        again.shutdown().await;
+        assert!(published(&world.primary, space).await.is_empty());
+    }
+
+    let proposal = world.propose(space, SECOND).await.unwrap();
+    let votes = vec![a.vote(&proposal).await, b.vote(&proposal).await];
+    let decision = Appointment {
+        continuity: None,
+        statement: votes[0].statement.decision.clone(),
+        votes,
+    };
+    let second = world.start(SECOND, Some(decision.clone())).await.unwrap();
+    let installed = second.installed(space).await.unwrap();
+    for seat in [&mut a, &mut b] {
+        let endpoint = &seat.member.endpoint;
+        endpoint
+            .adopt_succession(proposal.clone(), decision.clone(), installed.clone())
+            .await
+            .unwrap();
+        seat.connect(&world, space, second.local_addr()).await;
+    }
+    let seq = a.say(space, "goes on").await;
+    b.sees(space, seq, &["stays", "goes on"]).await;
+    for seat in [a, b] {
+        seat.client.stop().await.unwrap();
+    }
+    second.shutdown().await;
+}
+
 const COPIED: &[u8] = b"the file of the original";
 
 /// Move `space` to the server of `seed` with the vote of its only administrator.

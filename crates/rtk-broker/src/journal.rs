@@ -803,6 +803,24 @@ where
         V: for<'a> FnOnce(&'a mut P::ApplyTxn) -> ApplyFuture<'a> + Send + 'static,
     {
         let entry = event.dedup_key()?;
+        let AuthorityEvent::Burn(notice) = event else {
+            return Err(BrokerError::refused(Outcome::Malformed));
+        };
+        // Whatever it burned by, the log told of its receipts if it had got them all.
+        let mut receipts = None;
+        if let Some((published, at, said)) =
+            self.published_receipts(notice.space, notice.seq).await?
+        {
+            data.earlier.push(Placed {
+                decision: None,
+                slot: NoticeSlot {
+                    seq: published.seq,
+                    at,
+                },
+            });
+            data.acknowledgments = Some(said);
+            receipts = Some(published);
+        }
         if let Some(link) = link
             && let Some(proof) = data.burn_proof.take()
         {
@@ -811,7 +829,7 @@ where
                 annotation: proof.1,
                 acknowledgments: data.acknowledgments.take(),
             };
-            let (bytes, burned) = proof.split(link)?;
+            let (bytes, burned) = proof.split(link, receipts)?;
             let name = rtk_store::Beside {
                 entry,
                 digest: burned.proof,
@@ -2848,13 +2866,16 @@ async fn publish_receipts(
         return Err(StoreError::EvidenceGap);
     };
     let (Some(proof), Some(acknowledgments)) = replayed_proof(burn.seq, &data, slots)? else {
-        // Everybody has read them and agreed to do without, so their place stays empty.
+        // Everybody has read them and agreed to do without, so their place stays empty. The entry
+        // accounts for it at a change of server.
         return match data.burned {
             Some(_) => Ok(()),
             None => Err(StoreError::EvidenceGap),
         };
     };
     let target = proof.0.statement.message_ref().map_err(store_invalid)?;
+    let published = data.burned.and_then(|burned| burned.receipts);
+    let generation = published.map_or(entry.generation(), |published| published.generation);
     let record = crate::wire::NoticeRecord {
         legacy_encoding: false,
         accepted_at: slot.at,
@@ -2866,7 +2887,7 @@ async fn publish_receipts(
         burn_proof: None,
     };
     let key = crate::acknowledgment::notice_key(target).map_err(store_invalid)?;
-    crate::space::replay_notice(tx, entry.generation(), key, state.next_seq, record).await?;
+    crate::space::replay_notice(tx, generation, key, state.next_seq, record).await?;
     state.stamp(slot.at);
     Ok(())
 }
@@ -3140,14 +3161,6 @@ fn apply_with_slots<'a, T: ApplyTxn>(
                 {
                     return Err(StoreError::Refused(Outcome::Malformed));
                 }
-                let digest = rtk_proto::tagged_digest("ratatoskr.broker.receipt", receipt.as_ref())
-                    .map_err(store_invalid)?;
-                tx.put_sequenced(
-                    StateTable::Receipts,
-                    rtk_proto::DedupKey(digest),
-                    store_encode(receipt.as_ref())?,
-                )
-                .await?;
                 crate::reports::keep_burn(tx, *sender, receipt).await
             }
             AuthorityEvent::ViewConsumed { space, counter } => {
@@ -3218,6 +3231,12 @@ fn apply_with_slots<'a, T: ApplyTxn>(
                     store_encode(&ended)?,
                 )
                 .await?;
+                for key in [
+                    crate::acknowledgment::key(notice.seq),
+                    crate::compact::receipts_key(notice.seq),
+                ] {
+                    tx.delete_sequenced(StateTable::Registers, key).await?;
+                }
                 tx.burn_ciphertext(notice.seq).await?;
                 crate::posts::burned(tx, notice.seq).await?;
                 tx.put(burn_key(notice.seq), store_encode(notice)?).await

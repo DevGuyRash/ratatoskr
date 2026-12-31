@@ -6159,13 +6159,6 @@ where
                     reports.push(Signed::sign(claim, signing)?.into());
                 }
             }
-            let digest = rtk_proto::tagged_digest("ratatoskr.broker.receipt", signed)?;
-            txn.put(
-                StateTable::Receipts,
-                rtk_proto::DedupKey(digest),
-                encode(signed)?,
-            )
-            .await?;
             if signed.statement.kind().acknowledges()
                 && let ReceiptSubject::Message(reference) = signed.statement.subject()
                 && let Some(ciphertext) = txn.ciphertext(reference.seq).await?
@@ -8664,12 +8657,15 @@ where
                         .await?;
                     state.wake_seq = Some(item.seq);
                 }
-                if let LogRecord::Notice(NoticeRecord {
-                    notice: Notice::Burn(burn),
-                    ..
-                }) = &record
+                if let LogRecord::Notice(NoticeRecord { notice, .. }) = &record
+                    && let Some(at) = match notice {
+                        Notice::Burn(burn) => Some(crate::compact::notice_key(burn.seq)),
+                        Notice::Acknowledged { target, .. } => {
+                            Some(crate::compact::receipts_key(target.seq))
+                        }
+                        _ => None,
+                    }
                 {
-                    let at = crate::compact::notice_key(burn.seq);
                     txn.put(StateTable::Registers, at, encode(&item.seq)?)
                         .await?;
                 }

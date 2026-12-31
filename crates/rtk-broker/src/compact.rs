@@ -3,7 +3,7 @@
 //! never held more of the header than that. The proof lies beside it, for the members that still have
 //! to check it and for a restore, and goes when they agreed.
 use crate::journal::{ReplaySlots, store_encode, store_invalid};
-use crate::wire::{decode, encode, state_key};
+use crate::wire::{LogRecord, Notice, NoticeRecord, decode, encode, state_key};
 use crate::{BrokerError, BrokerResult};
 use rtk_proto::{
     AuthorityEvent, BurnNotice, ChainLink, CompactSigner, Compaction, DedupKey, Receipt, Scope,
@@ -12,7 +12,7 @@ use rtk_proto::{
 use rtk_store::{
     ApplyTxn, Beside, JournalApplier, JournalStore, PrimaryStore, StateTable, StoreResult,
 };
-use rtk_types::{Outcome, Seq, SpaceId, Timestamp};
+use rtk_types::{Generation, Outcome, Seq, SpaceId, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -28,6 +28,28 @@ pub(crate) struct Burned {
     pub(crate) proof: [u8; 32],
     /// What a change of server commits to of the message, which is a digest (§18.4).
     pub(crate) item: [u8; 32],
+    /// The place in the log of the receipts that the message had got. It is emptied with the proof.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) receipts: Option<Published>,
+}
+
+/// Where the log published the receipts of a message, and what accounts for that place once it is
+/// empty.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Published {
+    pub(crate) seq: Seq,
+    /// The generation that sequenced it. It can be older than that of the burn.
+    pub(crate) generation: Generation,
+    /// What a change of server commits to of it, as [`Burned::item`].
+    pub(crate) item: [u8; 32],
+}
+
+/// What the server holds beside a burn until it is reduced.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+struct Held {
+    proof: Beside,
+    receipts: Option<Seq>,
 }
 
 /// What lies beside the entry of a burn: all that shows whether it was authorized.
@@ -36,19 +58,24 @@ pub(crate) struct Burned {
 pub(crate) struct Proof {
     pub(crate) tombstone: Signed<Tombstone>,
     pub(crate) annotation: SignedAnnotation,
-    /// With an `after-ack` burn, the receipts it follows from.
+    /// The receipts of every recipient, if it had got them. An `after-ack` burn follows from them.
     pub(crate) acknowledgments: Option<Vec<Signed<Receipt>>>,
 }
 
 impl Proof {
     /// The bytes to keep beside the entry, and what the entry keeps of them.
-    pub(crate) fn split(&self, link: ChainLink) -> BrokerResult<(Vec<u8>, Burned)> {
+    pub(crate) fn split(
+        &self,
+        link: ChainLink,
+        receipts: Option<Published>,
+    ) -> BrokerResult<(Vec<u8>, Burned)> {
         let bytes = encode(self)?;
         let burned = Burned {
             link,
             time: self.tombstone.statement.time,
             proof: rtk_crypto::sha256(&bytes),
             item: crate::succession::commitment(&self.annotation.statement)?,
+            receipts,
         };
         Ok((bytes, burned))
     }
@@ -73,6 +100,10 @@ fn reduced_key(seq: Seq) -> DedupKey {
 pub(crate) fn notice_key(seq: Seq) -> DedupKey {
     state_key("burn-notice-at", &seq.0.to_be_bytes())
 }
+/// Where the log of the space publishes the receipts of a message.
+pub(crate) fn receipts_key(seq: Seq) -> DedupKey {
+    state_key("receipts-notice-at", &seq.0.to_be_bytes())
+}
 /// Proofs that nobody needs any more and that may still lie beside the journal.
 pub(crate) fn leftover_key() -> DedupKey {
     state_key("proofs-to-forget", &[])
@@ -81,18 +112,21 @@ fn covered_key() -> DedupKey {
     state_key("chains-covered-through", &[])
 }
 
-/// A burn is applied: remember what lies beside its entry.
+/// A burn is applied: remember what of its proof lies where.
 pub(crate) async fn burned(
     tx: &mut impl ApplyTxn,
     seq: Seq,
     entry: DedupKey,
     burned: &Burned,
 ) -> StoreResult<()> {
-    let name = Beside {
-        entry,
-        digest: burned.proof,
+    let held = Held {
+        proof: Beside {
+            entry,
+            digest: burned.proof,
+        },
+        receipts: burned.receipts.map(|published| published.seq),
     };
-    tx.put(proof_key(seq), store_encode(&name)?).await
+    tx.put(proof_key(seq), store_encode(&held)?).await
 }
 
 /// Take the proofs out of the log, and leave those beside the journal to be forgotten.
@@ -105,8 +139,12 @@ pub(crate) async fn apply(tx: &mut impl ApplyTxn, compaction: &Compaction) -> St
         .transpose()?
         .unwrap_or_default();
     for record in &compaction.records {
-        if let Some(name) = tx.get(proof_key(record.seq)).await? {
-            leftover.push(decode(&name).map_err(store_invalid)?);
+        if let Some(held) = tx.get(proof_key(record.seq)).await? {
+            let held: Held = decode(&held).map_err(store_invalid)?;
+            leftover.push(held.proof);
+            if let Some(place) = held.receipts {
+                tx.burn_ciphertext(place).await?;
+            }
             tx.delete(proof_key(record.seq)).await?;
         }
         tx.put(reduced_key(record.seq), store_encode(&record.link)?)
@@ -117,8 +155,8 @@ pub(crate) async fn apply(tx: &mut impl ApplyTxn, compaction: &Compaction) -> St
         };
         let position: Seq = decode(&position).map_err(store_invalid)?;
         if let Some(bytes) = tx.ciphertext(position).await? {
-            let mut item = crate::wire::LogRecord::decode(&bytes).map_err(store_invalid)?;
-            if let crate::wire::LogRecord::Notice(notice) = &mut item
+            let mut item = LogRecord::decode(&bytes).map_err(store_invalid)?;
+            if let LogRecord::Notice(notice) = &mut item
                 && notice.burn_proof.take().is_some()
             {
                 tx.replace_ciphertext(position, item.encode().map_err(store_invalid)?)
@@ -267,6 +305,42 @@ where
             data.acknowledgments = proof.acknowledgments;
         }
         Ok(())
+    }
+
+    /// Where the log published the receipts of the message at `seq`, and what they say.
+    pub(crate) async fn published_receipts(
+        &self,
+        space: SpaceId,
+        seq: Seq,
+    ) -> BrokerResult<Option<(Published, Timestamp, Vec<Signed<Receipt>>)>> {
+        let at = self.primary.read_register(space, receipts_key(seq)).await?;
+        let Some(at) = at.map(|bytes| decode::<Seq>(&bytes)).transpose()? else {
+            return Ok(None);
+        };
+        let row = self.primary.read_space_from(space, at, 1).await?.pop();
+        let Some(row) = row.filter(|row| row.seq == at) else {
+            return Ok(None);
+        };
+        let record = LogRecord::decode(&row.ciphertext)?;
+        let item = crate::succession::item_of(space, at, row.generation, &record)?;
+        let LogRecord::Notice(NoticeRecord {
+            accepted_at,
+            notice:
+                Notice::Acknowledged {
+                    target,
+                    acknowledgments,
+                },
+            ..
+        }) = record
+        else {
+            return Ok(None);
+        };
+        let published = Published {
+            seq: at,
+            generation: row.generation,
+            item,
+        };
+        Ok((target.seq == seq).then_some((published, accepted_at, acknowledgments)))
     }
 
     /// Whether the tombstone of `seq` was reduced.
