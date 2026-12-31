@@ -635,12 +635,12 @@ At the upgrade in docs/FOLLOWUPS.md, which removes both versions and with them t
 
 ### `mdns-sd`
 
-- **Version · license:** 0.13.11 · `Apache-2.0 OR MIT`
+- **Version · license:** 0.21.5 · `Apache-2.0 OR MIT`
 - **Why:** mDNS LAN discovery (`rtkd-core` feature `lan`, on by default in `rtkd`).
 - **Alternatives considered:** `libmdns` (responder only); system Avahi/Bonjour over D-Bus or FFI (platform-specific, native).
 - **Attack surface:** privileged position — parses multicast DNS packets from anyone on the LAN; unsafe/native — none in its own source (`#![forbid(unsafe_code)]`); reachable code — DNS message parsing; publishers — 12 crates beneath it; maintenance — active, single main maintainer; ownership — keepsimple1.
 - **Features:** `default-features = false`; synchronous, bounded discovery channels only. `rtkd-core` owns the daemon shutdown acknowledgment; multicast announcements carry an opaque fresh hostname and the fixed `rtk/1` protocol marker.
-- **Version convergence:** the reviewed `mdns-sd` 0.13.11 requires `socket2` 0.5 (resolved to 0.5.10) and `if-addrs` 0.13 (resolved to 0.13.4), which respectively require `windows-sys` 0.52.0 and 0.59.0. Tokio and hyper-util require `socket2` 0.6, and the current network stack uses `windows-sys` 0.61.2. These upstream requirements cannot unify within the adopted versions; `deny.toml` records only the three exact older versions, so additional duplicates still fail the policy. The Windows bindings are target-specific; the socket dependency is used by the optional LAN feature.
+- **Why 0.21.5:** a single short multicast packet from anybody on the network ended the discovery of 0.13.11 ([what was measured](notes/misc-protocols.md#6-mdns-lan-discovery-mdns-sd-0215-not-013)). `if-addrs`, `socket2` and `windows-sys` are the versions the rest of the build uses. `socket-pktinfo` 0.4.1 is new beneath it: it asks the system which interface a packet came in on, with `unsafe` calls of the socket interface.
 
 ## Storage
 

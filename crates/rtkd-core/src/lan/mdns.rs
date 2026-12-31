@@ -129,18 +129,18 @@ impl LanDiscovery {
         let ServiceEvent::ServiceResolved(info) = event else {
             return Ok(None);
         };
-        if info.get_type() != SERVICE_TYPE
+        if info.ty_domain != SERVICE_TYPE
             || info.get_property_val_str("protocol") != Some("rtk/1")
-            || info.get_fullname().len() > 255
-            || info.get_port() == 0
-            || info.get_addresses().len() > 32
+            || info.fullname.len() > 255
+            || info.port == 0
+            || info.addresses.len() > 32
         {
             return Ok(None);
         }
         Ok(Some(LanService {
-            fullname: info.get_fullname().into(),
-            addresses: info.get_addresses().iter().copied().collect(),
-            port: info.get_port(),
+            addresses: info.addresses.iter().map(|ip| ip.to_ip_addr()).collect(),
+            fullname: info.fullname,
+            port: info.port,
         }))
     }
     pub fn shutdown(mut self) -> Result<()> {
