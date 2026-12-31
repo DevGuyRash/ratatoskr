@@ -5,7 +5,7 @@ use crate::{Error, Result};
 use rtk_types::Outcome;
 use std::{
     io::Read,
-    os::{fd::OwnedFd, unix::fs::MetadataExt, unix::fs::OpenOptionsExt},
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Component, Path, PathBuf},
     process::Stdio,
     time::Duration,
@@ -138,6 +138,7 @@ pub async fn sign(
 }
 
 /// A pipe that holds `pin` and its line end, for [`sign`] to read.
+#[cfg(feature = "adapter-pkcs11")]
 pub(crate) fn pin(pin: &[u8]) -> Result<Stdio> {
     use std::io::Write;
     // A pipe takes this much without a reader.
@@ -150,5 +151,5 @@ pub(crate) fn pin(pin: &[u8]) -> Result<Stdio> {
     let (reader, mut writer) = std::io::pipe().map_err(failed)?;
     writer.write_all(pin).map_err(failed)?;
     writer.write_all(b"\n").map_err(failed)?;
-    Ok(OwnedFd::from(reader).into())
+    Ok(std::os::fd::OwnedFd::from(reader).into())
 }

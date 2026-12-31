@@ -8,9 +8,7 @@ use rtk_custodian::{
 };
 use rtk_proto::{Signed, UseRequest};
 use rtk_secrets::policy::{Parameter, PolicyCredential, UseClause, UsePolicy};
-use rtk_types::{
-    DurationMs, EnforcementClass, MraClass, PrincipalId, RequestId, SpaceId, Timestamp, UseClass,
-};
+use rtk_types::{DurationMs, EnforcementClass, PrincipalId, RequestId, SpaceId, Timestamp};
 use std::collections::BTreeSet;
 
 pub const CELL_LIFETIME: DurationMs = DurationMs::from_mins(15);

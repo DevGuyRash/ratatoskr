@@ -1821,7 +1821,11 @@ pub(super) fn use_clauses(
         // So does every other answer to a high-value secret than a key's or a twin's (§25 D3).
         let itself = bound.twin.is_none()
             && rtk_custodian::adapter::built(&bound.adapter).is_some_and(|manifest| {
-                !matches!(manifest.kind, AdapterKind::Crypto | AdapterKind::Decrypt)
+                !matches!(
+                    manifest.kind,
+                    rtk_custodian::adapter::AdapterKind::Crypto
+                        | rtk_custodian::adapter::AdapterKind::Decrypt
+                )
             });
         let charged = bound.charged || input.require_charged || input.high_value && itself;
         let clause = bound_clause(bound, charged, generation)?;

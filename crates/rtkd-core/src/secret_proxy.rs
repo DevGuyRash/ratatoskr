@@ -49,7 +49,7 @@ pub(crate) struct ProxyUse {
     pub approval_digest: Option<[u8; 32]>,
     /// What a person has to confirm of this very request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub change: Option<rtk_custodian::protocol::AuthorityChange>,
+    pub change: Option<Box<rtk_custodian::protocol::AuthorityChange>>,
     pub parameters: Option<rtk_custodian::adapter::ParamMap>,
     pub credential_required: bool,
 }
@@ -338,7 +338,7 @@ impl ProxyServer {
                         origin: pending.origin.clone(),
                         content_digest: pending.content_digest,
                         approval_digest: pending.approval_digest,
-                        change: pending.change.clone(),
+                        change: pending.change.clone().map(Box::new),
                         parameters: pending.parameters.clone(),
                         credential_required: pending.credential_required,
                     }),

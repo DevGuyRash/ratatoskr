@@ -21,6 +21,8 @@ const WAITING: &str = "unverified-secret-spend";
 const SPENT: &str = "verified-secret-spend";
 const CONFLICT: &str = "secret-spend-conflict";
 const CONFIRMED: &str = "issuer-confirmed-secret";
+/// A custodian's word that the issuer revoked a value, and the key KT lists for that custodian.
+type Confirmed = (Signed<UseLedgerEntry>, VerifyingKey);
 
 #[derive(Serialize, Deserialize)]
 struct Holder {
@@ -339,15 +341,11 @@ fn wait(ctx: &mut Ctx<'_>, sender: PrincipalId, message: MessageRef) -> Result<(
 impl crate::Endpoint {
     /// What the custodian of `gift`'s creator signed of the issuer's word that the value of an
     /// earlier generation is revoked, with the key KT has for that custodian.
-    pub async fn issuer_confirmed(
-        &self,
-        gift: SecretGift,
-    ) -> Result<Vec<(Signed<UseLedgerEntry>, VerifyingKey)>> {
+    pub async fn issuer_confirmed(&self, gift: SecretGift) -> Result<Vec<Confirmed>> {
         self.run(move |ctx| {
             let of = [gift.space.as_bytes().as_slice(), gift.handle.as_bytes()].concat();
-            let held: Vec<(Vec<u8>, (Signed<UseLedgerEntry>, VerifyingKey))> =
-                ctx.tx.scan(CONFIRMED, &of)?;
-            let by_creator = |(entry, _): &(Signed<UseLedgerEntry>, VerifyingKey)| {
+            let held: Vec<(Vec<u8>, Confirmed)> = ctx.tx.scan(CONFIRMED, &of)?;
+            let by_creator = |(entry, _): &Confirmed| {
                 entry.statement.scope.is_some_and(|scope| {
                     scope.principal == gift.creator && scope.generation <= gift.generation
                 })

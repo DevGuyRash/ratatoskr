@@ -25,7 +25,7 @@ use rtk_custodian::{
 };
 use rtk_proto::{Signed, UseEffect};
 use rtk_secrets::policy::{Destination, Parameter, ParameterRule, UseClause};
-use rtk_types::{DurationMs, HasOutcome, MraClass, Outcome, SecretHandleId, UseClass};
+use rtk_types::{DurationMs, HasOutcome, Outcome, SecretHandleId};
 use rtk_webhooks::workers::{WorkerLimits, Workers};
 use std::{collections::BTreeMap, future::Future, sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;

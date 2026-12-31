@@ -9,7 +9,7 @@ use crate::{Error, Result};
 use rtk_crypto::{KeyStore, SigningKey};
 use rtk_proto::{CeremonyChannel, CeremonyConfirmation, CeremonyDecision, Signed};
 use rtk_secrets::policy::{ControllerGrant, ControllerGrantKind, Destination, Reveal};
-use rtk_types::{HasOutcome, MraClass, Outcome, UseClass};
+use rtk_types::{HasOutcome, Outcome};
 use std::{
     io::{Read, Write},
     path::Path,

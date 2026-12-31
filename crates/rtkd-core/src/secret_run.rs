@@ -512,7 +512,7 @@ pub(crate) mod implementation {
         arguments: Vec<u8>,
         /// The request changes who may do what: a person has to confirm it, and only then is
         /// `confirmed` set.
-        change: Option<rtk_custodian::protocol::AuthorityChange>,
+        change: Option<Box<rtk_custodian::protocol::AuthorityChange>>,
         confirmed: Mutex<Option<[u8; 32]>>,
         target: String,
         client: &'a rtk_sdk::BrokerClient,
@@ -851,13 +851,14 @@ pub(crate) mod implementation {
     ) -> Result<()> {
         let decided = AtomicBool::new(false);
         let result = async {
+            let endpoint = binding.context.endpoint()?;
             let read = async {
                 client.refresh_use_authority().await.map_err(|error| {
                     crate::endpoint::assembly(error, "secret use authority refresh")
                 })
             };
             crate::secret_reception::read_for_use(
-                &binding.context.endpoint()?,
+                &endpoint,
                 binding.record.policy.budget.mode,
                 rtk_types::EffectClass::E1,
                 read,
@@ -1110,7 +1111,7 @@ pub(crate) mod implementation {
             requester: binding.principal,
             on_behalf_of: binding.behalf.as_ref().map(|live| live.delegate.principal),
             origin: system.target.clone(),
-            change: change.clone(),
+            change: change.as_ref().clone(),
             request: id,
             expires: deadline,
         };

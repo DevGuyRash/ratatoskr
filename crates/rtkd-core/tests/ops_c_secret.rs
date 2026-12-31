@@ -2853,6 +2853,7 @@ async fn a_mail_credential_names_its_smtp_and_imap_servers() {
                     metadata: serde_json::from_value(metadata).unwrap(),
                     generate: None,
                     exchange: None,
+                    mint: None,
                     rotates: None,
                 },
                 DEADLINE,

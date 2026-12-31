@@ -763,10 +763,12 @@ pub(crate) fn feed_error(error: rtk_sdk::SdkError) -> Error {
 }
 
 /// How long a use waits for a server that this device has no connection to.
+#[cfg(any(feature = "notify", feature = "egress-proxy"))]
 const AWAY: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Whether this device has no connection to its server now. One that stopped at something it could
 /// not apply is not away: what it holds back may be the end of a secret.
+#[cfg(any(feature = "notify", feature = "egress-proxy"))]
 async fn away(runtime: &EndpointRuntime) -> bool {
     use rtk_sdk::ClientStatus::{Connecting, Disconnected};
     matches!(
@@ -779,6 +781,7 @@ async fn away(runtime: &EndpointRuntime) -> bool {
 /// from a shared count goes on while the server is away, `None`, with what was read last: the
 /// custodian refuses it once that is older than the secret allows. A shared count is spent only
 /// there (§7.11 "Budgets").
+#[cfg(any(feature = "notify", feature = "egress-proxy"))]
 pub(crate) async fn read_for_use<T>(
     runtime: &EndpointRuntime,
     budget: rtk_secrets::budget::BudgetMode,
@@ -816,6 +819,7 @@ pub(crate) async fn read_for_use<T>(
 /// Tell the secret's space of a use. What acted outside or took from a shared count is told before
 /// the caller goes on. Any other use needs no server, so while that is away its record waits in the
 /// durable outbox.
+#[cfg(any(feature = "notify", feature = "egress-proxy"))]
 pub(crate) async fn tell_use(
     runtime: &EndpointRuntime,
     space: rtk_types::SpaceId,
