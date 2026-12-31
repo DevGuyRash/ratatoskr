@@ -1176,8 +1176,18 @@ impl Binding {
 
 impl BlobStore {
     async fn complete(&self, space: SpaceId, blob: &BlobName) -> BrokerResult<bool> {
+        self.check_chunks(space, blob, true).await
+    }
+
+    async fn check_chunks(
+        &self,
+        space: SpaceId,
+        blob: &BlobName,
+        seal_required: bool,
+    ) -> BrokerResult<bool> {
         let Some(count) = self.sealed(space, blob).await? else {
-            return Ok(false);
+            // An unfinished upload has no final count or digest to check yet.
+            return Ok(!seal_required);
         };
         let mut hash = rtk_crypto::Sha256Stream::new();
         for index in 0..count {
@@ -1267,11 +1277,17 @@ impl BlobStore {
                     } else {
                         Binding::default()
                     };
-                binding.settle(&mut tx, &changes, now).await?;
+                // Even a draft in the backup could have been accepted before the
+                // loss. Check its sealed bytes even if replay ends the last use.
                 let missing = match blob {
                     None => true,
-                    Some(blob) => !binding.uses.is_empty() && !self.complete(space, &blob).await?,
+                    Some(blob) => {
+                        !self
+                            .check_chunks(space, &blob, !binding.uses.is_empty())
+                            .await?
+                    }
                 };
+                binding.settle(&mut tx, &changes, now).await?;
                 if missing {
                     report.missing += 1;
                     binding.withhold(now);
@@ -1290,6 +1306,15 @@ impl BlobStore {
                 .await?;
             }
             tx.commit().await?;
+        }
+        if report.missing > 0 {
+            rtk_env::note!(
+                Warn,
+                rtk_env::log::Step::Storage,
+                "restore withheld files with absent or damaged bytes, including sealed drafts",
+                missing = report.missing,
+                withheld = report.withheld
+            );
         }
         Ok(report)
     }
