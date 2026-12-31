@@ -154,6 +154,35 @@ impl Followed {
 }
 
 impl Custodian {
+    /// The first of `moves` can leave from a key that this custodian had not heard of, because the
+    /// server changed it and was lost before anybody could show the change here. The proposal
+    /// carries the change then. With independent witnesses it isn't enough, because only their
+    /// word tells two changes of one key apart (see [`Custodian::follow_keys`]).
+    async fn follow_proposed(&self, space: SpaceId, moves: &[Moved]) -> Result<()> {
+        let Some(line) = moves
+            .first()
+            .and_then(|step| step.proposal.previous_changes())
+        else {
+            return Ok(());
+        };
+        let known = match self.followed(&space) {
+            Some(at) => at.key,
+            None => self.feed_key()?.ok_or(Outcome::PolicyInputStale)?,
+        };
+        let steps = line.since(&known).map_err(|_| Outcome::SignatureInvalid)?;
+        if !steps.is_empty()
+            && self
+                .pins()
+                .is_some_and(|pins| !pins.witnesses.is_member_operated())
+        {
+            return Err(Error::new(
+                Outcome::PolicyInputStale,
+                "the space's server changed its key, and no witness has confirmed that here",
+            ));
+        }
+        self.adopt_keys(steps).await
+    }
+
     /// The successor of `space`'s first server, once this custodian followed the space to it.
     pub(crate) fn followed(&self, space: &SpaceId) -> Option<Followed> {
         self.inner
@@ -188,6 +217,7 @@ impl Custodian {
                 source = opened;
             }
         }
+        self.follow_proposed(source, &moves[start..]).await?;
         let home = self.feed_key()?.ok_or(Outcome::PolicyInputStale)?;
         let held = self.followed(&source);
         let from = held.clone().unwrap_or(Followed {
@@ -198,6 +228,15 @@ impl Custodian {
         // Check all ballots before changing even the first handle. A fresh
         // space starts a new log, while an intact move keeps the old intervals.
         let custodian = self.clone();
+        let mut appointed = Vec::new();
+        for line in moves[start..]
+            .iter()
+            .filter_map(|step| step.proposal.successor_changes())
+        {
+            let first = line.first().ok_or(Outcome::Malformed)?;
+            let steps = line.since(&first).map_err(|_| Outcome::SignatureInvalid)?;
+            appointed.push(steps.to_vec());
+        }
         let (retired, now) = self
             .compute(move || {
                 let mut current = source;
@@ -236,6 +275,11 @@ impl Custodian {
             .await??;
         if retired.is_empty() && now.former.is_empty() {
             return Ok(GateAnswer::Done);
+        }
+        // The votes counted, so the successors' own key changes count from now on. One that
+        // contradicts a change taken earlier is refused here, before any secret moves.
+        for steps in appointed {
+            self.adopt_keys(&steps).await?;
         }
         self.transact(|txn, durable| {
             let followed = &durable.state.meta.followed;

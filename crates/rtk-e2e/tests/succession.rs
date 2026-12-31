@@ -16,7 +16,7 @@ use rtk_broker::succession::{Appointment, Proposal, propose};
 use rtk_broker::{Broker, BrokerBuilder, BrokerKeys, Leases, wire};
 use rtk_crypto::{KeyStore, SigningKey};
 use rtk_env::failpoints::{self, Action};
-use rtk_proto::{CeremonyChannel, CeremonyDecision, Scope};
+use rtk_proto::{BrokerId, CeremonyChannel, CeremonyDecision, Scope};
 use rtk_sdk::{BrokerClient, SdkError, SpaceKind};
 use rtk_store::{
     JournalApplier, JournalKind, JournalStore, PrimaryStore, SequencerLease, SqliteJournalStore,
@@ -244,8 +244,13 @@ impl<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 'static> Wor
         seed: [u8; 32],
         appointment: Option<Appointment>,
     ) -> rtk_broker::BrokerResult<Broker<P, J>> {
-        let keys = BrokerKeys::from_seed(&seed, "rtk.broker.kt")?;
         self.leave_seed(&seed);
+        let keys = if seed == self.env.seed {
+            // This server may have replaced its keys since.
+            BrokerKeys::load_or_create(&self.env.path("first"), "rtk.broker.kt")?
+        } else {
+            BrokerKeys::from_seed(&seed, "rtk.broker.kt")?
+        };
         let leases = Leases::single(keys.broker_id());
         let mut builder = BrokerBuilder::new(
             self.primary.clone(),
@@ -311,6 +316,7 @@ impl<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 'static> Wor
             &self.pki.pool,
             space,
             BrokerKeys::from_seed(&seed, "rtk.broker.kt")?.verifying_key(),
+            &self.env.path("first"),
         )
         .await
     }
@@ -751,6 +757,75 @@ fn a_copy_stays_when_the_former_key_is_lost() {
 #[test]
 fn every_group_of_a_lost_server_goes_on_at_one_replacement() {
     run_journey(groups_move_one_by_one);
+}
+
+/// The plan names the server by the key it had when the plan was published. The server is lost
+/// before the members connect again.
+#[test]
+fn a_plan_that_names_an_old_key_still_moves_the_group() {
+    run_journey(moves_under_a_changed_key);
+}
+
+async fn moves_under_a_changed_key() {
+    use rtk_broker::cut::Cut;
+    let world = World::new().await;
+    let first = world.start(world.env.seed, None).await.unwrap();
+    let mut a = Seat::new(&world.env, &world.pki, &first, 9321).await;
+    let owner = a.member.endpoint.clone();
+    let template = world.pki.template(rtk_policy::SpaceTemplate::Team);
+    let space = owner
+        .create_space(template, SpaceKind::Group)
+        .await
+        .unwrap();
+    owner.publish_space(&a.client, space).await.unwrap();
+    name_successor(&a, space).await;
+    a.say(space, "before").await;
+    a.client.register_endpoint_state().await.unwrap();
+    a.client.stop().await.unwrap();
+    first.shutdown().await;
+
+    let dir = world.env.path("first");
+    let stolen = tempfile::tempdir().unwrap();
+    std::fs::copy(dir.join("broker.seed"), stolen.path().join("broker.seed")).unwrap();
+    let change = |dir: &std::path::Path| {
+        let keys = BrokerKeys::load_or_create(dir, "rtk.broker.kt").unwrap();
+        let cut = Cut::new(keys.verifying_key(), Vec::new());
+        keys.rotate(dir, None, None, &cut, world.pki.clock.now())
+            .unwrap()
+    };
+    let old = change(&dir).verify().unwrap().previous;
+    // The plan in its stores names its old key, and the server serves under the new one.
+    let changed = world.start(world.env.seed, None).await.unwrap();
+    assert_ne!(changed.verifying_key(), old);
+    changed.shutdown().await;
+
+    let honest = world.propose(space, SECOND).await.unwrap();
+    assert_ne!(honest.previous, BrokerId::from_key(&old));
+    // Independent witnesses alone tell two changes of one key apart, and nobody can show their
+    // word any more. So the member's operator hands over the signed change.
+    let unheard = owner.approve_succession(honest.clone(), None).await;
+    assert_eq!(unheard.unwrap_err().outcome(), Outcome::PolicyInputStale);
+    let line = BrokerKeys::load_or_create(&dir, "rtk.broker.kt")
+        .unwrap()
+        .line();
+    owner.take_server_changes(old, line).await.unwrap();
+    let asked = owner.approve_succession(honest.clone(), None).await;
+    assert_eq!(asked.unwrap_err().outcome(), Outcome::CeremonyRequired);
+    // Whoever kept the old key signs another change away from it, and a plan that follows it.
+    let forged = change(stolen.path());
+    let thief = forged.verify().unwrap().broker;
+    let mut plan = honest;
+    plan.previous = BrokerId::from_key(&thief);
+    plan.changes = vec![rtk_broker::KeyLine::new(vec![forged])];
+    let refused = owner.approve_succession(plan, None).await.unwrap_err();
+    assert_eq!(refused.outcome(), Outcome::Fenced);
+
+    let second = moves(&world, &a, space, SECOND).await;
+    a.connect(&world, space, second.local_addr()).await;
+    let seq = a.say(space, "after").await;
+    a.sees(space, seq, &["before", "after"]).await;
+    a.client.stop().await.unwrap();
+    second.shutdown().await;
 }
 
 async fn groups_move_one_by_one() {
@@ -4177,7 +4252,7 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
         let key = signer(&seed);
         let mut other = earlier.statement.clone();
         other.2 = key.verifying_key();
-        other.0.new_broker = rtk_proto::BrokerId::from_key(&other.2);
+        other.0.new_broker = BrokerId::from_key(&other.2);
         let proof = rtk_proto::Signed::sign(other, &key).unwrap();
         assert!(peer.compare_installation(proof).await.is_err());
         assert_eq!(peer.space_info(space).await.unwrap().state, expected);
@@ -4209,10 +4284,7 @@ fn an_electorate_change_preserves_the_approved_threshold() {
     let [a, b, c, d] = [1, 2, 3, 4].map(|n| PrincipalId::from_bytes([n; 16]));
     let mut plan = Plan {
         origin: signer(&SECOND).verifying_key(),
-        brokers: [rtk_proto::BrokerId::from_key(
-            &signer(&THIRD).verifying_key(),
-        )]
-        .into(),
+        brokers: [BrokerId::from_key(&signer(&THIRD).verifying_key())].into(),
         group: Some(AdministratorVote {
             principals: [a, b].into(),
             required: 2,

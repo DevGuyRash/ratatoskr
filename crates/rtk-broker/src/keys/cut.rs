@@ -109,6 +109,48 @@ impl Statement for CutQuery {
     }
 }
 
+/// The replaced keys of a server and what they had vouched for in one space, for whoever compares
+/// signed histories of it (§18.4).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Replaced {
+    /// Oldest first.
+    pub changes: Vec<KeyChange>,
+    /// By the retired key and the position.
+    pub vouched: std::collections::BTreeMap<([u8; 32], Seq), CutItem>,
+}
+
+impl Replaced {
+    /// `annotation`, signed with `key` or with a key that `key` replaced and that had vouched for
+    /// exactly this position.
+    pub fn verify<'a>(
+        &self,
+        key: &VerifyingKey,
+        annotation: &'a SignedAnnotation,
+    ) -> BrokerResult<&'a DeliveryAnnotation> {
+        let refusal = match annotation.verify(key) {
+            Ok(at) => return Ok(at),
+            Err(error) => error,
+        };
+        let mut newer = *key;
+        for change in self.changes.iter().rev() {
+            if change.broker != newer {
+                continue;
+            }
+            newer = change.previous;
+            if let Ok(at) = annotation.verify(&change.previous) {
+                let known = self.vouched.get(&(change.previous.to_bytes(), at.seq));
+                if known != Some(&CutItem::of(at)) {
+                    return Err(
+                        crate::succession::HistoryGap::Unverified { position: at.seq.0 }.into(),
+                    );
+                }
+                return Ok(at);
+            }
+        }
+        Err(refusal.into())
+    }
+}
+
 /// Everything one key had vouched for, in the order of its tree.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Cut {
@@ -153,7 +195,7 @@ impl Cut {
     }
 
     /// The cut that `change` signs, as this server kept it.
-    fn read(dir: &Path, change: &KeyChange) -> BrokerResult<Self> {
+    pub(super) fn read(dir: &Path, change: &KeyChange) -> BrokerResult<Self> {
         let missing = |_| BrokerError::refused(Outcome::DependencyMissing);
         let bytes = std::fs::read(dir.join(Self::file(&change.previous))).map_err(missing)?;
         // The size is this server's own, and the root decides whether it is the right one.

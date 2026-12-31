@@ -29,6 +29,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::blob::succession::Files;
 use crate::journal::{AuthorityData, Journals, SpaceState, policy_key, space_state_key};
+use crate::keys::KeyLine;
 use crate::wire::{LogRecord, Roster, decode, encode, state_key};
 use crate::{BrokerError, BrokerResult, ServingMode, SpacePolicy};
 
@@ -63,6 +64,10 @@ pub enum HistoryGap {
         "A partner organization's server orders this conversation. Its replacement can be reached only by that organization's own devices. You can still read what this device holds. To go on together, start a new conversation with rtk space create on a working server and invite the others."
     )]
     PartnerServer,
+    #[error(
+        "The lost server had replaced its signing key, and this device had not heard of it. Independent witnesses confirm such a change, and only the server could show their word. Ask its operator for the signed change and take it with rtkd server follow-keys. Then try again."
+    )]
+    ServerKey,
     #[error(
         "Start the original server once to finish the partner return and record its evidence gaps. Stop it before attempting succession again."
     )]
@@ -132,6 +137,7 @@ impl rtk_types::HasOutcome for HistoryGap {
             Self::Capacity { .. } => Outcome::Overloaded,
             Self::EarlierServer => Outcome::Fenced,
             Self::PartnerReturn => Outcome::JournalUnavailable,
+            Self::ServerKey => Outcome::PolicyInputStale,
             Self::Guest | Self::RevokedMember | Self::Auditor => Outcome::PolicyDenied,
             Self::Prepared | Self::PartnerServer => Outcome::CapabilityAbsent,
             Self::LeftOut => Outcome::NotAdmitted,
@@ -220,18 +226,35 @@ pub struct Continuity {
     /// What the operator's inspection said about the files ([`Offer::files`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub files: Option<crate::blob::FileRecovery>,
+    /// The key changes that the proposal shows ([`Proposal::changes`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changes: Vec<KeyLine>,
 }
 impl Continuity {
     /// The first report starts at the pin. Every later one carries the
     /// predecessor's installation receipt, including its exact prior ballot.
     pub fn predecessor(&self) -> BrokerResult<BrokerId> {
         let previous = BrokerId::from_key(&self.previous);
+        let named = Named::of(&self.changes, self.previous)?;
+        let new_broker = self.statement.new_broker;
+        let successor = self
+            .changes
+            .iter()
+            .filter_map(KeyLine::last)
+            .find(|key| BrokerId::from_key(key) == new_broker);
+        let eligible = match successor {
+            Some(key) => Named::of(&self.changes, key)?.is_one_of(&self.plan.brokers),
+            None => self.plan.brokers.contains(&new_broker),
+        };
+        if !eligible {
+            return Err(denied());
+        }
         match &self.prior {
-            None if self.previous == self.plan.origin => {}
-            Some(proof) if self.plan.brokers.contains(&previous) => {
+            None if named.is(&BrokerId::from_key(&self.plan.origin)) => {}
+            Some(proof) if named.is_one_of(&self.plan.brokers) => {
                 let prior = Installed::verify(proof)?;
                 if prior.space != self.statement.space
-                    || prior.new_broker != previous
+                    || !named.is(&prior.new_broker)
                     || prior.generation >= self.statement.generation
                     || prior.anchor.seq > self.statement.anchor.seq
                 {
@@ -374,6 +397,20 @@ impl Plan {
         Ok(())
     }
 
+    /// The brokers this plan names, with the present name of `successor` if `lines` show that a
+    /// key named here led to it.
+    pub fn eligible(
+        &self,
+        lines: &[KeyLine],
+        successor: VerifyingKey,
+    ) -> BrokerResult<BTreeSet<BrokerId>> {
+        let mut brokers = self.brokers.clone();
+        if Named::of(lines, successor)?.is_one_of(&brokers) {
+            brokers.insert(BrokerId::from_key(&successor));
+        }
+        Ok(brokers)
+    }
+
     pub fn rule(&self) -> String {
         if let Some(pair) = &self.pair {
             return if pair.represented.is_some() {
@@ -430,6 +467,36 @@ const RECENT: usize = 2 * PAGE;
 /// Keep the signed proof inside the bounded command and session frames.
 pub const MAX_VOTES: usize = 128;
 
+/// A server by every key it had, as signed changes prove them. A plan names a server by the key of
+/// its day, and it stays the same server after a change. A key that somebody else signed a change
+/// for is held against what the reader already followed (`server_keys` in the SDK and the
+/// custodian, [`crate::keys::Former`] here).
+struct Named<'a> {
+    present: BrokerId,
+    line: Option<&'a KeyLine>,
+}
+
+impl<'a> Named<'a> {
+    fn of(lines: &'a [KeyLine], present: VerifyingKey) -> BrokerResult<Self> {
+        let line = lines.iter().find(|line| line.last() == Some(present));
+        if let Some((line, first)) = line.and_then(|line| Some((line, line.first()?))) {
+            line.since(&first)?;
+        }
+        Ok(Self {
+            present: BrokerId::from_key(&present),
+            line,
+        })
+    }
+
+    fn is(&self, id: &BrokerId) -> bool {
+        self.present == *id || self.line.is_some_and(|line| line.names(id))
+    }
+
+    fn is_one_of(&self, ids: &BTreeSet<BrokerId>) -> bool {
+        ids.iter().any(|id| self.is(id))
+    }
+}
+
 /// A candidate checkpoint. Both principals independently reconstruct the statement.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Proposal {
@@ -444,6 +511,10 @@ pub struct Proposal {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub pages: BTreeMap<Seq, [u8; 32]>,
     pub history: Vec<[u8; 32]>,
+    /// The signed key changes of the former server and of its successor, where one of them had
+    /// replaced a key. The plan may name either by an older one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changes: Vec<KeyLine>,
 }
 
 pub type Devices = BTreeMap<DeviceId, (PrincipalId, VerifyingKey)>;
@@ -623,6 +694,31 @@ impl Proposal {
             .saturating_add(self.history.len() as u64))
     }
 
+    /// The former server's key changes that this proposal shows.
+    pub fn previous_changes(&self) -> Option<&KeyLine> {
+        self.changes.iter().find(|line| {
+            line.last()
+                .is_some_and(|key| BrokerId::from_key(&key) == self.previous)
+        })
+    }
+
+    /// The successor's key changes that this proposal shows.
+    pub fn successor_changes(&self) -> Option<&KeyLine> {
+        self.changes
+            .iter()
+            .find(|line| line.last() == Some(self.successor))
+    }
+
+    fn previous_named(&self) -> BrokerResult<Named<'_>> {
+        match self.previous_changes().and_then(KeyLine::last) {
+            Some(key) => Named::of(&self.changes, key),
+            None => Ok(Named {
+                present: self.previous,
+                line: None,
+            }),
+        }
+    }
+
     /// Supply the actual policy and devices held locally. The broker uses its fenced
     /// records and an endpoint uses the policy notice and its own MLS group.
     pub fn statement(
@@ -635,8 +731,13 @@ impl Proposal {
         let successor = BrokerId::from_key(&self.successor);
         let scope = Scope::Space(self.space);
         let generation = self.authority.generation;
-        if !plan.brokers.contains(&successor)
-            || successor == self.previous
+        let previous = self.previous_named()?;
+        let named = Named::of(&self.changes, self.successor)?;
+        if self.changes.len()
+            != usize::from(previous.line.is_some()) + usize::from(named.line.is_some())
+            || !named.is_one_of(&plan.brokers)
+            || named.is(&BrokerId::from_key(&plan.origin))
+            || previous.is(&successor)
             || self.authority.scope != scope
             || self.evidence.scope != scope
             || generation == Generation(0)
@@ -648,12 +749,12 @@ impl Proposal {
             return Err(denied());
         }
         check_capacity("checkpoint pages", self.pages.len(), 12_288)?;
-        let mut previous = 0;
+        let mut last = 0;
         for end in self.pages.keys() {
-            if end.0 == 0 || end.0 - previous > PAGE as u64 {
+            if end.0 == 0 || end.0 - last > PAGE as u64 {
                 return Err(denied());
             }
-            previous = end.0;
+            last = end.0;
         }
         let (electorate, required) = plan.quorum(&policy.lock)?.required()?;
         if self.selection.voters.len() != required || !self.selection.voters.is_subset(&electorate)
@@ -677,8 +778,8 @@ impl Proposal {
             let required = BTreeSet::from([pair.bridge, pair.counterpart]);
             if !required.is_subset(&actual)
                 || !actual.is_subset(&required.union(&electorate).copied().collect())
-                || (self.previous != BrokerId::from_key(&plan.origin)
-                    && !plan.brokers.contains(&self.previous))
+                || !(previous.is(&BrokerId::from_key(&plan.origin))
+                    || previous.is_one_of(&plan.brokers))
             {
                 return Err(denied());
             }
@@ -762,12 +863,9 @@ impl Proposal {
             &SuccessionPolicy {
                 space: self.space,
                 generation: self.authority.generation,
-                eligible_brokers: policy
-                    .succession
-                    .as_ref()
-                    .ok_or_else(denied)?
-                    .brokers
-                    .clone(),
+                // The statement built above has already matched the plan, under the
+                // name that the successor has now.
+                eligible_brokers: BTreeSet::from([statement.new_broker]),
                 quorum,
                 devices: voters
                     .iter()
@@ -833,7 +931,10 @@ struct Source {
     devices: Devices,
     state: SpaceState,
     roster: Roster,
+    /// The former server by its present name.
     previous: BrokerId,
+    /// The name in its last lease. It may have changed its key and never started again.
+    holder: BrokerId,
     // Raw root commits to every page of the file inventory.
     blobs: Vec<u8>,
 }
@@ -845,13 +946,38 @@ fn agrees(applied: JournalHead, head: JournalHead) -> bool {
         && applied.generation <= head.generation
 }
 
-async fn source<T: ApplyTxn>(tx: &mut T, at: Option<Timestamp>) -> BrokerResult<Source> {
+/// Lock the space under the lease that the former server held last, at `generation`. The holder is
+/// one of the names that this server had.
+async fn held_by<P: rtk_store::PrimaryStore>(
+    primary: &P,
+    space: SpaceId,
+    generation: Generation,
+    names: &[BrokerId],
+) -> Result<(P::Txn, BrokerId), rtk_store::StoreError> {
+    for &name in names {
+        match primary
+            .sequenced(space, SequencerLease::new(generation, name))
+            .await
+        {
+            Err(rtk_store::StoreError::Fenced) => {}
+            other => return Ok((other?, name)),
+        }
+    }
+    Err(rtk_store::StoreError::Fenced)
+}
+
+async fn source<T: ApplyTxn>(
+    tx: &mut T,
+    at: Option<Timestamp>,
+    former: &crate::keys::Former,
+) -> BrokerResult<Source> {
     let mut policy: SpacePolicy = decode(&tx.get(policy_key()).await?.ok_or_else(denied)?)?;
     let plan = policy.succession.as_ref().ok_or_else(denied)?;
     let previous = match tx.get(current_key()).await? {
         Some(bytes) => decode::<Appointment>(&bytes)?.statement.new_broker,
         None => BrokerId::from_key(&plan.origin),
     };
+    let previous = former.newest_id(previous);
     let state: SpaceState = decode(
         &tx.get_sequenced(StateTable::Registers, space_state_key())
             .await?
@@ -926,12 +1052,14 @@ async fn source<T: ApplyTxn>(tx: &mut T, at: Option<Timestamp>) -> BrokerResult<
         state,
         roster,
         previous,
+        holder: previous,
     })
 }
 
 /// Read the candidate from the surviving stores while the predecessor is down.
 /// No appointment is reserved. An interrupted ordinary acquisition by the
 /// recorded predecessor may finish. Installation repeats the inspection.
+/// `state` is the former server's directory, which shows the key changes it made.
 pub async fn propose<P: JournalApplier, J: JournalStore>(
     primary: &P,
     authority: &J,
@@ -939,7 +1067,9 @@ pub async fn propose<P: JournalApplier, J: JournalStore>(
     compute: &ComputePool,
     space: SpaceId,
     successor: VerifyingKey,
+    state: &std::path::Path,
 ) -> BrokerResult<Proposal> {
+    let former = crate::keys::Former::read(&[state.to_owned()])?;
     crate::partner_return::Start::read(primary, evidence)
         .await?
         .require_finished(None)?;
@@ -952,6 +1082,7 @@ pub async fn propose<P: JournalApplier, J: JournalStore>(
         successor,
         Phase::Inspect,
         None,
+        (&former, KeyLine::default()),
     )
     .await?
     .0)
@@ -974,6 +1105,7 @@ async fn checkpoint<P: JournalApplier, J: JournalStore>(
     successor: VerifyingKey,
     phase: Phase<'_>,
     at: Option<Timestamp>,
+    (former_keys, own_changes): (&crate::keys::Former, KeyLine),
 ) -> BrokerResult<(Proposal, Source)> {
     let pending = match phase {
         Phase::Resume(appointment) | Phase::Reopen(appointment) => Some(appointment),
@@ -1028,7 +1160,7 @@ async fn checkpoint<P: JournalApplier, J: JournalStore>(
     } else {
         at
     };
-    let source = source(&mut tx, at).await?;
+    let mut source = source(&mut tx, at, former_keys).await?;
     // A complete pair of journals need not include every ordered message.
     // Installation reads this state again under the transfer lock.
     if source.state.gap.is_some() {
@@ -1092,9 +1224,9 @@ async fn checkpoint<P: JournalApplier, J: JournalStore>(
         else {
             let burns = match &mut erased {
                 Some(burns) => burns,
-                None => {
-                    erased.insert(burns::load(primary, authority, compute, auth, &source).await?)
-                }
+                None => erased.insert(
+                    burns::load(primary, authority, compute, auth, &source, former_keys).await?,
+                ),
             };
             append(
                 n,
@@ -1162,22 +1294,16 @@ async fn checkpoint<P: JournalApplier, J: JournalStore>(
         if proof.generation != g && proof.generation.next() != Some(g) {
             return Err(fenced());
         }
-        let (generation, mut locked) = match primary
-            .sequenced(space, SequencerLease::new(g, previous))
-            .await
-        {
-            Ok(tx) => (g, tx),
+        let names = former_keys.names(previous);
+        let (generation, (mut locked, holder)) = match held_by(primary, space, g, &names).await {
+            Ok(held) => (g, held),
             Err(rtk_store::StoreError::Fenced) if proof.generation == g => {
                 let next = g.next().ok_or_else(fenced)?;
-                (
-                    next,
-                    primary
-                        .sequenced(space, SequencerLease::new(next, previous))
-                        .await?,
-                )
+                (next, held_by(primary, space, next, &names).await?)
             }
             Err(e) => return Err(e.into()),
         };
+        source.holder = holder;
         locked.require_e1().await?;
         drop(locked);
         if proof.generation != generation {
@@ -1186,15 +1312,15 @@ async fn checkpoint<P: JournalApplier, J: JournalStore>(
             }
             // Same-generation calls check the recorded holder on both journals
             // before completing either missing step. A retry is idempotent.
-            authority.advance_generation(scope, g, previous).await?;
+            authority.advance_generation(scope, g, holder).await?;
             evidence
-                .advance_generation(scope, proof.generation, previous)
+                .advance_generation(scope, proof.generation, holder)
                 .await?;
             authority
-                .advance_generation(scope, generation, previous)
+                .advance_generation(scope, generation, holder)
                 .await?;
             evidence
-                .advance_generation(scope, generation, previous)
+                .advance_generation(scope, generation, holder)
                 .await?;
             auth.generation = generation;
             proof.generation = generation;
@@ -1225,6 +1351,10 @@ async fn checkpoint<P: JournalApplier, J: JournalStore>(
         evidence: proof,
         pages,
         history,
+        changes: [former_keys.line_of(previous), own_changes]
+            .into_iter()
+            .filter(|line| !line.is_empty())
+            .collect(),
     };
     proposal.statement(&source.policy, &source.devices)?;
     Ok((proposal, source))
@@ -1297,6 +1427,7 @@ pub(crate) async fn inspect<
     }
     check_companions(journals, space, None).await?;
     check_projection(&journals.primary, space, keys).await?;
+    let former_keys = &journals.former;
     let key = keys.verifying_key();
     let (proposal, source) = checkpoint(
         &journals.primary,
@@ -1307,6 +1438,7 @@ pub(crate) async fn inspect<
         key,
         Phase::Inspect,
         Some(checked_at),
+        (former_keys, keys.line()),
     )
     .await?;
     let mut proposal = proposal;
@@ -1341,10 +1473,22 @@ pub(crate) async fn inspect<
         )?;
     let past = tenures(journals, space).await?;
     check_audit(journals, space, &source, &past, key, audit).await?;
+    let origin = source.policy.succession.as_ref().ok_or_else(denied)?.origin;
+    let current = former_keys.newest(past.current.unwrap_or(origin));
     let signers = fresh::Signers {
-        current: past
-            .current
-            .unwrap_or(source.policy.succession.as_ref().ok_or_else(denied)?.origin),
+        replaced: past
+            .past
+            .iter()
+            .map(|tenure| tenure.key)
+            .chain([current])
+            .map(|key| former_keys.replaced(&key, space))
+            .try_fold(crate::cut::Replaced::default(), |mut all, one| {
+                let one = one?;
+                all.changes.extend(one.changes);
+                all.vouched.extend(one.vouched);
+                Ok::<_, BrokerError>(all)
+            })?,
+        current,
         previous: past
             .past
             .iter()
@@ -1369,7 +1513,7 @@ pub(crate) async fn inspect<
         generations.insert(slot, registered.max(sent).unwrap_or(0));
     }
     let decision = proposal.statement(&source.policy, &source.devices)?;
-    let former = SequencerLease::new(proposal.authority.generation, source.previous);
+    let former = SequencerLease::new(proposal.authority.generation, source.holder);
     let withheld = files
         .forecast(
             journals.primary.sequenced(space, former).await?,
@@ -1545,7 +1689,8 @@ where
                     .succession
                     .as_ref()
                     .map(|plan| BrokerId::from_key(&plan.origin))
-            });
+            })
+            .map(|id| journals.former.newest_id(id));
         // Its members appointed another server and have not moved it here.
         // It waits, closed, while this one serves what was appointed to it.
         let elsewhere = pending.is_none()
@@ -1575,7 +1720,7 @@ where
             install(
                 journals,
                 leases,
-                key,
+                keys,
                 &pending,
                 true,
                 audit,
@@ -1595,7 +1740,7 @@ where
                 }
             } else {
                 install(
-                    journals, leases, key, decision, false, audit, files, clock, None,
+                    journals, leases, keys, decision, false, audit, files, clock, None,
                 )
                 .await?;
             }
@@ -1652,7 +1797,7 @@ where
     if !accompanying.is_empty() && !foreign_owner {
         return Err(fenced());
     }
-    audit.past = Terms::load(journals).await?.past.into();
+    audit.past = Terms::load(journals).await?.signed_until(&key).into();
     if !appointed.is_empty() {
         rtk_env::log::note!(
             Info,
@@ -1727,7 +1872,7 @@ where
     {
         return Err(fenced());
     }
-    let source = source(&mut read, None).await?;
+    let source = source(&mut read, None, &journals.former).await?;
     drop(read);
     let plan = source.policy.succession.as_ref().ok_or_else(denied)?;
     let (eligible, required) = plan.quorum(&source.policy.lock)?.required()?;
@@ -1745,7 +1890,10 @@ where
         .ok_or_else(denied)?;
     let named = &decision.selection.as_ref().ok_or_else(denied)?.voters;
     if decision.new_broker != keys.broker_id()
-        || !plan.brokers.contains(&decision.new_broker)
+        || !plan
+            .brokers
+            .iter()
+            .any(|id| *id == decision.new_broker || keys.is_own_id(id))
         || named.len() != required
         || !named.is_subset(&eligible)
         || !named.contains(&person)
@@ -1762,9 +1910,8 @@ where
         .await??;
     // The same predecessor lease and row lock guard transfer_space. A
     // transfer changes that lease in its commit, excluding a late receipt.
-    let mut tx = primary
-        .sequenced(space, SequencerLease::new(generation, source.previous))
-        .await?;
+    let names = journals.former.names(source.previous);
+    let (mut tx, _) = held_by(primary, space, generation, &names).await?;
     tx.require_e1().await?;
     if tx
         .get(StateTable::Registers, pending_transfer())
@@ -1796,7 +1943,7 @@ where
 async fn install<P, J>(
     journals: &Journals<P, J>,
     leases: &crate::Leases,
-    key: VerifyingKey,
+    keys: &crate::BrokerKeys,
     decision: &Appointment,
     resuming: bool,
     audit: &mut crate::audit::AuditStore,
@@ -1808,6 +1955,7 @@ where
     P: JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
+    let key = keys.verifying_key();
     let lease = decision.lease();
     if leases.renew_interval().is_some()
         || leases.holder() != lease.holder
@@ -1831,6 +1979,7 @@ where
             (false, false) => Phase::Install(decision),
         },
         Some(clock.now()),
+        (&journals.former, keys.line()),
     )
     .await?;
     let mut proposal = proposal;
@@ -1844,6 +1993,7 @@ where
         let former = history
             .current
             .unwrap_or(source.policy.succession.as_ref().ok_or_else(denied)?.origin);
+        let former = journals.former.newest(former);
         // It stopped signing when the first of its conversations moved.
         let heads = match Terms::load(journals).await?.of(&former) {
             Some(term) => term.heads.clone(),
@@ -1862,7 +2012,7 @@ where
         }
         check_audit(journals, space, &source, &history, key, audit).await?;
     }
-    let previous = SequencerLease::new(proposal.authority.generation, proposal.previous);
+    let previous = SequencerLease::new(proposal.authority.generation, source.holder);
     let heads = (proposal.authority, proposal.evidence);
     if decision.votes.is_empty() || decision.votes.len() > MAX_VOTES {
         return Err(denied());
@@ -2115,13 +2265,17 @@ struct Terms {
     /// In the order in which the servers stopped.
     past: Vec<crate::audit::Tenure>,
     serving: Vec<VerifyingKey>,
+    former: crate::keys::Former,
 }
 
 impl Terms {
     async fn load<P: JournalApplier, J: JournalStore>(
         journals: &Journals<P, J>,
     ) -> BrokerResult<Self> {
-        let mut terms = Self::default();
+        let mut terms = Self {
+            former: journals.former.clone(),
+            ..Self::default()
+        };
         for scope in journals.authority.scopes().await? {
             let Scope::Space(space) = scope else { continue };
             let history = tenures(journals, space).await?;
@@ -2143,7 +2297,21 @@ impl Terms {
     }
 
     fn retired(&self, key: &VerifyingKey) -> bool {
-        self.of(key).is_some()
+        self.of(key).is_some() || self.former.newest(*key) != *key
+    }
+
+    /// Who signed the audit log until which entry, before `key` did. A server that changed its
+    /// keys has several of these.
+    fn signed_until(&self, key: &VerifyingKey) -> Vec<crate::audit::Tenure> {
+        self.past
+            .iter()
+            .flat_map(|term| {
+                let mut all = self.former.tenures(&term.key);
+                all.push(term.clone());
+                all
+            })
+            .chain(self.former.tenures(key))
+            .collect()
     }
 }
 
@@ -2171,9 +2339,11 @@ where
     P: JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
-    let mut key = history
-        .current
-        .unwrap_or(source.policy.succession.as_ref().ok_or_else(denied)?.origin);
+    let mut key = journals.former.newest(
+        history
+            .current
+            .unwrap_or(source.policy.succession.as_ref().ok_or_else(denied)?.origin),
+    );
     let terms = Terms::load(journals).await?;
     // One signed log covers the whole service. The replacement goes on in it
     // from the first conversation it takes over.
@@ -2182,7 +2352,7 @@ where
     } else if terms.retired(&key) {
         return Err(HistoryGap::EarlierServer.into());
     }
-    audit.past = terms.past.into();
+    audit.past = terms.signed_until(&key).into();
     let log = audit.clone();
     journals
         .compute()

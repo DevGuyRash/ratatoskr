@@ -8980,6 +8980,7 @@ where
                         .map_err(|_| BrokerError::refused(Outcome::JournalUnavailable))?;
                     crate::succession::burns::project(
                         &shared.audit.past,
+                        &shared.journals.former,
                         &shared.keys,
                         entry.head(),
                         notice,

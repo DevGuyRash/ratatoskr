@@ -619,6 +619,7 @@ pub(crate) struct Journals<P, J> {
     /// Set before an E1 append can be attempted, cleared only after apply/repair. Cancellation
     /// retains the mark. Each space actor owns these transitions; startup replays all scopes.
     pending_e1: std::sync::Mutex<BTreeSet<SpaceId>>,
+    pub(crate) former: crate::keys::Former,
 }
 
 impl<P, J> Journals<P, J> {
@@ -662,7 +663,14 @@ where
             refusal: RwLock::new(Some(Outcome::JournalUnavailable)),
             unrepaired: Default::default(),
             pending_e1: std::sync::Mutex::new(BTreeSet::new()),
+            former: Default::default(),
         }
+    }
+
+    /// The key changes of the servers that wrote these stores (§18.4).
+    pub(crate) fn with_former(mut self, former: crate::keys::Former) -> Self {
+        self.former = former;
+        self
     }
 
     /// The current serving mode.

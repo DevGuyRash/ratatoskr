@@ -652,6 +652,11 @@ impl<'a> Files<'a> {
         })
     }
 
+    /// The key changes of whoever served from these directories before.
+    pub(crate) fn former_keys(&self) -> BrokerResult<crate::keys::Former> {
+        crate::keys::Former::read(&self.former)
+    }
+
     /// An unreadable seed stops the move while it can still be repaired. An
     /// absent one means that the predecessor is gone.
     pub(crate) fn predecessor(&self, broker: BrokerId) -> BrokerResult<Option<BrokerKeys>> {
@@ -660,7 +665,7 @@ impl<'a> Files<'a> {
                 continue;
             }
             let keys = BrokerKeys::load(dir, crate::KT_KEY_NAME)?;
-            if keys.broker_id() == broker {
+            if keys.is_own_id(&broker) {
                 return Ok(Some(keys));
             }
         }

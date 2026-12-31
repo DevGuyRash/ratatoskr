@@ -60,14 +60,16 @@ pub(crate) fn invited_moves(ctx: &Ctx<'_>, letter: &space::Invitation) -> Result
         .succession
         .as_ref()
         .ok_or(Outcome::NotAdmitted)?;
-    if plan.origin != ctx.inner.trust.broker || plan.pair.is_some() {
+    let home = ctx.inner.trust.broker;
+    if crate::server_keys::newest(ctx.tx, plan.origin)? != home || plan.pair.is_some() {
         return Err(Outcome::NotAdmitted.into());
     }
     let quorum = plan
         .quorum(&space::admission_lock(&letter.group))
         .map_err(refused)?;
     let (eligible, required) = quorum.required().map_err(|e| SdkError::from(e.outcome()))?;
-    let mut previous = plan.origin;
+    crate::server_keys::require_uncontradicted(ctx.tx, &letter.appointed_keys)?;
+    let mut previous = home;
     let mut generation = rtk_types::Generation(1);
     let mut after = Seq(0);
     let mut result = Vec::new();
@@ -106,7 +108,9 @@ pub(crate) fn invited_moves(ctx: &Ctx<'_>, letter: &space::Invitation) -> Result
             &SuccessionPolicy {
                 space: letter.space,
                 generation,
-                eligible_brokers: plan.brokers.clone(),
+                eligible_brokers: plan
+                    .eligible(&letter.appointed_keys, installed.statement.2)
+                    .map_err(refused)?,
                 quorum: quorum.clone(),
                 devices,
             },
@@ -155,6 +159,7 @@ pub(crate) fn join_installed(ctx: &Ctx<'_>, letter: &space::Invitation) -> Resul
     for entry in &incoming {
         retirement::remember(ctx.tx, entry.votes.iter())?;
     }
+    crate::server_keys::take_appointed(ctx.tx, &letter.appointed_keys)?;
     ctx.tx.put(MOVES, letter.space.as_bytes(), &incoming)?;
     ctx.inner.route_change.send_replace(());
     Ok(())
@@ -243,10 +248,12 @@ fn membership(
     {
         return Err(Outcome::Fenced.into());
     }
-    if ctx.delegate.is_some()
-        || sequencer::partner(ctx.tx, space)?.is_some()
-        || sequencer::id(ctx, space)? != proposal.previous
-    {
+    if ctx.delegate.is_some() || sequencer::partner(ctx.tx, space)?.is_some() {
+        return Err(Outcome::Fenced.into());
+    }
+    crate::server_keys::follow_proposed(ctx, space, proposal)?;
+    let present = crate::server_keys::newest(ctx.tx, sequencer::key(ctx, space)?)?;
+    if rtk_proto::BrokerId::from_key(&present) != proposal.previous {
         return Err(Outcome::Fenced.into());
     }
     let mut policy: rtk_broker::SpacePolicy = ctx
@@ -436,28 +443,32 @@ impl Endpoint {
         &self,
         offer: Signed<rtk_broker::succession::Offer>,
     ) -> Result<SuccessionStatement> {
-        self.run(move |ctx| {
-            let inspection = offer.verify(&offer.statement.proposal.successor)?;
-            // Do not present an old report as present readiness. A new inspection
-            // of an unchanged checkpoint preserves the ballots.
-            if !inspection.checked_at.is_fresh(ctx.now, INSPECTION_LIFETIME) {
-                return Err(Outcome::PolicyStaleSyncRequired.into());
-            }
-            let proposal = &inspection.proposal;
-            let (_, _, decision) = check_history(ctx, proposal, None, false, Some(inspection))?;
-            if let Some(old) = ctx
-                .tx
-                .get::<SuccessionVote>(VOTE, proposal.space.as_bytes())?
-                && old.statement.decision.generation >= decision.generation
-                && old.statement.decision != decision
-            {
-                return Err(Outcome::CasConflict.into());
-            }
-            ballot_ready(ctx, inspection)?;
-            ctx.tx.put(INSPECTED, &decision.anchor.hash, &offer)?;
-            Ok(decision)
-        })
-        .await
+        let done = self
+            .run(move |ctx| {
+                let inspection = offer.verify(&offer.statement.proposal.successor)?;
+                // Do not present an old report as present readiness. A new inspection
+                // of an unchanged checkpoint preserves the ballots.
+                if !inspection.checked_at.is_fresh(ctx.now, INSPECTION_LIFETIME) {
+                    return Err(Outcome::PolicyStaleSyncRequired.into());
+                }
+                let proposal = &inspection.proposal;
+                let (_, _, decision) = check_history(ctx, proposal, None, false, Some(inspection))?;
+                if let Some(old) = ctx
+                    .tx
+                    .get::<SuccessionVote>(VOTE, proposal.space.as_bytes())?
+                    && old.statement.decision.generation >= decision.generation
+                    && old.statement.decision != decision
+                {
+                    return Err(Outcome::CasConflict.into());
+                }
+                ballot_ready(ctx, inspection)?;
+                ctx.tx.put(INSPECTED, &decision.anchor.hash, &offer)?;
+                Ok(decision)
+            })
+            .await?;
+        // What the proposal proved of the former server's keys counts for the connection too.
+        self.resume_server_keys().await?;
+        Ok(done)
     }
 
     /// Check carried signatures against the actual members, not the transport.
@@ -542,7 +553,9 @@ impl Endpoint {
             ctx.inner.route_change.send_replace(());
             Ok(())
         })
-        .await
+        .await?;
+        // What the proposal proved of the former server's keys counts for the connection too.
+        self.resume_server_keys().await
     }
 
     /// Only the exact decision shown to this principal may be confirmed.
@@ -835,7 +848,8 @@ impl Endpoint {
                     return Err(Outcome::Fenced.into());
                 }
             }
-            let previous = sequencer::key(ctx, space)?;
+            crate::server_keys::take_appointed(ctx.tx, proposal.successor_changes())?;
+            let previous = crate::server_keys::newest(ctx.tx, sequencer::key(ctx, space)?)?;
             // The signed grants bind the published plan. The custodian derives the
             // electorate at installation from those grants, just as we did locally.
             let mut policy = policy;
@@ -874,7 +888,9 @@ impl Endpoint {
             ctx.next_generation()?;
             Ok(())
         })
-        .await
+        .await?;
+        // What the proposal proved of the former server's keys counts for the connection too.
+        self.resume_server_keys().await
     }
 }
 

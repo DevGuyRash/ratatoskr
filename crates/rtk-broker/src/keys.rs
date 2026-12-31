@@ -15,9 +15,10 @@
 
 pub mod cut;
 mod rotation;
+pub(crate) use rotation::Former;
 pub use rotation::{KeyChange, KeyLine, KeyNews, ServerKeyRotation};
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use rtk_crypto::{

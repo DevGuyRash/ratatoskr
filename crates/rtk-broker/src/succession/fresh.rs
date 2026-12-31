@@ -25,11 +25,39 @@ pub struct Admission {
 pub struct Signers {
     pub current: VerifyingKey,
     pub previous: Vec<(Seq, VerifyingKey)>,
+    /// What this participant knows of the keys that these servers replaced. It says who may have
+    /// signed a position and is not part of what the participants agree on.
+    #[serde(skip)]
+    pub replaced: crate::cut::Replaced,
 }
 
 impl Signers {
     fn key(&self, seq: Seq) -> VerifyingKey {
         rtk_retention::integrity::annotation_key(seq, self.current, self.previous.iter().copied())
+    }
+
+    fn verify<'a>(
+        &self,
+        annotation: &'a SignedAnnotation,
+    ) -> BrokerResult<&'a rtk_proto::DeliveryAnnotation> {
+        self.replaced
+            .verify(&self.key(annotation.statement.seq), annotation)
+    }
+
+    /// Whether the first of these servers is the one that `key` once named.
+    fn began_with(&self, key: VerifyingKey) -> bool {
+        let first = self
+            .previous
+            .first()
+            .map_or(self.current, |(_, first)| *first);
+        self.replaced
+            .changes
+            .iter()
+            .fold(key, |key, change| match change.previous == key {
+                true => change.broker,
+                false => key,
+            })
+            == first
     }
 }
 
@@ -120,11 +148,7 @@ impl Proposal {
             return Err(denied());
         }
         if BrokerId::from_key(&signers.current) != self.previous
-            || signers
-                .previous
-                .first()
-                .map_or(signers.current, |(_, key)| *key)
-                != rule.origin
+            || !signers.began_with(rule.origin)
             || signers
                 .previous
                 .iter()
@@ -205,7 +229,7 @@ impl Proposal {
                 return Err(fenced());
             }
             for annotation in &history.records {
-                let at = annotation.verify(&signers.key(annotation.statement.seq))?;
+                let at = signers.verify(annotation)?;
                 if at.space != self.space
                     || at.seq != expected
                     || at.seq.0 == 0
@@ -235,8 +259,8 @@ impl Proposal {
             through = through.min(last);
             end = end.max(last);
             if let Some((first, second)) = &history.conflict {
-                let a = first.verify(&signers.key(first.statement.seq))?;
-                let b = second.verify(&signers.key(second.statement.seq))?;
+                let a = signers.verify(first)?;
+                let b = signers.verify(second)?;
                 if a.space != self.space
                     || b.space != self.space
                     || a.seq.0 == 0

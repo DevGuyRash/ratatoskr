@@ -134,6 +134,121 @@ pub(crate) fn take(tx: &Tx<'_>, steps: &[ServerKeyRotation]) -> Result<bool> {
     Ok(any)
 }
 
+/// What a proposal to move a space says of key changes (§18.4), held against what this endpoint
+/// followed itself. The former server may have changed its key and been lost while this device was
+/// away, so that nobody but the proposal can bring the change. The caller's transaction keeps it
+/// only if the whole proposal holds.
+///
+/// Where the organization has independent witnesses they alone tell two changes of one key apart,
+/// and the server that could show their signatures is gone. There a person has to bring the change.
+pub(crate) fn follow_proposed(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    proposal: &rtk_broker::succession::Proposal,
+) -> Result<()> {
+    let known = newest(ctx.tx, crate::sequencer::key(ctx, space)?)?;
+    if let Some(line) = proposal.previous_changes() {
+        let steps = line.since(&known).map_err(|_| Outcome::Fenced)?.to_vec();
+        if !steps.is_empty() {
+            let witnesses = match crate::sequencer::partner(ctx.tx, space)? {
+                Some(partner) => crate::partner::find(ctx.tx, partner.org)?
+                    .is_some_and(|listed| !listed.broker.kt.witnesses.is_member_operated()),
+                None => !ctx.inner.trust.kt.witnesses.is_member_operated(),
+            };
+            if witnesses {
+                return Err(rtk_broker::succession::HistoryGap::ServerKey.into());
+            }
+        }
+        // Every step of the line, so that one which contradicts an earlier change is refused too.
+        let first = line.first().ok_or(Outcome::Malformed)?;
+        take(
+            ctx.tx,
+            line.since(&first).map_err(|_| Outcome::SignatureInvalid)?,
+        )?;
+    }
+    if newest(ctx.tx, proposal.successor)? != proposal.successor {
+        return Err(Outcome::Fenced.into());
+    }
+    require_uncontradicted(ctx.tx, proposal.successor_changes())?;
+    Ok(())
+}
+
+/// None of `lines` changes a key that this endpoint followed elsewhere. Nothing is taken from them.
+pub(crate) fn require_uncontradicted<'a>(
+    tx: &Tx<'_>,
+    lines: impl IntoIterator<Item = &'a rtk_broker::KeyLine>,
+) -> Result<()> {
+    for line in lines {
+        let first = line.first().ok_or(Outcome::Malformed)?;
+        for step in line.since(&first).map_err(|_| Outcome::SignatureInvalid)? {
+            let change = step.verified();
+            if change_from(tx, &change.previous)?.is_some_and(|held| held != *change) {
+                return Err(Outcome::Fenced.into());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The members appointed this successor, so its changes count from now on.
+pub(crate) fn take_appointed<'a>(
+    tx: &Tx<'_>,
+    lines: impl IntoIterator<Item = &'a rtk_broker::KeyLine>,
+) -> Result<()> {
+    for line in lines {
+        let first = line.first().ok_or(Outcome::Malformed)?;
+        take(
+            tx,
+            line.since(&first).map_err(|_| Outcome::SignatureInvalid)?,
+        )?;
+    }
+    Ok(())
+}
+
+/// The changes that led to `key`, as this endpoint can show them on.
+pub(crate) fn line_to(tx: &Tx<'_>, key: VerifyingKey) -> Result<rtk_broker::KeyLine> {
+    let mut steps = Vec::new();
+    for change in led_to(tx, key)? {
+        steps.extend(tx.get::<ServerKeyRotation>(CHANGES, &change.previous.to_bytes())?);
+    }
+    Ok(rtk_broker::KeyLine::new(steps))
+}
+
+/// What this endpoint can vouch for of the keys that `servers` replaced, for a comparison of
+/// signed histories. It goes by what it holds itself and by what the servers had proven to it.
+pub(crate) fn replaced(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    servers: impl IntoIterator<Item = VerifyingKey>,
+    positions: std::ops::RangeInclusive<u64>,
+) -> Result<rtk_broker::cut::Replaced> {
+    let mut replaced = rtk_broker::cut::Replaced::default();
+    for key in servers {
+        replaced.changes.extend(led_to(ctx.tx, key)?);
+    }
+    if replaced.changes.is_empty() {
+        return Ok(replaced);
+    }
+    for seq in positions.map(Seq) {
+        let held = crate::receive::shown(ctx.tx, space, seq)?;
+        for change in &replaced.changes {
+            let proven = ctx
+                .tx
+                .get::<CutItem>(VOUCHED, &vouched_key(&change.previous, space, seq))?;
+            let own = held
+                .as_ref()
+                .filter(|held| held.verify(&change.previous).is_ok())
+                .map(|held| CutItem::of(&held.statement));
+            if let Some(item) = proven.or(own) {
+                replaced
+                    .vouched
+                    .insert((change.previous.to_bytes(), seq), item);
+            }
+        }
+    }
+    Ok(replaced)
+}
+
 /// Whether this endpoint knows that `change`'s old key had vouched for `item`: it holds that very
 /// item at that position itself, or it was shown the path to the root the change signs.
 fn vouched(ctx: &Ctx<'_>, change: &KeyChange, item: &CutItem) -> Result<bool> {
@@ -343,17 +458,7 @@ impl Endpoint {
     /// installation that keep pins of their own (a custodian, a gateway, a service).
     pub async fn server_key_line(&self) -> Result<rtk_broker::KeyLine> {
         let present = self.inner.trust.broker;
-        self.run(move |ctx| {
-            let mut steps = Vec::new();
-            for change in led_to(ctx.tx, present)? {
-                steps.extend(
-                    ctx.tx
-                        .get::<ServerKeyRotation>(CHANGES, &change.previous.to_bytes())?,
-                );
-            }
-            Ok(rtk_broker::KeyLine::new(steps))
-        })
-        .await
+        self.run(move |ctx| line_to(ctx.tx, present)).await
     }
 
     /// Keep what the server showed about positions that a replaced key had vouched for.

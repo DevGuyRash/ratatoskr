@@ -482,6 +482,14 @@ where
             self.evidence,
             compute,
             tracker.clone(),
+        )
+        .with_former(
+            crate::blob::succession::Files::new(
+                self.storage.as_ref().unwrap_or(&self.state_dir),
+                self.former_seed.as_deref(),
+                &self.keys,
+            )?
+            .former_keys()?,
         );
         let mut recovery =
             crate::partner_return::Start::read(&journals.primary, &journals.evidence).await?;

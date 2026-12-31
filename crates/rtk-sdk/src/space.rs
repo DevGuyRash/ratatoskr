@@ -1345,6 +1345,9 @@ pub struct Invitation {
         Signed<rtk_broker::succession::Installed>,
         Vec<rtk_delivery::SuccessionVote>,
     )>,
+    /// The key changes of these servers. The plan can name one by a key it replaced before its
+    /// appointment.
+    pub appointed_keys: Vec<rtk_broker::KeyLine>,
     /// An ordinary direct open can yield to a crossing proposal (§6.11).
     /// Explicit new topics and invitations to existing spaces cannot.
     pub reuse_direct: bool,
@@ -1397,6 +1400,8 @@ struct InvitationFieldsV2 {
         Signed<rtk_broker::succession::Installed>,
         Vec<rtk_delivery::SuccessionVote>,
     )>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    appointed_keys: Vec<rtk_broker::KeyLine>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     reuse_direct: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -4024,11 +4029,17 @@ fn invite_by(
         .tx
         .get(LEGACY_LABELS, space.as_bytes())?
         .unwrap_or(label_snapshot);
+    let moves = crate::succession::moves(ctx.tx, space)?;
+    let mut appointed_keys = Vec::new();
+    for step in &moves {
+        let line = crate::server_keys::line_to(ctx.tx, step.successor)?;
+        if !line.is_empty() {
+            appointed_keys.push(line);
+        }
+    }
     let invitation = Invitation {
-        appointments: crate::succession::moves(ctx.tx, space)?
-            .into_iter()
-            .map(|m| (m.installed, m.votes))
-            .collect(),
+        appointed_keys,
+        appointments: moves.into_iter().map(|m| (m.installed, m.votes)).collect(),
         reuse_direct: false,
         shared_with_partner: !crate::partner::orgs_in(ctx, space)?.is_empty(),
         label_snapshot,
@@ -4108,6 +4119,7 @@ pub(crate) fn invite_planned_on(
         .or_insert_with(|| expected_rights(&planned.policy, invitee));
     let invitation = Invitation {
         appointments: Vec::new(),
+        appointed_keys: Vec::new(),
         reuse_direct,
         shared_with_partner: false,
         label_snapshot: Default::default(),

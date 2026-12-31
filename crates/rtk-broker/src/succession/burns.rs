@@ -60,6 +60,7 @@ pub(super) async fn load(
     compute: &ComputePool,
     head: JournalHead,
     source: &Source,
+    former: &crate::keys::Former,
 ) -> BrokerResult<Erased> {
     let Scope::Space(space) = head.scope else {
         return Err(fenced());
@@ -118,6 +119,8 @@ pub(super) async fn load(
                 (None, Some(proof)) => {
                     let event = entry.head();
                     let signer = prior(&keys.past, event).unwrap_or(current);
+                    // The proof stands in the server's own journal, so any key it had will do.
+                    let signer = former.signer(former.newest(signer), &proof.0);
                     compute
                         .submit(move || checked(&signer, event, &notice, &proof))?
                         .await??
@@ -143,6 +146,7 @@ pub(super) async fn load(
 /// Recipients still check the authority to burn against their own records.
 pub(crate) fn project(
     past: &[Tenure],
+    former: &crate::keys::Former,
     keys: &crate::BrokerKeys,
     entry: JournalHead,
     notice: &BurnNotice,
@@ -151,7 +155,7 @@ pub(crate) fn project(
     if let Some(signer) = prior(past, entry)
         && let Some(proof) = &mut data.burn_proof
     {
-        checked(&signer, entry, notice, proof)?;
+        checked(&former.signer(signer, &proof.0), entry, notice, proof)?;
         proof.0 = Signed::sign(proof.0.statement.clone(), keys.signing())?;
     } else if let Some(proof) = &mut data.burn_proof
         && proof.0.verify(&keys.verifying_key()).is_err()

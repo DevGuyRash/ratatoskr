@@ -224,7 +224,7 @@ where
         install(
             journals,
             &leases,
-            key,
+            keys,
             &decision,
             false,
             audit,
@@ -520,7 +520,11 @@ pub(crate) fn listed<'a, P, J>(
     proof: Option<&'a Signed<fresh::HomeCheck>>,
     now: Timestamp,
 ) -> Option<&'a rtk_proto::endpoint_feeds::DirectoryDevice> {
-    let origin = shared.audit.past.first()?.key;
+    // By the last key that this server's stores show for it.
+    let origin = shared
+        .journals
+        .former
+        .newest(shared.audit.past.first()?.key);
     proof?.verify(&origin).ok()?.listed(now)
 }
 
@@ -737,11 +741,10 @@ where
     let decision = encode(&group)?;
     if former.holder != keys.broker_id() {
         let history = tenures(journals, installed).await?;
-        if history
-            .past
-            .last()
-            .is_none_or(|term| BrokerId::from_key(&term.key) != former.holder)
-        {
+        if history.past.last().is_none_or(|term| {
+            let stopped = BrokerId::from_key(&term.key);
+            !journals.former.names(stopped).contains(&former.holder)
+        }) {
             return Err(fenced());
         }
         let successor = SequencerLease::new(

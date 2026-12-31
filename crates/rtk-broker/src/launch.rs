@@ -1205,7 +1205,8 @@ where
         evidence,
         compute,
         tokio_util::task::TaskTracker::new(),
-    );
+    )
+    .with_former(files.former_keys()?);
     let (report, pending) = journals
         .restore(false, false, None, &recovery, None, SystemClock.now())
         .await?;
