@@ -44,8 +44,8 @@ impl Progress {
         }
     }
 
-    /// When the space's log was last read to its end.
-    pub(crate) fn read_at(&self) -> Option<Timestamp> {
+    /// The last complete read, including the uptime needed to judge its age.
+    pub(crate) fn complete_read(&self) -> Option<Received> {
         self.read.filter(|_| self.complete)
     }
 
@@ -270,8 +270,8 @@ impl Custodian {
         let at = record
             .feed
             .as_ref()
-            .filter(|p| p.key == key && p.complete)
-            .and_then(|p| p.read);
+            .filter(|p| p.key == key)
+            .and_then(Progress::complete_read);
         self.check_age(at, record, now)
     }
 

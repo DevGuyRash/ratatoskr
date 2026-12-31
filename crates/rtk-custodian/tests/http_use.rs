@@ -6298,6 +6298,17 @@ async fn a_carrier_cannot_renew_or_skip_the_custodians_revocation_feed() {
 async fn neither_a_clock_set_back_nor_a_restart_makes_a_read_feed_younger() {
     let world = World::start(true).await;
     let c = &world.custodian;
+    let reports_fresh = async || {
+        use rtk_custodian::assurance::CustodyCondition;
+        let bound = CustodyCondition::Bound(rtk_types::Param::RevocationFeedFreshness);
+        c.assurance(principal(AGENT), None)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|fact| fact.condition == bound)
+            .unwrap()
+            .holds
+    };
     let clock = &world.env.clock;
     let broker = SigningKey::generate(&mut OsRng, KeyClass::Broker);
     let (policy, _) = world
@@ -6331,7 +6342,9 @@ async fn neither_a_clock_set_back_nor_a_restart_makes_a_read_feed_younger() {
         clock.set(read);
     };
     for passes in [true, false] {
+        assert_eq!(reports_fresh().await, Some(true));
         past(passes);
+        assert_eq!(reports_fresh().await, Some(false));
         assert_eq!(
             refusal(&c.use_secret(calls(&cell)).await),
             Outcome::PolicyInputStale,
