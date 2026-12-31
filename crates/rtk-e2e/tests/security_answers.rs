@@ -592,6 +592,23 @@ async fn every_security_question_has_a_typed_answer_from_the_cli_and_the_local_a
     .expect("the server's report about its journals is read");
     assert_eq!(journal.in_force, Some(false));
     let basis = &journal.bases[rtk_labels::basis::JOURNAL_DURABLE];
+    let effects = completed(
+        asked
+            .daemon
+            .call::<ops::SecurityAnswer>(&SecurityQuestion::Guarantee {
+                space,
+                guarantee: Some("effects".into()),
+            })
+            .await,
+    );
+    let TypedAnswer::Guarantee(effects) = effects.answer() else {
+        panic!("a guarantee answer")
+    };
+    let effects = &effects.guarantees[0];
+    let retention = "bound:dedup-retention";
+    assert_eq!(effects.conditions[retention], Some(true));
+    assert!(effects.bases[retention].seen.contains("2592000000ms"));
+    assert!(effects.bases[retention].age.is_some());
     assert!(basis.seen.contains("beside its database"), "{basis}");
     assert!(basis.age.is_some() && basis.bound.is_some(), "{basis:?}");
 
