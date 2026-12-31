@@ -111,7 +111,7 @@ A build ran through the first steps on Windows: two agents, messages in both dir
 
 **Another local account may be able to interrupt a service on a Mac.** A standard account could restart system services on GitHub’s macOS 15 and 26 machines, on Intel and Apple silicon. The [installed custodian](../crates/rtkd-core/README.md#macos-system-install) also restarted. The restart itself gives the caller no keys or secret values, but can interrupt a request. All these machines had System Integrity Protection disabled. We have not tested this with it enabled.
 
-**Neither system installation passed its full test.** Both reported SC-3 without a conformance record and SC-2 with a test record. On [Windows](../crates/rtkd-core/README.md#windows-system-install), the service used the secret successfully. The test then failed to copy files that the running services had open.
+**Earlier system installation runs completed on both platforms.** [Windows](../crates/rtkd-core/README.md#windows-system-install) passed 13 steps at `17446bcb4` and [macOS](../crates/rtkd-core/README.md#macos-system-install) passed 11 at `7272a3fde`. The Mac runner could not create a local disk snapshot, so the test recorded that check as untried. These runs used test conformance records and predate the per-service upgrades and removals. A release still needs its own signed record to report SC-2.
 
 ### What was only shown against stand-ins
 
