@@ -51,6 +51,7 @@ use crate::wire::{decode, encode, state_key};
 /// need no supplement retain their original wire encoding; earlier entries remain readable.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct AuthorityData {
+    pub(crate) issuer: Option<Box<rtk_identity::IdentityAuthorityKeyCertificate>>,
     pub(crate) appointment: Option<Box<crate::succession::Appointment>>,
     pub(crate) sequenced_at: Option<Timestamp>,
     /// The position and time of the notice of this decision in its space's log. Nothing but earlier
@@ -109,6 +110,7 @@ impl Serialize for AuthorityData {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
         let legacy = self.legacy_encoding
+            && self.issuer.is_none()
             && self.appointment.is_none()
             && self.burn_proof.is_none()
             && self.retention.is_none()
@@ -124,7 +126,8 @@ impl Serialize for AuthorityData {
             )?,
             false => serializer.serialize_struct(
                 "AuthorityDataV2",
-                4 + usize::from(self.appointment.is_some())
+                4 + usize::from(self.issuer.is_some())
+                    + usize::from(self.appointment.is_some())
                     + usize::from(self.retention.is_some())
                     + usize::from(self.acknowledgments.is_some())
                     + usize::from(self.notice.is_some())
@@ -139,6 +142,9 @@ impl Serialize for AuthorityData {
         }
         if let Some(appointment) = &self.appointment {
             fields.serialize_field("appointment", appointment)?;
+        }
+        if let Some(issuer) = &self.issuer {
+            fields.serialize_field("issuer", issuer)?;
         }
         fields.serialize_field("card", &self.card)?;
         if self.creator.is_some() {
@@ -182,6 +188,7 @@ impl<'de> Deserialize<'de> for AuthorityData {
                 self,
                 mut map: M,
             ) -> Result<Self::Value, M::Error> {
+                let mut issuer = None;
                 let mut appointment = None;
                 let mut card = None;
                 let mut credential = None;
@@ -227,6 +234,7 @@ impl<'de> Deserialize<'de> for AuthorityData {
                             }
                             present = value;
                         }
+                        "issuer" => issuer = Some(map.next_value()?),
                         "appointment" => appointment = Some(map.next_value()?),
                         "creator" => {
                             creator = Some(Box::new(
@@ -251,6 +259,7 @@ impl<'de> Deserialize<'de> for AuthorityData {
                             return Err(serde::de::Error::unknown_field(
                                 &key,
                                 &[
+                                    "issuer",
                                     "appointment",
                                     "acknowledgments",
                                     "card",
@@ -269,6 +278,7 @@ impl<'de> Deserialize<'de> for AuthorityData {
                     }
                 }
                 Ok(AuthorityData {
+                    issuer,
                     appointment,
                     creator,
                     sequenced_at,

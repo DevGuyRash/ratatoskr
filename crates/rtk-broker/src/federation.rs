@@ -395,6 +395,9 @@ pub enum PeerMessage {
     Authority {
         /// Its route.
         route: Route,
+        /// Revocation evidence only. Never install this key for admissions.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        issuer: Option<Box<rtk_identity::IdentityAuthorityKeyCertificate>>,
         /// The principal's credential, naming its org.
         credential: Box<Signed<PrincipalCredential>>,
         /// The event.
@@ -2527,7 +2530,7 @@ where
             return Ok(Foreign::Ignored);
         }
     }
-    crate::authority::prove_foreign(shared, &entry.credential, &entry.event).await
+    crate::authority::prove_foreign(shared, &entry.credential, &entry.event, entry.issuer.as_deref()).await
 }
 
 /// Serve an authenticated link until it ends: the authority first, then secret ends and ordinary
@@ -3355,6 +3358,7 @@ where
         }
         PeerMessage::Authority {
             route,
+            issuer,
             credential,
             event,
         } => {
@@ -3383,7 +3387,7 @@ where
             }
             return authority
                 .enqueue(
-                    ForeignEvent::Change(ForeignRevocation { credential, event }),
+                    ForeignEvent::Change(ForeignRevocation { credential, event, issuer }),
                     size,
                 )
                 .await;

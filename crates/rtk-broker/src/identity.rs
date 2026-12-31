@@ -1665,6 +1665,10 @@ where
             crate::journal::AuthorityData {
                 sequenced_at: Some(now),
                 present,
+                issuer: match &revokes {
+                    Some(credential) => crate::authority::revocation_issuer(shared, credential).await?,
+                    None => None,
+                },
                 credential: revokes,
                 ..Default::default()
             },

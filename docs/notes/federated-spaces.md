@@ -67,3 +67,7 @@ The sequencer can report that it has established access on the authenticated lin
 ## Contact from a shared space
 
 After a closed recipient's home declines a group invitation, the sender can name a space they already share. The SDK prefers a space sequenced by the recipient's home. Otherwise the recipient's home learns the shared space and its sequencer. It asks only that pinned sequencer, naming the recipient and the sender's principal, device and admitted key. The sequencer checks the roster and signs the exact question with a fresh challenge from the home. Each broker verifies the recipient's completed admission for this home and sequencer. An answer never authorizes a later invitation. Individual refusals and rates still apply. This composition is unreviewed.
+
+## Revocation evidence after an issuer change
+
+A principal revocation carries the credential and the issuer certificate from the journal. A receiving broker that no longer lists that online issuer can still check the certificate against the organization's current root at the credential's issue time. This grants no admission rights. A changed or compromised root cannot be replaced by anything a peer sends on this path. Unverifiable events wait in the bounded queue until trusted evidence arrives. The queue holds at most 256 entries and 512 KiB per peer. Overflow stops checkpoint advancement and triggers replay after a change or five minutes.

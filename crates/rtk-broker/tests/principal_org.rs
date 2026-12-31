@@ -127,6 +127,7 @@ fn route(peer: &FakePeer, message: u8) -> Route {
 
 fn revocation(peer: &FakePeer, message: u8, org: &Org, principal: PrincipalId) -> PeerMessage {
     PeerMessage::Authority {
+        issuer: None,
         route: route(peer, message),
         credential: Box::new(org.credential(principal, PrincipalKind::Human)),
         event: Box::new(AuthorityEvent::Revocation {

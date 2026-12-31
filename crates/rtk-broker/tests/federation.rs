@@ -4381,7 +4381,9 @@ async fn priority_lane_full(env: Env) {
     let mut replayed = BTreeSet::new();
     while replayed.len() < REVOKED {
         match fake.recv(WAIT).await {
-            Some(PeerMessage::Authority { event, .. }) => {
+            Some(PeerMessage::Authority { event, issuer, credential, .. }) => {
+                let issuer = issuer.expect("replay carries the root-certified issuer");
+                credential.verify(&issuer.key).unwrap();
                 if let AuthorityEvent::Revocation {
                     target: RevocationTarget::Device { device, .. },
                     ..
@@ -4421,6 +4423,7 @@ async fn expired_credential(env: Env) {
         at: now(),
     };
     fake.send(&PeerMessage::Authority {
+        issuer: None,
         route: route(fake.id, 9),
         credential: Box::new(credential),
         event: Box::new(event),
@@ -7493,6 +7496,7 @@ async fn large_snapshot(env: Env) {
             at: now(),
         };
         fake.send(&PeerMessage::Authority {
+            issuer: None,
             route: Route {
                 message: event.dedup_key().unwrap().0,
                 path: vec![fake.id],
