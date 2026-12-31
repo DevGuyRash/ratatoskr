@@ -557,8 +557,14 @@ fn evaluate_in(
         return Err(Outcome::NotFound.into());
     }
     let roster = crate::space::roster(ctx, space)?;
-    let (labels, declarations) =
-        crate::space::label_inputs(ctx, record.space, &record.policy, &roster, info.epoch)?;
+    let assessed = crate::label_state::assess(
+        ctx,
+        record.space,
+        &record.policy,
+        &record.group,
+        &roster,
+        info.epoch,
+    )?;
     let rules = record.policy.rules(me).unwrap_or_default().into_owned();
     let rights = record.policy.rights_at(me, ctx.now);
     let member = crate::posture::current(ctx.tx, &ctx.inner.trust, ctx.inner.device, ctx.now)?
@@ -662,15 +668,6 @@ fn evaluate_in(
         .wake
         .lock()
         .map_err(|_| SdkError::Outcome(Outcome::TargetUnavailable))?;
-    let combinations = crate::runtime_facts::facts(
-        ctx,
-        space,
-        &declarations,
-        &record.policy,
-        &record.group.history,
-        &labels,
-        &actual_inventory.plaintext,
-    )?;
     let (source, e1_available) = match ctx.preview {
         Some(crate::endpoint::Preview::Current(head)) => {
             if head.space != space || info.cursor < head.through {
@@ -680,7 +677,7 @@ fn evaluate_in(
         }
         _ => (SnapshotSource::CacheOnly, None),
     };
-    let observations = crate::security_answers::observe(ctx, &record, &labels)?;
+    let observations = crate::security_answers::observe(ctx, &record, &assessed, info.epoch)?;
     let mut snapshot = PolicySnapshot {
         id: rtk_explain::SnapshotId(rtk_crypto::sha256(&rtk_codec::to_vec(&(
             space,
@@ -758,11 +755,11 @@ fn evaluate_in(
         },
         labels: LabelSnapshot {
             inventory: actual_inventory.plaintext.clone(),
-            inputs: labels,
+            inputs: assessed.input,
             history: actual_inventory.history,
             exported_objects: actual_inventory.exported,
         },
-        combinations,
+        combinations: assessed.facts,
         bounds: observations.bounds(),
         observations,
         approvals: rtk_delivery::ApprovalBook::default(),

@@ -3,7 +3,8 @@
 //! [`labels`] computes current confidentiality and maintains append-only history;
 //! [`inventory`] separates MLS membership from signed declarations; [`ledger`] consumes
 //! journal acknowledgments before allowing disclosures and plans day-cohort shredding.
-//! [`guarantees`] describes assurance and bound availability; [`evidence`] binds claims to
+//! [`guarantees`] describes assurance and bound availability, [`host_confidentiality`] what the
+//! label's own decision says of that guarantee; [`evidence`] binds claims to
 //! build/configuration evidence; [`combinations`] evaluates all 83 PC and 23 LR predicates; [`ux`] returns
 //! the eighteen security answers as data. [`catalog`] contains the normative trust catalogs.
 //!
@@ -18,6 +19,7 @@ pub mod catalog;
 pub mod combinations;
 pub mod evidence;
 pub mod guarantees;
+pub mod host_confidentiality;
 pub mod inventory;
 pub mod labels;
 pub mod ledger;
