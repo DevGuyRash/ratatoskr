@@ -1086,6 +1086,7 @@ pub(crate) fn carries_content(payload: &Payload) -> Result<bool> {
                     crate::openings::CONTROL,
                     crate::admission_key::RECEIVER_CONTROL,
                     crate::admission_key::KEY_CONTROL,
+                    crate::admission_key::REQUESTS_CONTROL,
                     crate::ops::LOCATOR_KEY_CONTROL,
                     crate::space_close::CONTROL,
                     crate::missed::QUESTION_CONTROL,

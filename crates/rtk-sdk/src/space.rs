@@ -7014,7 +7014,11 @@ pub(crate) fn record_commit(
             crate::chain::start(ctx.tx, space, slot)?;
         }
     }
+    let readmitted = readmitted(summary);
     for removed in &summary.removes {
+        if !readmitted.contains(&removed.device) {
+            crate::admission_key::left(ctx, &record, removed.principal)?;
+        }
         crate::removal::departed(
             ctx.tx,
             space,

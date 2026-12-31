@@ -124,8 +124,8 @@ async fn lifecycle(visibility: Discoverability) {
     })
     .await;
 
-    // Bob becomes a holder. His endpoint has published no receiving key, so no key can be
-    // shared with every holder: the card is withdrawn and stays withdrawn.
+    // Bob becomes a holder while his daemon is away. Everybody who has the key is a holder still,
+    // so the space stays listed and can be asked, however long he stays away.
     let id = alice
         .endpoint()
         .publish_authority(
@@ -139,27 +139,26 @@ async fn lifecycle(visibility: Discoverability) {
         .await
         .unwrap();
     a.wait_accepted(id, governance::WAIT).await.unwrap();
-    eventually(async || (card().await.err()?.outcome() == Outcome::NotFound).then_some(())).await;
-    let stale = carol
+    let early = carol
         .endpoint()
         .seal_join_request(
             first.clone(),
             rtk_proto::KeyPackageRef([1; 32]),
-            "sealed to a key one holder lacks".into(),
+            "sealed to a key one holder has yet to get".into(),
         )
         .await
         .unwrap();
     assert_eq!(
         alice
             .endpoint()
-            .open_join_request(stale.clone())
+            .open_join_request(early.clone())
             .await
-            .unwrap_err()
-            .outcome(),
-        Outcome::NotAdmitted
+            .unwrap()
+            .note,
+        "sealed to a key one holder has yet to get"
     );
     tokio::time::sleep(Duration::from_secs(4)).await;
-    assert_eq!(card().await.unwrap_err().outcome(), Outcome::NotFound);
+    assert_eq!(card().await.unwrap().public, first.public);
 
     // Once Bob's daemon publishes its receiving key, a new key reaches both holders and the
     // card lists it.
@@ -202,7 +201,7 @@ async fn lifecycle(visibility: Discoverability) {
     assert_eq!(
         alice
             .endpoint()
-            .open_join_request(stale)
+            .open_join_request(early)
             .await
             .unwrap_err()
             .outcome(),

@@ -1213,6 +1213,13 @@ pub(crate) fn apply_sequenced(
                     return Ok(Some(void(error)?));
                 }
             }
+            crate::admission_key::REQUESTS_CONTROL if !own && !history_only => {
+                if let Err(error) =
+                    crate::admission_key::receive_requests(ctx, record.space, sender, bytes)
+                {
+                    return Ok(Some(void(error)?));
+                }
+            }
             crate::reporting::OFFER_CONTROL if !history_only => {
                 crate::reporting::receive_offer(ctx, record.space, sender, bytes)?;
             }
