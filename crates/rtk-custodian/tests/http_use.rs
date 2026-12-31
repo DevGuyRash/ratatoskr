@@ -2002,6 +2002,18 @@ async fn an_adapter_is_quarantined_only_by_a_verdict_on_a_reproduced_mismatch() 
         };
         let output = done(&world.custodian.use_secret(read("o1")).await);
         assert_eq!(output, rtk_custodian::protocol::SEALED);
+        let advice = world
+            .custodian
+            .explain(primary.handle)
+            .await
+            .unwrap()
+            .advice;
+        assert!(
+            advice
+                .iter()
+                .any(|a| a.contains("total_cents") && a.contains("reflection-verdicts.json")),
+            "{advice:?}"
+        );
         if !reproduced {
             verdict("value-rotation-changed", "a reviewer");
             assert_eq!(

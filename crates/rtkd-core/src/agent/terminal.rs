@@ -10,6 +10,7 @@ use crate::release::{ListingRecord, ReleaseConfiguration, read_public};
 use crate::{Error, Result};
 use rtk_adapters::pty::{PtySession, TierCDecision, TierCWrapper, TierCWrapperInputs};
 use rtk_env::Clock;
+use rtk_env::log::{Step, note};
 use rtk_proto::DispatchableMessage;
 use rtk_types::{HasOutcome, WakeTier};
 use std::sync::Arc;
@@ -83,6 +84,12 @@ impl Terminal {
                     return;
                 };
                 self.open = Some((jobs, kept));
+                note!(
+                    Info,
+                    Step::Agent,
+                    "a listed harness runs in its terminal",
+                    principal = agent.runtime.principal()
+                );
                 adapters.update(agent.runtime.principal(), |view| {
                     view.wake_tier = WakeTier::C;
                     view.unavailable = None;
@@ -96,8 +103,15 @@ impl Terminal {
     }
 
     fn fault(&mut self, agent: &Agent, adapters: &Adapters, below: WakeTier, reason: &str) {
-        tracing::warn!(agent = %agent.runtime.principal(), reason, "an agent has no terminal");
         let wait = TICK.saturating_mul(1 << self.faults.min(6)).min(MAX_REST);
+        note!(
+            Warn,
+            Step::Agent,
+            "an agent has no terminal; it is tried again",
+            principal = agent.runtime.principal(),
+            attempt = self.faults,
+            wait
+        );
         self.retry = Instant::now() + wait;
         self.faults = self.faults.saturating_add(1);
         let refused = refusal(&agent.config, reason.to_owned());
@@ -135,7 +149,12 @@ impl Terminal {
                     self.ask(|answer| Job::Write(message, answer)).await
                 }
                 Err(error) => {
-                    tracing::debug!(outcome = %error.outcome(), "a message is not written to a terminal");
+                    note!(
+                        Debug,
+                        Step::Agent,
+                        "a message is not written to a terminal",
+                        outcome = error.outcome()
+                    );
                     false
                 }
             };
@@ -188,7 +207,12 @@ async fn open(config: &AgentConfig, clock: Arc<dyn Clock>) -> Result<PtySession>
             wake_level: wake,
         })
         .map_err(|error| {
-            tracing::warn!(%error, "a tier C listing does not qualify");
+            note!(
+                Refused,
+                Step::Agent,
+                "a harness needs a fresh signed listing of its exact build",
+                outcome = error.outcome()
+            );
             Error::absent(
                 "no fresh signed release record lists this harness, as it is installed, for tier C",
             )
@@ -196,7 +220,12 @@ async fn open(config: &AgentConfig, clock: Arc<dyn Clock>) -> Result<PtySession>
         wrapper
             .launch_in(workspace.as_deref(), clock)
             .map_err(|error| {
-                tracing::warn!(%error, "a listed harness did not start");
+                note!(
+                    Warn,
+                    Step::Agent,
+                    "a listed harness did not start",
+                    outcome = error.outcome()
+                );
                 Error::absent("the listed harness did not start in its tested environment")
             })
     })

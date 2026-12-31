@@ -3,6 +3,7 @@
 //! they compare the field across independent principals, or rotate the value alone, and the
 //! custodian's operator records the verdict. A verdict only takes something away, a field or the
 //! adapter, so it needs no release signature.
+use rtk_env::log::{Step, note};
 use rtk_secrets::twin::{Baseline, Escalation};
 use rtk_types::PrincipalId;
 use serde::{Deserialize, Serialize};
@@ -37,8 +38,7 @@ fn load(directory: &Path) -> crate::Result<Vec<Verdict>> {
 
 impl crate::Custodian {
     /// Take on the operator's verdicts, for good: like every quarantine they are ledger state.
-    /// Then say which suspected fields still wait for a person. Returns what each verdict did, in
-    /// the order of the file.
+    /// Returns what each did, in the order of the file. `explain` names what still waits for one.
     pub async fn judge_reflection(&self, directory: &Path) -> crate::Result<Vec<Escalation>> {
         let verdicts = load(directory)?;
         let judged = if verdicts.is_empty() {
@@ -65,23 +65,25 @@ impl crate::Custodian {
             })
             .await?
         };
-        for (verdict, judged) in verdicts.iter().zip(&judged) {
-            tracing::info!(
-                adapter = verdict.adapter,
-                field = verdict.field,
-                ?judged,
-                "reflection verdict"
+        for (index, judged) in judged.iter().enumerate() {
+            note!(
+                Info,
+                Step::Custodian,
+                "reflection verdict checked",
+                record = index,
+                drops_field = *judged == Escalation::BenignDrop,
+                quarantines_adapter = *judged == Escalation::AdapterQuarantined
             );
         }
         let open = self
-            .read(|state, _| Ok(state.reflection.unjudged()))
+            .read(|state, _| Ok(state.reflection.unjudged().len()))
             .await?;
-        for (adapter, field, principals) in open {
-            tracing::warn!(
-                adapter,
-                field,
-                principals,
-                "a field differed between twins: the adapter needs a review"
+        if open > 0 {
+            note!(
+                Warn,
+                Step::Custodian,
+                "fields that differed between twins need an adapter review",
+                fields = open
             );
         }
         Ok(judged)

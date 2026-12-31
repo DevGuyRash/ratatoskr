@@ -33,6 +33,7 @@ use rtk_adapters::activation::{
 };
 use rtk_adapters::briefing::{Occasion, RUN_LIMIT};
 use rtk_api::dto;
+use rtk_env::log::{Step, note};
 use rtk_sdk::{ActivationEnd, WokenMessage};
 use rtk_types::{
     ActivationId, CustodianClass, EnforcementClass, HasOutcome, Outcome, PrincipalId, ReachClass,
@@ -681,7 +682,12 @@ async fn activate(
                 Ok(true) => continue,
                 Ok(false) => {}
                 Err(error) => {
-                    tracing::warn!(outcome = %error.outcome(), "an agent's terminal delivery failed");
+                    note!(
+                        Warn,
+                        Step::Agent,
+                        "an agent's terminal delivery failed",
+                        outcome = error.outcome()
+                    );
                 }
             }
             if !runs {

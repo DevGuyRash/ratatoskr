@@ -77,7 +77,7 @@ An accepted adapter review gives its operations their own class, at most MRA-3 f
 
 ## Reflection verdicts
 
-When the two credentials of a pair get different answers, the custodian seals the result, drops the field for that one secret and logs `orp-reflection-suspected`. It never draws a conclusion about the adapter by itself. At every start it logs the suspected fields that nobody has judged, with the number of principals each differed for.
+When the two credentials of a pair get different answers, the custodian seals the result, drops the field for that one secret and logs `orp-reflection-suspected`. It never draws a conclusion about the adapter by itself. `rtk explain secret` then names the adapter, the field and the number of principals it differed for, until somebody has judged it.
 
 A person who has looked into one records the verdict as a JSON list in `reflection-verdicts.json` in the custodian's directory and restarts the custodian: `{"adapter", "field", "principals", "baseline", "reviewer", "date"}`. `principals` are ones the reviewer knows to be independent of each other; the custodian must have seen the mismatch with at least two of them. `baseline` is one of these:
 
@@ -86,7 +86,7 @@ A person who has looked into one records the verdict as a JSON list in `reflecti
 | `recurring-per-key-alphabet` | The field takes a few values that recur across independent principals | The field is dropped for every use of the adapter |
 | `value-rotation-unchanged` | It stayed the same when only the value was replaced | The same |
 | `value-rotation-changed` | It changed when only the value was replaced, so it depends on the secret | Every use of the adapter is refused |
-| `undetermined` | Nothing that tells the two apart | None; the warning stays |
+| `undetermined` | Nothing that tells the two apart | None; the advice stays |
 
 A verdict stays in force when the file is removed. It can only take away, so it needs no release signature.
 

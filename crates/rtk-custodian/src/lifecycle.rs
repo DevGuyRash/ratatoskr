@@ -534,6 +534,24 @@ impl Custodian {
                 "{ROTATE_AT_SOURCE}: revoking or burning does not un-disclose a value that was ever usable in a contained use by an agent, reached an echoing destination, matched in scrubbing, or was readable"
             ));
         }
+        let (dropped, suspected) = self
+            .read(|state, _| {
+                let dropped = state
+                    .twins
+                    .get(&record.bundle.policy.handle)
+                    .map(|gate| gate.dropped().clone())
+                    .unwrap_or_default();
+                Ok((dropped, state.reflection.unjudged()))
+            })
+            .await?;
+        for (adapter, field, principals) in suspected {
+            if dropped.contains(&field) {
+                advice.push(format!(
+                    "have the adapter {adapter} reviewed: its field {field} differed between the two credentials, so far for {principals} principals here; the reviewer's verdict goes into {}",
+                    crate::adapter::reflection::FILE
+                ));
+            }
+        }
         let mut residuals = vec![
             "T-ROOT: the attestation root, the hardware vendor and V".to_owned(),
             "T-CODE: correctness of the measured custodian code".to_owned(),
