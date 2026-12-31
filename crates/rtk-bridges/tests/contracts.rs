@@ -1,6 +1,7 @@
 use rtk_bridges::{Platform, identity::*, notice::*, platform::*, store::BridgeStore};
 use rtk_crypto::{ComputePool, KeyClass, SeededRng, SigningKey};
 use rtk_types::{DeviceId, DurationMs, HasOutcome, Outcome, PrincipalId, SpaceId, Timestamp};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 fn pool() -> Arc<ComputePool> {
@@ -287,7 +288,13 @@ async fn links_and_operations_require_a_signed_single_use_device_ceremony() {
     };
     assert!(matches!(start_offer(None, false), StartOffer::BridgedOnly));
     let (p, code) = ids
-        .challenge(account.clone(), principal, now, &mut rng)
+        .challenge(
+            account.clone(),
+            Default::default(),
+            principal,
+            now,
+            &mut rng,
+        )
         .await
         .unwrap();
     let c = confirmation(&p, &key, device.device, now);
@@ -332,6 +339,30 @@ async fn links_and_operations_require_a_signed_single_use_device_ceremony() {
         Identities::new(store).linked(&account).await.unwrap(),
         Some(link.clone())
     );
+    // In an encrypted room the ceremony binds the devices that could read the code, and no other.
+    let matrix = Account {
+        platform: Platform::Matrix,
+        workspace: "https://matrix.example".into(),
+        user: "@human:matrix.example".into(),
+    };
+    let keys: BTreeSet<String> = ["cGlubmVk".to_owned()].into();
+    let (p, code) = ids
+        .challenge(matrix, keys, principal, now, &mut rng)
+        .await
+        .unwrap();
+    assert!(
+        rtk_bridges::identity::render(&p)
+            .unwrap()
+            .contains("\"cGlubmVk\"")
+    );
+    let c = confirmation(&p, &key, device.device, now);
+    let bound = ids
+        .confirm_link(p.id, code.as_str(), Some(&c), &device, now)
+        .await
+        .unwrap();
+    assert!(bound.holds(Some("cGlubmVk".into())));
+    assert!(!bound.holds(Some("YW5vdGhlcg".into())));
+    assert!(!bound.holds(None) && !link.holds(Some("cGlubmVk".into())));
     assert!(
         matches!(start_offer(Some(&link),true),StartOffer::NativeOrBridged{principal:p}if p==principal)
     );
@@ -369,7 +400,7 @@ async fn links_and_operations_require_a_signed_single_use_device_ceremony() {
             .is_err()
     );
     let (p, code) = ids
-        .challenge(account, principal, now, &mut rng)
+        .challenge(account, Default::default(), principal, now, &mut rng)
         .await
         .unwrap();
     let c = confirmation(&p, &key, device.device, now);

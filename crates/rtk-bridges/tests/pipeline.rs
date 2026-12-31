@@ -1271,7 +1271,13 @@ where
     };
     let (proposal, code) = ingest
         .identities
-        .challenge(linked_account, bob.principal, pki.now(), &mut link_rng)
+        .challenge(
+            linked_account,
+            Default::default(),
+            bob.principal,
+            pki.now(),
+            &mut link_rng,
+        )
         .await
         .unwrap();
     let confirmation = rtk_proto::Signed::sign(

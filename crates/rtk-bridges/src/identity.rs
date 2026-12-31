@@ -9,6 +9,7 @@ use rtk_proto::{
 };
 use rtk_types::{DeviceId, DurationMs, Outcome, PrincipalId, ProposalId, Timestamp};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Account {
@@ -74,10 +75,43 @@ pub struct LinkedAccount {
     pub principal: PrincipalId,
     pub device: DeviceId,
     pub linked_at: Timestamp,
+    /// The keys of the devices that alone could read the code, where it was said in an encrypted room.
+    /// The ceremony bound them to the principal (PRD §4.11).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub keys: BTreeSet<String>,
+}
+impl LinkedAccount {
+    /// Whether the device with this pinned key was bound with the account.
+    pub fn holds(&self, key: Option<String>) -> bool {
+        key.is_some_and(|key| self.keys.contains(&key))
+    }
+}
+/// What the decision of a link names: the account, and the device keys bound with it.
+pub(crate) fn link_decision(account: &Account, keys: &BTreeSet<String>) -> Result<Vec<u8>> {
+    if keys.is_empty() {
+        rtk_codec::to_vec(account)
+    } else {
+        rtk_codec::to_vec(&(account, keys))
+    }
+    .map_err(malformed)
+}
+fn read_link_decision(decision: &[u8]) -> Result<(Account, BTreeSet<String>)> {
+    let (account, keys) = match rtk_codec::from_slice::<Account>(decision) {
+        Ok(account) => (account, BTreeSet::new()),
+        Err(_) => rtk_codec::from_slice(decision).map_err(malformed)?,
+    };
+    account.validate()?;
+    if keys.len() > 64 || link_decision(&account, &keys)? != decision {
+        return Err(Outcome::Malformed.into());
+    }
+    keys.iter().try_for_each(|key| check_id(key))?;
+    Ok((account, keys))
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct Challenge {
     account: Account,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    keys: BTreeSet<String>,
     proposal: Proposal,
     code_digest: [u8; 32],
     used: bool,
@@ -97,9 +131,12 @@ impl Identities {
     pub fn new(store: BridgeStore) -> Self {
         Self { store }
     }
+    /// Begin to link `account`. `keys` are of the devices that alone can read the code, where it is
+    /// said in an encrypted room.
     pub async fn challenge(
         &self,
         account: Account,
+        keys: BTreeSet<String>,
         principal: PrincipalId,
         now: Timestamp,
         rng: &mut (dyn Rng + Send),
@@ -116,7 +153,7 @@ impl Identities {
             id,
             class: CeremonyClass::PlatformAccountLink,
             principal,
-            decision: rtk_codec::to_vec(&account).map_err(malformed)?,
+            decision: link_decision(&account, &keys)?,
             created_at: now,
             expiry: now.saturating_add(DurationMs::from_mins(5)),
         };
@@ -125,6 +162,7 @@ impl Identities {
                 key("link-code", &id)?,
                 Challenge {
                     account,
+                    keys,
                     proposal: proposal.clone(),
                     code_digest: rtk_crypto::sha256(code.as_str().as_bytes()),
                     used: false,
@@ -155,6 +193,7 @@ impl Identities {
             principal: device.principal,
             device: device.device,
             linked_at: now,
+            keys: challenge.keys.clone(),
         };
         let output = link.clone();
         let proof = confirmation
@@ -243,10 +282,18 @@ fn visible(json: &str) -> String {
 pub fn render(proposal: &Proposal) -> Result<String> {
     match proposal.class {
         CeremonyClass::PlatformAccountLink => {
-            let a: Account = rtk_codec::from_slice(&proposal.decision).map_err(malformed)?;
-            a.validate()?;
+            let (a, keys) = read_link_decision(&proposal.decision)?;
+            let bound = if keys.is_empty() {
+                String::new()
+            } else {
+                let keys: Vec<_> = keys.iter().map(|key| format!("{key:?}")).collect();
+                format!(
+                    " The code went, encrypted, to the devices with these keys alone, and in an encrypted room only what they say is shown as yours: {}.",
+                    keys.join(", ")
+                )
+            };
             Ok(format!(
-                "Link {} account {:?} in {:?} to you, {}. What it says is then shown as yours. Messages via this account remain only as authentic as the platform account. Typed operations still require confirmation on your enrolled device.",
+                "Link {} account {:?} in {:?} to you, {}. What it says is then shown as yours. Messages via this account remain only as authentic as the platform account. Typed operations still require confirmation on your enrolled device.{bound}",
                 a.platform.display_name(),
                 a.user,
                 a.workspace,

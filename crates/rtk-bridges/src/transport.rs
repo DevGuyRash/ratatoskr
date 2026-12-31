@@ -7,7 +7,7 @@ use rtk_custodian::protocol::{GateAnswer, GateCall, UseCall};
 use rtk_env::log::{Step, note};
 use rtk_sdk::{CallResult, EffectPermit, ExternalResponse};
 use rtk_types::{Outcome, SecretHandleId};
-use std::{future::Future, path::PathBuf, sync::Arc};
+use std::{collections::BTreeSet, future::Future, path::PathBuf, sync::Arc};
 
 use rtk_custodian::adapter::platform::{Output, Profile, Relay, Request};
 const SEALED_FILE: &str = "https://matrix.invalid/encrypted/";
@@ -245,6 +245,34 @@ impl<A: BoundUseAuthorizer, G: Gate> PlatformTransport for CustodianPlatform<A, 
         let answer: serde_json::Value =
             serde_json::from_slice(&bytes).map_err(crate::error::malformed)?;
         Ok(answer.get("private").and_then(serde_json::Value::as_bool) == Some(true))
+    }
+    async fn keys_of(
+        &self,
+        registration: &crate::registration::Registration,
+        user: &str,
+    ) -> Result<BTreeSet<String>> {
+        let config = registration.config();
+        if !config.matrix_relay() {
+            return Ok(BTreeSet::new());
+        }
+        let request = Request::MatrixRelay {
+            registration: config.id,
+            room: config.target.clone(),
+            action: Relay::Keys { user: user.into() },
+        };
+        let credential = config.credential.ok_or(Outcome::CapabilityAbsent)?;
+        let (status, bytes) = self.use_bound(credential, request, None).await?;
+        if status != 200 {
+            return Err(Outcome::TargetUnavailable.into());
+        }
+        let mut answer: serde_json::Value =
+            serde_json::from_slice(&bytes).map_err(crate::error::malformed)?;
+        let keys: BTreeSet<String> =
+            serde_json::from_value(answer["keys"].take()).map_err(crate::error::malformed)?;
+        if keys.is_empty() {
+            return Err(Outcome::Malformed.into());
+        }
+        Ok(keys)
     }
     fn request(
         &self,

@@ -1,6 +1,8 @@
 //! Matrix relay-sealed attachment (§17.6, §22.3–4, §25 E3). A dedicated Matrix
 //! device per attachment. The SDK owns all cryptography and the custodian owns
 //! the device, authenticated HTTP, and the irreversible end of local access.
+#[cfg(feature = "postgres")]
+mod pg;
 mod store;
 use super::{
     transfer::{effect_id, field, json_bytes, object, segment, whole},
@@ -71,16 +73,24 @@ fn parse<T: serde::de::DeserializeOwned>(v: Value) -> Result<T> {
 }
 
 impl Custodian {
+    /// Where this custodian keeps its Matrix devices.
+    async fn devices(&self) -> store::Db {
+        match &self.inner.store {
+            crate::store::Store::Sqlite(db) => store::Db::Sqlite(db.clone()),
+            #[cfg(feature = "postgres")]
+            crate::store::Store::Postgres(pool, _) => {
+                let fencing = self.inner.durable.lock().await.anchor.head().fencing;
+                store::Db::Postgres(pool.clone(), fencing)
+            }
+        }
+    }
+
     pub(crate) async fn retire_matrix(
         &self,
         handle: SecretHandleId,
         through: Generation,
     ) -> Result<()> {
-        let db = match &self.inner.store {
-            crate::store::Store::Sqlite(db) => db.clone(),
-            #[cfg(feature = "postgres")]
-            _ => return Ok(()),
-        };
+        let db = self.devices().await;
         let _exclusive = self.inner.platform_sessions.2.lock().await;
         if let Some(name) = store::DeviceStore::owner(db.clone(), handle.to_string(), through.0)
             .await
@@ -118,16 +128,7 @@ impl Custodian {
         if route.room != room || route.device.is_empty() || route.pins.is_empty() {
             return Err(outside());
         }
-        let db = match &self.inner.store {
-            crate::store::Store::Sqlite(db) => db.clone(),
-            #[cfg(feature = "postgres")]
-            _ => {
-                return Err(Error::new(
-                    Outcome::CapabilityAbsent,
-                    "Matrix requires a single local device custodian",
-                ));
-            }
-        };
+        let db = self.devices().await;
         let room = RoomId::parse(room).map_err(|_| outside())?;
         let account = UserId::parse(&plan.account).map_err(|_| outside())?;
         let name = format!(
@@ -209,7 +210,8 @@ impl Custodian {
         client.upload().await?;
         let bytes = match action {
             Relay::End => return Err(outside()),
-            Relay::Post { text, files } => client.post(text, files).await?,
+            Relay::Post { text, files, only } => client.post(text, files, only.as_deref()).await?,
+            Relay::Keys { user } => client.pinned(user).await?,
             Relay::Read { since, from, late } => {
                 client.read(since.as_deref(), from.as_deref(), late).await?
             }
@@ -308,7 +310,8 @@ impl Client<'_> {
             .await
             .map_err(failed)
     }
-    async fn prepare(&self) -> Result<()> {
+    /// Who is in the room besides the bridge.
+    async fn members(&self) -> Result<Vec<OwnedUserId>> {
         let joined = self.get(&format!("{}/joined_members", self.base)).await?;
         let members = joined["joined"].as_object().ok_or_else(fixed_error)?;
         if !members.contains_key(self.machine.user_id().as_str()) {
@@ -321,6 +324,27 @@ impl Client<'_> {
             .collect::<Result<_>>()?;
         if users.is_empty() {
             return Err(outside());
+        }
+        Ok(users)
+    }
+    /// The keys that the credential's creator pinned for `user`, where nobody else reads along: what
+    /// is said to them there reaches the holder of one of these keys and nobody else.
+    async fn pinned(&self, user: &str) -> Result<Zeroizing<Vec<u8>>> {
+        self.alone(&self.members().await?, user)?;
+        let pins = self.route.pins.get(user).ok_or_else(outside)?;
+        let keys: Vec<_> = pins.values().collect();
+        Ok(Zeroizing::new(json_bytes(&json!({"keys": keys}))?))
+    }
+    fn alone(&self, members: &[OwnedUserId], user: &str) -> Result<()> {
+        if !matches!(members, [only] if only.as_str() == user) {
+            return Err(Error::denied("Others are in this Matrix room"));
+        }
+        Ok(())
+    }
+    async fn prepare(&self, only: Option<&str>) -> Result<()> {
+        let users = self.members().await?;
+        if let Some(user) = only {
+            self.alone(&users, user)?;
         }
         let keys = self.query(&users).await?;
         let mut recipients = std::collections::BTreeSet::new();
@@ -435,8 +459,13 @@ impl Client<'_> {
         }
         Ok(())
     }
-    async fn post(&self, text: &str, files: &[File]) -> Result<Zeroizing<Vec<u8>>> {
-        self.prepare().await?;
+    async fn post(
+        &self,
+        text: &str,
+        files: &[File],
+        only: Option<&str>,
+    ) -> Result<Zeroizing<Vec<u8>>> {
+        self.prepare(only).await?;
         let mut events = Vec::new();
         if !text.is_empty() || files.is_empty() {
             events.push(json!({"msgtype":"m.text","body":text}));
@@ -494,7 +523,12 @@ impl Client<'_> {
         Ok(v)
     }
 
-    async fn open(&self, event: &Value, listing: &Value) -> Result<(Value, &'static str)> {
+    /// What `event` says, how its device stands, and the device's key where it is a pinned one.
+    async fn open(
+        &self,
+        event: &Value,
+        listing: &Value,
+    ) -> Result<(Value, &'static str, Option<String>)> {
         let raw = parse(event.clone())?;
         let clear = self
             .machine
@@ -508,6 +542,7 @@ impl Client<'_> {
             })?;
         let info = &clear.encryption_info;
         let mut status = "unverified device";
+        let mut key = None;
         if let Some(id) = &info.sender_device
             && let Some(pin) = self
                 .route
@@ -544,6 +579,7 @@ impl Client<'_> {
                 && info.forwarder.is_none()
             {
                 status = "pinned device";
+                key = Some(pin.clone());
             }
         }
         let content: Value = serde_json::from_str(clear.event.json().get()).map_err(failed)?;
@@ -552,12 +588,12 @@ impl Client<'_> {
         {
             return Err(outside());
         }
-        Ok((content, status))
+        Ok((content, status, key))
     }
 
     async fn file(&self, id: &str) -> Result<Zeroizing<Vec<u8>>> {
         let event = self.event(id).await?;
-        let (clear, _) = self.open(&event, &Value::Null).await?;
+        let (clear, _, _) = self.open(&event, &Value::Null).await?;
         let file = &clear["content"]["file"];
         let uri = file["url"]
             .as_str()
@@ -696,6 +732,7 @@ impl Client<'_> {
                 continue;
             }
             let mut content = json!({});
+            let mut pinned = None;
             if event["type"] == "m.room.redaction" {
                 let target = event
                     .pointer("/content/redacts")
@@ -705,7 +742,7 @@ impl Client<'_> {
                 waiting.retain(|v| v != target);
                 content["body"] = json!(format!("[Matrix redaction of {target}]"));
             } else {
-                let (clear, trust) = match self.open(&event, &devices).await {
+                let (clear, trust, key) = match self.open(&event, &devices).await {
                     Ok(result) => result,
                     Err(error) => {
                         if error.outcome == Outcome::DecryptFailed
@@ -720,6 +757,7 @@ impl Client<'_> {
                         continue;
                     }
                 };
+                pinned = key;
                 let msg = &clear["content"];
                 let edit = msg.pointer("/m.relates_to/rel_type") == Some(&json!("m.replace"));
                 let body = if edit { &msg["m.new_content"] } else { msg };
@@ -749,7 +787,7 @@ impl Client<'_> {
                 }
             }
             // Project only the message. The encrypted attachment's key stays here.
-            chunk.push(json!({"type":"m.room.message","event_id":id,"sender":event["sender"],"origin_server_ts":event["origin_server_ts"],"content":content}));
+            chunk.push(json!({"type":"m.room.message","event_id":id,"sender":event["sender"],"origin_server_ts":event["origin_server_ts"],"content":content,"pinned":pinned}));
         }
         Ok(Zeroizing::new(json_bytes(
             &json!({"next":next,"from":end,"late":waiting,"chunk":chunk,"undecryptable":refused}),

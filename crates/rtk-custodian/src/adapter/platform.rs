@@ -257,9 +257,16 @@ pub enum Relay {
     Post {
         text: String,
         files: Vec<File>,
+        /// Refused unless this person is alone in the room with the bridge.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        only: Option<String>,
     },
     File {
         event: String,
+    },
+    /// The device keys pinned for this person, who has to be alone in the room with the bridge.
+    Keys {
+        user: String,
     },
     End,
 }
@@ -309,7 +316,13 @@ impl Request {
             Self::MatrixRelay { room, action, .. } => {
                 atom(room, 256)?;
                 match action {
-                    Relay::Post { text, files } => validate_post(text, files)?,
+                    Relay::Post { text, files, only } => {
+                        if let Some(user) = only {
+                            atom(user, 256)?;
+                        }
+                        validate_post(text, files)?;
+                    }
+                    Relay::Keys { user } => atom(user, 256)?,
                     Relay::File { event } => atom(event, 256)?,
                     Relay::Read { since, from, late } => {
                         if late.len() > 128 {
@@ -463,7 +476,7 @@ impl Request {
             Self::MatrixRelay { action, .. } => match action {
                 Relay::Post { .. } => "send",
                 Relay::File { .. } => "download",
-                Relay::Read { .. } | Relay::End => "receive",
+                Relay::Read { .. } | Relay::Keys { .. } | Relay::End => "receive",
             },
             Self::Notify { .. } => "notify",
             Self::Mail { .. }

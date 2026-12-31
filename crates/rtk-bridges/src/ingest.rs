@@ -204,6 +204,14 @@ impl VerifiedEvent {
         }
         .map(Timestamp::from_millis)
     }
+    /// The pinned key of the device that said it, where an encrypted room showed it.
+    fn pinned_key(&self) -> Option<String> {
+        if self.platform != Platform::Matrix {
+            return None;
+        }
+        let json: serde_json::Value = serde_json::from_slice(&self.body).ok()?;
+        json.get("pinned_key")?.as_str().map(str::to_owned)
+    }
     /// Whether the sender's client waits for an answer: a Teams `adaptiveCard/action`, a slash
     /// command of Slack's, and any Discord interaction. None is what a socket brought, which has
     /// been answered there.
@@ -750,8 +758,8 @@ impl Ingest {
                 .slack_mentions(&message.account.workspace, &message.text)
                 .await?;
         }
-        if !registration.config().matrix_relay()
-            && let Some(link) = self.identities.linked(&message.account).await?
+        if let Some(link) = self.identities.linked(&message.account).await?
+            && (!registration.config().matrix_relay() || link.holds(event.pinned_key()))
         {
             message.trust = Trust::Linked {
                 principal: link.principal,
@@ -874,8 +882,8 @@ impl Ingest {
                 .slack_mentions(&message.account.workspace, &message.text)
                 .await?;
         }
-        if !registration.config().matrix_relay()
-            && let Some(link) = self.identities.linked(&message.account).await?
+        if let Some(link) = self.identities.linked(&message.account).await?
+            && (!registration.config().matrix_relay() || link.holds(event.pinned_key()))
         {
             message.trust = Trust::Linked {
                 principal: link.principal,

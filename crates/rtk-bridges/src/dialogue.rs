@@ -293,6 +293,7 @@ use crate::mirror::fresh_request;
 use crate::outbound::{Delivery, PlatformTransport};
 use crate::registration::Registration;
 use crate::store::{BridgeStore, get, key, put};
+use rtk_env::log::{Step, note};
 use rtk_sdk::{EffectOutcome, EffectRunner};
 use rtk_types::RequestId;
 
@@ -761,9 +762,28 @@ impl<T: PlatformTransport> Bridge<T> {
         if progress.as_ref().is_none_or(|p| !p.delivered && !planned) {
             // The code exists only in the delivery that carries it: a challenge whose delivery
             // was never planned is made again.
+            let keys = match self.transport.keys_of(registration, &account.user).await {
+                Ok(keys) => keys,
+                Err(error) => {
+                    note!(
+                        Refused,
+                        Step::Bridge,
+                        "a link code is said only in an encrypted room the person shares with the bridge alone",
+                        registration = config.id,
+                        outcome = error.0
+                    );
+                    return Err(error);
+                }
+            };
             let (proposal, code) = self
                 .identities()
-                .challenge(account.clone(), record.sender, now, &mut rtk_crypto::OsRng)
+                .challenge(
+                    account.clone(),
+                    keys,
+                    record.sender,
+                    now,
+                    &mut rtk_crypto::OsRng,
+                )
                 .await?;
             text = Some(format!(
                 "Your Ratatoskr link code is {}. Enter it on a device you have enrolled to link \
@@ -1143,7 +1163,7 @@ impl BridgeStore {
                     && proposal.class == rtk_proto::CeremonyClass::PlatformAccountLink
                     && link.account == origin.account
                     && proposal.decision
-                        == rtk_codec::to_vec(&origin.account).map_err(malformed)? =>
+                        == crate::identity::link_decision(&link.account, &link.keys)? =>
             {
                 // A missing device is not proof of zero enrollment. In particular
                 // never reduce a linked pair to a one-person vote on that basis.

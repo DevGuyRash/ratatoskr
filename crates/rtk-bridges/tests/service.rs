@@ -1164,7 +1164,7 @@ async fn a_burn_after_the_bridge_left_only_withdraws_the_matching_post() {
         bridge: s.bridge.clone(),
         source: Connection(Default::default()),
         files: NoFiles,
-        spaces: vec![s.space],
+        spaces: vec![s.served()],
         pair_template: s.world.pki.template(rtk_policy::SpaceTemplate::Team),
     };
     s.opts_in(&s.alice, &s.a).await;

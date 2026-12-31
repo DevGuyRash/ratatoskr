@@ -140,6 +140,7 @@ impl<A: BoundUseAuthorizer, G: Gate> CustodianPlatform<A, G> {
                 let mut value = self
                     .matrix_event(&config.namespace, &config.target, None, event)?
                     .ok_or(crate::Error(Outcome::PolicyDenied))?;
+                value["pinned_key"] = event["pinned"].clone();
                 if event["content"]["encrypted_file"] == true {
                     let id = event["event_id"]
                         .as_str()

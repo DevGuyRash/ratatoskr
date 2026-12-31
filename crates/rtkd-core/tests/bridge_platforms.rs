@@ -959,18 +959,7 @@ impl Running {
     ) {
         let account = format!("{workspace}/{user}");
         let before = self.fake.posts().len();
-        let request = BridgeLinkRequest {
-            principal: self.base.bob.principal,
-            registration: self.view.registration,
-            platform_account: account,
-            proposal: None,
-            code: None,
-            confirmation: None,
-        };
-        let held = completed(self.bob.call::<ops::BridgeLink>(&request).await.reply)
-            .proposal
-            .decode()
-            .unwrap();
+        let (request, held) = self.begins_link(account).await;
         let said = self
             .fake
             .posts()
@@ -990,6 +979,30 @@ impl Running {
             .and_then(|rest| rest.split('.').next())
             .unwrap()
             .to_owned();
+        self.confirms_link(request, held, code).await;
+    }
+    /// Bob asks to link `account`, and the bridge has said the code.
+    async fn begins_link(&self, account: String) -> (BridgeLinkRequest, rtk_proto::Proposal) {
+        let request = BridgeLinkRequest {
+            principal: self.base.bob.principal,
+            registration: self.view.registration,
+            platform_account: account,
+            proposal: None,
+            code: None,
+            confirmation: None,
+        };
+        let held = completed(self.bob.call::<ops::BridgeLink>(&request).await.reply)
+            .proposal
+            .decode()
+            .unwrap();
+        (request, held)
+    }
+    async fn confirms_link(
+        &self,
+        request: BridgeLinkRequest,
+        held: rtk_proto::Proposal,
+        code: String,
+    ) {
         let rendered = rtk_bridges::identity::render(&held).unwrap();
         let confirmation = confirmation(
             &self.base.bob,
@@ -4505,17 +4518,60 @@ async fn encrypted_matrix() {
         r.fake.matrix_ciphertexts()[2]["content"]["session_id"]
     );
     assert_eq!(r.fake.matrix_shares(), [peer.as_str()]);
+    // Bob says that this account is his. The code goes, encrypted, to its pinned device alone, and the
+    // ceremony names that device's key.
+    let (request, held) = r.begins_link(format!("{}/{peer}", known::HOMESERVER)).await;
+    let pin = keys["device_keys"]["keys"]["ed25519:PEER"]
+        .as_str()
+        .unwrap();
+    assert!(
+        rtk_bridges::identity::render(&held)
+            .unwrap()
+            .contains(&format!("{pin:?}"))
+    );
+    let said = r.fake.matrix_ciphertexts();
+    assert_eq!(said.len(), 4);
+    assert_eq!(r.fake.matrix_shares(), [peer.as_str()]);
+    let sync = EncryptionSyncChanges {
+        to_device_events: from_value(json!(r.fake.matrix_inbox())).unwrap(),
+        changed_devices: &Default::default(),
+        one_time_keys_counts: &Default::default(),
+        unused_fallback_keys: None,
+        next_batch_token: None,
+    };
+    client.receive_sync_changes(sync, &settings).await.unwrap();
+    let clear = client
+        .decrypt_room_event(&from_value(said[3].clone()).unwrap(), room, &settings)
+        .await
+        .unwrap();
+    let clear: Value = serde_json::from_str(clear.event.json().get()).unwrap();
+    let code = clear["content"]["body"]
+        .as_str()
+        .and_then(|text| text.split("link code is ").nth(1))
+        .and_then(|rest| rest.split('.').next())
+        .expect("the code is in the encrypted room")
+        .to_owned();
+    r.confirms_link(request, held, code).await;
+    send(json!({"msgtype":"m.text","body":"this is Bob"})).await;
+    let heard = r.hears("[Matrix pinned device] this is Bob").await;
+    assert_eq!(
+        heard["trust"]["Linked"]["principal"],
+        serde_json::to_value(r.base.bob.principal).unwrap()
+    );
     r.fake.matrix_peer(json!([]));
     send(json!({"msgtype":"m.text","body":"missing device listing"})).await;
-    r.hears("[Matrix unverified device] missing device listing")
+    // The account is Bob's still, but nothing shows that his device said this.
+    let heard = r
+        .hears("[Matrix unverified device] missing device listing")
         .await;
+    assert_eq!(heard["trust"], "BridgeAsserted");
     let replaced = OlmMachine::new(peer, device_id!("PEER")).await;
     r.fake.matrix_peer(json!([publish(&replaced).await]));
     send(json!({"msgtype":"m.text","body":"changed listing"})).await;
     r.hears("[Matrix changed device key] changed listing").await;
     r.bob_says("no delivery on a changed key").await;
     tokio::time::sleep(ROUND).await;
-    assert_eq!(r.fake.matrix_ciphertexts().len(), 3);
+    assert_eq!(r.fake.matrix_ciphertexts().len(), 4);
     assert!(r.fake.matrix_shares().is_empty());
     r.fake.matrix_peer(json!([keys]));
     r.burn(message).await;

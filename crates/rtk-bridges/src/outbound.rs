@@ -21,7 +21,7 @@ use rtk_types::{
 };
 use rtk_webhooks::workers::Workers;
 use serde::{Deserialize, Serialize};
-use std::{future::Future, sync::Arc};
+use std::{collections::BTreeSet, future::Future, sync::Arc};
 
 pub use crate::notice::SECRET_PLACEHOLDER;
 pub const WITHHELD_PLACEHOLDER: &str = "a message you cannot see here; open it in a native client,";
@@ -131,6 +131,22 @@ pub trait PlatformTransport: Send + Sync {
         let _ = credential;
         async { Ok(true) }
     }
+    /// The keys that alone can read what `registration` says to `user`, where its room is encrypted.
+    /// Refused while somebody else is in that room.
+    fn keys_of(
+        &self,
+        registration: &Registration,
+        user: &str,
+    ) -> impl Future<Output = Result<BTreeSet<String>>> + Send {
+        let relay = registration.config().matrix_relay();
+        let _ = user;
+        async move {
+            if relay {
+                return Err(Outcome::CapabilityAbsent.into());
+            }
+            Ok(BTreeSet::new())
+        }
+    }
 }
 /// A transport shared by the outbound posts and the inbound reads of one platform account.
 impl<T: PlatformTransport + ?Sized> PlatformTransport for Arc<T> {
@@ -150,6 +166,13 @@ impl<T: PlatformTransport + ?Sized> PlatformTransport for Arc<T> {
     }
     fn private(&self, credential: SecretHandleId) -> impl Future<Output = Result<bool>> + Send {
         (**self).private(credential)
+    }
+    fn keys_of(
+        &self,
+        registration: &Registration,
+        user: &str,
+    ) -> impl Future<Output = Result<BTreeSet<String>>> + Send {
+        (**self).keys_of(registration, user)
     }
 }
 /// Real-time domain decisions. Called again before each network call, including retries;
@@ -577,6 +600,19 @@ impl Delivery {
                                     bytes: f.bytes.clone(),
                                 })
                                 .collect(),
+                            only: None,
+                        },
+                    });
+                }
+                // The room is the one address there, so it has to be theirs alone.
+                Body::Direct { user, text } => {
+                    return native_request(Request::MatrixRelay {
+                        registration: registration.config.id,
+                        room: target,
+                        action: rtk_custodian::adapter::platform::Relay::Post {
+                            text: text.clone(),
+                            files: Vec::new(),
+                            only: Some(user.clone()),
                         },
                     });
                 }
