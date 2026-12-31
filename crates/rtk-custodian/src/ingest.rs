@@ -1337,7 +1337,9 @@ impl Custodian {
         } else {
             rtk_secrets::ledger::import_entropy(request.declared_entropy_bits, estimated)
         };
-        let value = value.with_entropy(entropy);
+        let value = value
+            .with_entropy(entropy)
+            .with_issuer_expires(issuer_expires);
         self.check_creation(creator, &request, &bundle, &value)?;
         if self.names_others(creator.principal, &request.recipients) {
             // Imported values wait for activation. Created values need prior approval.

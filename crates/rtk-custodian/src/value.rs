@@ -8,6 +8,7 @@ pub(crate) struct SecretValue {
     bytes: Zeroizing<Vec<u8>>,
     entropy: Option<u32>,
     proof_key: Option<crate::dpop::ProofKey>,
+    issuer_expires: Option<rtk_types::Timestamp>,
 }
 
 impl SecretValue {
@@ -16,6 +17,7 @@ impl SecretValue {
             bytes,
             entropy: None,
             proof_key: None,
+            issuer_expires: None,
         }
     }
     /// The bytes, for the custodian's own injection, signature, MAC, decryption or sealing.
@@ -37,12 +39,21 @@ impl SecretValue {
         self.proof_key = key;
         self
     }
+    /// When its issuer lets this value end by itself.
+    pub(crate) fn issuer_expires(&self) -> Option<rtk_types::Timestamp> {
+        self.issuer_expires
+    }
+    pub(crate) fn with_issuer_expires(mut self, at: Option<rtk_types::Timestamp>) -> Self {
+        self.issuer_expires = at;
+        self
+    }
     /// A second copy for work that outlives this one, with all that belongs to the value.
     pub(crate) fn copy(&self) -> Self {
         let owned = |bytes: &[u8]| Zeroizing::new(bytes.to_vec());
         Self {
             bytes: owned(self.expose()),
             entropy: self.entropy,
+            issuer_expires: self.issuer_expires,
             proof_key: self
                 .proof_key()
                 .map(|key| crate::dpop::ProofKey::from_pkcs8(owned(key.expose()))),

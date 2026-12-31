@@ -5847,6 +5847,93 @@ async fn revoke_during_the_first_pair_withholds_the_answer_and_prevents_reissue(
     assert!(answer.ledger.is_some());
 }
 
+/// R-IND′: a value its issuer has ended is evidenced dead, also at a recipient's custodian, which
+/// never spoke with the issuer. Two live ones are the limit, so the third token comes in only then.
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn a_recipient_counts_a_replaced_token_only_until_its_issuer_ends_it() {
+    use rtk_types::DeviceId;
+    let world = World::start(true).await;
+    world.custodian.vouch_for_recipients();
+    world.acme.lock().unwrap().issued = (0..3)
+        .map(|n| format!("acme_{n}{}", data_encoding::HEXLOWER.encode(&random16())))
+        .collect();
+    let env = Env::new();
+    let receiver = Custodian::open(env.config()).await.unwrap();
+    let key = receiver.identity().custodian_key;
+    let mut facts = world.creator.facts(IngestOrigin::Exchange);
+    facts
+        .relay_signers
+        .push((world.key(), world.custodian.identity().statement_key));
+    let mut token = policy(
+        &world.creator,
+        key,
+        SecretKind::Token,
+        vec![get_order(world.fake.destination(), MraClass::Mra3, None)],
+        None,
+        env.now(),
+    );
+    token.recipients[0].device = Some(DeviceId::from_bytes([AGENT; 16]));
+    for generation in 1..=3 {
+        if generation == 3 {
+            // The issuer's hour is over for the first two.
+            for clock in [&world.env.clock, &env.clock] {
+                clock.advance(rtk_types::DurationMs::from_mins(61));
+            }
+        }
+        let now = env.now();
+        token.generation = Generation(generation);
+        token.lineage = rtk_types::LineageId::from_bytes(random16());
+        token.expires = now.saturating_add(rtk_types::DurationMs::from_mins(30));
+        let device = device_key();
+        let mut confirmed = world
+            .creator
+            .confirm_with_grants(&device, &token, &[], now)
+            .statement;
+        confirmed.class = rtk_proto::CeremonyClass::SecretActivation;
+        let approval = rtk_custodian::ingest::CreationApproval {
+            confirmation: rtk_proto::Signed::sign(confirmed, &device).unwrap(),
+            device_key: device.verifying_key(),
+            grants: vec![],
+            delivery: Default::default(),
+        };
+        let spec = ExchangeSpec {
+            token_url: format!("{}/token", world.fake.origin),
+            client_id: "ratatoskr".into(),
+            code: format!("c{generation}").as_str().into(),
+            redirect_uri: "https://localhost/callback".into(),
+            code_verifier: None,
+            twin: None,
+            attempt_id: AttemptId::from_bytes(random16()),
+            ext_key: ExtKey(random32()),
+            settlement_url: None,
+        };
+        let request = world
+            .creator
+            .request(&token, IngestOrigin::Exchange, key, 0, now);
+        let answer = world
+            .custodian
+            .exchange_confirmed(&world.creator.context(), request, spec, Some(&approval))
+            .await;
+        receiver
+            .accept(sealed(answer), facts.clone())
+            .await
+            .unwrap_or_else(|error| panic!("generation {generation}: {error:?}"));
+        let labels = receiver
+            .explain(token.handle)
+            .await
+            .unwrap()
+            .handle
+            .labels()
+            .join("\n");
+        assert_eq!(
+            labels.contains("previous key unevidenced"),
+            generation == 2,
+            "generation {generation}: {labels}"
+        );
+    }
+}
+
 #[cfg(feature = "test-support")]
 #[tokio::test]
 async fn another_holder_checks_both_versions_and_rotates_both_envelopes() {

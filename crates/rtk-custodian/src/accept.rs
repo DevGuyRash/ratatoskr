@@ -487,7 +487,7 @@ impl Custodian {
             estimated_entropy: Some(entropy),
             independent,
             replaces: None,
-            issuer_expires: None,
+            issuer_expires: value.issuer_expires(),
             creator_authenticated: true,
             accept_unevidenced_recovery: policy.acknowledgments.accept_unevidenced_recovery,
         };
