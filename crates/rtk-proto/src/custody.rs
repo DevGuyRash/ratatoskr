@@ -141,10 +141,11 @@ impl Statement for GrantAnchor {
 pub struct CustodyHead {
     pub anchor: Signed<GrantAnchor>,
     pub members: BTreeMap<DeviceId, CustodyMember>,
-    /// Every message whose header says `op_class: control`, in order, after the earlier of the
-    /// query's cursor and the anchor. A query without a cursor is told those after the anchor.
+    /// Every message whose header says `op_class: control`, in order, after the query's cursor, or after
+    /// the anchor where it is `u64::MAX`.
     pub controls: Vec<ControlMark>,
-    /// The last control taken in with this page, 0 where the space has none: the next cursor.
+    /// The last control taken in with this page, 0 where the space has none: the next cursor. It is
+    /// `u64::MAX` while the sequencer still looks for where the anchor's end.
     pub through: Seq,
     /// Later ones follow on the next page. Nobody is admitted by this one.
     pub more: bool,

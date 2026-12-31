@@ -31,7 +31,8 @@ pub struct SignedSpace {
     /// The position up to which the grants take everything in.
     pub anchored_at: Seq,
     /// More controls follow on the next page.
-    pub more: bool,
+    /// How many controls the sequencer tells on one page.
+    pub per_page: usize,
     pub controls: Vec<(ControlMark, Vec<u8>)>,
 }
 impl Default for SignedSpace {
@@ -61,7 +62,7 @@ impl Default for SignedSpace {
             members: MEMBERS.map(|n| (device_of(n), member(n, 1))).collect(),
             anchored_by: device_of(OPERATOR),
             anchored_at: Seq(5),
-            more: false,
+            per_page: usize::MAX,
             controls: vec![],
         }
     }
@@ -185,7 +186,18 @@ impl SignedSpace {
         );
     }
 
-    pub fn head(&self, space: SpaceId) -> CustodyHead {
+    /// What the sequencer says to somebody who asked for the controls behind `after`.
+    pub fn head(&self, space: SpaceId, after: Option<Seq>) -> CustodyHead {
+        let after = match after {
+            Some(Seq(u64::MAX)) | None => self.anchored_at,
+            Some(after) => after,
+        };
+        let behind = || {
+            let marks = self.controls.iter().map(|(mark, _)| mark);
+            marks.filter(|mark| mark.seq > after)
+        };
+        let controls: Vec<_> = behind().take(self.per_page).cloned().collect();
+        let more = controls.len() < behind().count();
         let anchor = GrantAnchor {
             space,
             through: self.anchored_at,
@@ -195,9 +207,12 @@ impl SignedSpace {
         CustodyHead {
             anchor: Signed::sign(anchor, &DEVICE).unwrap(),
             members: self.members.clone(),
-            controls: self.controls.iter().map(|(mark, _)| mark.clone()).collect(),
-            through: self.last(),
-            more: self.more,
+            through: match controls.last() {
+                Some(mark) if more => mark.seq,
+                _ => self.last(),
+            },
+            controls,
+            more,
         }
     }
 
@@ -209,7 +224,7 @@ impl SignedSpace {
         };
         let space = q.spaces[0];
         let snapshot = FeedSnapshot {
-            custody: Some(self.head(space)),
+            custody: Some(self.head(space, q.control_after)),
             home: None,
             nonce: q.nonce,
             device: q.device,

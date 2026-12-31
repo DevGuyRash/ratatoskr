@@ -4822,9 +4822,16 @@ impl Judged {
         );
     }
     async fn read(&self, space: &SignedSpace) {
-        let query = self.query().await;
-        let page = space.page(self.policy.handle, query, &self.broker, self.now());
-        self.apply(page).await;
+        let mut query = self.query().await;
+        // The custodian asks for the rest, or from another place on.
+        for _ in 0..=space.controls.len() + 2 {
+            let page = space.page(self.policy.handle, query, &self.broker, self.now());
+            match answer_gate(&self.world.custodian, page).await {
+                GateAnswer::Feed(next) => query = next,
+                answer => return assert_eq!(answer, GateAnswer::Done),
+            }
+        }
+        panic!("the custodian never has enough");
     }
     fn now(&self) -> Timestamp {
         self.world.env.now()
@@ -5077,21 +5084,60 @@ async fn new_grants_cannot_leave_out_a_stop_that_nobody_lifted() {
     judged.read(&space).await;
     judged.refused(judged.proven(), Outcome::PolicyDenied).await;
 
-    // A page that others follow is told on, and admits nobody.
+    // A page that others follow admits nobody.
     space.stop(3, AndonScope::Space, false, judged.now());
-    space.more = true;
+    let last = space.controls.last().unwrap().0.seq;
+    space.control(4, "rtk-sdk.nothing", vec![], judged.now());
+    space.per_page = 1;
     let query = judged.query().await;
     let page = space.page(judged.policy.handle, query, &judged.broker, judged.now());
     let GateAnswer::Feed(next) = answer_gate(&judged.world.custodian, page).await else {
         panic!("the custodian did not ask for the rest")
     };
-    let last = space.controls.last().unwrap().0.seq;
     assert_eq!(next.control_after, Some(last));
     judged
         .refused(judged.proven(), Outcome::PolicyInputStale)
         .await;
-    space.more = false;
     judged.read(&space).await;
+    judged.done(judged.proven()).await;
+}
+
+/// §7.11 step 3. While no publisher's program runs, the controls behind the grants only grow. The
+/// custodian reads any number of them, a page at a time, and what an early one took stays taken.
+#[tokio::test]
+async fn any_number_of_controls_behind_the_grants_is_read_in_pages() {
+    const LEAVER: u8 = 3;
+    let mut space = SignedSpace {
+        per_page: 8,
+        ..SignedSpace::default()
+    };
+    space.role(OPERATOR, &[LEAVER], false, START);
+    for _ in 0..300 {
+        space.control(4, "rtk-sdk.nothing", vec![], START);
+    }
+    let judged = Judged::start(&SignedSpace::default()).await;
+    judged.read(&space).await;
+    judged.done(judged.proven()).await;
+
+    // What takes the caller's right is on the first of the new pages, and the last says nothing of it.
+    space.role(OPERATOR, &[AGENT], false, START);
+    for _ in 0..20 {
+        space.control(4, "rtk-sdk.nothing", vec![], START);
+    }
+    judged.read(&space).await;
+    judged.refused(judged.proven(), Outcome::PolicyDenied).await;
+    // Nor does it come back with a page that has nothing new.
+    judged.read(&space).await;
+    judged.refused(judged.proven(), Outcome::PolicyDenied).await;
+
+    // Grants from the middle of what was read already: everything behind them counts once more.
+    let mut middle = space.clone();
+    middle.anchored_at = rtk_types::Seq(200);
+    middle.grants.users.insert(principal(LEAVER), None);
+    judged.read(&middle).await;
+    judged.refused(judged.proven(), Outcome::PolicyDenied).await;
+    middle.sign_again(BTreeMap::new());
+    judged.read(&middle).await;
     judged.done(judged.proven()).await;
 }
 
@@ -5274,7 +5320,7 @@ async fn a_carrier_cannot_renew_or_skip_the_custodians_revocation_feed() {
             };
             let at = world.env.now();
             let snapshot = FeedSnapshot {
-                custody: Some(SignedSpace::default().head(space())),
+                custody: Some(SignedSpace::default().head(space(), q.control_after)),
                 home: None,
                 nonce: q.nonce,
                 device: q.device,

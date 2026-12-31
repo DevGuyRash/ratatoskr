@@ -24,16 +24,13 @@ pub(crate) struct Progress {
     log: Seq,
     read: Option<Timestamp>,
     complete: bool,
-    /// Who may do what in the space, and what is stopped, on that page (§7.11 step 3).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    authority: Option<crate::evidence::Authority>,
-    /// The stops this custodian saw in the space, across all grants.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    watch: Option<crate::evidence::Watch>,
+    /// Who may do what in the space, and what is stopped, as far as it was read (§7.11 step 3).
+    #[serde(default)]
+    evidence: crate::evidence::Step,
 }
 impl Progress {
     pub(crate) fn authority(&self) -> Option<&crate::evidence::Authority> {
-        self.authority.as_ref().filter(|_| self.complete)
+        self.evidence.authority.as_ref().filter(|_| self.complete)
     }
 }
 
@@ -240,12 +237,12 @@ impl Custodian {
                 .filter(|other| other.space == record.space)
                 .filter_map(|other| other.feed.as_ref())
                 .filter(|progress| progress.key == key)
-                .filter_map(|progress| progress.watch.as_ref())
+                .filter_map(|progress| progress.evidence.watch.as_ref())
                 .max_by_key(|watch| watch.through)
                 .cloned();
+            let evidence = crate::evidence::Step::new(watch);
             let next = FeedQuery {
-                // Without anything seen, from the grants on.
-                control_after: Some(watch.as_ref().map_or(Seq(u64::MAX), |watch| watch.through)),
+                control_after: Some(evidence.after),
                 device: envelope.device,
                 spaces: vec![record.space],
                 nonce: self.random(),
@@ -262,8 +259,7 @@ impl Custodian {
                 log,
                 read: None,
                 complete: false,
-                authority: None,
-                watch,
+                evidence,
             });
             Ok(GateAnswer::Feed(next))
         })
@@ -278,7 +274,7 @@ impl Custodian {
         openings: Option<Box<rtk_proto::custody::Openings>>,
     ) -> Result<GateAnswer> {
         let home = self.feed_key()?.ok_or(Outcome::PolicyInputStale)?;
-        let (key, query, recipient, watch) = self
+        let (key, query, recipient, before) = self
             .read(|state, _| {
                 let record = state.handles.get(&handle).ok_or(Outcome::NotFound)?;
                 let key = self.reader_key(record, home)?;
@@ -296,13 +292,13 @@ impl Custodian {
                     key,
                     progress.next.clone(),
                     recipient,
-                    progress.watch.clone(),
+                    progress.evidence.clone(),
                 ))
             })
             .await?;
         let org = self.inner.partners.get().map(|p| p.home);
         let at = self.now();
-        let (page, authority, watch) = self
+        let (page, evidence) = self
             .compute(move || -> Result<_> {
                 if key != home {
                     let receipt = admission.as_ref().ok_or(Outcome::NotAdmitted)?;
@@ -350,17 +346,19 @@ impl Custodian {
                 }
                 let page = signed.statement;
                 // Without it no use is admitted. Revocations on the same page count all the same.
-                let (authority, watch) = match (&page.custody, openings, page.spaces.first()) {
+                let kept = before.clone().unproven();
+                let evidence = match (&page.custody, openings, page.spaces.first()) {
                     (Some(head), Some(shown), Some(space)) if page.feeds.is_some() => {
                         match crate::evidence::Authority::read(
                             *space,
                             query.device,
                             head,
                             *shown,
-                            watch.clone(),
+                            before,
+                            query.control_after.unwrap_or_default(),
                             at,
                         ) {
-                            Ok((authority, watch)) => (authority, Some(watch)),
+                            Ok(evidence) => evidence,
                             Err(error) => {
                                 rtk_env::log::note!(
                                     Refused,
@@ -368,20 +366,15 @@ impl Custodian {
                                     "the space's signed grants and stops do not hold; its secrets wait",
                                     outcome = error.outcome
                                 );
-                                (None, watch)
+                                kept
                             }
                         }
                     }
-                    _ => (None, watch),
+                    _ => kept,
                 };
-                Ok((page, authority, watch))
+                Ok((page, evidence))
             })
             .await??;
-        // The rest of a long chain of controls follows before anything is admitted.
-        let more = authority.is_none()
-            && page.custody.as_ref().is_some_and(|head| {
-                head.more && watch.as_ref().is_some_and(|w| w.through == head.through)
-            });
         let read = page
             .feeds
             .as_ref()
@@ -408,14 +401,9 @@ impl Custodian {
                     progress.read = Some(at.min(now));
                     progress.log = log;
                 }
-                progress.complete = read.is_some() && !more;
-                if let Some(watch) = &watch {
-                    progress.next.control_after = Some(watch.through);
-                }
-                progress.watch.clone_from(&watch);
-                if progress.complete {
-                    progress.authority.clone_from(&authority);
-                }
+                progress.complete = read.is_some() && !evidence.more;
+                progress.next.control_after = Some(evidence.after);
+                progress.evidence.clone_from(&evidence);
                 progress.next.nonce = self.random();
                 progress.next.cursors.clone_from(&page.cursors);
                 let mut end = None;

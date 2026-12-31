@@ -100,17 +100,19 @@ pub(crate) struct Authority {
     unclear: bool,
 }
 impl Authority {
-    /// Read a verified page's evidence for `space`, from where `watch` left off. Anything it
-    /// commits to that the gate does not show, or shows differently, refuses: it may be the stop.
-    /// A page that others follow only moves the watch on.
+    /// Read a verified page's evidence for `space`, which was asked for behind `asked`, from where
+    /// `before` left off. Anything it commits to that the gate does not show, or shows differently,
+    /// refuses: it may be the stop. A page that others follow admits nobody.
     pub(crate) fn read(
         space: SpaceId,
         reader: DeviceId,
         head: &CustodyHead,
         shown: Openings,
-        watch: Option<Watch>,
+        before: Step,
+        asked: Seq,
         now: Timestamp,
-    ) -> Result<(Option<Self>, Watch)> {
+    ) -> Result<Step> {
+        let Step { watch, reading, .. } = before;
         let anchor = &head.anchor.statement;
         match head.members.get(&anchor.issuer) {
             Some(issuer) => {
@@ -131,10 +133,48 @@ impl Authority {
         {
             return Err(Error::new(Outcome::SignatureInvalid, "grants opening"));
         }
-        let mut stops = shown.grants.stops.clone();
+        let gone = gone(&shown.grants, &head.members, anchor.through);
+        let mut reading = match reading {
+            Some(reading) if reading.anchor == *anchor && reading.through == asked => reading,
+            _ => {
+                // What this custodian has yet to see of the time before the grants comes first. What
+                // it saw beyond them is read once more.
+                let from = watch
+                    .as_ref()
+                    .map(|watch| watch.through)
+                    .filter(|through| *through <= anchor.through)
+                    .unwrap_or(FROM_THE_GRANTS);
+                if asked != from || head.more && head.controls.is_empty() {
+                    return Ok(Step {
+                        watch,
+                        reading: None,
+                        after: from,
+                        more: true,
+                        authority: None,
+                    });
+                }
+                Reading {
+                    anchor: anchor.clone(),
+                    through: asked,
+                    gave: Vec::new(),
+                    approvals: None,
+                    authority: Self {
+                        lost: BTreeSet::new(),
+                        stops: shown.grants.stops.clone(),
+                        grants: shown.grants,
+                        members: BTreeMap::new(),
+                        unclear: false,
+                    },
+                }
+            }
+        };
+        let authority = &mut reading.authority;
+        authority.lost.extend(gone);
+        authority.members.clone_from(&head.members);
         // The first page of a space: what was before it is the signer's word alone.
+        let first = watch.is_none();
         let mut watch = watch.unwrap_or_else(|| Watch {
-            stops: stops.clone(),
+            stops: authority.grants.stops.clone(),
             raised: BTreeMap::new(),
             operators: BTreeMap::new(),
             unsure: BTreeMap::new(),
@@ -143,13 +183,6 @@ impl Authority {
         });
         let seen = watch.through;
         watch.signed = Some(anchor.clone());
-        let mut authority = Self {
-            lost: gone(&shown.grants, &head.members, anchor.through),
-            grants: shown.grants,
-            stops: Stops::new(),
-            members: head.members.clone(),
-            unclear: false,
-        };
         // These grants say whether somebody had the right that the last ones did not name.
         for (seq, act) in std::mem::take(&mut watch.unsure) {
             if seq > anchor.through {
@@ -173,8 +206,6 @@ impl Authority {
                 );
             }
         }
-        // The controls since the grants that may have given somebody something, and by which device.
-        let mut gave: Vec<(Seq, DeviceId)> = Vec::new();
         let mut lost_before = BTreeSet::new();
         for mark in &head.controls {
             if mark.header.statement.space != space {
@@ -217,9 +248,7 @@ impl Authority {
                 // The grants already say what an earlier one left. Who could lift a stop until
                 // then lost that at its place.
                 if current {
-                    if authority.shifts(mark, &body, &gave) {
-                        gave.push((mark.seq, mark.header.statement.sender_device));
-                    }
+                    reading.shifts(mark, &body);
                 } else if mark.seq > seen
                     && let Ok((Some(shift), _)) = Shift::split(&body)
                 {
@@ -239,7 +268,8 @@ impl Authority {
                 control,
                 state,
             };
-            let widened = !gave.is_empty();
+            let widened = !reading.gave.is_empty();
+            let authority = &mut reading.authority;
             // Whoever these grants name is believed, and of whoever the last ones named what came
             // before these. A stop counts from anybody who may have the right.
             let named = holds(&authority.grants.operators, mark.sender, mark.at);
@@ -252,7 +282,7 @@ impl Authority {
                 named || named_before && !lost_before.contains(&mark.sender)
             };
             if current && (counts || widened && state.engaged()) {
-                act_on(&mut stops, &act);
+                act_on(&mut authority.stops, &act);
             }
             if mark.seq > seen {
                 if counts {
@@ -269,11 +299,25 @@ impl Authority {
                 }
             }
         }
-        watch.through = head.through;
+        // One that is read once more moves nothing back.
+        watch.through = if first {
+            head.through
+        } else {
+            seen.max(head.through)
+        };
+        reading.through = head.through;
         if head.more {
             watch.operators.retain(|who, _| !lost_before.contains(who));
-            return Ok((None, watch));
+            return Ok(Step {
+                watch: Some(watch),
+                after: reading.through,
+                reading: Some(reading),
+                more: true,
+                authority: None,
+            });
         }
+        let mut authority = reading.authority.clone();
+        let stops = &mut authority.stops;
         watch.operators = authority.grants.operators.clone();
         watch
             .operators
@@ -294,37 +338,112 @@ impl Authority {
             stop.pause_dispatch |= seen.pause_dispatch;
             stop.stop_execution |= seen.stop_execution;
         }
-        authority.stops = stops;
-        Ok((Some(authority), watch))
+        Ok(Step {
+            watch: Some(watch),
+            after: reading.through,
+            reading: Some(reading),
+            more: false,
+            authority: Some(authority),
+        })
     }
+}
 
-    /// Take away what the control `mark` took, by what it says itself. Returns whether somebody may
-    /// hold more than the grants say from here on.
-    fn shifts(&mut self, mark: &ControlMark, body: &[u8], gave: &[(Seq, DeviceId)]) -> bool {
-        // Members ignore a change by somebody who may not make it. Who gained that is not known.
-        if gave.is_empty() && !holds(&self.grants.editors, mark.sender, mark.at) {
-            return false;
+/// What the custodian holds of a space's signed evidence after a page.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Step {
+    /// The stops it saw in the space, across all grants.
+    pub(crate) watch: Option<Watch>,
+    reading: Option<Reading>,
+    /// Where the next page starts.
+    pub(crate) after: Seq,
+    /// That page is needed before anybody is admitted.
+    pub(crate) more: bool,
+    /// Who may do what, and what is stopped, once everything was read.
+    pub(crate) authority: Option<Authority>,
+}
+impl Step {
+    /// Before the first page. What was seen of the space for another secret holds here too.
+    pub(crate) fn new(watch: Option<Watch>) -> Self {
+        Self {
+            after: watch
+                .as_ref()
+                .map_or(FROM_THE_GRANTS, |watch| watch.through),
+            watch,
+            ..Self::default()
         }
-        let Ok((Some(shift), _)) = Shift::split(body) else {
-            self.unclear = true;
-            return true;
+    }
+    /// After a page that proved nothing. The same is asked again.
+    pub(crate) fn unproven(self) -> Self {
+        Self {
+            more: false,
+            authority: None,
+            ..self
+        }
+    }
+}
+/// The cursor that asks for the controls after the signed grants.
+const FROM_THE_GRANTS: Seq = Seq(u64::MAX);
+
+/// How far the controls since the space's signed grants were read. There may be any number of them
+/// while no publisher's program runs, so each page goes on from the last one.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Reading {
+    anchor: GrantAnchor,
+    /// The last control read.
+    through: Seq,
+    /// What the grants and the controls read so far leave.
+    authority: Authority,
+    /// The latest control since the grants that may have given somebody something, and the latest by
+    /// another device than that one's.
+    gave: Vec<(Seq, DeviceId)>,
+    /// The latest one since the grants that said what the space asks before an external effect.
+    approvals: Option<Seq>,
+}
+impl Reading {
+    /// Take away what the control `mark` took, by what it says itself. Members refuse one that leaves
+    /// something out.
+    fn shifts(&mut self, mark: &ControlMark, body: &[u8]) {
+        let authority = &mut self.authority;
+        // Members ignore a change by somebody who may not make it. Who gained that is not known.
+        if self.gave.is_empty() && !holds(&authority.grants.editors, mark.sender, mark.at) {
+            return;
+        }
+        let device = mark.header.statement.sender_device;
+        let shift = Shift::split(body).ok().and_then(|(shift, _)| shift);
+        if shift.as_ref().is_none_or(|shift| shift.gives) {
+            self.gave.retain(|(_, by)| *by != device);
+        }
+        let Some(shift) = shift else {
+            authority.unclear = true;
+            self.gave.insert(0, (mark.seq, device));
+            self.gave.truncate(2);
+            return;
         };
         // Its sender did not know yet who else holds what it took.
-        let device = mark.header.statement.sender_device;
-        self.unclear |= self.grants.changed > shift.seen
-            || gave
+        authority.unclear |= authority.grants.changed > shift.seen
+            || self
+                .gave
                 .iter()
                 .any(|(seq, by)| *seq > shift.seen && *by != device);
-        self.lost.extend(shift.loses);
+        authority.lost.extend(shift.loses);
         if let Some(need) = shift.approvals {
-            // What is asked for less counts once the grants say so.
-            self.grants.generation = self.grants.generation.max(need.generation);
-            self.grants.approvals_on_e3 |= need.on_e3;
-            self.grants.threshold = self.grants.threshold.max(need.threshold);
+            let grants = &mut authority.grants;
+            // What is asked for less counts once the grants say so. Its sender counts the generation on
+            // from the last change it knew.
+            let unknown = self.approvals.is_some_and(|seq| seq > shift.seen);
+            let after = grants.generation.0.saturating_add(unknown.into());
+            grants.generation = need.generation.max(rtk_types::Generation(after));
+            grants.approvals_on_e3 |= need.on_e3;
+            grants.threshold = grants.threshold.max(need.threshold);
+            self.approvals = Some(mark.seq);
         }
-        shift.gives
+        if shift.gives {
+            self.gave.insert(0, (mark.seq, device));
+            self.gave.truncate(2);
+        }
     }
-
+}
+impl Authority {
     /// Whether whoever sent `mark` still had the right to lift a stop that the grants name.
     fn may_lift(&self, mark: &ControlMark, through: Seq) -> bool {
         let returned = self

@@ -424,6 +424,48 @@ where
 /// The most control messages one custody observation lists.
 const MAX_CONTROL_MARKS: usize = 256;
 
+/// The most control messages one custody observation walks back over to find where the grants end.
+const LOOK_BACK: usize = 1024;
+
+/// Where the controls behind a space's signed grants start.
+#[derive(Clone, Copy, Debug)]
+struct AfterGrants {
+    grants: Seq,
+    /// The earliest one found behind them, and whether none is before it.
+    first: Seq,
+    complete: bool,
+}
+
+/// Look for the first control behind the grants at `through`, on from what is `known`. `None` where
+/// there is none.
+async fn after_grants(
+    txn: &mut impl SequencedTxn,
+    through: Seq,
+    state: &SpaceState,
+    known: Option<AfterGrants>,
+) -> BrokerResult<Option<AfterGrants>> {
+    if known.is_some_and(|known| known.complete) {
+        return Ok(known);
+    }
+    let mut first = known.map(|known| known.first);
+    let mut before = match first {
+        Some(first) => control_entry(txn, first).await?.previous,
+        None => state.controls,
+    };
+    for _ in 0..LOOK_BACK {
+        let Some(seq) = before.filter(|seq| *seq > through) else {
+            break;
+        };
+        first = Some(seq);
+        before = control_entry(txn, seq).await?.previous;
+    }
+    Ok(first.map(|first| AfterGrants {
+        grants: through,
+        first,
+        complete: before.is_none_or(|seq| seq <= through),
+    }))
+}
+
 async fn control_entry(txn: &mut impl SequencedTxn, seq: Seq) -> BrokerResult<ControlEntry> {
     decode(
         &txn.get(StateTable::Registers, control_key(seq))
@@ -1314,6 +1356,8 @@ struct Actor<P, J> {
     taken_over: bool,
     /// Decisions with a notice, committed since the last publication. The notices take the next positions.
     unpublished: u64,
+    /// Where the controls behind the policy's signed grants start, as far as that was looked for.
+    after_grants: Option<AfterGrants>,
     retention_next: Option<Timestamp>,
     retention_policy: Option<(Generation, rtk_types::RetentionClass)>,
     /// Set once a signed close statement is sequenced (§8.4).
@@ -1485,6 +1529,7 @@ where
             notices_pending: false,
             taken_over: false,
             unpublished: 0,
+            after_grants: None,
             retention_next,
             retention_policy,
             closure: crate::closure::load(&shared.journals.primary, space).await?,
@@ -1697,45 +1742,40 @@ where
         };
         let mut controls = Vec::new();
         let mut more = false;
-        let mut listed = provide;
+        let mut looked = self.after_grants;
         if let (Some((_, cursor)), Some(anchor)) = (custody, &self.policy.custody)
             && provide
         {
-            let through = anchor.statement.through;
-            if cursor < through {
-                // From where the custodian is, a page at a time: what the anchor's signer says of
-                // the stops before it is compared with what the custodian saw itself.
-                let mut next = next_control(&mut tx, cursor).await?;
+            // A page at a time from where the custodian is, or from the grants on.
+            let mut next = if cursor == Seq(u64::MAX) {
+                let known = looked.filter(|known| known.grants == anchor.statement.through);
+                let found = after_grants(&mut tx, anchor.statement.through, &state, known).await?;
+                looked = found;
+                // A long way back is walked in steps. The custodian asks again.
+                more = found.is_some_and(|found| !found.complete);
+                found
+                    .filter(|found| found.complete)
+                    .map(|found| found.first)
+            } else {
+                let next = next_control(&mut tx, cursor).await?;
                 // Only a position this broker named is a cursor.
                 if next.is_none() && cursor != state.controls.unwrap_or(Seq(0)) {
                     return Err(BrokerError::refused(Outcome::PolicyDenied));
                 }
-                while let Some(seq) = next {
-                    if controls.len() == MAX_CONTROL_MARKS {
-                        more = true;
-                        break;
-                    }
-                    controls.push(control_entry(&mut tx, seq).await?.mark);
-                    next = next_control(&mut tx, seq).await?;
+                next
+            };
+            while let Some(seq) = next {
+                if controls.len() == MAX_CONTROL_MARKS {
+                    more = true;
+                    break;
                 }
-            } else {
-                let mut next = state.controls;
-                while let Some(seq) = next.filter(|seq| *seq > through) {
-                    // Too many for one page: no head, so the custodian refuses until the space's
-                    // publishers sign a newer anchor, which they do after a quarter of them.
-                    if controls.len() == MAX_CONTROL_MARKS {
-                        listed = false;
-                        break;
-                    }
-                    let entry = control_entry(&mut tx, seq).await?;
-                    controls.push(entry.mark);
-                    next = entry.previous;
-                }
-                controls.reverse();
+                controls.push(control_entry(&mut tx, seq).await?.mark);
+                next = next_control(&mut tx, seq).await?;
             }
         }
-        let through = match controls.last().filter(|_| more) {
+        let through = match controls.last() {
             Some(mark) => mark.seq,
+            None if more => Seq(u64::MAX),
             None => state.controls.unwrap_or(Seq(0)),
         };
         let at = state.stamp(at);
@@ -1745,7 +1785,8 @@ where
             tx.commit().await?;
             self.state = state;
         }
-        let head = if listed && state.gap.is_none() {
+        self.after_grants = looked;
+        let head = if provide && state.gap.is_none() {
             self.policy
                 .custody
                 .clone()

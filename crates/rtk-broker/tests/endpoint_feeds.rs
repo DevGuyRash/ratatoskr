@@ -153,14 +153,33 @@ async fn controls(env: Env) {
         head.controls.iter().map(|c| c.seq).collect::<Vec<_>>(),
         [third.annotation.statement.seq]
     );
-    // More than a page holds: rather none than some.
+    // More than a page holds, and nobody signs new grants: the rest follows.
     for _ in 0..256 {
         control(&mut client, space, &held).await;
     }
-    let page = feeds_with(&mut client, &broker.key, &[space], &[], everything)
+    let mut after = everything;
+    let mut behind = Vec::new();
+    for more in [true, false] {
+        let head = feeds_with(&mut client, &broker.key, &[space], &[], after)
+            .await
+            .unwrap()
+            .custody
+            .unwrap();
+        assert_eq!(head.more, more);
+        after = Some(head.through);
+        behind.extend(head.controls.into_iter().map(|c| c.seq));
+    }
+    assert_eq!(behind.len(), 1 + 256);
+    assert_eq!(behind[0], third.annotation.statement.seq);
+    assert!(behind.is_sorted());
+    // Whoever read all of it is told nothing twice.
+    let head = feeds_with(&mut client, &broker.key, &[space], &[], after)
         .await
+        .unwrap()
+        .custody
         .unwrap();
-    assert_eq!(page.custody, None);
+    assert!(head.controls.is_empty() && !head.more);
+    assert_eq!(Some(head.through), after);
     // Once grants take them in, whoever saw none of them is told all, a page at a time.
     let last = control(&mut client, space, &held).await;
     let through = last.annotation.statement.seq.0;
