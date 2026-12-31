@@ -341,6 +341,11 @@ impl TwinGate {
     pub fn worst_bound(&self) -> Option<CollisionBound> {
         self.schema.worst_bound()
     }
+    /// Replay records retained across completed calls, including recovered attempts.
+    pub fn completed_releases(&self) -> usize {
+        self.completed.len()
+    }
+
     /// A prepared call must settle on these exact lineages before a rotation.
     pub fn pending(&self) -> bool {
         self.pending.is_some()
