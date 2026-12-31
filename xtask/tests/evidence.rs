@@ -592,6 +592,11 @@ fn release_requires_applicable_cases_on_each_platform() {
         }
         let cases = [
             (
+                "rtk-calls.test.transport",
+                "hidden_speaking_and_silence_have_identical_forwarder_traces",
+                "call.sframe",
+            ),
+            (
                 "rtk-types.test.bounds",
                 "every_section_3_9_row_has_its_prd_default_and_bound",
                 "core.security-bounds",
@@ -629,11 +634,15 @@ fn release_requires_applicable_cases_on_each_platform() {
             ),
         ];
         let base = context();
+        let digest = xtask::supply::digest(&std::fs::read(env!("CARGO_BIN_EXE_xtask")).unwrap());
         for (program, case, id) in cases {
             let mut run = base.clone();
             run.case = case.into();
-            run.configuration =
-                format!("default-features;postgres=18;test-executable;features=[];x86_64-{os}");
+            run.configuration = format!(
+                "default-features;test-executable;features=[];postgres=18;{}-{os}",
+                std::env::consts::ARCH
+            );
+            std::fs::write(logs.join(format!("{program}.sha256")), &digest).unwrap();
             run.target = if id.starts_with("NG-") {
                 ResultTarget::Group(id.into())
             } else {
@@ -653,6 +662,15 @@ fn release_requires_applicable_cases_on_each_platform() {
                 std::fs::write(&path, rtk_codec::to_vec(&run).unwrap()).unwrap();
                 assert!(check().unwrap_err().contains("did not pass"));
                 run.outcome = RunOutcome::Passed;
+                let mut other = run.clone();
+                other.build_hash[0] ^= 1;
+                std::fs::write(&path, rtk_codec::to_vec(&other).unwrap()).unwrap();
+                assert!(check().unwrap_err().contains("missing release evidence"));
+                other = run.clone();
+                other.configuration =
+                    format!("default-features;test-executable;features=[];other-{os}");
+                std::fs::write(&path, rtk_codec::to_vec(&other).unwrap()).unwrap();
+                assert!(check().unwrap_err().contains("missing release evidence"));
             }
             std::fs::write(path, rtk_codec::to_vec(&run).unwrap()).unwrap();
         }
@@ -825,6 +843,24 @@ fn each_component_lists_its_own_version_programs_and_runs() {
     let configuration =
         evidence::release_configuration(&evidence::release_envelope(), &programs[1]).unwrap();
     let endpoint = xtask::supply::digest(b"rtkd");
+    for (case, program, config) in [
+        ("gateway", "rtk-gateway", configuration.clone()),
+        (
+            "other settings",
+            "rtk-gateway",
+            evidence::release_envelope(),
+        ),
+        ("other component", "rtkd", evidence::release_envelope()),
+    ] {
+        let mut run = context();
+        run.build_hash = rtk_crypto::sha256(program.as_bytes());
+        run.target = ResultTarget::Capability("reach.r1".parse().unwrap());
+        run.configuration = config;
+        run.case = case.into();
+        let scope = room.path().join("capability-runs").join(case);
+        std::fs::create_dir_all(&scope).unwrap();
+        std::fs::write(scope.join("case.rce"), rtk_codec::to_vec(&run).unwrap()).unwrap();
+    }
     assert!(configuration.contains(&format!("broker=rtkd:{endpoint}")));
     assert!(configuration.contains(&format!("endpoint=rtkd:{endpoint}")));
 
@@ -856,6 +892,12 @@ fn each_component_lists_its_own_version_programs_and_runs() {
         of("ratatoskr-gateway")["programs"][0]["configuration"],
         configuration
     );
+    let gateway = of("ratatoskr-gateway");
+    let runs = gateway["runs"].as_array().unwrap();
+    assert_eq!(runs.len(), 3);
+    for run in runs {
+        assert_eq!(run["released"], run["case"] == "gateway", "{run}");
+    }
     let core = of("ratatoskr")["covers"].as_array().unwrap().clone();
     assert!(core.contains(&"reach.r0".into()) && core.contains(&"reach.r2".into()));
     assert!(!core.contains(&"reach.r1".into()) && !core.contains(&"call.sframe".into()));

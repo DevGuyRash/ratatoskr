@@ -369,6 +369,16 @@ const CASES: &[(&str, &str, &str, &str)] = &[
     ),
 ];
 
+/// The runner records these test executables independently of Cargo's artifact stream.
+pub(crate) fn tracked(program: &crate::ci::Program) -> bool {
+    reach::tracked(&program.id())
+        || (program.kind == "test"
+            && program.features == crate::ci::Features::Workspace
+            && CASES
+                .iter()
+                .any(|&(package, suite, _, _)| program.package == package && program.name == suite))
+}
+
 // §21.4. Keep these separate from implementation cases, including when a
 // topology test also covers a named group. Never transfer a drill to another build.
 const DRILLS: &[(&str, &str, &str, &str)] = &[
@@ -585,22 +595,15 @@ fn write_test_result(
     target: &str,
     outcome: RunOutcome,
 ) -> Result<(), String> {
-    let hash_text = hash.iter().map(|b| format!("{b:02x}")).collect::<String>();
-    let config_hash = rtk_crypto::sha256(configuration.as_bytes());
-    let config_text = config_hash
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect::<String>();
+    let hash_text = crate::supply::hex(&hash);
+    let config_text = crate::supply::digest(configuration.as_bytes());
     let scope = results
         .join("capability-runs")
         .join(format!("{hash_text}-{config_text}"));
     std::fs::create_dir_all(&scope).map_err(|e| e.to_string())?;
     let bytes = test_result(hash, configuration, case, target, outcome)?;
     // Rust module paths contain colons, which cannot name a file on Windows.
-    let result_hash = rtk_crypto::sha256(&bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect::<String>();
+    let result_hash = crate::supply::digest(&bytes);
     std::fs::write(scope.join(format!("{result_hash}.rce")), bytes).map_err(|e| e.to_string())
 }
 
@@ -737,15 +740,19 @@ pub fn require_release_runs(results: &Path, os: &str) -> Result<(), String> {
     ] {
         log_passed(program, case)?;
     }
-    let mut pending = std::collections::BTreeSet::new();
+    let mut pending = BTreeMap::new();
     for &(package, suite, case, target) in CASES {
         let key = (case.to_owned(), case_target(target)?);
         if suite == "ops_identity_controller" && os == "windows" {
             excluded.insert(key);
             continue;
         }
-        log_passed(&format!("{package}.test.{suite}"), case)?;
-        pending.insert(key);
+        let program = format!("{package}.test.{suite}");
+        log_passed(&program, case)?;
+        let path = results.join("programs").join(format!("{program}.sha256"));
+        let digest =
+            std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        pending.insert(key, digest);
     }
     for entry in std::fs::read_dir(results.join("capability-runs")).map_err(|e| e.to_string())? {
         let path = entry.map_err(|e| e.to_string())?.path();
@@ -764,7 +771,11 @@ pub fn require_release_runs(results: &Path, os: &str) -> Result<(), String> {
                     .configuration
                     .split(';')
                     .any(|part| part == "test-executable")
-                && run.configuration.ends_with(&format!("-{os}"))
+                && run
+                    .configuration
+                    .ends_with(&format!(";{}-{os}", std::env::consts::ARCH))
+                && let Some(digest) = pending.get(&key)
+                && *digest == crate::supply::hex(&run.build_hash)
             {
                 pending.remove(&key);
             }
