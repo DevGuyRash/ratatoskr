@@ -5089,6 +5089,7 @@ async fn ssh_proxy_authenticates_to_a_pinned_host_without_an_agent_socket() {
         echo: [u8; 32],
         commands: Arc<Mutex<Vec<Vec<u8>>>>,
     }
+    const HOST_COMMAND: &[u8] = b"df -h /srv | tail -n 1";
     impl russh::server::Handler for Peer {
         type Error = russh::Error;
         async fn auth_publickey(
@@ -5117,7 +5118,7 @@ async fn ssh_proxy_authenticates_to_a_pinned_host_without_an_agent_socket() {
             data: &[u8],
             session: &mut Session,
         ) -> Result<(), Self::Error> {
-            assert_eq!(data, b"git-upload-pack 'team/project.git'");
+            assert!(data == b"git-upload-pack 'team/project.git'" || data == HOST_COMMAND);
             self.commands.lock().unwrap().push(data.to_vec());
             session.channel_success(channel)?;
             Ok(())
@@ -5248,6 +5249,61 @@ async fn ssh_proxy_authenticates_to_a_pinned_host_without_an_agent_socket() {
             .await;
         assert!(matches!(answer.result, UseResult::Refused(_)));
     }
+    assert_eq!(commands.lock().unwrap().len(), 1);
+    // A host command is a clause of its own, says so on the handle, and runs only under the
+    // creator controller's grant (§25 E1).
+    let mut host = clause.clone();
+    host.name = "bound:ssh:host_exec".into();
+    host.form = rtk_secrets::policy::UseForm::Bound {
+        adapter: "ssh".into(),
+        operation: "host_exec".into(),
+        domain: "ssh".into(),
+    };
+    host.class = rtk_types::UseClass::Mediated(MraClass::Mra4);
+    host.effect = EffectClass::E3;
+    host.parameters = BTreeMap::from([
+        ("username".into(), fixed("git")),
+        ("command".into(), ParameterRule::Text { max_bytes: 256 }),
+    ]);
+    let mut host_policy = policy.clone();
+    host_policy.handle = rtk_types::SecretHandleId::from_bytes(random16());
+    host_policy.uses = vec![host.clone()];
+    host_policy.acknowledgments.reveal_equivalent = true;
+    import(&c, &creator, &host_policy, &value, env.now()).await;
+    let labels = c.explain(host_policy.handle).await.unwrap().handle;
+    assert!(
+        labels
+            .labels()
+            .iter()
+            .any(|label| label.contains("host authority"))
+    );
+    let command = common::params(&[
+        ("username", text("git")),
+        ("command", text(std::str::from_utf8(HOST_COMMAND).unwrap())),
+    ]);
+    let ask = || {
+        cell.call(
+            &creator,
+            &host_policy,
+            &host.name,
+            &command,
+            effect(),
+            None,
+            env.now(),
+        )
+    };
+    assert!(matches!(
+        gate.call(ask()).await.result,
+        UseResult::Refused(_)
+    ));
+    assert_eq!(commands.lock().unwrap().len(), 1);
+    let mut granted = ask();
+    granted.facts.grant = Some(grant(&creator, &host_policy, &host, env.now()));
+    let answer = gate.call(granted).await;
+    let projection: serde_json::Value = serde_json::from_slice(&done(&answer)).unwrap();
+    assert_eq!(projection["status"], 0);
+    no_value(&answer, &value);
+    assert_eq!(commands.lock().unwrap().pop().unwrap(), HOST_COMMAND);
     // The supported private-key grammar is explicit: another valid SSH algorithm must
     // return the capability refusal, never silently load an unreviewed signer.
     let other_path = env.dir.path().join("unsupported-ssh-key");

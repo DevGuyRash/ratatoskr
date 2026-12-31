@@ -472,7 +472,7 @@ pub(crate) fn signing_authority(
     if manifest.id == "ssh" {
         return Some((
             if clause.name.ends_with(":host_exec") {
-                "host authority: the separately granted host command"
+                "host authority: whatever the account's shell may do on that host, new credentials included"
             } else {
                 "git service commands on the pinned repository"
             }
