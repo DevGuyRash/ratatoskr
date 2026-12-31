@@ -38,6 +38,9 @@ impl FloorControl {
     }
     pub fn request(&mut self, principal: PrincipalId) {
         self.waiting.insert(principal);
+        if !matches!(self.state, FloorState::Granted(_)) {
+            self.state = FloorState::Requested;
+        }
     }
     pub fn grant(
         &mut self,

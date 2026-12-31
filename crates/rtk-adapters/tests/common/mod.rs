@@ -50,7 +50,10 @@ pub fn dispatch_trusted(
     body.lineage.trust_floor = trust;
     let (size_bucket, plaintext) = body.to_plaintext(&[]).unwrap();
     let space = SpaceId::from_bytes([1; 16]);
-    let request_id = RequestId::from_bytes([3; 16]);
+    let request_id = match &body.payload {
+        Payload::Progress(progress) => progress.request,
+        _ => RequestId::from_bytes([3; 16]),
+    };
     let mut header = PublicHeader {
         space,
         thread: ThreadId::from_bytes([2; 16]),

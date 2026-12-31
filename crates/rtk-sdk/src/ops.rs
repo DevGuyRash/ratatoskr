@@ -538,21 +538,25 @@ pub(crate) const SUBSCRIPTION_CONTROL: &str = "rtk-sdk.subscription";
 pub(crate) const SUBSCRIPTION_OFFER_CONTROL: &str = "rtk-sdk.subscription-offer";
 
 /// Tell a mentioner, sealed and addressed to it alone, how its mention of this principal ended:
-/// one uniform result for every refusal, `valid, not delivered` for an unfollowed thread.
+/// a uniform refusal unless the target explicitly revealed its rule (§12.9).
 pub(crate) fn report_mention(
     ctx: &mut Ctx<'_>,
     record: &SpaceRecord,
     mentioner: PrincipalId,
     message: MessageRef,
     status: rtk_wake::MentionStatus,
+    reason: Option<rtk_crypto::HpkeEnvelope>,
 ) -> Result<()> {
-    let result = MentionResult::from(status);
+    let body = match reason {
+        Some(sealed) => rtk_codec::to_vec(&(message, sealed))?,
+        None => rtk_codec::to_vec(&(message, MentionResult::from(status)))?,
+    };
     let mut compose = Compose::new(
         record.space,
         record.main_thread,
         Payload::Control(ControlPayload::Domain {
             name: MENTION_RESULT_CONTROL.into(),
-            body: rtk_codec::to_vec(&(message, result))?,
+            body,
         }),
     );
     compose.audience = Audience::Principals(BTreeSet::from([mentioner]));
@@ -1643,7 +1647,7 @@ pub(crate) fn apply_sequenced(
         }
         Payload::Reaction(reaction) => {
             // Reactions coalesce per principal and carry no authority (§6.9).
-            let mut key = seq_key(reaction.target.space, reaction.target.seq);
+            let mut key = reaction_key(reaction.target);
             key.extend_from_slice(sender.as_bytes());
             if receive::message(ctx.tx, reaction.target.space, reaction.target.seq)?
                 .is_none_or(|held| held.status != MessageStatus::Burned)
@@ -1723,6 +1727,12 @@ pub(crate) fn addressed(
         Audience::Principals(principals) => principals.contains(&me),
         Audience::ThreadSubscribers => subscribed(tx, record.space, header.thread, me)?,
     })
+}
+
+pub(crate) fn reaction_key(target: MessageRef) -> Vec<u8> {
+    let mut key = seq_key(target.space, target.seq);
+    key.extend_from_slice(target.header_digest.as_bytes());
+    key
 }
 
 fn subscription_key(space: SpaceId, thread: ThreadId, principal: PrincipalId) -> Vec<u8> {
@@ -2423,7 +2433,7 @@ impl Endpoint {
     }
 
     /// Follow or stop following a thread (§6.1, §6.8). The change is this principal's at once
-    /// and reaches every member as a sealed control: a message to the thread's subscribers is
+    /// and reaches every member as a control with the choice in its signed header. A message to the thread's subscribers is
     /// not addressed to an unsubscribed member, and a mention of it there is `valid, not
     /// delivered`. Either choice settles an open offer to subscribe.
     pub async fn set_subscription(
@@ -2446,17 +2456,16 @@ impl Endpoint {
             )?;
             ctx.tx
                 .delete(kind::SUBSCRIPTION_OFFER, &space::thread_key(space, thread))?;
-            outbox::queue(
-                ctx,
-                Compose::new(
-                    space,
-                    record.main_thread,
-                    Payload::Control(ControlPayload::Domain {
-                        name: SUBSCRIPTION_CONTROL.into(),
-                        body: rtk_codec::to_vec(&(thread, subscribed))?,
-                    }),
-                ),
-            )
+            let mut compose = Compose::new(
+                space,
+                thread,
+                Payload::Control(ControlPayload::Domain {
+                    name: SUBSCRIPTION_CONTROL.into(),
+                    body: rtk_codec::to_vec(&(thread, subscribed))?,
+                }),
+            );
+            compose.state_change = Some((StateChange::Subscription(subscribed), Generation(0)));
+            outbox::queue(ctx, compose)
         })
         .await
     }
@@ -2523,7 +2532,7 @@ impl Endpoint {
     /// stays plain text and its result is `mention-unresolved`. A roster member who does not
     /// follow the thread is `valid, not delivered` (offer it a subscription with
     /// [`offer_subscription`](Self::offer_subscription)). A target whose consent blocks the
-    /// mention reports `mention-unresolved` too, the same result whatever the cause, through
+    /// mention reports `mention-unresolved` unless its denying rule opts into disclosure, through
     /// [`mention_results`](Self::mention_results). A mention never grants wake.
     pub async fn send_mentions(
         &self,
@@ -2537,11 +2546,7 @@ impl Endpoint {
             let mut sealed = Vec::new();
             let mut results = Vec::new();
             for (principal, start, end) in mentions {
-                let in_text =
-                    start <= end && usize::try_from(end).is_ok_and(|end| end <= text.len());
-                if !in_text {
-                    return Err(SdkError::Outcome(Outcome::Malformed));
-                }
+                crate::mention::check_range(&text, start, end)?;
                 if !info.members.contains(&principal) {
                     results.push(MentionResult::Unresolved);
                     continue;
@@ -3182,7 +3187,7 @@ impl Endpoint {
         self.run(move |ctx| {
             let all = ctx
                 .tx
-                .scan::<(Seq, ReactionToken)>(kind::REACTION, &seq_key(target.space, target.seq))?;
+                .scan::<(Seq, ReactionToken)>(kind::REACTION, &reaction_key(target))?;
             Ok(all.into_iter().filter(|(_, (_, t))| *t == token).count())
         })
         .await

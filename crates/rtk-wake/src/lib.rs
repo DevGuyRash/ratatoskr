@@ -1765,8 +1765,8 @@ impl MentionStatus {
 /// What a mention resolves to for the mentioner (§6.8, Appendix C). Every failure cause
 /// (not in the roster, out of scope, the target's consent, a flood limit) is the one uniform
 /// `mention-unresolved`; a roster member who does not follow the thread is `valid, not
-/// delivered`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// delivered`. Only a target that explicitly reveals its rule can identify a refusal.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MentionResult {
     /// Valid: the target is in the roster at this epoch and its endpoint reported nothing else.
     Valid,
@@ -1775,15 +1775,18 @@ pub enum MentionResult {
     ValidNotDelivered,
     /// `mention-unresolved`: plain text that never notifies and never admits.
     Unresolved,
+    /// A refusal the named recipient chose to explain to the mentioning device (§12.9).
+    Revealed { reason: String },
 }
 
 impl MentionResult {
     /// The typed outcome the mentioner is shown, if any.
-    pub fn outcome(self) -> Option<Outcome> {
+    pub fn outcome(&self) -> Option<Outcome> {
         match self {
             MentionResult::Valid => None,
             MentionResult::ValidNotDelivered => Some(Outcome::ValidNotDelivered),
             MentionResult::Unresolved => Some(Outcome::MentionUnresolved),
+            MentionResult::Revealed { .. } => Some(Outcome::NotNotifiedRecipientPolicy),
         }
     }
 }

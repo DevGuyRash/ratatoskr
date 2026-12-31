@@ -304,12 +304,7 @@ fn queue_ingest(
         };
         let content = std::str::from_utf8(&value.content)
             .map_err(|_| SdkError::Outcome(Outcome::Malformed))?;
-        if mention.start >= mention.end
-            || !content.is_char_boundary(mention.start as usize)
-            || !content.is_char_boundary(mention.end as usize)
-        {
-            return Err(Outcome::Malformed.into());
-        }
+        crate::mention::check_range(content, mention.start, mention.end)?;
         if crate::mention::scoped(ctx, route.space, &[route.thread, thread].into(), principal)?
             == crate::MentionResult::Valid
         {

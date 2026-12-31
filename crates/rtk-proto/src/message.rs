@@ -228,6 +228,14 @@ impl HeaderHonest {
         if body.payload.kind() != header.kind {
             return Err(ProtoError::HeaderMismatch("kind"));
         }
+        if let Payload::Progress(report) = &body.payload
+            && (report.request != header.subject_request()
+                || header
+                    .claimed_state_change
+                    .is_some_and(|change| !change.is_progress()))
+        {
+            return Err(ProtoError::HeaderMismatch("progress request"));
+        }
         if usize::try_from(header.size_bucket.0) != Ok(opened.padded_len) {
             return Err(ProtoError::HeaderMismatch("size bucket"));
         }

@@ -2303,7 +2303,13 @@ impl Spec {
     /// A state change of request `request` (a claim, renewal, completion).
     pub fn claim(request: RequestId, change: StateChange, generation: Generation) -> Self {
         Self {
-            kind: Kind::Progress,
+            kind: if change.is_progress() {
+                Kind::Progress
+            } else if change == StateChange::Complete {
+                Kind::Result
+            } else {
+                Kind::Control
+            },
             request,
             claim: Some((change, generation)),
             ..Self::text()
@@ -2669,6 +2675,7 @@ pub fn attempt(
     )
     .unwrap();
     rtk_proto::AttemptAppend {
+        approvals_through: None,
         space,
         event: rtk_proto::EvidenceEvent::Attempt(Box::new(event)),
     }

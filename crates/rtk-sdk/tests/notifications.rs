@@ -319,6 +319,17 @@ async fn a_mention_its_target_refuses_is_reported_with_the_uniform_result() {
         "ordinary wake consent cannot override a refused mention"
     );
     let stranger = PrincipalId::from_bytes([0x42; 16]);
+    for principal in [stranger, t.bob.principal] {
+        for (start, end) in [(0, 1), (2, 2)] {
+            let error = t
+                .alice
+                .endpoint
+                .send_mentions(t.space, t.thread, "é".into(), vec![(principal, start, end)])
+                .await
+                .unwrap_err();
+            assert_eq!(error.outcome(), Outcome::Malformed);
+        }
+    }
     let (_, results) = t
         .alice
         .endpoint

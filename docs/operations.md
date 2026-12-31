@@ -24,6 +24,10 @@ Before the first start or enrollment, set `RTK_DEVICE_PASSPHRASE_FILE` to the ab
 
 Supply the same path setting whenever you open that device, including `rtkd run`, stopped-device commands and server restore. The setting applies to every endpoint the process opens, including its agents. Each encrypted file has its own Argon2id salt and recorded parameters. No endpoint machine key is written in this mode. A missing or incorrect passphrase stops startup. Changing the setting does not convert existing files. This protects endpoint keys only. Broker and custodian storage have separate protection.
 
+## Withdraw an approval (§6.9)
+
+A successful withdrawal returns true. A false result means the approval was already spent and the operation can continue. The signed control marks a withdrawal for the sequencer and keeps the decision sealed to the original audience. An executor spending approvals checks them through the latest such control. On `policy-input-stale`, catch up and recheck before resubmitting the same attempt or E1 settlement. An unrelated withdrawal can require this refresh. Retries of committed operations keep their original result.
+
 ## Provision the approval service for an org-managed agent
 
 Run the authority separately from the agent. For the default controller set, configure the authority account’s `/usr/bin/openssl` (OpenSSL 3) with the `pkcs11` provider and the HSM vendor’s driver. Configure token login there using a protected PIN source. Keep the token and provider configuration out of the agent’s reach. The authority uses `/dev/stdin` for seekable input when signing.
@@ -1114,9 +1118,11 @@ A cleanup deadline does not prove that a worker stopped. Inspect `overdue_cleanu
 
 ## Mention a role or group
 
+Following or unfollowing a thread takes effect locally first. The signed control tells the sequencer which thread you changed and whether you follow it. Once sequenced, unfollowing excludes you from new subscriber wakes and request claim pools. You can still read the thread and receive messages addressed to you explicitly. Following again does not add you to earlier requests.
+
 When reading a mention, check its state and the principal ID with its verified `org`. Typed text alone identifies nobody. Roles show their membership epoch. An unresolved mention carries no organization.
 
-Use `rtk send --space SPACE --text "please check @reviewers" --mention-role reviewers --wake normal` to ask for one wake. Without `--wake`, a mention only flags the message. A new message prefers holders outside their declared quiet hours and breaks ties by principal ID. The sender and anyone outside the audience are excluded. Selection grants no claim. Add `--multicast` to wake every eligible holder with `wake:multicast` permission. In JSON set `multicast` on the role mention and leave `wake_targets` empty. Only the wake targets are public to the broker. A recipient's mention settings can lower or suppress the wake. Blocked mentions and unknown principals both return `mention-unresolved` to the sender.
+Use `rtk send --space SPACE --text "please check @reviewers" --mention-role reviewers --wake normal` to ask for one wake. Without `--wake`, a mention only flags the message. A new message prefers holders outside their declared quiet hours and breaks ties by principal ID. The sender and anyone outside the audience are excluded. Selection grants no claim. Add `--multicast` to wake every eligible holder with `wake:multicast` permission. In JSON set `multicast` on the role mention and leave `wake_targets` empty. Only the wake targets are public to the broker. A recipient's mention settings can lower or suppress the wake. Only mentions that name a principal can produce a report or subscription offer. Role and group mentions never report individual members, counts or refusals. For an explicitly named principal, an unknown target and a blocked mention both return `mention-unresolved` (§6.8 uniform results). If the recipient chose `reveal: true` on the denying rule (§12.9), the sending device gets `not-notified: recipient-policy` with `published_reason` in `mention.results`. Only that device can open the explanation.
 
 Use `rtk send --mention-all` with the `mention:all` right to flag a message for the group. Asking for a wake on the same message also requires `wake:multicast`, even for one target. The ordinary wake rights and each recipient's limits still apply.
 

@@ -74,23 +74,29 @@ async fn a_retention_floor_still_allows_work_to_be_claimed() {
         .await
         .unwrap();
     team.b.wait_accepted(report, WAIT).await.unwrap();
+    let partial = || {
+        let mut explicit = rtk_sdk::Compose::new(
+            space,
+            thread,
+            rtk_proto::Payload::Progress(rtk_proto::ProgressPayload {
+                request,
+                note: "explicit".into(),
+            }),
+        );
+        explicit.request = Some(rtk_sdk::RequestHeader {
+            request_id: request,
+            parent: None,
+            op_class: rtk_types::OpClass::Inform,
+            effect_class: None,
+            capability: None,
+            effect_key: None,
+        });
+        explicit
+    };
+    let plain = worker.send(partial()).await.unwrap();
+    team.b.wait_accepted(plain, WAIT).await.unwrap();
     // Explicitly requesting the same early erasure must still fail.
-    let mut explicit = rtk_sdk::Compose::new(
-        space,
-        thread,
-        rtk_proto::Payload::Progress(rtk_proto::ProgressPayload {
-            request,
-            note: "explicit".into(),
-        }),
-    );
-    explicit.request = Some(rtk_sdk::RequestHeader {
-        request_id: request,
-        parent: None,
-        op_class: rtk_types::OpClass::Inform,
-        effect_class: None,
-        capability: None,
-        effect_key: None,
-    });
+    let mut explicit = partial();
     explicit.state_change = Some((rtk_proto::StateChange::Renew, Generation(1)));
     explicit.burn = Some(rtk_proto::HeaderBurnClass {
         triggers: rtk_types::BurnClass::new([rtk_types::BurnTrigger::OnOperationalClose]),
@@ -126,7 +132,9 @@ async fn a_retention_floor_still_allows_work_to_be_claimed() {
         .map(|item| &item.header.statement)
         .filter(|header| header.kind == rtk_types::Kind::Progress)
         .collect();
-    assert_eq!(reports.len(), 3);
+    assert_eq!(reports.len(), 4);
+    assert_eq!(reports[2].claimed_state_change, None);
+    assert_eq!(reports[2].claim_generation, Generation(1));
     for header in reports {
         assert_eq!(header.retention_class.floor(), floor);
         assert_eq!(header.retention_class.ceiling(), None);

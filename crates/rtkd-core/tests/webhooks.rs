@@ -3551,7 +3551,12 @@ async fn ingest() {
         std::net::TcpStream::connect(("127.0.0.1", port)).is_ok()
     })
     .await;
-    assert_eq!(first.deliver(&ca, &url).await, 200);
+    let response = first.response(&ca, &url).await;
+    assert_eq!(response.status().as_u16(), 200);
+    assert_eq!(
+        response.headers()["strict-transport-security"],
+        "max-age=31536000; includeSubDomains"
+    );
     assert_eq!(
         first.deliver(&ca, &url).await,
         200,
@@ -3562,7 +3567,12 @@ async fn ingest() {
         .unwrap()
         .replace("stopped", "exploded")
         .into_bytes();
-    assert_eq!(forged.deliver(&ca, &url).await, 401);
+    let refused = forged.response(&ca, &url).await;
+    assert_eq!(refused.status().as_u16(), 401);
+    assert_eq!(
+        refused.headers()["strict-transport-security"],
+        "max-age=31536000; includeSubDomains"
+    );
     assert_eq!(
         event("EVT2", "from last week", now() - 3600)
             .deliver(&ca, &url)

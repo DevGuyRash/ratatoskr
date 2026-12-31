@@ -1432,7 +1432,24 @@ async fn who_burns(env: Env) {
         };
         open_or_refusal::<AuthorityAck>(&client.call(&burn_of(id, space, &report)).await).unwrap();
     }
-    for client in [alice, bob, carol] {
+    let earlier = send_text(&mut bob, space, 1, b"from my first device").await;
+    let next_id = env.org.device_of(bob_id.principal);
+    let mut next = Client::connect(broker.addr, &env.ca, &next_id).await;
+    let replace = commit(
+        &alice.id,
+        space,
+        1,
+        Generation(1),
+        &[&next_id],
+        &[bob_id.device],
+    );
+    open_or_refusal::<SendAccepted>(&alice.call(&replace).await).unwrap();
+    assert_eq!(
+        refused(&carol.call(&burn_of(&carol_id, space, &earlier)).await),
+        Outcome::PolicyDenied
+    );
+    open_or_refusal::<AuthorityAck>(&next.call(&burn_of(&next_id, space, &earlier)).await).unwrap();
+    for client in [alice, bob, carol, next] {
         client.close().await;
     }
     broker.stop().await;

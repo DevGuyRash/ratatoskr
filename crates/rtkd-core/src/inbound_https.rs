@@ -125,6 +125,18 @@ pub(crate) async fn serve(
     router: Router,
     cancel: CancellationToken,
 ) -> Result<()> {
+    // Cover upgrades, framework rejections and unknown routes as well as successful replies.
+    let router = router.layer(axum::middleware::map_response(
+        |mut response: axum::response::Response| async move {
+            rtk_net::tls::insert_hsts(response.headers_mut());
+            response
+        },
+    ));
+    rtk_env::log::note!(
+        Debug,
+        rtk_env::log::Step::Network,
+        "HTTPS listener applies strict transport security to every route"
+    );
     let mut tasks = JoinSet::new();
     let result = loop {
         tokio::select! {

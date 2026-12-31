@@ -77,6 +77,8 @@ pub(crate) struct Prepared {
 #[derive(Serialize, Deserialize)]
 struct Record {
     send: Prepared,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    control: Option<crate::journal::ControlEntry>,
     candidates: Vec<u8>,
     audience: Vec<u8>,
     rate: Option<(rtk_types::PrincipalId, Vec<u8>)>,
@@ -92,6 +94,15 @@ pub(crate) async fn prepare(
     let missing = || crate::BrokerError::Failed("missing staged control state");
     let seq = send.item.seq;
     let record = Record {
+        control: if send.next.controls == Some(seq) {
+            let bytes = tx
+                .get(Registers, crate::journal::control_key(seq))
+                .await?
+                .ok_or_else(missing)?;
+            Some(crate::wire::decode(&bytes)?)
+        } else {
+            None
+        },
         candidates: tx
             .get(Registers, candidates_key(seq))
             .await?
@@ -143,6 +154,7 @@ pub(crate) async fn apply(
     use rtk_store::StateTable::Registers;
     let Record {
         send,
+        control,
         candidates,
         audience,
         rate,
@@ -183,6 +195,30 @@ pub(crate) async fn apply(
     }
     tx.apply_sequenced(send.item, send.recipients, send.acknowledgement)
         .await?;
+    // The staging transaction was discarded. Restore both directions of the
+    // custody feed along with the pointer to its head, including after a crash.
+    if let Some(entry) = control {
+        let previous = entry.previous.unwrap_or(rtk_types::Seq(0));
+        tx.put_sequenced(
+            Registers,
+            crate::journal::control_key(seq),
+            store_encode(&entry)?,
+        )
+        .await?;
+        tx.put_sequenced(
+            Registers,
+            crate::journal::next_control_key(previous),
+            store_encode(&seq)?,
+        )
+        .await?;
+        rtk_env::log::note!(
+            Info,
+            rtk_env::log::Step::Policy,
+            "linked journaled control into custody feed",
+            space = space,
+            seq = seq
+        );
+    }
     let state = crate::space::merge_replay_state(before, send.next, seq)?;
     tx.put_sequenced(Registers, space_state_key(), state)
         .await?;

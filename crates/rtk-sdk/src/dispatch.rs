@@ -242,11 +242,6 @@ fn announced(payload: &Payload) -> bool {
     }
 }
 
-/// Kinds that carry no wake (§6.9): an inbox entry only.
-fn never_wakes(kind: &Kind) -> bool {
-    matches!(kind, Kind::Reaction | Kind::Progress)
-}
-
 /// §6.7. Coalesce one sender's replies to the same target for a minute. Across
 /// spaces, at most eight distinct badges per sender in that rolling minute.
 /// This ledger belongs to the endpoint, independent of wakes and model runs.
@@ -311,7 +306,7 @@ fn notification_consent(
 /// - `mentioned`: a mention of this principal, decided by `rtk-wake`'s mention resolution with
 ///   this principal's mention consent and thread subscription: consent-blocked or flood-limited
 ///   mentions stay plain text, a mention into a thread this principal does not follow is valid
-///   but not delivered. Either way the mentioner is told, with one uniform result.
+///   but not delivered. Only directly named recipients report back to the mentioner.
 /// - `replied_to`: a reply whose verified target is this principal's own message, under its
 ///   reply-notification consent; the author's message itself carries the flag (§6.7).
 /// - A per-principal (view-once, after-n-reads) message held by more than one device of this
@@ -378,7 +373,7 @@ pub(crate) fn enqueue(
     let bundled = bundle_state.is_some();
     let state = if let Some(state) = bundle_state {
         state
-    } else if never_wakes(&header.kind) {
+    } else if header.kind.never_wakes() {
         InboxState::InboxOnly
     } else {
         InboxState::Pending
@@ -464,7 +459,7 @@ fn other_own_devices(ctx: &mut Ctx<'_>, space: SpaceId, me: PrincipalId) -> Resu
 }
 
 /// The `mentioned` flag for this principal and, for a mention of it that is not delivered, the
-/// uniform result sent back to the mentioner (§6.8, Appendix C).
+/// private result for a direct mention (§6.8, Appendix C).
 fn mention_flag(
     ctx: &mut Ctx<'_>,
     record: &SpaceRecord,
@@ -476,9 +471,9 @@ fn mention_flag(
     let mentions = &validated.body().mentions;
     let me = ctx.principal()?;
     let mut mine = Vec::new();
-    for mention in mentions {
+    for (index, mention) in mentions.iter().enumerate() {
         if crate::mention::members(ctx, record, &mention.target)?.contains(&me) {
-            mine.push(&mention.target);
+            mine.push((index, &mention.target));
         }
     }
     if mine.is_empty() {
@@ -487,7 +482,7 @@ fn mention_flag(
     let claimant = if header.wake_targets.contains(&me)
         && mine
             .iter()
-            .any(|target| matches!(target, rtk_proto::MentionTarget::Role { .. }))
+            .any(|(_, target)| matches!(target, rtk_proto::MentionTarget::Role { .. }))
     {
         let candidates = crate::mention::eligible(
             ctx,
@@ -530,15 +525,18 @@ fn mention_flag(
         principal: me,
         in_roster: true,
         subscribed: crate::ops::subscribed(ctx.tx, record.space, header.thread, me)?,
-        // Default mention consent: allowed within the space, no pull (§6.8).
-        pull_allowed: crate::mention::may_pull(ctx, record.space, sender)?,
+        // Permission to pull someone in still needs an explicit audience expansion (§6.8).
+        pull_allowed: matches!(&header.audience, rtk_proto::Audience::Principals(named) if named.contains(&me))
+            && crate::mention::may_pull(ctx, record.space, sender)?,
         max_level,
         policy_allows: consent.is_allow(),
     };
     let wake = WakeRequest::new(header.wake_requested, header.wake_targets.iter().copied())?;
     let mut notified = false;
     let mut ceiling = header.wake_requested;
-    for target in mine {
+    let mut local = BTreeMap::new();
+    let mut reported = false;
+    for (index, target) in mine {
         let target = match target {
             rtk_proto::MentionTarget::Principal(p) => rtk_wake::MentionTarget::Principal(*p),
             rtk_proto::MentionTarget::Role { role, .. }
@@ -586,15 +584,31 @@ fn mention_flag(
             .copied()
             .unwrap_or(rtk_wake::MentionStatus::NotNotified);
         if status != rtk_wake::MentionStatus::Notified {
-            // A mention this principal's consent blocks is plain text here too (§6.8).
-            crate::mention::record_result(ctx.tx, message, me, status.into())?;
+            local.insert(index, status);
         }
-        // The mentioner takes a member that does not follow the thread for not reached, so one
-        // it was allowed to pull in says that it was.
-        if status != rtk_wake::MentionStatus::Notified || !recipient.subscribed {
-            crate::ops::report_mention(ctx, record, sender, message, status)?;
+        // Even an empty report from a role holder would identify them to the sender.
+        if !reported
+            && matches!(target, rtk_wake::MentionTarget::Principal(_))
+            && (status != rtk_wake::MentionStatus::Notified || !recipient.subscribed)
+        {
+            let reason = crate::mention::seal_reason(ctx, validated, &consent)?;
+            crate::ops::report_mention(ctx, record, sender, message, status, reason)?;
+            reported = true;
         }
         notified |= status == rtk_wake::MentionStatus::Notified;
+    }
+    if !local.is_empty() {
+        ctx.tx.put(
+            crate::mention::LOCAL,
+            &seq_key(message.space, message.seq),
+            &local,
+        )?;
+        rtk_env::log::note!(
+            Debug,
+            rtk_env::log::Step::Delivery,
+            "saved local mention decisions for rendering",
+            message
+        );
     }
     Ok((notified, Some(ceiling)))
 }

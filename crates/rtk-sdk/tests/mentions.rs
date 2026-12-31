@@ -142,9 +142,13 @@ where
             .unwrap()
             .mentioned
     );
-    assert_eq!(
-        alice.endpoint.mention_results(message).await.unwrap(),
-        vec![(bob.principal, MentionResult::Valid)]
+    assert!(
+        alice
+            .endpoint
+            .mention_results(message)
+            .await
+            .unwrap()
+            .is_empty()
     );
     assert_eq!(
         bob.endpoint
@@ -206,10 +210,13 @@ where
             .unwrap()
             .mentioned
     );
-    assert_eq!(
-        alice.endpoint.mention_results(group).await.unwrap(),
-        vec![(bob.principal, MentionResult::Valid)],
-        "a group mention reports on everybody but its sender"
+    assert!(
+        alice
+            .endpoint
+            .mention_results(group)
+            .await
+            .unwrap()
+            .is_empty()
     );
     let mut group_wake = text(
         space,
@@ -344,7 +351,32 @@ where
         .set_subscription(space, thread, false)
         .await
         .unwrap();
-    b.wait_accepted(id, WAIT).await.unwrap();
+    let left = b.wait_accepted(id, WAIT).await.unwrap();
+    eventually(&alice.endpoint, || async {
+        alice.endpoint.space_info(space).await.unwrap().cursor >= left
+    })
+    .await;
+    // Bob consented to being pulled in. A message to subscribers alone still
+    // gives him no flag, even though he can read the thread.
+    let (ordinary, _) = alice
+        .endpoint
+        .send_mentions(space, thread, "ask Bob".into(), vec![(bob.principal, 4, 7)])
+        .await
+        .unwrap();
+    a.wait_accepted(ordinary, WAIT).await.unwrap();
+    let ordinary = alice.endpoint.sent_ref(ordinary).await.unwrap();
+    eventually(&bob.endpoint, || async {
+        bob.endpoint.inbox_entry(ordinary).await.unwrap().is_some()
+    })
+    .await;
+    assert!(
+        !bob.endpoint
+            .inbox_entry(ordinary)
+            .await
+            .unwrap()
+            .unwrap()
+            .mentioned
+    );
     let mut compose = rtk_sdk::Compose::new(
         space,
         thread,
@@ -412,6 +444,77 @@ where
         .allow_mention_pull(space, alice.principal, false)
         .await
         .unwrap();
+    // Refusing the sender's mentions turns only the references to Bob into plain
+    // text. Neither a role nor @all reports his refusal or even his membership.
+    use rtk_api::dto::MentionStateView::{MentionUnresolved, Valid};
+    use rtk_proto::{ConsentAction, ConsentDecision, ConsentRule, ConsentScope, ConsentSubject};
+    let deny = ConsentRule::new(
+        ConsentSubject::Principal(alice.principal),
+        ConsentAction::Mention,
+        ConsentDecision::Deny,
+        None,
+        ConsentScope::Global,
+        None,
+        false,
+        None,
+        None,
+    )
+    .unwrap();
+    bob.narrow_consent(
+        pki,
+        vec![deny],
+        &[
+            ConsentAction::Contact,
+            ConsentAction::Admission,
+            ConsentAction::Dispatch,
+            ConsentAction::Wake,
+        ],
+    )
+    .await;
+    let mut mixed = text(
+        space,
+        thread,
+        "ask @reviewers @all @author",
+        mention("reviewers", 0),
+    );
+    mixed.mentions.push(Mention {
+        target: MentionTarget::Role {
+            role: rtk_sdk::ALL_MEMBERS_ROLE.into(),
+            membership_epoch: 0,
+        },
+        start: 15,
+        end: 19,
+    });
+    mixed.mentions.push(Mention {
+        target: MentionTarget::Principal(alice.principal),
+        start: 20,
+        end: 27,
+    });
+    mixed.audience = rtk_proto::Audience::Principals([alice.principal, bob.principal].into());
+    let id = alice.endpoint.send(mixed).await.unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    let mixed = alice.endpoint.sent_ref(id).await.unwrap();
+    eventually(&bob.endpoint, || async {
+        bob.endpoint.inbox_entry(mixed).await.unwrap().is_some()
+    })
+    .await;
+    assert!(
+        !bob.endpoint
+            .inbox_entry(mixed)
+            .await
+            .unwrap()
+            .unwrap()
+            .mentioned
+    );
+    let view = bob.endpoint.body(mixed).await.unwrap();
+    assert_eq!(
+        view.mentions.iter().map(|m| m.state).collect::<Vec<_>>(),
+        [MentionUnresolved, MentionUnresolved, Valid]
+    );
+    assert_eq!(
+        alice.endpoint.mention_results(mixed).await.unwrap(),
+        vec![(alice.principal, MentionResult::Valid)]
+    );
     a.close().await;
     b.close().await;
 }

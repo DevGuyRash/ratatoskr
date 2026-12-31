@@ -84,15 +84,19 @@ impl Callback {
     }
     /// The same, with what the answer says.
     pub async fn answered(&self, ca: &TestCa, url: &str) -> (u16, String) {
-        let response = client(ca)
+        let response = self.response(ca, url).await;
+        let status = response.status().as_u16();
+        (status, response.text().await.unwrap_or_default())
+    }
+    /// The full response for checking the member's HTTPS surface (§5).
+    pub async fn response(&self, ca: &TestCa, url: &str) -> reqwest::Response {
+        client(ca)
             .post(url)
             .headers(self.headers.clone())
             .body(self.body.clone())
             .send()
             .await
-            .expect("the bridge answers");
-        let status = response.status().as_u16();
-        (status, response.text().await.unwrap_or_default())
+            .expect("the bridge answers")
     }
 }
 

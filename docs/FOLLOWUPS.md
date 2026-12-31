@@ -308,6 +308,8 @@ What was only shown against stand-ins is in the [release notes](RELEASE-NOTES.md
 
 ## Consent, wakes and mentions
 
+- **Live phone wakes (§5, §11.4).** The operator supplies APNs credentials and the app topic or FCM credentials in the broker push configuration. A phone running the app must register its platform token. Check that a background ping carries only the broker ID as application data and that the phone fetches the message through its authenticated session. The provider tests in `rtk-broker/tests/requests.rs` use local sinks.
+
 - **Visibility of wake use** (PRD §11.2–5). A recipient checks the interval against signed space controls and counts the wakes it admits. The broker counts all recipients. A device cannot verify charges on other devices or deliveries the broker withheld. A device signs its admission decision once with the original receipt time. The sender learns only decisions that reach it. Transport timing may still reveal when a device was active.
 
 - **Overlay and FUSE mounts in an agent workspace** (PRD §17.5) can expose private files under a new device number. The launcher cannot recognize the original tree. Mount only views the agent may use.

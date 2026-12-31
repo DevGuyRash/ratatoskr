@@ -604,10 +604,7 @@ pub async fn witness(mut context: RoleContext) -> Result<()> {
 }
 
 fn response(status: http::StatusCode, content_type: &'static str, bytes: Vec<u8>) -> Response {
-    let mut response =
-        (status, [(http::header::CONTENT_TYPE, content_type)], bytes).into_response();
-    rtk_net::tls::insert_hsts(response.headers_mut());
-    response
+    (status, [(http::header::CONTENT_TYPE, content_type)], bytes).into_response()
 }
 async fn add_checkpoint(
     State(shared): State<Shared>,
