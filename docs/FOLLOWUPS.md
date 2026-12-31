@@ -69,7 +69,6 @@ The PRD left these open, or a choice had to be made before the owner could be as
 - **What a call with a secret returns goes only to the tool or agent that made it.** The other members see that the call was made and how it ended, and nothing derived from the answer, because a digest would give short answers away. PRD §10.3 lets details go into the space, and §7.11 returns the answer to the caller; the stricter reading was chosen. *Price:* members cannot check an answer. *Change:* `rtkd-core/src/secret_run.rs`.
 - **A use policy may outlive one hour** (PRD §3.9, §7.11). Every token minted from it stays within the hour. *Change:* `rtk-secrets`.
 - **A deposit in a secret drop box belongs to the receiver once their custodian holds it** (PRD §13.5). *Change:* `rtk-broker/src/links/deposits.rs`.
-- **The broker derives webhook secrets from its own seed** (PRD §17.3), for pings and for ingest that ends at the host. It has no custodian. They are shown once and never stored. *Change:* `rtk-broker/src/keys.rs`.
 
 ### Trust, cryptography and releases
 

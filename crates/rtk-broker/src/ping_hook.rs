@@ -4,11 +4,11 @@
 //! One ping per registration is outstanding at a time and stands for everything sequenced since
 //! the last one the sink took, so a slow sink is told once and never flooded. It is stored before
 //! it is first sent and keeps its ID and bytes on every retry; only its timestamp and signature
-//! are fresh. The sink's keys are derived from the broker's own seed, one per generation.
+//! are fresh. The sink's keys are the broker's own, a new one for each generation.
 use crate::{
     BrokerError, BrokerResult,
     context::{Caller, Shared, authority},
-    keys::WebhookMacs,
+    keys::new_webhook_key,
     member_hook::{Operation, mapped},
     partner_hook::{self, Ask, HookFacts, Place},
     wire::{self, PingHookAction, PingHookStatus},
@@ -18,8 +18,8 @@ use rtk_env::log::{Step, note};
 use rtk_proto::{DedupKey, Scope};
 use rtk_store::{JournalApplier, JournalStore, PrimaryStore};
 use rtk_types::{
-    Generation, HasOutcome, Kind as MessageKind, Outcome, PrincipalId, RegistrationId, Seq,
-    SpaceId, Timestamp, WakeLevel, defaults,
+    Generation, HasOutcome, Kind as MessageKind, Outcome, PrincipalId, RegistrationId,
+    SecretHandleId, Seq, SpaceId, Timestamp, WakeLevel, defaults,
 };
 use rtk_webhooks::{
     WebhookSigner,
@@ -57,9 +57,10 @@ struct Hook {
     registration: Registration,
     /// Who registered it: their current rights are read again on every round.
     owner: Caller,
-    /// The generation that signs, and earlier ones a sink may still pin, with when they retired.
     generation: Generation,
-    retired: Vec<(Generation, Timestamp)>,
+    /// The key that signs, and earlier ones a sink may still pin, with when they retired.
+    key: SecretHandleId,
+    retired: Vec<(SecretHandleId, Timestamp)>,
     /// Everything through here has been pinged about.
     cursor: Seq,
     pending: Option<Ping>,
@@ -227,19 +228,17 @@ impl Hook {
     fn signer<P, J>(
         &self,
         shared: &Arc<Shared<P, J>>,
-        generation: Generation,
+        key: SecretHandleId,
     ) -> BrokerResult<WebhookSigner> {
         let config = self.registration.config();
         match config.signing_mode {
-            SigningMode::Ed25519 => shared.keys.webhook_signer(config.id, generation),
-            SigningMode::CompatHmac => {
-                Ok(WebhookSigner::CompatHmac(WebhookMacs::handle(generation)))
-            }
+            SigningMode::Ed25519 => shared.keys.webhook_signer(config.id, key),
+            SigningMode::CompatHmac => Ok(WebhookSigner::CompatHmac(key)),
         }
     }
     /// Ask the origin to prove itself with a token that names the key which signs now.
     fn challenge<P, J>(&mut self, shared: &Arc<Shared<P, J>>, now: Timestamp) -> BrokerResult<()> {
-        let key = match self.signer(shared, self.generation)? {
+        let key = match self.signer(shared, self.key)? {
             WebhookSigner::Ed25519(key) => Some(key.verifying_key().to_bytes()),
             WebhookSigner::CompatHmac(_) => None,
         };
@@ -257,12 +256,7 @@ impl Hook {
         let mut status = self.status(shared)?;
         let config = self.registration.config();
         if config.signing_mode == SigningMode::CompatHmac {
-            status.secret = Some(
-                shared
-                    .keys
-                    .webhook_secret(config.id, self.generation)?
-                    .to_string(),
-            );
+            status.secret = Some(shared.keys.webhook_secret(config.id, self.key)?.to_string());
         }
         Ok(status)
     }
@@ -289,9 +283,9 @@ impl Hook {
                     token: challenge.token().to_owned(),
                 }),
             // A shared secret has no public part to pin.
-            keys: std::iter::once(self.generation)
-                .chain(self.retired.iter().rev().map(|(generation, _)| *generation))
-                .filter_map(|generation| match self.signer(shared, generation) {
+            keys: std::iter::once(self.key)
+                .chain(self.retired.iter().rev().map(|(key, _)| *key))
+                .filter_map(|key| match self.signer(shared, key) {
                     Ok(WebhookSigner::Ed25519(key)) => Some(Ok(key.verifying_key().to_bytes())),
                     Ok(WebhookSigner::CompatHmac(_)) => None,
                     Err(error) => Some(Err(error)),
@@ -380,6 +374,7 @@ where
                 registration,
                 owner: caller.clone(),
                 generation: Generation(1),
+                key: new_webhook_key(),
                 retired: Vec::new(),
                 cursor: Seq(0),
                 pending: None,
@@ -430,7 +425,8 @@ where
         if hook.retired.len() + 1 >= rtk_webhooks::signing::MAX_SIGNATURE_ENTRIES {
             return Err(BrokerError::refused(Outcome::Overloaded));
         }
-        hook.retired.push((hook.generation, now));
+        let replaced = std::mem::replace(&mut hook.key, new_webhook_key());
+        hook.retired.push((replaced, now));
         hook.generation = Generation(hook.generation.0 + 1);
         hook.registration.signing_key_rotated();
         hook.challenge(shared, now)?;
@@ -928,9 +924,9 @@ where
         .workers()
         .acquire_sink(config, shared.now())
         .map_err(mapped)?;
-    let signers = std::iter::once(hook.generation)
-        .chain(hook.retired.iter().map(|(generation, _)| *generation))
-        .map(|generation| hook.signer(shared, generation))
+    let signers = std::iter::once(hook.key)
+        .chain(hook.retired.iter().map(|(key, _)| *key))
+        .map(|key| hook.signer(shared, key))
         .collect::<BrokerResult<Vec<_>>>()?;
     let progress = rtk_net::SendProgress::default();
     let result = rtk_webhooks::send::Sender {
