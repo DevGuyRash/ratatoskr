@@ -185,7 +185,24 @@ The service never names a program, and a `command` in its configuration starts n
 
 Hooks and file drop work with both kinds of install. For file drop choose a protected parent directory the daemon can write to. It mirrors up to 256 eligible messages at once, skips limited views and removes acknowledged or burned entries. Check the inbox for the rest.
 
-`rtk adapter status` shows each agent's wake tier, classes, current state, last run and file drop. Tier C is `capability-absent`: no harness configuration has a signed release record.
+`rtk adapter status` shows each agent's wake tier, classes, current state, last run and file drop.
+
+In tier C the daemon runs an interactive harness in a terminal of its own and types a wake into it when the harness shows its idle prompt. It does this only for a build of a harness that the release signers tested and listed, in the environment they tested. No harness is listed yet, so tier C is `capability-absent` and wakes take tier D or E. With a listing, a user install on Linux, macOS or FreeBSD is set up like this:
+
+```toml
+[agent]
+wake_tier = "C"
+wake = "urgent"
+workspace = "/home/me/agent"
+command = ["/usr/bin/claude", "-p"]   # tier D, for when the terminal cannot take a wake; optional
+
+[agent.terminal]
+harness = "/usr/bin/claude"           # the program itself, whose digest the listing names
+listing = "/home/me/listing.rce"      # the signed record; replace it before it is too old
+channel = "/home/me/harnesses.rce"    # the release channel that lists harnesses
+```
+
+A sender is told `written-to-pty`, which does not say that the agent read the message. It stays unread until the agent acknowledges it. An interrupt never reaches a terminal; it arrives as an urgent wake. A harness that has ended is started again.
 
 To brief an agent you run interactively, install its lifecycle hooks (tier B).
 

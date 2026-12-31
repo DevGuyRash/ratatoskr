@@ -830,6 +830,12 @@ pub async fn log_listing(
     let signatures: Vec<_> = parts.into_iter().map(|part| part.signature).collect();
     let statement = listing.statement().map_err(domain)?;
     let directory = line(state, &trust.origin)?;
+    // An installation takes a release only from the end of its log.
+    if stored::<Current>(&directory, CURRENT)?.is_some() {
+        return Err(Error::denied(
+            "listings need a line of their own, which releases no package",
+        ));
+    }
     let rotations = History::read(&directory)?.rotations;
     let signers = in_force(&trust.signers, &rotations)?;
     statement.verify(&signers, &signatures).map_err(domain)?;

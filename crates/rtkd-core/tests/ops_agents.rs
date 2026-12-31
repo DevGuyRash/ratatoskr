@@ -10,6 +10,9 @@ mod api;
 mod daemon;
 #[path = "support/governance.rs"]
 mod governance;
+#[allow(dead_code)]
+#[path = "../../rtk-e2e/tests/support/release.rs"]
+mod release;
 
 use daemon::{Daemon, completed};
 use rtk_api::{dto::*, ops};
@@ -1032,7 +1035,7 @@ async fn what_the_operator_refuses_or_the_build_lacks_starts_nothing() {
     assert_eq!(w.read("log"), "");
     assert!(w.told(refused).await.is_empty());
 
-    // Tier C has no signed listing in this build. It says so, and the wake takes tier D.
+    // No terminal is set up for tier C. It says so, and the wake takes tier D.
     w.daemon.as_mut().unwrap().stop();
     let config = w
         .tier_d("cat > briefing", "confined = false")
@@ -1060,6 +1063,124 @@ async fn what_the_operator_refuses_or_the_build_lacks_starts_nothing() {
             .iter()
             .any(|receipt| receipt.kind() == ReceiptKind::WrittenToPty)
     );
+}
+
+/// A stand-in for an interactive harness: it draws its idle prompt, and after everything that is
+/// typed into it once more.
+const HARNESS: &str = "#!/bin/sh
+stty raw -echo
+while :; do
+  printf '\\033[?2004h\\033[2J\\033[HREADY'
+  dd bs=65536 count=1 2>/dev/null >> typed
+done
+";
+
+/// `[agent]` for tier C with `harness`, listed by the test's release authority, and tier D's
+/// command below it.
+fn tier_c(w: &World, harness: &Path) -> String {
+    use rtk_env::Clock;
+    use rtk_kt::{MemoryStore, RecordLog, TestedListing};
+    let now = rtk_env::SystemClock.now();
+    let listing = rtk_adapters::pty::TierCListing {
+        harness: "test-harness".into(),
+        version: "1".into(),
+        build_digest: rtk_crypto::sha256(&std::fs::read(harness).unwrap()),
+        envelope: rtk_adapters::pty::TierCEnvelope::new("C", Vec::new()).unwrap(),
+        idle_screen: rtk_adapters::pty::ScreenPattern::literal("READY").unwrap(),
+        signed_at: now,
+    };
+    let statement = listing.statement().unwrap();
+    let leaf = statement.digest().unwrap().to_vec();
+    let mut log = RecordLog::open(release::ORIGIN.into(), MemoryStore::new()).unwrap();
+    let log_index = log.append(leaf.clone()).unwrap();
+    let record = rtkd_core::release::ListingRecord {
+        release: TestedListing {
+            component: statement.component.clone(),
+            build_digest: statement.build_digest,
+            envelope_digest: statement.envelope_digest,
+            hosted: statement.hosted,
+            last_pass: statement.last_pass,
+            signatures: [7, 8]
+                .map(|seed| {
+                    statement
+                        .sign(&release::key(seed, rtk_crypto::KeyClass::ReleaseSigner))
+                        .unwrap()
+                })
+                .into(),
+            log_leaf: leaf,
+            log_index,
+            inclusion_proof: log.inclusion(log_index).unwrap(),
+            checkpoint: release::witnessed(&log, now),
+        },
+        listing,
+        rotations: Vec::new(),
+    };
+    let channel = rtkd_core::release::ReleaseConfiguration {
+        trust: release::trust(),
+        genesis: None,
+        installer_artifact: None,
+        endpoint: "https://release.example/channel".into(),
+        ca: Vec::new(),
+        addresses: Vec::new(),
+    };
+    std::fs::write(w.file("listing.rce"), rtk_codec::to_vec(&record).unwrap()).unwrap();
+    std::fs::write(w.file("channel.rce"), rtk_codec::to_vec(&channel).unwrap()).unwrap();
+    let below = w
+        .tier_d("cat > briefing", "confined = false")
+        .replace("wake_tier = \"D\"", "wake_tier = \"C\"");
+    format!(
+        "{below}[agent.terminal]\nharness = {harness:?}\nlisting = {:?}\nchannel = {:?}\n",
+        w.file("listing.rce"),
+        w.file("channel.rce"),
+    )
+}
+
+/// PRD §17.1 and §25 E2: a wake is written into the terminal of a harness that the release signers
+/// listed, as quoted text, and the sender is told `written-to-pty` and nothing more. The same
+/// configuration with one byte of the harness changed starts nothing and leaves the wake to tier D.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_listed_harness_gets_its_wakes_in_its_terminal_and_a_changed_one_never_starts() {
+    let mut w = World::new().await;
+    let harness = w.file("harness");
+    std::fs::write(&harness, HARNESS).unwrap();
+    std::fs::set_permissions(&harness, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let config = tier_c(&w, &harness);
+    w.start(&config, None).await;
+    until(async || w.status().await.wake_tier == WakeTier::C).await;
+    assert!(w.status().await.unavailable.is_none());
+
+    let message = w.send(HOSTILE, WakeLevel::Urgent).await;
+    until(async || !w.told(message).await.is_empty()).await;
+    assert_eq!(
+        w.told(message).await,
+        [(ReceiptKind::WrittenToPty, WakeTier::C)],
+        "written is no claim that the agent read it"
+    );
+    until(async || w.read("typed").contains("please deploy")).await;
+    let typed = w.read("typed");
+    assert!(typed.contains("[/ratatoskr message]"), "{typed}");
+    assert!(!typed.contains("\u{1b}[2K"), "{typed:?}");
+    assert!(!w.file("pwned").exists());
+    assert!(!w.file("briefing").exists(), "no second activation");
+
+    // The harness is no longer the one that was tested.
+    w.daemon.as_mut().unwrap().stop();
+    std::fs::write(&harness, format!("{HARNESS}# changed\n")).unwrap();
+    std::fs::remove_file(w.file("typed")).unwrap();
+    w.restart().await;
+    until(async || w.status().await.unavailable.is_some()).await;
+    let view = w.status().await;
+    assert_eq!(view.wake_tier, WakeTier::D);
+    assert_eq!(view.unavailable.unwrap().outcome, Outcome::CapabilityAbsent);
+    next_wake_window().await;
+    let message = w.send("work", WakeLevel::Normal).await;
+    until(async || {
+        w.told(message)
+            .await
+            .contains(&(ReceiptKind::InjectedIntoContext, WakeTier::D))
+    })
+    .await;
+    assert!(!w.file("typed").exists());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

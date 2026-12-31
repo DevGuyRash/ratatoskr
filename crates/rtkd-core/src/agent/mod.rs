@@ -498,7 +498,7 @@ fn no_tier_c(config: &AgentConfig) -> Option<dto::AdapterRefusal> {
         refusal(
             config,
             if config.terminal.is_some() {
-                "a system install starts no terminal; tier C needs a user install on Linux, macOS or FreeBSD"
+                "the terminal is not open yet; only a user install on Linux, macOS or FreeBSD opens one"
             } else {
                 "tier C needs `terminal`: a harness, a release channel's file and the signed release record that lists the harness"
             }
