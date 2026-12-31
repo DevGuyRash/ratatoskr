@@ -2059,7 +2059,11 @@ impl EndpointRuntime {
         let bind = |port| rtk_ipc::listen((std::net::Ipv4Addr::LOCALHOST, port).into());
         let listener = match bind(previous.unwrap_or_default()).await {
             Err(_) if previous.is_some() => {
-                rtk_env::log::note!(Warn, rtk_env::log::Step::Broker, "previous broker port unavailable, existing URLs may stop resolving");
+                rtk_env::log::note!(
+                    Warn,
+                    rtk_env::log::Step::Broker,
+                    "previous broker port unavailable, existing URLs may stop resolving"
+                );
                 bind(0).await?
             }
             result => result?,

@@ -63,6 +63,26 @@ pub use {
 #[cfg(windows)]
 pub use {IpcListener as NamedPipeListener, connect_local as connect_named_pipe};
 
+/// What this process can report about its own confinement (PRD §17.5).
+/// This never supplies agent execution evidence.
+pub fn service_confinement() -> Option<String> {
+    #[cfg(windows)]
+    if rtk_crypto::private_fs::in_container() {
+        let held = rtk_crypto::private_fs::network_capabilities()
+            .map(|names| names.join(", "))
+            .unwrap_or_else(|_| "unknown".into());
+        let local = if door::unavailable_seen() {
+            "A local TCP address could not be reached through the supervisor pipe during this run."
+        } else {
+            "Loopback TCP uses the supervisor pipe."
+        };
+        return Some(format!(
+            "AppContainer observed. Network capabilities observed: {held}. Restricted service SID configured, not measured. {local} Local UDP and source-bound loopback connections are unavailable through that pipe. The WSL launcher runs outside the container under its ordinary service token."
+        ));
+    }
+    None
+}
+
 /// Keep this value alive while serving. On Windows it owns the supervisor's
 /// loopback registration, including the externally visible port.
 pub struct Listening {

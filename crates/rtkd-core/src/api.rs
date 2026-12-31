@@ -1894,9 +1894,10 @@ async fn serve_door<E: ApiExecutor>(door: Door, shared: Arc<Shared<E>>) {
                 listener,
                 namespace_init,
             } => {
-                let (Ok(address), Ok(listener)) =
-                    (listener.local_addr(), tokio::net::TcpListener::from_std(listener))
-                else {
+                let (Ok(address), Ok(listener)) = (
+                    listener.local_addr(),
+                    tokio::net::TcpListener::from_std(listener),
+                ) else {
                     return;
                 };
                 loop {

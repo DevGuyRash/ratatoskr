@@ -275,12 +275,20 @@ impl Network {
         if address.ip().is_loopback() && rtk_crypto::private_fs::in_container() {
             // Never silently lose a caller's source-address constraint.
             if self.source_address.is_some() {
-                rtk_env::log::note!(Refused, rtk_env::log::Step::Connect, "a service loopback pipe cannot pin the source address");
+                rtk_env::log::note!(
+                    Refused,
+                    rtk_env::log::Step::Connect,
+                    "a service loopback pipe cannot pin the source address"
+                );
                 return Err(ErrorKind::Connect);
             }
             let connect = LOCAL_CONNECT.get().ok_or(ErrorKind::Connect)?;
             return connect(address).await.map_err(|_| {
-                rtk_env::log::note!(Warn, rtk_env::log::Step::Connect, "local destination unavailable through the service pipe");
+                rtk_env::log::note!(
+                    Warn,
+                    rtk_env::log::Step::Connect,
+                    "local destination unavailable through the service pipe"
+                );
                 ErrorKind::Connect
             });
         }

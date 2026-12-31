@@ -135,7 +135,7 @@ fn create_new(path: &Path, mut options: OpenOptions) -> io::Result<File> {
 #[cfg(windows)]
 pub use windows::{
     CONTAINERS, canonical, check_directory, check_file, check_parent, directory, in_container,
-    lock_file, open, restrict_empty_directory,
+    lock_file, network_capabilities, open, restrict_empty_directory,
 };
 
 #[cfg(windows)]
@@ -171,6 +171,23 @@ mod windows {
                 .unwrap_or(false)
         });
         *OBSERVED
+    }
+
+    /// Network capabilities actually present, as distinct from the launch request.
+    pub fn network_capabilities() -> io::Result<Vec<&'static str>> {
+        use win_custody::{Process, ProcessAccess};
+        let own = Process::open(std::process::id(), ProcessAccess::QueryLimited)?;
+        let mut held = Vec::new();
+        for name in [
+            "internetClient",
+            "privateNetworkClientServer",
+            "internetClientServer",
+        ] {
+            if own.has_capability(name)? {
+                held.push(name);
+            }
+        }
+        Ok(held)
     }
 
     /// The one name of the object at `path`. A container may be refused the directories and the

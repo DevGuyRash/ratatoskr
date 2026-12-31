@@ -20,6 +20,16 @@ const FRAME: usize = 64;
 /// Connections of one service that are open at once.
 const CONNECTIONS: usize = 256;
 
+static UNAVAILABLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn record_failure(_: &io::Error) {
+    UNAVAILABLE.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(super) fn unavailable_seen() -> bool {
+    UNAVAILABLE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 fn unavailable() -> io::Error {
     io::ErrorKind::AddrNotAvailable.into()
 }
@@ -50,7 +60,9 @@ async fn pass(mut pipe: LocalStream, mut socket: TcpStream) {
 }
 
 fn path() -> io::Result<PathBuf> {
-    std::env::var_os(DOOR).map(PathBuf::from).ok_or_else(unavailable)
+    std::env::var_os(DOOR)
+        .map(PathBuf::from)
+        .ok_or_else(unavailable)
 }
 
 async fn checked(path: &std::path::Path) -> io::Result<LocalStream> {
@@ -64,7 +76,9 @@ async fn checked(path: &std::path::Path) -> io::Result<LocalStream> {
 /// rtk-net calls this only after its usual validation and address pinning.
 /// Keep the TCP interface used by TLS and STARTTLS inside the container.
 pub async fn connect(address: SocketAddr) -> io::Result<TcpStream> {
-    connect_at(&path()?, address).await
+    async { connect_at(&path()?, address).await }
+        .await
+        .inspect_err(record_failure)
 }
 
 async fn connect_at(path: &std::path::Path, address: SocketAddr) -> io::Result<TcpStream> {
@@ -97,6 +111,10 @@ impl Drop for Registration {
 
 /// Listen on the service manager side until the caller drops the registration.
 pub(super) async fn listen(address: SocketAddr) -> io::Result<super::Listening> {
+    register(address).await.inspect_err(record_failure)
+}
+
+async fn register(address: SocketAddr) -> io::Result<super::Listening> {
     let door = path()?;
     let mut asked = checked(&door).await?;
     say(&mut asked, &format!("listen {address}")).await?;
@@ -129,13 +147,18 @@ pub(super) async fn listen(address: SocketAddr) -> io::Result<super::Listening> 
                 }
             });
         }
+        record_failure(&unavailable());
         rtk_crypto::log::note!(
             Warn,
             rtk_crypto::log::Step::Ipc,
             "the service supervisor stopped forwarding local connections"
         );
     });
-    Ok(super::Listening { socket: inside, address: reached, _registration: Some(Registration(task)) })
+    Ok(super::Listening {
+        socket: inside,
+        address: reached,
+        _registration: Some(Registration(task)),
+    })
 }
 
 type Waiting = Arc<Mutex<HashMap<u64, TcpStream>>>;
@@ -161,13 +184,23 @@ pub async fn serve(door: PeerListener) {
                 return;
             };
             if let Some(address) = order.strip_prefix("connect ") {
-                let Ok(address) = address.parse::<SocketAddr>() else { return };
+                let Ok(address) = address.parse::<SocketAddr>() else {
+                    return;
+                };
                 if !address.ip().is_loopback() {
-                    rtk_crypto::log::note!(Refused, rtk_crypto::log::Step::Ipc, "service pipe accepts only loopback destinations");
+                    rtk_crypto::log::note!(
+                        Refused,
+                        rtk_crypto::log::Step::Ipc,
+                        "service pipe accepts only loopback destinations"
+                    );
                     return;
                 }
-                let Ok(_room) = room.try_acquire() else { return };
-                if let Ok(Ok(socket)) = tokio::time::timeout(super::HANDSHAKE_TIMEOUT, TcpStream::connect(address)).await
+                let Ok(_room) = room.try_acquire() else {
+                    return;
+                };
+                if let Ok(Ok(socket)) =
+                    tokio::time::timeout(super::HANDSHAKE_TIMEOUT, TcpStream::connect(address))
+                        .await
                     && say(&mut stream, "connected").await.is_ok()
                 {
                     pass(stream, socket).await;
@@ -288,7 +321,9 @@ mod tests {
         assert_eq!(&heard, b"yes");
         drop((caller, taken, asked));
         let target = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let mut local = connect_at(&path, target.local_addr().unwrap()).await.unwrap();
+        let mut local = connect_at(&path, target.local_addr().unwrap())
+            .await
+            .unwrap();
         let (mut peer, _) = target.accept().await.unwrap();
         local.write_all(b"out").await.unwrap();
         peer.read_exact(&mut heard).await.unwrap();
@@ -296,7 +331,11 @@ mod tests {
         peer.write_all(b"ack").await.unwrap();
         local.read_exact(&mut heard).await.unwrap();
         assert_eq!(&heard, b"ack");
-        assert!(connect_at(&path, "192.0.2.1:443".parse().unwrap()).await.is_err());
+        assert!(
+            connect_at(&path, "192.0.2.1:443".parse().unwrap())
+                .await
+                .is_err()
+        );
         serving.abort();
     }
 }

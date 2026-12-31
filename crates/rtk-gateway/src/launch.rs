@@ -504,11 +504,11 @@ async fn serve(
             Ok(())
         });
     }
-    tasks.spawn(
-        gateway
-            .clone()
-            .serve_tls(service.listener.socket, service.server_tls, shutdown.clone()),
-    );
+    tasks.spawn(gateway.clone().serve_tls(
+        service.listener.socket,
+        service.server_tls,
+        shutdown.clone(),
+    ));
     let served = async {
         if let Some(parent) = parent.as_mut() {
             let view = crate::management::view(&gateway).await;

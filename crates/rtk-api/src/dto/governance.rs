@@ -118,6 +118,12 @@ pub struct DeviceCheckpoint {
 /// Observed role state, without process credentials.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct DaemonStatus {
+    /// Native service process only. This supplies no agent execution class.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_confinement: Option<String>,
+    /// The installed custodian's own observation, when it answered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custodian_confinement: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_checkpoint: Option<DeviceCheckpoint>,
     /// Why the custodian cannot serve secrets while messaging continues.

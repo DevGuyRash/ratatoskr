@@ -93,6 +93,9 @@ pub struct PlatformRow {
     pub custodian: CustodianConstruction,
     /// The confinement this build has for agents there (X2), as reports name it.
     pub sandbox: Option<&'static str>,
+    /// The platform's own system services. Never an agent execution class.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub service_confinement: Option<&'static str>,
 }
 /// This table describes constructions actually shipped by this build, not hypothetical VMs or jails.
 /// In the container row `sandbox` is what the launcher nests there; an agent that the service has
@@ -104,6 +107,7 @@ pub const PLATFORM_TABLE: &[PlatformRow] = &[
         tier_one: true,
         custodian: CustodianConstruction::LinuxConfinement,
         sandbox: Some(LINUX_CONFINEMENT),
+        service_confinement: None,
     },
     PlatformRow {
         platform: Platform::Linux,
@@ -111,6 +115,7 @@ pub const PLATFORM_TABLE: &[PlatformRow] = &[
         tier_one: true,
         custodian: CustodianConstruction::LinuxIdentity,
         sandbox: Some(LINUX_CONFINEMENT),
+        service_confinement: None,
     },
     PlatformRow {
         platform: Platform::Linux,
@@ -118,6 +123,7 @@ pub const PLATFORM_TABLE: &[PlatformRow] = &[
         tier_one: true,
         custodian: CustodianConstruction::LinuxContainer,
         sandbox: Some(LINUX_CONFINEMENT),
+        service_confinement: None,
     },
     PlatformRow {
         platform: Platform::MacOs,
@@ -125,6 +131,7 @@ pub const PLATFORM_TABLE: &[PlatformRow] = &[
         tier_one: true,
         custodian: CustodianConstruction::Absent,
         sandbox: Some(MACOS_MACHINE),
+        service_confinement: None,
     },
     PlatformRow {
         platform: Platform::MacOs,
@@ -132,6 +139,7 @@ pub const PLATFORM_TABLE: &[PlatformRow] = &[
         tier_one: true,
         custodian: CustodianConstruction::MacOsIdentity,
         sandbox: Some(MACOS_MACHINE),
+        service_confinement: Some("App Sandbox (signed service roles)"),
     },
     PlatformRow {
         platform: Platform::MacOs,
@@ -139,6 +147,7 @@ pub const PLATFORM_TABLE: &[PlatformRow] = &[
         tier_one: true,
         custodian: CustodianConstruction::Absent,
         sandbox: None,
+        service_confinement: None,
     },
     PlatformRow {
         platform: Platform::Windows,
@@ -146,6 +155,7 @@ pub const PLATFORM_TABLE: &[PlatformRow] = &[
         tier_one: true,
         custodian: CustodianConstruction::Absent,
         sandbox: None,
+        service_confinement: None,
     },
     PlatformRow {
         platform: Platform::Windows,
@@ -153,6 +163,7 @@ pub const PLATFORM_TABLE: &[PlatformRow] = &[
         tier_one: true,
         custodian: CustodianConstruction::WindowsServiceAccount,
         sandbox: Some(WINDOWS_MACHINE),
+        service_confinement: Some("AppContainer and restricted service SID (service roles)"),
     },
     PlatformRow {
         platform: Platform::Windows,
@@ -160,6 +171,7 @@ pub const PLATFORM_TABLE: &[PlatformRow] = &[
         tier_one: true,
         custodian: CustodianConstruction::Absent,
         sandbox: None,
+        service_confinement: None,
     },
     PlatformRow {
         platform: Platform::FreeBsd,
@@ -167,6 +179,7 @@ pub const PLATFORM_TABLE: &[PlatformRow] = &[
         tier_one: false,
         custodian: CustodianConstruction::Absent,
         sandbox: None,
+        service_confinement: None,
     },
     PlatformRow {
         platform: Platform::FreeBsd,
@@ -174,6 +187,7 @@ pub const PLATFORM_TABLE: &[PlatformRow] = &[
         tier_one: false,
         custodian: CustodianConstruction::FreeBsdIdentity,
         sandbox: Some(FREEBSD_JAIL),
+        service_confinement: None,
     },
     PlatformRow {
         platform: Platform::FreeBsd,
@@ -181,6 +195,7 @@ pub const PLATFORM_TABLE: &[PlatformRow] = &[
         tier_one: false,
         custodian: CustodianConstruction::Absent,
         sandbox: None,
+        service_confinement: None,
     },
     PlatformRow {
         platform: Platform::Other,
@@ -188,6 +203,7 @@ pub const PLATFORM_TABLE: &[PlatformRow] = &[
         tier_one: false,
         custodian: CustodianConstruction::Absent,
         sandbox: None,
+        service_confinement: None,
     },
     PlatformRow {
         platform: Platform::Other,
@@ -195,6 +211,7 @@ pub const PLATFORM_TABLE: &[PlatformRow] = &[
         tier_one: false,
         custodian: CustodianConstruction::Absent,
         sandbox: None,
+        service_confinement: None,
     },
     PlatformRow {
         platform: Platform::Other,
@@ -202,6 +219,7 @@ pub const PLATFORM_TABLE: &[PlatformRow] = &[
         tier_one: false,
         custodian: CustodianConstruction::Absent,
         sandbox: None,
+        service_confinement: None,
     },
 ];
 

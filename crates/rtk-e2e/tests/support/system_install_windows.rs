@@ -187,7 +187,11 @@ fn pipes() -> Vec<String> {
     let mut pipes: Vec<String> = fs::read_dir(r"\\.\pipe\")
         .unwrap()
         .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
-        .filter(|name| name.starts_with("ratatoskr-"))
+        .filter(|name| {
+            name.rsplit('\\')
+                .next()
+                .is_some_and(|leaf| leaf.starts_with("ratatoskr-"))
+        })
         .collect();
     pipes.sort();
     pipes.dedup();
@@ -722,6 +726,11 @@ fn steps(proof: &mut Proof, created: &mut Vec<String>) {
     result(proof.install(&first));
     for service in &all_services() {
         pid(service);
+        let sid_type = must(Command::new(system("sc.exe")).args(["qsidtype", service]));
+        assert!(
+            sid_type.split_whitespace().any(|word| word == "RESTRICTED"),
+            "{sid_type}"
+        );
         let configured = must(Command::new(system("sc.exe")).args(["qc", service]));
         assert!(
             configured.contains(&format!(r"NT SERVICE\{service}")),
@@ -731,6 +740,25 @@ fn steps(proof: &mut Proof, created: &mut Vec<String>) {
     proof.step("the services run, each under a virtual account of its own");
 
     let principal = proof.up();
+    let status = result(proof.endpoint(&["daemon", "status"]));
+    for (field, server) in [
+        ("service_confinement", true),
+        ("custodian_confinement", false),
+    ] {
+        let observed = status[field].as_str().unwrap();
+        assert!(observed.contains("AppContainer observed"), "{observed}");
+        assert!(observed.contains("internetClient"), "{observed}");
+        assert!(
+            observed.contains("privateNetworkClientServer"),
+            "{observed}"
+        );
+        assert_eq!(
+            observed.contains("internetClientServer"),
+            server,
+            "{observed}"
+        );
+    }
+    proof.step("the service manager configures restricted service SIDs and both running roles observe their distinct AppContainer capabilities");
     proof.stays_sc3("conformance record");
     refused(
         &proof.rtk(OTHER, &["--service", "endpoint", "daemon", "status"]),

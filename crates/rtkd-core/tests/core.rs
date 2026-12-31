@@ -378,6 +378,17 @@ fn loopback_is_opt_in_and_requires_token_numeric_host_and_allowlisted_origin() {
 fn every_platform_row_keeps_unbuilt_or_unlaunched_constructions_absent() {
     assert_eq!(PLATFORM_TABLE.len(), 15);
     for row in PLATFORM_TABLE {
+        match (row.platform, row.install) {
+            (Platform::MacOs, InstallType::System) => {
+                assert!(row.service_confinement.unwrap().contains("App Sandbox"));
+                assert_eq!(row.sandbox, Some("macos-virtualization-linux-vm"));
+            }
+            (Platform::Windows, InstallType::System) => {
+                assert!(row.service_confinement.unwrap().contains("AppContainer"));
+                assert_eq!(row.sandbox, Some("windows-wsl-linux-vm"));
+            }
+            _ => assert_eq!(row.service_confinement, None),
+        }
         let mut host = HostProbe::unsupported(row.platform);
         // Advertised/probed facilities never establish that this agent was actually confined.
         host.sandbox.complete_construction = true;

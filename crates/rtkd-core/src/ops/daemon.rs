@@ -247,6 +247,7 @@ async fn status(operation: OperationId, context: &DispatchContext) -> Result<Val
             }
         }
     }
+    let mut custodian_confinement = None;
     // An installed custodian is its own service: it runs if it answers its client.
     #[cfg(any(
         target_os = "linux",
@@ -257,7 +258,10 @@ async fn status(operation: OperationId, context: &DispatchContext) -> Result<Val
     if let Some(peer @ crate::custody::CustodianPeer::Service(_)) = &context.custodian {
         running.retain(|role| *role != rtk_api::dto::DaemonRole::Custodian);
         match peer.describe().await {
-            Ok(_) => running.push(rtk_api::dto::DaemonRole::Custodian),
+            Ok(info) => {
+                custodian_confinement = info.service_confinement.clone();
+                running.push(rtk_api::dto::DaemonRole::Custodian);
+            }
             Err(error) => {
                 secrets_unavailable =
                     Some(format!("The installed custodian is unavailable ({error})."))
@@ -415,6 +419,8 @@ async fn status(operation: OperationId, context: &DispatchContext) -> Result<Val
     crate::api::completed(
         operation,
         rtk_api::dto::DaemonStatus {
+            service_confinement: rtk_ipc::service_confinement(),
+            custodian_confinement,
             device_checkpoint: match &context.endpoint {
                 Some(runtime) => {
                     let (local, broker, member, regressed) = runtime
