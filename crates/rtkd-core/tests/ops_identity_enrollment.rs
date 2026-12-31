@@ -738,6 +738,7 @@ async fn a_new_device_recovers_with_the_recovery_code_once_in_an_objection_windo
     };
     let next = RecoveryCode::generate(&mut rand_core::OsRng);
     let rotation = RecoveryKeyRotation {
+        controllers: None,
         backup_key: None,
         principal,
         new_key: next.verifying_key(),
@@ -817,6 +818,7 @@ async fn a_new_device_recovers_with_the_recovery_code_once_in_an_objection_windo
         ..recovered.clone()
     };
     let again = RecoveryKeyRotation {
+        controllers: None,
         backup_key: None,
         principal,
         new_key: RecoveryCode::generate(&mut rand_core::OsRng).verifying_key(),
@@ -834,6 +836,7 @@ async fn a_new_device_recovers_with_the_recovery_code_once_in_an_objection_windo
     // The code in force admits nobody either where it cannot be replaced in the same step, as with
     // a change dated before the last one. Nothing of it is announced, and that code stays good.
     let backdated = RecoveryKeyRotation {
+        controllers: None,
         rotated_at: rtk_types::Timestamp::from_millis(now.as_millis() - 1),
         ..again
     };
@@ -1260,6 +1263,7 @@ async fn a_person_who_is_their_own_authority_recovers_with_their_code() {
         issued_at: now,
     };
     let rotation = RecoveryKeyRotation {
+        controllers: None,
         backup_key: None,
         principal: first.principal(),
         new_key: RecoveryCode::generate(&mut rand_core::OsRng).verifying_key(),
@@ -1440,6 +1444,7 @@ async fn a_daemon_lets_nobody_in_with_a_code_that_came_before_its_own() {
         issued_at: now,
     };
     let rotation = RecoveryKeyRotation {
+        controllers: None,
         backup_key: None,
         principal: first.principal(),
         new_key: RecoveryCode::generate(&mut rand_core::OsRng).verifying_key(),
@@ -3162,6 +3167,7 @@ async fn order_review_adoption_after_a_code_change_and_a_recovery() {
     let mut rng = SeededRng::from_u64(39170);
     let second = RecoveryCode::generate(&mut rng);
     let rotation = RecoveryKeyRotation {
+        controllers: None,
         backup_key: None,
         principal,
         old_key: Some(first.verifying_key()),
@@ -3191,6 +3197,7 @@ async fn order_review_adoption_after_a_code_change_and_a_recovery() {
         issued_at: endpoint.now(),
     };
     let next = RecoveryKeyRotation {
+        controllers: None,
         backup_key: None,
         principal,
         old_key: Some(second.verifying_key()),

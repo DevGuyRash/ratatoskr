@@ -158,6 +158,9 @@ impl Statement for RecoveryBinding {
 /// Authenticated replacement of the recovery verifier in the device-set chain.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecoveryKeyRotation {
+    /// Instead of the old signer, the enrolled controllers authorize the new signer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub controllers: Option<Box<crate::ControllerHandover>>,
     /// Principal whose verifier changes.
     pub principal: PrincipalId,
     /// New recovery public key.
@@ -308,6 +311,7 @@ pub struct DeviceSet {
     /// Lifetime ownership, including historical rotations learned after removal.
     keys: HashMap<VerifyingKey, DeviceId>,
     pub(crate) codes: crate::history::CodeHistory,
+    pub(crate) enrolled_controllers: Option<rtk_proto::ControllerSet>,
     /// The removals of devices that are not there yet, each with the device that signed it.
     ahead: BTreeMap<DeviceId, (Signed<DeviceSetRemoval>, Admitter)>,
     org_enrollment_key: Option<VerifyingKey>,
@@ -444,6 +448,7 @@ impl DeviceSet {
             devices: BTreeMap::new(),
             keys: HashMap::new(),
             codes: crate::history::CodeHistory::new(recovery_key),
+            enrolled_controllers: None,
             ahead: BTreeMap::new(),
             org_enrollment_key: None,
             enrollment_org: None,
@@ -1016,7 +1021,20 @@ impl DeviceSet {
         Ok(())
     }
 
-    /// Rotates the principal's recovery signer with both its old key and an active device.
+    /// Start a standalone chain at the controller set from the authenticated credential.
+    pub fn with_enrolled_controllers(
+        mut self,
+        credential: &PrincipalCredential,
+    ) -> Result<Self, IdentityError> {
+        if credential.principal_id != self.principal || self.entries.len() != 1 {
+            return Err(IdentityError::NotAdmitted);
+        }
+        self.enrolled_controllers
+            .clone_from(&credential.controller_set);
+        Ok(self)
+    }
+
+    /// Require an active device and either the predecessor or the controller change threshold.
     pub fn rotate_recovery_key(
         &mut self,
         signed: Signed<RecoveryKeyRotation>,
@@ -1044,7 +1062,20 @@ impl DeviceSet {
         if rotation.old_key.is_some_and(|old| old != recovery_key) {
             return Err(IdentityError::NotAdmitted);
         }
-        crate::known::verify(&signed, &recovery_key)?;
+        if let Some(proof) = &rotation.controllers {
+            let enrolled = self
+                .enrolled_controllers
+                .as_ref()
+                .ok_or(IdentityError::NotAdmitted)?;
+            proof.verify(
+                rotation,
+                enrolled,
+                &self.active_device_keys().collect::<Vec<_>>(),
+            )?;
+            crate::known::verify(&signed, &rotation.new_key)?;
+        } else {
+            crate::known::verify(&signed, &recovery_key)?;
+        }
         crate::known::signed(
             signer,
             DEVICE_SET_RECOVERY_KEY_ROTATION,

@@ -183,6 +183,7 @@ pub(crate) fn derive(
     let first = crate::first_code::in_force(ctx, &held, &journal)?;
     // What an objection leads to also depends on who held the controllers.
     if !journal.iter().filter_map(record_in).any(|r| {
+        matches!(r, IdentityRecord::DeviceSet(DeviceSetChange::RecoveryRotated{rotation,..}) if rotation.statement.controllers.is_some()) ||
         objects(r)
             || matches!(
                 r,

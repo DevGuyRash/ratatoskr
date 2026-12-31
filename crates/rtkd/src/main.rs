@@ -212,6 +212,11 @@ enum RecoveryStep {
         #[arg(long)]
         next_signer: Option<PathBuf>,
     },
+    /// Replace a lost code on the separate device holding the controller threshold.
+    ChangeByControllers {
+        #[arg(long)]
+        state_dir: PathBuf,
+    },
     /// Agree with the code to the removal of a device: the text of `rtk enroll --remove-with-code`
     /// comes on the input, with the code typed after it. Shows the code that replaces it.
     Settle {
@@ -1430,6 +1435,7 @@ fn execute(cli: Cli) -> Result<()> {
                 RecoveryStep::Object { state_dir, remove } => {
                     rtkd_core::appeal::object_here(&state_dir, remove).await
                 }
+                RecoveryStep::ChangeByControllers {state_dir} => rtkd_core::recovery::change_by_controllers(&state_dir).await,
                 RecoveryStep::Change {
                     sealed,
                     next_signer,

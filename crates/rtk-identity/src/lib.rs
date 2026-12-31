@@ -116,11 +116,12 @@ pub use recertification::{
     CarriedDecision, IdentitySequenced, recertified, same_statement as same_decision,
 };
 pub use recovery::{
-    BACKUP_KEY_BINDING, BackupKeyBinding, CodeChangeRequest, KeyAdmissionStatus, RecoveryAuthority,
-    RecoveryCode, RecoveryCodeStore, RecoveryDecision, RecoveryEvent, RecoveryEventKind,
-    RecoveryLossCase, RecoverySigner, RecoverySignerId, SafeRejoinDecision, SafeRejoinInput,
-    authorize_recovery, evaluate_recovery, member_visible_text_named,
-    recovery_device_replacement_event, recovery_event, safe_rejoin_decision,
+    BACKUP_KEY_BINDING, BackupKeyBinding, CONTROLLER_HANDOVER, CodeChangeRequest,
+    ControllerHandover, KeyAdmissionStatus, RecoveryAuthority, RecoveryCode, RecoveryCodeStore,
+    RecoveryDecision, RecoveryEvent, RecoveryEventKind, RecoveryLossCase, RecoverySigner,
+    RecoverySignerId, SafeRejoinDecision, SafeRejoinInput, authorize_recovery, evaluate_recovery,
+    member_visible_text_named, recovery_device_replacement_event, recovery_event,
+    safe_rejoin_decision,
 };
 pub use renewal::{
     CREDENTIAL_LIFETIME, CredentialRenewal, RENEWAL_LEAD, overlong, renewal_due, renews, replaces,
@@ -167,6 +168,7 @@ mod invariants {
             crate::core::DEVICE_SET_RECOVERY_KEY_ROTATION,
             crate::core::RECOVERY_SIGNER_KEY_ROTATION,
             crate::recovery::BACKUP_KEY_BINDING,
+            crate::recovery::CONTROLLER_HANDOVER,
             crate::enrollment::ENROLLMENT_PROOF,
             crate::enrollment::DEVICE_LINK_OFFER,
             crate::external::BINDING_REVOCATION,

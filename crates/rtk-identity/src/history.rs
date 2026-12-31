@@ -685,6 +685,7 @@ impl<'a> History<'a> {
     ) -> Result<Self> {
         let mut start = self.clone();
         start.initial = initial.cloned();
+        start.set.enrolled_controllers = initial.cloned();
         start.root = root.cloned();
         // An objection can turn out to count only later, as where the entry that let its signer in
         // stands behind it. What was taken on without it in between counts for nothing then, so all of
@@ -772,11 +773,7 @@ impl<'a> History<'a> {
         contested: &ContestedDevices,
     ) -> bool {
         if let Some(IdentityRecord::DeviceSet(change)) = record_in(&journal[index])
-            && !self.authorized_removal(
-                change,
-                &journal[..index],
-                Some(journal[index].sequenced_at),
-            )
+            && !self.authorized_change(change, &journal[..index], Some(journal[index].sequenced_at))
         {
             return false;
         }
@@ -883,7 +880,7 @@ impl<'a> History<'a> {
                     left.remove(index);
                 } else if !(waiting && left.keeps_out(&next.change, &self.set))
                     && !contested.void(&next.change, u64::MAX, &self.set)
-                    && self.authorized_removal(&next.change, prefix, None)
+                    && self.authorized_change(&next.change, prefix, None)
                     && matches!(
                         self.change(&next.change, next.follows.as_ref()),
                         Tried::Counts
@@ -906,12 +903,34 @@ impl<'a> History<'a> {
         }
     }
 
-    fn authorized_removal(
+    fn authorized_change(
         &self,
         change: &DeviceSetChange,
         prefix: &[JournaledIdentity],
         receipt: Option<Timestamp>,
     ) -> bool {
+        if let DeviceSetChange::RecoveryRotated { rotation, .. } = change
+            && let Some(proof) = &rotation.statement.controllers
+        {
+            let (Some(initial_set), Some(now)) = (&self.initial, receipt) else {
+                return false;
+            };
+            let cx = crate::IdentityContext {
+                owner: self.set.principal(),
+                device_set: &self.set,
+                initial_set,
+                root: self.root.as_ref(),
+                bindings: &[],
+                kt_head_at: now,
+                kt_max_staleness: rtk_types::defaults::KT_MAX_STALENESS,
+                window: rtk_types::defaults::CONTROLLER_OBJECTION_WINDOW,
+                suspect: &[],
+                recorded: &[],
+                verifier: None,
+            };
+            return crate::replay_identity(prefix, &cx, now)
+                .is_ok_and(|state| crate::ControllerHandover::current(&state, &proof.set));
+        }
         let DeviceSetChange::Removed { removal, signer } = change else {
             return true;
         };

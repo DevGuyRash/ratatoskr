@@ -46,6 +46,7 @@ fn signed_rotation(
     device: &SigningKey,
 ) -> (Signed<RecoveryKeyRotation>, Signature) {
     let statement = RecoveryKeyRotation {
+        controllers: None,
         backup_key: Some(Box::new(next.bind_backup_key(principal).unwrap())),
         principal,
         new_key: next.verifying_key(),

@@ -582,6 +582,7 @@ fn admission(
         issued_at: now,
     };
     let rotation = RecoveryKeyRotation {
+        controllers: None,
         backup_key: None,
         principal,
         new_key: next.verifying_key(),

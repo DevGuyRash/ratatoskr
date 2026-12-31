@@ -613,3 +613,148 @@ pub fn safe_rejoin_decision(input: SafeRejoinInput) -> Result<SafeRejoinDecision
     }
     Ok(SafeRejoinDecision::Normal)
 }
+
+/// §4.11. Authorization of a fresh code by the change threshold, independently of the old code.
+pub const CONTROLLER_HANDOVER: StatementClass = StatementClass::new(
+    "ratatoskr.identity.controller-recovery-handover",
+    KeyClass::Controller,
+);
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControllerHandover {
+    /// Starting at the set in the credential, in version order.
+    pub changes: Vec<rtk_proto::SignedControllerStatement>,
+    pub set: rtk_proto::ControllerSet,
+    pub signatures: Vec<(rtk_proto::ControllerKeyId, rtk_proto::ControllerSignature)>,
+}
+
+impl ControllerHandover {
+    /// A candidate for a device to countersign. Never take a set from this object on faith.
+    pub fn propose(
+        request: &CodeChangeRequest,
+        state: &crate::IdentityState,
+        next: &RecoveryCode,
+        controllers: &[&rtk_crypto::SigningKey],
+    ) -> Result<Signed<crate::RecoveryKeyRotation>, IdentityError> {
+        let set = state
+            .controller_set
+            .clone()
+            .ok_or(IdentityError::NotAdmitted)?;
+        if !Self::current(state, &set) {
+            return Err(IdentityError::PolicyDenied);
+        }
+        let changes = state
+            .statements
+            .iter()
+            .filter(|r| {
+                matches!(r.state, crate::StatementState::Applied { .. })
+                    && matches!(
+                        r.statement.statement.body,
+                        rtk_proto::ControllerStatementBody::ControllerChange { .. }
+                    )
+            })
+            .map(|r| r.statement.clone())
+            .collect();
+        let mut statement = crate::RecoveryKeyRotation {
+            controllers: None,
+            principal: request.principal,
+            new_key: next.verifying_key(),
+            backup_key: Some(Box::new(next.bind_backup_key(request.principal)?)),
+            old_key: Some(request.signer),
+            rotated_at: request.not_before,
+        };
+        let mut signatures = Vec::new();
+        for key in controllers {
+            let material = crate::KeyMaterial::Ed25519(key.verifying_key());
+            if set.keys().contains(&material) {
+                let id = material.id().map_err(|_| IdentityError::SignatureInvalid)?;
+                let signature = key
+                    .sign(CONTROLLER_HANDOVER, &(&set, &statement))
+                    .map_err(|_| IdentityError::SignatureInvalid)?;
+                signatures.push((id, rtk_proto::ControllerSignature::Ed25519(signature)));
+            }
+        }
+        let proof = Self {
+            changes,
+            set,
+            signatures,
+        };
+        proof.threshold(&statement)?;
+        statement.controllers = Some(Box::new(proof));
+        Ok(Signed {
+            signature: next.sign(&statement)?,
+            statement,
+        })
+    }
+
+    pub fn current(state: &crate::IdentityState, set: &rtk_proto::ControllerSet) -> bool {
+        state.controller_set.as_ref() == Some(set)
+            && !state.contested()
+            && state.contested_recovery().is_none()
+            && state.pending().next().is_none()
+    }
+
+    fn threshold(&self, statement: &crate::RecoveryKeyRotation) -> Result<(), IdentityError> {
+        let at = statement.rotated_at;
+        let count = crate::controller::count_controller_proof(
+            &self.set,
+            statement.principal,
+            CONTROLLER_HANDOVER,
+            &(&self.set, statement),
+            &self.signatures,
+            &[],
+            at,
+            at.into(),
+            at,
+            DurationMs::from_millis(0),
+            None,
+        )?;
+        if count < usize::from(self.set.change_threshold()) {
+            return Err(IdentityError::PolicyDenied);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn verify(
+        &self,
+        rotation: &crate::RecoveryKeyRotation,
+        enrolled: &rtk_proto::ControllerSet,
+        devices: &[VerifyingKey],
+    ) -> Result<(), IdentityError> {
+        let mut set = enrolled.clone();
+        for signed in &self.changes {
+            let at = signed.statement.signed_at;
+            let rtk_proto::ControllerStatementBody::ControllerChange {
+                base_version,
+                change,
+                ..
+            } = &signed.statement.body
+            else {
+                return Err(IdentityError::PolicyDenied);
+            };
+            if signed.statement.principal != rotation.principal || *base_version != set.version() {
+                return Err(IdentityError::PolicyDenied);
+            }
+            let count = crate::valid_controller_signature_count(
+                &set,
+                signed,
+                &[],
+                at,
+                at,
+                at,
+                DurationMs::from_millis(0),
+                None,
+            )?;
+            if !crate::effective_without_window(&set, &signed.statement.body, count) {
+                return Err(IdentityError::PolicyDenied);
+            }
+            set = crate::apply_controller_change(&set, change, devices)?;
+        }
+        if set != self.set || rotation.old_key.is_none() {
+            return Err(IdentityError::PolicyDenied);
+        }
+        let mut bare = rotation.clone();
+        bare.controllers = None;
+        self.threshold(&bare)
+    }
+}

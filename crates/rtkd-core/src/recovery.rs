@@ -712,6 +712,7 @@ fn handed_over(
     at: Timestamp,
 ) -> Result<Signed<RecoveryKeyRotation>> {
     let rotation = RecoveryKeyRotation {
+        controllers: None,
         principal,
         new_key: signer(next)?.verifying_key(),
         backup_key: Some(Box::new(
@@ -724,6 +725,54 @@ fn handed_over(
         signature: old.sign(&rotation)?,
         statement: rotation,
     })
+}
+
+/// §4.11. The separate device makes the new code itself, so the requesting daemon
+/// cannot substitute a key for one the person just recorded.
+pub async fn change_by_controllers(state: &Path) -> Result<()> {
+    let runtime = second_device::second_device(state).await?;
+    let endpoint = runtime.endpoint();
+    let mut input = DeviceInput::stdin();
+    let request: CodeChangeRequest =
+        carried(&mut input, "handover", "request for a new recovery code").await?;
+    dated(request.not_before)?;
+    let client = runtime.sequencer().await?;
+    let history = endpoint.sync_identity(&client).await.map_err(domain)?;
+    let own = endpoint.code_change_request().await.map_err(domain)?;
+    if own.principal != request.principal || own.signer != request.signer {
+        return Err(Error::denied(
+            "this request does not replace your current code",
+        ));
+    }
+    let keys = runtime.identity_keys()?;
+    let mut signers = Vec::new();
+    for name in second_device::CONTROLLER_KEYS {
+        if let Some(key) = keys.signing_key(name).map_err(domain)? {
+            signers.push(key);
+        }
+    }
+    let next = fresh();
+    let change = rtk_identity::ControllerHandover::propose(
+        &request,
+        &history,
+        &signer(&next)?,
+        &signers.iter().collect::<Vec<_>>(),
+    )
+    .map_err(domain)?;
+    crate::org_root::confirmed(&mut input, format!("Use your controllers to replace the recovery code of {} at the request of device {}. The previous code will no longer recover your identity. Keep it for old backups.", request.principal, request.device)).await?;
+    written_down(&mut input, request.principal, &next).await?;
+    let backup = change
+        .statement
+        .backup_key
+        .as_ref()
+        .ok_or_else(|| Error::denied("missing backup key"))?;
+    rtk_env::log::note!(
+        Info,
+        rtk_env::log::Step::Admission,
+        "controllers approved a new recovery code",
+        principal = request.principal
+    );
+    print(&serde_json::json!({"handover":text(&change)?, "recovery_key":text(backup)?}))
 }
 
 /// Replace the code while the person still has it and their devices (§4.6, §4.11). The daemon's
@@ -757,6 +806,7 @@ pub async fn change(
         }
         crate::org_root::confirmed(&mut input,format!("Replace the only recovery signer of {} with {}. Losing access to the provider loses recovery. This key cannot open your backups. Keep the previous code until you have a new backup protected by a passphrase.",request.principal,fingerprint(&new_key))).await?;
         let rotation = RecoveryKeyRotation {
+            controllers: None,
             principal: request.principal,
             new_key,
             backup_key: None,

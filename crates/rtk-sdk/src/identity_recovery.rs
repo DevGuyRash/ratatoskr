@@ -773,6 +773,18 @@ impl Endpoint {
                     return Ok(None);
                 }
                 let (mut tried, _) = changeable(ctx)?;
+                if let Some(proof) = &rotation.statement.controllers {
+                    let state = crate::identity_journal::state_of(ctx, principal)?;
+                    if !rtk_identity::ControllerHandover::current(&state, &proof.set) {
+                        rtk_env::log::note!(
+                            Refused,
+                            rtk_env::log::Step::Admission,
+                            "recovery handover requires the uncontested current controllers",
+                            principal
+                        );
+                        return Err(Outcome::PolicyDenied.into());
+                    }
+                }
                 let at = rotation.statement.rotated_at;
                 if at.is_ahead_of(ctx.now)
                     || (rotation.statement.old_key.is_none()

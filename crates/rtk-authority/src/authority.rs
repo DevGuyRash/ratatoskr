@@ -1658,6 +1658,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             // signed removal and addition checks, but cannot establish a new set.
             return Ok(None);
         };
+        set = set.with_enrolled_controllers(&record.enrollment.credential.statement)?;
         let mut recoveries = record.recoveries.iter();
         let mut changes = history.changes.iter().peekable();
         let mut removed = rtk_identity::history::KeysOfRemoved::new();

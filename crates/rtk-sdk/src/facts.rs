@@ -671,6 +671,7 @@ impl PrincipalFacts {
         } else {
             DeviceSet::from_initial(first.certificate.clone(), &first.signer, self.recovery_key)?
         };
+        set = set.with_enrolled_controllers(&self.credential.statement)?;
         let positions = (self.recovery_changes.iter().map(|r| r.after_certificates))
             .chain(self.rotations.iter().map(|r| r.after_certificates));
         if positions
