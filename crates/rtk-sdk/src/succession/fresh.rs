@@ -575,6 +575,36 @@ fn prepared(ctx: &mut Ctx<'_>, destination: SpaceId) -> Result<Option<Plan>> {
     Ok(Some(plan))
 }
 
+/// The space that `destination` was opened in the place of, the server it was opened at, and the
+/// votes for both.
+#[allow(clippy::type_complexity)]
+pub(super) fn opened(
+    ctx: &Ctx<'_>,
+    destination: SpaceId,
+) -> Result<
+    Option<(
+        SpaceId,
+        rtk_crypto::VerifyingKey,
+        Vec<rtk_delivery::SuccessionVote>,
+        [u8; 32],
+    )>,
+> {
+    let Some(active) = live(ctx.tx, destination)? else {
+        return Ok(None);
+    };
+    let archive: Archive = ctx
+        .tx
+        .get(ARCHIVE, destination.as_bytes())?
+        .ok_or(Outcome::Fenced)?;
+    let votes = archive.certificate.ballots.iter();
+    Ok(Some((
+        active.plan.statement.space,
+        active.key,
+        votes.map(|ballot| ballot.vote.clone()).collect(),
+        active.plan.opening,
+    )))
+}
+
 /// Only for reads. Never translate a write, burn, receipt or effect ID.
 pub(crate) fn read_prefix(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<(SpaceId, Option<Seq>)> {
     if let Some(dest) = ctx.tx.get::<SpaceId>(RETIRED, space.as_bytes())? {

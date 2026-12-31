@@ -2097,6 +2097,7 @@ async fn a_secret_follows_its_space_to_the_server_its_members_appointed() {
                 grants: signed.grants.clone(),
                 successor: to.verifying_key(),
                 votes: voters.iter().map(vote).collect(),
+                opening: None,
             }],
         }
     };
@@ -2142,6 +2143,106 @@ async fn a_secret_follows_its_space_to_the_server_its_members_appointed() {
     custodian.pin_feed(former.verifying_key()).unwrap();
     assert_eq!(read(&custodian, &former).await.0, refused);
     assert_eq!(read(&custodian, &successor).await.0, GateAnswer::Done);
+}
+
+/// §18.4. The log of a space has no common end, and its members open it again as another one. The
+/// custodian holds what was given in the old one there, on the same votes, and nowhere else.
+#[cfg(feature = "remote-custodian")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_secret_follows_its_space_to_the_one_its_members_opened_in_its_place() {
+    use rtk_custodian::{
+        follow::Moved,
+        protocol::{GateAnswer, GateCall},
+        serve::answer_gate,
+    };
+    use rtk_proto::BrokerId;
+    let env = Env::new();
+    let ca = rtk_testkit::TestCa::new();
+    let fake = Fake::start(&ca, |_| Reply::Raw(200, vec![], b"done".to_vec())).await;
+    let mut config = env.config();
+    config.network = Some(network(&ca, &[&fake.origin], env.clock.clone()));
+    let custodian = Custodian::open(config).await.unwrap();
+    let creator = Creator::new(1);
+    let (policy, _) = pass_through_policy(&custodian, &creator, fake.destination(), 5, env.now());
+    let value = data_encoding::HEXLOWER.encode(&random32());
+    import(&custodian, &creator, &policy, value.as_bytes(), env.now()).await;
+    let server =
+        || rtk_crypto::SigningKey::generate(&mut rtk_crypto::OsRng, rtk_crypto::KeyClass::Broker);
+    let (former, successor) = (server(), server());
+    custodian.pin_feed(former.verifying_key()).unwrap();
+    let mut signed = SignedSpace::default();
+    signed.grants.succession = Some(rtk_proto::custody::Successors {
+        brokers: [BrokerId::from_key(&successor.verifying_key())].into(),
+        voters: [principal(1), principal(2)].into(),
+        needed: 2,
+        represented: None,
+    });
+    let handle = policy.handle;
+    let asked = async |custodian: &Custodian| {
+        let answer = answer_gate(custodian, GateCall::Feed { handle }).await;
+        let GateAnswer::Feed(query) = answer else {
+            panic!("the custodian asks for a page: {answer:?}")
+        };
+        query
+    };
+    let query = asked(&custodian).await;
+    assert_eq!(query.spaces, [space()]);
+    let opening = random32();
+    let (opened, hash) = rtk_delivery::opened_space(&opening).unwrap();
+    let (elsewhere, _) = rtk_delivery::opened_space(&random32()).unwrap();
+    let opens = |space_named, opening, voters: &[u8]| {
+        let decision = rtk_delivery::SuccessionStatement {
+            selection: None,
+            space: space(),
+            new_broker: BrokerId::from_key(&successor.verifying_key()),
+            generation: rtk_types::Generation(2),
+            anchor: rtk_delivery::Anchor {
+                seq: rtk_types::Seq(9),
+                hash,
+            },
+        };
+        let vote = |voter: &u8| {
+            let vote = rtk_delivery::BindingVote {
+                device: device_of(*voter),
+                decision: decision.clone(),
+                retirement: None,
+            };
+            rtk_proto::Signed::sign(vote, &DEVICE).unwrap()
+        };
+        GateCall::Follow {
+            space: space_named,
+            moves: vec![Moved {
+                page: signed.snapshot(query.clone(), &former, env.now()),
+                grants: signed.grants.clone(),
+                successor: successor.verifying_key(),
+                votes: voters.iter().map(vote).collect(),
+                opening: Some(opening),
+            }],
+        }
+    };
+    let refused = GateAnswer::Refused(Outcome::SignatureInvalid);
+    for (what, call) in [
+        ("one vote of two", opens(opened, opening, &[1])),
+        (
+            "a space the votes don't name",
+            opens(elsewhere, opening, &[1, 2]),
+        ),
+        ("another opening", opens(opened, random32(), &[1, 2])),
+    ] {
+        assert_eq!(answer_gate(&custodian, call).await, refused, "{what}");
+    }
+    assert_eq!(asked(&custodian).await.spaces, [space()]);
+    let follow = opens(opened, opening, &[1, 2]);
+    for _ in 0..2 {
+        let answer = answer_gate(&custodian, follow.clone()).await;
+        assert_eq!(answer, GateAnswer::Done);
+        assert_eq!(asked(&custodian).await.spaces, [opened]);
+    }
+    drop(custodian);
+    // It starts with the same first server as ever.
+    let custodian = Custodian::open(env.config()).await.unwrap();
+    custodian.pin_feed(former.verifying_key()).unwrap();
+    assert_eq!(asked(&custodian).await.spaces, [opened]);
 }
 
 /// A pass-through session at `fake` that may also reach `other`, without the credential.

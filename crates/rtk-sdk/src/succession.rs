@@ -430,13 +430,28 @@ impl Endpoint {
         space: SpaceId,
     ) -> Result<Vec<rtk_custodian::follow::Moved>> {
         self.run(move |ctx| {
-            Ok(moves(ctx.tx, space)?
-                .into_iter()
-                .map_while(|step| {
+            let shown = |space| -> Result<(usize, Vec<_>)> {
+                let taken = moves(ctx.tx, space)?;
+                let count = taken.len();
+                let shown = taken.into_iter().map_while(|step| {
                     let (page, votes) = step.proof?;
-                    Some(page.shown(step.successor, votes))
-                })
-                .collect())
+                    Some(page.shown(step.successor, votes, None))
+                });
+                Ok((count, shown.collect()))
+            };
+            // One that was opened in another's place: the way of that one, and then the opening.
+            if let Some((source, successor, votes, opening)) = fresh::opened(ctx, space)? {
+                let (count, mut steps) = shown(source)?;
+                let Some(page) = crate::custody_evidence::server_page(ctx.tx, source)? else {
+                    return Ok(Vec::new());
+                };
+                if steps.len() != count {
+                    return Ok(Vec::new());
+                }
+                steps.push(page.shown(successor, votes, Some(opening)));
+                return Ok(steps);
+            }
+            Ok(shown(space)?.1)
         })
         .await
     }

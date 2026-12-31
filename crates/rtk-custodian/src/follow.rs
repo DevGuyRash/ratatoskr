@@ -23,6 +23,10 @@ pub struct Moved {
     pub grants: UseGrants,
     pub successor: VerifyingKey,
     pub votes: Vec<SuccessionVote>,
+    /// Where the members opened the space again as another one, because the end of its log was lost
+    /// or its server signed two: what the new space is named by ([`rtk_delivery::opened_space`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opening: Option<[u8; 32]>,
 }
 
 /// The server a space moved to, and those before it.
@@ -126,6 +130,110 @@ impl Followed {
 }
 
 impl Custodian {
+    /// Follow a space to `opened`, the one its members opened in its place. The votes name it, so the
+    /// same check decides. What was given in the old one is then held in the new one, with every use
+    /// already spent. A count that the old space's own log kept can't be read there, so such a
+    /// secret stays behind and is of no more use.
+    async fn follow_opening(
+        &self,
+        opened: SpaceId,
+        moves: Vec<Moved>,
+        last: &Moved,
+    ) -> Result<GateAnswer> {
+        let decision = &last
+            .votes
+            .first()
+            .ok_or_else(|| Error::new(Outcome::SignatureInvalid, "an opening without votes"))?
+            .statement
+            .decision;
+        let source = decision.space;
+        let named = last.opening.as_ref().map(rtk_delivery::opened_space);
+        if opened == source
+            || named.transpose().map_err(|_| Outcome::Malformed)?
+                != Some((opened, decision.anchor.hash))
+            || moves
+                .iter()
+                .rev()
+                .skip(1)
+                .any(|step| step.opening.is_some())
+        {
+            return Err(Error::new(
+                Outcome::SignatureInvalid,
+                "the votes open another space",
+            ));
+        }
+        if self
+            .followed(&opened)
+            .is_some_and(|at| at.key == last.successor)
+        {
+            return Ok(GateAnswer::Done);
+        }
+        let home = self.feed_key()?.ok_or(Outcome::PolicyInputStale)?;
+        let held = self.followed(&source);
+        let from = held.clone().unwrap_or(Followed {
+            key: home,
+            generation: Generation(0),
+            former: Vec::new(),
+        });
+        let left = self
+            .compute(move || {
+                moves
+                    .iter()
+                    .try_fold(from, |at, step| at.step(source, step))
+            })
+            .await??;
+        let there = Followed {
+            key: left.key,
+            generation: left.generation,
+            former: Vec::new(),
+        };
+        self.transact(|txn, durable| {
+            // Another caller may have followed further.
+            if durable.state.meta.followed.get(&source) != held.as_ref()
+                || durable.state.meta.followed.contains_key(&opened)
+            {
+                return Err(Outcome::PolicyInputStale.into());
+            }
+            txn.meta_mut().followed.insert(source, left.clone());
+            txn.meta_mut().followed.insert(opened, there.clone());
+            let moving: Vec<_> = durable
+                .state
+                .handles
+                .iter()
+                .filter(|(_, record)| {
+                    record.space == source
+                        && record.bundle.policy.budget.mode
+                            != rtk_secrets::policy::BudgetMode::Sequenced
+                })
+                .map(|(id, _)| *id)
+                .collect();
+            for id in moving {
+                let record = txn.handle_mut(&id).ok_or(Outcome::NotFound)?;
+                record.space = opened;
+                record.sequencer = Some(there.key);
+                // Another log, which begins anew.
+                record.spend = None;
+                record.feed = None;
+            }
+            Ok(())
+        })
+        .await?;
+        let mut followed = self
+            .inner
+            .followed
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        followed.insert(source, left);
+        followed.insert(opened, there);
+        drop(followed);
+        rtk_env::log::note!(
+            Info,
+            rtk_env::log::Step::Custodian,
+            "a space's secrets follow it to the one its members opened in its place"
+        );
+        Ok(GateAnswer::Done)
+    }
+
     /// The successor of `space`'s first server, once this custodian followed the space to it.
     pub(crate) fn followed(&self, space: &SpaceId) -> Option<Followed> {
         self.inner
@@ -139,6 +247,9 @@ impl Custodian {
     /// Follow `space` through `moves`, the first of them away from this organization's server.
     /// The space's secrets then wait for the successor's word, as they do after a start.
     pub(crate) async fn follow(&self, space: SpaceId, moves: Vec<Moved>) -> Result<GateAnswer> {
+        if let Some(last) = moves.last().filter(|step| step.opening.is_some()).cloned() {
+            return self.follow_opening(space, moves, &last).await;
+        }
         let home = self.feed_key()?.ok_or(Outcome::PolicyInputStale)?;
         let held = self.followed(&space);
         let from = held.clone().unwrap_or(Followed {

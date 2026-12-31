@@ -70,6 +70,10 @@ pub struct Plan {
     pub organizer: PrincipalId,
     pub previous: BrokerId,
     pub destination: SpaceId,
+    /// What `destination` is named by. With it anybody who can check the votes can tell where they
+    /// lead ([`rtk_delivery::opened_space`]), without the histories.
+    #[serde(default)]
+    pub opening: [u8; 32],
     pub statement: SuccessionStatement,
     pub members: BTreeSet<PrincipalId>,
     pub left_out: BTreeSet<PrincipalId>,
@@ -339,22 +343,18 @@ impl Comparison {
             "ratatoskr.succession.fresh/1",
             &(&statement, self, checkpoint, &members, terms),
         )?;
-        let mut id = [0; 16];
-        id.copy_from_slice(&binding[..16]);
-        let destination = SpaceId::from_bytes(id);
+        let (destination, hash) = rtk_delivery::opened_space(&binding)?;
         if destination == statement.space {
             return Err(fenced());
         }
         statement.anchor.seq = self.through;
-        statement.anchor.hash = tagged_digest(
-            "ratatoskr.succession.destination/1",
-            &(binding, destination),
-        )?;
+        statement.anchor.hash = hash;
         Ok(Plan {
             eligible,
             organizer,
             previous: proposal.previous,
             destination,
+            opening: binding,
             statement,
             left_out: self.members.difference(&members).copied().collect(),
             members,

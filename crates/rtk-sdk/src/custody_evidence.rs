@@ -595,12 +595,14 @@ impl ServerPage {
         self,
         successor: rtk_crypto::VerifyingKey,
         votes: Vec<rtk_delivery::SuccessionVote>,
+        opening: Option<[u8; 32]>,
     ) -> rtk_custodian::follow::Moved {
         rtk_custodian::follow::Moved {
             page: self.page,
             grants: self.grants,
             successor,
             votes,
+            opening,
         }
     }
 }
@@ -610,6 +612,11 @@ pub(crate) fn take_page(ctx: &Ctx<'_>, space: SpaceId) -> Result<Option<ServerPa
     let page = ctx.tx.get(PAGE, space.as_bytes())?;
     ctx.tx.delete(PAGE, space.as_bytes())?;
     Ok(page)
+}
+
+/// That page, while the former server's word is still kept.
+pub(crate) fn server_page(tx: &crate::store::Tx<'_>, space: SpaceId) -> Result<Option<ServerPage>> {
+    tx.get(PAGE, space.as_bytes())
 }
 
 /// Whether the page kept for a move of `space` is from before its present grants or members.

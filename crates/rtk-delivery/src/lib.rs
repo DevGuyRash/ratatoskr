@@ -70,7 +70,7 @@ pub use federation::{
     Anchor, AnchorReconciliation, BindingVote, EquivocationDetector, EquivocationEvidence,
     EquivocationResult, Retirement, SequenceStamp, SequencerView, SuccessionPolicy,
     SuccessionQuorum, SuccessionSigner, SuccessionStatement, SuccessionVote, VoterSelection,
-    decode_succession, reconcile_after_anchor, valid_stamp, verify_succession,
+    decode_succession, opened_space, reconcile_after_anchor, valid_stamp, verify_succession,
 };
 pub use handling::{
     DeadLetterEntry, DeliveryChecks, DeliveryEntry, DeliveryItem, DeliveryQueue, DeliveryState,

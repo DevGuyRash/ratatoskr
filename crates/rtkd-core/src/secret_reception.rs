@@ -597,9 +597,20 @@ async fn accept(
     secret_state::require_not_ended(&context.state_dir, handle)?;
     let held = secret_state::load_received(&context.state_dir, handle)?;
     // The same message again, or an older generation, changes nothing.
+    let given_again = match &held {
+        // Its creator gave it again in the space that took the place of the old one.
+        Some(held) if held.gift.space != gift.space => {
+            let place = sdk.retired_destination(held.gift.space).await;
+            place.map_err(domain)? == Some(gift.space)
+                && gift.generation == held.gift.generation
+                && held.policy == policy
+        }
+        _ => false,
+    };
     if let Some(held) = &held
         && held.accepted
         && gift.generation <= held.gift.generation
+        && !given_again
     {
         if gift.generation == held.gift.generation && held.policy != policy {
             return Err(Error::refused(

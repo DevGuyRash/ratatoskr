@@ -118,6 +118,19 @@ impl Statement for BindingVote {
 
 pub type SuccessionVote = Signed<BindingVote>;
 
+/// The space that voters open in the place of one whose log has no common end, and the hash that
+/// their anchor carries for it. `opening` is a digest of all they compared, so each such decision
+/// names a space of its own.
+pub fn opened_space(
+    opening: &[u8; 32],
+) -> std::result::Result<(SpaceId, [u8; 32]), rtk_proto::ProtoError> {
+    let mut id = [0; 16];
+    id.copy_from_slice(&opening[..16]);
+    let space = SpaceId::from_bytes(id);
+    let hash = rtk_proto::tagged_digest("ratatoskr.succession.destination/1", &(*opening, space))?;
+    Ok((space, hash))
+}
+
 /// Every device signature is checked independently; multiple devices of one principal count once.
 pub fn verify_succession(
     statement: &SuccessionStatement,
