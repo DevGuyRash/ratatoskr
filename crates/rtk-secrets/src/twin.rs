@@ -334,6 +334,19 @@ impl TwinGate {
     pub fn dropped(&self) -> &BTreeSet<String> {
         &self.dropped
     }
+    /// Whether a persistent mismatch left no compared field to read. Whether such a read succeeds
+    /// would be all that it still tells, and that may be what differed.
+    pub fn nothing_left(&self) -> bool {
+        self.quarantined && self.compared().is_subset(&self.dropped)
+    }
+    fn compared(&self) -> BTreeSet<String> {
+        self.schema
+            .fields
+            .iter()
+            .filter(|(_, rule)| matches!(rule, FieldRule::Compared { .. }))
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
     /// Reserve the worst declared identifier capacity and the one-bit mismatch alarm
     /// before either request. A match refunds the unobserved alarm; a mismatch refunds
     /// identifiers that never leave the custodian. Persist this before issuing the pair.
@@ -450,22 +463,9 @@ impl TwinGate {
         ledgers: &mut BTreeMap<LineageId, LeakageLedger>,
         reflection: &mut ReflectionBook,
     ) -> Result<TwinDecision> {
-        if reflection.is_quarantined(&self.adapter) {
-            return Err(Error::denied("orp-reflection-detected"));
-        }
-        if self.quarantined {
-            return Ok(TwinDecision::Quarantined {
-                event: ReflectionEvent::Suspected,
-                rotate_at_source: true,
-                adapter_review: true,
-            });
-        }
-        let (pending, capacity) = self
-            .pending
-            .ok_or_else(|| Error::denied("prepare twin reservation before execution"))?;
-        if pending != charge.release {
-            return Err(Error::denied("twin request binding"));
-        }
+        let Some(capacity) = self.prepared(charge, reflection)? else {
+            return Ok(QUARANTINED);
+        };
         let mut fields = BTreeSet::new();
         let mut mismatched = BTreeSet::new();
         for (name, rule) in &self.schema.fields {
@@ -484,8 +484,14 @@ impl TwinGate {
             let Some(b) = twin.fields.get(name).copied() else {
                 return Err(Error::denied("projection schema mismatch"));
             };
-            if a.len() > self.schema.max_field_bytes || b.len() > self.schema.max_field_bytes {
-                return Err(Error::denied("projection schema mismatch"));
+            let long = |value: &[u8]| value.len() > self.schema.max_field_bytes;
+            match (long(a), long(b)) {
+                (false, false) => {}
+                (true, true) => return Err(Error::denied("projection schema mismatch")),
+                // Only one of the two answers is refused.
+                _ => {
+                    return self.mismatch(self.compared(), capacity, charge, ledgers, reflection);
+                }
             }
             match rule {
                 FieldRule::Compared { .. } => {
@@ -524,6 +530,46 @@ impl TwinGate {
                 identifier_charge: capacity,
             });
         }
+        self.mismatch(mismatched, capacity, charge, ledgers, reflection)
+    }
+    /// The destination answered both requests and the adapter refused exactly one of the answers.
+    /// That is a mismatch like any other. Which field it was is unknown, so no compared field is
+    /// released any more once it persists.
+    pub fn one_refused(
+        &mut self,
+        charge: &TwinCharge,
+        ledgers: &mut BTreeMap<LineageId, LeakageLedger>,
+        reflection: &mut ReflectionBook,
+    ) -> Result<TwinDecision> {
+        let Some(capacity) = self.prepared(charge, reflection)? else {
+            return Ok(QUARANTINED);
+        };
+        self.mismatch(self.compared(), capacity, charge, ledgers, reflection)
+    }
+    /// The capacity reserved for this call, or `None` once the operation is quarantined.
+    fn prepared(&self, charge: &TwinCharge, reflection: &ReflectionBook) -> Result<Option<Charge>> {
+        if reflection.is_quarantined(&self.adapter) {
+            return Err(Error::denied("orp-reflection-detected"));
+        }
+        if self.quarantined {
+            return Ok(None);
+        }
+        let (pending, capacity) = self
+            .pending
+            .ok_or_else(|| Error::denied("prepare twin reservation before execution"))?;
+        if pending != charge.release {
+            return Err(Error::denied("twin request binding"));
+        }
+        Ok(Some(capacity))
+    }
+    fn mismatch(
+        &mut self,
+        mismatched: BTreeSet<String>,
+        capacity: Charge,
+        charge: &TwinCharge,
+        ledgers: &mut BTreeMap<LineageId, LeakageLedger>,
+        reflection: &mut ReflectionBook,
+    ) -> Result<TwinDecision> {
         if !self.reissued {
             self.reissued = true;
             return Ok(TwinDecision::Reissue);
@@ -550,13 +596,14 @@ impl TwinGate {
         *ledgers = next;
         self.pending = None;
         self.completed.insert(charge.release);
-        Ok(TwinDecision::Quarantined {
-            event: ReflectionEvent::Suspected,
-            rotate_at_source: true,
-            adapter_review: true,
-        })
+        Ok(QUARANTINED)
     }
 }
+const QUARANTINED: TwinDecision = TwinDecision::Quarantined {
+    event: ReflectionEvent::Suspected,
+    rotate_at_source: true,
+    adapter_review: true,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReflectionEvent {

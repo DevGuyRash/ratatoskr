@@ -367,6 +367,9 @@ impl Custodian {
             Ok(response) => Some(response.status.as_u16()),
             Err(e) => e.response_status,
         };
+        if status.is_some() {
+            received.answer();
+        }
         if status.is_some_and(|code| {
             if webhook {
                 rtk_delivery::webhook_refusal(code)

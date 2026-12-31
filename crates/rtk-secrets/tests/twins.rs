@@ -261,7 +261,8 @@ proptest! {
      let result = gate.compare(&primary, &twin, &BTreeMap::from([("id".into(), b"public".to_vec())]),
          &charge, &mut ledgers, &mut ReflectionBook::default());
      if bytes.len() > 128 {
-         prop_assert!(result.is_err());
+         // Refused for one of the two only: a difference.
+         prop_assert_eq!(result.unwrap(), TwinDecision::Reissue);
      } else {
          let TwinDecision::Release { fields, .. } = result.unwrap() else { prop_assert!(false); return Ok(()); };
          let expected = if scheme == 2 {
