@@ -121,6 +121,27 @@ impl Agent {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_next_signed_expiry_reaches_another_device_of_the_agent() {
+    let mut agent = Agent::new().await;
+    let phone = agent.member.link_device(&agent.pki, 8).await;
+    common::introduce(&agent.member, &phone).await;
+    let broker = agent.pki.sqlite_broker();
+    let desk = common::consent::online(&broker, &agent.member).await;
+    let mobile = common::consent::online(&broker, &phone).await;
+    common::consent::note_to_self(&agent.pki, &agent.member, &desk, &phone).await;
+    let before = agent.manifest().await;
+    agent.review().await;
+    let reviewed = agent.manifest().await;
+    assert!(reviewed.version > before.version);
+    common::eventually(&phone.endpoint, || async {
+        common::consent::manifest(&phone).await == reviewed
+    })
+    .await;
+    desk.close().await;
+    mobile.close().await;
+}
+
 fn rule(manifest: &ConsentManifest, action: ConsentAction) -> &ConsentRule {
     let mut rules = manifest.rules.iter();
     rules.find(|rule| rule.action() == action).unwrap()

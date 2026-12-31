@@ -40,8 +40,28 @@ const APPLIED: &str = "consent-narrowings-applied";
 #[derive(Serialize, Deserialize)]
 enum Change {
     Edit(ConsentManifest, ConsentManifest),
+    Reissue(Box<rtk_proto::SignedControllerStatement>),
     Stop(SpaceId, PrincipalId, DeviceId, u64),
     Hours(crate::quiet_hours::SharedHours),
+}
+
+pub(crate) fn reissued(
+    ctx: &mut Ctx<'_>,
+    statement: &rtk_proto::SignedControllerStatement,
+) -> Result<()> {
+    if statement
+        .statement
+        .body
+        .next_manifest()
+        .is_none_or(|m| m.base_version.is_none())
+    {
+        return Ok(());
+    }
+    let change = Change::Reissue(Box::new(statement.clone()));
+    let id = rtk_proto::tagged_digest("ratatoskr.sdk.consent-edit", &change)?;
+    ctx.tx.put(EDITS, &id, &change)?;
+    ctx.tx.put(APPLIED, &id, &())?;
+    tell(ctx, None)
 }
 
 /// Keep replacements of existing rules as a pair for the policy engine. Additional
@@ -62,20 +82,42 @@ pub(crate) fn edited(
 
 /// A newly linked device can get the restriction before the signed base. Apply
 /// only once, and only through the same narrowing checks as a local device.
-fn apply_edits(ctx: &Ctx<'_>) -> Result<()> {
+fn apply_edits(ctx: &Ctx<'_>, state: Option<&IdentityState>) -> Result<()> {
     let mut pending = Vec::new();
     for (id, edit) in ctx.tx.scan::<Change>(EDITS, &[])? {
-        if !ctx.tx.exists(APPLIED, &id)?
-            && let Change::Edit(base, next) = edit
-        {
-            pending.push((id, base, next));
+        if !ctx.tx.exists(APPLIED, &id)? {
+            let version = match &edit {
+                Change::Edit(base, _) => base.version,
+                Change::Reissue(statement) => statement
+                    .statement
+                    .body
+                    .next_manifest()
+                    .and_then(|m| m.base_version)
+                    .unwrap_or(0),
+                _ => continue,
+            };
+            pending.push((version, id, edit));
         }
     }
-    pending.sort_by_key(|(_, base, _)| base.version);
-    for (id, base, next) in pending {
+    pending.sort_by_key(|(version, _, edit)| (*version, matches!(edit, Change::Reissue(_))));
+    for (_, id, edit) in pending {
+        if let Change::Reissue(statement) = &edit {
+            if let Some(set) = state.and_then(|state| state.controller_set.as_ref())
+                && let Ok(true) = crate::receive::verdict(crate::consent_review::repeat_issue(
+                    ctx, set, statement,
+                ))?
+            {
+                ctx.tx.put(APPLIED, &id, &())?;
+            }
+            continue;
+        }
+        let Change::Edit(mut base, next) = edit else {
+            continue;
+        };
         let Some(held) = crate::ops::consent_config(ctx.tx)?.0 else {
             break;
         };
+        crate::consent_review::align_expiries(&mut base, &held);
         let mut local = held.clone();
         local.base_version = Some(base.version);
         local.version = base.version.saturating_add(1);
@@ -370,7 +412,7 @@ pub(crate) fn settle(ctx: &Ctx<'_>, state: Option<&IdentityState>) -> Result<()>
         Some(state) if !lifted.is_empty() => crate::identity_journal::signed_manifest(ctx, state)?,
         _ => None,
     };
-    apply_edits(ctx)?;
+    apply_edits(ctx, state)?;
     crate::consent_review::take_blocks(ctx, &standing, &lifted, signed)
 }
 
@@ -468,6 +510,20 @@ pub(crate) fn receive(
             Change::Hours(hours) => crate::quiet_hours::hear(ctx, *hours)?,
             Change::Stop(space, sender, device, count) => {
                 crate::mention::hear_stop(ctx, *space, *sender, *device, *count)?
+            }
+            Change::Reissue(statement) => {
+                let id = rtk_proto::tagged_digest("ratatoskr.sdk.consent-edit", &change)?;
+                if ctx.tx.exists(EDITS, &id)? {
+                    return Ok(());
+                }
+                if statement.statement.principal != me
+                    || !matches!(statement.statement.body.opened(), ControllerStatementBody::ConsentReplace(next) if next.principal == me && next.base_version.is_some())
+                {
+                    return Err(rtk_types::Outcome::PolicyDenied.into());
+                }
+                crate::governance::require_use_threshold(ctx, statement)?;
+                ctx.tx.put(EDITS, &id, &change)?;
+                true
             }
             Change::Edit(base, next) => {
                 if base.principal != me {

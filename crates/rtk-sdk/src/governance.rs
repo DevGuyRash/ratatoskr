@@ -2350,7 +2350,15 @@ pub(crate) fn require_use_threshold(
     statement: &SignedControllerStatement,
 ) -> Result<()> {
     let set = current_controller_set(ctx)?;
-    let count = signatures(ctx, &set, statement)?;
+    require_use_from(ctx, &set, statement)
+}
+
+pub(crate) fn require_use_from(
+    ctx: &Ctx<'_>,
+    set: &ControllerSet,
+    statement: &SignedControllerStatement,
+) -> Result<()> {
+    let count = signatures(ctx, set, statement)?;
     if count == 0 || count < usize::from(set.use_threshold()) {
         return Err(Outcome::PolicyDenied.into());
     }
@@ -2586,7 +2594,16 @@ pub(crate) fn apply_effect(ctx: &Ctx<'_>, statement: &SignedControllerStatement)
         ControllerStatementBody::ConsentNarrow(_) => return Err(Outcome::JournalUnavailable.into()),
         ControllerStatementBody::ConsentLoosen(manifest)
         | ControllerStatementBody::ConsentReplace(manifest) => {
-            let next = crate::consent_review::replacement(ctx, manifest)?;
+            // The journal and our sealed copy can arrive in either order.
+            // A still missing version is not a permanent CAS failure.
+            let next = match crate::consent_review::replacement(ctx, manifest) {
+                Err(SdkError::Outcome(Outcome::CasConflict))
+                    if manifest.base_version.unwrap_or(0) > in_force(ctx)?.version =>
+                {
+                    return Err(Outcome::PolicyInputStale.into());
+                }
+                result => result?,
+            };
             put_in_force(ctx, statement, next)?;
         }
         ControllerStatementBody::BridgeOptIn {

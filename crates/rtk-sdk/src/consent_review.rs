@@ -164,6 +164,73 @@ fn restates(old: &ConsentManifest, new: &ConsentManifest) -> bool {
         })
 }
 
+/// A reference rule issued independently on two devices can have different
+/// end dates. Compare both narrowings to the later end, so the earlier
+/// end still wins. This base is never installed.
+pub(crate) fn align_expiries(base: &mut ConsentManifest, held: &ConsentManifest) {
+    for rule in base.rules.iter_mut().filter(|r| renewable(r)) {
+        if let Some(later) = held
+            .rules
+            .iter()
+            .filter(|candidate| {
+                candidate.expiry() > rule.expiry()
+                    && at(rule, candidate.expiry()).as_ref() == Some(*candidate)
+            })
+            .max_by_key(|r| r.expiry())
+        {
+            *rule = later.clone();
+        }
+    }
+}
+
+/// Carry only a signed reissue of the same allowances, never a new review
+/// date or a replacement that would require the journal's objection window.
+pub(crate) fn repeat_issue(
+    ctx: &Ctx<'_>,
+    set: &rtk_proto::ControllerSet,
+    statement: &SignedControllerStatement,
+) -> Result<bool> {
+    let ControllerStatementBody::ConsentReplace(next) = statement.statement.body.opened() else {
+        return Err(Outcome::PolicyDenied.into());
+    };
+    let Some(held) = crate::ops::consent_config(ctx.tx)?.0 else {
+        return Ok(false);
+    };
+    if next.version <= held.version {
+        return Ok(true);
+    }
+    follows(&held, next)?;
+    if !is_agent(ctx)?
+        || statement.statement.principal != ctx.principal()?
+        || next.principal != held.principal
+        || !restates(&held, next)
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    crate::governance::require_use_from(ctx, set, statement)?;
+    bounded(ctx, next, statement.statement.signed_at.min(ctx.now))?;
+    crate::identity_bindings::retain_manifest(ctx, &held)?;
+    if let Some(mut review) = review(ctx)? {
+        review.issued = held
+            .rules
+            .iter()
+            .zip(&next.rules)
+            .filter(|(old, _)| review.issued.contains(old))
+            .map(|(_, new)| new.clone())
+            .collect();
+        ctx.tx.put(kind::SINGLETON, REVIEW, &review)?;
+    }
+    issue(ctx, Some(&held), next)?;
+    rtk_env::log::note!(
+        Change,
+        rtk_env::log::Step::Consent,
+        "applied signed expiry changes from another device",
+        from = held.version,
+        to = next.version
+    );
+    Ok(true)
+}
+
 /// Put `next` in force, which says what `held` said with other ends, or is the first version.
 fn issue(ctx: &Ctx<'_>, held: Option<&ConsentManifest>, next: &ConsentManifest) -> Result<()> {
     crate::consent::changing(ctx)?;
@@ -718,7 +785,8 @@ impl Endpoint {
             follows(&held, next)?;
             crate::identity_bindings::retain_manifest(ctx, &held)?;
             reviewed(ctx, next, issued.reviewed_at)?;
-            issue(ctx, Some(&held), next)
+            issue(ctx, Some(&held), next)?;
+            crate::blocks::reissued(ctx, &statement)
         })
         .await
     }
@@ -823,7 +891,8 @@ impl Endpoint {
                 crate::identity_bindings::retain_manifest(ctx, held)?;
             }
             reviewed(ctx, next, statement.statement.signed_at.min(ctx.now))?;
-            issue(ctx, held.as_ref(), next)
+            issue(ctx, held.as_ref(), next)?;
+            crate::blocks::reissued(ctx, &statement)
         })
         .await?;
         // What waited for this decision is decided by it.
@@ -864,7 +933,8 @@ impl Endpoint {
                     ctx.tx.put(kind::SINGLETON, REVIEW, &version)?;
                 }
             }
-            issue(ctx, held.as_ref(), next)
+            issue(ctx, held.as_ref(), next)?;
+            crate::blocks::reissued(ctx, &statement)
         })
         .await
     }
