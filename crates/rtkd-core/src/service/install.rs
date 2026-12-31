@@ -124,7 +124,7 @@ pub struct SystemInstaller {
 /// A file to put in place, by absolute path.
 struct Put {
     /// What to write there. Without it the file is a link to the installed program.
-    bytes: Option<Vec<u8>>,
+    bytes: Option<std::borrow::Cow<'static, [u8]>>,
     mode: u32,
     /// The one service it is for.
     service: Option<Service>,
@@ -324,7 +324,7 @@ impl SystemInstaller {
         let digest = rtk_crypto::sha256(&binary);
         let mut put_for = |service: Option<Service>, path: PathBuf, bytes: Vec<u8>| {
             let mode = mode(&path);
-            let bytes = Some(bytes);
+            let bytes = Some(std::borrow::Cow::Owned(bytes));
             files.insert(
                 path,
                 Put {
@@ -709,6 +709,22 @@ impl SystemInstaller {
             drop(channel);
             return hand_over(root, program, digest, lock);
         }
+        // Only the accepted build now running may supply its embedded programs.
+        // Borrow them across roles instead of copying a whole executable per service.
+        #[cfg(target_os = "macos")]
+        let plan = {
+            let mut plan = plan;
+            for &service in &services {
+                for (name, bytes) in super::app_sandbox::programs(service)? {
+                    plan.insert(service.directory().join(name), Put {
+                        bytes: Some(std::borrow::Cow::Borrowed(bytes)),
+                        mode: 0o755,
+                        service: Some(service),
+                    });
+                }
+            }
+            plan
+        };
         let mut receipt = Receipt::new(operator, signers);
         receipt.container = self.container;
         receipt.services = services.iter().map(|service| service.name()).collect();
@@ -947,6 +963,10 @@ impl SystemInstaller {
         }
         for (path, _) in plan.iter().filter(|(_, put)| put.bytes.is_none()) {
             link_program(root, path)?;
+        }
+        #[cfg(target_os = "macos")]
+        for &service in services {
+            super::app_sandbox::verify(service)?;
         }
         for path in receipt.previous.keys() {
             if !receipt.files.contains_key(path) {

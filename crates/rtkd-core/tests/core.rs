@@ -631,6 +631,16 @@ fn launchd_definitions_give_each_service_and_custodian_its_own_user_and_seeds() 
         .map(|file| (file.relative_path.to_str().unwrap().to_owned(), file.text))
         .collect();
     assert_eq!(files.len(), 6);
+    for service in [Service::Endpoint, Service::Gateway, Service::Bridge(BridgePlatform::Slack)] {
+        let [(worker, profile), (custodian, keys)] = service.sandbox_entitlements();
+        for (own, other, text) in [(&worker, &custodian, profile), (&custodian, &worker, keys)] {
+            assert!(text.contains("<key>com.apple.security.app-sandbox</key><true/>"));
+            let (_, writes) = text.split_once("absolute-path.read-write</key>").unwrap();
+            assert!(writes.contains(&format!("/private/var/lib/{own}/")));
+            assert!(!writes.contains(&format!("/private/var/lib/{other}/")));
+            assert!(!writes.contains("/private/tmp"));
+        }
+    }
     // Only the launcher is root. It gets no seeds, and the starter belongs to who logs in.
     let launcher = &files["LaunchDaemons/org.ratatoskr.rtkd-launcher.plist"];
     assert!(launcher.contains("<key>UserName</key><string>root</string>"));
@@ -671,7 +681,7 @@ fn launchd_definitions_give_each_service_and_custodian_its_own_user_and_seeds() 
             format!("<key>Label</key><string>{label}</string>"),
             format!("<key>UserName</key><string>{user}</string>"),
             format!("<key>GroupName</key><string>{user}</string>"),
-            format!("<array><string>/opt/ratatoskr/{service}/rtkd</string>{arguments}</array>"),
+            format!("<array><string>/opt/ratatoskr/{service}/{user}</string>{arguments}</array>"),
             format!(
                 "<key>CREDENTIALS_DIRECTORY</key><string>/etc/ratatoskr/handed/{label}</string>"
             ),

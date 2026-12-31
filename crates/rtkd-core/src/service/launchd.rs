@@ -4,7 +4,7 @@
 //! each service its seeds in a directory of its own below [`HANDED`], and makes its other
 //! directories (`macos`). What a definition holds is static text and the checked path of the
 //! executable, so nothing in it needs escaping.
-use super::{InstallFile, Service, program};
+use super::{InstallFile, Service};
 use crate::kept_small::LOG_FILE;
 use std::{collections::BTreeSet, path::PathBuf};
 
@@ -116,7 +116,9 @@ pub(super) fn definitions(
     for service in services {
         let (name, user) = (service.name(), service.user());
         let account = service.custody_account();
-        let program = program(executable, *service);
+        let directory = executable.rsplit_once('/').map_or("", |(path, _)| path);
+        let program = format!("{directory}/{name}/{user}");
+        let custody = format!("{directory}/{name}/{account}");
         let mut own = vec![program.as_str()];
         match service {
             Service::Gateway => own.push("gateway-service"),
@@ -132,7 +134,7 @@ pub(super) fn definitions(
                 user: &account,
                 group: &account,
                 home: service.custodian_state(),
-                arguments: vec![&program, "custodian", "--service", &name],
+                arguments: vec![&custody, "custodian", "--service", &name],
             },
             Daemon {
                 label: service.launchd_label(),
@@ -146,4 +148,47 @@ pub(super) fn definitions(
         }
     }
     files
+}
+
+impl Service {
+    /// Signing inputs for the launchd entries. Use real paths for /etc and /var.
+    /// The other role's directory is inspected for ownership and mode. Its
+    /// contents stay private under the existing 0700 check.
+    pub fn sandbox_entitlements(self) -> [(String, String); 2] {
+        let user = self.user();
+        let custody = self.custody_account();
+        let entry = |own: &str, other: &str, label: String| {
+            let text = format!(r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>com.apple.security.app-sandbox</key><true/>
+    <key>com.apple.security.network.client</key><true/>
+    <key>com.apple.security.network.server</key><true/>
+    <key>com.apple.security.temporary-exception.files.absolute-path.read-only</key>
+    <array>
+        <string>/opt/ratatoskr/</string>
+        <string>/Library/LaunchDaemons/</string>
+        <string>/Library/LaunchAgents/</string>
+        <string>/private/etc/ratatoskr/</string>
+        <string>/private/var/lib/{other}/</string>
+    </array>
+    <key>com.apple.security.temporary-exception.files.absolute-path.read-write</key>
+    <array>
+        <string>/private/var/lib/{own}/</string>
+        <string>/private/var/lib/rtk-run/{own}/</string>
+        <string>/private/var/lib/rtk-run/{other}/control.sock</string>
+        <string>/private/var/lib/rtk-run/rtk-launcher/launcher.sock</string>
+        <string>/private/var/log/ratatoskr/{label}.log</string>
+    </array>
+</dict>
+</plist>
+"#);
+            (own.to_owned(), text)
+        };
+        [
+            entry(&user, &custody, self.launchd_label()),
+            entry(&custody, &user, self.custodian_launchd_label()),
+        ]
+    }
 }

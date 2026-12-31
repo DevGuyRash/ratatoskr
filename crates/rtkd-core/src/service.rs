@@ -34,6 +34,8 @@ mod elsewhere;
 pub use elsewhere::remote_custodian;
 #[cfg(target_os = "freebsd")]
 mod freebsd;
+#[cfg(target_os = "macos")]
+mod app_sandbox;
 mod launchd;
 #[cfg(target_os = "macos")]
 mod macos;

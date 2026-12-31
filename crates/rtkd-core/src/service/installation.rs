@@ -547,6 +547,14 @@ impl Installation {
         let own = "/proc/self/exe";
         #[cfg(any(target_os = "macos", target_os = "freebsd"))]
         let own = crate::process::program()?;
+        #[cfg(target_os = "macos")]
+        if let Some(service) = self.service {
+            let worker = service.directory().join(super::app_sandbox::WORKER);
+            if own != worker || self.receipt.files.get(&worker) != Some(&hex(file_digest(open_root_owned(&worker)?.0)?)) {
+                return Err(Error::absent("this is not the installed App Sandbox worker"));
+            }
+            return rtk_ipc::require_service_sandbox().map_err(|_| Error::absent("the worker could write outside the service sandbox or the check failed"));
+        }
         if file_digest(File::open(own)?)? != self.build {
             return Err(Error::absent(
                 "this process is not running the installed executable",

@@ -1024,6 +1024,13 @@ fn steps(proof: &mut Proof, created: &mut Vec<Person>) {
     proof.step("an interrupted installation is finished by the next run, each service under a role account of its own");
 
     let principal = proof.up();
+    let status = result(proof.endpoint(&["daemon", "status"]));
+    for field in ["service_confinement", "custodian_confinement"] {
+        let observed = status[field].as_str().unwrap();
+        assert!(observed.contains("App Sandbox"), "{observed}");
+        assert!(observed.contains("observed a denied write"), "{observed}");
+    }
+    proof.step("the installed endpoint and its custodian each observe a denial outside their signed sandbox paths");
     proof.stays_sc3("conformance record");
     refused(
         &proof.rtk(OTHER, &["--service", "endpoint", "daemon", "status"]),

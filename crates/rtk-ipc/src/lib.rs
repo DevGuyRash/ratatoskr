@@ -63,9 +63,35 @@ pub use {
 #[cfg(windows)]
 pub use {IpcListener as NamedPipeListener, connect_local as connect_named_pipe};
 
+#[cfg(target_os = "macos")]
+static SANDBOX_DENIAL: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+
+/// The installer checks the signatures. In the actual worker require a denial
+/// outside the exceptions, in a directory writable by ordinary accounts.
+/// A denial alone cannot identify which policy caused it.
+#[cfg(target_os = "macos")]
+pub fn require_service_sandbox() -> std::io::Result<()> {
+    use rtk_crypto::log::{Step, note};
+    match tempfile::tempfile_in("/private/tmp") {
+        Err(error) if error.raw_os_error() == Some(nix::libc::EPERM) => {
+            let _ = SANDBOX_DENIAL.set(());
+            note!(Info, Step::Process, "signed service observed a denied write outside its sandbox paths");
+            Ok(())
+        }
+        _ => {
+            note!(Refused, Step::Process, "service requires an observed denial outside its sandbox paths");
+            Err(std::io::ErrorKind::PermissionDenied.into())
+        }
+    }
+}
+
 /// What this process can report about its own confinement (PRD §17.5).
 /// This never supplies agent execution evidence.
 pub fn service_confinement() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    if SANDBOX_DENIAL.get().is_some() {
+        return Some("App Sandbox signatures checked at installation. This process observed a denied write outside the service paths. The VM launcher and operator starter run separately.".into());
+    }
     #[cfg(windows)]
     if rtk_crypto::private_fs::in_container() {
         let held = rtk_crypto::private_fs::network_capabilities()

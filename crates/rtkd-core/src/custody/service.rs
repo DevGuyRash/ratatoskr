@@ -125,6 +125,13 @@ pub async fn run_service(service: Service, stop: impl Future<Output = ()>) -> Re
         Some(cells(&installation, service)),
         None,
         |build| {
+            // verify_self checked the running worker. On macOS the release
+            // covers both it and the launcher whose sandbox it inherits.
+            #[cfg(target_os = "macos")]
+            let build = {
+                let _ = build;
+                installation.build()
+            };
             recorded(
                 installation.conformance(),
                 CustodianClass::Sc2,
