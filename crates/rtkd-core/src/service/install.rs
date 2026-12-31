@@ -832,6 +832,8 @@ impl SystemInstaller {
         })?;
         manager::prepare_accounts(root, services)?;
         if self.container {
+            #[cfg(target_os = "linux")]
+            super::container::leave_unnamed(root)?;
             // Whoever has the image must not have the seeds: each start makes its own once.
             return Ok(());
         }

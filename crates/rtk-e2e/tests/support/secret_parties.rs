@@ -323,6 +323,17 @@ impl Party {
         state: tempfile::TempDir,
         peer: Option<CustodianPeer>,
     ) -> Self {
+        Self::keyed(pki, member, client, state, peer, None).await
+    }
+    /// The same, with the key store that the daemon signs what it takes in from outside with.
+    pub async fn keyed(
+        pki: &sdk::Pki,
+        member: sdk::Member,
+        client: Arc<BrokerClient>,
+        state: tempfile::TempDir,
+        peer: Option<CustodianPeer>,
+        keys: Option<Arc<rtk_crypto::FileKeyStore>>,
+    ) -> Self {
         client.flush();
         let daemon = Daemon::start_under(
             pki,
@@ -331,7 +342,7 @@ impl Party {
             state.path().to_owned(),
             false,
             peer,
-            None,
+            keys,
         )
         .await;
         let reception = tokio::spawn(daemon.context.clone().run_secret_reception());

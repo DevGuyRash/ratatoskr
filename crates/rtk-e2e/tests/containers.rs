@@ -2,7 +2,8 @@
 //! "Containers", §25 F2): the custodian is apart from the endpoint while it has its own account,
 //! processes and volume, and SC-2 ends when the endpoint's container can see its processes or keys. An
 //! agent that a message wakes in a container of its own is confined (X2), and nothing is started in one
-//! that has a network or the volume with the keys.
+//! that has a network or the volume with the keys. From there it uses a secret that a person confirmed
+//! on a device of theirs, which only the administrator let in.
 //!
 //! It builds an image and starts containers, so it runs only when it is asked to:
 //! `RTK_CONTAINER_RUNTIME=podman cargo test -p rtk-e2e --test containers -- --ignored`, and again
@@ -17,7 +18,7 @@ mod release_records;
 #[path = "support/installed_service.rs"]
 mod installed_service;
 
-use installed_service::{Operator, eventually, must, refused, result};
+use installed_service::{Operator, eventually, fed, judging, must, refused, result};
 use rtk_env::Clock;
 use rtk_labels::platform::LINUX_CONTAINER;
 use rtk_sdk::installation::BuildConformance;
@@ -37,6 +38,8 @@ struct Deployment {
     more: Vec<PathBuf>,
     /// The image of the agent's container, once it has one.
     agents: Option<String>,
+    /// Where the person's device keeps its keys: on this machine, in none of the containers.
+    phone: PathBuf,
 }
 impl Deployment {
     fn compose(&self) -> Command {
@@ -86,10 +89,23 @@ impl Operator for Deployment {
         serde_json::from_slice(&output.stdout)
             .unwrap_or_else(|_| json!({"said": String::from_utf8_lossy(&output.stderr)}))
     }
-    fn admit(&self, _: bool, _: &str, _: &str) -> Result<String, String> {
-        Err("no device is linked here".into())
+    fn admit(&self, administrator: bool, code: &str, answer: &str) -> Result<String, String> {
+        let mut command = self.compose();
+        if administrator {
+            command.args(["--profile", "administrator", "run", "--rm", "-T"]);
+            command.arg("administrator");
+        } else {
+            command.args(["exec", "-T", "--user", "operator", "endpoint"]);
+            command.arg("/opt/ratatoskr/rtkd");
+        }
+        command.args(["device", "admit", "--service", "endpoint", "--code", code]);
+        let (status, admitted, said) = fed(&mut command, answer);
+        status.success().then_some(admitted).ok_or(said)
     }
     fn program(&self, name: &str) -> PathBuf {
+        if name == "phone" {
+            return self.phone.clone();
+        }
         rtk_testkit::bin_path("rtkd", name)
     }
 }
@@ -154,14 +170,23 @@ impl Minted {
         serde_json::from_slice(&output.stdout)
             .unwrap_or_else(|_| json!({"said": String::from_utf8_lossy(&output.stderr)}))
     }
-    fn wake(&self, deployment: &Deployment, space: &Value, woken: &Self, text: &str) {
+    /// The space that this agent and `other` alone are in.
+    fn talk_to(&self, deployment: &Deployment, other: &str) -> Value {
+        eventually("the two can talk", || {
+            let opened = self.ask(deployment, &["dm", other]);
+            (opened["reply"]["status"] == "completed")
+                .then(|| opened["reply"]["result"]["space"].clone())
+                .ok_or_else(|| opened.to_string())
+        })
+    }
+    fn wake(&self, deployment: &Deployment, space: &Value, woken: &str, text: &str) {
         let mut key = [0; 16];
         rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut key);
         let message = json!({
             "space": space, "thread": null, "text": text,
             "idempotency_key": rtk_types::RequestId::from_bytes(key),
             "reply_to": null, "quote": null, "wake": "normal",
-            "wake_targets": [woken.principal()], "retention": null, "burn": null,
+            "wake_targets": [woken], "retention": null, "burn": null,
             "derivative_policy": null,
         });
         result(self.ask(deployment, &["send", "--args", &message.to_string()]));
@@ -179,6 +204,9 @@ rtk --json daemon status > status
 rtk --json config set --args '{"toml": ""}' > config
 sleep 600 &
 echo $! > left
+for use in genuine forged; do
+    [ -e "$use" ] && rtk --json secret use --args "$(cat "$use")" > "$use-said"
+done
 echo ran >> runs
 "#;
 
@@ -188,10 +216,11 @@ fn agent_in_a_container_of_its_own(deployment: &mut Deployment, work: &Path) {
     fs::create_dir(&context).unwrap();
     fs::write(context.join("agent.sh"), AGENT).unwrap();
     let (alice, bob) = (Minted::new(deployment), Minted::new(deployment));
+    let started = "command = [\"/usr/local/bin/agent.sh\"]\nworkspace = \"/workspace\"\n";
     fs::write(
         context.join("agents.toml"),
         format!(
-            "[agents.\"{}\"]\ncommand = [\"/usr/local/bin/agent.sh\"]\nworkspace = \"/workspace\"\n",
+            "[agent]\n{started}[agents.\"{}\"]\n{started}",
             bob.principal()
         ),
     )
@@ -226,9 +255,10 @@ fn agent_in_a_container_of_its_own(deployment: &mut Deployment, work: &Path) {
     separated(deployment);
 
     let configuration = result(deployment.endpoint(&["config", "get"]));
+    let woken = "wake_tier = \"D\"\nwake = \"normal\"\n";
     let configured = json!({
         "toml": format!(
-            "{}\n[consent]\ninitial_direct_introductions = true\n\n[agents.\"{}\"]\nwake_tier = \"D\"\nwake = \"normal\"\n",
+            "{}\n[consent]\ninitial_direct_introductions = true\n\n[agent]\n{woken}\n[agents.\"{}\"]\n{woken}",
             configuration["toml"].as_str().unwrap(),
             bob.principal()
         ),
@@ -244,13 +274,13 @@ fn agent_in_a_container_of_its_own(deployment: &mut Deployment, work: &Path) {
     )
     .unwrap();
     // First with a network, and then with the keys: nothing is started, and the wake waits.
-    let shown = |deployment: &Deployment| {
+    let shown = |deployment: &Deployment, agent: &str| {
         let status = result(deployment.endpoint(&["adapter", "status"]));
         status["agents"]
             .as_array()
             .unwrap()
             .iter()
-            .find(|view| view["principal"] == bob.principal())
+            .find(|view| view["principal"] == agent)
             .unwrap()
             .clone()
     };
@@ -275,16 +305,11 @@ fn agent_in_a_container_of_its_own(deployment: &mut Deployment, work: &Path) {
         deployment.up();
         separated(deployment);
         if space.is_null() {
-            space = eventually("the two agents can talk", || {
-                let opened = alice.ask(deployment, &["dm", bob.principal()]);
-                (opened["reply"]["status"] == "completed")
-                    .then(|| opened["reply"]["result"]["space"].clone())
-                    .ok_or_else(|| opened.to_string())
-            });
-            alice.wake(deployment, &space, &bob, "please deploy");
+            space = alice.talk_to(deployment, bob.principal());
+            alice.wake(deployment, &space, bob.principal(), "please deploy");
         }
         eventually("the container is refused", || {
-            let view = shown(deployment);
+            let view = shown(deployment, bob.principal());
             view["activation"]["last"]["detail"]
                 .as_str()
                 .is_some_and(|detail| detail.contains(reason))
@@ -298,14 +323,14 @@ fn agent_in_a_container_of_its_own(deployment: &mut Deployment, work: &Path) {
     deployment.more = vec![named];
     deployment.up();
     let view = eventually("the wake that waited starts the agent", || {
-        let view = shown(deployment);
+        let view = shown(deployment, bob.principal());
         (view["activation"]["last"]["detail"] == "completed")
             .then(|| view.clone())
             .ok_or_else(|| view.to_string())
     });
     assert_eq!(view["enforcement"], "X2", "{view}");
     assert_eq!(view["custodian"], "SC-2", "{view}");
-    let read = |name: &str| {
+    let read = |deployment: &Deployment, name: &str| {
         must(
             deployment
                 .compose()
@@ -313,19 +338,24 @@ fn agent_in_a_container_of_its_own(deployment: &mut Deployment, work: &Path) {
                 .arg(format!("/workspace/{name}")),
         )
     };
-    assert_eq!(read("runs").lines().count(), 1);
-    assert_eq!(read("account").trim(), "1000");
-    assert!(read("briefing").contains("  | please deploy\n"));
-    assert_ne!(read("network").trim(), "0");
-    assert_ne!(read("records").trim(), "0");
-    assert_eq!(read("routes").lines().count(), 1, "only the heading");
-    let classes = result(serde_json::from_str(&read("status")).unwrap())["classes"].clone();
+    assert_eq!(read(deployment, "runs").lines().count(), 1);
+    assert_eq!(read(deployment, "account").trim(), "1000");
+    assert!(read(deployment, "briefing").contains("  | please deploy\n"));
+    assert_ne!(read(deployment, "network").trim(), "0");
+    assert_ne!(read(deployment, "records").trim(), "0");
+    assert_eq!(
+        read(deployment, "routes").lines().count(),
+        1,
+        "only the heading"
+    );
+    let classes =
+        result(serde_json::from_str(&read(deployment, "status")).unwrap())["classes"].clone();
     assert_eq!(classes["custodian"], "SC-2", "{classes}");
     refused(
-        &serde_json::from_str(&read("config")).unwrap(),
+        &serde_json::from_str(&read(deployment, "config")).unwrap(),
         "policy-denied",
     );
-    let left = read("left");
+    let left = read(deployment, "left");
     let gone = deployment
         .compose()
         .args(["exec", "-T", "agent", "ls"])
@@ -333,6 +363,42 @@ fn agent_in_a_container_of_its_own(deployment: &mut Deployment, work: &Path) {
         .status()
         .unwrap();
     assert!(!gone.success(), "a process of the agent outlived its run");
+
+    // The service's own agent, for which the container as shipped is, uses a secret from there. No
+    // agent could let in the device that confirmed it.
+    deployment.link_device();
+    let secret = deployment.secret();
+    deployment.uses(&secret);
+    deployment.down(&[]);
+    deployment.more.clear();
+    deployment.up();
+    separated(deployment);
+    let own = Operator::up(deployment);
+    let space = alice.talk_to(deployment, &own);
+    for (name, key) in [("genuine", secret.key()), ("forged", vec![7; 32])] {
+        let (status, _, said) = fed(
+            deployment
+                .compose()
+                .args(["exec", "-T", "--user", "operator", "agent"])
+                .args(["dd", "status=none"])
+                .arg(format!("of=/workspace/{name}")),
+            &judging(&secret, &key),
+        );
+        assert!(status.success(), "{said}");
+    }
+    alice.wake(deployment, &space, &own, "please check who sent this");
+    let view = eventually("the service's own agent ran", || {
+        let view = shown(deployment, &own);
+        (view["activation"]["last"]["detail"] == "completed")
+            .then(|| view.clone())
+            .ok_or_else(|| view.to_string())
+    });
+    assert_eq!(view["enforcement"], "X2", "{view}");
+    for (name, valid) in [("genuine", true), ("forged", false)] {
+        let said = read(deployment, &format!("{name}-said"));
+        let judged = result(serde_json::from_str(&said).unwrap());
+        assert_eq!(judged["output"]["valid"], valid, "{judged}");
+    }
 }
 
 #[test]
@@ -383,6 +449,7 @@ fn a_custodian_in_a_container_of_its_own_earns_sc2_until_the_endpoint_can_see_in
         runtime: runtime.clone(),
         more: Vec::new(),
         agents: None,
+        phone: work.path().join("phone"),
     };
     let containerfile =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packaging/container/Containerfile");
@@ -474,6 +541,7 @@ fn a_custodian_in_a_container_of_its_own_earns_sc2_until_the_endpoint_can_see_in
             "arrangement": "packaging/container/compose.yaml",
             "containers_with_the_keys": holders,
             "agent_in_its_own_container": "X2",
+            "agent_used_a_secret": true,
             "runtime": must(Command::new(&runtime).arg("--version")).trim(),
         }))
         .unwrap(),

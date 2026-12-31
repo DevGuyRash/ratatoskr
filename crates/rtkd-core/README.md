@@ -97,6 +97,14 @@ SC-2 holds while all of this is observed. When one ends, the next use of a secre
 
 Give the volume `custody` and its backups to no other container. Nothing in these containers can see another one that has it, and `daemon status` says so while SC-2 is in force. `podman ps --all --filter volume=ratatoskr_custody` (or `docker`) lists every container that has it: only `custodian` and the ended `volumes` may be there.
 
+**Your confirming device.** A secret is used only after you confirmed it on a device that no agent here reaches. Link one as in a system install: `rtk --service endpoint enroll --add-device` in the endpoint's container prints what `rtkd device join` on your device takes. Only the last step here is another one, because no service's container has root:
+
+```sh
+podman compose --file packaging/container/compose.yaml run --rm -T administrator device admit --service endpoint --code CODE
+```
+
+It reads your device's answer from its input. `administrator device revoke --service endpoint --device ID` takes the admission back.
+
 **Agents.** Give each agent that messages wake a container of its own. It is confined (X2) by that container: it has no network, and its only way out is the endpoint's local API.
 
 1. Make an image with your agent's program and an `agents.toml` that says what a wake starts:
@@ -124,7 +132,7 @@ An agent that you run in any other way, in the endpoint's container or in one of
 
 **Upgrade.** Build the next image from the present one, with `--build-arg BASE=localhost/ratatoskr`. It then refuses a release that is older than the one it holds or that the signers withdrew. Stop the containers, copy the volumes, and start them with the new image. To go back, use the old image with the copies: a store that a new version has changed doesn't open in an old one.
 
-**Backup.** With the containers stopped, copy the volumes `custody`, `endpoint`, `seeds` and `operator` together, and keep the copy as safe as the keys that are in it. The other volumes are made again at the next start.
+**Backup.** With the containers stopped, copy the volumes `custody`, `endpoint`, `seeds`, `operator` and `administered` together, and keep the copy as safe as the keys that are in it. The other volumes are made again at the next start. The key files open only beside the machine's name in `administered`, so don't run a copy beside the original.
 
 ## macOS system install
 

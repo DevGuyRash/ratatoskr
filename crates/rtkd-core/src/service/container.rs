@@ -14,8 +14,8 @@
 //! no network and none of the volumes with keys or credentials ([`agent_apart`]).
 use super::{
     RUNTIME, Service,
-    install::credentials,
-    installation::{Installation, OPERATOR, credential_file, read_root_owned},
+    install::{credentials, remove, replace},
+    installation::{Installation, OPERATOR, credential_file, read_root_owned, within},
 };
 use crate::{Error, Result};
 use rtk_types::Outcome;
@@ -29,6 +29,11 @@ use std::{
 
 /// Below it each service and each custodian finds its own seeds, on a volume of its own.
 const SEEDS: &str = "/run/rtk-seeds";
+/// What only root writes and every service reads, on a volume that all their containers have: the
+/// machine's name, and the devices root admitted ([`super::set_import_device`]).
+pub(super) const ADMINISTERED: &str = "/etc/ratatoskr/administered";
+/// The name in it of the machine these containers are, which their key files are bound to.
+const MACHINE: &str = "machine-id";
 /// Where an agent's container has the agent's files.
 pub(crate) use crate::sandbox::machine::WORKSPACE;
 /// Where it has the records of the agent's runs, which are root's.
@@ -174,6 +179,15 @@ pub fn prepare() -> Result<()> {
     }
     let services = installation.services()?;
     credentials(Path::new("/"), &services, installation.operator_uid())?;
+    let administered = Path::new(ADMINISTERED);
+    directory(administered, 0o755, 0)?;
+    let machine = administered.join(MACHINE);
+    if !machine.try_exists()? {
+        let mut name = [0; 16];
+        rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut name);
+        let name = format!("{}\n", data_encoding::HEXLOWER.encode(&name));
+        replace(&machine, name.as_bytes(), 0o644, 0)?;
+    }
     for service in services {
         let user = installation.service_uid(service)?;
         let custodian = installation.custodian_uid(service)?;
@@ -271,6 +285,15 @@ pub(super) fn check_image(root: &Path) -> Result<()> {
             "the image has no accounts yet; copy its base there first",
         ));
     }
+    Ok(())
+}
+
+/// An image is no machine: whoever has it must not share a name with everybody else who does. Each
+/// deployment finds its own where [`prepare`] made it.
+pub(super) fn leave_unnamed(root: &Path) -> Result<()> {
+    let place = within(root, Path::new("/etc/machine-id"));
+    remove(&place)?;
+    std::os::unix::fs::symlink(Path::new(ADMINISTERED).join(MACHINE), place)?;
     Ok(())
 }
 

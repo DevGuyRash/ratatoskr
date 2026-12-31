@@ -48,6 +48,8 @@ pub use install::{SystemInstaller, uninstall};
 use installation::configuration;
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
 pub(crate) use installation::credential_file;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use installation::record;
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
 pub use installation::{Access, Installation, administered, adopt, credential, own_installer};
 #[cfg(windows)]
@@ -65,8 +67,6 @@ pub use plain::{await_custodian, notify_ready};
 #[cfg(target_os = "linux")]
 pub use systemd::notify_ready;
 #[cfg(windows)]
-use windows::configuration;
-#[cfg(windows)]
 pub(crate) use windows::leave_token;
 #[cfg(windows)]
 pub use windows::{
@@ -75,6 +75,8 @@ pub use windows::{
 };
 #[cfg(windows)]
 pub(crate) use windows::{agent_image, credential_file};
+#[cfg(windows)]
+use windows::{configuration, record};
 #[cfg(windows)]
 pub use windows_install::{SystemInstaller, uninstall};
 
@@ -394,13 +396,27 @@ pub(crate) fn key_pins(service: Service) -> Result<Option<rtk_custodian::KeyPins
     crate::connection::recipient_pins(&broker, log).map(Some)
 }
 
+/// Where root keeps the admission of `service`'s confirming device. In containers `/etc` is the
+/// image's, so it is on the volume that every service's container has ([`container::ADMINISTERED`]).
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+fn import_device_file(service: Service) -> PathBuf {
+    let place = service.configured("import-device", "rce");
+    #[cfg(target_os = "linux")]
+    if let (volume, Some(name)) = (Path::new(container::ADMINISTERED), place.file_name())
+        && volume.is_dir()
+    {
+        return volume.join(name);
+    }
+    place
+}
+
 /// Public admission for this service alone. The device is ordinarily admitted
 /// after both processes start, so read the administrator's file on every decision.
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(crate) fn import_device(
     service: Service,
 ) -> Result<Option<rtk_custodian::ingest::ImportDevice>> {
-    configuration(service, "import-device")?
+    record(&import_device_file(service))?
         .map(|bytes| {
             rtk_codec::from_slice(&bytes).map_err(|_| Error::malformed("installed import device"))
         })
@@ -412,7 +428,7 @@ pub(crate) fn set_import_device(
     service: Service,
     device: Option<&rtk_custodian::ingest::ImportDevice>,
 ) -> Result<()> {
-    let path = service.configured("import-device", "rce");
+    let path = import_device_file(service);
     #[cfg(unix)]
     use install::remove;
     #[cfg(windows)]

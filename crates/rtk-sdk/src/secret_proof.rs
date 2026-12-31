@@ -401,8 +401,9 @@ fn end_for(
 /// Tell those a gift may be carried to that it is over, in the direct conversation with each of them:
 /// no carrier may be left in the gift's space.
 fn tell_recipients(ctx: &mut Ctx<'_>, only: Option<SpaceId>) -> Result<Vec<OutboxId>> {
-    let mut due: BTreeMap<(SpaceId, PrincipalId), Vec<(Vec<u8>, DeviceId, Signed<Proof>)>> =
-        BTreeMap::new();
+    /// The record, and what it says to which device.
+    type Due = (Vec<u8>, DeviceId, Signed<Proof>);
+    let mut due: BTreeMap<(SpaceId, PrincipalId), Vec<Due>> = BTreeMap::new();
     let me = ctx.principal()?;
     ctx.recover_records(FINAL, |ctx, key| {
         let Some(to) = ctx.tx.get::<Final>(FINAL, key)? else {
