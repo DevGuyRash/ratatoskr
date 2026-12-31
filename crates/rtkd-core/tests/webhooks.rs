@@ -947,6 +947,14 @@ async fn ping() {
         "registering needs its own right"
     );
     r.grant(&["webhook:register:ping"]).await;
+    // PRD §5.1: nothing is registered by a device that has not heard for a while what was revoked.
+    r.clock.advance(DurationMs::from_mins(10));
+    assert_eq!(
+        outcome(r.alice.call::<ops::WebhookRegister>(&request).await.reply),
+        Outcome::PolicyInputStale,
+        "registering needs current authority"
+    );
+    r.base.pass_time(&r.clock, DurationMs::from_mins(0)).await;
     let view = completed(r.alice.call::<ops::WebhookRegister>(&request).await.reply);
     assert_eq!(view.state, WebhookState::PendingChallenge);
     assert_eq!(view.signing_keys.len(), 1);

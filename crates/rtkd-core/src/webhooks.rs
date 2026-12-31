@@ -1185,7 +1185,7 @@ pub(crate) async fn authorized(
         return Err(Outcome::PolicyDenied);
     }
     endpoint
-        .require_fresh_authority()
+        .require_fresh_authority_in(space)
         .await
         .map_err(|error| error.outcome())
 }
