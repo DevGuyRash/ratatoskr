@@ -121,7 +121,7 @@ struct Material {
 
 impl Material {
     fn read(dir: &Path) -> BrokerResult<Self> {
-        let mut file = rtk_crypto::private_fs::open(&dir.join(SEED_FILE)).map_err(io)?;
+        let mut file = rtk_crypto::private_fs::open(dir.join(SEED_FILE)).map_err(io)?;
         let length = usize::try_from(file.metadata().map_err(io)?.len()).map_err(|_| invalid())?;
         if length > LIMIT {
             return Err(invalid());
