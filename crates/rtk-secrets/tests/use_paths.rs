@@ -762,6 +762,7 @@ fn relay_transfers_count_and_leakage_and_enforces_child_floors() {
     let mut input = RelayContext {
         observed_capabilities: &OBSERVED,
         leakage: LeakTransfer {
+            lineage: ledger().id(),
             source: SliceId([1; 16]),
             owner: CustodianId([1; 32]),
             child: SliceId([2; 16]),
@@ -1333,6 +1334,7 @@ fn sequenced_relay_requires_a_winner_for_the_exact_transferred_count() {
         let input = RelayContext {
             observed_capabilities: &OBSERVED,
             leakage: LeakTransfer {
+                lineage: ledger().id(),
                 source: SliceId([1; 16]),
                 owner: CustodianId([1; 32]),
                 child: SliceId([2; 16]),
@@ -1674,6 +1676,7 @@ fn sequenced_relay_consumes_shared_register_allowance_before_partitioned_child()
     let mut input = RelayContext {
         observed_capabilities: &OBSERVED,
         leakage: LeakTransfer {
+            lineage: ledger().id(),
             source: SliceId([1; 16]),
             owner: CustodianId([1; 32]),
             child: SliceId([2; 16]),
@@ -2662,6 +2665,7 @@ fn maximum_relay_depth_applies_even_when_child_disables_further_relay() {
     let input = RelayContext {
         observed_capabilities: &OBSERVED,
         leakage: LeakTransfer {
+            lineage: ledger().id(),
             source: SliceId([1; 16]),
             owner: CustodianId([1; 32]),
             child: SliceId([2; 16]),

@@ -1154,7 +1154,7 @@ impl UseState {
         {
             return Err(Error::denied("child requires its transferred partition"));
         }
-        if ledger.id() != p.lineage {
+        if ledger.id() != input.leakage.lineage {
             return Err(Error::denied("wrong relay lineage"));
         }
         let child_digest = child.digest()?;
@@ -1199,6 +1199,9 @@ impl UseState {
 }
 #[derive(Clone, Copy, Debug)]
 pub struct LeakTransfer {
+    /// The lineage the relaying custodian registered the value under. The policy only proposes one:
+    /// a value it held before stays in the lineage it has (CI-3′).
+    pub lineage: rtk_types::LineageId,
     pub source: SliceId,
     /// The relaying custodian as its leakage slices name it.
     pub owner: CustodianId,
