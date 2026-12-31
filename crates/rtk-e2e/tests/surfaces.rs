@@ -1150,6 +1150,7 @@ async fn a_message_in_the_place_of_a_burn_notice_names_the_broker() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_daemon_compacts_what_burned_in_a_space_that_chose_it() {
     use rtk_sdk::space_management::{PolicyChange, RetentionOptions};
+    use rtk_types::HasOutcome;
     let f = Fixture::with_members(2).await;
     let runtime = &f.members[0];
     let (space, info) = runtime.own_space().await.unwrap();
