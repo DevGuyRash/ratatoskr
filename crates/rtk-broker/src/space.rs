@@ -4005,6 +4005,7 @@ where
                 header: message.header.clone(),
             });
         let record = LogRecord::Message(MessageRecord {
+            author: Some(caller.principal),
             sender_slot: (key.sender_device != caller.device).then_some(key.sender_device),
             proven_parent: proven_parent.map(|parent| (parent.digest, parent.hop_count)),
             request_hop_limit: (header.kind == rtk_types::Kind::Request)
@@ -7614,15 +7615,37 @@ where
     fn may_burn(
         &self,
         caller: &Caller,
-        sender: DeviceId,
-        header: &rtk_proto::PublicHeader,
+        message: &MessageRecord,
+        seq: Seq,
         now: Timestamp,
     ) -> BrokerResult<()> {
-        let own = self.roster.members.get(&sender).is_some_and(|member| {
-            member.principal == caller.principal
-                && member.certificate.statement.device == header.sender_device
+        let header = &message.header.statement;
+        let author = message.author.or_else(|| {
+            // Older records have only a device slot. A later occupant is
+            // never evidence of who used the slot when the message arrived.
+            let slot = message.sender_slot.unwrap_or(header.sender_device);
+            self.roster
+                .members
+                .get(&slot)
+                .filter(|entry| entry.joined_at <= seq)
+                .or_else(|| {
+                    self.roster
+                        .departed
+                        .get(&slot)
+                        .filter(|left| left.entry.joined_at <= seq && seq < left.until)
+                        .map(|left| &left.entry)
+                })
+                .filter(|entry| entry.certificate.statement.device == header.sender_device)
+                .map(|entry| entry.principal)
         });
-        if own && header.kind != Kind::Control {
+        if author == Some(caller.principal) && header.kind != Kind::Control {
+            rtk_env::log::note!(
+                Info,
+                rtk_env::log::Step::Policy,
+                "authorized burn by the original author",
+                space = self.space,
+                seq = seq
+            );
             return Ok(());
         }
         if let Some(moderators) = header.reports_to() {
@@ -7689,14 +7712,14 @@ where
         };
         let (notice, burn_proof) = match found {
             Some((generation, record)) if record.digest()? == target.header_digest => {
-                let header = match &record {
+                let message = match &record {
                     // What changes authority or stops work is no content either: a member that
                     // was away would miss it and hold another state than the rest.
                     LogRecord::Message(message)
                         if message.header.statement.op_class != OpClass::Control
                             && message.header.statement.kind != Kind::Interrupt =>
                     {
-                        message.header.clone()
+                        message
                     }
                     // A commit has no content, and nobody could follow the group past a hole
                     // where one was.
@@ -7704,13 +7727,11 @@ where
                         return Err(BrokerError::refused(Outcome::PolicyDenied));
                     }
                 };
+                let header = message.header.clone();
                 match &authorization {
-                    BurnAuthorization::Explicit(_) => self.may_burn(
-                        &caller,
-                        record.sender().ok_or_else(BrokerError::not_found)?,
-                        &header.statement,
-                        now,
-                    )?,
+                    BurnAuthorization::Explicit(_) => {
+                        self.may_burn(&caller, message, target.seq, now)?
+                    }
                     BurnAuthorization::Projection(end) => end
                         .authorizes(&header)
                         .map_err(|_| BrokerError::refused(Outcome::PolicyDenied))?,

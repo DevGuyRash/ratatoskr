@@ -238,11 +238,11 @@ fn verify_authorization(
     header_authenticated: bool,
 ) -> Result<(BurnCause, Option<PrincipalId>), Error> {
     let h = &t.signed_header.statement;
-    let sender = c
-        .devices
-        .get(&h.sender_device)
-        .ok_or(Error::Unverifiable("unknown sender"))?;
     if !header_authenticated {
+        let sender = c
+            .devices
+            .get(&h.sender_device)
+            .ok_or(Error::Unverifiable("unknown sender"))?;
         t.signed_header.verify(&sender.key)?;
     }
     h.validate()?;
