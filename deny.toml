@@ -91,7 +91,6 @@ deny = [
     { crate = "curve25519-dalek:>=5.0.0-0, <5.1.0", reason = "affected by RUSTSEC-2026-0620; 5.0.0 on stable compilers too" },
 ]
 skip = [
-    { crate = "block-padding@0.4.2", reason = "Matrix CBC through inout 0.2 needs 0.4, pgp needs 0.3" },
     { crate = "itertools@0.15.0", reason = "Matrix SDK requires 0.15, prost-derive uses 0.14" },
     { crate = "toml@1.1.6", reason = "Ruma macros require toml 1, workspace uses 0.9" },
     { crate = "toml_datetime@1.1.2", reason = "follows toml 1 under Ruma macros; the workspace and ohttp use toml 0.9 with toml_datetime 0.7" },
