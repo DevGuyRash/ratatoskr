@@ -1034,7 +1034,8 @@ mod tests {
         assert!(opened.get_user_identity(&user).await.unwrap().is_some());
 
         let injected = keys.ed25519.to_base64();
-        row["Other"]["master_key"]["keys"][format!("ed25519:{injected}")] = injected.into();
+        let name = format!("ed25519:{injected}");
+        row["Other"]["master_key"]["keys"][name] = injected.into();
         write(&row).await;
         let opened = get_store("injected", None, false).await;
         assert!(opened.get_user_identity(&user).await.unwrap().is_none());
