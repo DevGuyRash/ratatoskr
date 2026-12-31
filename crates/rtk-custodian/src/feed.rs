@@ -24,6 +24,14 @@ pub(crate) struct Progress {
     log: Seq,
     read: Option<Timestamp>,
     complete: bool,
+    /// Who may do what in the space, and what is stopped, on that page (§7.11 step 3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    authority: Option<crate::evidence::Authority>,
+}
+impl Progress {
+    pub(crate) fn authority(&self) -> Option<&crate::evidence::Authority> {
+        self.authority.as_ref().filter(|_| self.complete)
+    }
 }
 
 /// Only the maker can advance this clock. The exact policy names the
@@ -239,6 +247,7 @@ impl Custodian {
                 log,
                 read: None,
                 complete: false,
+                authority: None,
             });
             Ok(GateAnswer::Feed(next))
         })
@@ -250,6 +259,7 @@ impl Custodian {
         handle: SecretHandleId,
         bytes: Vec<u8>,
         admission: Option<Box<Signed<rtk_proto::admission::AdmissionReceipt>>>,
+        openings: Option<Box<rtk_proto::custody::Openings>>,
     ) -> Result<GateAnswer> {
         let home = self.feed_key()?.ok_or(Outcome::PolicyInputStale)?;
         let (key, query, recipient) = self
@@ -270,7 +280,7 @@ impl Custodian {
             })
             .await?;
         let org = self.inner.partners.get().map(|p| p.home);
-        let page = self
+        let (page, authority) = self
             .compute(move || -> Result<_> {
                 if key != home {
                     let receipt = admission.as_ref().ok_or(Outcome::NotAdmitted)?;
@@ -316,7 +326,26 @@ impl Custodian {
                         return Err(Outcome::SignatureInvalid.into());
                     }
                 }
-                Ok(signed.statement)
+                let page = signed.statement;
+                // Without it no use is admitted. Revocations on the same page count all the same.
+                let authority = match (&page.custody, openings, page.spaces.first()) {
+                    (Some(head), Some(shown), Some(space)) if page.feeds.is_some() => {
+                        match crate::evidence::Authority::read(*space, head, *shown) {
+                            Ok(authority) => Some(authority),
+                            Err(error) => {
+                                rtk_env::log::note!(
+                                    Refused,
+                                    rtk_env::log::Step::Custodian,
+                                    "the space's signed grants and stops do not hold; its secrets wait",
+                                    outcome = error.outcome
+                                );
+                                None
+                            }
+                        }
+                    }
+                    _ => None,
+                };
+                Ok((page, authority))
             })
             .await??;
         let read = page
@@ -346,6 +375,9 @@ impl Custodian {
                     progress.log = log;
                 }
                 progress.complete = read.is_some();
+                if progress.complete {
+                    progress.authority.clone_from(&authority);
+                }
                 progress.next.nonce = self.random();
                 progress.next.cursors.clone_from(&page.cursors);
                 let mut end = None;

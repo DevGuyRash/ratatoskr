@@ -450,6 +450,9 @@ struct AttemptLog {
     record_position: Option<Seq>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     commit: Option<rtk_crypto::Signature>,
+    /// The target the attempt's commitment names: the custodian opens it (§7.11).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    target: Option<String>,
     /// Every attempt ID used, in order.
     attempts: Vec<AttemptId>,
     /// The attempt whose one external call was started (the permit is taken once).
@@ -755,6 +758,42 @@ pub(crate) fn local_attempt_event(
     ))
 }
 
+/// The journal's receipt for one attempt of this device, and what its commitment was made with.
+pub(crate) struct JournaledAttempt {
+    pub event: AttemptEvent,
+    pub position: u64,
+    pub commit: rtk_crypto::Signature,
+    pub epoch: u64,
+    pub target: String,
+}
+pub(crate) fn receipt_of(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    request: RequestId,
+    attempt: AttemptId,
+) -> Result<Option<JournaledAttempt>> {
+    let Some(log) = read_log(ctx, &log_key(space, request))? else {
+        return Ok(None);
+    };
+    let (Some(record), Some(position), Some(commit), Some(target)) =
+        (log.record, log.record_position, log.commit, log.target)
+    else {
+        return Ok(None);
+    };
+    if !log.record_acked || record.statement.attempt_id != attempt {
+        return Ok(None);
+    }
+    let mut machine = EffectMachine::new(log.effect, request, classify_operation(None)?)?;
+    let epoch = attempt_round(ctx, space, request, &mut machine, None)?;
+    Ok(Some(JournaledAttempt {
+        event: AttemptEvent::new(record, log.disclosure, log.approvals)?,
+        position: position.0,
+        commit,
+        epoch,
+        target,
+    }))
+}
+
 const EFFECT_RECEIPT: &str = "effect-receipt";
 
 /// Keep the first observation per attempt and kind, including an earlier unknown
@@ -1058,6 +1097,7 @@ impl EffectRunner {
                         record_acked: false,
                         record_position: None,
                         commit: None,
+                        target: None,
                         attempts: Vec::new(),
                         call_started: None,
                         not_sent: None,
@@ -3678,6 +3718,7 @@ impl<S: ExternalSystem> Run<'_, S> {
         event: EvidenceEvent,
     ) -> Result<RunStep> {
         self.recheck_approvals(&log).await?;
+        log.target = Some(self.target.to_owned());
         if let Some(disclosure) = self.system.disclosure().filter(|d| d.host_operated) {
             let space = disclosed_space(Some(&disclosure.object), log.space);
             self.endpoint()

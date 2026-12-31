@@ -54,7 +54,9 @@ use crate::context::{Caller, Shared, Standing};
 use crate::error::{BrokerError, BrokerResult};
 use crate::hub::{LiveItem, Subscriber};
 use crate::identity_admission::Vouched;
-use crate::journal::{AuthorityChanges, SpaceState, policy_key, space_state_key};
+use crate::journal::{
+    AuthorityChanges, ControlEntry, SpaceState, control_key, policy_key, space_state_key,
+};
 use crate::mls::{ContentType, Envelope};
 use crate::policy::{SpacePolicy, authorize, holds, rights, wake_rights};
 use crate::wire::{
@@ -73,7 +75,7 @@ pub(crate) enum Command {
     RetentionTick,
     Observe {
         at: Timestamp,
-        custody: Option<Reader>,
+        custody: Option<(Reader, Seq)>,
         reply: oneshot::Sender<BrokerResult<Observed>>,
     },
     SecretRevocation {
@@ -401,6 +403,9 @@ where
         .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))?
 }
 
+/// The most control messages one custody observation lists.
+const MAX_CONTROL_MARKS: usize = 256;
+
 /// What this broker can say of a space's log.
 pub(crate) struct Observed {
     pub(crate) custody: Option<rtk_proto::custody::CustodyHead>,
@@ -415,7 +420,7 @@ pub(crate) async fn observe<P, J>(
     shared: &Arc<Shared<P, J>>,
     space: SpaceId,
     at: Timestamp,
-    custody: Option<Reader>,
+    custody: Option<(Reader, Seq)>,
 ) -> BrokerResult<Observed>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
@@ -1534,14 +1539,18 @@ where
         self.state.time(self.shared.now())
     }
 
-    async fn observe(&mut self, at: Timestamp, custody: Option<Reader>) -> BrokerResult<Observed> {
+    async fn observe(
+        &mut self,
+        at: Timestamp,
+        custody: Option<(Reader, Seq)>,
+    ) -> BrokerResult<Observed> {
         let lease = self.fence().await?;
         self.settle_takeover().await?;
         let mut tx = self.begin(lease).await?;
         let mut state = self.sync(&mut tx).await?;
         // Membership may have changed since the journal reader checked it.
         // Never disclose a later roster to a former member or rotated key.
-        let provide = if let Some(((principal, device), key)) = custody {
+        let provide = if let Some((((principal, device), key), _)) = custody {
             if self
                 .roster
                 .members
@@ -1556,6 +1565,30 @@ where
         } else {
             false
         };
+        let mut controls = Vec::new();
+        let mut listed = provide;
+        if let (Some((_, after)), Some(anchor)) = (custody, &self.policy.custody)
+            && provide
+        {
+            let after = after.max(anchor.statement.through);
+            let mut next = state.controls;
+            while let Some(seq) = next.filter(|seq| *seq > after) {
+                // Too many for one page: no head, so the custodian refuses until the space's
+                // publishers sign a newer anchor, which they do after any control.
+                if controls.len() == MAX_CONTROL_MARKS {
+                    listed = false;
+                    break;
+                }
+                let entry: ControlEntry = decode(
+                    &tx.get(StateTable::Registers, control_key(seq))
+                        .await?
+                        .ok_or(BrokerError::Failed("control chain broken"))?,
+                )?;
+                controls.push(entry.mark);
+                next = entry.previous;
+            }
+            controls.reverse();
+        }
         let at = state.stamp(at);
         if state != self.state {
             tx.put(StateTable::Registers, space_state_key(), encode(&state)?)
@@ -1563,7 +1596,7 @@ where
             tx.commit().await?;
             self.state = state;
         }
-        let head = if provide && state.gap.is_none() {
+        let head = if listed && state.gap.is_none() {
             self.policy
                 .custody
                 .clone()
@@ -1575,6 +1608,7 @@ where
                         .iter()
                         .map(|(id, entry)| (*id, (entry.principal, entry.key())))
                         .collect(),
+                    controls,
                 })
         } else {
             None
@@ -2621,6 +2655,7 @@ where
             policy_generation: policy.generation,
             noticed_through: 0,
             changes: None,
+            controls: None,
             last_at: None,
             wake_seq: None,
             retention_revision: None,
@@ -3327,6 +3362,13 @@ where
                 state.pending_floor.map_or(floor, |(_, old)| old.max(floor)),
             ));
         }
+        let control =
+            (header.op_class == OpClass::Control).then(|| rtk_proto::custody::ControlMark {
+                seq: acceptance.seq,
+                at: accepted_at,
+                sender: caller.principal,
+                header: message.header.clone(),
+            });
         let record = LogRecord::Message(MessageRecord {
             proven_parent: proven_parent.map(|parent| (parent.digest, parent.hop_count)),
             request_hop_limit: (header.kind == rtk_types::Kind::Request)
@@ -3391,6 +3433,19 @@ where
         {
             let changes = AuthorityChanges::then(state.changes, acceptance.seq, caller.device);
             next.changes = Some(changes);
+        }
+        if let Some(mark) = control {
+            let entry = ControlEntry {
+                mark,
+                previous: state.controls,
+            };
+            txn.put(
+                StateTable::Registers,
+                control_key(acceptance.seq),
+                encode(&entry)?,
+            )
+            .await?;
+            next.controls = Some(acceptance.seq);
         }
         txn.put(StateTable::Registers, space_state_key(), encode(&next)?)
             .await?;

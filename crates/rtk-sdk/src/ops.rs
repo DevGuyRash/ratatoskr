@@ -823,6 +823,7 @@ pub(crate) fn apply_sequenced(
         }
     }
     crate::mention::track(ctx.tx, record.space, header.statement.thread, sender)?;
+    crate::custody_evidence::listed(ctx, record.space, message.seq, &body.payload)?;
     crate::derivation::record(ctx, message, sender, body)?;
     if own && !history_only {
         // The copy is sequenced whatever becomes of the note about it, and has to be known here
@@ -857,6 +858,9 @@ pub(crate) fn apply_sequenced(
             crate::secret_consent::hold(ctx, message)?;
         }
         Payload::Control(ControlPayload::Domain { name, body: bytes }) => match name.as_str() {
+            crate::custody_evidence::CONTROL => {
+                crate::custody_evidence::received(ctx, record.space, bytes)?;
+            }
             crate::secret_audit::CONTROL => {
                 crate::secret_audit::receive(
                     ctx,

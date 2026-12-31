@@ -1206,6 +1206,17 @@ impl Custodian {
                         rtk_types::SecretKind::SigningKey
                     });
             }
+            // Checked here once and by nobody else: the caller's right, the stops, the approvals
+            // and the attempt's place in the journal (`evidence.rs`).
+            self.admit_caller(
+                &record,
+                crate::evidence::Needed::Use,
+                cell.principal,
+                &call.facts,
+                now,
+            )?;
+            let resumed = bound(request).is_some_and(|effect| txn.attempt(&effect.key).is_some());
+            let journaled = self.journaled(&record, call, cell.principal, resumed, now)?;
             let context = UseContext {
                 observed_capabilities: &observed_capabilities,
                 operation_effect,
@@ -1227,10 +1238,10 @@ impl Custodian {
                     }
                 },
                 decryption: prepared.decryption,
-                authority_allowed: call.facts.authority_allowed,
-                approvals_satisfied: call.facts.approvals_satisfied,
-                andon_clear: call.facts.andon_clear,
-                journal_acknowledged: matches!(request.effect, UseEffect::Journaled { .. }),
+                authority_allowed: true,
+                approvals_satisfied: true,
+                andon_clear: true,
+                journal_acknowledged: journaled,
                 revocation_as_of: call.facts.revocation_as_of,
                 grant: grant.as_ref(),
                 veiled_cell_available: veiled_available,

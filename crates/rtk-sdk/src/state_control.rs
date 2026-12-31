@@ -67,17 +67,7 @@ fn is_named(name: &str) -> bool {
 }
 /// Whether the control `name` may change what a member may do in the space or whom it may let in, and
 /// with it whether a commit counts.
-pub(crate) fn changes_authority(name: &str) -> bool {
-    [
-        crate::authority::CONTROL,
-        crate::governance::ROLE_CONTROL,
-        crate::governance::GRANT_CONTROL,
-        crate::governance::GRANT_REVOKE_CONTROL,
-        crate::space_management::CONTROL,
-        crate::permission::ENDED_CONTROL,
-    ]
-    .contains(&name)
-}
+pub(crate) use rtk_proto::custody::changes_authority;
 /// Whether `payload` may take something from somebody: a right, a permission, or work that was going
 /// on. The key that a member's grants are signed with, and a request to leave, count as that: whoever
 /// lacks the one takes a later stop for void, and whoever lacks the other the commit that follows it.

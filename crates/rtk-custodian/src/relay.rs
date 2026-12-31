@@ -127,6 +127,13 @@ impl Custodian {
         self.check_feed(record, self.now())?;
         // What the policy, and so every reader of the relay certificate, calls this custodian.
         let me = self.inner.keys.named_in(&record.bundle.policy);
+        self.admit_caller(
+            record,
+            crate::evidence::Needed::Share,
+            call.caller,
+            &call.facts,
+            self.now(),
+        )?;
         if record.revoked || record.envelope.is_none() {
             return Err(Error::denied("expired, revoked or burned handle"));
         }
@@ -192,9 +199,7 @@ impl Custodian {
                 },
                 role_membership_verified: call.role_membership_verified,
                 target: &call.request.to,
-                share_authorized: call.facts.authority_allowed
-                    && call.facts.approvals_satisfied
-                    && call.facts.andon_clear,
+                share_authorized: true,
                 consent: call.consent,
                 source_custodian: me,
                 source_slice,

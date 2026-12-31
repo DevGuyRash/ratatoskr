@@ -318,8 +318,9 @@ pub async fn answer_gate(custodian: &Custodian, call: GateCall) -> GateAnswer {
             handle,
             snapshot,
             admission,
+            openings,
         } => custodian
-            .apply_feed(handle, snapshot, admission)
+            .apply_feed(handle, snapshot, admission, openings)
             .await
             .unwrap_or_else(refused),
         GateCall::Redeliver { id, next, proof } => custodian

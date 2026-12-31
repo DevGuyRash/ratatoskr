@@ -160,13 +160,6 @@ impl Custodian {
                 "reveal confirmation binding",
             ));
         }
-        // The gate's facts as the endpoint found them: the right, approvals and andon.
-        if !call.facts.authority_allowed
-            || !call.facts.approvals_satisfied
-            || !call.facts.andon_clear
-        {
-            return Err(Error::new(Outcome::PolicyDenied, "reveal gate facts"));
-        }
         let held = self
             .read(|state, _| {
                 Ok(state
@@ -217,6 +210,13 @@ impl Custodian {
                     ));
                 }
                 self.check_feed(&record, self.now())?;
+                self.admit_caller(
+                    &record,
+                    crate::evidence::Needed::Use,
+                    call.recipient,
+                    &call.facts,
+                    now,
+                )?;
                 let signers = record.signers();
                 let (credential, root) =
                     record.credential(call.token.clone(), call.recipient, &call.facts.revoked)?;

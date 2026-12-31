@@ -261,6 +261,11 @@ pub(crate) mod implementation {
                 &self.key,
             )
             .map_err(domain)?;
+            let attempt = self
+                .endpoint
+                .attempt_proof(&passport.statement)
+                .await
+                .map_err(domain)?;
             let token = self.record.credential(
                 &self.policy_keys,
                 self.principal,
@@ -284,6 +289,7 @@ pub(crate) mod implementation {
                 // The content stays with the custodian's session, which adds it in custody.
                 content: None,
                 register: None,
+                attempt,
             })
         }
         /// The reservation a provider adapter's call is admitted under (§14.3), if it is one.

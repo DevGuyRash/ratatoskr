@@ -82,6 +82,7 @@ pub use designations::Designations;
 mod entropy;
 mod envelope;
 mod error;
+mod evidence;
 mod feed;
 mod grant;
 #[cfg(all(feature = "cell-hypervisor", target_os = "linux"))]

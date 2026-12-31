@@ -337,6 +337,10 @@ impl BoundUses {
             key.verifying_key().to_bytes(),
             now,
         )?;
+        let attempt = endpoint
+            .attempt_proof(&request)
+            .await
+            .map_err(crate::ops::domain)?;
         let call = rtk_sdk::secret_driver::bound::signed_call(
             &key,
             request,
@@ -346,6 +350,7 @@ impl BoundUses {
             record.grant(&clause.name).cloned(),
             token,
             content,
+            attempt,
         )
         .map_err(crate::ops::domain)?;
         Ok((call, record))

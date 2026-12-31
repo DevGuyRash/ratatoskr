@@ -13,7 +13,7 @@ use rtk_types::{
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub(crate) const CONTROL: &str = "rtk-sdk.space-policy";
+pub(crate) use rtk_proto::custody::POLICY_CONTROL as CONTROL;
 const PENDING: &str = "space-policy-pending";
 const THREAD_BURN: &str = "thread-default-burn";
 const THREAD_RETENTION: &str = "thread-retention-policy";
@@ -1016,6 +1016,7 @@ impl Endpoint {
                 policy.confidentiality = record.policy.policy.confidentiality;
                 policy.webhooks = record.policy.policy.webhooks_allowed;
                 let mut policy = crate::local_broker::project_rights(ctx, &record, &policy)?;
+                crate::custody_evidence::anchor(ctx, &record, &mut policy)?;
                 crate::join::apply_listing(ctx, &record, Some(&stored), &mut policy)?;
                 if snapshot.retention == Some(retention) && stored == policy {
                     ctx.tx.put(SETTLED, space.as_bytes(), &revision)?;

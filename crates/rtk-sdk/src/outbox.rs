@@ -1628,14 +1628,15 @@ fn pre_send(ctx: &mut Ctx<'_>, space: SpaceId, thread: ThreadId) -> Result<()> {
 
 /// Whether `payload` only stops content from leaving the space, or a secret from being used: the end of
 /// a bridge's attachment, an author's withdrawal of a consent, a creator's word on which of its
-/// secrets stand, a batch of carried ends, or a person's to their own devices on what they accept, which name no content. Nothing holds it up.
+/// secrets stand, a batch of carried ends, a person's to their own devices on what they accept, or the grants a custodian judges by, which name no content. Nothing holds it up.
 fn takes_back(ctx: &Ctx<'_>, entry: &OutboxEntry, payload: &Payload) -> Result<bool> {
     match payload {
         Payload::Control(rtk_proto::ControlPayload::Domain { name, .. })
             if name == crate::bridge_approval::DETACHED_CONTROL
                 || name == crate::secret_word::CONTROL
                 || name == crate::blocks::CONTROL
-                || name == crate::openings::CONTROL =>
+                || name == crate::openings::CONTROL
+                || name == crate::custody_evidence::CONTROL =>
         {
             Ok(true)
         }

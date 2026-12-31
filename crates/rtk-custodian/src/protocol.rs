@@ -426,6 +426,9 @@ pub struct UseCall {
     pub facts: GateFacts,
     /// The document a crypto adapter operation consumes (bound by `content_sha256`).
     pub content: Option<serde_bytes::ByteBuf>,
+    /// The journal's receipt for the attempt an E2 or E3 use names, with what opens it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<Box<rtk_proto::custody::AttemptProof>>,
     /// Always `None` for a use: a sequenced use's winner is the one this custodian proved by
     /// replaying the creating space itself (`ReplayReserve`); any supplied winner is refused.
     pub register: Option<Signed<RegisterWin>>,
@@ -700,6 +703,8 @@ pub enum GateCall {
         handle: SecretHandleId,
         #[serde(with = "serde_bytes")]
         snapshot: Vec<u8>,
+        /// What the page commits to and does not show. Without it no use is admitted.
+        openings: Option<Box<rtk_proto::custody::Openings>>,
     },
     RelayCopy {
         principal: PrincipalId,

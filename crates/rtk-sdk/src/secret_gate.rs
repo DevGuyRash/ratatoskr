@@ -470,6 +470,8 @@ pub(crate) async fn take_feeds(
 /// brokers' admission evidence for a foreign space.
 pub struct CustodianPage {
     pub snapshot: Vec<u8>,
+    /// What the page commits to and does not show (§7.11 step 3).
+    pub openings: Option<Box<rtk_proto::custody::Openings>>,
     pub admission: Option<Box<rtk_proto::Signed<rtk_proto::admission::AdmissionReceipt>>>,
 }
 
@@ -523,6 +525,13 @@ impl crate::BrokerClient {
         &self,
         query: rtk_proto::endpoint_feeds::FeedQuery,
     ) -> Result<CustodianPage> {
+        // Where this device publishes the space's policy, its grants are signed before they are
+        // asked for. Without them the custodian refuses, which is the answer to a failure here.
+        if let [space] = query.spaces.as_slice()
+            && let Err(error) = self.endpoint.align_broker_rights(self, *space).await
+        {
+            tracing::debug!(target: "rtk_sdk", outcome = %rtk_types::HasOutcome::outcome(&error), "grants not published anew");
+        }
         let (space, at, frame) = self
             .endpoint
             .run(move |ctx| {
@@ -566,16 +575,19 @@ impl crate::BrokerClient {
                 error
             }
         })?;
-        self.endpoint
+        let snapshot = reply.body.clone();
+        let openings = self
+            .endpoint
             .run(move |ctx| {
                 if route(ctx, space)? != at || !feed_spaces(ctx, at.as_ref())?.contains(&space) {
                     return Err(Outcome::NotAdmitted.into());
                 }
-                Ok(())
+                crate::custody_evidence::openings(ctx, space, &snapshot)
             })
             .await?;
         Ok(CustodianPage {
             snapshot: reply.body,
+            openings,
             admission,
         })
     }

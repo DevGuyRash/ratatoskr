@@ -232,9 +232,7 @@ pub(crate) fn anticipate(policy: &mut SpacePolicy, name: &str, bytes: &[u8]) -> 
     Ok(())
 }
 
-pub(crate) const ROLE_CONTROL: &str = "rtk-sdk.role/3";
-pub(crate) const GRANT_CONTROL: &str = "rtk-sdk.grant/2";
-pub(crate) const GRANT_REVOKE_CONTROL: &str = "rtk-sdk.grant-revoke";
+pub(crate) use rtk_proto::custody::{GRANT_CONTROL, GRANT_REVOKE_CONTROL, ROLE_CONTROL};
 const ROLE_AUDIT: &str = "role-edit-audit";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

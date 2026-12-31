@@ -68,6 +68,7 @@ pub fn signed_call(
     grant: Option<GrantFacts>,
     token: Vec<u8>,
     content: Option<Vec<u8>>,
+    attempt: Option<Box<rtk_proto::custody::AttemptProof>>,
 ) -> Result<UseCall> {
     let passport = Signed::sign(request, key).map_err(domain)?;
     Ok(UseCall {
@@ -86,6 +87,7 @@ pub fn signed_call(
         },
         content: content.map(Into::into),
         register: None,
+        attempt,
     })
 }
 
@@ -391,7 +393,5 @@ pub async fn record_denial(
     let [entry] = entries.as_slice() else {
         return Err(Outcome::Malformed.into());
     };
-    super::queue_ledger(endpoint, space, entry)
-        .await
-        .map(drop)
+    super::queue_ledger(endpoint, space, entry).await.map(drop)
 }
