@@ -33,6 +33,8 @@ confidence-threshold = 0.9
 # HPKE provider crates (§22.6 predicted "may be MPL-2.0"); Ratatoskr does not modify them,
 # and every artifact carries their license and source location (decision B1).
 exceptions = [
+    # §22.1 MIT without the attribution condition, via jsonschema in the SDK.
+    { allow = ["MIT-0"], crate = "borrow-or-share@0.2.4" },
     # Unmodified SDK dependencies, with notices and source locations (§22.1).
     { allow = ["MPL-2.0"], crate = "as_variant@1.3.0" },
     { allow = ["MPL-2.0"], crate = "eyeball@0.8.8" },
