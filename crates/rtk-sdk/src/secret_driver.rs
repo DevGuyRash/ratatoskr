@@ -418,6 +418,33 @@ where
     Err(Outcome::PolicyInputStale.into())
 }
 
+/// Show the custodian the votes that moved `space` to another server, if any did. Whether the
+/// failed page or delivery is worth another try.
+pub async fn follow_space(
+    sdk: &crate::Endpoint,
+    gate: &impl Gate,
+    space: rtk_types::SpaceId,
+) -> Result<bool> {
+    use rtk_custodian::protocol::{GateAnswer, GateCall};
+    let moves = sdk.moved_from_home(space).await?;
+    if moves.is_empty() {
+        return Ok(false);
+    }
+    match gate.ask(GateCall::Follow { space, moves }).await? {
+        GateAnswer::Done => Ok(true),
+        GateAnswer::Refused(outcome) => Err(outcome.into()),
+        _ => Err(Outcome::Malformed.into()),
+    }
+}
+
+/// Whether a page was refused as a custodian refuses one of a server it does not know.
+pub fn may_have_moved(error: &crate::SdkError) -> bool {
+    matches!(
+        rtk_types::HasOutcome::outcome(error),
+        Outcome::PolicyInputStale | Outcome::SignatureInvalid | Outcome::NotAdmitted
+    )
+}
+
 /// Recovery and the original caller race safely on the same outbox binding.
 pub async fn queue_copy(
     sdk: &crate::Endpoint,

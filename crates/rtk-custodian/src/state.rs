@@ -43,6 +43,9 @@ pub(crate) struct Meta {
     pub log_head: Option<(u64, [u8; 32])>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub partner_heads: PartnerHeads,
+    /// The spaces that left this organization's server for a successor.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub followed: crate::follow::Spaces,
 }
 impl<'de> Deserialize<'de> for Meta {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -60,6 +63,8 @@ impl<'de> Deserialize<'de> for Meta {
             #[serde(default)]
             partner_heads: compat::Newer<PartnerHeads>,
             #[serde(default)]
+            followed: compat::Newer<crate::follow::Spaces>,
+            #[serde(default)]
             log_head: compat::Newer<Option<(u64, [u8; 32])>>,
         }
         let fields: Fields = compat::fields(deserializer)?;
@@ -71,6 +76,7 @@ impl<'de> Deserialize<'de> for Meta {
             ledger_seq: fields.ledger_seq,
             log_head: fields.log_head.0,
             partner_heads: fields.partner_heads.0,
+            followed: fields.followed.0,
         })
     }
 }
@@ -648,6 +654,7 @@ impl State {
                 ledger_seq: 0,
                 log_head: None,
                 partner_heads: Default::default(),
+                followed: Default::default(),
                 certifier: None,
             },
             registry: LineageRegistry::default(),

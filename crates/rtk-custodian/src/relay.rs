@@ -301,7 +301,8 @@ impl Custodian {
                 return Err(Error::denied("expired, revoked or burned handle"));
             }
             let me = self.inner.keys.named_in(policy);
-            if record.advance_register(me, own, terminal, items)? {
+            let former = self.followed(&record.space).map_or(vec![], |at| at.former);
+            if record.advance_register(me, own, &former, terminal, items)? {
                 txn.put_handle(handle, record.clone());
             }
             Ok(crate::usepath::reserve_progress(&record, &child))

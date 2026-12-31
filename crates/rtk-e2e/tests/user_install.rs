@@ -164,8 +164,7 @@ echo done > finished
     eventually("the daemon answers", || {
         (rtk(home, None, &["daemon", "status"])["status"] == "completed").then_some(())
     });
-    // `rtk --agent bob up` acted for the agent from a shell, before any daemon watched. From now on
-    // the operator uses their own name.
+    // From here on the operator uses their own name.
     let held = eventually("SC-2", || {
         let classes = classes();
         (classes["custodian"] == "SC-2").then_some(classes)

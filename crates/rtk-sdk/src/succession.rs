@@ -36,6 +36,9 @@ pub(crate) struct Move {
     pub previous: VerifyingKey,
     pub successor: VerifyingKey,
     pub installed: Signed<Installed>,
+    /// What a custodian accepts the move by, where this device had it from the former server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proof: Option<(crate::custody_evidence::ServerPage, Vec<SuccessionVote>)>,
 }
 
 pub(crate) fn moves(tx: &Tx<'_>, space: SpaceId) -> Result<Vec<Move>> {
@@ -420,6 +423,24 @@ impl Endpoint {
         .await
     }
 
+    /// Every move of `space` away from the organization's own server, for a custodian that pins that
+    /// one. It ends before a move that this device holds no page of the former server for.
+    pub async fn moved_from_home(
+        &self,
+        space: SpaceId,
+    ) -> Result<Vec<rtk_custodian::follow::Moved>> {
+        self.run(move |ctx| {
+            Ok(moves(ctx.tx, space)?
+                .into_iter()
+                .map_while(|step| {
+                    let (page, votes) = step.proof?;
+                    Some(page.shown(step.successor, votes))
+                })
+                .collect())
+        })
+        .await
+    }
+
     /// An approved vote alone does not move traffic.
     pub async fn has_successor(&self, space: SpaceId) -> Result<bool> {
         self.run(move |ctx| Ok(!moves(ctx.tx, space)?.is_empty()))
@@ -604,6 +625,8 @@ impl Endpoint {
                 previous,
                 successor: proposal.successor,
                 installed,
+                proof: crate::custody_evidence::take_page(ctx, space)?
+                    .map(|page| (page, decision.votes)),
             });
             crate::evidence::install_appointment(
                 ctx.tx,

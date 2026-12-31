@@ -275,10 +275,19 @@ impl<G: Gate + Send> Use<'_, G> {
     async fn perform(&self, effect: UseEffect) -> Result<UseAnswer> {
         let gift = self.delivery.gift;
         super::carry_standing(self.endpoint, self.gate, gift).await?;
-        super::carry_feed(self.gate, gift.handle, |query| {
-            self.broker.custodian_feed(query)
-        })
-        .await?;
+        let carry = || {
+            super::carry_feed(self.gate, gift.handle, |query| {
+                self.broker.custodian_feed(query)
+            })
+        };
+        if let Err(error) = carry().await {
+            if !super::may_have_moved(&error)
+                || !super::follow_space(self.endpoint, self.gate, gift.space).await?
+            {
+                return Err(error);
+            }
+            carry().await?;
+        }
         let now = self.endpoint.now();
         if self.deadline <= now {
             return Err(Outcome::TimedOut.into());

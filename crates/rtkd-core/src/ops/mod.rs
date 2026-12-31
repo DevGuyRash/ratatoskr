@@ -560,11 +560,14 @@ async fn dispatch_scoped(
             scoped.classes.enforcement = run.class.enforcement;
             scoped.classes.custodian = run.class.custodian;
         } else if let Some((endpoint, state_dir)) = context.agents.endpoint(caller.token).await {
-            // An agent that the launcher confines has a credential of its run, never this one.
-            context.unconfined_agent(
-                &crate::api::agent_name(&state_dir)
-                    .unwrap_or_else(|| endpoint.principal().to_string()),
-            );
+            // An agent that the launcher confines has a credential of its run, never this one. With
+            // `up` the operator makes the agent.
+            if operation != OperationId::Up {
+                context.unconfined_agent(
+                    &crate::api::agent_name(&state_dir)
+                        .unwrap_or_else(|| endpoint.principal().to_string()),
+                );
+            }
             scoped.endpoint = Some(endpoint);
             scoped.state_dir = state_dir;
         } else if context.agents.is_managed().await && !context.agents.is_owner(caller.token).await

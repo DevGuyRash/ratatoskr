@@ -313,6 +313,7 @@ impl BoundUses {
         let carried = crate::secret_reception::carry_feed(
             &runtime,
             gate,
+            record.space,
             handle,
             record.policy.carry_key.as_ref().map(|_| record.gift),
         )

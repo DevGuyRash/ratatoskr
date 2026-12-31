@@ -26,6 +26,8 @@ const GRANTS: &str = "custody-grants";
 /// The spaces in which a member was given a secret. Only those need grants for a custodian, and
 /// each publication raises the policy's generation for everybody.
 const WANTED: &str = "custody-grants-wanted";
+/// The last [`ServerPage`] of a space that may move, by space.
+const PAGE: &str = "custody-server-page";
 /// The controls the sequencer lists beside the latest anchor, by space.
 const LISTED: &str = "custody-listed-controls";
 /// The sequencer lists a bounded number of them. New grants well before that keep the list short.
@@ -78,6 +80,7 @@ pub(crate) fn listed(ctx: &Ctx<'_>, space: SpaceId, seq: Seq, payload: &Payload)
 /// Keep what a publisher says its anchor stands for. The custodian compares it with the digest.
 pub(crate) fn received(ctx: &Ctx<'_>, space: SpaceId, body: &[u8]) -> Result<()> {
     let grants: UseGrants = rtk_codec::from_slice(body)?;
+    wanted(ctx, space)?;
     ctx.tx
         .put(GRANTS, &grants_key(space, &grants.digest()?), &grants)
 }
@@ -142,7 +145,28 @@ fn grants(ctx: &mut Ctx<'_>, record: &SpaceRecord) -> Result<UseGrants> {
         rests_on,
         changed,
         policy_signature: record.policy_statement.signature,
+        succession: successors(record)?,
     })
+}
+
+/// Who may appoint the successor of the space's server, by the space's own policy (§18.4).
+fn successors(record: &SpaceRecord) -> Result<Option<rtk_proto::custody::Successors>> {
+    let Some(plan) = &record.policy.succession else {
+        return Ok(None);
+    };
+    let quorum = plan
+        .quorum(&crate::space::admission_lock(&record.group))
+        .and_then(|quorum| Ok(quorum.required()?));
+    let Ok((voters, needed)) = quorum else {
+        // A rule that names no quorum lets nobody appoint anyone.
+        return Ok(None);
+    };
+    Ok(Some(rtk_proto::custody::Successors {
+        brokers: plan.brokers.clone(),
+        voters,
+        needed,
+        represented: plan.pair.as_ref().and_then(|pair| pair.represented),
+    }))
 }
 
 /// The last control that changes who may do what which this device knows of in `space`: one it read, or
@@ -451,7 +475,10 @@ fn due(
     use rtk_broker::policy::{holds, rights};
     let mine = policy.rights_at(ctx.principal()?, ctx.now);
     if !record.is_operational()
-        || policy.custody.is_none() && !ctx.tx.exists(WANTED, record.space.as_bytes())?
+        // A space that may move signs them while its server can still say that they are its own.
+        || policy.custody.is_none()
+            && policy.succession.is_none()
+            && !ctx.tx.exists(WANTED, record.space.as_bytes())?
         || !(holds(&mine, rights::ADMIN) || holds(&mine, rights::ROLE_EDIT))
     {
         return Ok(None);
@@ -483,6 +510,7 @@ pub(crate) fn anchor(
     let Some((grants, digest)) = due(ctx, record, policy)? else {
         return Ok(());
     };
+    wanted(ctx, record.space)?;
     policy.custody = Some(Signed::sign(
         GrantAnchor {
             space: record.space,
@@ -544,8 +572,71 @@ pub(crate) fn openings(
         }
         // An older one may be from before this device came in, or deleted. The custodian judges that.
     }
+    if grants.succession.is_some() {
+        let page = ServerPage {
+            page: snapshot.to_vec(),
+            grants: grants.clone(),
+        };
+        ctx.tx.put(PAGE, space.as_bytes(), &page)?;
+    }
     Ok(Ok(Some(Box::new(Openings { grants, controls }))))
 }
+/// What the space's server last signed of who is in it, with the grants named there. A custodian
+/// that is told of a successor later reads from it who could appoint one ([`moves`]).
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ServerPage {
+    #[serde(with = "serde_bytes")]
+    page: Vec<u8>,
+    grants: UseGrants,
+}
+
+impl ServerPage {
+    pub(crate) fn shown(
+        self,
+        successor: rtk_crypto::VerifyingKey,
+        votes: Vec<rtk_delivery::SuccessionVote>,
+    ) -> rtk_custodian::follow::Moved {
+        rtk_custodian::follow::Moved {
+            page: self.page,
+            grants: self.grants,
+            successor,
+            votes,
+        }
+    }
+}
+
+/// The page that proves a move away from `space`'s present server, which stands from then on.
+pub(crate) fn take_page(ctx: &Ctx<'_>, space: SpaceId) -> Result<Option<ServerPage>> {
+    let page = ctx.tx.get(PAGE, space.as_bytes())?;
+    ctx.tx.delete(PAGE, space.as_bytes())?;
+    Ok(page)
+}
+
+/// Whether the page kept for a move of `space` is from before its present grants or members.
+fn page_due(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<bool> {
+    let Some(record) = crate::space::find(ctx.tx, space)? else {
+        return Ok(false);
+    };
+    let policy: Option<BrokerPolicy> = ctx.tx.get(crate::join::BROKER_POLICY, space.as_bytes())?;
+    let Some(policy) = policy.filter(|policy| policy.succession.is_some()) else {
+        return Ok(false);
+    };
+    let Some(signed) = policy.custody.filter(|_| record.is_operational()) else {
+        return Ok(false);
+    };
+    let Some(held) = ctx.tx.get::<ServerPage>(PAGE, space.as_bytes())? else {
+        return Ok(true);
+    };
+    let page: Signed<rtk_proto::endpoint_feeds::FeedSnapshot> = rtk_codec::from_slice(&held.page)?;
+    let members: BTreeSet<_> = crate::space::roster(ctx, space)?
+        .into_iter()
+        .map(|member| member.device)
+        .collect();
+    Ok(page.statement.custody.is_none_or(|head| {
+        head.anchor != signed || !head.members.keys().eq(members.iter())
+    }))
+}
+
 /// A page names grants or a control that this device cannot show.
 pub(crate) struct Unknown;
 
@@ -569,6 +660,11 @@ impl crate::BrokerClient {
                     tracing::debug!(target: "rtk_sdk", outcome = %rtk_types::HasOutcome::outcome(&error), "grants not published yet");
                 }
             }
+            for space in self.pages_due().await.unwrap_or_default() {
+                if let Err(error) = self.keep_page(space).await {
+                    tracing::debug!(target: "rtk_sdk", outcome = %rtk_types::HasOutcome::outcome(&error), "no page kept for a move of the space");
+                }
+            }
             // A right can also run out by itself.
             tokio::select! {
                 result = changes.changed() => if result.is_err() { return; },
@@ -576,6 +672,47 @@ impl crate::BrokerClient {
             }
             tokio::time::sleep(SETTLE).await;
         }
+    }
+
+    /// The spaces of this session whose server may be replaced, without a page that says by whom.
+    async fn pages_due(&self) -> Result<Vec<SpaceId>> {
+        let only = self.successor_space;
+        self.endpoint
+            .run(move |ctx| {
+                let mut spaces = Vec::new();
+                for (_, space) in ctx.tx.scan::<SpaceId>(WANTED, &[])? {
+                    let served = match only {
+                        Some(own) => own == space,
+                        None => {
+                            crate::succession::current(ctx.tx, space)?.is_none()
+                                && crate::sequencer::partner(ctx.tx, space)?.is_none()
+                        }
+                    };
+                    if served && ctx.inner.read_to_end.contains(&space, None) && page_due(ctx, space)? {
+                        spaces.push(space);
+                    }
+                }
+                Ok(spaces)
+            })
+            .await
+    }
+
+    async fn keep_page(&self, space: SpaceId) -> Result<()> {
+        let query = self
+            .endpoint
+            .run(move |ctx| {
+                let mut nonce = [0; 32];
+                ctx.rng.fill_bytes(&mut nonce);
+                Ok(rtk_proto::endpoint_feeds::FeedQuery {
+                    control_after: Some(Seq(u64::MAX)),
+                    nonce,
+                    device: ctx.inner.device,
+                    spaces: vec![space],
+                    cursors: Vec::new(),
+                })
+            })
+            .await?;
+        self.custodian_page(query).await.map(drop)
     }
 
     async fn grants_due(&self) -> Result<Vec<SpaceId>> {

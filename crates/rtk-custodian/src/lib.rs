@@ -84,6 +84,7 @@ mod envelope;
 mod error;
 mod evidence;
 mod feed;
+pub mod follow;
 mod grant;
 #[cfg(all(feature = "cell-hypervisor", target_os = "linux"))]
 mod hypervisor;

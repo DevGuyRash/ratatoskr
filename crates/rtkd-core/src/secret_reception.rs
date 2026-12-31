@@ -691,6 +691,14 @@ pub(crate) async fn take_in(
     payload: rtk_proto::SecretPayload,
     facts: rtk_custodian::protocol::AcceptFacts,
 ) -> Result<GateAnswer> {
+    // A rotated generation names the server that the space has now.
+    rtk_sdk::secret_driver::follow_space(
+        endpoint.endpoint(),
+        &crate::secret_register::Transport(custodian),
+        facts.space,
+    )
+    .await
+    .map_err(feed_error)?;
     let Some(confined) = context.confined().await else {
         return custodian.gate(GateCall::Accept { payload, facts }).await;
     };
@@ -766,8 +774,11 @@ async fn refresh_held(context: &DispatchContext, endpoint: &EndpointRuntime, pee
     }
     held.sort_unstable_by_key(|(space, (handle, _))| (*space, *handle));
     held.dedup();
-    by_space(held, |(handle, gift)| async move {
-        if let Err(error) = carry_feed(endpoint, &Scheduled(peer), handle, gift).await
+    let held = held
+        .into_iter()
+        .map(|(space, (handle, gift))| (space, (space, handle, gift)));
+    by_space(held, |(space, handle, gift)| async move {
+        if let Err(error) = carry_feed(endpoint, &Scheduled(peer), space, handle, gift).await
             && error.outcome() != Outcome::NotFound
         {
             tracing::info!(target:"rtk_service",outcome=%error.outcome(),"a custodian journal page waits");
@@ -782,6 +793,7 @@ async fn refresh_held(context: &DispatchContext, endpoint: &EndpointRuntime, pee
 pub(crate) async fn carry_feed(
     endpoint: &EndpointRuntime,
     peer: &impl crate::bound_use::UseGate,
+    space: rtk_types::SpaceId,
     handle: SecretHandleId,
     gift: Option<SecretGift>,
 ) -> Result<()> {
@@ -799,19 +811,27 @@ pub(crate) async fn carry_feed(
             _ => return Err(Error::malformed("gift standing reply")),
         }
     }
-    rtk_sdk::secret_driver::carry_feed(
-        &crate::secret_register::Transport(peer),
-        handle,
-        |query| async move {
+    let gate = crate::secret_register::Transport(peer);
+    let carry = || {
+        rtk_sdk::secret_driver::carry_feed(&gate, handle, |query| async move {
             let broker = endpoint
-                .sequencer()
+                .sequencer_for(space)
                 .await
                 .map_err(|e| rtk_sdk::SdkError::from(e.outcome()))?;
             broker.custodian_feed(query).await
-        },
-    )
-    .await
-    .map_err(feed_error)
+        })
+    };
+    let Err(error) = carry().await else {
+        return Ok(());
+    };
+    if !rtk_sdk::secret_driver::may_have_moved(&error)
+        || !rtk_sdk::secret_driver::follow_space(endpoint.endpoint(), &gate, space)
+            .await
+            .map_err(feed_error)?
+    {
+        return Err(feed_error(error));
+    }
+    carry().await.map_err(feed_error)
 }
 
 pub(crate) fn feed_error(error: rtk_sdk::SdkError) -> Error {

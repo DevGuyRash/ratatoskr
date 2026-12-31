@@ -92,6 +92,8 @@ pub(crate) struct Inner {
     pub remote_backup: std::sync::OnceLock<rtk_crypto::X25519Public>,
     /// What root pinned to check named keys with ([`Custodian::pin_keys`]).
     pub pins: std::sync::RwLock<Option<crate::KeyPins>>,
+    /// The spaces followed to another server, as the committed state has them.
+    pub followed: std::sync::RwLock<crate::follow::Spaces>,
     #[cfg(feature = "test-support")]
     recipients_vouched: std::sync::atomic::AtomicBool,
     pub cells: CellBackend,
@@ -243,6 +245,7 @@ impl Custodian {
                     #[cfg(feature = "remote-custodian")]
                     remote_backup: Default::default(),
                     pins: Default::default(),
+                    followed: Default::default(),
                     feed_key: Default::default(),
                     partners: Default::default(),
                     #[cfg(feature = "test-support")]
@@ -314,6 +317,7 @@ impl Custodian {
             #[cfg(feature = "remote-custodian")]
             remote_backup: Default::default(),
             pins: Default::default(),
+            followed: std::sync::RwLock::new(durable.state.meta.followed.clone()),
             feed_key: Default::default(),
             partners: Default::default(),
             #[cfg(feature = "test-support")]
