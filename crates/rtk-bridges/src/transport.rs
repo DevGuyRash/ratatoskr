@@ -225,6 +225,14 @@ impl<A: BoundUseAuthorizer, G: Gate> PlatformTransport for CustodianPlatform<A, 
         }
         delivery.bound_request(registration, &self.profile.account)
     }
+    fn uses(&self, handle: SecretHandleId, request: &PlatformRequest) -> Option<[u8; 32]> {
+        let request = Request::decode(&request.body).ok()?;
+        rtk_sdk::secret_driver::bound::uses(
+            handle,
+            &format!("bound:bridge-platform:{}", request.operation()),
+            &self.profile.parameters(&request).ok()?,
+        )
+    }
     async fn send(
         &self,
         handle: SecretHandleId,

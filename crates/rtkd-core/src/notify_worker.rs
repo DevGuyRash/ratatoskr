@@ -670,6 +670,10 @@ impl BoundUse {
     pub(crate) fn content_digest(&self) -> Option<[u8; 32]> {
         self.content.as_deref().map(rtk_crypto::sha256)
     }
+    /// What an attempt that makes this use of `handle` commits to (§7.11 step 4).
+    pub(crate) fn digest(&self, handle: SecretHandleId) -> Option<[u8; 32]> {
+        rtk_sdk::secret_driver::bound::uses(handle, &self.name, &self.parameters)
+    }
     /// What the use signs: its parameters, a document by its digest.
     pub(crate) fn parameters(&self) -> &rtk_custodian::adapter::ParamMap {
         &self.parameters

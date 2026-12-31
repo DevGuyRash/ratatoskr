@@ -417,6 +417,10 @@ impl<G: Gate + Send> ExternalSystem for Use<'_, G> {
     fn private(&self) -> bool {
         true
     }
+    async fn uses(&self, _: Option<LedgerId>, _: &str, _: &[u8]) -> Option<[u8; 32]> {
+        let parameters = rtk_codec::from_slice(&self.parameters).ok()?;
+        bound::uses(self.delivery.gift.handle, &self.name, &parameters)
+    }
     async fn call(&self, permit: &EffectPermit, op: &str, args: &[u8]) -> CallResult {
         if op != "secret.use" || args != self.arguments || permit.request != self.request {
             return CallResult::NotSent;

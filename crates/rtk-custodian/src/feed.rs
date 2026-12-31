@@ -27,6 +27,9 @@ pub(crate) struct Progress {
     /// Who may do what in the space, and what is stopped, on that page (§7.11 step 3).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     authority: Option<crate::evidence::Authority>,
+    /// The stops this custodian saw in the space, across all grants.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    watch: Option<crate::evidence::Watch>,
 }
 impl Progress {
     pub(crate) fn authority(&self) -> Option<&crate::evidence::Authority> {
@@ -197,7 +200,7 @@ impl Custodian {
         let Some(key) = self.feed_key()? else {
             return Ok(GateAnswer::Done);
         };
-        self.transact(|txn, _| {
+        self.transact(|txn, durable| {
             let record = txn.handle(&handle).ok_or(Outcome::NotFound)?;
             if record
                 .bundle
@@ -229,8 +232,20 @@ impl Custodian {
                 }
                 return Ok(GateAnswer::Feed(progress.next.clone()));
             }
+            // What was seen of the space for another of its secrets holds for this one.
+            let watch = durable
+                .state
+                .handles
+                .values()
+                .filter(|other| other.space == record.space)
+                .filter_map(|other| other.feed.as_ref())
+                .filter(|progress| progress.key == key)
+                .filter_map(|progress| progress.watch.as_ref())
+                .max_by_key(|watch| watch.through)
+                .cloned();
             let next = FeedQuery {
-                control_after: Some(Seq(0)),
+                // Without anything seen, from the grants on.
+                control_after: Some(watch.as_ref().map_or(Seq(u64::MAX), |watch| watch.through)),
                 device: envelope.device,
                 spaces: vec![record.space],
                 nonce: self.random(),
@@ -248,6 +263,7 @@ impl Custodian {
                 read: None,
                 complete: false,
                 authority: None,
+                watch,
             });
             Ok(GateAnswer::Feed(next))
         })
@@ -262,7 +278,7 @@ impl Custodian {
         openings: Option<Box<rtk_proto::custody::Openings>>,
     ) -> Result<GateAnswer> {
         let home = self.feed_key()?.ok_or(Outcome::PolicyInputStale)?;
-        let (key, query, recipient) = self
+        let (key, query, recipient, watch) = self
             .read(|state, _| {
                 let record = state.handles.get(&handle).ok_or(Outcome::NotFound)?;
                 let key = self.reader_key(record, home)?;
@@ -276,11 +292,17 @@ impl Custodian {
                     .keys
                     .local_recipient(&record.bundle.policy)?
                     .principal;
-                Ok((key, progress.next.clone(), recipient))
+                Ok((
+                    key,
+                    progress.next.clone(),
+                    recipient,
+                    progress.watch.clone(),
+                ))
             })
             .await?;
         let org = self.inner.partners.get().map(|p| p.home);
-        let (page, authority) = self
+        let at = self.now();
+        let (page, authority, watch) = self
             .compute(move || -> Result<_> {
                 if key != home {
                     let receipt = admission.as_ref().ok_or(Outcome::NotAdmitted)?;
@@ -328,10 +350,17 @@ impl Custodian {
                 }
                 let page = signed.statement;
                 // Without it no use is admitted. Revocations on the same page count all the same.
-                let authority = match (&page.custody, openings, page.spaces.first()) {
+                let (authority, watch) = match (&page.custody, openings, page.spaces.first()) {
                     (Some(head), Some(shown), Some(space)) if page.feeds.is_some() => {
-                        match crate::evidence::Authority::read(*space, head, *shown) {
-                            Ok(authority) => Some(authority),
+                        match crate::evidence::Authority::read(
+                            *space,
+                            query.device,
+                            head,
+                            *shown,
+                            watch.clone(),
+                            at,
+                        ) {
+                            Ok((authority, watch)) => (authority, Some(watch)),
                             Err(error) => {
                                 rtk_env::log::note!(
                                     Refused,
@@ -339,15 +368,20 @@ impl Custodian {
                                     "the space's signed grants and stops do not hold; its secrets wait",
                                     outcome = error.outcome
                                 );
-                                None
+                                (None, watch)
                             }
                         }
                     }
-                    _ => None,
+                    _ => (None, watch),
                 };
-                Ok((page, authority))
+                Ok((page, authority, watch))
             })
             .await??;
+        // The rest of a long chain of controls follows before anything is admitted.
+        let more = authority.is_none()
+            && page.custody.as_ref().is_some_and(|head| {
+                head.more && watch.as_ref().is_some_and(|w| w.through == head.through)
+            });
         let read = page
             .feeds
             .as_ref()
@@ -374,7 +408,11 @@ impl Custodian {
                     progress.read = Some(at.min(now));
                     progress.log = log;
                 }
-                progress.complete = read.is_some();
+                progress.complete = read.is_some() && !more;
+                if let Some(watch) = &watch {
+                    progress.next.control_after = Some(watch.through);
+                }
+                progress.watch.clone_from(&watch);
                 if progress.complete {
                     progress.authority.clone_from(&authority);
                 }

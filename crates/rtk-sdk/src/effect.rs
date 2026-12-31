@@ -220,6 +220,18 @@ pub trait ExternalSystem: Send + Sync {
     ) -> Result<Option<rtk_proto::WebhookEvidence>> {
         Ok(None)
     }
+    /// The exact use of a secret the call will make, by the digest its custodian computes
+    /// ([`crate::secret_driver::bound::uses`]). The attempt commits to it before the call, and the
+    /// custodian admits no other use under that attempt (§7.11 step 4). `ledger` is the disclosure
+    /// this attempt is to make.
+    fn uses(
+        &self,
+        _ledger: Option<LedgerId>,
+        _op: &str,
+        _args: &[u8],
+    ) -> impl Future<Output = Option<[u8; 32]>> + Send {
+        async { None }
+    }
     /// Signed lookup prefix for a public extension result that the daemon must finish
     /// even after the invocation ends (§16.4). Other adapters own their own completion.
     fn extension_lookup(&self) -> Option<&str> {
@@ -453,6 +465,9 @@ struct AttemptLog {
     /// The target the attempt's commitment names: the custodian opens it (§7.11).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     target: Option<String>,
+    /// The exact use of a secret the current attempt committed to with that target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    uses: Option<[u8; 32]>,
     /// Every attempt ID used, in order.
     attempts: Vec<AttemptId>,
     /// The attempt whose one external call was started (the permit is taken once).
@@ -686,8 +701,13 @@ pub(crate) fn verify_local_permit(
     let mut machine = EffectMachine::new(permit.effect, permit.request, classify_operation(None)?)?;
     attempt_round(ctx, permit.space, permit.request, &mut machine, None)?;
     if machine.external_key(&secret) != permit.ext_key
-        || rtk_crypto::args_commitment(&secret, op, args, target, &permit.effect)?
-            != record.statement.args_commitment.0
+        || rtk_crypto::args_commitment(
+            &secret,
+            op,
+            args,
+            &bound_target(target, log.uses.as_ref()),
+            &permit.effect,
+        )? != record.statement.args_commitment.0
     {
         return Err(Outcome::PolicyDenied.into());
     }
@@ -765,6 +785,7 @@ pub(crate) struct JournaledAttempt {
     pub commit: rtk_crypto::Signature,
     pub epoch: u64,
     pub target: String,
+    pub uses: Option<[u8; 32]>,
 }
 pub(crate) fn receipt_of(
     ctx: &Ctx<'_>,
@@ -791,6 +812,7 @@ pub(crate) fn receipt_of(
         commit,
         epoch,
         target,
+        uses: log.uses,
     }))
 }
 
@@ -3601,11 +3623,20 @@ impl<S: ExternalSystem> Run<'_, S> {
                 .system
                 .webhook_evidence(intent.ledger_id, args.as_slice())?;
         }
+        let uses = self
+            .system
+            .uses(
+                disclosure.as_ref().map(|d| d.ledger_id),
+                &self.held.op,
+                args.as_slice(),
+            )
+            .await;
+        let target = bound_target(self.target, uses.as_ref());
         let args_commitment = rtk_proto::ArgsCommitment(rtk_crypto::args_commitment(
             &self.effect_key,
             &self.held.op,
             args.as_slice(),
-            self.target,
+            &target,
             &log.effect,
         )?);
         let record = AttemptRecord {
@@ -3631,7 +3662,7 @@ impl<S: ExternalSystem> Run<'_, S> {
             &self.effect_key,
             &self.held.op,
             args.as_slice(),
-            self.target,
+            &*target,
             &checks,
             now,
         )?;
@@ -3667,6 +3698,8 @@ impl<S: ExternalSystem> Run<'_, S> {
         log.disclosure = disclosure;
         log.approvals = approvals;
         log.commit = None;
+        log.target = Some(self.target.to_owned());
+        log.uses = uses;
         log.record_acked = false;
         log.call_started = None;
         log.goes_on();
@@ -3701,7 +3734,7 @@ impl<S: ExternalSystem> Run<'_, S> {
             &self.effect_key,
             &self.held.op,
             args.as_slice(),
-            self.target,
+            &*bound_target(self.target, log.uses.as_ref()),
             &checks,
             self.endpoint().now(),
         )?;
@@ -3718,7 +3751,6 @@ impl<S: ExternalSystem> Run<'_, S> {
         event: EvidenceEvent,
     ) -> Result<RunStep> {
         self.recheck_approvals(&log).await?;
-        log.target = Some(self.target.to_owned());
         if let Some(disclosure) = self.system.disclosure().filter(|d| d.host_operated) {
             let space = disclosed_space(Some(&disclosure.object), log.space);
             self.endpoint()
@@ -4078,7 +4110,7 @@ impl<S: ExternalSystem> Run<'_, S> {
             &signer,
             &self.held.op,
             args.as_slice(),
-            self.target,
+            &*bound_target(self.target, log.uses.as_ref()),
             evidence_complete,
             &self.effect_key,
         )?;

@@ -1943,6 +1943,26 @@ impl Sink<'_> {
         store(state, &hook)?;
         Ok(event)
     }
+    /// The use of the shared secret that delivers `event`.
+    fn wanted(&self, event: &FrozenEvent) -> Option<BoundUse> {
+        let config = self.hook.registration.config();
+        let sink = rtk_net::Destination::parse(&config.sink_url).ok()?;
+        let mut parameters = vec![
+            ("path", Parameter::Text(path(&sink).to_owned())),
+            ("msg_id", Parameter::Text(event.id().as_str().to_owned())),
+        ];
+        let operation = delivery_use(&config.stance);
+        if operation == "deliver_event" {
+            let repeat = config.stance == Stance::DuplicateTolerant;
+            parameters.push(("repeat", Parameter::Boolean(repeat)));
+        }
+        Some(BoundUse::new(
+            "webhook-v1",
+            operation,
+            parameters,
+            event.bytes().to_vec(),
+        ))
+    }
     /// A `compat-hmac` delivery: the custodian signs the whole event with the shared secret and
     /// sends it, and says only what the sink answered (§7.11 "Where the output goes").
     async fn through_custody(
@@ -1960,20 +1980,10 @@ impl Sink<'_> {
             self.stopped(Outcome::CapabilityAbsent);
             return CallResult::NotSent;
         };
-        let Ok(sink) = rtk_net::Destination::parse(&config.sink_url) else {
+        let Some(wanted) = self.wanted(event) else {
             self.stopped(Outcome::Malformed);
             return CallResult::NotSent;
         };
-        let mut parameters = vec![
-            ("path", Parameter::Text(path(&sink).to_owned())),
-            ("msg_id", Parameter::Text(event.id().as_str().to_owned())),
-        ];
-        let operation = delivery_use(&config.stance);
-        if operation == "deliver_event" {
-            let repeat = config.stance == Stance::DuplicateTolerant;
-            parameters.push(("repeat", Parameter::Boolean(repeat)));
-        }
-        let wanted = BoundUse::new("webhook-v1", operation, parameters, event.bytes().to_vec());
         let Ok(policy) = round.context.config.webhooks() else {
             return CallResult::NotSent;
         };
@@ -2074,6 +2084,11 @@ impl ExternalSystem for Sink<'_> {
             .set(event)
             .map_err(|_| SdkError::Outcome(Outcome::CasConflict))?;
         Ok(Some(evidence))
+    }
+    async fn uses(&self, _: Option<LedgerId>, _: &str, _: &[u8]) -> Option<[u8; 32]> {
+        // The event was frozen for the disclosure this same attempt makes.
+        self.wanted(self.prepared.get()?)?
+            .digest(self.hook.shared()?)
     }
     async fn call(&self, permit: &EffectPermit, _: &str, _: &[u8]) -> CallResult {
         let round = self.round;

@@ -2216,6 +2216,11 @@ pub(crate) fn control_key(seq: rtk_types::Seq) -> rtk_proto::DedupKey {
     crate::wire::state_key("control-mark", &seq.0.to_be_bytes())
 }
 
+/// Where the position of the control after the one at `seq` is kept, and that of the first at 0.
+pub(crate) fn next_control_key(seq: rtk_types::Seq) -> rtk_proto::DedupKey {
+    crate::wire::state_key("control-next", &seq.0.to_be_bytes())
+}
+
 /// Where the latest control that may have changed authority was sequenced, and the latest one of any
 /// other device: what a commit has to have seen, whoever its committer is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

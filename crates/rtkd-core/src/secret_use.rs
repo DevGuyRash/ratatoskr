@@ -814,6 +814,9 @@ impl ExternalSystem for Journaled<'_> {
     fn private(&self) -> bool {
         true
     }
+    async fn uses(&self, _: Option<rtk_proto::LedgerId>, _: &str, _: &[u8]) -> Option<[u8; 32]> {
+        self.wanted.digest(self.handle)
+    }
     async fn call(&self, permit: &EffectPermit, op: &str, args: &[u8]) -> CallResult {
         if op != OPERATION || args != self.arguments {
             return CallResult::NotSent;

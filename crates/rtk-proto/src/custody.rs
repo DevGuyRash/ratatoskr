@@ -5,7 +5,7 @@ use crate::{Signed, SignedHeader, Statement};
 use rtk_crypto::{EffectKey, KeyClass, StatementClass, VerifyingKey};
 use rtk_types::{DeviceId, Generation, Outcome, PrincipalId, Seq, SpaceId, Timestamp};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Authority as of the last published policy. An absent key grants nothing.
 /// An end, where present, is the first instant at which the right is absent.
@@ -23,7 +23,11 @@ pub struct UseGrants {
     /// The stops in force at the anchor's position.
     pub stops: BTreeMap<AndonScope, Andon>,
     /// The devices that can read what follows. A new one needs these grants sent anew.
-    pub devices: std::collections::BTreeSet<DeviceId>,
+    pub devices: BTreeSet<DeviceId>,
+    /// Who may take a right or a role away here. Anybody else's word on that is void.
+    pub editors: BTreeMap<PrincipalId, Option<Timestamp>>,
+    /// The devices that granted something above to a member and have to stay in the space for it.
+    pub rests_on: BTreeMap<PrincipalId, BTreeSet<DeviceId>>,
     /// Hides the rights from a broker enumerating possible assignments.
     pub policy_signature: rtk_crypto::Signature,
 }
@@ -65,6 +69,45 @@ pub fn changes_authority(name: &str) -> bool {
     .contains(&name)
 }
 
+/// What a control that [`changes_authority`] does to the rights a custodian asks about. Its sender
+/// says it in the same sealed body, so a custodian applies what is taken away at once and by itself,
+/// and everybody else's work goes on without new grants (§7.11).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Shift {
+    /// Everybody who held one of those rights by what the control changes, and everybody whose
+    /// right rests on theirs. Nobody of them uses a secret until new grants say what is left.
+    pub loses: BTreeSet<PrincipalId>,
+    /// Whether somebody may hold more than before. Only new grants say who.
+    pub gives: bool,
+    /// What the space asks before an external effect from here on.
+    pub approvals: Option<ApprovalNeed>,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalNeed {
+    pub generation: Generation,
+    pub on_e3: bool,
+    pub threshold: usize,
+}
+/// No encoding of a control's own body starts like this: it would be a struct of 127 fields or more.
+const SHIFT_TAG: &[u8] = b"\xffrtk-custody-shift/1";
+impl Shift {
+    /// The body of a control that does this, in front of the control's `own`.
+    pub fn wrap(&self, own: &[u8]) -> Result<Vec<u8>, rtk_codec::Error> {
+        let mut body = SHIFT_TAG.to_vec();
+        rtk_codec::write_bytes(&mut body, &rtk_codec::to_vec(self)?);
+        body.extend_from_slice(own);
+        Ok(body)
+    }
+    /// What the control does and its own body. One that says nothing about it does anything.
+    pub fn split(body: &[u8]) -> Result<(Option<Self>, &[u8]), rtk_codec::Error> {
+        let Some(mut rest) = body.strip_prefix(SHIFT_TAG) else {
+            return Ok((None, body));
+        };
+        let shift = rtk_codec::from_slice(rtk_codec::read_bytes(&mut rest)?)?;
+        Ok((Some(shift), rest))
+    }
+}
+
 /// A publisher of the space's policy signs the grants and stops as of a position. The signed feed
 /// names every later control ([`ControlMark`]), so none can be omitted after it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -84,10 +127,23 @@ impl Statement for GrantAnchor {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CustodyHead {
     pub anchor: Signed<GrantAnchor>,
-    pub members: BTreeMap<DeviceId, (PrincipalId, VerifyingKey)>,
-    /// Every message whose header says `op_class: control` after the later of the query's cursor
-    /// and the anchor, in order, through the space's head.
+    pub members: BTreeMap<DeviceId, CustodyMember>,
+    /// Every message whose header says `op_class: control`, in order, after the earlier of the
+    /// query's cursor and the anchor. A query without a cursor is told those after the anchor.
     pub controls: Vec<ControlMark>,
+    /// The last control taken in with this page, 0 where the space has none: the next cursor.
+    pub through: Seq,
+    /// Later ones follow on the next page. Nobody is admitted by this one.
+    pub more: bool,
+}
+
+/// A device in the space, as the sequencer holds it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustodyMember {
+    pub principal: PrincipalId,
+    pub key: VerifyingKey,
+    /// Where it came in. What a member held before it left counts for nothing when it returns.
+    pub since: Seq,
 }
 
 /// A sequenced message that takes something away: a stop, a right, or work that was going on. The
@@ -156,6 +212,8 @@ pub struct EffectOpening {
     #[serde(with = "serde_bytes")]
     pub args: Vec<u8>,
     pub target: String,
+    /// The one use of a secret this attempt makes, by the digest of its exact content.
+    pub uses: Option<[u8; 32]>,
 }
 impl std::fmt::Debug for EffectOpening {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -171,13 +229,38 @@ impl Drop for EffectOpening {
     }
 }
 impl EffectOpening {
-    pub fn new(key: &EffectKey, epoch: u64, op: String, args: Vec<u8>, target: String) -> Self {
+    pub fn new(
+        key: &EffectKey,
+        epoch: u64,
+        op: String,
+        args: Vec<u8>,
+        target: String,
+        uses: Option<[u8; 32]>,
+    ) -> Self {
         Self {
             key: *key.expose_secret(),
             epoch,
             op,
             args,
             target,
+            uses,
+        }
+    }
+}
+
+/// The target an attempt's `args_commitment` names (§10.3): where the call goes and, where the call
+/// is made with a secret, the digest of that exact use. So a custodian ties the attempt to the use
+/// whatever the operation is, and the record looks like any other to the sequencer.
+pub fn bound_target<'a>(target: &'a str, uses: Option<&[u8; 32]>) -> std::borrow::Cow<'a, str> {
+    match uses {
+        None => target.into(),
+        Some(uses) => {
+            let mut bound = format!("{target}\nuse:");
+            for byte in uses {
+                use std::fmt::Write as _;
+                let _ = write!(bound, "{byte:02x}");
+            }
+            bound.into()
         }
     }
 }
@@ -195,6 +278,8 @@ pub struct AttemptProof {
     /// The approvals the attempt consumed, as their approvers signed them, and what they are for.
     pub approvals: Vec<Signed<crate::Approval>>,
     pub scope: Option<crate::ApprovalScope>,
+    /// The request's own header, signed by the device that asked: nobody approves what they ask for.
+    pub request: SignedHeader,
 }
 
 impl AttemptProof {
@@ -231,7 +316,7 @@ impl AttemptProof {
             &key,
             &self.opening.op,
             self.opening.args.as_slice(),
-            self.opening.target.as_str(),
+            &bound_target(&self.opening.target, self.opening.uses.as_ref()),
             &effect,
         )
         .map_err(|_| Outcome::Malformed)?;

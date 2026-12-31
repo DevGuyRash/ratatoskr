@@ -22,6 +22,16 @@ pub fn charges(operation: &OperationManifest) -> bool {
         .any(|param| param.name == "reservation_sha256")
 }
 
+/// What an attempt commits to when it uses `handle` this way ([`crate::ExternalSystem::uses`]).
+/// Parameters that have no encoding are refused by the use itself.
+pub fn uses(
+    handle: rtk_types::SecretHandleId,
+    name: &str,
+    parameters: &ParamMap,
+) -> Option<[u8; 32]> {
+    rtk_custodian::adapter::use_digest(handle, name, parameters).ok()
+}
+
 pub fn sign_content(parameters: &mut ParamMap, content: Option<&[u8]>) {
     if let Some(content) = content {
         parameters.insert(

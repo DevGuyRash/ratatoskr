@@ -309,8 +309,10 @@ impl Endpoint {
                     held.op.clone(),
                     args.to_vec(),
                     journaled.target,
+                    journaled.uses,
                 ),
                 approvals,
+                request: held.header.clone(),
             })))
         })
         .await

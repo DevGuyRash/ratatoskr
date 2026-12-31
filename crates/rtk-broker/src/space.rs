@@ -55,7 +55,8 @@ use crate::error::{BrokerError, BrokerResult};
 use crate::hub::{LiveItem, Subscriber};
 use crate::identity_admission::Vouched;
 use crate::journal::{
-    AuthorityChanges, ControlEntry, SpaceState, control_key, policy_key, space_state_key,
+    AuthorityChanges, ControlEntry, SpaceState, control_key, next_control_key, policy_key,
+    space_state_key,
 };
 use crate::mls::{ContentType, Envelope};
 use crate::policy::{SpacePolicy, authorize, holds, rights, wake_rights};
@@ -405,6 +406,20 @@ where
 
 /// The most control messages one custody observation lists.
 const MAX_CONTROL_MARKS: usize = 256;
+
+async fn control_entry(txn: &mut impl SequencedTxn, seq: Seq) -> BrokerResult<ControlEntry> {
+    decode(
+        &txn.get(StateTable::Registers, control_key(seq))
+            .await?
+            .ok_or(BrokerError::Failed("control chain broken"))?,
+    )
+}
+async fn next_control(txn: &mut impl SequencedTxn, seq: Seq) -> BrokerResult<Option<Seq>> {
+    txn.get(StateTable::Registers, next_control_key(seq))
+        .await?
+        .map(|bytes| decode(&bytes))
+        .transpose()
+}
 
 /// What this broker can say of a space's log.
 pub(crate) struct Observed {
@@ -1566,29 +1581,48 @@ where
             false
         };
         let mut controls = Vec::new();
+        let mut more = false;
         let mut listed = provide;
-        if let (Some((_, after)), Some(anchor)) = (custody, &self.policy.custody)
+        if let (Some((_, cursor)), Some(anchor)) = (custody, &self.policy.custody)
             && provide
         {
-            let after = after.max(anchor.statement.through);
-            let mut next = state.controls;
-            while let Some(seq) = next.filter(|seq| *seq > after) {
-                // Too many for one page: no head, so the custodian refuses until the space's
-                // publishers sign a newer anchor, which they do after any control.
-                if controls.len() == MAX_CONTROL_MARKS {
-                    listed = false;
-                    break;
+            let through = anchor.statement.through;
+            if cursor < through {
+                // From where the custodian is, a page at a time: what the anchor's signer says of
+                // the stops before it is compared with what the custodian saw itself.
+                let mut next = next_control(&mut tx, cursor).await?;
+                // Only a position this broker named is a cursor.
+                if next.is_none() && cursor != state.controls.unwrap_or(Seq(0)) {
+                    return Err(BrokerError::refused(Outcome::PolicyDenied));
                 }
-                let entry: ControlEntry = decode(
-                    &tx.get(StateTable::Registers, control_key(seq))
-                        .await?
-                        .ok_or(BrokerError::Failed("control chain broken"))?,
-                )?;
-                controls.push(entry.mark);
-                next = entry.previous;
+                while let Some(seq) = next {
+                    if controls.len() == MAX_CONTROL_MARKS {
+                        more = true;
+                        break;
+                    }
+                    controls.push(control_entry(&mut tx, seq).await?.mark);
+                    next = next_control(&mut tx, seq).await?;
+                }
+            } else {
+                let mut next = state.controls;
+                while let Some(seq) = next.filter(|seq| *seq > through) {
+                    // Too many for one page: no head, so the custodian refuses until the space's
+                    // publishers sign a newer anchor, which they do after a quarter of them.
+                    if controls.len() == MAX_CONTROL_MARKS {
+                        listed = false;
+                        break;
+                    }
+                    let entry = control_entry(&mut tx, seq).await?;
+                    controls.push(entry.mark);
+                    next = entry.previous;
+                }
+                controls.reverse();
             }
-            controls.reverse();
         }
+        let through = match controls.last().filter(|_| more) {
+            Some(mark) => mark.seq,
+            None => state.controls.unwrap_or(Seq(0)),
+        };
         let at = state.stamp(at);
         if state != self.state {
             tx.put(StateTable::Registers, space_state_key(), encode(&state)?)
@@ -1606,9 +1640,20 @@ where
                         .roster
                         .members
                         .iter()
-                        .map(|(id, entry)| (*id, (entry.principal, entry.key())))
+                        .map(|(id, entry)| {
+                            (
+                                *id,
+                                rtk_proto::custody::CustodyMember {
+                                    principal: entry.principal,
+                                    key: entry.key(),
+                                    since: entry.joined_at,
+                                },
+                            )
+                        })
                         .collect(),
                     controls,
+                    through,
+                    more,
                 })
         } else {
             None
@@ -3435,6 +3480,13 @@ where
             next.changes = Some(changes);
         }
         if let Some(mark) = control {
+            let last = state.controls.unwrap_or(Seq(0));
+            txn.put(
+                StateTable::Registers,
+                next_control_key(last),
+                encode(&acceptance.seq)?,
+            )
+            .await?;
             let entry = ControlEntry {
                 mark,
                 previous: state.controls,

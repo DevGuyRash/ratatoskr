@@ -8,6 +8,10 @@
 //! message that takes something away, so a gate cannot leave out a stop. The gate only supplies
 //! what the page commits to and does not show: the grants, and what those messages say.
 //!
+//! What such a message takes counts at once, from whom it says and from nobody else, so work goes
+//! on while no publisher's program runs. A stop that this custodian saw stays until it sees the
+//! message that lifts it, whatever newer grants say ([`Watch`]).
+//!
 //! A custodian embedded in a program without a broker pins no key and has nobody to ask but that
 //! program.
 use crate::adapter::ParamMap;
@@ -17,14 +21,17 @@ use crate::{Custodian, Error, Result};
 use rtk_crypto::VerifyingKey;
 use rtk_delivery::{ApprovalBook, ApprovalCandidate, ApprovalContext};
 use rtk_proto::custody::{
-    ANDON_CONTROL, Andon, AndonScope, AttemptProof, CustodyHead, LEGACY_ANDON_CONTROL, Openings,
-    UseGrants, change, changes_authority, holds,
+    ADMISSIONS_ENDED_CONTROL, ANDON_CONTROL, Andon, AndonScope, AttemptProof, ControlMark,
+    CustodyHead, CustodyMember, LEGACY_ANDON_CONTROL, Openings, Shift, UseGrants, change,
+    changes_authority, holds,
 };
 use rtk_proto::{ControlPayload, Payload, UseEffect};
 use rtk_secrets::policy::Parameter;
-use rtk_types::{DeviceId, EffectClass, Outcome, PrincipalId, SecretHandleId, SpaceId, Timestamp};
+use rtk_types::{
+    DeviceId, EffectClass, Outcome, PrincipalId, SecretHandleId, Seq, SpaceId, Timestamp,
+};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// A right a member needs in the secret's space.
 #[derive(Clone, Copy, Debug)]
@@ -33,39 +40,130 @@ pub(crate) enum Needed {
     Share,
 }
 
+/// The longest that a control may be younger than and still be asked for. An endpoint may have
+/// deleted an older one with everything else its space no longer keeps.
+const CONTROLS_KEPT: rtk_types::DurationMs = rtk_types::DurationMs::from_days(30);
+
+/// A stop raised or lifted, as one control says it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Act {
+    sender: PrincipalId,
+    scope: AndonScope,
+    control: Option<rtk_proto::AndonControl>,
+    state: Andon,
+}
+type Stops = BTreeMap<AndonScope, Andon>;
+fn act_on(stops: &mut Stops, act: &Act) {
+    let stop = stops.entry(act.scope).or_default();
+    stop.update(act.control, act.state);
+    if !stop.engaged() {
+        stops.remove(&act.scope);
+    }
+}
+
+/// The stops this custodian saw being raised and not lifted. A stop ends only by the control that
+/// lifts it: grants that no longer name one do not end it, whoever signed them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Watch {
+    stops: Stops,
+    /// Where each scope was last raised.
+    raised: BTreeMap<AndonScope, Seq>,
+    /// Who could raise and lift one by the last grants, for what came before the next ones.
+    operators: BTreeMap<PrincipalId, Option<Timestamp>>,
+    /// Those by somebody who may have gained the right after the grants of their time. The next
+    /// grants tell.
+    unsure: BTreeMap<Seq, Act>,
+    /// The last control taken in. The next page starts behind it.
+    pub(crate) through: Seq,
+}
+
+impl Watch {
+    fn take(&mut self, seq: Seq, act: &Act) {
+        act_on(&mut self.stops, act);
+        if act.state.engaged() {
+            self.raised.insert(act.scope, seq);
+        }
+    }
+}
+
 /// The authority of the secret's space as its latest signed page shows it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Authority {
     grants: UseGrants,
-    stops: BTreeMap<AndonScope, Andon>,
-    members: BTreeMap<DeviceId, (PrincipalId, VerifyingKey)>,
-    /// When rights may first have changed after the grants were signed.
-    changed: Option<Timestamp>,
+    stops: Stops,
+    members: BTreeMap<DeviceId, CustodyMember>,
+    /// Who may have lost a right since the grants were signed, by a control or by leaving.
+    lost: BTreeSet<PrincipalId>,
+    /// A control took something away and does not say from whom.
+    unclear: bool,
 }
-
 impl Authority {
-    /// Read a verified page's evidence for `space`. Anything it commits to that the gate does not
-    /// show, or shows differently, refuses: it may be the stop.
-    pub(crate) fn read(space: SpaceId, head: &CustodyHead, shown: Openings) -> Result<Self> {
+    /// Read a verified page's evidence for `space`, from where `watch` left off. Anything it
+    /// commits to that the gate does not show, or shows differently, refuses: it may be the stop.
+    /// A page that others follow only moves the watch on.
+    pub(crate) fn read(
+        space: SpaceId,
+        reader: DeviceId,
+        head: &CustodyHead,
+        shown: Openings,
+        watch: Option<Watch>,
+        now: Timestamp,
+    ) -> Result<(Option<Self>, Watch)> {
         let anchor = &head.anchor.statement;
-        let (_, key) = head
+        let issuer = head
             .members
             .get(&anchor.issuer)
             .ok_or_else(|| Error::new(Outcome::PolicyInputStale, "grants of a former member"))?;
         head.anchor
-            .verify(key)
+            .verify(&issuer.key)
             .map_err(|_| Error::new(Outcome::SignatureInvalid, "grants signature"))?;
         if anchor.space != space
             || shown.grants.digest().map_err(|_| Outcome::Malformed)? != anchor.grants
         {
             return Err(Error::new(Outcome::SignatureInvalid, "grants opening"));
         }
+        let mut stops = shown.grants.stops.clone();
+        // The first page of a space: what was before it is the signer's word alone.
+        let mut watch = watch.unwrap_or_else(|| Watch {
+            stops: stops.clone(),
+            raised: BTreeMap::new(),
+            operators: BTreeMap::new(),
+            unsure: BTreeMap::new(),
+            through: anchor.through,
+        });
+        let seen = watch.through;
         let mut authority = Self {
-            stops: shown.grants.stops.clone(),
+            lost: gone(&shown.grants, &head.members, anchor.through),
             grants: shown.grants,
+            stops: Stops::new(),
             members: head.members.clone(),
-            changed: None,
+            unclear: false,
         };
+        // These grants say whether somebody had the right that the last ones did not name.
+        for (seq, act) in std::mem::take(&mut watch.unsure) {
+            if seq > anchor.through {
+                watch.unsure.insert(seq, act);
+            } else if holds(&authority.grants.operators, act.sender, now) {
+                // An end counts for what was raised before it.
+                if act.state.engaged()
+                    || watch
+                        .raised
+                        .get(&act.scope)
+                        .is_none_or(|raised| *raised < seq)
+                {
+                    watch.take(seq, &act);
+                }
+            } else {
+                rtk_env::log::note!(
+                    Refused,
+                    rtk_env::log::Step::Custodian,
+                    "a stop or its end does not count: the space's grants do not name who sent it",
+                    raised = act.state.engaged()
+                );
+            }
+        }
+        let mut widened = false;
+        let mut lost_before = BTreeSet::new();
         for mark in &head.controls {
             if mark.header.statement.space != space {
                 return Err(Error::new(
@@ -73,12 +171,27 @@ impl Authority {
                     "control of another space",
                 ));
             }
-            let padded = shown.controls.get(&mark.seq).ok_or_else(|| {
-                Error::new(
+            let current = mark.seq > anchor.through;
+            let Some(padded) = shown.controls.get(&mark.seq) else {
+                // Nobody can read what was sent before their device came in, or is long deleted.
+                let unreadable = head
+                    .members
+                    .get(&reader)
+                    .is_none_or(|own| mark.seq < own.since)
+                    || now.saturating_since(mark.at) > CONTROLS_KEPT;
+                if !current && unreadable {
+                    rtk_env::log::note!(
+                        Info,
+                        rtk_env::log::Step::Custodian,
+                        "a control this device cannot read may have been a stop; the grants decide"
+                    );
+                    continue;
+                }
+                return Err(Error::new(
                     Outcome::PolicyInputStale,
                     "the gate cannot show a control that may be a stop",
-                )
-            })?;
+                ));
+            };
             let body = mark
                 .open(padded)
                 .map_err(|outcome| Error::new(outcome, "control opening"))?;
@@ -86,7 +199,19 @@ impl Authority {
                 continue;
             };
             if changes_authority(&name) {
-                authority.changed.get_or_insert(mark.at);
+                if name == ADMISSIONS_ENDED_CONTROL {
+                    continue;
+                }
+                // The grants already say what an earlier one left. Who could lift a stop until
+                // then lost that at its place.
+                if current {
+                    widened |= authority.shifts(mark, &body, widened);
+                } else if mark.seq > seen
+                    && let Ok((Some(shift), _)) = Shift::split(&body)
+                {
+                    lost_before.extend(shift.loses);
+                }
+                continue;
             }
             if name != ANDON_CONTROL && name != LEGACY_ANDON_CONTROL {
                 continue;
@@ -94,36 +219,127 @@ impl Authority {
             let Ok((scope, control, state)) = change(&name, &body) else {
                 continue;
             };
-            // Who gained the right to stop since the grants is not known here, and a stop that
-            // counts too much is lifted by the next grants. Only a known holder lifts one.
-            let holder = holds(&authority.grants.operators, mark.sender, mark.at);
-            if holder || authority.changed.is_some() && state.engaged() {
-                let stop = authority.stops.entry(scope).or_default();
-                stop.update(control, state);
-                if !stop.engaged() {
-                    authority.stops.remove(&scope);
+            let act = Act {
+                sender: mark.sender,
+                scope,
+                control,
+                state,
+            };
+            // Whoever these grants name is believed, and of whoever the last ones named what came
+            // before these. A stop counts from anybody who may have the right.
+            let named = holds(&authority.grants.operators, mark.sender, mark.at);
+            let named_before = !current && holds(&watch.operators, mark.sender, mark.at);
+            let counts = if state.engaged() {
+                named || named_before
+            } else if current {
+                named && authority.may_lift(mark, anchor.through)
+            } else {
+                named || named_before && !lost_before.contains(&mark.sender)
+            };
+            if current && (counts || widened && state.engaged()) {
+                act_on(&mut stops, &act);
+            }
+            if mark.seq > seen {
+                if counts {
+                    watch.take(mark.seq, &act);
+                } else if widened {
+                    watch.unsure.insert(mark.seq, act);
+                } else {
+                    rtk_env::log::note!(
+                        Refused,
+                        rtk_env::log::Step::Custodian,
+                        "a stop or its end does not count: the space's grants do not name who sent it",
+                        raised = state.engaged()
+                    );
                 }
             }
         }
-        Ok(authority)
+        watch.through = head.through;
+        if head.more {
+            watch.operators.retain(|who, _| !lost_before.contains(who));
+            return Ok((None, watch));
+        }
+        watch.operators = authority.grants.operators.clone();
+        watch
+            .operators
+            .retain(|who, _| !authority.lost.contains(who));
+        for (scope, seen) in &watch.stops {
+            let stop = stops.entry(*scope).or_default();
+            if (seen.pause_dispatch && !stop.pause_dispatch)
+                || (seen.stop_execution && !stop.stop_execution)
+            {
+                rtk_env::log::note!(
+                    Refused,
+                    rtk_env::log::Step::Custodian,
+                    "the space's grants leave out a stop that nobody lifted; it stays in force",
+                    pause = seen.pause_dispatch,
+                    stop = seen.stop_execution
+                );
+            }
+            stop.pause_dispatch |= seen.pause_dispatch;
+            stop.stop_execution |= seen.stop_execution;
+        }
+        authority.stops = stops;
+        Ok((Some(authority), watch))
     }
 
-    fn device(&self, device: DeviceId) -> Option<&(PrincipalId, VerifyingKey)> {
-        self.members.get(&device)
+    /// Take away what the control `mark` took, by what it says itself. Returns whether somebody may
+    /// hold more than the grants say from here on.
+    fn shifts(&mut self, mark: &ControlMark, body: &[u8], widened: bool) -> bool {
+        // Members ignore a change by somebody who may not make it. Who gained that is not known.
+        if !widened && !holds(&self.grants.editors, mark.sender, mark.at) {
+            return false;
+        }
+        let Ok((Some(shift), _)) = Shift::split(body) else {
+            self.unclear = true;
+            return true;
+        };
+        self.lost.extend(shift.loses);
+        if let Some(need) = shift.approvals {
+            // What is asked for less counts once the grants say so.
+            self.grants.generation = self.grants.generation.max(need.generation);
+            self.grants.approvals_on_e3 |= need.on_e3;
+            self.grants.threshold = self.grants.threshold.max(need.threshold);
+        }
+        shift.gives
+    }
+
+    /// Whether whoever sent `mark` still had the right to lift a stop that the grants name.
+    fn may_lift(&self, mark: &ControlMark, through: Seq) -> bool {
+        let returned = self
+            .members
+            .values()
+            .filter(|member| member.principal == mark.sender)
+            .map(|member| member.since)
+            .min()
+            .is_some_and(|since| since > through && mark.seq >= since);
+        // Whoever left afterwards had it when they sent this.
+        let present = self
+            .members
+            .values()
+            .any(|member| member.principal == mark.sender);
+        !returned && !(present && self.lost.contains(&mark.sender))
+    }
+
+    fn device(&self, device: DeviceId) -> Option<(PrincipalId, VerifyingKey)> {
+        self.members
+            .get(&device)
+            .map(|member| (member.principal, member.key))
     }
 
     /// Whether `caller` holds the right now and nothing stops its work.
     fn admits(&self, needed: Needed, caller: PrincipalId, now: Timestamp) -> Result<()> {
+        if self.unclear {
+            return Err(Error::new(
+                Outcome::PolicyInputStale,
+                "a right ended, and the space's grants do not say yet whose",
+            ));
+        }
         let rights = match needed {
             Needed::Use => &self.grants.users,
             Needed::Share => &self.grants.sharers,
         };
-        if !holds(rights, caller, now)
-            || !self
-                .members
-                .values()
-                .any(|(principal, _)| *principal == caller)
-        {
+        if !holds(rights, caller, now) || self.lost.contains(&caller) {
             return Err(Error::policy("the space's grants do not name the caller"));
         }
         if [AndonScope::Space, AndonScope::Principal(caller)]
@@ -135,13 +351,38 @@ impl Authority {
         Ok(())
     }
 
+    /// The principal whose signed request `proof` is for.
+    fn requester(&self, proof: &AttemptProof) -> Result<PrincipalId> {
+        let header = &proof.request.statement;
+        let (principal, key) = self
+            .device(header.sender_device)
+            .ok_or_else(|| Error::policy("the request's sender is no member"))?;
+        proof
+            .request
+            .verify(&key)
+            .map_err(|_| Error::new(Outcome::SignatureInvalid, "request header"))?;
+        if header.space != proof.space
+            || header.kind != rtk_types::Kind::Request
+            || header.request_id != proof.event.record().statement.request_id
+        {
+            return Err(Error::policy("the header is of another request"));
+        }
+        Ok(principal)
+    }
+
     /// The approvals an attempt consumed, where the space asks for them before an external effect.
-    fn approved(&self, proof: &AttemptProof, space: SpaceId, caller: PrincipalId) -> Result<()> {
+    fn approved(&self, proof: &AttemptProof, space: SpaceId, call: &UseCall) -> Result<()> {
         let record = &proof.event.record().statement;
         if !self.grants.approvals_on_e3 || record.effect_class != EffectClass::E3 {
             return Ok(());
         }
         let missing = || Error::new(Outcome::PolicyDenied, "the approvals the space asks for");
+        // An approval is for exact arguments. Those of a secret's own use are the use.
+        if proof.opening.op == "secret.use" && !commits_to(&proof.opening.args, call) {
+            return Err(missing());
+        }
+        // Nobody approves what they asked for (§6.9).
+        let requester = self.requester(proof)?;
         // Judged at the commit point: what expired after it was still given (§6.9).
         let at = record.time;
         let candidates: Vec<_> = proof
@@ -151,10 +392,12 @@ impl Authority {
                 let principal = approval.statement.approver_principal;
                 self.members
                     .values()
-                    .find(|(member, key)| *member == principal && approval.verify(key).is_ok())
-                    .map(|(_, key)| ApprovalCandidate {
+                    .find(|member| {
+                        member.principal == principal && approval.verify(&member.key).is_ok()
+                    })
+                    .map(|member| ApprovalCandidate {
                         approval: approval.clone(),
-                        key: *key,
+                        key: member.key,
                         principal,
                         bridge_asserted: false,
                         standing_fresh: true,
@@ -179,7 +422,9 @@ impl Authority {
                         .approvers
                         .iter()
                         .filter(|(member, end)| {
-                            **member != caller && end.is_none_or(|end| at < end)
+                            **member != requester
+                                && !self.lost.contains(member)
+                                && end.is_none_or(|end| at < end)
                         })
                         .map(|(member, _)| *member)
                         .collect(),
@@ -197,6 +442,44 @@ impl Authority {
             Err(missing())
         }
     }
+}
+
+/// Who left since the grants, and whose right rests on a device that did. Whoever came back since
+/// then holds nothing that these grants name.
+fn gone(
+    grants: &UseGrants,
+    members: &BTreeMap<DeviceId, CustodyMember>,
+    through: Seq,
+) -> BTreeSet<PrincipalId> {
+    let stayed = |member: &CustodyMember| member.since <= through;
+    let named = [
+        &grants.users,
+        &grants.sharers,
+        &grants.approvers,
+        &grants.operators,
+    ];
+    let mut lost: BTreeSet<_> = named
+        .iter()
+        .flat_map(|rights| rights.keys())
+        .filter(|principal| {
+            !members
+                .values()
+                .any(|member| member.principal == **principal && stayed(member))
+        })
+        .copied()
+        .collect();
+    lost.extend(
+        grants
+            .rests_on
+            .iter()
+            .filter(|(_, devices)| {
+                devices
+                    .iter()
+                    .any(|device| !members.get(device).is_some_and(stayed))
+            })
+            .map(|(principal, _)| *principal),
+    );
+    lost
 }
 
 /// Whether the committed arguments of a `secret.use` are this very use: the handle, the use, its
@@ -234,17 +517,12 @@ fn commits_to(args: &[u8], call: &UseCall) -> bool {
 }
 
 impl Custodian {
-    /// The proven authority of the secret's space, or `None` where no sequencer is pinned. One that
-    /// changed longer ago than the secret's revocation bound without new grants is too old.
-    fn authority_of<'a>(
-        &self,
-        record: &'a HandleRecord,
-        now: Timestamp,
-    ) -> Result<Option<&'a Authority>> {
+    /// The proven authority of the secret's space, or `None` where no sequencer is pinned.
+    fn authority_of<'a>(&self, record: &'a HandleRecord) -> Result<Option<&'a Authority>> {
         if self.feed_key()?.is_none() {
             return Ok(None);
         }
-        let authority = record
+        record
             .feed
             .as_ref()
             .and_then(crate::feed::Progress::authority)
@@ -253,15 +531,8 @@ impl Custodian {
                     Outcome::PolicyInputStale,
                     "the space's signed grants and stops are not known here",
                 )
-            })?;
-        if let Some(changed) = authority.changed {
-            rtk_secrets::budget::check_freshness(
-                changed,
-                now,
-                record.bundle.policy.revocation_freshness,
-            )?;
-        }
-        Ok(Some(authority))
+            })
+            .map(Some)
     }
 
     /// The one check of a caller's right, the approvals the gate judged and the stops, for a use,
@@ -277,7 +548,7 @@ impl Custodian {
         if !facts.authority_allowed || !facts.approvals_satisfied || !facts.andon_clear {
             return Err(Error::policy("the gate refuses the caller"));
         }
-        match self.authority_of(record, now)? {
+        match self.authority_of(record)? {
             Some(authority) => authority.admits(needed, caller, now),
             None => Ok(()),
         }
@@ -302,7 +573,7 @@ impl Custodian {
         else {
             return Ok(false);
         };
-        let Some(authority) = self.authority_of(record, now)? else {
+        let Some(authority) = self.authority_of(record)? else {
             return Ok(true);
         };
         let unproven = |reason| Error::new(Outcome::JournalUnavailable, reason);
@@ -321,19 +592,21 @@ impl Custodian {
             home
         };
         let external = proof
-            .verify(&sequencer, key)
+            .verify(&sequencer, &key)
             .map_err(|outcome| Error::new(outcome, "attempt evidence"))?;
+        let parameters = rtk_codec::from_slice::<ParamMap>(&request.parameters)?;
+        let this_use = crate::adapter::use_digest(request.handle, &request.use_name, &parameters)?;
         let same_class = matches!(
             (class, attempt.effect_class),
             (rtk_proto::ExternalClass::E2, EffectClass::E2)
                 | (rtk_proto::ExternalClass::E3, EffectClass::E3)
         );
-        if *principal != caller
+        if principal != caller
             || attempt.attempt_id != *attempt_id
             || attempt.request_id != request.request_id
             || !same_class
             || external != ext_key.0
-            || proof.opening.op == "secret.use" && !commits_to(&proof.opening.args, call)
+            || proof.opening.uses != Some(this_use)
         {
             return Err(Error::policy("the journaled attempt is for another use"));
         }
@@ -344,7 +617,7 @@ impl Custodian {
                 record.bundle.policy.revocation_freshness,
             )?;
             // One that is resumed was judged when it was bound.
-            authority.approved(proof, proof.space, caller)?;
+            authority.approved(proof, proof.space, call)?;
         }
         Ok(true)
     }

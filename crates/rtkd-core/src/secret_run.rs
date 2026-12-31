@@ -233,10 +233,7 @@ pub(crate) mod implementation {
             state.require().map_err(domain)?;
             let mut nonce = [0; 32];
             rand_core::RngCore::fill_bytes(&mut OsRng, &mut nonce);
-            let mut parameters = typed.unwrap_or(&self.parameters).clone();
-            if let Some(digest) = &content_digest {
-                parameters.insert("content_sha256".to_owned(), Parameter::Text(hex(digest)));
-            }
+            let mut parameters = self.signed_parameters(typed, content_digest);
             // A provider call names the reservation its maximum is held under (§14.3).
             if let Some(reservation) = &model_reservation {
                 parameters.insert(
@@ -292,6 +289,18 @@ pub(crate) mod implementation {
                 attempt,
                 taken_in: None,
             })
+        }
+        /// What a use of the mounted secret signs, but for a provider call's reservation.
+        fn signed_parameters(
+            &self,
+            typed: Option<&BTreeMap<String, Parameter>>,
+            content_digest: Option<[u8; 32]>,
+        ) -> BTreeMap<String, Parameter> {
+            let mut parameters = typed.unwrap_or(&self.parameters).clone();
+            if let Some(digest) = &content_digest {
+                parameters.insert("content_sha256".to_owned(), Parameter::Text(hex(digest)));
+            }
+            parameters
         }
         /// The reservation a provider adapter's call is admitted under (§14.3), if it is one.
         async fn provider_budget(
@@ -400,6 +409,20 @@ pub(crate) mod implementation {
         }
         fn target(&self) -> &str {
             &self.target
+        }
+        async fn uses(
+            &self,
+            _: Option<rtk_proto::LedgerId>,
+            _: &str,
+            _: &[u8],
+        ) -> Option<[u8; 32]> {
+            rtk_sdk::secret_driver::bound::uses(
+                self.binding.record.policy.handle,
+                &self.use_name,
+                &self
+                    .binding
+                    .signed_parameters(self.parameters.as_ref(), self.content_digest),
+            )
         }
         async fn call(&self, permit: &EffectPermit, op: &str, args: &[u8]) -> CallResult {
             if op != "secret.use"
