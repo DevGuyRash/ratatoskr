@@ -503,6 +503,9 @@ pub struct SecretAnswer {
     pub bits_spent: f64,
     pub bits_remaining: f64,
     pub lifetime_cap: u32,
+    /// The custodian's signed statement of that ledger, base64 of its canonical encoding. A later
+    /// one of the same lineage never shows less spent.
+    pub leak_ledger: String,
     /// The handle's own normative statements, one for every class of use it allows.
     pub statements: Vec<String>,
     pub use_ledger: Vec<SecretUseEntry>,

@@ -1398,7 +1398,8 @@ async fn typed_use(
             let output = if session.veiled {
                 veiled_reply(&output)?
             } else {
-                output
+                crate::adapter::readable(clause, &output)
+                    .ok_or_else(|| Error::unknown("a charged answer that names no result"))?
             };
             hyper::Response::builder()
                 .header(http::header::CONTENT_TYPE, "application/json")

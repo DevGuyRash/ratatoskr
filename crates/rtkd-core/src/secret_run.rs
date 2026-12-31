@@ -1046,7 +1046,13 @@ pub(crate) mod implementation {
                 clauses
                     .iter()
                     .filter(|clause| clause.charged)
-                    .map(|clause| clause.response_alphabet.factor().next_power_of_two().ilog2())
+                    .map(|clause| {
+                        clause
+                            .response_alphabet
+                            .factor()
+                            .next_power_of_two()
+                            .ilog2()
+                    })
                     .max()
                     .unwrap_or(0),
             )

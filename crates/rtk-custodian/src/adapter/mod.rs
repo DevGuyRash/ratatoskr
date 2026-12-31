@@ -223,6 +223,29 @@ pub enum StepResult<'a> {
     Plaintext(&'a [u8]),
 }
 
+/// A bound use's answer as JSON. A charged one leaves custody as a fixed-size symbol, which no
+/// JSON object looks like: its first byte is zero. `None` for the sealed and the error symbol.
+pub fn readable(clause: &UseClause, output: &[u8]) -> Option<Vec<u8>> {
+    let rtk_secrets::policy::UseForm::Bound {
+        adapter, operation, ..
+    } = &clause.form
+    else {
+        return None;
+    };
+    if output.first() != Some(&0) {
+        return Some(output.to_vec());
+    }
+    let registry = registry::Registry::compiled();
+    let answer = registry
+        .get(adapter)?
+        .manifest()
+        .operation(operation)
+        .ok()?
+        .decode_charged(output)
+        .ok()?;
+    Some(answer.release(|_| true))
+}
+
 /// Whether the adapter of a bound use can express this request (§7.11 "a closed set of typed
 /// operations"). Asked before anything is journaled, reserved or spent; custody plans the same
 /// request again when it performs it. Anything but a bound use has no grammar to ask.

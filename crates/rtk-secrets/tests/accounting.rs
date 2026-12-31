@@ -160,9 +160,9 @@ fn tier_l_and_zero_budget_refusals() {
         l.require_veiled().unwrap_err().outcome(),
         Outcome::SecretBudgetZeroVeiledRefused
     );
-    // N_try = 5: four comparisons; the fifth unit is the final unassisted guess's, so the
-    // recovery bound stays 5 · 2^-H.
-    for _ in 0..4 {
+    // N_try = 5: five comparisons, each of one candidate, and the sixth is refused. Using them up
+    // does not end them: the fifth, once admitted, is still made.
+    for _ in 0..5 {
         l.candidate_comparison().unwrap();
     }
     assert!(!l.candidate_comparisons_ended());

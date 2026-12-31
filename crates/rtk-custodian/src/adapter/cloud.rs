@@ -363,7 +363,9 @@ impl Custodian {
                     state
                         .book
                         .step(id, "exchange", PolicyStep::RevokedOrNarrowed, digest)?;
-                    state.book.seal_during_abort(id, emitted, &consumed, self.now())?;
+                    state
+                        .book
+                        .seal_during_abort(id, emitted, &consumed, self.now())?;
                     state.book.abort_completed(id, true)?;
                 } else {
                     state.book.complete(id, emitted, &consumed, self.now())?;

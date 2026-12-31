@@ -67,10 +67,23 @@ pub struct LedgerStatement {
 }
 impl LedgerStatement {
     /// Compare authenticated statements in sequence order. Reservations may resolve,
-    /// but spent leakage, the entropy minimum and the creator cap cannot roll back.
+    /// but spent leakage, the entropy minimum and the creator cap cannot roll back. Two of one
+    /// sequence differ in nothing but their time.
     pub fn verify_successor(&self, previous: &Self) -> crate::Result<()> {
         if self.lineage != previous.lineage
-            || self.sequence <= previous.sequence
+            || self.sequence < previous.sequence
+            || self.sequence == previous.sequence
+                && (
+                    self.entropy,
+                    self.cap,
+                    self.spent_factor,
+                    self.reserved_factor,
+                ) != (
+                    previous.entropy,
+                    previous.cap,
+                    previous.spent_factor,
+                    previous.reserved_factor,
+                )
             || self.at < previous.at
             || self.entropy > previous.entropy
             || self.cap > previous.cap
@@ -192,7 +205,7 @@ pub fn handle_panel(
     };
     if l.tier() == crate::ledger::Tier::L {
         labels.push(format!(
-            "whole-value comparison recovery bound N_try · 2^−H = {}",
+            "whole-value comparison recovery bound N_try · 2^−H = {}, counting the comparisons made here",
             l.candidate_recovery_probability()
         ));
     }

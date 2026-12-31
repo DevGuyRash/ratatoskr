@@ -2582,9 +2582,9 @@ async fn a_typed_session_reaches_each_allowed_operation_of_its_adapter() {
 /// R4 for typed uses (§7.11 Tier L, "Using a secret"): a typed use of a Tier L credential is
 /// checked three times, one attempt each whatever the length: its parameters before the gate
 /// sees them, its projection, admitted with the use, and the tool's output. The projection and
-/// the output come back unchanged. Of N_try − 1 = 4 checks, a second typed use passes its
-/// parameters (the fourth) and is refused `bound-violated: N_try` at its use, before the
-/// destination; a third is refused at its parameters, before the gate sees it. In another
+/// the output come back unchanged. Of N_try = 5 checks, a second typed use takes the last two for
+/// its parameters and its use, and a third is refused `bound-violated: N_try` at its parameters,
+/// before the gate sees it. In another
 /// lineage, a typed use naming the value is refused in custody and ends its comparisons: the next
 /// typed use is refused at its parameters too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2666,14 +2666,10 @@ async fn a_tier_l_typed_use_returns_its_projection_and_output() {
             assert!(collected.echoes.is_empty());
             let emitted = session.emitted.load(std::sync::atomic::Ordering::SeqCst);
             let (status, body) = session.typed(&typed("o2")).await;
-            assert_eq!(
-                (status, String::from_utf8(body).unwrap()),
-                (403, n_try_refusal())
-            );
+            assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
             assert_eq!(
                 session.emitted.load(std::sync::atomic::Ordering::SeqCst),
-                emitted + 1,
-                "refused at its use, after its parameters"
+                emitted + 1
             );
         }
         let emitted = session.emitted.load(std::sync::atomic::Ordering::SeqCst);
@@ -2697,7 +2693,7 @@ async fn a_tier_l_typed_use_returns_its_projection_and_output() {
         let reasons: Vec<_> = carried.into_iter().chain([spent]).collect();
         assert_eq!(collected.refusals, reasons);
     }
-    assert_eq!(fake.seen().len(), 1);
+    assert_eq!(fake.seen().len(), 2);
 }
 
 /// A short value that is also the pinned origin's port, or that a placeholder could contain,
@@ -2742,7 +2738,7 @@ async fn a_short_value_refuses_only_requests_that_carry_it() {
 /// four-digit value, with a gate refusing every request, twelve wrong candidates and the right
 /// one, sent to the pinned origin and to another one, all reach the gate as an origin and a
 /// digest and come back alike; no echo is reported and no use or destination call happens. N_try
-/// is untouched: once the gate permits, all four checks it admits (N_try − 1) are left for uses.
+/// is untouched: once the gate permits, all five checks are left for uses.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn candidate_requests_show_nothing_before_an_admitted_comparison() {
     let env = Env::new();
@@ -2788,7 +2784,7 @@ async fn candidate_requests_show_nothing_before_an_admitted_comparison() {
     session
         .refusing
         .store(false, std::sync::atomic::Ordering::SeqCst);
-    for _ in 0..4 {
+    for _ in 0..5 {
         assert_eq!(session.request(&fake.origin, "/resource").await, 200);
     }
     let (status, body) = session.request_full(&fake.origin, "/resource").await;
@@ -2796,7 +2792,7 @@ async fn candidate_requests_show_nothing_before_an_admitted_comparison() {
         (status, String::from_utf8(body).unwrap()),
         (403, n_try_refusal())
     );
-    assert_eq!(fake.seen().len(), 4);
+    assert_eq!(fake.seen().len(), 5);
     session.tasks.shutdown().await;
 }
 
@@ -2933,9 +2929,8 @@ fn n_try_refusal() -> String {
 /// its response and the tool's output, each checked once: holding no encoding of the value, they
 /// come back unchanged, headers and all (B6: a UTF-8 header value too), to the gate and the tool.
 /// A check is counted from public facts alone, one attempt whatever the release's length. B1: at
-/// most N_try − 1 checks are admitted, one unit staying for the final unassisted guess, so the
-/// recovery bound stays N_try · 2^−H: after one use and its output, two more uses are admitted
-/// (N_try = 5), and the next is refused `bound-violated: N_try` before the destination sees it.
+/// most N_try checks are admitted, each of one candidate, so the recovery bound is
+/// N_try · 2^−H: after one use and its output, three more uses are admitted (N_try = 5), and the next is refused `bound-violated: N_try` before the destination sees it.
 /// Output can then no longer be checked and is refused alike, whether or not it holds the
 /// value.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2979,8 +2974,8 @@ async fn a_tier_l_use_releases_ordinary_output_one_check_at_a_time() {
         .unwrap();
     assert_eq!(collected.output, b"orders: 3\n");
     assert!(collected.echoes.is_empty());
-    // The last two of the four admitted checks, then the first refused one.
-    for _ in 0..2 {
+    // The last three of the five admitted checks, then the first refused one.
+    for _ in 0..3 {
         assert_eq!(session.request(&fake.origin, "/resource").await, 200);
     }
     let (status, body) = session.request_full(&fake.origin, "/resource").await;
@@ -2988,7 +2983,7 @@ async fn a_tier_l_use_releases_ordinary_output_one_check_at_a_time() {
         (status, String::from_utf8(body).unwrap()),
         (403, n_try_refusal())
     );
-    assert_eq!(fake.seen().len(), 3);
+    assert_eq!(fake.seen().len(), 4);
     for output in [&b"orders: 3\n"[..], b"pin 4271\n"] {
         assert_eq!(
             session
@@ -5634,7 +5629,7 @@ async fn postgres_sasl_authenticates_against_postgres_18_and_never_returns_a_pas
     // compares an agent-supplied candidate with the whole value counts against N_try): the
     // handshake's release is a boolean, a public alphabet that carries no candidate, so a Tier L
     // password's release is compared with nothing and each use spends no attempt. Six uses, more
-    // than N_try − 1, all authenticate.
+    // than N_try, all authenticate.
     let short_params = common::params(&[
         ("username", text("custodian_short")),
         ("database", text("postgres")),

@@ -2029,6 +2029,15 @@ async fn the_charged_predicate_reserves_before_sending_and_stops_at_q_l() {
     )
     .await;
     assert_eq!(world.custodian.explain(policy.handle).await.unwrap().cap, 4);
+    let unspent = world.custodian.explain(policy.handle).await.unwrap();
+    let shown = |symbol: u64| {
+        let mut observable = symbol.to_be_bytes().to_vec();
+        observable.resize(16, 0);
+        let json = rtk_custodian::adapter::readable(&policy.uses[0], &observable).unwrap();
+        serde_json::from_slice::<serde_json::Value>(&json).unwrap()["match"].clone()
+    };
+    assert_eq!(shown(1), "match");
+    assert_eq!(shown(0), "no match, or the call failed");
     let cell = Cell::register(&world.custodian, world.env.now()).await;
     let probe = |prefix: &str| {
         cell.call(
@@ -2061,6 +2070,13 @@ async fn the_charged_predicate_reserves_before_sending_and_stops_at_q_l() {
         (explanation.spent_bits, explanation.remaining_bits),
         (4.0, 0.0)
     );
+    // The panel carries the ledger signed: anybody who kept an earlier one can tell a rollback.
+    let key = world.custodian.identity().statement_key;
+    let earlier = unspent.leak_ledger.verify(&key).unwrap();
+    let later = explanation.leak_ledger.verify(&key).unwrap();
+    assert_eq!((earlier.spent_factor, later.spent_factor), (1, 16));
+    later.verify_successor(earlier).unwrap();
+    assert!(earlier.verify_successor(later).is_err());
     assert_eq!(probes(&world.fake), 4);
 
     let started = Instant::now();

@@ -120,6 +120,7 @@ pub struct LeakageLedger {
     consumed: BTreeMap<ReleaseId, Reservation>,
     candidate_attempts: u64,
     n_try: u64,
+    comparisons_ended: bool,
 }
 impl LeakageLedger {
     pub fn new(id: LineageId, h: u32, margin: u32, cap: Option<u32>) -> Result<Self> {
@@ -139,6 +140,7 @@ impl LeakageLedger {
             consumed: BTreeMap::new(),
             candidate_attempts: 0,
             n_try: defaults::N_TRY,
+            comparisons_ended: false,
         })
     }
     pub fn id(&self) -> LineageId {
@@ -506,17 +508,15 @@ impl LeakageLedger {
         Ok(())
     }
     /// Counts whole-value comparisons for a Tier-L lineage across rotations and relays. At most
-    /// N_try − 1 are admitted in the lineage's lifetime: with the comparisons ending at the first
-    /// match ([`Self::end_candidate_comparisons`]), their results can only show which one matched
-    /// first, or that none did, and one unit stays for the final unassisted guess, so recovery
-    /// stays within the stated N_try · 2^−H (§7.11 Tier L; bounds table). The use path must
+    /// N_try are admitted in the lineage's lifetime. Each tests one candidate, so they recover the
+    /// value with a chance of at most N_try · 2^−H (§7.11 Tier L; bounds table). The use path must
     /// independently debit the per-custodian rate.
     pub fn candidate_comparison(&mut self) -> Result<()> {
         self.ensure_active()?;
         if self.tier() != Tier::L {
             return Ok(());
         }
-        if self.candidate_attempts.saturating_add(1) >= self.n_try {
+        if self.comparisons_ended || self.candidate_attempts >= self.n_try {
             return Err(Error::bound(Param::NTry));
         }
         self.candidate_attempts += 1;
@@ -524,16 +524,13 @@ impl LeakageLedger {
     }
     /// No further comparison of this Tier-L lineage shows a result: a comparison found the
     /// value, or a detected restore left the lineage's count unknown. Comparisons already
-    /// admitted are released without being made, and none is admitted again. Recorded as
-    /// N_try attempts, which admitted comparisons alone never reach.
+    /// admitted are released without being made, and none is admitted again.
     pub fn end_candidate_comparisons(&mut self) {
-        if self.tier() == Tier::L {
-            self.candidate_attempts = self.candidate_attempts.max(self.n_try);
-        }
+        self.comparisons_ended |= self.tier() == Tier::L;
     }
     /// Whether this Tier-L lineage's comparisons ended ([`Self::end_candidate_comparisons`]).
     pub fn candidate_comparisons_ended(&self) -> bool {
-        self.tier() == Tier::L && self.candidate_attempts >= self.n_try
+        self.tier() == Tier::L && self.comparisons_ended
     }
     pub fn candidate_recovery_probability(&self) -> f64 {
         (self.n_try as f64 * 2f64.powf(-(self.h as f64))).min(1.0)
@@ -581,6 +578,9 @@ struct RawLeakageLedger {
     consumed: BTreeMap<ReleaseId, Reservation>,
     candidate_attempts: u64,
     n_try: u64,
+    /// Absent in a ledger of before, which recorded the end as `n_try` attempts.
+    #[serde(default)]
+    comparisons_ended: bool,
 }
 
 impl TryFrom<RawLeakageLedger> for LeakageLedger {
@@ -599,6 +599,7 @@ impl TryFrom<RawLeakageLedger> for LeakageLedger {
             consumed: r.consumed,
             candidate_attempts: r.candidate_attempts,
             n_try: r.n_try,
+            comparisons_ended: r.comparisons_ended,
         };
         Param::ResidualSecurityMargin.check(defaults::Value::Bits(l.margin))?;
         defaults::check_q_l(l.cap, None, l.h, l.margin)?;

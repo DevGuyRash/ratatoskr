@@ -211,6 +211,11 @@ pub struct HttpOperation {
     pub json_body: bool,
 }
 
+/// What the two symbols of a credential predicate say. One bit leaves no symbol for a failed call
+/// (Appendix G), so the lower one names both of its meanings and never reads as a plain "no".
+pub const MATCH: &str = "match";
+pub const NO_MATCH: &str = "no match, or the call failed";
+
 /// A deliberately admitted charged credential predicate (C2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PredicateSpec {
@@ -391,7 +396,10 @@ impl OperationManifest {
             }
             return Ok(Projection::new(
                 self.name,
-                vec![(predicate.field, ProjectedValue::Boolean(symbol == 1))],
+                vec![(
+                    predicate.field,
+                    ProjectedValue::Text(if symbol == 1 { MATCH } else { NO_MATCH }.to_owned()),
+                )],
             ));
         }
         if symbol == 0 {

@@ -50,6 +50,9 @@ pub struct Explanation {
     pub remaining_bits: f64,
     /// The lineage cap Q_L.
     pub cap: u32,
+    /// The lineage's leak ledger as this custodian signed it now (§7.11). Of two statements the
+    /// later one shows no less spent.
+    pub leak_ledger: Signed<rtk_secrets::labels::LedgerStatement>,
     /// Revoked here.
     pub revoked: bool,
     /// Burned here (the envelope is deleted).
@@ -588,6 +591,7 @@ impl Custodian {
             spent_bits: panel.spent_bits,
             remaining_bits: panel.remaining_bits,
             cap: panel.cap,
+            leak_ledger: self.leak_ledger(record.lineage).await?,
             revoked: record.revoked,
             burned: record.envelope.is_none(),
             advice,
@@ -599,6 +603,28 @@ impl Custodian {
             spent,
             ledger,
         })
+    }
+
+    /// The lineage's leak ledger at this custodian's anchored head, signed.
+    async fn leak_ledger(
+        &self,
+        lineage: rtk_types::LineageId,
+    ) -> Result<Signed<rtk_secrets::labels::LedgerStatement>> {
+        let statement = self
+            .read(|state, durable| {
+                let ledger = state
+                    .registry
+                    .ledgers()
+                    .get(&lineage)
+                    .ok_or_else(|| Error::failed("lineage ledger"))?;
+                Ok(rtk_secrets::labels::LedgerStatement::capture(
+                    ledger,
+                    durable.anchor.head().sequence,
+                    self.now(),
+                ))
+            })
+            .await?;
+        Ok(Signed::sign(statement, self.inner.keys.device())?)
     }
 
     /// One page starting at `after` inclusive. Continue after the last sequence until empty.
@@ -686,7 +712,9 @@ fn authority_ceiling(
         None => "authority ceiling: account-wide".to_owned(),
     };
     if exchanges {
-        label.push_str("; its exchanges cannot be listed or looked up at the issuer: orphan possible");
+        label.push_str(
+            "; its exchanges cannot be listed or looked up at the issuer: orphan possible",
+        );
     }
     Some(label)
 }

@@ -593,9 +593,11 @@ enum Answers {
     Symbol,
 }
 impl Answers {
-    fn read(self, output: &[u8]) -> Option<serde_json::Value> {
+    fn read(self, clause: &UseClause, output: &[u8]) -> Option<serde_json::Value> {
         match self {
-            Self::Projection => serde_json::from_slice(output).ok(),
+            Self::Projection => {
+                serde_json::from_slice(&rtk_custodian::adapter::readable(clause, output)?).ok()
+            }
             #[cfg(feature = "egress-proxy")]
             Self::Response => {
                 let response: rtk_custodian::sidecar::HttpOutput =
@@ -856,9 +858,12 @@ impl<G: Gate> SecretUse<G> {
         let in_doubt = answer.in_doubt();
         let nothing_sent = before || answer.before_call;
         let mut used = match answer.result {
-            rtk_proto::UseResult::Done { output, .. } => wanted
-                .answers
-                .read(&output)
+            rtk_proto::UseResult::Done { output, .. } => record
+                .policy
+                .uses
+                .iter()
+                .find(|clause| clause.name == wanted.name)
+                .and_then(|clause| wanted.answers.read(clause, &output))
                 .map_or(Used::Unknown, Used::Done),
             _ if in_doubt => Used::Unknown,
             rtk_proto::UseResult::Refused(outcome) => Used::Refused(outcome),

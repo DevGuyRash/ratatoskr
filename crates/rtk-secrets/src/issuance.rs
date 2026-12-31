@@ -166,8 +166,7 @@ impl Instance {
         })
     }
     fn open(&self, now: Timestamp) -> bool {
-        !self.terminal
-            && !matches!(self.orphaned_until(), Some(Some(dead)) if now >= dead)
+        !self.terminal && !matches!(self.orphaned_until(), Some(Some(dead)) if now >= dead)
     }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -599,6 +598,7 @@ impl IssuanceBook {
                     revocable_with_evidence: false,
                     scope_confined: false,
                     authority_lifetime: None,
+                    longest_lifetime: None,
                 },
                 intent: detection,
                 state: detected,

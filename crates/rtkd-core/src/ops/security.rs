@@ -424,6 +424,10 @@ async fn secret(
         bits_spent: panel.spent_bits,
         bits_remaining: panel.remaining_bits,
         lifetime_cap: panel.cap,
+        leak_ledger: data_encoding::BASE64.encode(
+            &rtk_codec::to_vec(&panel.leak_ledger)
+                .map_err(|_| Error::malformed("leak ledger statement"))?,
+        ),
         statements,
         use_ledger: panel
             .ledger
