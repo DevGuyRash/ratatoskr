@@ -409,7 +409,13 @@ pub(crate) fn monitor_channel(state: &Path) -> Result<Option<rtk_kt::channel::Mo
         target_os = "freebsd",
         windows
     ))]
-    if Service::of_state(state).is_some() || Service::of_state(&state.canonicalize()?).is_some() {
+    if Service::of_state(state).is_some() || {
+        #[cfg(windows)]
+        let path = rtk_crypto::private_fs::canonical(state)?;
+        #[cfg(not(windows))]
+        let path = state.canonicalize()?;
+        Service::of_state(&path).is_some()
+    } {
         return configuration(Service::Endpoint, "release-history")?
             .map(|bytes| {
                 let history = rtk_codec::from_slice(&bytes)

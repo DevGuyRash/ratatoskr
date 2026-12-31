@@ -341,16 +341,18 @@ pub(super) async fn bind(path: impl AsRef<Path>, accounts: &[u32]) -> Result<Lis
             continue;
         }
         policies.push(if account == super::current_user_id() {
-            (name.clone(), format!("{owner}{container}{}", label(!container.is_empty())), None)
+            (
+                name.clone(),
+                format!("{owner}{container}{}", label(!container.is_empty())),
+                None,
+            )
         } else {
             let sid = account_sid(account)?;
             let client = entry(&format!("{CLIENT_ACCESS:#x}"), container_of(&sid));
             let label = label(!container.is_empty() || !client.is_empty());
             (
                 name_for(&name, &sid),
-                format!(
-                    "{owner}(A;;{CLIENT_ACCESS:#x};;;{sid}){container}{client}{label}"
-                ),
+                format!("{owner}(A;;{CLIENT_ACCESS:#x};;;{sid}){container}{client}{label}"),
                 Some(account),
             )
         });

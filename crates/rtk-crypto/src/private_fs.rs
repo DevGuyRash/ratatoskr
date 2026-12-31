@@ -134,8 +134,8 @@ fn create_new(path: &Path, mut options: OpenOptions) -> io::Result<File> {
 
 #[cfg(windows)]
 pub use windows::{
-    CONTAINERS, canonical, check_directory, check_file, check_parent, directory, in_container, lock_file, open,
-    restrict_empty_directory,
+    CONTAINERS, canonical, check_directory, check_file, check_parent, directory, in_container,
+    lock_file, open, restrict_empty_directory,
 };
 
 #[cfg(windows)]
