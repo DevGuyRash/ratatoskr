@@ -34,7 +34,7 @@ pub enum IdentityOutcome {
     /// This device is to be removed; the caller records it with the authority and the broker.
     RemovalDecided(DeviceId),
     /// This member is to be expelled; the caller, which holds the org's authority, does it.
-    ExpulsionDecided(PrincipalId),
+    ExpulsionDecided(Vec<PrincipalId>),
     /// The lost devices were removed and the replacement announced; its objection window is
     /// open until the given time.
     Recovered {
@@ -166,11 +166,20 @@ impl Endpoint {
                         )?;
                         Confirmed::Done(IdentityOutcome::RemovalDecided(device))
                     }
-                    IdentityDecision::Expel { member } => {
-                        ctx.tx
-                            .put(EXPULSION_DECIDED, member.as_bytes(), &confirmation)?;
-                        ctx.tx.put(EXPULSION_OPEN, member.as_bytes(), &ctx.now)?;
-                        Confirmed::Done(IdentityOutcome::ExpulsionDecided(member))
+                    IdentityDecision::Expel {
+                        member,
+                        agents: mut expelled,
+                        stays,
+                    } => {
+                        if !stays {
+                            expelled.insert(0, member);
+                        }
+                        for who in &expelled {
+                            ctx.tx
+                                .put(EXPULSION_DECIDED, who.as_bytes(), &confirmation)?;
+                            ctx.tx.put(EXPULSION_OPEN, who.as_bytes(), &ctx.now)?;
+                        }
+                        Confirmed::Done(IdentityOutcome::ExpulsionDecided(expelled))
                     }
                     IdentityDecision::Recover { lost_devices, .. } => {
                         replacement(ctx, &lost_devices)?;

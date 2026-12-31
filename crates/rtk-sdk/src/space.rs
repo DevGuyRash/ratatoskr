@@ -1781,6 +1781,8 @@ pub struct MemberClasses {
     /// This device's comparison with the listed peer. Absent on our own row.
     pub comparison: Option<rtk_kt::VerificationState>,
     pub principal: PrincipalId,
+    /// The member that added this agent (§4.2).
+    pub agent_of: Option<PrincipalId>,
     pub device: DeviceId,
     pub endpoint_reach: rtk_types::ReachClass,
     pub declared_enforcement: Option<rtk_types::EnforcementClass>,
@@ -1834,6 +1836,8 @@ fn member_classes(
         )?,
         comparison: crate::verification::member_view(ctx, record.space, epoch, member.device)?,
         principal: member.principal,
+        agent_of: crate::facts::load(ctx.tx, member.principal)?
+            .and_then(|facts| facts.credential.statement.agent_of),
         device: member.device,
         endpoint_reach: rtk_types::ReachClass::R3,
         declared_enforcement: declaration.as_ref().map(|d| d.enforcement),

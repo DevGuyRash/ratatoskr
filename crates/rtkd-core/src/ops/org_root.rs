@@ -47,6 +47,7 @@ pub(super) async fn dispatch(
                         principal,
                         kind: crate::founded_root::kind(member.credential.kind).into(),
                         name: names.get(&principal).or_else(|| handles.get(&principal)).cloned().or(member.credential.handle),
+                        agent_of: member.credential.agent_of,
                         first_device: member.device,
                         warning: if elsewhere {
                             Some("This organization's key signed the credential but this daemon has no record of issuing it. Check the principal ID with the member.".into())

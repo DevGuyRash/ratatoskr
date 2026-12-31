@@ -922,9 +922,22 @@ impl Endpoint {
                 None
             };
             let nonce = reserved.unwrap_or_else(|| opening(&ticket));
+            let added = match &reissue {
+                // Whose agent it is outlasts the loss of its keys.
+                Some((previous, _)) => crate::facts::load(ctx.tx, *previous)?
+                    .map(|facts| facts.credential.statement)
+                    .map(|held| crate::AddedAgent {
+                        agent_of: held.agent_of,
+                        may_add_agents: held.may_add_agents,
+                    })
+                    .unwrap_or_default(),
+                None => crate::parent_ticket::added(ctx, ticket.id)?,
+            };
             PrincipalCredential::check_home(principal, ticket.org, Some(nonce))?;
             let credential = Signed::sign(
                 PrincipalCredential {
+                    agent_of: added.agent_of,
+                    may_add_agents: added.may_add_agents,
                     recovery_receipts: Vec::new(),
                     external_roles: Vec::new(),
                     enrollment_passkey: presentation

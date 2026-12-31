@@ -215,7 +215,10 @@ impl Machine {
     /// Expel `member` from the organization this machine runs, as its operator who read what that
     /// does.
     fn expel(&self, member: &str) -> Value {
-        let expel = ["enroll", "--expel", member];
+        self.expel_with(member, &[])
+    }
+    fn expel_with(&self, member: &str, options: &[&str]) -> Value {
+        let expel = [&["enroll", "--expel", member], options].concat();
         let asked = self.rtk(&expel);
         assert_eq!(asked["reply"]["outcome"], "ceremony-required", "{asked}");
         let proposal = asked["reply"]["proposal_id"].as_str().unwrap();
@@ -233,6 +236,9 @@ impl Machine {
             confirmed["reply"]["outcome"], "durably-queued",
             "{confirmed}"
         );
+        if options.contains(&"--keep-principal") {
+            return confirmed;
+        }
         // Asked again, it finishes what might have been cut off.
         self.done(&expel)
     }
@@ -369,12 +375,15 @@ impl Server {
     }
     /// The same before anybody decided whom the agent hears.
     fn enroll_undecided_agent(&self) -> (Machine, Service, String) {
+        self.enroll_invited(&[])
+    }
+    fn enroll_invited(&self, kind: &[&str]) -> (Machine, Service, String) {
         let machine = self.join();
         let enrolled = machine.done(&[
             "--start-daemon",
             "enroll",
             "--ticket",
-            &self.invitation(&[]),
+            &self.invitation(kind),
         ]);
         assert!(enrolled["credential"].is_string(), "{enrolled}");
         let (service, principal) = machine.up();
@@ -622,7 +631,8 @@ fn agents_on_two_machines_talk_through_a_server_somebody_set_up() {
         ],
     );
     let running = server.run();
-    let (ada, ada_daemon, _) = server.enroll_agent();
+    let (ada, ada_daemon, ada_id) = server.enroll_invited(&["--may-add-agents"]);
+    ada.review_consent(&[]);
     let (bob, bob_daemon, bob_id) = server.enroll_agent();
 
     let space = open_direct(&ada, &bob_id);
@@ -673,7 +683,12 @@ fn agents_on_two_machines_talk_through_a_server_somebody_set_up() {
     assert!(answered, "what a running server took is not called saved");
 
     // Ada's machine can't certify a further agent. It asks the organization as the agent's parent
-    // (§4.2), and what it got for that doesn't stay on the disk.
+    // (§4.2), and what it got for that doesn't stay on the disk. Bob's agent wasn't allowed to.
+    let refused = bob.rtk(&["--agent", "erin", "up"]);
+    assert!(
+        refused.to_string().contains("--may-add-agents"),
+        "{refused}"
+    );
     let erin = ada.done(&["--agent", "erin", "up"]);
     let made: Vec<_> = std::fs::read_dir(ada.state.join("agents"))
         .unwrap()
@@ -687,7 +702,7 @@ fn agents_on_two_machines_talk_through_a_server_somebody_set_up() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|row| row["principal"] == erin["principal"]),
+            .any(|row| row["principal"] == erin["principal"] && row["agent_of"] == ada_id),
         "{roster}"
     );
     // A person or a service comes in by the operator's word alone.
@@ -1380,6 +1395,41 @@ fn a_person_enrolls_their_computer_and_writes_to_an_agent() {
     let refused = server.machine.rtk(&["enroll", "--expel", &myself]);
     assert_eq!(refused["reply"]["outcome"], "policy-denied", "{refused}");
     petra_daemon.stop();
+    ada_daemon.stop();
+    running.stop();
+}
+
+/// §4.2 and §4.7: what a member brought in goes with it in one step, or after it.
+#[test]
+fn an_expelled_members_agents_end_together() {
+    let server = Server::set_up(rtk_testkit::free_port());
+    let running = server.run();
+    let (ada, ada_daemon, ada_id) = server.enroll_invited(&["--may-add-agents"]);
+    let added = |name: &str| {
+        let agent = ada.done(&["--agent", name, "up"]);
+        agent["principal"].as_str().unwrap().to_owned()
+    };
+    let (erin, frank) = (added("erin"), added("frank"));
+    let listed = || server.machine.done(&["org-root", "members"]).to_string();
+    let expelled = server.machine.expel(&ada_id);
+    let note = expelled["note"].as_str().unwrap();
+    assert!(note.contains(&erin) && note.contains(&frank), "{note}");
+    let roster = listed();
+    assert!(
+        roster.contains(&erin) && !roster.contains(&format!("\"principal\":\"{ada_id}\"")),
+        "{roster}"
+    );
+    // Whoever is expelled brings in nobody any more.
+    let refused = ada.rtk(&["--agent", "gina", "up"]);
+    assert_ne!(refused["reply"]["status"], "completed", "{refused}");
+
+    let both = ["--with-agents", "--keep-principal"];
+    server.machine.expel_with(&ada_id, &both);
+    let roster = listed();
+    assert!(
+        !roster.contains(&erin) && !roster.contains(&frank),
+        "{roster}"
+    );
     ada_daemon.stop();
     running.stop();
 }

@@ -700,6 +700,7 @@ async fn only_a_redeemed_first_device_can_finish_after_ticket_expiry() {
                 recipient: native.public_key().to_bytes(),
                 principal: TicketPrincipal::Human,
                 lifetime: Some(DurationMs::from_mins(1)),
+                may_add_agents: false,
             }))
             .await,
         )
@@ -4632,8 +4633,13 @@ fn reissue_started_and_redeemed_since_backup_cannot_be_repeated() {
 async fn expel(daemon: &Clocked, a: &api::Api, principal: PrincipalId) {
     daemon.declare_separated().await;
     let proposal = proposed(
-        a.call::<ops::Enroll>(&enroll(EnrollLink::Expel { principal }))
-            .await,
+        a.call::<ops::Enroll>(&enroll(EnrollLink::Expel {
+            principal,
+            with_agents: false,
+            stolen_since: None,
+            keep_principal: false,
+        }))
+        .await,
         Outcome::CeremonyRequired,
     );
     in_force(
@@ -4795,6 +4801,7 @@ async fn run_reissue(case: Reissue) {
             recipient: native.public_key().to_bytes(),
             principal: TicketPrincipal::Agent,
             lifetime: None,
+            may_add_agents: false,
         }))
         .await,
     )

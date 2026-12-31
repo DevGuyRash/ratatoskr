@@ -654,6 +654,16 @@ pub enum EnrollLink {
     Expel {
         #[schemars(with = "Via<PrincipalId>")]
         principal: PrincipalId,
+        /// With all agents that came in through it, over all generations.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        with_agents: bool,
+        /// When the principal was stolen. The agents that came in through it since are expelled too.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(with = "Option<Via<Timestamp>>")]
+        stolen_since: Option<Timestamp>,
+        /// Expel these agents only. The principal stays, because its owner recovered it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        keep_principal: bool,
     },
     /// On the issuing device: cancel an invitation nobody used yet, so that nobody can.
     CancelTicket {
@@ -691,6 +701,9 @@ pub enum EnrollLink {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[schemars(with = "Option<Via<DurationMs>>")]
         lifetime: Option<DurationMs>,
+        /// For an agent: whether it may add agents of its own later (§4.2).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        may_add_agents: bool,
     },
     /// On the enrolling device: present the ticket with this device's locally generated key,
     /// as the first device of the principal it names. The native client seals the ticket's
@@ -1423,6 +1436,10 @@ pub struct OrgMember {
     pub principal: PrincipalId,
     pub kind: String,
     pub name: Option<String>,
+    /// The member that added this agent (§4.2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Via<PrincipalId>>")]
+    pub agent_of: Option<PrincipalId>,
     #[schemars(with = "Option<Via<DeviceId>>")]
     pub first_device: Option<DeviceId>,
     pub warning: Option<String>,

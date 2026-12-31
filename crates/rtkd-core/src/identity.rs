@@ -991,8 +991,11 @@ pub(crate) async fn confirm(
         IdentityOutcome::Recovered { left, .. } => crate::identity_authority::still_leaving(left),
         _ => None,
     };
-    if let IdentityOutcome::ExpulsionDecided(member) = outcome {
-        expel(runtime, &org_authority(runtime).await?, member).await?;
+    if let IdentityOutcome::ExpulsionDecided(members) = &outcome {
+        let authority = org_authority(runtime).await?;
+        for member in members {
+            expel(runtime, &authority, *member).await?;
+        }
     }
     // Publish the grown or shrunk device set, or the binding, at once; a failed publication is
     // retried by the next maintenance round, so it does not undo the completed decision. A space
@@ -1252,11 +1255,13 @@ pub(crate) async fn enroll_agent(
             let recipient = rtk_crypto::X25519Secret::generate(&mut rand_core::OsRng);
             let grant = owner
                 .endpoint()
-                .issue_enrollment_ticket(
+                .issue_operators_agent_ticket(
                     recipient.public_key(),
-                    rtk_proto::PrincipalKind::Agent,
-                    rtk_types::KeyCustody::PrincipalHeld,
                     None,
+                    rtk_sdk::AddedAgent {
+                        agent_of: Some(owner.principal()),
+                        may_add_agents: false,
+                    },
                 )
                 .await
                 .map_err(domain)?;
@@ -2497,10 +2502,25 @@ pub(crate) async fn enroll_link(
             recipient,
             principal,
             lifetime,
+            may_add_agents,
         } => {
+            if may_add_agents && !matches!(principal, TicketPrincipal::Agent) {
+                return Err(Error::malformed("only an agent is allowed to add agents"));
+            }
             let recipient = rtk_crypto::X25519Public::from_bytes(recipient);
             let founded = org_authority(runtime).await;
             let grant = match (founded, &principal, lifetime) {
+                (Ok(_), TicketPrincipal::Agent, _) => {
+                    // The organization lets it in, so it is nobody's agent.
+                    let added = rtk_sdk::AddedAgent {
+                        agent_of: None,
+                        may_add_agents,
+                    };
+                    endpoint
+                        .issue_operators_agent_ticket(recipient, lifetime, added)
+                        .await
+                        .map_err(domain)?
+                }
                 (Ok(_), ..) => {
                     let (kind, custody) = ticket_principal(principal)?;
                     endpoint
@@ -2510,7 +2530,7 @@ pub(crate) async fn enroll_link(
                 }
                 // A member brings in its own agents, for as long as the authority sets.
                 (Err(_), TicketPrincipal::Agent, None) => {
-                    crate::parent_ticket::request(runtime, recipient).await?
+                    crate::parent_ticket::request(runtime, recipient, may_add_agents).await?
                 }
                 (Err(error), ..) => return Err(error),
             };
@@ -2961,23 +2981,48 @@ pub(crate) async fn enroll_link(
                 },
             )
         }
-        EnrollLink::Expel { principal } => {
+        EnrollLink::Expel {
+            principal,
+            with_agents,
+            stolen_since,
+            keep_principal,
+        } => {
             let authority = org_authority(runtime).await?;
-            if principal == runtime.principal() {
+            let agents = if with_agents || stolen_since.is_some() {
+                let since = stolen_since.filter(|_| !with_agents);
+                endpoint
+                    .agents_through(principal, since)
+                    .await
+                    .map_err(domain)?
+            } else {
+                Vec::new()
+            };
+            if keep_principal && agents.is_empty() {
+                return Err(Error::refused(
+                    Outcome::NotFound,
+                    "no agent came in through this principal in that time that is still a member",
+                ));
+            }
+            if principal == runtime.principal() && !keep_principal {
                 return Err(Error::refused(
                     Outcome::PolicyDenied,
                     "the operator's own identity runs this organization",
                 ));
             }
-            if !crate::api::by_administrator()
-                && !endpoint
-                    .expulsion_decided(principal)
-                    .await
-                    .map_err(domain)?
-            {
+            let mut expelled = agents.clone();
+            if !keep_principal {
+                expelled.insert(0, principal);
+            }
+            let mut decided = true;
+            for who in &expelled {
+                decided &= endpoint.expulsion_decided(*who).await.map_err(domain)?;
+            }
+            if !crate::api::by_administrator() && !decided {
                 let proposal = endpoint
                     .prepare_identity_decision(rtk_sdk::identity_ops::IdentityDecision::Expel {
                         member: principal,
+                        agents,
+                        stays: keep_principal,
                     })
                     .await
                     .map_err(domain)?;
@@ -2990,13 +3035,35 @@ pub(crate) async fn enroll_link(
                     )),
                 );
             }
-            expel(runtime, &authority, principal).await?;
+            for who in &expelled {
+                expel(runtime, &authority, *who).await?;
+            }
+            // Whoever is left may be what a thief brought in, so the operator reads of them.
+            let left = match endpoint.agents_through(principal, None).await {
+                Ok(left) => left,
+                Err(error) => {
+                    rtk_env::log::failure(rtk_env::log::Step::Enrollment, &error.outcome());
+                    Vec::new()
+                }
+            };
+            let named = |of: &[rtk_types::PrincipalId]| {
+                let ids: Vec<_> = of.iter().map(ToString::to_string).collect();
+                ids.join(", ")
+            };
+            let mut note = format!(
+                "Expelled: {}. The server takes nothing from them and gives them nothing any more. They keep what they received before. In each of their spaces a member who may remove them does so by itself, within minutes of being online. `rtk space get` lists who still has to leave.",
+                named(&expelled)
+            );
+            if !left.is_empty() {
+                note.push_str(&format!(
+                    " Agents that came in through {principal} and are still members: {}. End them together with `rtk enroll --expel {principal} --with-agents --keep-principal`.",
+                    named(&left)
+                ));
+            }
             completed(
                 operation,
                 EnrollmentResult {
-                    note: Some(format!(
-                        "{principal} is expelled: the server takes nothing from it and gives it nothing any more. It keeps what it received before. In each of its spaces a member who may remove it does so by itself, within minutes of being online. `rtk space get` lists who still has to leave."
-                    )),
+                    note: Some(note),
                     ..result(runtime)
                 },
             )

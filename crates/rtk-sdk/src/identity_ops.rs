@@ -38,8 +38,16 @@ pub enum IdentityDecision {
     RotateDevice { device: DeviceId },
     /// Remove a device of this principal (§4.6, §4.7), where one of its devices decides.
     RemoveDevice { device: DeviceId },
-    /// As the org's identity authority, expel another member for good (§4.7).
-    Expel { member: PrincipalId },
+    /// As the org's identity authority, expel another member for good (§4.7), and with it the
+    /// `agents` that came in through it.
+    Expel {
+        member: PrincipalId,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        agents: Vec<PrincipalId>,
+        /// Only the agents go: whoever added them has recovered its own identity.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        stays: bool,
+    },
     /// Replace lost devices of this principal with a device this device admitted (§4.6, first
     /// loss case): the lost devices are removed and the replacement is announced in an
     /// objection window.
@@ -102,9 +110,26 @@ impl IdentityDecision {
             Self::RemoveDevice { device } => {
                 rtk_identity::render_device_removal(owner, *device, expiry)
             }
-            Self::Expel { member } => format!(
-                "Expel {member} from the organization that {owner} runs. The server takes nothing from it and gives it nothing any more, and it leaves every space. This cannot be taken back: to return, it enrolls with a new invitation, as somebody new.\n"
-            ),
+            Self::Expel {
+                member,
+                agents,
+                stays,
+            } => {
+                let ids: Vec<_> = agents.iter().map(ToString::to_string).collect();
+                let whom = match (stays, ids.is_empty()) {
+                    (_, true) => member.to_string(),
+                    (true, _) => format!("the agents that came in through {member}, which stays"),
+                    (false, _) => format!("{member} and the agents that came in through it"),
+                };
+                let list = if ids.is_empty() {
+                    String::new()
+                } else {
+                    format!("Agents: {}.\n", ids.join(", "))
+                };
+                format!(
+                    "Expel {whom} from the organization that {owner} runs. The server takes nothing from whoever is expelled and gives them nothing any more, and they leave every space. This cannot be taken back: to return, they enroll with a new invitation, as somebody new.\n{list}"
+                )
+            }
             Self::Recover {
                 principal,
                 lost_devices,
@@ -800,16 +825,25 @@ impl Endpoint {
                     *device != ctx.inner.device
                         && crate::facts::principal_of(ctx.tx, *device)? == Some(principal)
                 }
-                IdentityDecision::Expel { member } => {
-                    if crate::facts::load(ctx.tx, *member)?.is_none()
-                        && ctx
-                            .tx
-                            .get::<PrincipalId>(crate::resumption::UNMET, member.as_bytes())?
-                            .is_none()
-                    {
+                IdentityDecision::Expel {
+                    member,
+                    agents,
+                    stays,
+                } => {
+                    if *stays && agents.is_empty() {
                         return Err(Outcome::NotFound.into());
                     }
-                    *member != principal
+                    for who in std::iter::once(member).chain(agents) {
+                        if crate::facts::load(ctx.tx, *who)?.is_none()
+                            && ctx
+                                .tx
+                                .get::<PrincipalId>(crate::resumption::UNMET, who.as_bytes())?
+                                .is_none()
+                        {
+                            return Err(Outcome::NotFound.into());
+                        }
+                    }
+                    (*stays || *member != principal) && !agents.contains(&principal)
                 }
                 IdentityDecision::RotateDevice { device } => {
                     *device == ctx.inner.device

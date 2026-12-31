@@ -100,6 +100,9 @@ impl LoopbackDecision {
 #[derive(Clone, Debug, Default, Serialize)]
 #[serde(into = "RawConfig")]
 pub struct DaemonConfig(RawConfig);
+fn default_tickets(rules: &rtk_sdk::AgentTicketRules) -> bool {
+    *rules == Default::default()
+}
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct RawConfig {
@@ -125,6 +128,8 @@ struct RawConfig {
     activation: ActivationLimits,
     #[serde(skip_serializing_if = "ConsentConfig::is_default")]
     consent: ConsentConfig,
+    #[serde(rename = "agent-tickets", skip_serializing_if = "default_tickets")]
+    agent_tickets: rtk_sdk::AgentTicketRules,
     trust: TrustConfig,
     custodian: Option<RemoteCustodian>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -725,6 +730,10 @@ impl DaemonConfig {
     pub fn bounds(&self) -> &BTreeMap<Param, String> {
         &self.0.bounds
     }
+    /// Which members of the organization this daemon runs add agents, and how many (§4.2).
+    pub fn agent_tickets(&self) -> rtk_sdk::AgentTicketRules {
+        self.0.agent_tickets
+    }
     /// The security bounds this deployment chose (§3.9), active on the next start.
     pub fn security_bounds(&self) -> Result<rtk_types::SecurityBounds> {
         let mut chosen = rtk_types::SecurityBounds::default();
@@ -1250,6 +1259,11 @@ impl ConfigStore {
                 if next.consent() != current.config.consent() {
                     return Err(Error::denied(
                         "only the operator changes [consent], in the daemon.toml file (PRD §12.9)",
+                    ));
+                }
+                if next.agent_tickets() != current.config.agent_tickets() {
+                    return Err(Error::denied(
+                        "only the operator changes [agent-tickets], in the daemon.toml file (PRD §4.2)",
                     ));
                 }
                 let parent = this

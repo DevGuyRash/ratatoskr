@@ -34,6 +34,9 @@ pub struct Member {
     pub principal: PrincipalId,
     pub kind: PrincipalKind,
     pub handle: Option<String>,
+    /// The member that added this agent (§4.2).
+    pub agent_of: Option<PrincipalId>,
+    pub added_at: Timestamp,
     pub devices: Vec<DeviceId>,
 }
 
@@ -680,6 +683,8 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
                         principal,
                         kind: credential.kind,
                         handle: credential.handle,
+                        agent_of: credential.agent_of,
+                        added_at: credential.issued_at,
                         devices: record
                             .devices
                             .iter()
@@ -1262,8 +1267,17 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             .db
             .read::<crate::ReissueNotice>(key("reissue", &plan.principal)?)
             .await?;
+        // An agent that a member's device let in is that member's.
+        let agent_of = match (plan.kind, &certificate.statement.admitted_by) {
+            (PrincipalKind::Agent, Admitter::Device(device)) => {
+                self.db.read::<PrincipalId>(key("device", device)?).await?
+            }
+            _ => None,
+        };
         let credential = self
             .sign(PrincipalCredential {
+                agent_of,
+                may_add_agents: false,
                 recovery_receipts: Vec::new(),
                 external_roles: Vec::new(),
                 enrollment_passkey,

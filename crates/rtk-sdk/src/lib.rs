@@ -200,7 +200,9 @@ mod identity_link;
 mod identity_recovery;
 mod identity_ticket;
 mod parent_ticket;
-pub use parent_ticket::AgentTicketRequest;
+pub use parent_ticket::{
+    AddedAgent, AgentTicketRefusal, AgentTicketRequest, AgentTicketRules, MayAddAgents,
+};
 mod introduction;
 mod join;
 mod join_flow;
@@ -453,5 +455,5 @@ pub use space::{
 };
 pub use trust::{OrgRootStatement, RootDifference};
 pub use verification::VerifiedWithin;
-pub use who::{Name, Who};
+pub use who::{AgentOf, Name, Who};
 pub use wss::{EXPORTER_LABEL, WssConnector, WssTransport};

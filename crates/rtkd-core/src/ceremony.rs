@@ -48,10 +48,12 @@ pub(crate) fn people(
                 ..
             },
         )
-        | TypedDecision::MentionPull { sender: who, .. }
-        | TypedDecision::Identity(rtk_sdk::identity_ops::IdentityDecision::Expel { member: who }) => {
-            [*who].into()
-        }
+        | TypedDecision::MentionPull { sender: who, .. } => [*who].into(),
+        TypedDecision::Identity(rtk_sdk::identity_ops::IdentityDecision::Expel {
+            member,
+            agents,
+            ..
+        }) => agents.iter().copied().chain([*member]).collect(),
         TypedDecision::OutgoingInvitation { invitation } => [invitation.statement.invitee].into(),
         TypedDecision::DestinationGrowth(growth) => {
             growth.added.iter().map(|added| added.principal).collect()

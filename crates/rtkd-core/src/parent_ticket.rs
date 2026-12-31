@@ -10,7 +10,7 @@ use crate::{Error, Result};
 use rtk_api::dto::Rce;
 use rtk_identity::TicketGrant;
 use rtk_proto::Signed;
-use rtk_sdk::{AgentTicketRequest, TicketHandoff};
+use rtk_sdk::{AgentTicketRefusal, AgentTicketRequest, TicketHandoff};
 use rtk_types::{DurationMs, HasOutcome, Outcome};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -29,16 +29,19 @@ enum Relayed {
 enum Answer {
     Ticket(Rce<TicketGrant>),
     Refused(String),
+    /// The organization's rules for members that add agents stand against it.
+    NotGiven(AgentTicketRefusal),
 }
 
 /// Have `parent`'s organization issue a ticket whose bearer token only `recipient` opens.
 pub(crate) async fn request(
     parent: &EndpointRuntime,
     recipient: rtk_crypto::X25519Public,
+    may_add_agents: bool,
 ) -> Result<TicketGrant> {
     let asked = parent
         .endpoint()
-        .request_agent_ticket(recipient)
+        .request_agent_ticket(recipient, may_add_agents)
         .await
         .map_err(domain)?;
     let asked = Relayed::AgentTicket(
@@ -53,6 +56,10 @@ pub(crate) async fn request(
             outcome.parse().unwrap_or(Outcome::NotAdmitted),
             "the organization's identity authority did not issue a ticket for a further agent",
         )),
+        Ok(Answer::NotGiven(refusal)) => Err(Error::Explained {
+            outcome: refusal.outcome(),
+            reason: refusal.to_string(),
+        }),
         // An authority of an earlier release knows no such request.
         Err(_) => Err(Error::refused(
             Outcome::NotAdmitted,
@@ -64,7 +71,7 @@ pub(crate) async fn request(
 /// The same for an agent on this machine, whose daemon opens the token itself.
 pub(crate) async fn for_agent(parent: &EndpointRuntime) -> Result<TicketHandoff> {
     let recipient = rtk_crypto::X25519Secret::generate(&mut rand_core::OsRng);
-    let grant = request(parent, recipient.public_key()).await?;
+    let grant = request(parent, recipient.public_key(), false).await?;
     TicketHandoff::open(grant, &recipient).map_err(domain)
 }
 
@@ -80,10 +87,15 @@ pub(crate) async fn take(runtime: &EndpointRuntime, body: &[u8]) -> Option<Value
             .issue_agent_ticket(asked)
             .await
             .map_err(domain)?;
-        Rce::new(&grant).map_err(|_| Error::malformed("enrollment ticket"))
+        Ok::<_, Error>(match grant {
+            Ok(grant) => {
+                Answer::Ticket(Rce::new(&grant).map_err(|_| Error::malformed("enrollment ticket"))?)
+            }
+            Err(refusal) => Answer::NotGiven(refusal),
+        })
     };
     let answer = match issued.await {
-        Ok(grant) => Answer::Ticket(grant),
+        Ok(answer) => answer,
         Err(error) => Answer::Refused(error.outcome().to_string()),
     };
     serde_json::to_value(answer).ok()

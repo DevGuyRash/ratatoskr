@@ -840,7 +840,7 @@ async fn a_member_that_holds_no_authority_brings_in_an_agent_of_its_own() {
     let clock = common::OffClock::default();
     let pki = common::Pki::new(std::sync::Arc::new(clock.clone()));
     let operator = Member::enroll(&pki, 9381, PrincipalKind::Human).await;
-    let parent = Member::enroll(&pki, 9382, PrincipalKind::Agent).await;
+    let parent = Member::enroll(&pki, 9382, PrincipalKind::Human).await;
     let stranger = Member::enroll(&pki, 9383, PrincipalKind::Agent).await;
     let mut rng = SeededRng::from_u64(9384);
     let mut recipient = || rtk_crypto::X25519Secret::generate(&mut rng);
@@ -856,12 +856,15 @@ async fn a_member_that_holds_no_authority_brings_in_an_agent_of_its_own() {
     let key = recipient();
     let asked = stranger
         .endpoint
-        .request_agent_ticket(key.public_key())
+        .request_agent_ticket(key.public_key(), true)
         .await
         .unwrap();
     assert_eq!(issue(asked.clone()).await.err(), Some(Outcome::NotAdmitted));
     introduce(&operator, &parent).await;
     introduce(&operator, &stranger).await;
+    // Nobody allowed this agent to add agents.
+    let refused = issue(asked.clone()).await.unwrap().err();
+    assert_eq!(refused, Some(rtk_sdk::AgentTicketRefusal::NotAllowed));
     // A member can't ask in another one's name.
     let mut forged = asked;
     forged.statement.parent = parent.principal;
@@ -870,10 +873,10 @@ async fn a_member_that_holds_no_authority_brings_in_an_agent_of_its_own() {
 
     let asked = parent
         .endpoint
-        .request_agent_ticket(key.public_key())
+        .request_agent_ticket(key.public_key(), true)
         .await
         .unwrap();
-    let grant = issue(asked.clone()).await.unwrap();
+    let grant = issue(asked.clone()).await.unwrap().unwrap();
     assert_eq!(
         grant.ticket.issuer,
         rtk_identity::TicketIssuer::Principal(parent.principal)
@@ -881,7 +884,7 @@ async fn a_member_that_holds_no_authority_brings_in_an_agent_of_its_own() {
     assert_eq!(issue(asked).await.err(), Some(Outcome::CasConflict));
     let late = parent
         .endpoint
-        .request_agent_ticket(recipient().public_key())
+        .request_agent_ticket(recipient().public_key(), false)
         .await
         .unwrap();
     clock.advance(DurationMs::from_mins(11));
@@ -917,18 +920,62 @@ async fn a_member_that_holds_no_authority_brings_in_an_agent_of_its_own() {
     let identity = device.endpoint.install_link(approval).await.unwrap();
     assert_eq!(identity.credential.statement.principal_id, principal);
 
-    for _ in 1..16 {
-        let more = parent
-            .endpoint
-            .request_agent_ticket(recipient().public_key())
+    // Everybody reads whose agent it is.
+    let who = operator.endpoint.who(principal).await.unwrap();
+    assert_eq!(
+        who.agent_of,
+        Some(rtk_sdk::AgentOf::Member(parent.principal, None))
+    );
+    assert!(
+        who.to_string()
+            .contains(&format!("added by {}", parent.principal))
+    );
+
+    // Its parent allowed it to add agents. What it adds counts as its parent's, in one family.
+    let mut ask = async |member: &rtk_sdk::Endpoint| {
+        let key = recipient().public_key();
+        issue(member.request_agent_ticket(key, false).await.unwrap())
             .await
-            .unwrap();
-        issue(more).await.unwrap();
+            .unwrap()
+            .err()
+    };
+    let choose = async |from, per_day, live| {
+        let rules = rtk_sdk::AgentTicketRules {
+            from,
+            per_day,
+            live,
+        };
+        let set = operator.endpoint.configure_agent_tickets(rules).await;
+        set.unwrap();
+    };
+    use rtk_sdk::{AgentTicketRefusal as Refusal, MayAddAgents::*};
+    choose(Operator, 16, 64).await;
+    assert_eq!(ask(&parent.endpoint).await, Some(Refusal::OperatorAdds));
+    choose(People, 16, 64).await;
+    assert_eq!(ask(&device.endpoint).await, Some(Refusal::PeopleAdd));
+    choose(PeopleAndAllowedAgents, 16, 1).await;
+    assert_eq!(ask(&parent.endpoint).await, Some(Refusal::Live(1)));
+    choose(PeopleAndAllowedAgents, 16, 64).await;
+    for asked in 1..16 {
+        let member = if asked % 2 == 0 {
+            &parent.endpoint
+        } else {
+            &device.endpoint
+        };
+        assert_eq!(ask(member).await, None);
     }
-    let more = parent
+    for member in [&parent.endpoint, &device.endpoint] {
+        assert_eq!(ask(member).await, Some(Refusal::Day(16)));
+    }
+
+    let through = async |since| {
+        let agents = operator.endpoint.agents_through(parent.principal, since);
+        agents.await.unwrap()
+    };
+    assert_eq!(through(None).await, [principal]);
+    let later = operator
         .endpoint
-        .request_agent_ticket(recipient().public_key())
-        .await
-        .unwrap();
-    assert_eq!(issue(more).await.err(), Some(Outcome::Overloaded));
+        .now()
+        .saturating_add(DurationMs::from_mins(1));
+    assert!(through(Some(later)).await.is_empty());
 }
