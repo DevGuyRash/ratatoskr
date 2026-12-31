@@ -87,6 +87,7 @@ async fn slow_veiled_use_reaches_the_local_api_cli_and_mcp() {
         secrets: vec![SecretMount {
             handle,
             environment_name: "V".into(),
+            placement: Default::default(),
             destination: "veiled".into(),
         }],
     };

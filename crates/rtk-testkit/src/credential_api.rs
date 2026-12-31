@@ -74,6 +74,7 @@ impl CredentialApi {
             .route("/resource", get(resource))
             .route("/resource/workload/{sample}", get(measured_resource))
             .route("/resource/echo", get(echo))
+            .route("/resource/login", get(login).post(form_login))
             .route("/resource/named", get(named))
             .route("/resource/reflect", get(reflect))
             .route("/examplebucket/{key}", get(s3_object))
@@ -547,6 +548,34 @@ async fn echo(State(state): State<Arc<ApiState>>, headers: HeaderMap) -> (Status
             state.refused.fetch_add(1, Ordering::SeqCst);
             (StatusCode::UNAUTHORIZED, b"credential-refused".to_vec())
         }
+    }
+}
+
+/// The expected value as the password of `me` under HTTP Basic (RFC 7617).
+async fn login(State(state): State<Arc<ApiState>>, headers: HeaderMap) -> StatusCode {
+    let password = headers
+        .get("authorization")
+        .and_then(|header| header.as_bytes().strip_prefix(b"Basic "))
+        .and_then(|login| data_encoding::BASE64.decode(login).ok())
+        .and_then(|login| login.strip_prefix(b"me:").map(<[u8]>::to_vec));
+    logged_in(&state, password.as_deref())
+}
+
+/// The expected value as the field `password` of a form.
+async fn form_login(State(state): State<Arc<ApiState>>, body: axum::body::Bytes) -> StatusCode {
+    let password = url::form_urlencoded::parse(&body)
+        .find(|(field, _)| field == "password")
+        .map(|(_, password)| password.into_owned());
+    logged_in(&state, password.as_deref().map(str::as_bytes))
+}
+
+fn logged_in(state: &ApiState, password: Option<&[u8]>) -> StatusCode {
+    if password == Some(state.expected.as_slice()) {
+        state.authorized.fetch_add(1, Ordering::SeqCst);
+        StatusCode::OK
+    } else {
+        state.refused.fetch_add(1, Ordering::SeqCst);
+        StatusCode::UNAUTHORIZED
     }
 }
 

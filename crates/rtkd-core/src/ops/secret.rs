@@ -1747,6 +1747,30 @@ pub(super) fn use_clauses(
                 None,
             ),
         };
+        let process = matches!(
+            form,
+            ContainedForm::Env | ContainedForm::File | ContainedForm::Stdin
+        );
+        if process && !matches!(destination, Destination::Origin { .. }) {
+            return Err(Error::refused(
+                Outcome::UnsupportedForRecipient,
+                "a program gets a value itself only in a veiled use; name the origin it calls, and `rtk run` gives it a placeholder",
+            ));
+        }
+        match form {
+            ContainedForm::Env => crate::forms::check_variable(&position)?,
+            ContainedForm::File
+                if !position
+                    .strip_prefix("/tmp/")
+                    .is_some_and(crate::sandbox::valid_file_name)
+                    || position == "/tmp/rtk-proxy-ca.pem" =>
+            {
+                return Err(Error::malformed(
+                    "a run keeps the file with the placeholder in /tmp, by a plain name",
+                ));
+            }
+            _ => {}
+        }
         if input.require_charged {
             return Err(Error::refused(
                 Outcome::BoundViolated {

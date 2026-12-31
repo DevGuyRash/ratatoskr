@@ -94,7 +94,7 @@ impl SandboxRequest {
 }
 
 /// One plain path component, so a name can never lead out of the directory it is made in.
-fn valid_file_name(name: &str) -> bool {
+pub(crate) fn valid_file_name(name: &str) -> bool {
     (1..=64).contains(&name.len())
         && !name.starts_with('.')
         && name
@@ -184,6 +184,9 @@ pub struct ToolBootstrap {
     pub environment: BTreeMap<String, String>,
     /// Files the program finds at /tmp/<name>.
     pub files: BTreeMap<String, String>,
+    /// What the program reads from its standard input, in place of the gate.
+    #[serde(default)]
+    pub input: Option<String>,
 }
 impl ToolBootstrap {
     /// Release the program waiting at the other end of `gate`.
@@ -819,10 +822,11 @@ mod linux {
             return Ok(0);
         };
         let mut environment = request.environment.clone();
+        let mut input = None;
         if let Some(listener) = proxy_listener {
             crate::descriptor::send(std::io::stdin(), &listener)?;
             drop(listener);
-            environment = program::take_bootstrap(request)?;
+            (environment, input) = program::take_bootstrap(request)?;
         }
         let directory = if writable { "/workspace" } else { "/tmp" };
         program::become_program(
@@ -830,6 +834,7 @@ mod linux {
             &request.args,
             &environment,
             directory,
+            input,
         )
     }
     fn bind(source: &Path, target: &Path, readonly: bool) -> Result<()> {

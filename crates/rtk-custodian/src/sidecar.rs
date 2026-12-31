@@ -52,8 +52,11 @@ pub fn check_request(content: &[u8], clause: &UseClause) -> Result<()> {
 
 pub(crate) struct ContainedPlan {
     pub request: HttpUse,
-    pub form: ContainedForm,
-    pub position: String,
+    /// What the policy grants.
+    form: ContainedForm,
+    position: String,
+    /// Where the credential goes in this request.
+    slot: (ContainedForm, String),
     method_constraint: Option<String>,
     path_constraint: Option<String>,
 }
@@ -68,14 +71,6 @@ impl ContainedPlan {
         else {
             return Err(outside());
         };
-        if !matches!(
-            form,
-            ContainedForm::HttpHeader | ContainedForm::HttpBasic | ContainedForm::FormFill
-        ) {
-            // Local env/file/stdin provisioning is veiled; network tools use this HTTP path
-            // with a placeholder in their env/file/stdin, never a plaintext process secret.
-            return Err(Outcome::CapabilityAbsent.into());
-        }
         let mut request: HttpUse = rtk_codec::from_slice_with_limits(
             content,
             rtk_codec::Limits {
@@ -105,6 +100,7 @@ impl ContainedPlan {
             return Err(Error::denied("a header names another method or path"));
         }
         Ok(Self {
+            slot: request.slot(*form, position)?,
             request,
             form: *form,
             position: position.clone(),
@@ -170,6 +166,39 @@ impl HttpUse {
             "ratatoskr.http-approval/1",
             &(slot, offset, intent),
         )?)
+    }
+
+    /// Where the credential of a use granted as `form` at `position` goes in this request. A
+    /// program whose variable, file or input holds the placeholder (§7.11 "Process forms") decides
+    /// that itself: it is the one header or form field it put the placeholder in.
+    fn slot(&self, form: ContainedForm, position: &str) -> Result<(ContainedForm, String)> {
+        if !matches!(
+            form,
+            ContainedForm::Env | ContainedForm::File | ContainedForm::Stdin
+        ) {
+            return Ok((form, position.to_owned()));
+        }
+        let needle = self.placeholder.as_bytes();
+        let holds = |bytes: &[u8]| !needle.is_empty() && placeholder_offset(bytes, needle).is_ok();
+        let mut found = Vec::new();
+        for (name, value) in &self.headers {
+            if holds(value.as_bytes()) {
+                found.push((ContainedForm::HttpHeader, name.clone()));
+            } else if name.eq_ignore_ascii_case("authorization")
+                && decode_basic(value.as_bytes()).is_ok_and(|login| holds(&login))
+            {
+                found.push((ContainedForm::HttpBasic, String::new()));
+            }
+        }
+        found.extend(
+            url::form_urlencoded::parse(&self.body)
+                .filter(|(_, value)| value.as_bytes() == needle)
+                .map(|(field, _)| (ContainedForm::FormFill, field.into_owned())),
+        );
+        match found.as_slice() {
+            [slot] => Ok(slot.clone()),
+            _ => Err(outside()),
+        }
     }
 
     fn validate(&self) -> Result<()> {
@@ -262,15 +291,16 @@ fn substitute(
     let mut headers = clean_headers(&plan.request.headers)?;
     let mut body = Zeroizing::new(plan.request.body.clone());
     let placeholder = plan.request.placeholder.as_bytes();
-    match plan.form {
+    let (form, position) = &plan.slot;
+    match form {
         ContainedForm::HttpHeader | ContainedForm::HttpBasic => {
-            let name = if plan.form == ContainedForm::HttpBasic {
+            let name = if *form == ContainedForm::HttpBasic {
                 http::header::AUTHORIZATION
             } else {
-                HeaderName::from_bytes(plan.position.as_bytes()).map_err(|_| outside())?
+                HeaderName::from_bytes(position.as_bytes()).map_err(|_| outside())?
             };
             let old = headers.get(&name).ok_or_else(outside)?;
-            let new = if plan.form == ContainedForm::HttpBasic {
+            let new = if *form == ContainedForm::HttpBasic {
                 let decoded = Zeroizing::new(decode_basic(old.as_bytes())?);
                 let replaced = replace_once(&decoded, placeholder, value.expose())?;
                 Zeroizing::new(
@@ -295,7 +325,7 @@ fn substitute(
             let raw = std::str::from_utf8(value.expose()).map_err(|_| outside())?;
             body = Zeroizing::new(fill_form(
                 &body,
-                &plan.position,
+                position,
                 &plan.request.placeholder,
                 raw,
             )?);
@@ -466,7 +496,7 @@ impl Custodian {
             Method::from_bytes(plan.request.method.as_bytes()).map_err(|_| outside())?;
         let mut scrubber = Some(crate::scrub::Scrubber::for_kind(
             value.expose(),
-            if plan.form == ContainedForm::HttpBasic {
+            if plan.slot.0 == ContainedForm::HttpBasic {
                 rtk_types::SecretKind::Login
             } else {
                 rtk_types::SecretKind::Token
@@ -701,6 +731,45 @@ pub(crate) async fn send_raw(
     };
     tokio::pin!(operation, driver);
     tokio::select! { result = &mut operation => result, _ = &mut driver => operation.await }
+}
+
+/// §7.11 "Process forms": a tool that read its placeholder from a variable, a file or its input puts
+/// it where its service wants it, and in one place.
+#[test]
+fn a_programs_placeholder_is_found_in_the_one_place_it_was_put() {
+    let request = |headers: &[(&str, String)], body: &str| HttpUse {
+        origin: "https://example.org".into(),
+        method: "POST".into(),
+        path: "/resource".into(),
+        headers: headers
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), value.clone()))
+            .collect(),
+        body: body.into(),
+        placeholder: "placeholder-of-a-run".into(),
+    };
+    let bearer = ("x-api-key", "placeholder-of-a-run".to_owned());
+    let login = data_encoding::BASE64.encode(b"me:placeholder-of-a-run");
+    let basic = ("authorization", format!("Basic {login}"));
+    let form = "a=1&password=placeholder-of-a-run";
+    for (request, slot) in [
+        (
+            request(&[bearer.clone()], "a=1"),
+            Some((ContainedForm::HttpHeader, "x-api-key".to_owned())),
+        ),
+        (
+            request(&[basic], "a=1"),
+            Some((ContainedForm::HttpBasic, String::new())),
+        ),
+        (
+            request(&[], form),
+            Some((ContainedForm::FormFill, "password".to_owned())),
+        ),
+        (request(&[bearer], form), None),
+        (request(&[], "a=1"), None),
+    ] {
+        assert_eq!(request.slot(ContainedForm::File, "/tmp/key").ok(), slot);
+    }
 }
 
 #[test]

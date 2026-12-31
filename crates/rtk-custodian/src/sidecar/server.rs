@@ -1089,7 +1089,10 @@ async fn request_use(
         };
         // Invalid slots still follow the normal use refusal path. They cannot
         // match a normalized approval.
-        request.approval_digest(slot).unwrap_or(content_digest)
+        let slot = slot.map(|(form, position)| request.slot(*form, position));
+        slot.transpose()
+            .and_then(|slot| request.approval_digest(slot.as_ref()))
+            .unwrap_or(content_digest)
     };
     let original = request;
     let (authorize, permit) = oneshot::channel();

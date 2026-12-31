@@ -710,6 +710,7 @@ fn bootstrap(
         .map(|(name, value)| (name.to_owned(), value.to_owned()))
         .into(),
         files: [(CREDENTIAL_FILE.to_owned(), encode(credential)?.to_string())].into(),
+        input: None,
     })
 }
 

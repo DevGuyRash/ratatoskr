@@ -770,6 +770,88 @@ async fn pass_through_grants_follow_activation_and_rotation() {
     fixture.stop().await;
 }
 
+/// §7.11 "Process forms" and "Routing a credential-bearing tool": a tool runs unchanged wherever it
+/// reads its credential. It finds only a placeholder there, and the service gets the value where
+/// the tool put the placeholder.
+#[cfg(target_os = "linux")]
+async fn placed(form: serde_json::Value, flag: &str, tool: &str) {
+    let canary = Canary::generate(&mut rand_core::OsRng);
+    let scanner = CanaryScanner::new([Canary::new(canary.value().to_vec()).unwrap()]).unwrap();
+    let mut fixture = secret::Fixture::new(common::Backend::Sqlite, &canary).await;
+    let (handle, proposal) = fixture
+        .import_with(&canary, |metadata| {
+            let granted = &mut metadata["policy"]["contained_uses"][0];
+            granted["form"] = form;
+            granted["destination"]
+                .as_object_mut()
+                .unwrap()
+                .remove("method");
+        })
+        .await;
+    let confirmation = fixture.confirm(&proposal).await;
+    completed(fixture.daemon.call::<ops::Confirm>(&confirmation).await);
+    let pinned = fixture.api.origin();
+    let mut mount = format!("{handle}@{pinned}");
+    if flag != "--secret-stdin" {
+        mount.insert_str(0, "CREDENTIAL=");
+    }
+    // The tool shows what it was given, then uses it.
+    let tool = format!("{tool}\nprintf 'HELD=%s\\n' \"$key\"");
+    let arguments = [
+        "run", flag, &mount, "--", "/usr/bin/sh", "-ec", &tool, "tool", &pinned,
+    ];
+    let (status, response) = fixture.daemon.cli(&arguments, None).await;
+    assert!(status.success(), "run with {flag}: {response}");
+    let run: RunResult = serde_json::from_value(response["reply"]["result"].clone()).unwrap();
+    assert_eq!(run.exit, Some(0), "tool output: {}", run.output);
+    assert_eq!((fixture.api.authorized(), fixture.api.refused()), (1, 0));
+    let held = run.output.split("HELD=").nth(1).unwrap().trim();
+    assert!(!held.is_empty(), "the tool read something");
+    assert!(scanner.scan(run.output.as_bytes()).is_empty());
+    fixture.stop().await;
+}
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tool_that_reads_a_file_logs_in_with_http_basic() {
+    placed(
+        serde_json::json!({"kind": "http-basic"}),
+        "--secret-file",
+        r#"key=$(cat "$CREDENTIAL"); curl --fail --silent -u "me:$key" "$1/resource/login""#,
+    )
+    .await;
+}
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tool_that_reads_its_input_fills_a_form() {
+    placed(
+        serde_json::json!({"kind": "form-fill", "field": "password"}),
+        "--secret-stdin",
+        r#"key=$(cat); curl --fail --silent --data-urlencode "password=$key" "$1/resource/login""#,
+    )
+    .await;
+}
+/// The policy says where the program reads; the program says where its service wants the value.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_granted_file_holds_the_placeholder_at_its_own_path() {
+    placed(
+        serde_json::json!({"kind": "file", "path": "/tmp/service-key"}),
+        "--secret",
+        r#"key=$(cat /tmp/service-key); curl --fail --silent -H "Authorization: Bearer $key" "$1/resource""#,
+    )
+    .await;
+}
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_granted_input_holds_the_placeholder() {
+    placed(
+        serde_json::json!({"kind": "stdin"}),
+        "--secret",
+        r#"key=$(cat); curl --fail --silent -u "me:$key" "$1/resource/login""#,
+    )
+    .await;
+}
+
 /// SEC-7.11-REVOKE-BURN: revoking a secret stops its later uses. The creator's custodian stops
 /// first; the broker, as every deployment runs it, commits the revocation to the authority journal
 /// of the space.

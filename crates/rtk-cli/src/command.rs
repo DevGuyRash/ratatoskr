@@ -1106,6 +1106,12 @@ pub struct LinkPostArgs {
 pub struct RunArgs {
     #[arg(long = "secret", value_name = "NAME=HANDLE[@DESTINATION]")]
     pub secrets: Vec<String>,
+    /// As --secret, for a tool that reads its credential from a file. NAME holds the file's path.
+    #[arg(long = "secret-file", value_name = "NAME=HANDLE@ORIGIN")]
+    pub secret_files: Vec<String>,
+    /// As --secret, for a tool that reads its credential from its standard input.
+    #[arg(long = "secret-stdin", value_name = "HANDLE@ORIGIN")]
+    pub secret_stdin: Option<String>,
     #[arg(long, default_value = "X0")]
     pub enforcement: String,
     /// The monetary ledger (its RCE encoding in base64) a provider adapter's calls reserve
@@ -2776,9 +2782,16 @@ fn daemon_invocation(
 }
 
 fn parse_secret_mounts(args: &RunArgs) -> Result<Vec<SecretMount>, SurfaceError> {
+    let stdin = args.secret_stdin.as_ref();
+    // The input has no name; the field that names a variable needs one that is valid.
+    let stdin = stdin.map(|mount| format!("CREDENTIAL={mount}"));
+    let placed = |placement| move |value| (placement, value);
     args.secrets
         .iter()
-        .map(|value| {
+        .map(placed(SecretPlacement::Environment))
+        .chain(args.secret_files.iter().map(placed(SecretPlacement::File)))
+        .chain(stdin.iter().map(placed(SecretPlacement::Stdin)))
+        .map(|(placement, value)| {
             let (name, rest) = value.split_once('=').ok_or(SurfaceError::Malformed)?;
             if name.is_empty() || rest.is_empty() {
                 return Err(SurfaceError::Malformed);
@@ -2792,6 +2805,7 @@ fn parse_secret_mounts(args: &RunArgs) -> Result<Vec<SecretMount>, SurfaceError>
                 .map_err(|_| SurfaceError::Malformed)?;
             Ok(SecretMount {
                 environment_name: name.to_owned(),
+                placement,
                 handle,
                 destination: destination.to_owned(),
             })
@@ -2801,7 +2815,11 @@ fn parse_secret_mounts(args: &RunArgs) -> Result<Vec<SecretMount>, SurfaceError>
 
 fn run_invocation(args: &RunArgs) -> Result<Invocation, SurfaceError> {
     if let Some(raw) = &args.args {
-        if !args.command.is_empty() || !args.secrets.is_empty() {
+        if !args.command.is_empty()
+            || !args.secrets.is_empty()
+            || !args.secret_files.is_empty()
+            || args.secret_stdin.is_some()
+        {
             return Err(SurfaceError::Malformed);
         }
         return generic(

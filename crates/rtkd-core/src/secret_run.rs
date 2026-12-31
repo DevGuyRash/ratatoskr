@@ -51,6 +51,7 @@ pub(crate) mod implementation {
         sandbox::{SandboxRequest, ToolBootstrap},
         secret_proxy::{ProxyConnection, ProxyEvent, ProxyRequest},
     };
+    use rtk_api::dto::{SecretMount, SecretPlacement};
     use rtk_crypto::{KeyClass, OsRng, SigningKey};
     use rtk_custodian::protocol::{GateAnswer, GateCall, GateFacts, UseAnswer, UseCall};
     use rtk_proto::{Signed, UseEffect, UseRequest, UseResult};
@@ -1323,6 +1324,7 @@ pub(crate) mod implementation {
                 request
             }
         };
+        let place = Place::of(&clauses[0], mount, origin.is_some())?;
         let (mut tool, report) = Tool::launch(&peer, sandbox).await?;
         report.require_s2()?;
         // The caller's floor: a run never starts below the enforcement class it asked for.
@@ -1388,8 +1390,11 @@ pub(crate) mod implementation {
                 Some(_) => proxy.info.placeholder.clone(),
                 None => format!("{address}{}", rtk_custodian::sidecar::TYPED_USE_PATH),
             };
-            let environment = BTreeMap::from([("PATH".into(), PROGRAMS.into()), ("LANG".into(), "C".into()), (mount.environment_name.clone(), mounted), ("HTTPS_PROXY".into(), address.clone()), ("https_proxy".into(), address), ("CURL_CA_BUNDLE".into(), "/tmp/rtk-proxy-ca.pem".into()), ("SSL_CERT_FILE".into(), "/tmp/rtk-proxy-ca.pem".into()), ("REQUESTS_CA_BUNDLE".into(), "/tmp/rtk-proxy-ca.pem".into())]);
-            tool.release(&proxy, &ToolBootstrap { environment, files: BTreeMap::from([("rtk-proxy-ca.pem".into(), ca)]) }).await?;
+            let mut files = BTreeMap::from([("rtk-proxy-ca.pem".into(), ca)]);
+            let (variable, stdin) = place.hold(mounted, &mut files);
+            let mut environment = BTreeMap::from([("PATH".into(), PROGRAMS.into()), ("LANG".into(), "C".into()), ("HTTPS_PROXY".into(), address.clone()), ("https_proxy".into(), address), ("CURL_CA_BUNDLE".into(), "/tmp/rtk-proxy-ca.pem".into()), ("SSL_CERT_FILE".into(), "/tmp/rtk-proxy-ca.pem".into()), ("REQUESTS_CA_BUNDLE".into(), "/tmp/rtk-proxy-ca.pem".into())]);
+            environment.extend(variable.map(|held| (mount.environment_name.clone(), held)));
+            tool.release(&proxy, &ToolBootstrap { environment, files, input: stdin }).await?;
             let deadline = tokio::time::Instant::now() + proxy.info.request_deadline();
             let mut pending = next_event(proxy.clone());
             let ended = async {
@@ -1496,6 +1501,66 @@ pub(crate) mod implementation {
     /// `secret.use{use, parameters}` to its session naming any operation of the adapter the
     /// policy allows (no origin, no fixed parameters). `veiled` mounts the policy's veiled uses
     /// the same way: the tool names one, and its program runs in a fresh T-CELL cell.
+    /// Where the tool of a run finds its placeholder.
+    enum Place {
+        Environment,
+        /// A file in /tmp, by its name there.
+        File(String),
+        Stdin,
+    }
+    impl Place {
+        fn of(clause: &UseClause, mount: &SecretMount, pass_through: bool) -> Result<Self> {
+            use rtk_secrets::policy::ContainedForm;
+            let other = || {
+                Error::denied("the secret's policy grants another variable, file or input than this")
+            };
+            let asked = mount.placement;
+            if let UseForm::Contained { form, position, .. } = &clause.form {
+                let granted = match form {
+                    ContainedForm::Env if *position == mount.environment_name => {
+                        Some((SecretPlacement::Environment, Self::Environment))
+                    }
+                    ContainedForm::Env => return Err(other()),
+                    ContainedForm::File => {
+                        let name = position.strip_prefix("/tmp/").ok_or_else(other)?;
+                        Some((SecretPlacement::File, Self::File(name.to_owned())))
+                    }
+                    ContainedForm::Stdin => Some((SecretPlacement::Stdin, Self::Stdin)),
+                    _ => None,
+                };
+                if let Some((placement, place)) = granted {
+                    if asked != SecretPlacement::Environment && asked != placement {
+                        return Err(other());
+                    }
+                    return Ok(place);
+                }
+            }
+            match asked {
+                SecretPlacement::Environment => Ok(Self::Environment),
+                // The address of a typed use is no credential a tool would read there.
+                _ if !pass_through => Err(Error::malformed("a typed use has no placeholder")),
+                SecretPlacement::File => Ok(Self::File("rtk-credential".into())),
+                SecretPlacement::Stdin => Ok(Self::Stdin),
+            }
+        }
+        /// What the mount's variable holds, and the tool's standard input.
+        fn hold(
+            self,
+            placeholder: String,
+            files: &mut BTreeMap<String, String>,
+        ) -> (Option<String>, Option<String>) {
+            match self {
+                Self::Environment => (Some(placeholder), None),
+                Self::File(name) => {
+                    let path = format!("/tmp/{name}");
+                    files.insert(name, placeholder);
+                    (Some(path), None)
+                }
+                Self::Stdin => (None, Some(placeholder)),
+            }
+        }
+    }
+
     fn mount_clauses(policy: &rtk_secrets::policy::UsePolicy, destination: &str) -> Result<Mount> {
         let unknown = || {
             Error::refused(

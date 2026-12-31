@@ -143,6 +143,7 @@ mod machine {
         let gate = runtime.block_on(machine.release(&ToolBootstrap {
             environment,
             files: BTreeMap::new(),
+            input: None,
         }))?;
         let mut connections = machine
             .connections()
@@ -297,6 +298,7 @@ mod linux {
         ToolBootstrap {
             environment,
             files: BTreeMap::new(),
+            input: None,
         }
         .send(&mut gate)?;
         listener.set_nonblocking(false)?;

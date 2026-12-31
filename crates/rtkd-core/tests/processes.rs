@@ -825,6 +825,7 @@ fn a_program_gets_all_of_its_input(launcher: &SandboxLauncher, program: std::pat
     ToolBootstrap {
         environment: Default::default(),
         files: Default::default(),
+        input: None,
     }
     .send(&mut sent)
     .unwrap();
