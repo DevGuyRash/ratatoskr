@@ -864,6 +864,7 @@ impl EndpointRuntime {
                         rtk_proto::ControllerSet::new(1, controllers, 1, 2)
                             .map_err(first_identity)?,
                     ),
+                    objection_windows: Default::default(),
                     issued_at: Timestamp::from_millis(
                         now.as_millis()
                             .saturating_sub(DurationMs::from_secs(1).as_millis()),

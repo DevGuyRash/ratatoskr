@@ -1510,6 +1510,7 @@ fn org_enrollment_is_pinned_and_refused_for_human_principals() {
         org,
         handle: None,
         controller_set: None,
+        objection_windows: Default::default(),
         issued_at: Timestamp::from_millis(1),
         expiry: Timestamp::from_millis(1000),
     };

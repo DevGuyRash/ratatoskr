@@ -100,6 +100,7 @@ impl Org {
             postgres: None,
             restored: false,
             last_verified_journal_head: None,
+            bounds: Default::default(),
         };
         let org = Self {
             state,

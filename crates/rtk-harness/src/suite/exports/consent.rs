@@ -113,7 +113,7 @@ pub(super) fn loosening(
         bindings: std::slice::from_ref(&binding),
         kt_head_at: later,
         kt_max_staleness: bound,
-        window: DurationMs::from_hours(72),
+        windows: &DurationMs::from_hours(72).into(),
         suspect: &[],
         recorded: &[],
         verifier: None,

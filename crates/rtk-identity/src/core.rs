@@ -1201,6 +1201,7 @@ pub fn verify_principal_credential(
         || now < credential.issued_at
         || now >= credential.expiry
         || credential.expiry <= credential.issued_at
+        || !credential.objection_windows.is_valid()
     {
         return Err(IdentityError::NotAdmitted);
     }

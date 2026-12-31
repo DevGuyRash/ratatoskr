@@ -86,6 +86,7 @@ fn fixture() -> Fixture {
                 kind: PrincipalKind::Human,
                 handle: None,
                 controller_set: Some(controllers.clone()),
+                objection_windows: Default::default(),
                 issued_at: at(1),
                 expiry: at(1_000_000_000),
             },

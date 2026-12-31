@@ -744,7 +744,13 @@ fn recorded(
     let first_code = history::first_binding(entries, &first.statement)
         .and_then(|(_, binding, alone)| alone.then_some(binding.statement.key));
     let index = rtk_identity::JournalIndex::of(entries);
-    let initial = history::History::listed(first, first_code, now, &index)?;
+    let initial = history::History::listed(
+        first,
+        first_code,
+        credential.objection_windows.clone(),
+        now,
+        &index,
+    )?;
     let controllers = credential.controller_set.as_ref();
     let history = initial.follow(
         entries,
@@ -753,7 +759,7 @@ fn recorded(
         Some(root),
     )?;
     let set = &history.set;
-    let window = rtk_types::defaults::CONTROLLER_OBJECTION_WINDOW;
+    let windows = &credential.objection_windows;
     let mut found = Recoveries {
         codes: CodeHistory::new(set.recovery_key()),
         unusable: first_code.is_none(),
@@ -768,7 +774,7 @@ fn recorded(
             bindings: &[],
             kt_head_at: now,
             kt_max_staleness: rtk_types::defaults::KT_MAX_STALENESS,
-            window,
+            windows,
             suspect: &[],
             recorded: &[],
             verifier: None,
@@ -780,7 +786,7 @@ fn recorded(
             .is_some_and(|code| state.void_codes.contains(&code));
         state.recoveries
     } else {
-        rtk_identity::replay_recoveries(entries, owner, set, Some(root), window, now)?
+        rtk_identity::replay_recoveries(entries, owner, set, Some(root), windows, now)?
     };
     for entry in &history.facts.chain {
         let cert = &entry.certificate.statement;
@@ -877,8 +883,12 @@ where
     J: JournalStore + Clone + 'static,
 {
     use rtk_identity::{DeviceSetChange, IdentityRecord, RecoveryEventKind};
-    let window = rtk_types::defaults::CONTROLLER_OBJECTION_WINDOW;
     let directory = crate::kt::held(shared, principal).await?;
+    let windows = directory
+        .as_ref()
+        .and_then(|directory| directory.credentials.first())
+        .map(|credential| credential.objection_windows.clone())
+        .unwrap_or_default();
     let mut entries = Vec::new();
     let mut admissions = std::collections::HashSet::new();
     let mut first_spend = None;
@@ -1076,7 +1086,7 @@ where
                     announcement.statement.org,
                     announcement.statement.proposed_at,
                     at,
-                    window,
+                    windows.at(at),
                 ) else {
                     continue;
                 };

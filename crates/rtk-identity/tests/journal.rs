@@ -236,7 +236,7 @@ impl Principal {
                 bindings: &[],
                 kt_head_at: at(now),
                 kt_max_staleness: DurationMs::from_hours(1),
-                window: WINDOW,
+                windows: &WINDOW.into(),
                 suspect,
                 recorded: &[],
                 verifier: None,
@@ -317,6 +317,61 @@ fn the_window_runs_from_the_sequencers_time_never_from_the_signers() {
     // A journal entry sequenced after the replay's instant is not yet in effect.
     let early = p.replay(&set, &entries, &[], sequenced - 1);
     assert!(early.statements.is_empty());
+}
+
+/// PRD §3.9: a deployment may choose another window from 24 hours up. What was sequenced before that
+/// keeps the window it was made under, also for whoever reads the journal later.
+#[test]
+fn a_new_window_counts_only_for_what_is_sequenced_after_it() {
+    let p = Principal::new();
+    let set = p.set(2);
+    let windows = rtk_proto::ObjectionWindows::default()
+        .changed_to(DurationMs::from_hours(24), at(100 * HOUR))
+        .unwrap();
+    assert!(windows.extends(&rtk_proto::ObjectionWindows::default()) && windows.is_valid());
+    let later = windows
+        .changed_to(DurationMs::from_hours(48), at(500 * HOUR))
+        .unwrap();
+    assert!(later.extends(&windows) && !windows.extends(&later));
+    assert!(!rtk_proto::ObjectionWindows::from(DurationMs::from_hours(23)).is_valid());
+
+    for (sequenced, window) in [(90, 72), (100, 24), (300, 24)] {
+        let change = p.change(1, &[&p.controllers[0]], 1);
+        let entries = [JournaledIdentity {
+            position: 1,
+            sequenced_at: at(sequenced * HOUR),
+            event: IdentityEvent::Statement(change.clone()),
+        }];
+        let replay = |now: u64| {
+            replay_identity(
+                &entries,
+                &IdentityContext {
+                    owner: p.id,
+                    initial_set: &set,
+                    device_set: &p.devices,
+                    root: Some(&p.root),
+                    bindings: &[],
+                    kt_head_at: at(now),
+                    kt_max_staleness: DurationMs::from_hours(1),
+                    windows: &later,
+                    suspect: &[],
+                    recorded: &[],
+                    verifier: None,
+                },
+                at(now),
+            )
+            .unwrap()
+        };
+        let ends = (sequenced + window) * HOUR;
+        assert!(matches!(
+            state(&replay(ends - 1), &change),
+            StatementState::Pending(pending) if pending.window_ends == at(ends)
+        ));
+        assert_eq!(
+            state(&replay(ends), &change),
+            StatementState::Applied { at: at(ends) }
+        );
+    }
 }
 
 #[test]
@@ -1533,7 +1588,7 @@ fn a_change_signed_through_a_live_binding_keeps_its_effect_after_the_binding_end
                 bindings,
                 kt_head_at: at(now),
                 kt_max_staleness: DurationMs::from_hours(1),
-                window: WINDOW,
+                windows: &WINDOW.into(),
                 suspect: &[],
                 recorded: &[],
                 verifier: None,
@@ -1592,7 +1647,7 @@ fn a_change_signed_through_a_live_binding_keeps_its_effect_after_the_binding_end
             bindings: &[revoked],
             kt_head_at: at(200 * HOUR),
             kt_max_staleness: DurationMs::from_hours(1),
-            window: WINDOW,
+            windows: &WINDOW.into(),
             suspect: &[],
             recorded: &[],
             verifier: None,
@@ -1676,7 +1731,7 @@ fn a_journaled_binding_revocation_takes_effect_only_with_its_proof_at_its_positi
                 bindings,
                 kt_head_at: at(20 * HOUR),
                 kt_max_staleness: DurationMs::from_hours(1),
-                window: WINDOW,
+                windows: &WINDOW.into(),
                 suspect: &[],
                 recorded: &[],
                 verifier: None,
@@ -1934,7 +1989,7 @@ fn a_revocation_takes_effect_before_the_next_entry_of_the_journal_is_decided() {
                 bindings: &[first_binding.clone(), second_binding.clone()],
                 kt_head_at: at(20 * HOUR),
                 kt_max_staleness: DurationMs::from_hours(1),
-                window: WINDOW,
+                windows: &WINDOW.into(),
                 suspect: &[],
                 recorded: &[],
                 verifier: None,
@@ -2051,7 +2106,7 @@ fn a_binding_revocation_is_in_force_from_its_journal_position_also_in_the_same_i
                 bindings,
                 kt_head_at: at(90 * HOUR),
                 kt_max_staleness: DurationMs::from_hours(1),
-                window: WINDOW,
+                windows: &WINDOW.into(),
                 suspect: &[],
                 recorded,
                 verifier: None,
@@ -2197,7 +2252,7 @@ fn a_binding_counts_only_for_what_the_journal_holds_after_its_grant() {
                 bindings: std::slice::from_ref(binding),
                 kt_head_at: at(31 * HOUR),
                 kt_max_staleness: DurationMs::from_hours(1),
-                window: WINDOW,
+                windows: &WINDOW.into(),
                 suspect: &[],
                 recorded: &[],
                 verifier: None,
@@ -3461,7 +3516,7 @@ fn void(c: &Contested, devices: &DeviceSet, entries: &[(u64, IdentityEvent)]) ->
         .collect();
     let index = JournalIndex::of(&entries);
     let mut contested = ContestedDevices::default();
-    Objections::of(&index, c.p.id, WINDOW)
+    Objections::of(&index, c.p.id, WINDOW.into())
         .read(
             entries.len() - 1,
             true,
@@ -3596,9 +3651,16 @@ fn followed(
     };
     let index = JournalIndex::of(&entries);
     let mut contested = ContestedDevices::default();
-    let history = History::new(devices.clone(), first, at(200 * HOUR), false, &index)
-        .follow(&entries, &mut contested, Some(controllers), Some(&p.root))
-        .unwrap();
+    let history = History::new(
+        devices.clone(),
+        first,
+        WINDOW.into(),
+        at(200 * HOUR),
+        false,
+        &index,
+    )
+    .follow(&entries, &mut contested, Some(controllers), Some(&p.root))
+    .unwrap();
     (history.set, !contested.is_empty())
 }
 
@@ -3887,6 +3949,7 @@ fn a_premature_receipt_cannot_spend_a_code() {
             certificate: first.clone(),
             signer: p.device.verifying_key(),
         },
+        WINDOW.into(),
         at(91 * HOUR),
         false,
         &index,

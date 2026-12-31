@@ -98,6 +98,15 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         let body = body.clone();
         let approval = authorization.clone();
         let kept_certificate = openpgp_certificate.clone();
+        let authorized = rtk_identity::Authorized {
+            at: None,
+            windows: record
+                .enrollment
+                .credential
+                .statement
+                .objection_windows
+                .clone(),
+        };
         let now = self.clock.now();
         let binding = self
             .compute
@@ -151,7 +160,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
                         signed,
                         key,
                         now,
-                        None,
+                        authorized,
                         now,
                         staleness,
                         None,
@@ -167,7 +176,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
                             signed,
                             external,
                             now,
-                            None,
+                            authorized,
                             now,
                             staleness,
                             None,

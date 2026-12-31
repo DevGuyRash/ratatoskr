@@ -718,6 +718,11 @@ impl AgentDirectory {
                 .configure_security_bounds(bounds)
                 .await
                 .map_err(crate::ops::domain)?;
+            // The founder's own credential states the objection window; without the root it does so
+            // when it is renewed next.
+            if let Err(error) = crate::renewal::renew_own(&endpoint).await {
+                rtk_env::log::failure(rtk_env::log::Step::Enrollment, &error.outcome());
+            }
         }
         Ok(())
     }

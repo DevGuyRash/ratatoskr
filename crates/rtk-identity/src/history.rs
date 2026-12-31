@@ -127,6 +127,8 @@ pub struct DeviceLists {
     pub removals: Vec<DeviceRemoval>,
     pub rotations: Vec<KeyRotationRecord>,
     pub recovery_changes: Vec<RecoveryChange>,
+    /// The objection windows of the principal's credential.
+    pub objection_windows: rtk_proto::ObjectionWindows,
 }
 impl DeviceLists {
     /// Whether one of its lists is longer than anything that is recorded.
@@ -602,6 +604,7 @@ impl<'a> History<'a> {
     pub fn listed(
         first: &Signed<DeviceCertificate>,
         code: Option<VerifyingKey>,
+        windows: rtk_proto::ObjectionWindows,
         now: Timestamp,
         index: &'a JournalIndex<'a>,
     ) -> Result<Self> {
@@ -613,6 +616,7 @@ impl<'a> History<'a> {
                 certificate: first.clone(),
                 signer: first.statement.device_key,
             },
+            windows,
             now,
             false,
             index,
@@ -623,12 +627,14 @@ impl<'a> History<'a> {
     pub fn new(
         set: DeviceSet,
         first: ChainEntry,
+        windows: rtk_proto::ObjectionWindows,
         now: Timestamp,
         contradicted: bool,
         index: &'a JournalIndex<'a>,
     ) -> Self {
         let facts = DeviceLists {
             chain: vec![first],
+            objection_windows: windows,
             ..Default::default()
         };
         Self::start(set, facts, now, contradicted, index)
@@ -645,17 +651,13 @@ impl<'a> History<'a> {
         Self {
             listed: set.ever().count().saturating_sub(facts.chain.len()),
             known: Known::of(&facts),
+            objections: Objections::of(index, principal, facts.objection_windows.clone()),
             facts,
             set,
             of_removed: KeysOfRemoved::new(),
             now,
             contradicted,
             index,
-            objections: Objections::of(
-                index,
-                principal,
-                rtk_types::defaults::CONTROLLER_OBJECTION_WINDOW,
-            ),
             counted: Vec::new(),
             came: Vec::new(),
             applied: Vec::new(),
@@ -699,7 +701,7 @@ impl<'a> History<'a> {
                 bindings: &[],
                 kt_head_at: self.now,
                 kt_max_staleness: rtk_types::defaults::KT_MAX_STALENESS,
-                window: rtk_types::defaults::CONTROLLER_OBJECTION_WINDOW,
+                windows: &history.facts.objection_windows,
                 suspect: &[],
                 recorded: &[],
                 verifier: None,

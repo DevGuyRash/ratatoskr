@@ -345,6 +345,7 @@ pub async fn certify(directory: &Path) -> Result<()> {
             postgres: None,
             restored: false,
             last_verified_journal_head: None,
+            bounds: rtk_types::SecurityBounds::default(),
         },
     };
     print(&serde_json::json!({

@@ -58,6 +58,7 @@ security_bounds! {
     consent_freshness: Duration(DurationMs) = defaults::CONSENT_FRESHNESS, ConsentFreshness;
     burn_sync_max_staleness: Duration(DurationMs) = defaults::BURN_SYNC_MAX_STALENESS, BurnSyncMaxStaleness;
     external_key_status_polling: Duration(DurationMs) = defaults::EXTERNAL_KEY_STATUS_POLLING, ExternalKeyStatusPolling;
+    controller_objection_window: Duration(DurationMs) = defaults::CONTROLLER_OBJECTION_WINDOW, ControllerObjectionWindow;
 }
 
 impl SecurityBounds {

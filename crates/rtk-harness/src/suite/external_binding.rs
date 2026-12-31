@@ -152,6 +152,7 @@ fn monitored_binding(rng: &mut SeededRng) -> Result<ExternalRoleBinding, Error> 
                 kind: PrincipalKind::Human,
                 handle: None,
                 controller_set: Some(controllers),
+                objection_windows: Default::default(),
                 issued_at: validity_start,
                 expiry,
             },

@@ -12,6 +12,7 @@
 use rtk_crypto::SigningKey;
 use rtk_identity::{
     CredentialRenewal, IdentityEvent, IdentityRecord, renewal_due, replaces, to_renew,
+    window_differs,
 };
 use rtk_types::{HasOutcome, Outcome, PrincipalId, Timestamp};
 
@@ -177,7 +178,12 @@ impl Endpoint {
             let changed = certificate != &identity.authority;
             let certificate_due =
                 root.is_some() && to_renew(certificate.issued_at, certificate.expiry, ctx.now);
-            if !changed && !to_renew(held.issued_at, held.expiry, ctx.now) && !certificate_due {
+            let window = ctx.bounds()?.controller_objection_window();
+            if !changed
+                && !to_renew(held.issued_at, held.expiry, ctx.now)
+                && !window_differs(held, window, ctx.now)
+                && !certificate_due
+            {
                 return Ok(false);
             }
             let live = crate::trust::root(ctx, held.org)?;
@@ -202,7 +208,7 @@ impl Endpoint {
                 _ => certificate.clone(),
             };
             certificate.verify(&live, ctx.now)?;
-            let renewal = CredentialRenewal::sign(held, certificate, &authority, ctx.now)?;
+            let renewal = CredentialRenewal::sign(held, certificate, &authority, window, ctx.now)?;
             if !adopt(ctx, &renewal)? {
                 return Err(Outcome::PolicyInputStale.into());
             }
@@ -279,11 +285,14 @@ impl Endpoint {
             let facts = crate::facts::load(ctx.tx, principal)?
                 .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
             let held = &facts.credential.statement;
-            if !to_renew(held.issued_at, held.expiry, ctx.now) || !renewable(ctx, principal)? {
+            let window = ctx.bounds()?.controller_objection_window();
+            let due = to_renew(held.issued_at, held.expiry, ctx.now)
+                || window_differs(held, window, ctx.now);
+            if !due || !renewable(ctx, principal)? {
                 return Ok(None);
             }
             let certificate = ctx.identity()?.authority;
-            match CredentialRenewal::sign(held, certificate, &authority, ctx.now) {
+            match CredentialRenewal::sign(held, certificate, &authority, window, ctx.now) {
                 Ok(renewal) => Ok(Some(IdentityRecord::Renewal(renewal))),
                 Err(error) => {
                     tracing::warn!(target: "rtk_sdk", %principal, outcome = %error.outcome(), "a credential could not be renewed");

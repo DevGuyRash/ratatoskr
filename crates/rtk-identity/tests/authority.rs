@@ -50,6 +50,7 @@ fn org_enrolled_device_set_cannot_be_relabelled_by_another_org_credential() {
         kind: PrincipalKind::Agent,
         handle: None,
         controller_set: None,
+        objection_windows: Default::default(),
         issued_at: Timestamp::from_millis(1),
         expiry: Timestamp::from_millis(1000),
     };

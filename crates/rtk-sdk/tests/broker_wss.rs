@@ -344,6 +344,7 @@ async fn authenticated_control_requests_correlate_concurrent_replies_and_preserv
             org: pki.org,
             handle: None,
             controller_set: None,
+            objection_windows: Default::default(),
             issued_at: pki.now(),
             expiry: pki.now().saturating_add(DurationMs::from_days(1)),
         },

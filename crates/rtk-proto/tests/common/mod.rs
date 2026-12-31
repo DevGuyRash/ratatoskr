@@ -1011,6 +1011,7 @@ pub fn principal_credential(keys: &Keys) -> PrincipalCredential {
             )
             .unwrap(),
         ),
+        objection_windows: Default::default(),
         issued_at: T0,
         expiry: at(86_400_000),
     }

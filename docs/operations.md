@@ -926,6 +926,19 @@ Keep the TLS public key when renewing a certificate. Wait for the new Shlink ver
 
 If the check fails at creation, share the original link or make a new one after the service recovers. Revoking a link stops serving at the broker even if its short URL remains. On the creating device, `rtk link get <link>` shows `short_url` and `short_url_cleanup` when removal is unconfirmed. Look for the last failure in `shortener_outcome`. The daemon retries after four seconds and doubles the wait up to one hour. A restart resets the wait. A withdrawn or expired key stops automatic cleanup. Check the mapping in Shlink before removing it by hand. Leave an alias that now points elsewhere alone.
 
+## Choose stricter security bounds
+
+Some guarantees rest on a limit. You may make each limit stricter, and never looser. State it in the `[bounds]` section of the configuration of the `rtkd` that it is for, and start that `rtkd` again:
+
+```toml
+[bounds]
+controller-objection-window = "96h"
+```
+
+A value outside the limit, or a bound that a deployment cannot set, stops the start with `bound-violated` and the name of the bound.
+
+- `controller-objection-window` is how long a person can object to a change of their controllers or to a recovery. It is 72 hours, and at least 24. The founder's `rtkd` writes it into the credentials that it issues, and members follow their credential. A principal gets the new value within a day where the founder's `rtkd` keeps the keys, and with the next renewal, after 20 days at the latest, where an authority service does. What was journaled before keeps the window it began with. For an authority service the value stands in its own configuration, in milliseconds: `"bounds": {"controller-objection-window": 345600000}`.
+
 ## What is not there yet
 
 Plan around these. [The register](FOLLOWUPS.md#setting-up-a-server) has the rest, with what to do by hand.

@@ -34,6 +34,7 @@ fn credentials_require_a_pinned_root_valid_signature_and_current_interval() {
             kind: PrincipalKind::Human,
             handle: None,
             controller_set: None,
+            objection_windows: Default::default(),
             issued_at: at(2),
             expiry: at(100),
         },

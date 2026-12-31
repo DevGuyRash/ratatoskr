@@ -833,6 +833,24 @@ enum Grant {
     AfterWindow(crate::JournalPoint),
 }
 
+/// Where a journal holds a binding's authorization, if one decided it, and the objection windows of
+/// its principal, by which one key's signature waits (§12.9).
+#[derive(Clone, Debug, Default)]
+pub struct Authorized {
+    pub at: Option<crate::JournalPoint>,
+    pub windows: rtk_proto::ObjectionWindows,
+}
+
+/// Under the shipped window.
+impl From<Option<crate::JournalPoint>> for Authorized {
+    fn from(at: Option<crate::JournalPoint>) -> Self {
+        Self {
+            at,
+            ..Self::default()
+        }
+    }
+}
+
 impl Grant {
     /// Where the binding comes into force, given where the journal holds its authorization:
     /// nowhere earlier than that, and `None` for a binding decided by time alone at once.
@@ -858,6 +876,7 @@ fn authorize_role_binding(
     authorization: &SignedControllerStatement,
     now: Timestamp,
     at: crate::JournalPoint,
+    window: DurationMs,
     kt_head_at: Timestamp,
     kt_max_staleness: DurationMs,
     verifier: Option<&dyn crate::WebAuthnVerifier>,
@@ -894,10 +913,7 @@ fn authorize_role_binding(
         return Ok(Grant::AtOnce);
     }
     if count == 1 {
-        let ends = crate::controller::objection_window_end(
-            at.at,
-            rtk_types::defaults::CONTROLLER_OBJECTION_WINDOW,
-        )?;
+        let ends = crate::controller::objection_window_end(at.at, window)?;
         // A binding that would expire before it comes into force authorizes nothing.
         if ends >= attestation.expiry {
             return Err(IdentityError::PolicyDenied);
@@ -1159,10 +1175,14 @@ impl ExternalRoleBinding {
         authorization: &SignedControllerStatement,
         verifier: &dyn crate::external::WebAuthnVerifier,
         now: Timestamp,
-        authorized: Option<crate::JournalPoint>,
+        authorized: impl Into<Authorized>,
         kt_head_at: Timestamp,
         kt_max_staleness: DurationMs,
     ) -> Result<Self, IdentityError> {
+        let Authorized {
+            at: authorized,
+            windows,
+        } = authorized.into();
         let at = authorized.unwrap_or(now.into());
         let role = validate_role_binding(
             &attestation,
@@ -1180,6 +1200,7 @@ impl ExternalRoleBinding {
             authorization,
             now,
             at,
+            windows.at(at.at),
             kt_head_at,
             kt_max_staleness,
             Some(verifier),
@@ -1243,11 +1264,12 @@ impl ExternalRoleBinding {
         authorization: &SignedControllerStatement,
         verifier: &dyn crate::external::WebAuthnVerifier,
         now: Timestamp,
-        authorized: Option<crate::JournalPoint>,
+        authorized: impl Into<Authorized>,
         kt_head_at: Timestamp,
         kt_max_staleness: DurationMs,
     ) -> Result<(), IdentityError> {
-        let decided = authorized.map_or(now, |point| point.at);
+        let authorized = authorized.into();
+        let decided = authorized.at.map_or(now, |point| point.at);
         if self.revoked.is_some()
             || decided >= self.expiry
             || attestation.validity_start > decided
@@ -1318,7 +1340,7 @@ impl ExternalRoleBinding {
         authorization: &SignedControllerStatement,
         external_key: &VerifyingKey,
         now: Timestamp,
-        authorized: Option<crate::JournalPoint>,
+        authorized: impl Into<Authorized>,
         kt_head_at: Timestamp,
         kt_max_staleness: DurationMs,
         external_key_expiry: Option<Timestamp>,
@@ -1328,6 +1350,10 @@ impl ExternalRoleBinding {
         {
             return Err(IdentityError::PolicyDenied);
         }
+        let Authorized {
+            at: authorized,
+            windows,
+        } = authorized.into();
         let at = authorized.unwrap_or(now.into());
         let grant = authorize_role_binding(
             principal,
@@ -1338,6 +1364,7 @@ impl ExternalRoleBinding {
             authorization,
             now,
             at,
+            windows.at(at.at),
             kt_head_at,
             kt_max_staleness,
             verifier,
@@ -1375,12 +1402,16 @@ impl ExternalRoleBinding {
         authorization: &SignedControllerStatement,
         external_openpgp: Option<(&crate::OpenPgpCert, &[u8])>,
         now: Timestamp,
-        authorized: Option<crate::JournalPoint>,
+        authorized: impl Into<Authorized>,
         kt_head_at: Timestamp,
         kt_max_staleness: DurationMs,
         external_key_expiry: Option<Timestamp>,
         verifier: Option<&dyn crate::WebAuthnVerifier>,
     ) -> Result<Self, IdentityError> {
+        let Authorized {
+            at: authorized,
+            windows,
+        } = authorized.into();
         let at = authorized.unwrap_or(now.into());
         let grant = authorize_role_binding(
             principal,
@@ -1391,6 +1422,7 @@ impl ExternalRoleBinding {
             authorization,
             now,
             at,
+            windows.at(at.at),
             kt_head_at,
             kt_max_staleness,
             verifier,
@@ -1620,7 +1652,7 @@ impl ExternalRoleBinding {
         authorization: &SignedControllerStatement,
         external_openpgp: Option<(&crate::OpenPgpCert, &[u8])>,
         now: Timestamp,
-        authorized: Option<crate::JournalPoint>,
+        authorized: impl Into<Authorized>,
         kt_head_at: Timestamp,
         kt_max_staleness: DurationMs,
         external_key_expiry: Option<Timestamp>,
@@ -1629,6 +1661,10 @@ impl ExternalRoleBinding {
         let ControllerStatementBody::RoleBinding(binding) = &authorization.statement.body else {
             return Err(IdentityError::PolicyDenied);
         };
+        let Authorized {
+            at: authorized,
+            windows,
+        } = authorized.into();
         let at = authorized.unwrap_or(now.into());
         if validity_start == self.validity_start
             && expiry == self.expiry
@@ -1666,6 +1702,7 @@ impl ExternalRoleBinding {
             authorization,
             now,
             at,
+            windows.at(at.at),
             kt_head_at,
             kt_max_staleness,
             verifier,
