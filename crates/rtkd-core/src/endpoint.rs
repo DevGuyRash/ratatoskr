@@ -476,6 +476,21 @@ async fn with_partners(
             }
         }
     };
+    let lists = async {
+        let mut tick = tokio::time::interval(PARTNER_LOG_INTERVAL);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tick.tick().await;
+            if let Err(error) = endpoint.refresh_partner_lists().await {
+                rtk_env::log::note!(
+                    Warn,
+                    rtk_env::log::Step::Discovery,
+                    "could not read the installed partners for admission checks",
+                    outcome = error.outcome()
+                );
+            }
+        }
+    };
     let logs = async {
         let mut tick = tokio::time::interval(PARTNER_LOG_INTERVAL);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -489,6 +504,7 @@ async fn with_partners(
     tokio::select! {
         () = servers => {}
         () = logs => {}
+        () = lists => {}
         () = dated => {}
     }
 }

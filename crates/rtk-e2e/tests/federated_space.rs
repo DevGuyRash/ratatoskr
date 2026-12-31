@@ -2216,9 +2216,9 @@ async fn a_loss_at_home_is_noticed_beside_a_partners_space() {
     world.close([alice, bob]).await;
 }
 
-/// Alice's org lists two partners. Neither may know the other, so a space has people of one of them.
+/// Alice cannot infer that her two partners trust one another.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_space_has_people_of_two_orgs_at_most() {
+async fn a_third_organization_waits_for_mutual_trust() {
     logged();
     let world = World::peered().await;
     let (alice, bob, space) = together(&world, true).await;
@@ -2236,7 +2236,7 @@ async fn a_space_has_people_of_two_orgs_at_most() {
         .await
         .unwrap();
     let refused = endpoint.invite(space, carol.principal).await.unwrap_err();
-    assert_eq!(refused.outcome(), Outcome::CapabilityAbsent);
+    assert_eq!(refused.outcome(), Outcome::PolicyInputStale);
     talk(&alice, &bob, space).await;
     world.close([alice, bob]).await;
 }

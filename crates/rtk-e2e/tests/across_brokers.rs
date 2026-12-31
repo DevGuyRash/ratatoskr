@@ -593,6 +593,7 @@ async fn two_partners(backend: Backend) {
     let mut alice = orgs.pop().unwrap();
     let host = host.unwrap();
     bob.apart = Some(provisioned::device_key(&mut bob.daemon).await);
+    carol.apart = Some(provisioned::device_key(&mut carol.daemon).await);
     let (org, person, number) = homes::home(alice.daemon.state.path());
     assert_eq!(org, service.org);
     assert_eq!(person.to_string(), alice.principal);
@@ -662,6 +663,15 @@ async fn two_partners(backend: Backend) {
         "{waiting}"
     );
     assert_eq!(carol.done(&["airlock", "list"]).await["held"], json!([]));
+    // Each partner publishes exactly what its operator installed. The third
+    // organization can now enter the same MLS group through the ordinary CLI.
+    for org in [&alice, &bob, &carol] {
+        std::fs::copy(
+            org.daemon.state.path().join(rtkd_core::partners::FILE),
+            org.site.state.join(rtk_broker::config::PUBLIC_PARTNERS),
+        )
+        .unwrap();
+    }
     bob.start().await;
     // No second dm command. Maintenance retries the original request.
     let direct = bob.accepts(&alice, None).await;
@@ -704,6 +714,16 @@ async fn two_partners(backend: Backend) {
         other.says(group, message).await;
         alice.hears(message).await;
     }
+    eventually("mutual partner pins permit a third home", || async {
+        let reply = bob.reply(&["invite", &east, &carol.principal]).await;
+        (reply["status"] == "completed").then_some(())
+    })
+    .await;
+    carol.accepts(&bob, Some(&east)).await;
+    carol.is_in(&east, &bob).await;
+    carol.says(&east, "one group across three homes").await;
+    alice.hears("one group across three homes").await;
+    bob.hears("one group across three homes").await;
     let live = service.kt_entry(&host, person).await.unwrap();
     assert!(
         live.credentials

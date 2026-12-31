@@ -3728,7 +3728,7 @@ pub(crate) fn takes(ctx: &mut Ctx<'_>, space: SpaceId, principal: PrincipalId) -
         // A direct proposal has no roster yet.
         return Ok(true);
     };
-    crate::partner::require_two_orgs(ctx, space, principal)?;
+    crate::partner::require_mutual_trust(ctx, space, principal)?;
     let facts = facts::load(ctx.tx, principal)?.ok_or(Outcome::PolicyInputStale)?;
     Ok(record.policy.takes(facts.credential.statement.kind))
 }
@@ -3851,7 +3851,7 @@ fn invite_by(
     // before the introduction leaves this device and at admission.
     let stranger = matches!(way, Way::Person { .. }) && facts::load(ctx.tx, invitee)?.is_none();
     if !matches!(way, Way::Return) && !stranger {
-        crate::partner::require_two_orgs(ctx, space, invitee)?;
+        crate::partner::require_mutual_trust(ctx, space, invitee)?;
     }
     let exchange = match &way {
         Way::Person { .. } | Way::Return => None,
@@ -5529,7 +5529,7 @@ fn stage(ctx: &mut Ctx<'_>, offer: &JoinOffer, readmission: bool) -> Result<Stag
     if !readmission {
         until = until.min(permission::take(ctx, &record, offer)?);
     }
-    crate::partner::require_two_orgs(ctx, space, candidate.principal)?;
+    crate::partner::require_mutual_trust(ctx, space, candidate.principal)?;
     let admission_right = if agreed {
         AdmissionRight::Invite
     } else {
