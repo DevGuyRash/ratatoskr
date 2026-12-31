@@ -9,7 +9,7 @@ v2 incorporates an adversarial review by GPT-6 Astra and a Claude auditor. Recom
 | Binary | Package | Role |
 |---|---|---|
 | `rtkd` | `rtkd` | Headless daemon. One binary, roles by subcommand: `run` (supervisor + endpoint), `custodian`, `broker` (embedded), `bridge <platform>`, `sandbox` (re-exec entry, runs before any async runtime starts), `ext-host`, `authority`, `witness`, `verifier`, the internal `agent-keeper` of one activated agent's run, and `agent-starter`, which runs in the operator's session and starts the keepers for an installed service (§17.5). Serves the local API. Commands for people and operators: `server` (an organization's server), `device` and `recovery` (a person's own device and recovery code), `org-root`, `release` and `release-update`, `witness-configure`, and `install` (the Linux system install). |
-| `rtk` | `rtk-cli` | CLI over the local API. `--json` with a stable, capability-identified schema; exit codes from the single outcome→exit-code table in `rtk-api`. `rtk rehearse` links `rtk-harness` (feature `rehearse`, on by default). |
+| `rtk` | `rtk-cli` | CLI over the local API. `--json` with a stable, capability-identified schema; exit codes from the single outcome→exit-code table in `rtk-api`. `rtk rehearse` links `rtk-harness` (feature `rehearse`, on by default). For `rehearse` over the local API and MCP the daemon runs the `rtk` beside it, so that no fixture enters the daemon. |
 | `rtk-broker` | `rtk-broker` | Standalone broker/sequencer server (WSS + HTTPS, TLS 1.3). The same library runs embedded in `rtkd broker`. |
 | `rtk-gateway` | `rtk-gateway` | Separate component for R1 agents: REST, SSE, MCP, instruction pages; built only on the public SDK (`rtk-sdk` and the crates it re-exports), with its own custodian (B2). Refuses to start without an operator-and-infrastructure declaration. |
 | `rtk-calls-media`, `rtk-forwarder` | `rtk-calls` | Endpoint media process and reference forwarder, which a daemon starts for itself or an operator runs for others (B4: WebRTC media plane via `str0m`, SFrame keyed from the MLS exporter, never peer to peer). |
@@ -210,7 +210,7 @@ Behavior first, through the interfaces users and callers use.
 4. **Unit tests** only for pure functions with many edge cases (bounds, encodings, derivations, combination rules — one test per rule ID).
 5. **Property tests** for every untrusted-input parser.
 6. **PostgreSQL is required**: tests fail when PostgreSQL binaries are missing unless `RTK_ALLOW_SKIP_PG=1` is set, in which case the evidence manifest records the backend as `unproven in this build`. The Linux system install's proof (`rtk-e2e` `system_install`) likewise fails without KVM, QEMU and a readable kernel image unless `RTK_ALLOW_SKIP_GUEST=1` accepts a run that leaves SC-2 unproven.
-7. **Live model tests** (opt-in, `RTK_LIVE_MODELS=1`): real Claude and GPT agents drive Ratatoskr through the CLI and MCP surfaces.
+7. **Live model tests** (opt-in, `RTK_LIVE_MODELS=1 cargo test -p rtk-mcp --test live_models`): real Claude and GPT agents read a message and answer it through the CLI and MCP surfaces. This runs the installed `claude` and `codex` with the accounts they are signed in to and costs money, so no other command turns it on.
 
 ## 8. Conventions
 

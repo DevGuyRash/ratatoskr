@@ -255,7 +255,7 @@ fn report(
         network: crate::network::NetworkFaults::ALL,
     };
     let case = run_case(seed, schedule)?;
-    let suite = crate::suite::run(seed)?;
+    let suite = crate::suite::run(seed, true)?;
     let intact = run_case(
         seed,
         FaultSchedule {

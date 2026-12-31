@@ -470,6 +470,17 @@ impl Daemon {
         self.executable = daemon;
         self.partner_cli = Some(cli);
     }
+    /// Restart from a folder that holds `rtkd` and `rtk` side by side, as a package puts them.
+    pub async fn restart_as_installed(&mut self, programs: &std::path::Path) {
+        for (from, name) in [
+            (self.executable.clone(), "rtkd"),
+            (binary("rtk-cli", "rtk").await, "rtk"),
+        ] {
+            std::fs::copy(from, programs.join(name)).unwrap();
+        }
+        self.executable = programs.join("rtkd");
+        self.restart().await;
+    }
     pub async fn restart(&mut self) {
         let failpoints = self.failpoints.clone();
         self.relaunch(failpoints.as_deref(), true).await;

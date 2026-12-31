@@ -1057,10 +1057,13 @@ pub struct UpArgs {
 
 #[derive(Args, Clone, Debug)]
 pub struct RehearseArgs {
+    /// One scenario, such as H-RCH-1, or all of them.
     #[arg(long, default_value = "all")]
     pub scenario: String,
+    /// How many seeds to run, in parallel, counted up from --seed.
     #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..=64))]
     pub seeds: u32,
+    /// The first seed. A failure names its scenario and seed. Give both to run it again.
     #[arg(long)]
     pub seed: Option<u64>,
     #[arg(long, default_value = "sqlite")]
@@ -4583,20 +4586,48 @@ fn rehearse(args: &RehearseArgs, json_mode: bool) -> i32 {
         emit_line(render(&value, json_mode));
         return response_exit_code(&value);
     }
+    let first = args.seed.unwrap_or(0);
+    let seeds: Vec<_> = (0..u64::from(args.seeds))
+        .map(|offset| first.wrapping_add(offset))
+        .collect();
+    let only = (args.scenario != "all").then_some(args.scenario.as_str());
+    let runs = match rtk_harness::run_catalogue(&seeds, only) {
+        Ok(runs) => runs,
+        Err(error) => {
+            let outcome = error.outcome();
+            let reason = if outcome == Outcome::NotFound {
+                "scenario"
+            } else {
+                "harness"
+            };
+            let value = reported(OperationId::Rehearse, outcome, Some(reason));
+            emit_line(render(&value, json_mode));
+            return response_exit_code(&value);
+        }
+    };
     let mut scenarios = Vec::new();
     let mut failures = Vec::new();
-    let seeds = args.seed.map_or_else(
-        || (0..args.seeds).map(u64::from).collect(),
-        |seed| vec![seed],
-    );
     let mut evidence = None;
-    for seed in seeds {
-        let reports = match rtk_harness::run_scenarios(seed) {
+    for rtk_harness::SeedRun { seed, results } in runs {
+        let reports = match results {
             Ok(reports) => reports,
             Err(error) => {
-                let value = reported(OperationId::Rehearse, error.outcome(), Some("harness"));
-                emit_line(render(&value, json_mode));
-                return response_exit_code(&value);
+                // Nothing of a run that stopped counts as passed.
+                failures.push(format!("{} seed {seed} stopped: {error}", args.scenario));
+                evidence = Some(EvidenceStatus::ImplementedUnproven);
+                scenarios.extend(
+                    rtk_harness::scenario_registry()
+                        .iter()
+                        .filter(|id| only.is_none_or(|only| only == **id))
+                        .map(|id| rtk_api::dto::ScenarioResult {
+                            scenario: (*id).to_owned(),
+                            seed,
+                            passed: false,
+                            trace: None,
+                            outcome: Some(Outcome::Failed),
+                        }),
+                );
+                continue;
             }
         };
         for mut report in reports {
@@ -4617,9 +4648,6 @@ fn rehearse(args: &RehearseArgs, json_mode: bool) -> i32 {
                     accepts_metadata && denied,
                 );
             }
-            if args.scenario != "all" && report.id != args.scenario {
-                continue;
-            }
             evidence = Some(match evidence {
                 None => report.evidence,
                 Some(previous) => combine_evidence(previous, report.evidence),
@@ -4628,23 +4656,17 @@ fn rehearse(args: &RehearseArgs, json_mode: bool) -> i32 {
                 && report.evidence == EvidenceStatus::Rehearsed
                 && report.checks.iter().all(|(_, ok)| *ok)
                 && !report.checks.is_empty();
-            let scenario_id = report.id.clone();
+            if !passed {
+                failures.push(rehearsal_failure(&report, seed));
+            }
             scenarios.push(rtk_api::dto::ScenarioResult {
-                scenario: scenario_id.clone(),
+                scenario: report.id,
                 seed,
                 passed,
                 trace: None,
                 outcome: (!passed).then_some(Outcome::Failed),
             });
-            if !passed {
-                failures.push(rehearsal_failure(&report, seed));
-            }
         }
-    }
-    if scenarios.is_empty() {
-        let value = reported(OperationId::Rehearse, Outcome::NotFound, Some("scenario"));
-        emit_line(render(&value, json_mode));
-        return response_exit_code(&value);
     }
     let passed = scenarios.iter().all(|scenario| scenario.passed);
     let result = RehearseResult {

@@ -117,7 +117,7 @@ Column meanings: **owning crate** holds the feature's logic and typed outcomes; 
 | ADP-17.1-TIER-C-PROHIBIT-INTERRUPT | Tier C interrupt prohibition | rtk-labels | rtk-delivery, rtk-adapters, rtkd-core | integration: the combination validator rejects interrupt rights or urgent-interrupt wake for a Tier C member configuration. |
 | CLI-17.2-RTK | rtk universal CLI floor | rtk-cli | rtk-api, rtkd-core, rtk-types | e2e: every command in the §17.2 list exists, `--json` output validates against its capability-identified schema, and each typed outcome maps to its documented exit code. |
 | CLI-17.2-CEREMONY | ceremony-required from CLI/API | rtk-policy | rtk-sdk, rtk-api, rtkd-core, rtk-cli | e2e: a human-only decision invoked over the CLI or local API without a ceremony channel returns `ceremony-required` with a proposal ID and changes no state. |
-| ADP-17.2-MCP | MCP adapter | rtk-mcp | rtk-api, rtk-policy, rtkd-core | e2e: stdio and HTTP MCP expose the same daemon operations as tools, excluding CLI-only rehearsal; HTTP OAuth tokens are converted into narrower short-lived Biscuit tokens and outcomes match the CLI's. |
+| ADP-17.2-MCP | MCP adapter | rtk-mcp | rtk-api, rtk-policy, rtkd-core | e2e: stdio and HTTP MCP expose the same daemon operations as tools; HTTP OAuth tokens are converted into narrower short-lived Biscuit tokens and outcomes match the CLI's. |
 | ADP-17.2-A2A | A2A and agent-protocol bridges | rtk-gateway | rtk-labels, rtk-policy | e2e: an A2A client discovers an agent card and completes a request/result round trip, and the space lists the A2A bridge as a declared plaintext recipient. |
 | WH-17.3-MEMBER-DELIVERY | Member delivery webhook | rtk-webhooks | rtk-broker, rtk-sdk | e2e: a member registers its own delivery webhook and receives exactly the WSS frames (ciphertext plus annotations), authenticated per §4.9. |
 | WH-17.3-PING | Ping webhook | rtk-webhooks | rtk-broker, rtk-policy, rtk-store | A proven sink receives signed content-free pings of at most 4 KiB. `ping_evidence` checks journal gating, retry identity and suppression after a burn on both stores. |
@@ -292,7 +292,7 @@ Column meanings: **owning crate** holds the feature's logic and typed outcomes; 
 | PRE-21.5-NOSTATE | Preflight changes no state | rtk-explain | rtk-store, rtk-sdk, rtkd-core | e2e: running preflight on budget-consuming and claim actions leaves budgets, claims, journals and ledgers byte-identical. |
 | PRE-21.5-PARITY | Preflight/execution parity on snapshot | rtk-explain | rtk-harness, rtk-sdk | harness: for random actions and snapshots, preflight and execution decisions match exactly. |
 | PRE-21.5-UNKNOWN | Unknown for unpublished consent | rtk-policy | rtk-explain | e2e: preflight against a principal whose consent is unpublished returns `unknown`, never allow or deny. |
-| CLI-REHEARSE | rtk rehearse | rtk-cli | rtk-harness | e2e: `rtk rehearse --scenario <id> --seeds N --json` runs scenarios and returns per-scenario pass/fail with the failing seed for replay. |
+| CLI-REHEARSE | rtk rehearse | rtk-cli | rtk-harness | e2e: `rtk rehearse --scenario <id> --seeds N --json` runs scenarios and returns per-scenario pass/fail with the failing seed for replay. The daemon answers `rehearse` over the local API and MCP by running the `rtk` beside it. |
 
 ## 17 deps-licensing-obligations (36)
 

@@ -816,21 +816,14 @@ pub(crate) fn scoped(
     readable_threads: &BTreeSet<ThreadId>,
     target: PrincipalId,
 ) -> Result<MentionResult> {
-    if !crate::space::roster(ctx, space)?
+    let member = crate::space::roster(ctx, space)?
         .iter()
-        .any(|m| m.principal == target)
-    {
-        return Ok(MentionResult::Unresolved);
-    }
-    for thread in readable_threads {
-        if ctx
+        .any(|m| m.principal == target);
+    rtk_wake::resolve_scoped_mention(member, readable_threads, |thread| {
+        Ok(ctx
             .tx
-            .exists(APPEARED, &rtk_codec::to_vec(&(space, thread, target))?)?
-        {
-            return Ok(MentionResult::Valid);
-        }
-    }
-    Ok(MentionResult::Unresolved)
+            .exists(APPEARED, &rtk_codec::to_vec(&(space, thread, target))?)?)
+    })
 }
 
 /// Resolve only against the membership recorded on receipt (§6.8). Never

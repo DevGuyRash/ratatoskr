@@ -69554,7 +69554,7 @@
             "description": "JSON envelope exceeds 8 MiB; operation not submitted."
           }
         },
-        "summary": "Run deterministic scenarios locally with rtk rehearse. The daemon returns target-unavailable.",
+        "summary": "Run deterministic scenarios on this machine with the rtk program of this installation, one request at a time.",
         "x-rtk-build-refusal": null,
         "x-rtk-json-capability": "cli.json.rehearse/5",
         "x-rtk-outcome-families": [

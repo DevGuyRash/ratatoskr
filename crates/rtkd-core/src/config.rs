@@ -751,9 +751,7 @@ impl DaemonConfig {
             return Ok(pinned);
         }
         let installed = match crate::service::monitor_channel(state)? {
-            Some(channel) => channel
-                .signers()
-                .map_err(|e| Error::refused(rtk_types::HasOutcome::outcome(&e), e.to_string()))?,
+            Some(channel) => channel.signers().map_err(crate::ops::domain)?,
             None => None,
         };
         Ok(

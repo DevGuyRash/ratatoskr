@@ -366,8 +366,7 @@ pub async fn update(
                 rtk_env::log::note!(
                     Warn,
                     rtk_env::log::Step::Process,
-                    "a program of this install keeps its version: no channel file for it",
-                    program = line.name
+                    "a program that comes with rtkd keeps its version: no channel file for it"
                 );
             }
             continue;

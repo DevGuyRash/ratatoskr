@@ -21,13 +21,13 @@ async fn stdio_protocol_lists_catalogue_and_preserves_gated_outcomes() {
         .await
         .expect("tools response");
     assert_eq!(
-        tools["result"]["tools"].as_array().unwrap().len() + 1,
+        tools["result"]["tools"].as_array().unwrap().len(),
         rtk_api::operations().len()
     );
 
     let names = tools["result"]["tools"].as_array().unwrap();
-    assert!(!names.iter().any(|t| t["name"] == "rehearse"));
     for name in [
+        "rehearse",
         "approval_status",
         "approval_ask",
         "approval_reject",

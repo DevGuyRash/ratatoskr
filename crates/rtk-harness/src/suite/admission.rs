@@ -129,3 +129,134 @@ pub(super) fn run(results: &mut Results, key: &SigningKey, now: Timestamp) -> Re
     }
     Ok(())
 }
+
+/// H-ADM-3 (§13.5, §21.2): the host itself redeems a bearer join link and is admitted by nothing
+/// but the link. `request` is the Add that would answer an ordinary invitation of its device.
+pub(super) fn host_redeems(
+    results: &mut Results,
+    rng: &mut SeededRng,
+    now: Timestamp,
+    request: &rtk_identity::AdmissionRequest,
+    host: &SigningKey,
+    policy: &rtk_identity::EndpointAdmissionPolicy,
+) -> Result<(), Error> {
+    use rtk_links::{LinkVerb, machine, ticket};
+    let creator = &request.committer_certificate.statement;
+    let device = &request.certificate.statement;
+    let expiry = now.saturating_add(DurationMs::from_mins(10));
+    let authority = machine::CreationAuthority {
+        rights: [
+            rtk_policy::Right::new("link:create:*")?,
+            rtk_policy::Right::new("invite")?,
+        ]
+        .into(),
+        level_enabled: true,
+        creator_active: true,
+        creator_revocation_ids: vec![creator.device_key.to_bytes().to_vec()],
+        source_label: request.label,
+        ceiling_at: None,
+        locked: false,
+        gateway_accepted: false,
+        approved_scope: None,
+        confirmed_scope: None,
+    };
+    let registry = rtk_policy::OperationRegistry::core();
+    // Redeem a link and answer it with the host's own consent to that redemption.
+    let mut redeem = |approve_on_redeem| -> Result<_, Error> {
+        let id = rtk_types::LinkId::from_bytes([u8::from(approve_on_redeem) + 90; 16]);
+        let plan = super::links::prepare(
+            machine::CreateSpec {
+                id,
+                creator: creator.principal,
+                device: creator.device,
+                space: request.space,
+                ledger: machine::handle_ledger(id),
+                level: rtk_types::LinkLevel::L1,
+                verb: LinkVerb::JoinGuest,
+                mode: None,
+                expiry: Some(expiry),
+                uses: None,
+                sources: Vec::new(),
+                gateway: None,
+                shortener: None,
+                approve_on_redeem,
+                join_target: Some(machine::JoinTarget::Space),
+                guest_threads: [rtk_types::ThreadId::from_bytes([7; 16])].into(),
+                enrollment_org: None,
+                receiver: None,
+                reader: rtk_types::ReachClass::R3,
+                admission_key: None,
+            },
+            &authority,
+            now,
+            &registry,
+        )?;
+        let link = plan.declaration();
+        let redemption = ticket::Redemption::sign(
+            link.link,
+            device.principal,
+            device.device,
+            Some(request.key_package_ref),
+            now,
+            host,
+            rng,
+        )?;
+        let mut consent = request
+            .join_consent
+            .as_ref()
+            .ok_or(Error::Malformed)?
+            .consent()
+            .clone();
+        consent.redemption = Some(ticket::consent_digest(link, &redemption.statement)?);
+        let mut answer = request.clone();
+        answer.join_consent = Some(rtk_identity::VerifiedJoinConsent::verify(
+            &rtk_identity::sign_join_consent(consent, host)?,
+            device,
+            request.space,
+            request.key_package_ref,
+            creator.principal,
+            now,
+        )?);
+        Ok(ticket::approve_join(
+            link,
+            &redemption,
+            &answer,
+            policy,
+            None,
+            None,
+            now,
+        ))
+    };
+    let checks = results.entry("H-ADM-3").or_default();
+    checks.push(check(
+        "a link with approval admits no host that merely redeems it",
+        refused(redeem(true)?, Outcome::NotAdmitted),
+    ));
+    let grant = redeem(false)?;
+    checks.push(check("the host redeems the bearer link", grant.is_ok()));
+    let Ok(grant) = grant else {
+        return Ok(());
+    };
+    let mut labels = label_input(now);
+    labels.join_links.push(JoinPath {
+        approve_on_redeem: false,
+        expires_at: expiry,
+    });
+    labels.roster.push(Member {
+        certificate: device.clone(),
+        custodian_class: CustodianClass::Sc1,
+        admission: AdmissionProvenance::new(
+            Epoch(1),
+            "join link".into(),
+            !grant.host_satisfiable_admission,
+            false,
+        ),
+    });
+    checks.push(check(
+        "its membership keeps the space open-sealed after the link has lapsed",
+        [now, expiry]
+            .into_iter()
+            .all(|at| evaluate(&labels, at).label == ConfidentialityLabel::OpenSealed),
+    ));
+    Ok(())
+}

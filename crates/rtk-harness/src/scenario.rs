@@ -258,11 +258,25 @@ pub fn check_case_trace(case: &CaseReport) -> Result<crate::TraceCheck, Error> {
     canonical::check_case(case)
 }
 
-/// Thousands of independent sampled schedules. Uses at most the available CPU count (capped at
-/// 32), joins every worker even on failure, and returns SQLite runs in input-seed order.
+/// Thousands of independent sampled schedules, in parallel and returned in input-seed order.
 /// `canonical_scenario` separately runs the exhaustive boundary matrix.
 pub fn run_seeds(seeds: impl IntoIterator<Item = u64>) -> Result<Vec<Report>, Error> {
     let seeds: Vec<_> = seeds.into_iter().collect();
+    in_parallel(&seeds, |seed| {
+        report(seed, [FaultSchedule::for_seed(seed)], canonical::sqlite)
+    })
+}
+
+/// What a worker may put on its stack. The catalogue drives nested service futures on a
+/// current-thread runtime, so callers get the same room whatever their own thread has.
+const WORKER_STACK: usize = 16 * 1024 * 1024;
+
+/// Run every seed on its own (§15.1), on at most the available processors and no more than 32,
+/// join every worker even on failure, and return what they made in the order of `seeds`.
+pub(crate) fn in_parallel<T: Send>(
+    seeds: &[u64],
+    run: impl Fn(u64) -> T + Sync,
+) -> Result<Vec<T>, Error> {
     if seeds.is_empty() {
         return Ok(Vec::new());
     }
@@ -275,9 +289,10 @@ pub fn run_seeds(seeds: impl IntoIterator<Item = u64>) -> Result<Vec<Report>, Er
         let mut handles = Vec::new();
         let mut failed = false;
         for _ in 0..workers {
-            let (seeds, next) = (&seeds, &next);
+            let (run, next) = (&run, &next);
             match std::thread::Builder::new()
                 .name("rtk-rehearse".into())
+                .stack_size(WORKER_STACK)
                 .spawn_scoped(scope, move || {
                     let mut completed = Vec::new();
                     loop {
@@ -285,10 +300,7 @@ pub fn run_seeds(seeds: impl IntoIterator<Item = u64>) -> Result<Vec<Report>, Er
                         let Some(seed) = seeds.get(index).copied() else {
                             break;
                         };
-                        completed.push((
-                            index,
-                            report(seed, [FaultSchedule::for_seed(seed)], canonical::sqlite),
-                        ));
+                        completed.push((index, run(seed)));
                     }
                     completed
                 }) {
@@ -310,6 +322,6 @@ pub fn run_seeds(seeds: impl IntoIterator<Item = u64>) -> Result<Vec<Report>, Er
             return Err(Error::Worker);
         }
         completed.sort_by_key(|(index, _)| *index);
-        Ok(completed.into_iter().map(|(_, report)| report).collect())
+        Ok(completed.into_iter().map(|(_, made)| made).collect())
     })
 }

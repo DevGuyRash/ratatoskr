@@ -45,8 +45,8 @@ pub(super) async fn dispatch(
         (OperationId::Preflight, Request::Preflight(input)) => {
             preflight(operation, input, &context).await
         }
-        (OperationId::Rehearse, Request::Rehearse(_)) => {
-            unavailable(operation, "rehearsal harness is linked by the CLI surface")
+        (OperationId::Rehearse, Request::Rehearse(input)) => {
+            super::rehearse::run(input, &context.state_dir).await
         }
         (OperationId::StateList, Request::StateList(input)) => {
             let offset = super::thread::offset(&input)?;

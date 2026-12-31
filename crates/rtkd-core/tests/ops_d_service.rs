@@ -92,13 +92,13 @@ async fn diagnostic_and_message_boundaries_are_typed_over_the_local_api() {
     outcome(
         daemon
             .call::<ops::Rehearse>(&RehearseRequest {
-                scenario: String::new(),
+                scenario: "H-RCH-1".into(),
                 seed: 7,
-                runs: 1,
+                runs: 65,
                 backend: RehearsalBackend::Sqlite,
             })
             .await,
-        Outcome::TargetUnavailable,
+        Outcome::Malformed,
     );
     outcome(
         daemon
