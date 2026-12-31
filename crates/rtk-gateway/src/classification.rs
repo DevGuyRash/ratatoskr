@@ -4,14 +4,18 @@ use rtk_sdk::services::types::{DurationMs, EnforcementClass, Outcome, ReachClass
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
+#[serde(rename_all = "lowercase")]
 pub enum Assistant {
     Grokbot,
     Muse,
     Dots,
+    #[serde(rename = "claude-connector")]
     ClaudeConnector,
+    #[serde(rename = "chatgpt-connector")]
     ChatgptConnector,
+    #[serde(rename = "openapi-actions")]
     OpenapiActions,
+    #[serde(rename = "n8n-http")]
     N8nHttp,
 }
 impl Assistant {

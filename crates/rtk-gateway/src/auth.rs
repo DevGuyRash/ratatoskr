@@ -83,8 +83,8 @@ struct Record {
     credential_expiry: Timestamp,
     /// Whether its capability lets it claim requests for work. A record from before this was
     /// written down counts as if it did until its credential ends.
-    #[serde(default = "claims")]
-    claims: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    claims: Option<bool>,
     registration: DelegateRegistration,
     revoked: bool,
     /// Operator revocation is permanent and must not be cleared by a later assistant
@@ -94,9 +94,6 @@ struct Record {
 }
 /// Set once a delegate that may claim requests was let in.
 const REQUESTS_OFFERED: &[u8] = b"requests/offered";
-fn claims() -> bool {
-    true
-}
 impl Record {
     fn expired(&self, now: Timestamp) -> bool {
         self.credential_expiry <= now
@@ -573,7 +570,7 @@ impl AuthStore {
                         &key,
                         &Record {
                             credential_expiry,
-                            claims,
+                            claims: Some(claims),
                             registration,
                             revoked: false,
                             operator_revoked: false,
@@ -614,7 +611,7 @@ impl AuthStore {
                     let mut live = false;
                     for bytes in rows {
                         let record = decode_record(&bytes.map_err(store_error)?)?;
-                        live |= record.claims
+                        live |= record.claims.unwrap_or(true)
                             && !record.revoked
                             && !record.expired(now)
                             && match &record.registration.assistant {

@@ -337,7 +337,7 @@ impl CallConfig {
 struct TrustConfig {
     release_signers: Vec<rtk_crypto::VerifyingKey>,
     /// How many of them have to sign what a build claims to have proven. More than half when absent.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     release_threshold: Option<usize>,
 }
 /// Whose word about this program counts here (PRD §7.8): the release signers, and how many of them
