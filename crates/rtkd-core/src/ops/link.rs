@@ -551,6 +551,14 @@ pub(super) async fn join(
         .open_join_ticket(&url, passphrase, &network)
         .await
         .map_err(domain)?;
+    if partner != ticket.is_partner() {
+        rtk_env::log::note!(
+            Refused,
+            rtk_env::log::Step::Admission,
+            "the ticket creator and the server serving the box disagree"
+        );
+        return Err(domain(Outcome::TargetMismatch));
+    }
     frontend(context, ticket.declaration.source_label)?;
     refresh_card(endpoint).await;
     let (progress, redemption) = endpoint

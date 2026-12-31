@@ -23,7 +23,7 @@ pub struct Terms {
     pub threads: Vec<ThreadId>,
     /// With `--link`: admit whoever redeems it without comparing codes first. Anybody who gets
     /// the link then joins, your server's host included, and the space is open-sealed while the
-    /// link works. The redeemer's server sees the ticket in cleartext.
+    /// link works. The ticket is sealed to the issuing server.
     #[arg(long, requires = "link", conflicts_with = "enroll")]
     pub no_approval: bool,
     /// With `--link`: make somebody new of your organization instead of a guest: the machine that
@@ -129,7 +129,8 @@ pub fn invitation(space: SpaceId, terms: &Terms) -> Result<Invocation, SurfaceEr
 
 impl Told {
     pub(crate) fn warning(&self) -> Option<&'static str> {
-        (!self.approval && self.enroll.is_none()).then_some("The redeemer's server sees the ticket in cleartext and could use it to join without your approval.")
+        (!self.approval && self.enroll.is_none())
+            .then_some("Anyone who obtains this link can join without your approval.")
     }
 
     /// What the creator of link `link`, shared as `url`, reads.

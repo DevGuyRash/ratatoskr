@@ -32,6 +32,73 @@ use zeroize::{Zeroize, Zeroizing};
 /// reply is a [`TicketAnswer`]. It is the redemption `POST` for a device the broker has already
 /// authenticated.
 pub const REDEEM: &str = "link.ticket-redeem";
+/// A partner forwards only the signed route and an opaque submission.
+/// First ask without a body for the issuer's signed, per-process HPKE key.
+pub const RELAY: &str = "link.ticket-relay";
+const RELAY_INFO: &[u8] = b"ratatoskr.link.ticket-relay/1";
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TicketRoute {
+    pub issuer: OrgId,
+    pub broker: rtk_proto::BrokerId,
+    pub nonce: [u8; 32],
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct TicketKey {
+    pub route: TicketRoute,
+    pub key: rtk_crypto::X25519Public,
+}
+
+impl Statement for TicketKey {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new("ratatoskr.link.ticket-key/1", KeyClass::Broker)
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct TicketRelay {
+    pub route: TicketRoute,
+    pub sealed: Option<rtk_crypto::HpkeEnvelope>,
+}
+
+impl Statement for TicketRelay {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new("ratatoskr.link.ticket-relay/1", KeyClass::Device)
+    }
+}
+
+impl TicketRelay {
+    pub fn seal(
+        route: TicketRoute,
+        issuer: &rtk_crypto::VerifyingKey,
+        answer: &Signed<TicketKey>,
+        submission: &TicketSubmission,
+    ) -> Result<Self> {
+        let key = answer.verify(issuer)?;
+        if key.route != route || route.broker != rtk_proto::BrokerId::from_key(issuer) {
+            return Err(Error::denied());
+        }
+        let sealed = rtk_crypto::hpke_seal(
+            &key.key,
+            RELAY_INFO,
+            &rtk_codec::to_vec(&route)?,
+            &submission.encode()?,
+        )?;
+        Ok(Self {
+            route,
+            sealed: Some(sealed),
+        })
+    }
+
+    pub fn open(&self, secret: &rtk_crypto::X25519Secret) -> Result<TicketSubmission> {
+        let body = self.sealed.as_ref().ok_or_else(Error::hidden)?;
+        let plain =
+            rtk_crypto::hpke_open(secret, RELAY_INFO, &rtk_codec::to_vec(&self.route)?, body)?;
+        TicketSubmission::decode(&plain)
+    }
+}
+
 /// The creating device asks which reservations wait for it: `Signed<TicketPoll>`; the reply is a
 /// `Vec<TicketTask>`, in the order of their exchanges, and empty after the last.
 pub const POLL: &str = "link.ticket-poll";
@@ -59,8 +126,7 @@ const MAX_TASKS: usize = 8;
 #[serde(deny_unknown_fields)]
 pub struct TicketSubmission {
     credential: String,
-    /// A guest joining through a direct partner (§18.1). The device signs the
-    /// destination with the submission. Ordinary local and HTTP tickets omit it.
+    /// Legacy clear forwarding is refused. A remote guest uses TicketRelay.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub partner: Option<(rtk_types::OrgId, rtk_proto::BrokerId)>,
     pub redemption: Signed<Redemption>,

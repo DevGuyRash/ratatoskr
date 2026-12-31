@@ -957,6 +957,35 @@ async fn ticket_reservation_is_bound_once_and_enrollment_is_probationary() {
         )
         .unwrap();
         let claim = b"presentation".to_vec();
+        if verb == LinkVerb::JoinGuest {
+            let issuer = broker_key.verifying_key();
+            let secret = X25519Secret::generate(&mut rng);
+            let route = tickets::TicketRoute {
+                issuer: OrgId::from_bytes([32; 16]),
+                broker: rtk_proto::BrokerId::from_key(&issuer),
+                nonce: [8; 32],
+            };
+            let answer = Signed::sign(
+                tickets::TicketKey {
+                    route,
+                    key: secret.public_key(),
+                },
+                &broker_key,
+            )
+            .unwrap();
+            let submission =
+                tickets::TicketSubmission::new(&credential, proof.clone(), claim.clone(), &mut rng)
+                    .unwrap();
+            let mut relay =
+                tickets::TicketRelay::seal(route, &issuer, &answer, &submission).unwrap();
+            assert!(relay.open(&X25519Secret::generate(&mut rng)).is_err());
+            assert_eq!(relay.open(&secret).unwrap().claim, claim);
+            relay.route.nonce[0] ^= 1;
+            assert!(relay.open(&secret).is_err());
+            assert!(
+                tickets::TicketRelay::seal(relay.route, &issuer, &answer, &submission).is_err()
+            );
+        }
         let reserve = |credential: &ticket::TicketCredential,
                        redemption: &Signed<ticket::Redemption>,
                        claim: &Vec<u8>| {

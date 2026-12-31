@@ -41,10 +41,10 @@ const CAPABILITIES: [&str; 3] = ["link.l0", "link.l1", "link.l2"];
 
 /// A ticket names its serving broker, not a space to locate or relay.
 pub(crate) fn is_redemption(frame: &Frame) -> bool {
-    frame.op == rtk_links::tickets::REDEEM && CAPABILITIES.contains(&frame.cap.as_str())
+    frame.op == rtk_links::tickets::RELAY && CAPABILITIES.contains(&frame.cap.as_str())
 }
 
-const OPS: [&str; 11] = [
+const OPS: [&str; 12] = [
     endpoint::CREATE,
     endpoint::GET,
     endpoint::LIST,
@@ -52,6 +52,7 @@ const OPS: [&str; 11] = [
     endpoint::REVOKE,
     endpoint::INVALIDATE,
     rtk_links::tickets::REDEEM,
+    rtk_links::tickets::RELAY,
     rtk_links::tickets::POLL,
     rtk_links::tickets::CONSUME,
     rtk_links::tickets::ANSWER,
@@ -63,6 +64,7 @@ const MAX_PAGE: u16 = 256;
 pub(crate) struct Handler<P, J> {
     shared: OnceLock<Weak<Shared<P, J>>>,
     posters: Arc<deposits::Posters>,
+    ticket_key: Arc<rtk_crypto::X25519Secret>,
 }
 
 pub(crate) fn register<P, J>(
@@ -76,6 +78,7 @@ where
     let handler = Arc::new(Handler {
         shared: OnceLock::new(),
         posters,
+        ticket_key: Arc::new(rtk_crypto::X25519Secret::generate(&mut rtk_crypto::OsRng)),
     });
     for capability in CAPABILITIES {
         let capability: rtk_types::CapabilityId = capability
@@ -553,7 +556,7 @@ where
                 }
                 self.deposit_op(&shared, request, &signer).await?
             }
-            rtk_links::tickets::REDEEM => {
+            rtk_links::tickets::REDEEM | rtk_links::tickets::RELAY => {
                 self.redeem_in_session(&shared, request, &restore, &signer)
                     .await?
             }
@@ -986,6 +989,7 @@ where
                 endpoint::GET
                 | endpoint::LIST
                 | tickets::POLL
+                | tickets::RELAY
                 | tickets::REDEEM
                 | tickets::CONSUME
                 | tickets::ANSWER => lookup_frame(operation).await,

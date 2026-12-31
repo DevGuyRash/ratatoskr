@@ -546,6 +546,16 @@ async fn revoked_link() {
     let alice = &world.alice.endpoint;
     let input = request(&world, space, &[thread], true);
     let (link, url) = create(&world, input.clone()).await;
+    // An unrelated installed partner advertises the local address.
+    let remote = world.pki.separate_org(89);
+    let other = remote.connection(
+        format!("127.0.0.1:{}", world.port).parse().unwrap(),
+        vec![1; 32],
+    );
+    dave.endpoint
+        .trust_partners(Some(world.pki.partners(vec![other])))
+        .await
+        .unwrap();
     let ticket = dave
         .endpoint
         .open_join_ticket(&url, None, &world.holder())

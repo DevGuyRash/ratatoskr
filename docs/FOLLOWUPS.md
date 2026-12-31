@@ -629,10 +629,7 @@ These can fail on a busy computer without a fault in the program. Look at them b
 | `rtk-broker` | `federation` | The guard of five minutes needs storage that makes progress |
 | `rtkd-core` | `ops_agents` | The normal and urgent wakes must reach the agent within 60 seconds of each other. The test starts the shipped daemon in a separate process with its own system clock. |
 
-- Seal guest tickets to the issuer in transit through a partner. The provision publishes verification keys and TLS trust information. This needs an authenticated encryption key for the issuer or a new exchange.
-- Disambiguate local guest links when a listed partner advertises the local address. Keep the creator and server checks when resolving the conflict.
 - Make replacement of an installed peer atomic across its connection files. After an interrupted replacement, repeat `server peer add` before restarting.
-- Allow a pending guest redemption to resume after verified replacement of the partner address or key. Today it ends and the reservation can remain taken for up to 24 hours.
 
 ### Browser display contract (§3.4)
 

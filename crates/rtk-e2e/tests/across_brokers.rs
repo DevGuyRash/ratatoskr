@@ -1099,7 +1099,11 @@ async fn a_partners_link_is_redeemed_only_after_the_person_agreed() {
     let refused = bob.reply(&join).await;
     assert_eq!(refused["outcome"], "ceremony-required", "{refused}");
     let reason = refused["reason"].as_str().unwrap();
-    for told in ["network address", "cleartext", "--accept-disclosure"] {
+    for told in [
+        "network address",
+        "sealed to the issuing server",
+        "--accept-disclosure",
+    ] {
         assert!(reason.contains(told), "{reason}");
     }
     for answer in [Some(&b"no\n"[..]), None] {

@@ -4074,11 +4074,12 @@ where
             // operation can use the serving broker's offered link level.
             #[cfg(feature = "gateway-links")]
             let selected = if crate::links::is_redemption(&frame) {
-                let signed: Signed<rtk_links::tickets::TicketSubmission> = decode(&frame.body)?;
+                let signed: Signed<rtk_links::tickets::TicketRelay> = decode(&frame.body)?;
                 let key = caller.key;
-                let target = run_compute(shared, move || Ok(signed.verify(&key)?.partner)).await?;
-                match (session.origin, target) {
-                    (None, Some((org, peer))) if selected => {
+                let route = run_compute(shared, move || Ok(signed.verify(&key)?.route)).await?;
+                let (org, peer) = (route.issuer, route.broker);
+                match session.origin {
+                    None if selected => {
                         let pinned = shared
                             .federation
                             .as_ref()
@@ -4099,11 +4100,8 @@ where
                         )
                         .await;
                     }
-                    (Some(_), Some((_, peer))) if peer == shared.broker_id() => {
-                        shared.offer.ids.contains(&frame.cap)
-                    }
-                    (Some(_), _) => return Err(BrokerError::not_found()),
-                    (None, _) => selected,
+                    Some(_) if peer == shared.broker_id() => shared.offer.ids.contains(&frame.cap),
+                    _ => return Err(BrokerError::not_found()),
                 }
             } else {
                 selected
