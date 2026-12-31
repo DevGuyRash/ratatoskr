@@ -302,11 +302,12 @@ pub(crate) fn authority_record(body: &[u8]) -> BrokerResult<(AuthorityEvent, Aut
     Ok((record.event, record.data))
 }
 
-/// The authority event in an entry, or `None` for the two records that are no events of their own:
-/// a principal's certified enrollment status, and a KT publication.
+/// The authority event in an entry, or `None` for broker records without a core event:
+/// a principal's certified enrollment status, a certificate renewal or a KT publication.
 pub(crate) fn recorded_event(body: &[u8]) -> BrokerResult<Option<(AuthorityEvent, AuthorityData)>> {
     if decode::<crate::wire::PrincipalStatusSubmit>(body).is_ok()
         || decode::<crate::kt::KtRecord>(body).is_ok()
+        || decode::<crate::org_root::Renewal>(body).is_ok()
     {
         return Ok(None);
     }
@@ -2788,6 +2789,23 @@ fn apply_with_slots<'a, T: ApplyTxn>(
         if let Ok(record) = decode::<crate::wire::PrincipalStatusSubmit>(entry.body()) {
             let key = crate::authority::principal_status_key(record.status.statement.org);
             return tx.put(key, store_encode(&record.status)?).await;
+        }
+        if let Ok(record) = decode::<crate::org_root::Renewal>(entry.body()) {
+            let later = record.renewal;
+            if entry.scope() != Scope::Org(later.org) {
+                return Err(StoreError::Fenced);
+            }
+            let key = crate::org_root::renewal_key(later.org);
+            let mut held = tx
+                .get(key)
+                .await?
+                .map(|bytes| decode::<Vec<rtk_identity::IdentityAuthorityKeyCertificate>>(&bytes))
+                .transpose()
+                .map_err(store_invalid)?
+                .unwrap_or_default();
+            held.retain(|cert| cert.key != later.key);
+            held.push(later);
+            return tx.put(key, store_encode(&held)?).await;
         }
         // Keep only the last publication. Its hash binds it to the head the
         // broker fences, and its MAC covers the log root before that update.

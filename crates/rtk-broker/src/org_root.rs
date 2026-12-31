@@ -258,6 +258,55 @@ where
         .unwrap_or_default())
 }
 
+/// Root-certified extensions carried in session proofs (§4.1). They do not
+/// change the root and must never enter the succession sent to clients.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct Renewal {
+    pub(crate) renewal: IdentityAuthorityKeyCertificate,
+}
+
+pub(crate) fn renewal_key(org: OrgId) -> DedupKey {
+    crate::wire::state_key("authority-renewals", org.as_bytes())
+}
+
+pub(crate) async fn record_renewal<P, J>(
+    shared: &Shared<P, J>,
+    renewal: IdentityAuthorityKeyCertificate,
+) -> BrokerResult<()>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let org = renewal.org;
+    let scope = Scope::Org(org);
+    let lock = shared.scope_lock(scope);
+    let _serial = lock.lock().await;
+    let lease = scope_lease(shared, scope).await?;
+    let current = trust(shared, org).await?;
+    let (root, authorities) = current.current()?;
+    if renewal.verify(root, shared.now()).is_err()
+        || !authorities.iter().any(|held| held.key == renewal.key)
+        || authorities
+            .iter()
+            .any(|held| held.key == renewal.key && !renewal.renews(held))
+    {
+        return Ok(());
+    }
+    let body = crate::wire::encode(&Renewal { renewal })?;
+    let id = crate::wire::state_key("authority-renewal", &body);
+    shared
+        .journals
+        .commit_authority_body(lease, scope, id, body, |_| Box::pin(async { Ok(()) }))
+        .await?;
+    note!(
+        Info,
+        Step::Broker,
+        "recorded a root-signed extension for a pinned online authority",
+        org
+    );
+    Ok(())
+}
+
 /// The live trust in `org`; `not-admitted` where the operator pinned none.
 pub(crate) async fn trust<P, J>(shared: &Shared<P, J>, org: OrgId) -> BrokerResult<OrgTrust>
 where
@@ -269,7 +318,13 @@ where
         .cloned()
         .ok_or_else(|| BrokerError::refused(Outcome::NotAdmitted))?;
     let statements = statements(shared, org).await?;
-    let renewals = shared.renewals(org);
+    let renewals = shared
+        .journals
+        .authority_state(Scope::Org(org), renewal_key(org))
+        .await?
+        .map(|bytes| decode::<Vec<IdentityAuthorityKeyCertificate>>(&bytes))
+        .transpose()?
+        .unwrap_or_default();
     crate::space::run_compute(shared, move || {
         let mut trust = OrgTrust::rebuilt(&anchor, &statements)?;
         trust.renew(renewals.clone());

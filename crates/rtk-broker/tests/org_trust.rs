@@ -24,6 +24,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 on_both! {
+    a_presented_renewal_survives_a_broker_restart => durable_renewal;
     altered_copies_of_a_rotation_displace_nothing => altered_copies;
     a_broker_pinned_ahead_hands_on_the_rotations_before => pinned_ahead;
     a_backup_from_before_a_rotation_follows_it_from_the_journal => restored_before_rotation;
@@ -40,6 +41,45 @@ on_both! {
     the_authority_is_handed_every_change_of_a_journal => handed_over;
     a_failed_expulsion_does_not_block_later_pages_after_restart => later_pages;
     whoever_the_authority_revoked_is_put_out_once => put_out;
+}
+
+async fn durable_renewal(mut env: Env) {
+    let renewed = env.org.anchor.authorities[0].clone();
+    env.org.anchor.authorities[0] = IdentityAuthorityKeyCertificate::sign(
+        env.org.id,
+        renewed.key,
+        Timestamp::UNIX_EPOCH,
+        Timestamp::from_millis(1),
+        &env.org.root,
+    )
+    .unwrap();
+    let broker = env.start(Start::default()).await;
+    let member = env.org.identity();
+    assert!(
+        Client::establish(broker.addr, &env.ca, &member, Binding::Exporter)
+            .await
+            .is_err()
+    );
+    Client::establish_offer(
+        broker.addr,
+        &env.ca,
+        &member,
+        Binding::Exporter,
+        None,
+        offer(),
+        Some(rtk_codec::to_vec(&renewed).unwrap()),
+    )
+    .await
+    .unwrap()
+    .close()
+    .await;
+    broker.stop().await;
+    let broker = env.start(Start::default()).await;
+    Client::connect(broker.addr, &env.ca, &member)
+        .await
+        .close()
+        .await;
+    broker.stop().await;
 }
 
 /// The org's signers, two of whom must agree.
