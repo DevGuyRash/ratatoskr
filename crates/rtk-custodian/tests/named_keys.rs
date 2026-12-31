@@ -668,6 +668,7 @@ async fn an_import_is_sealed_to_another_custodian_only_by_name() {
     let swapped = org.names(
         me,
         &Device {
+            conformance: None,
             id: desktop.id,
             key: desktop.key.clone(),
             custodian: Some(X25519Secret::generate(&mut OsRng).public_key()),
