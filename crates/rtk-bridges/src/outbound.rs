@@ -1210,6 +1210,8 @@ impl Delivery {
             .await?;
         self.authorize_horizon(registration.config.platform, request, clock.now())?;
         let system = System {
+            // The delivery's attempt commits to the very request the custodian will send.
+            platform_request: transport.request(self, registration).ok(),
             delivery: self,
             registration,
             path: self.disclosure_path(&registration.config.mode)?,
@@ -1357,6 +1359,7 @@ fn fits_text(platform: Platform, text: &str) -> bool {
         }
 }
 struct System<'a, T, G> {
+    platform_request: Option<PlatformRequest>,
     delivery: &'a Delivery,
     registration: &'a Registration,
     path: Option<DisclosurePath>,
@@ -1401,12 +1404,10 @@ impl<T: PlatformTransport, G: BoundaryChecks> ExternalSystem for System<'_, T, G
         LookupAnswer::Unknown
     }
     async fn uses(&self, _: Option<rtk_proto::LedgerId>, _: &str, _: &[u8]) -> Option<[u8; 32]> {
-        let request = self
-            .transport
-            .request(self.delivery, self.registration)
-            .ok()?;
-        self.transport
-            .uses(self.registration.config.credential?, &request)
+        self.transport.uses(
+            self.registration.config.credential?,
+            self.platform_request.as_ref()?,
+        )
     }
     async fn call(&self, permit: &EffectPermit, op: &str, args: &[u8]) -> CallResult {
         let failed = |o: Outcome| {
@@ -1474,13 +1475,16 @@ impl<T: PlatformTransport, G: BoundaryChecks> ExternalSystem for System<'_, T, G
         ) else {
             return CallResult::NotSent;
         };
-        let Ok(request) = self.transport.request(self.delivery, self.registration) else {
+        let Some(request) = self.platform_request.as_ref() else {
             return failed(Outcome::CapabilityAbsent);
         };
         let Some(credential) = self.registration.config.credential else {
             return failed(Outcome::CapabilityAbsent);
         };
-        let mut result = self.transport.send(credential, request, permit).await;
+        let mut result = self
+            .transport
+            .send(credential, request.clone(), permit)
+            .await;
         if let CallResult::Done(response) = &result
             && self.registration.config.platform == Platform::Slack
             && let Err(outcome) = slack_response_outcome(&response.body)

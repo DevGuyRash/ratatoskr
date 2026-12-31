@@ -357,6 +357,14 @@ impl Running {
         }
         origins.dedup();
         let custody = Custody::start(&ca, &origins).await;
+        if terms.provider == Provider::Slack {
+            // Require the actual delivery receipt for posts, including a rate-limited retry.
+            // Socket reads must still proceed without an external effect of their own.
+            custody
+                .custodian
+                .pin_feed(base.member.endpoint.secret_sequencer_key())
+                .unwrap();
+        }
         let state = rtk_testkit::private_tempdir().unwrap();
         let keys = key_store(state.path());
         // The operator provisions the credential in a space the bridge itself administers.
