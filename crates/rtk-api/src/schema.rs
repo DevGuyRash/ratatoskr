@@ -856,6 +856,12 @@ struct EvidenceManifestSchema {
 
     #[schemars(length(min = 64, max = 64))]
     pub signature: Option<Vec<u8>>,
+    #[schemars(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        inner(length(min = 64, max = 64))
+    )]
+    pub cosignatures: Vec<Vec<u8>>,
 }
 impl WireSchema for rtk_labels::evidence::EvidenceManifest {
     const NAME: &'static str = "EvidenceManifest";

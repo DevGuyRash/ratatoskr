@@ -8460,6 +8460,20 @@
           "configuration": {
             "type": "string"
           },
+          "cosignatures": {
+            "items": {
+              "items": {
+                "format": "uint8",
+                "maximum": 255,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "maxItems": 64,
+              "minItems": 64,
+              "type": "array"
+            },
+            "type": "array"
+          },
           "groups": {
             "items": {
               "$ref": "#/components/schemas/GroupCoverage"

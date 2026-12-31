@@ -460,6 +460,13 @@ fn evidence_result_records_agree_with_serde_and_response_schemas() {
                 .unwrap();
         let mut value = corpus::responses().remove("evidence").unwrap();
         value["reply"]["result"]["manifest"]["results"] = json!([record]);
+        value["reply"]["result"]["manifest"]["cosignatures"] = json!([vec![7u8; 64]]);
+        let mut short = value.clone();
+        short["reply"]["result"]["manifest"]["cosignatures"] = json!([vec![7u8; 63]]);
+        assert!(
+            spec.validate_response(&serde_json::to_vec(&short).unwrap())
+                .is_err()
+        );
         value["reply"]["result"]["extension_runtimes"] = json!([{
             "capability":"extension.endpoint", "runtime":"wasmtime", "evidence":"unproven in this build"
         }]);
@@ -467,6 +474,7 @@ fn evidence_result_records_agree_with_serde_and_response_schemas() {
             .unwrap();
         for validator in &validators {
             assert!(validator.is_valid(&value), "{:?}", run.kind);
+            assert!(!validator.is_valid(&short));
         }
         value["reply"]["result"]["manifest"]["results"][0]["run"]
             .as_object_mut()
