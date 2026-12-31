@@ -514,6 +514,14 @@ async fn guarantee_failures_follow_posture_and_each_feed_deadline() {
         assert!(current.parameters[&parameter], "{parameter}");
         clock.advance(DurationMs::from_millis(1));
         let stale = endpoint.checked_conditions(space).await.unwrap();
+        let basis = &stale.bases[&format!("bound:{parameter}")];
+        assert_eq!(basis.at, Some(enrolled), "{parameter}: {basis}");
+        assert_eq!(
+            basis.age,
+            Some(DurationMs::from_mins(minutes).saturating_add(DurationMs::from_millis(1))),
+            "{parameter}"
+        );
+        assert!(basis.bound.is_some(), "{parameter}");
         for &id in ids {
             let view = stale.view(id, None).unwrap();
             assert_eq!(

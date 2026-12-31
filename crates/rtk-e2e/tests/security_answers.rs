@@ -22,7 +22,20 @@ impl Asked {
         let by_cli: SecurityAnswer =
             completed(serde_json::from_value(reply).expect("a typed answer"));
         let by_api = completed(self.daemon.call::<ops::SecurityAnswer>(&question).await);
-        assert_eq!(by_cli, by_api, "{arguments:?}");
+        match (by_cli.answer(), by_api.answer()) {
+            // The facts age between the two questions. What was seen, and when, stays.
+            (TypedAnswer::Guarantee(cli), TypedAnswer::Guarantee(api)) => {
+                let facts = |answer: &rtk_labels::ux::GuaranteeAnswer| {
+                    let mut lines = answer.guarantees.clone();
+                    for basis in lines.iter_mut().flat_map(|line| line.bases.values_mut()) {
+                        basis.age = None;
+                    }
+                    lines
+                };
+                assert_eq!(facts(cli), facts(api), "{arguments:?}");
+            }
+            _ => assert_eq!(by_cli, by_api, "{arguments:?}"),
+        }
         assert!(!by_api.text().is_empty());
         self.seen.push(by_api.question());
         by_api
@@ -530,6 +543,58 @@ async fn every_security_question_has_a_typed_answer_from_the_cli_and_the_local_a
     ] {
         assert!(all.text().contains(line), "missing {line}");
     }
+    // PRD §3.2, §3.9: every condition names what was looked at here, or why nobody can look.
+    let TypedAnswer::Guarantee(answer) = all.answer() else {
+        panic!("a guarantee answer")
+    };
+    for line in &answer.guarantees {
+        for (name, holds) in &line.conditions {
+            let basis = &line.bases[name];
+            assert_ne!(basis.seen, "not observed here", "{}: {name}", line.id);
+            let hidden = rtk_labels::basis::UNOBSERVABLE
+                .iter()
+                .any(|(hidden, _)| hidden == name);
+            assert_eq!(!basis.observable, hidden, "{}: {name}", line.id);
+            assert!(!hidden || *holds != Some(true), "{}: {name}", line.id);
+            assert_eq!(basis.at.is_some(), basis.age.is_some(), "{name}");
+            if *holds == Some(true) {
+                assert!(basis.observable, "{}: {name}", line.id);
+            }
+        }
+        if line.in_force == Some(true) {
+            assert!(line.conditions.values().all(|holds| *holds == Some(true)));
+        }
+    }
+    // This daemon's own server keeps its journals beside its database, and says so itself: what
+    // rests on an independent journal is unavailable, by an observation with an age and a bound.
+    let journal = tokio::time::timeout(std::time::Duration::from_secs(120), async {
+        loop {
+            let answer = completed(
+                asked
+                    .daemon
+                    .call::<ops::SecurityAnswer>(&SecurityQuestion::Guarantee {
+                        space,
+                        guarantee: Some("authority-journal".into()),
+                    })
+                    .await,
+            );
+            let TypedAnswer::Guarantee(answer) = answer.answer() else {
+                panic!("a guarantee answer")
+            };
+            let line = answer.guarantees[0].clone();
+            if line.conditions[rtk_labels::basis::JOURNAL_DURABLE].is_some() {
+                break line;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+    })
+    .await
+    .expect("the server's report about its journals is read");
+    assert_eq!(journal.in_force, Some(false));
+    let basis = &journal.bases[rtk_labels::basis::JOURNAL_DURABLE];
+    assert!(basis.seen.contains("beside its database"), "{basis}");
+    assert!(basis.age.is_some() && basis.bound.is_some(), "{basis:?}");
+
     let guarantee = asked
         .ask(
             &[
