@@ -654,6 +654,7 @@ impl crate::BrokerClient {
     pub(crate) async fn keep_grants(&self) {
         let mut status = self.status();
         let mut changes = self.endpoint.changes();
+        let mut aligned = tokio::time::Instant::now();
         loop {
             if status
                 .wait_for(crate::client::ClientStatus::in_session)
@@ -663,6 +664,12 @@ impl crate::BrokerClient {
                 return;
             }
             changes.borrow_and_update();
+            // Whoever changed a right tells the sequencer at once. This is for a change whose device
+            // stopped before that, or could not.
+            if aligned.elapsed() >= LOOK_AGAIN {
+                self.align_rights().await;
+                aligned = tokio::time::Instant::now();
+            }
             for space in self.grants_due().await.unwrap_or_default() {
                 if let Err(error) = self.endpoint.align_broker_rights(self, space).await {
                     tracing::debug!(target: "rtk_sdk", outcome = %rtk_types::HasOutcome::outcome(&error), "grants not published yet");

@@ -57,6 +57,11 @@ pub enum SdkError {
     /// This member may change the sealed policy but cannot publish its projection.
     #[error("A role editor or space administrator must publish the broker update.")]
     PublisherNeeded,
+    /// A role or a grant lets this member make the link, and the broker was not told of it yet.
+    #[error(
+        "The server does not know yet that you may make this link. The device of an administrator or role editor tells it soon after it is connected."
+    )]
+    LinkRightUntold,
     /// An editor published any restrictions but could not relax a wake limit.
     #[error("A space administrator must publish the looser wake limits.")]
     AdministratorNeeded,
@@ -321,6 +326,7 @@ impl HasOutcome for SdkError {
             SdkError::Kt(error) => error.outcome(),
             SdkError::Outcome(outcome) => outcome.clone(),
             SdkError::PublisherNeeded | SdkError::AdministratorNeeded => Outcome::PolicyDenied,
+            SdkError::LinkRightUntold => Outcome::PolicyInputStale,
             SdkError::Store(error) => error.outcome(),
             SdkError::Mls(error) => error.outcome(),
             SdkError::Proto(error) => error.outcome(),

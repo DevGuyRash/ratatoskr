@@ -656,6 +656,32 @@ pub(crate) fn project_rights(
     Ok(policy)
 }
 
+impl BrokerClient {
+    /// Tell the sequencer of every space of this session what a role, a grant or its expiry changed
+    /// in the rights it enforces, where this member may (§11.3, §12.2). A device that has not read a
+    /// space to its end knows no better than the sequencer, and leaves it to a later call.
+    pub async fn align_rights(&self) {
+        for space in self.endpoint.spaces().await.unwrap_or_default() {
+            if self.successor_space.is_some_and(|own| own != space)
+                || !self.endpoint.inner.read_to_end.contains(&space, None)
+            {
+                continue;
+            }
+            if let Err(error) = self.endpoint.align_broker_rights(self, space).await
+                && !matches!(error, SdkError::PublisherNeeded)
+            {
+                rtk_env::log::note!(
+                    Warn,
+                    rtk_env::log::Step::Policy,
+                    "broker rights update pending",
+                    space,
+                    outcome = rtk_types::HasOutcome::outcome(&error)
+                );
+            }
+        }
+    }
+}
+
 /// High-water mark for a projection, never the cursor of an unrelated later message.
 pub(crate) const SPENDING_CHANGE: &str = "spending-authority-change";
 
