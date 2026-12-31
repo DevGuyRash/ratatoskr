@@ -1186,6 +1186,7 @@ pub(crate) fn result(runtime: &EndpointRuntime) -> EnrollmentResult {
         recovery_code: None,
         admission: None,
         handover: None,
+        handover_next: None,
         note: None,
     }
 }
@@ -2368,6 +2369,9 @@ pub(crate) async fn enroll_link(
                 },
             )
         }
+        EnrollLink::HandoverPage { cursor } => {
+            completed(operation, crate::device_handover::fetch(runtime, &cursor)?)
+        }
         EnrollLink::ReplaceDevice => {
             let (handover, code) = crate::recovery::invite(runtime).await?;
             completed(operation, EnrollmentResult {
@@ -2390,9 +2394,8 @@ pub(crate) async fn enroll_link(
             completed(
                 operation,
                 EnrollmentResult {
-                    handover: Some(admitted.handover),
                     note: Some(admitted.note),
-                    ..result(runtime)
+                    ..crate::device_handover::begin(runtime, admitted.handover)?
                 },
             )
         }
@@ -2711,9 +2714,11 @@ pub(crate) async fn enroll_link(
                 operation,
                 EnrollmentResult {
                     approval: Some(artifact(&approval, "recovery approval")?),
-                    handover,
                     note: Some(note),
-                    ..result(runtime)
+                    ..match handover {
+                        Some(text) => crate::device_handover::begin(runtime, text)?,
+                        None => result(runtime),
+                    }
                 },
             )
         }

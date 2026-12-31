@@ -53,6 +53,7 @@ pub struct EndpointRuntime {
     /// What this device asks to be when it enrolls.
     enrolls_as: EnrollAs,
     // The live adapter view also supplies the signed member declaration (§17.1).
+    pub(crate) handover: Arc<std::sync::Mutex<Option<crate::device_handover::Pages>>>,
     pub(crate) adapters: Arc<std::sync::Mutex<Option<Arc<crate::agent::Adapters>>>>,
     device: DeviceId,
     release: SigningKey,
@@ -1047,6 +1048,7 @@ impl EndpointRuntime {
             enrollment: None,
             enrolls_as: EnrollAs::Agent,
             adapters: Default::default(),
+            handover: Default::default(),
             device: endpoint.device(),
             endpoint,
             release,

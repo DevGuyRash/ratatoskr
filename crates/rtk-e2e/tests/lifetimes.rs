@@ -714,7 +714,7 @@ async fn long_journal(state: &std::path::Path) {
     let client = rtk_sdk::BrokerClient::start_bootstrap(endpoint.clone(), connector);
     client.connected(WAIT).await.unwrap();
     let host = rtkd_core::second_device::host_mark(runtime.principal());
-    for n in 0..14 {
+    for n in 0..196 {
         let mut classes = rtkd_core::platform::device_classes(runtime.device());
         classes.unmediated_paths = [format!("path-{n}-{}", "x".repeat(32 * 1024))].into();
         endpoint
@@ -723,7 +723,7 @@ async fn long_journal(state: &std::path::Path) {
             .unwrap();
     }
     let notices = endpoint.identity_notices().await.unwrap();
-    assert!(rtk_codec::to_vec(&notices).unwrap().len() > 384 * 1024);
+    assert!(rtk_codec::to_vec(&notices).unwrap().len() > 6 * 1024 * 1024);
     client.close().await;
     broker.shutdown().await;
 }
@@ -788,7 +788,8 @@ impl Person {
         });
         let handover = text(&admitted, "handover");
         if matches!(case, Link::LongJournal) {
-            assert!(handover.len() > 512 * 1024);
+            assert!(handover.len() > 8 * 1024 * 1024);
+            assert!(admitted.get("handover_next").is_none());
             let state = phone.state.to_str().unwrap();
             let mut interrupted =
                 Client::start(phone.command(&rtkd, &["device", "finish", "--state-dir", state]));
@@ -1194,7 +1195,8 @@ fn a_long_journal_reaches_both_a_linked_and_a_replacing_device() {
     let next = person.recover("next", &person.written);
     person.home.clock.pass(73 * HOUR);
     let (admitted, finished) = person.ask(&next);
-    assert!(text(&admitted, "handover").len() > 512 * 1024);
+    assert!(text(&admitted, "handover").len() > 8 * 1024 * 1024);
+    assert!(admitted.get("handover_next").is_none());
     assert_eq!(finished["controllers"].as_array().unwrap().len(), 2);
     person.decides(&next.device);
     person.home.stop();

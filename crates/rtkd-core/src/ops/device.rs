@@ -81,6 +81,7 @@ pub(super) async fn dispatch(
                     recovery_code: None,
                     admission: None,
                     handover: None,
+                    handover_next: None,
                     note,
                 },
             )

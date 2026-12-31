@@ -1175,3 +1175,7 @@ Match `detail.authority_events` to `authority` in array order. Each entry gives 
 For `rtk explain device`, check `detail.device.events` for signed admission, key rotation and removal positions. The owner can also match the revocation position to a principal journal head. Other members see only the matching receipts they hold. Generation refers to the latest matching journal entry. A device can participate in many spaces, so check the message or request for the role version in that space. Key and controller explanations report the positions of matching external binding revocations.
 
 Add `--diagram` for Mermaid source. Render it locally. You can diagram your own device offline using its stored facts. A request explanation lists delegation ancestors oldest first and reports a known settlement separately from the amount reserved.
+
+### Carrying a large device approval
+
+For a linked or recovered deciding device, the CLI fetches the complete handover before printing it. Carry the whole line, including the dots, to the device. Native API clients send each returned `handover_next` as the `cursor` of the next `handover-page` enrollment step. Join the `handover` strings with dots in order. There can be up to 128 pages of 512 KiB each. The daemon holds the most recent paged approval in memory. If it restarted or another large approval replaced that one, repeat the original admission with the same answer and start again at the first page.

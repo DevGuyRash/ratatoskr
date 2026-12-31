@@ -1094,7 +1094,7 @@ pub async fn replace(state: &Path, sealed: Option<&Sealed>, provider: Option<&Pa
 pub async fn finish(state: &Path) -> Result<()> {
     let mut input = DeviceInput::stdin();
     let what = "recovery approval";
-    let line = input.text(crate::device_handover::MAX_REPLY, what).await?;
+    let line = input.text(crate::device_handover::MAX_TEXT, what).await?;
     let recovered: Recovered = read_field(&line, "handover", what, |encoded| {
         crate::device_handover::decode(encoded, what)
     })?;

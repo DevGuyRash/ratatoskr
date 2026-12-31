@@ -6,9 +6,93 @@ use data_encoding::BASE64;
 use rtk_types::{DeviceId, Outcome, PrincipalId};
 use serde::{Serialize, de::DeserializeOwned};
 
-pub(crate) const PAGE: usize = 512 * 1024;
+pub(crate) use rtk_api::dto::HANDOVER_PAGE as PAGE;
+use rtk_api::dto::{EnrollmentResult, HANDOVER_PAGES};
 const RAW_PAGE: usize = PAGE / 4 * 3;
-pub(crate) const MAX_REPLY: usize = rtk_api::dto::MAX_JSON_BYTES;
+pub(crate) const MAX_TEXT: usize = (PAGE + 1) * HANDOVER_PAGES;
+/// An admission can be retried. Keep only the last large snapshot, in memory, so
+/// two admissions can never splice different histories into the same handover.
+pub(crate) struct Pages {
+    id: String,
+    text: String,
+}
+
+impl Pages {
+    fn page(
+        &self,
+        runtime: &crate::endpoint::EndpointRuntime,
+        index: usize,
+    ) -> Result<EnrollmentResult> {
+        if index >= HANDOVER_PAGES {
+            return Err(Error::malformed("handover page"));
+        }
+        let tail = self
+            .text
+            .get(index * (PAGE + 1)..)
+            .filter(|tail| !tail.is_empty())
+            .ok_or_else(|| Error::malformed("handover page"))?;
+        let (page, next) = match tail.split_once('.') {
+            Some((first, _)) => (first, Some(format!("{}.{}", self.id, index + 1))),
+            None => (tail, None),
+        };
+        rtk_env::log::note!(
+            Debug,
+            rtk_env::log::Step::Journal,
+            "returned a page of the fixed device handover",
+            index
+        );
+        Ok(EnrollmentResult {
+            handover: Some(page.to_owned()),
+            handover_next: next,
+            ..crate::identity::result(runtime)
+        })
+    }
+}
+
+pub(crate) fn begin(
+    runtime: &crate::endpoint::EndpointRuntime,
+    text: String,
+) -> Result<EnrollmentResult> {
+    if text.len() <= PAGE {
+        return Ok(EnrollmentResult {
+            handover: Some(text),
+            ..crate::identity::result(runtime)
+        });
+    }
+    let mut nonce = [0; 24];
+    rand_core::RngCore::try_fill_bytes(&mut rtk_crypto::OsRng, &mut nonce)
+        .map_err(|_| Error::refused(Outcome::Failed, "handover cursor entropy"))?;
+    let pages = Pages {
+        id: data_encoding::BASE64URL_NOPAD.encode(&nonce),
+        text,
+    };
+    let first = pages.page(runtime, 0)?;
+    *runtime.handover.lock().unwrap_or_else(|e| e.into_inner()) = Some(pages);
+    Ok(first)
+}
+
+pub(crate) fn fetch(
+    runtime: &crate::endpoint::EndpointRuntime,
+    cursor: &str,
+) -> Result<EnrollmentResult> {
+    let (id, index) = cursor
+        .split_once('.')
+        .ok_or_else(|| Error::malformed("handover cursor"))?;
+    let index = index
+        .parse()
+        .map_err(|_| Error::malformed("handover page"))?;
+    let held = runtime.handover.lock().unwrap_or_else(|e| e.into_inner());
+    let pages = held
+        .as_ref()
+        .filter(|pages| pages.id == id)
+        .ok_or_else(|| {
+            Error::refused(
+                Outcome::NotFound,
+                "Repeat the same admission to fetch the handover again.",
+            )
+        })?;
+    pages.page(runtime, index)
+}
 
 fn too_large() -> Error {
     Error::refused(
@@ -70,7 +154,7 @@ fn check_sizes(journal: usize, approval: usize, recovery: bool) -> Result<()> {
     const RESERVED_PAGES: usize = 4;
     let copies = if recovery { 2 } else { 1 };
     let total = journal.saturating_add(approval.saturating_mul(copies));
-    if total > (MAX_REPLY / PAGE - RESERVED_PAGES) * RAW_PAGE
+    if total > (HANDOVER_PAGES - RESERVED_PAGES) * RAW_PAGE
         || approval > rtk_api::dto::MAX_BINARY_BYTES - RAW_PAGE
     {
         return Err(too_large());
@@ -86,7 +170,7 @@ pub(crate) fn encode<T: Serialize>(value: &T) -> Result<String> {
             text.push('.');
         }
         BASE64.encode_append(page, &mut text);
-        if text.len() > MAX_REPLY {
+        if text.len() > MAX_TEXT {
             return Err(too_large());
         }
     }
@@ -94,7 +178,7 @@ pub(crate) fn encode<T: Serialize>(value: &T) -> Result<String> {
 }
 
 pub(crate) fn decode<T: DeserializeOwned + Serialize>(text: &str, what: &'static str) -> Result<T> {
-    if text.len() > MAX_REPLY {
+    if text.len() > MAX_TEXT {
         return Err(Error::malformed(what));
     }
     let mut pages = text.split('.').peekable();
@@ -111,7 +195,14 @@ pub(crate) fn decode<T: DeserializeOwned + Serialize>(text: &str, what: &'static
         }
         bytes.extend_from_slice(&decoded);
     }
-    rtk_codec::from_slice(&bytes).map_err(|_| Error::malformed(what))
+    rtk_codec::from_slice_with_limits(
+        &bytes,
+        rtk_codec::Limits {
+            max_size: HANDOVER_PAGES * RAW_PAGE,
+            ..rtk_codec::Limits::DEFAULT
+        },
+    )
+    .map_err(|_| Error::malformed(what))
 }
 
 #[cfg(test)]
@@ -122,11 +213,10 @@ mod tests {
     #[test]
     fn budget_includes_the_separate_recovery_approval() {
         const MIB: usize = 1024 * 1024;
-        // Six MiB of encoded text fit before the two MiB reserve.
-        assert!(check_sizes(3 * MIB, MIB, false).is_ok());
-        assert!(check_sizes(3 * MIB, MIB, true).is_err());
-        assert!(check_sizes(2 * MIB, MIB, true).is_ok());
-        assert!(check_sizes(5 * MIB, 0, false).is_err());
+        assert!(check_sizes(8 * MIB, MIB, true).is_ok());
+        let room = (HANDOVER_PAGES - 4) * RAW_PAGE;
+        assert!(check_sizes(room - MIB, MIB, false).is_ok());
+        assert!(check_sizes(room - MIB, MIB, true).is_err());
         assert!(check_sizes(0, 4 * MIB, false).is_err());
     }
 

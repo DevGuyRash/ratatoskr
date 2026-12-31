@@ -623,7 +623,13 @@ pub async fn admit_as_root(service: crate::service::Service, code: String) -> Re
     eprintln!(
         "rtkd: the server has to record this identity's recovery code before another device is let in; this waits for it"
     );
-    let result = asked_as_root::<rtk_api::ops::Enroll>(service, &request).await?;
+    let mut result = asked_as_root::<rtk_api::ops::Enroll>(service, &request).await?;
+    result
+        .collect_handover(
+            async |page| asked_as_root::<rtk_api::ops::Enroll>(service, &page).await,
+            || Error::malformed("device handover"),
+        )
+        .await?;
     let admitted = checked_handover(
         &compared,
         result
@@ -1018,7 +1024,7 @@ fn strangers(set: &ControllerSet, known: &[KeyMaterial]) -> Result<Vec<String>> 
 /// of its keys are controllers in force, and which others are.
 pub async fn finish(state: &Path) -> Result<()> {
     let mut input = DeviceInput::stdin();
-    let text = carried(&mut input, crate::device_handover::MAX_REPLY).await?;
+    let text = carried(&mut input, crate::device_handover::MAX_TEXT).await?;
     let runtime = second_device(state).await?;
     let unconfirmed = take_on(&runtime, &text).await?;
     let endpoint = runtime.endpoint();

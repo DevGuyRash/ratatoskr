@@ -7348,6 +7348,24 @@
           },
           {
             "additionalProperties": false,
+            "description": "Fetch the next page of the same handover using its opaque cursor.",
+            "properties": {
+              "cursor": {
+                "type": "string"
+              },
+              "step": {
+                "const": "handover-page",
+                "type": "string"
+              }
+            },
+            "required": [
+              "step",
+              "cursor"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
             "description": "On the daemon's machine: link the second device that answered, change the controllers to\nthe keys made on it and destroy the ones here. The result has the text to carry back.",
             "properties": {
               "answer": {
@@ -8017,6 +8035,13 @@
           },
           "handover": {
             "description": "Text the person carries to the other device. It holds no private key.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "handover_next": {
+            "description": "Fetch another page with this cursor and join the pages with dots before installation.",
             "type": [
               "string",
               "null"
