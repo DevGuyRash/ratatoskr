@@ -8,6 +8,7 @@
 
 use std::sync::Arc;
 
+use rtk_env::log::{Step, note};
 use rtk_proto::{AuthorityEvent, CardSubject, RevocationTarget, Scope, VisibilityTarget};
 use rtk_store::{JournalApplier, JournalStore, PrimaryStore, SequencerLease};
 use rtk_types::{Discoverability, DurationMs, Generation, Outcome, Timestamp};
@@ -53,6 +54,18 @@ where
     J: JournalStore + Clone + 'static,
 {
     let lease = shared.leases.acquire(scope, fenced).await?;
+    fence(shared, scope, lease).await
+}
+
+async fn fence<P, J>(
+    shared: &Shared<P, J>,
+    scope: Scope,
+    lease: SequencerLease,
+) -> BrokerResult<(SequencerLease, Option<rtk_proto::JournalHead>)>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
     let own_tenure = scope == crate::tenure::scope(&shared.keys)?;
     if own_tenure && let Err(error) = crate::tenure::note(&shared.state_directory, lease.generation)
     {
@@ -231,15 +244,16 @@ where
         .transpose()?;
     let lock = shared.scope_lock(Scope::Principal(principal));
     let _serial = lock.lock().await;
+    let lease = scope_lease(shared, Scope::Principal(principal)).await?;
     may_revoke(shared, caller, &submit.target, ground).await?;
     // The members put the device out on what the caller signed, and the entry revokes it too. So it
     // comes first: wherever this stops, no device is barred here that stays in the spaces.
     if let Some(removed) = removed {
         in_time(shared, submit.requested_at)?;
         let revokes = Some(caller.credential.clone());
-        crate::identity::journal_locked(shared, principal, &removed, revokes).await?;
+        crate::identity::journal_locked(shared, principal, &removed, revokes, lease).await?;
     }
-    commit_revocation_locked(shared, sessions, &caller.credential, submit).await
+    commit_revocation_locked(shared, sessions, &caller.credential, submit, lease).await
 }
 
 /// Refuse a request made at a time outside the replay window.
@@ -284,6 +298,13 @@ where
     // From an objection on, whom the recovery brought removes nobody.
     let recoveries = crate::identity::recoveries(shared, principal).await?;
     if recoveries.contested(caller.device) {
+        note!(
+            Warn,
+            Step::Broker,
+            "an objection bars removal by the recovered device",
+            principal,
+            outcome = Outcome::PolicyDenied
+        );
         return Err(BrokerError::refused(Outcome::PolicyDenied));
     }
     if let RevocationTarget::Device { device, .. } = target {
@@ -459,9 +480,26 @@ where
     let scope = Scope::Principal(principal);
     let lock = shared.scope_lock(scope);
     let _serial = lock.lock().await;
+    // A member's broker can renew an ordinary lease forever. Once the
+    // authority signature and principal are verified, take the next generation
+    // immediately. The old holder's in-flight decisions then fail at append.
+    let lease = if let Some(lease) = shared.leases.held(scope) {
+        lease
+    } else {
+        let generation = shared.journals.authority.head(scope).await?.generation;
+        let next = shared.leases.acquire_for(scope, generation, true).await?;
+        fence(shared, scope, next).await?.0
+    };
+    note!(
+        Info,
+        Step::Broker,
+        "verified expulsion holds the principal journal fence",
+        principal,
+        generation = lease.generation
+    );
     let deduplicated = shared.journals.holds(scope, event.dedup_key()?).await?;
     let receipt =
-        crate::identity::journal_locked(shared, principal, &event, Some(credential.clone()))
+        crate::identity::journal_locked(shared, principal, &event, Some(credential.clone()), lease)
             .await?;
     // The same word may already be present as a plain identity submission. Deduplication then kept that entry without its revocation projection.
     let (_, key) = crate::journal::revocation_state(&target);
@@ -478,6 +516,7 @@ where
                 compromised_since: None,
                 requested_at: shared.now(),
             },
+            lease,
         )
         .await;
     }
@@ -494,6 +533,7 @@ async fn commit_revocation_locked<P, J>(
     sessions: &Sessions,
     credential: &rtk_proto::Signed<rtk_proto::PrincipalCredential>,
     submit: RevokeSubmit,
+    lease: SequencerLease,
 ) -> BrokerResult<AuthorityAck>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
@@ -506,8 +546,7 @@ where
         compromised_since: submit.compromised_since,
         at: submit.requested_at,
     };
-    let scope = event.scope();
-    let lease = scope_lease(shared, scope).await?;
+
     let outcome = shared
         .journals
         .commit_authority_data(
@@ -527,7 +566,12 @@ where
     if let Some(federation) = &shared.federation {
         federation.confirmed_revocation();
     }
-    tracing::info!(?scope, "revocation committed and enforced");
+    note!(
+        Info,
+        Step::Broker,
+        "revocation committed and enforced under the generation that checked it",
+        generation = lease.generation
+    );
     Ok(ack(&outcome))
 }
 

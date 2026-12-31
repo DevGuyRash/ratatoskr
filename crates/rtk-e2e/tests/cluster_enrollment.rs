@@ -359,6 +359,26 @@ async fn expel(env: Env) {
     )
     .await;
     let mut live = Client::connect(b.process.addr, &env.ca, &member).await;
+    // A journal write on B gives it the principal lease, renewed every two
+    // seconds even if the member makes no further request. A must still expel.
+    let veto = rtk_proto::Signed::sign(
+        rtk_identity::DeviceControllerVeto {
+            principal,
+            change: [7; 32],
+        },
+        &member.key,
+    )
+    .unwrap();
+    let event = rtk_identity::IdentityEvent::Record(rtk_identity::IdentityRecord::DeviceVeto(veto))
+        .to_authority()
+        .unwrap();
+    let reply = live
+        .call(&rtk_broker::wire::IdentitySubmit {
+            event,
+            authority: None,
+        })
+        .await;
+    open_or_refusal::<rtk_broker::wire::IdentityReceipt>(&reply).unwrap();
     let before = c.checkpoint(&env).await;
     c.process.stop().await;
     let expulsion = MemberRevoke {

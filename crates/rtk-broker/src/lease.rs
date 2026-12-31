@@ -13,7 +13,7 @@
 //!   Losing that majority removes every locally held lease before further sequencing.
 //! - **PostgreSQL lease row.** For a cluster, a `broker_leases` row per scope records the
 //!   generation, holder and expiry. An expired row (or one this broker already holds) is taken
-//!   over at the next generation; a live row held by another broker refuses with `fenced`.
+//!   over at the next generation; only a verified expulsion can preempt another active holder.
 //!   Held leases are renewed every third of their TTL; a broker that cannot renew (for example
 //!   on the minority side of a partition) loses the lease and stops sequencing that scope.
 //!   This is the separately named PostgreSQL coordinator; use `raft` for the §18.3 broker
@@ -272,6 +272,19 @@ impl Leases {
     /// Acquire `scope` at a generation above `fenced`, the highest generation its stores have
     /// fenced. The caller then advances every store's fence to the returned lease.
     pub async fn acquire(&self, scope: Scope, fenced: Generation) -> BrokerResult<SequencerLease> {
+        self.acquire_for(scope, fenced, false).await
+    }
+
+    /// Only an authority expulsion can preempt a live principal writer (§4.7).
+    pub(crate) async fn acquire_for(
+        &self,
+        scope: Scope,
+        fenced: Generation,
+        expulsion: bool,
+    ) -> BrokerResult<SequencerLease> {
+        if expulsion && !matches!(scope, Scope::Principal(_)) {
+            return Err(BrokerError::refused(Outcome::PolicyDenied));
+        }
         let floor = fenced.next().ok_or(BrokerError::refused(Outcome::Fenced))?;
         let generation = match &self.backend {
             Backend::Single => floor,
@@ -290,6 +303,7 @@ impl Leases {
                         holder: self.holder,
                         fenced,
                         renew: None,
+                        expulsion,
                         now: clock.now(),
                         ttl: *ttl,
                     })
@@ -309,7 +323,7 @@ impl Leases {
                         "INSERT INTO broker_leases(scope, generation, holder, expires_at) VALUES ($1, $2, $3, $4) \
                          ON CONFLICT (scope) DO UPDATE SET generation = GREATEST(broker_leases.generation + 1, EXCLUDED.generation), \
                          holder = EXCLUDED.holder, expires_at = EXCLUDED.expires_at \
-                         WHERE broker_leases.expires_at <= $5 OR broker_leases.holder = EXCLUDED.holder \
+                         WHERE $6 OR broker_leases.expires_at <= $5 OR broker_leases.holder = EXCLUDED.holder \
                          RETURNING generation",
                         &[
                             &scope_bytes(scope)?,
@@ -317,6 +331,7 @@ impl Leases {
                             &self.holder.as_bytes().as_slice(),
                             &to_i64(expires.as_millis())?,
                             &to_i64(now.as_millis())?,
+                            &expulsion,
                         ],
                     )
                     .await
@@ -368,6 +383,7 @@ impl Leases {
                             holder: self.holder,
                             fenced: lease.generation,
                             renew: Some(lease.generation),
+                            expulsion: false,
                             now,
                             ttl: *ttl,
                         })
