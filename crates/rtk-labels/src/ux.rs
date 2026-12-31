@@ -521,6 +521,10 @@ pub struct SecretAnswer {
     /// The handle's own normative statements, one for every class of use it allows.
     pub statements: Vec<String>,
     pub use_ledger: Vec<SecretUseEntry>,
+    /// First sequence on the next page of this custodian's ledger, if any.
+    pub ledger_next: Option<u64>,
+    /// Whether this custodian recorded an echo on any page.
+    pub echoed: bool,
     pub revoked: bool,
     #[schemars(with = "String")]
     pub evidence: EvidenceStatus,
@@ -1100,6 +1104,26 @@ impl SecurityAnswer {
         } else {
             String::new()
         };
+        text.push_str(&format!(
+            "{}. Custodian {} ({}). Charged channels here have spent {} bits, with {} remaining and a lifetime cap of {}.\n",
+            answer.mode,
+            answer.custodian_class,
+            if answer.attested { "attested" } else { "declared" },
+            answer.bits_spent,
+            answer.bits_remaining,
+            answer.lifetime_cap
+        ));
+        if answer.echoed {
+            text.push_str(
+                "This custodian recorded an echo of the value. Rotate it at its source.\n",
+            );
+        }
+        if let Some(next) = answer.ledger_next {
+            text.push_str(&format!(
+                "Only the first ledger page is included. Continue with `rtk explain secret {}@{next}`.\n",
+                answer.handle
+            ));
+        }
         text.push_str(&answer.statements.join("\n"));
         Self::new(QuestionId::Ux8, TypedAnswer::Secret(answer), text)
     }

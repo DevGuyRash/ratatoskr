@@ -1226,6 +1226,8 @@ On the creating device, run `rtk secret retire --args '{"handle":"HANDLE","gener
 
 ## Ending a shared credential
 
+Run `rtk security secret HANDLE` to check the custodian’s class, use restrictions and remaining budget. The `echoed` warning covers the whole history here, including uses beyond the first page. If the custodian recorded an echo, rotate the value at its source. To read more, run `rtk explain secret HANDLE@SEQUENCE` with `ledger_next` as the sequence. Continue with each result’s `detail.observed.ledger_next` until it is null.
+
 Use `rtk explain secret HANDLE` to check what this device knows, even if you gave away every use. A missing ledger leaves other devices’ activity unknown. Neither `rtk secret revoke HANDLE` nor burning the message undoes disclosure. If an agent could use it in containment, a destination echoed it, scrubbing matched it, it was readable, or you are unsure, rotate the credential at its source.
 
 ## Have a cloud provider issue a token

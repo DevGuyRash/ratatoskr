@@ -509,12 +509,24 @@ impl Custodian {
             observed_policy.evidence = self.held_capabilities(state, record);
             // Only the custodian's own observation corroborates a creator's declaration.
             observed_policy.evidence.recognized_kind = record.recognized.then_some(observed_policy.evidence.kind);
+            // §20. A recorded reveal made this generation readable, even if its
+            // reply was lost. A replacement generation has its own history.
+            let mode = if record.state.rotate_at_source() && state.ledger.values().rev().any(|entry| {
+                let entry = &entry.statement;
+                entry.handle == observed_policy.handle
+                    && matches!(entry.event, LedgerEvent::Reveal { .. })
+                    && entry.scope.is_some_and(|scope| scope.generation == observed_policy.generation)
+            }) {
+                CarryMode::S3
+            } else {
+                carry_mode(&observed_policy)
+            };
             let mut panel = handle_panel(
                 record.display_name.clone(),
                 &observed_policy,
                 &record.state,
                 ledger,
-                carry_mode(&record.bundle.policy),
+                mode,
                 custody,
                 EnforcementClass::X1,
                 &operator,
@@ -702,7 +714,7 @@ impl Custodian {
                 .local_recipient(&record.bundle.policy)?
                 .principal,
             policy: record.bundle.policy.clone(),
-            mode: carry_mode(&record.bundle.policy),
+            mode: panel.mode,
             creation: record.origin,
             importer: record.importer,
             handle: panel.handle,

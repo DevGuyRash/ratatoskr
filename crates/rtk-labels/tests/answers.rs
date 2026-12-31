@@ -396,3 +396,31 @@ fn a_verification_that_does_not_hold_says_what_to_do_next() {
     );
     assert!(!text(VerificationState::Verified).contains("`rtk "));
 }
+
+#[test]
+fn the_handle_warns_of_an_echo_beyond_the_page_and_names_the_next_read() {
+    let handle = rtk_types::SecretHandleId::from_bytes([8; 16]);
+    let answer = SecurityAnswer::secret(SecretAnswer {
+        handle,
+        mode: "S2Bound".into(),
+        custodian_class: rtk_types::CustodianClass::Sc2,
+        attested: false,
+        uses: vec![],
+        bits_spent: 1.0,
+        bits_remaining: 2.0,
+        lifetime_cap: 3,
+        leak_ledger: String::new(),
+        statements: vec![],
+        use_ledger: vec![],
+        ledger_next: Some(57),
+        echoed: true,
+        revoked: false,
+        evidence: rtk_types::EvidenceStatus::Unreviewed,
+    });
+    assert!(answer.text().contains("recorded an echo"));
+    assert!(
+        answer
+            .text()
+            .contains(&format!("rtk explain secret {handle}@57"))
+    );
+}

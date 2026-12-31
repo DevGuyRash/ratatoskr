@@ -596,6 +596,10 @@ async fn secret_get_reads_current_custodian_metadata_after_restart() {
     assert_eq!(panel.uses.len(), 1);
     assert_eq!(panel.uses[0].class, UseClass::Mediated(MraClass::Mra4));
     assert!(panel.use_ledger.is_empty() && !panel.revoked);
+    assert!(!panel.echoed);
+    assert_eq!(panel.ledger_next, None);
+    assert!(answer.text().contains("S2Contained"));
+    assert!(answer.text().contains("lifetime cap"));
     let up = daemon
         .client
         .call::<ops::Up>(

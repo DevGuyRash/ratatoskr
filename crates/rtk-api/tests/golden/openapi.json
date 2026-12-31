@@ -34092,6 +34092,10 @@
           "custodian_class": {
             "type": "string"
           },
+          "echoed": {
+            "description": "Whether this custodian recorded an echo on any page.",
+            "type": "boolean"
+          },
           "evidence": {
             "type": "string"
           },
@@ -34101,6 +34105,16 @@
           "leak_ledger": {
             "description": "The custodian's signed statement of that ledger, base64 of its canonical encoding. A later\none of the same lineage never shows less spent.",
             "type": "string"
+          },
+          "ledger_next": {
+            "description": "First sequence on the next page of this custodian's ledger, if any.",
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "lifetime_cap": {
             "format": "uint32",
@@ -34146,6 +34160,7 @@
           "leak_ledger",
           "statements",
           "use_ledger",
+          "echoed",
           "revoked",
           "evidence"
         ],

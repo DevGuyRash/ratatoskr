@@ -407,6 +407,11 @@ async fn secret(
         .cloned()
         .collect();
     let echoed = panel.echoed;
+    rtk_env::note!(
+        Debug,
+        rtk_env::log::Step::Disclosure,
+        "using the authorized custodian's whole history for echo warnings and one page for use details"
+    );
     let answer = SecurityAnswer::secret(ux::SecretAnswer {
         handle,
         mode: kebab(&panel.mode)?,
@@ -430,6 +435,8 @@ async fn secret(
                 .map_err(|_| Error::malformed("leak ledger statement"))?,
         ),
         statements,
+        echoed,
+        ledger_next: panel.ledger_next,
         use_ledger: panel
             .ledger
             .iter()

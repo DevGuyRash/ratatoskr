@@ -2149,6 +2149,14 @@ async fn reveal_generation(
         "a revealed secret is S3: rotate it at its source"
     );
     assert_eq!(explained.policy.generation, policy.generation);
+    assert_eq!(explained.mode, rtk_secrets::custody::CarryMode::S3);
+    assert!(
+        explained
+            .handle
+            .labels()
+            .iter()
+            .any(|line| line == "Advisory, no bound.")
+    );
 }
 
 /// §7.11 "Backups": a restore replaces the custodian's whole store. The custodian stops for it
