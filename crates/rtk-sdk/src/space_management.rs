@@ -1298,7 +1298,7 @@ fn record_default(
 
 /// What a thread has in place of the space's defaults. Whoever comes in later writes under it too,
 /// and learns the title only if somebody shares the announcement (§7.3, §8.2).
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ThreadRules {
     thread: ThreadId,
     #[serde(default, skip_serializing_if = "Option::is_none")]

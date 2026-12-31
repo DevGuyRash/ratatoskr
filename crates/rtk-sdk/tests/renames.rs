@@ -22,7 +22,7 @@ fn renamed(from: &str, to: &str, domain: &str, at: Timestamp) -> KtAttribute {
 /// Alice reads in the log everything `member` was called.
 async fn alice_reads(world: &World, member: &Member, renames: &[KtAttribute]) {
     let mut facts = member.facts.clone();
-    let certificate = facts.chain[0].certificate.clone();
+    let certificate = facts.chain[0].certificate.statement.clone();
     let proof = world.pki.kt_with_attributes(certificate, renames.to_vec());
     facts.kt.push(proof);
     world.alice.endpoint.record_principal(facts).await.unwrap();
@@ -97,8 +97,9 @@ async fn a_space_that_could_not_be_told_of_a_local_name_is_told_later() {
 
     alice.publish_space(&world.client, waiting).await.unwrap();
     alice.tell_local_renames().await.unwrap();
-    assert_eq!(new_names(alice, waiting).await, name);
-    // Neither space hears it twice.
+    common::eventually(alice, || async { new_names(alice, waiting).await == name }).await;
+    // Neither space hears it twice. Nothing leaves while this counts.
+    world.client.stop().await.unwrap();
     let queued = alice.outbox_batch(100).await.unwrap().len();
     alice.share_local_renames(entry).await.unwrap();
     alice.tell_local_renames().await.unwrap();
