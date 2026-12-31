@@ -427,6 +427,7 @@ async fn seed(
         require_attested: false,
         q_l: None,
         carry_key: None,
+        leak_holders: None,
         revocation_freshness: defaults::REVOCATION_FEED_FRESHNESS,
     };
     let credential = PolicyCredential::mint(
@@ -2693,6 +2694,7 @@ async fn remote_secret(
         require_attested: false,
         q_l: None,
         carry_key: None,
+        leak_holders: None,
         revocation_freshness: defaults::REVOCATION_FEED_FRESHNESS,
     };
     let credential = PolicyCredential::mint(

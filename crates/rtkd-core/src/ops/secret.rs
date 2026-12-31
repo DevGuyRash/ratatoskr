@@ -2098,6 +2098,10 @@ async fn policy_from_input(
         require_attested: input.policy.require_attested,
         q_l: input.policy.q_l,
         carry_key: None,
+        // One budget for the whole life of a lineage: a rotation that keeps it divides nothing anew.
+        leak_holders: previous
+            .filter(|previous| previous.lineage == slot.lineage)
+            .map(UsePolicy::leak_holders),
         revocation_freshness,
     })
 }

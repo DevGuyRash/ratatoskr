@@ -312,6 +312,11 @@ pub struct UsePolicy {
     /// Owner-selected lifetime leakage ceiling. None selects the entropy-derived cap;
     /// a ceiling is part of the signed policy and can only narrow on relay.
     pub q_l: Option<u32>,
+    /// The custodians among which the lineage's leakage budget was divided when it began, where an
+    /// earlier generation began it. `None` where this one does: then it is divided among its
+    /// recipients.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leak_holders: Option<BTreeSet<CustodianId>>,
     pub expires: Timestamp,
     pub reveal: Reveal,
     pub acknowledgments: Acknowledgments,
@@ -321,6 +326,19 @@ pub struct UsePolicy {
     pub revocation_freshness: DurationMs,
 }
 impl UsePolicy {
+    /// The custodians that share the lineage's leakage budget (§7.11 "one budget per lineage, held
+    /// in slices").
+    pub fn leak_holders(&self) -> BTreeSet<CustodianId> {
+        self.leak_holders
+            .clone()
+            .unwrap_or_else(|| self.recipients.iter().map(|r| r.custodian).collect())
+    }
+    /// What each of them may spend of the lineage's `cap`, in whole bits. Whoever a later generation
+    /// adds is none of them and gets nothing: the others may have spent all of theirs already. Such
+    /// a one receives bits only through a relay, which moves them.
+    pub fn leak_share(&self, cap: u32) -> u32 {
+        u32::try_from(self.leak_holders().len()).map_or(0, |holders| cap / holders.max(1))
+    }
     pub fn validate(&self, now: Timestamp) -> Result<()> {
         if self.acknowledgments.accept_unevidenced_recovery
             != self.acknowledgments.recovery.is_some()
@@ -337,6 +355,9 @@ impl UsePolicy {
         }
         if self.q_l.is_some_and(|bits| bits > defaults::Q_L_CAP_BITS) {
             return Err(Error::bound(Param::QL));
+        }
+        if self.leak_holders.as_ref().is_some_and(BTreeSet::is_empty) {
+            return Err(Error::policy("a lineage's leakage budget has no holder"));
         }
         Param::RevocationFeedFreshness
             .check(defaults::Value::Duration(self.revocation_freshness))
@@ -536,6 +557,7 @@ impl UsePolicy {
             && child.lineage == self.lineage
             && child.creator == self.creator
             && child.carry_key == self.carry_key
+            && child.leak_holders == self.leak_holders
             && child.generation == self.generation
             && child.evidence == self.evidence
             && child.high_value == self.high_value

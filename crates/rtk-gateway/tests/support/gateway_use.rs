@@ -296,6 +296,7 @@ async fn seal(
         require_attested: false,
         q_l: None,
         carry_key: onward.then(|| Box::new(from.0.endpoint.device_key())),
+        leak_holders: None,
         revocation_freshness: if onward {
             WORD
         } else {

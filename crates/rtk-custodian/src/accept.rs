@@ -15,7 +15,7 @@ use rtk_secrets::ledger::LeakageLedger;
 use rtk_secrets::machine::UseState;
 use rtk_secrets::policy::{PolicyCredential, UseForm, UsePolicy};
 use rtk_secrets::registry::{Fingerprint, Registration};
-use rtk_types::{Outcome, SecretHandle};
+use rtk_types::{Generation, Outcome, SecretHandle};
 use std::collections::BTreeSet;
 
 /// Apply the creator's signed ceiling to the anchored lineage. The lowest of all handles of a value
@@ -587,6 +587,20 @@ impl Custodian {
                     let held_generation = existing
                         .as_ref()
                         .is_some_and(|old| old.bundle.policy.generation == policy.generation);
+                    // A lineage's leakage budget is divided once. A second division would let the
+                    // custodians together spend more than Q_L.
+                    if existing.as_ref().is_some_and(|old| {
+                        let held = &old.bundle.policy;
+                        policy.generation > held.generation
+                            && policy.lineage == held.lineage
+                            && policy.leak_holders() != held.leak_holders()
+                            && bundle.relays.is_empty()
+                    }) {
+                        return Err(Error::new(
+                            Outcome::PolicyDenied,
+                            "a rotation divides its lineage's leakage budget anew",
+                        ));
+                    }
                     // A rotation is the creator's own (§7.11 "rotate"): the same creator, signed
                     // under the root the held generation verified under. Anyone else naming this
                     // handle replaces nothing, and registers nothing.
@@ -652,7 +666,19 @@ impl Custodian {
                         lineage = registered?;
                     }
                     let slice = leak_slice(lineage, keys.ledger_owner());
-                    let holders = u32::try_from(custodians.len()).unwrap_or(u32::MAX).max(1);
+                    // The holders' slices partition the lineage cap (§7.11 slices), and a relayed
+                    // child holds exactly the bits its relayer transferred. One that this lineage
+                    // began without gets nothing, and so does one that isn't told who began it.
+                    let holds = existing.is_some()
+                        || match &policy.leak_holders {
+                            Some(holders) => holders.contains(&my_id),
+                            None => minted || policy.generation <= Generation(1),
+                        };
+                    let share = |cap: u32| match granted {
+                        Some(bits) => bits.min(cap),
+                        None if holds => policy.leak_share(cap),
+                        None => 0,
+                    };
                     // The lineage's ledger: joined if this custodian already holds it.
                     let new = txn.registry_mut().ledger(lineage, entropy, policy.q_l);
                     let ledgers = txn.registry_mut().ledgers_mut();
@@ -677,21 +703,11 @@ impl Custodian {
                         ledger.lower_cap(ledger.floor())?;
                     }
                     if ledger.slice_cap(slice).is_none() {
-                        let bits = match granted {
-                            // A relayed child holds exactly the bits its relayer transferred.
-                            Some(bits) => bits.min(ledger.cap()),
-                            // The recipients' slices partition the lineage cap (§7.11 slices).
-                            None => ledger.cap() / holders,
-                        };
-                        ledger.allocate(
-                            slice,
-                            keys.ledger_owner(),
-                            bits.min(ledger.unallocated_bits()),
-                        )?;
+                        let bits = share(ledger.cap()).min(ledger.unallocated_bits());
+                        ledger.allocate(slice, keys.ledger_owner(), bits)?;
                     } else if lowered {
                         // The other recipients spend their shares from ledgers of their own.
-                        let share = granted.unwrap_or(ledger.cap() / holders);
-                        ledger.limit_slice(slice, share);
+                        ledger.limit_slice(slice, share(ledger.cap()));
                     }
                     let record = match existing {
                         Some(mut old) if policy.generation > old.bundle.policy.generation => {
@@ -717,7 +733,7 @@ impl Custodian {
                                     let before = l.cap();
                                     l.register_non_independent(entropy)?;
                                     if l.cap() < before {
-                                        l.limit_slice(slice, l.cap() / holders);
+                                        l.limit_slice(slice, share(l.cap()));
                                     }
                                 }
                             } else if let Some(l) =
