@@ -749,7 +749,7 @@ fn a_programs_placeholder_is_found_in_the_one_place_it_was_put() {
     let form = "a=1&password=placeholder-of-a-run";
     for (request, slot) in [
         (
-            request(&[bearer.clone()], "a=1"),
+            request(std::slice::from_ref(&bearer), "a=1"),
             Some((ContainedForm::HttpHeader, "x-api-key".to_owned())),
         ),
         (
