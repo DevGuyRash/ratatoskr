@@ -351,7 +351,10 @@ pub struct AgentConfig {
     /// its standard input (`claude -p`, `codex exec`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<rtk_adapters::activation::ActivationCommand>,
-    /// The directory the command works in.
+    /// The interactive harness this daemon runs in a terminal of its own (tier C).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal: Option<TerminalConfig>,
+    /// The directory the command and the terminal's harness work in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace: Option<PathBuf>,
     /// Run the command inside the platform's confinement (X2), and not at all where it cannot
@@ -370,6 +373,17 @@ pub struct AgentConfig {
     /// A directory verified messages are written to, for agents that can only read files (§11.6).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_drop: Option<PathBuf>,
+}
+/// A harness for tier C (PRD §17.1, §25 E2). It is started only as the listing describes it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TerminalConfig {
+    /// The installed program itself, whose digest the listing names.
+    pub harness: PathBuf,
+    /// The signed record `rtkd release log-listing` wrote.
+    pub listing: PathBuf,
+    /// The release channel's file, which names the signers, the log and its witnesses.
+    pub channel: PathBuf,
 }
 pub(crate) fn confined() -> bool {
     true
@@ -432,6 +446,16 @@ impl AgentConfig {
         }
         if self.command.is_some() && self.workspace.is_none() {
             return Err(Error::malformed("an agent command needs a workspace"));
+        }
+        if let Some(terminal) = &self.terminal {
+            if self.wake_tier != WakeTier::C || self.workspace.is_none() {
+                return Err(Error::malformed(
+                    "an agent's terminal is for tier C and needs a workspace",
+                ));
+            }
+            for path in [&terminal.harness, &terminal.listing, &terminal.channel] {
+                check_agent_directory(path)?;
+            }
         }
         for path in [&self.workspace, &self.file_drop].into_iter().flatten() {
             check_agent_directory(path)?;

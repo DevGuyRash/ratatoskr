@@ -70,8 +70,8 @@ pub use relay::{
     RelaySource, select_relay, sign_relay_list,
 };
 pub use release::{
-    DowngradeStatement, ReleaseArtifact, ReleaseEvidence, ReleaseLogLeaf, ReleaseSignature,
-    ReleaseSignerSet, ReleaseUpdate, TestedListing, sign_downgrade, sign_release,
+    DowngradeStatement, ListingStatement, ReleaseArtifact, ReleaseEvidence, ReleaseLogLeaf,
+    ReleaseSignature, ReleaseSignerSet, ReleaseUpdate, TestedListing, sign_downgrade, sign_release,
     sign_release_signer_rotation, sign_tested_listing, verify_release_update,
 };
 pub use storage::{LogStore, MemoryStore, SqliteStore, StoredHead, WitnessStore};

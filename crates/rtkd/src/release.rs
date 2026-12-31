@@ -248,6 +248,35 @@ pub enum Step {
         #[arg(long)]
         output: PathBuf,
     },
+    /// Sign that a harness passed the tier C suite in the environment a listing names.
+    SignListing {
+        #[arg(long)]
+        state_dir: PathBuf,
+        /// The listing, as JSON: `harness`, `version`, `build_digest`, `envelope`, `idle_screen`
+        /// and `signed_at`, the day of the last pass.
+        #[arg(long)]
+        listing: PathBuf,
+        /// The harness you tested.
+        #[arg(long)]
+        artifact: PathBuf,
+    },
+    /// Log a listing the signers signed, or witness it again, and write the record that a daemon's
+    /// `[agent.terminal]` names.
+    LogListing {
+        #[arg(long)]
+        state_dir: PathBuf,
+        #[arg(long)]
+        channel: PathBuf,
+        /// What `sign-listing` printed; once per signer.
+        #[arg(long = "signature", required = true)]
+        signatures: Vec<PathBuf>,
+        #[arg(long = "witness-ca")]
+        witness_ca: Vec<PathBuf>,
+        #[arg(long = "witness-address", value_name = "ORIGIN=IP")]
+        witness_addresses: Vec<String>,
+        #[arg(long)]
+        output: PathBuf,
+    },
     /// Log a release the signers signed, or witness the current one again, and write what
     /// installations fetch.
     Publish {
@@ -488,6 +517,25 @@ pub fn run(step: Step) -> Result<()> {
             &channel,
             witness_network(&witness_ca, &witness_addresses)?,
             &digest,
+            &output,
+        )),
+        Step::SignListing {
+            state_dir,
+            listing,
+            artifact,
+        } => print(&desk::sign_listing(&state_dir, read(&listing)?, &artifact)?),
+        Step::LogListing {
+            state_dir,
+            channel,
+            signatures,
+            witness_ca,
+            witness_addresses,
+            output,
+        } => crate::runtime()?.block_on(desk::log_listing(
+            &state_dir,
+            &channel,
+            witness_network(&witness_ca, &witness_addresses)?,
+            read_all(&signatures)?,
             &output,
         )),
         Step::Publish {

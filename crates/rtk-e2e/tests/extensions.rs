@@ -4216,3 +4216,143 @@ mod org_daemons;
 mod second_device;
 #[path = "support/whole_journey.rs"]
 mod whole_journey;
+
+/// §6.1, §6.4, §16.1, §16.2c: what a module declares is checked and kept. Arguments that do not fit
+/// its schema start nothing, a kind it declares goes out as a message of that kind, and readers are
+/// told of everything it made that the extension made it. Where that goes is declared without the
+/// manifest naming it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_an_extension_declares_is_checked_and_what_it_made_names_it() {
+    let mut definition = manifest(
+        Side::Endpoint,
+        [Capability::Output],
+        vec![operation("test.ext.run", &["test:run"])],
+    );
+    definition.operations[0].arguments_schema = serde_json::json!({
+        "type": "object", "required": ["text"], "additionalProperties": false,
+        "properties": {"text": {"type": "string"}},
+    })
+    .to_string();
+    definition.kinds = ["test.ext.note".parse().unwrap()].into();
+    // The one declared kind has index 1.
+    let module = r#"(module
+      (import "rtk" "emit" (func $emit (param i64 i64 i64) (result i64)))
+      (memory (export "memory") 1) (data (i32.const 0) "noted")
+      (func (export "run") (result i32)
+        i64.const 0 i64.const 5 i64.const 1 call $emit drop i32.const 0)
+      (func (export "health_check") (result i32) i32.const 0))"#;
+    let e = endpoint(vec![package(definition, module)], unhurried()).await;
+    e.authorize(&["test:run", "ext:install", "ext:grant:output"])
+        .await;
+    let installation = e.install().await;
+    for declared in ["request-result", "message:test.ext.note"] {
+        assert!(
+            installation.destinations.iter().any(|to| to == declared),
+            "{declared}: {:?}",
+            installation.destinations
+        );
+    }
+
+    for (tag, args) in [
+        (10, serde_json::json!({})),
+        (20, serde_json::json!({"text": 7})),
+        (30, serde_json::json!({"text": "work", "more": true})),
+    ] {
+        let mut input = send_request(e.space, e.thread, tag);
+        input.operation = "test.ext.run".into();
+        input.args = args.clone();
+        assert_eq!(
+            outcome_of(e.daemon.call::<ops::RequestSubmit>(&input).await.reply),
+            Outcome::Malformed,
+            "{args}"
+        );
+    }
+
+    let request = e.submit(40, serde_json::json!({"text": "work"})).await;
+    let output = e
+        .grant(e.grant_request(
+            &installation,
+            42,
+            ExtensionCapability::Output,
+            Some(request),
+        ))
+        .await;
+    let ran = match e.invoke(request, vec![output]).await {
+        Reply::Completed { result } => result,
+        Reply::Reported {
+            outcome, reason, ..
+        } => panic!("invocation refused: {outcome}: {reason:?}"),
+    };
+    let mut e = e;
+    drop(e.daemon.process.take());
+    let runtime = rtkd_core::endpoint::EndpointRuntime::open(e.daemon.state.path())
+        .await
+        .unwrap();
+    let endpoint = runtime.endpoint();
+    let kind = rtk_types::Kind::Extension("test.ext.note".parse().unwrap());
+    let mut notes = Vec::new();
+    for entry in endpoint.history(e.space).await.unwrap() {
+        if entry.kind == kind {
+            notes.push(endpoint.message_view(entry.message).await.unwrap());
+        }
+    }
+    assert_eq!(
+        notes.len(),
+        1,
+        "one message of the kind the module declared"
+    );
+    let result = endpoint
+        .message_view(ran.completion.unwrap())
+        .await
+        .unwrap();
+    for made in notes.into_iter().chain([result]) {
+        let said = made.provenance.as_deref().unwrap_or_default();
+        assert!(
+            said.contains("made by the extension test.ext (module "),
+            "{:?}: {said}",
+            made.kind
+        );
+        assert_eq!(made.trust, TrustFloorView::External, "{:?}", made.kind);
+    }
+}
+
+/// §10.2: a call whose connection was refused never left, so it is no attempt at the effect. The
+/// same invocation makes it once the outside system can be reached, and exactly once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_call_that_never_left_is_made_once_the_system_can_be_reached() {
+    use rtk_testkit::{TestCa, WebhookSink};
+    let ca = TestCa::new();
+    let sink = WebhookSink::start(&ca).await;
+    let served = origin_of(&sink.url());
+    let served = served.strip_prefix("https://").unwrap().to_owned();
+    // Nobody listens here yet.
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = closed.local_addr().unwrap();
+    drop(closed);
+    let url = sink.url().replace(&served, &address.to_string());
+    let origin = origin_of(&url);
+    let module = network_module(
+        &[("pinned", &url, 4096)],
+        std::slice::from_ref(&origin),
+        b'1',
+        &[200],
+    );
+    let (e, installation) = installed(unhurried(), vec![module], &ca, &origin).await;
+    let (request, grants) = e.network_call(&installation, &origin, 10).await;
+    let opened = async {
+        // After the first try, and before the last one.
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        assert!(sink.deliveries().is_empty());
+        let listener = tokio::net::TcpListener::bind(address).await.unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut caller, _)) = listener.accept().await {
+                let mut sink = tokio::net::TcpStream::connect(&served).await.unwrap();
+                let _ = tokio::io::copy_bidirectional(&mut caller, &mut sink).await;
+            }
+        })
+    };
+    let (reply, forwarding) = tokio::join!(e.invoke(request, grants), opened);
+    forwarding.abort();
+    assert!(matches!(reply, Reply::Completed { .. }), "{reply:?}");
+    assert_eq!(sink.deliveries().len(), 1);
+}

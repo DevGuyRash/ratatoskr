@@ -61,6 +61,55 @@ pub struct ReleaseRecord {
     pub consistency: BTreeMap<u64, Vec<u8>>,
 }
 
+/// A tier C listing as the release channel hands it over (§17.1, §25 E2): what was tested, that the
+/// release signers signed it and the log has it, and every change of signers up to then.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListingRecord {
+    pub listing: rtk_adapters::pty::TierCListing,
+    pub release: rtk_kt::TestedListing,
+    pub rotations: Vec<(rtk_kt::ReleaseSignerSet, Vec<rtk_kt::ReleaseSignature>)>,
+}
+impl ListingRecord {
+    /// The signers in force, where `first` is the set the channel names.
+    pub fn signers(&self, first: &rtk_kt::ReleaseSignerSet) -> Result<rtk_kt::ReleaseSignerSet> {
+        if self.rotations.len() > 32 {
+            return Err(Error::malformed("release rotations"));
+        }
+        in_force(first, &self.rotations)
+    }
+}
+
+/// The signers after `rotations`, each of which the ones before it allowed.
+pub(crate) fn in_force(
+    first: &rtk_kt::ReleaseSignerSet,
+    rotations: &[(rtk_kt::ReleaseSignerSet, Vec<rtk_kt::ReleaseSignature>)],
+) -> Result<rtk_kt::ReleaseSignerSet> {
+    let mut signers = first.clone();
+    for (next, signatures) in rotations {
+        signers.accept_rotation(next, signatures).map_err(domain)?;
+        signers = next.clone();
+    }
+    Ok(signers)
+}
+
+/// Read a small public file of the release channel.
+pub(crate) fn read_public<T: Serialize + serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
+    const MAX: usize = 256 * 1024;
+    if std::fs::metadata(path)?.len() > MAX as u64 {
+        return Err(Error::malformed("release file size"));
+    }
+    rtk_codec::from_slice_with_limits(
+        &std::fs::read(path)?,
+        rtk_codec::Limits {
+            max_size: MAX,
+            max_depth: 32,
+            max_seq_len: 4096,
+        },
+    )
+    .map_err(|_| Error::malformed("release file"))
+}
+
 /// A release that was installed, and what it was checked against.
 #[derive(Clone, Debug, Serialize)]
 pub struct Verified {
@@ -280,21 +329,7 @@ pub(crate) async fn refresh(
     let configuration = configuration.to_owned();
     let pool = crate::custody::pool()?;
     let config: ReleaseConfiguration = pool
-        .submit(move || -> Result<_> {
-            let metadata = std::fs::metadata(&configuration)?;
-            if metadata.len() > 256 * 1024 {
-                return Err(Error::malformed("release configuration size"));
-            }
-            rtk_codec::from_slice_with_limits(
-                &std::fs::read(configuration)?,
-                rtk_codec::Limits {
-                    max_size: 256 * 1024,
-                    max_depth: 32,
-                    max_seq_len: 4096,
-                },
-            )
-            .map_err(|_| Error::malformed("release configuration"))
-        })
+        .submit(move || read_public(&configuration))
         .map_err(domain)?
         .await
         .map_err(domain)??;
