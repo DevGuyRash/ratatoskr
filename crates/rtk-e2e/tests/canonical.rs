@@ -37,7 +37,7 @@ use rtk_testkit::{
     canary::{Canary, CanaryScanner},
 };
 use rtk_types::{
-    CustodianClass, DurationMs, EffectClass, Generation, OpClass, Outcome, PrincipalId, RequestId,
+    CustodianClass, DurationMs, EffectClass, Generation, OpClass, PrincipalId, RequestId,
     SecretHandleId, SpaceId, ThreadId, Timestamp,
 };
 use rtk_wasm::{Capability, OperationDescriptor, SecretRequest, Side};
@@ -312,7 +312,7 @@ async fn journey(case: &str, backend: Backend, pb: u8, keeps_keys: bool) {
     let finished = b.daemon.call::<ops::ExtInvoke>(&input).await;
     let mut answers = vec![serde_json::to_vec(&finished.reply).unwrap()];
     let mut reported = 0;
-    until("the requester has the result", || async {
+    until("the requester has the result", async || {
         let asked = RequestRef { space, request };
         let detail = completed(b.daemon.call::<ops::RequestGet>(&asked).await);
         let Some(ReadableMessage::Readable { message }) = detail.result else {
