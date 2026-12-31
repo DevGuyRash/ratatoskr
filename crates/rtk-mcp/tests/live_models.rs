@@ -98,11 +98,7 @@ async fn live_agents_read_a_message_and_answer_it_through_the_cli_and_mcp() {
     };
     let state = rtk_testkit::private_tempdir().unwrap();
     let bin = tempfile::tempdir().unwrap();
-    for (package, name) in [
-        ("rtk-cli", "rtk"),
-        ("rtkd", "rtkd"),
-        ("rtk-mcp", "rtk-mcp"),
-    ] {
+    for (package, name) in [("rtk-cli", "rtk"), ("rtkd", "rtkd"), ("rtk-mcp", "rtk-mcp")] {
         let built = tokio::task::spawn_blocking(move || rtk_testkit::bin_path(package, name))
             .await
             .unwrap();
