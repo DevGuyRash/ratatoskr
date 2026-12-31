@@ -3723,6 +3723,20 @@ fn an_entry_dated_a_year_ahead_moves_no_window_to_object() {
     // The device linked by it objects like any other, for whoever counts devices and controllers.
     let recovery = (10 * HOUR, recovered.clone());
     let objected = (12 * HOUR, object(&p, digest, &desk));
+    // Read after the server corrected its clock, while the last receipt is still ahead.
+    let open = p.replay_with(
+        &new.devices,
+        &set,
+        &[recovery.clone(), ahead.clone()],
+        &[],
+        11 * HOUR,
+    );
+    assert_eq!(
+        open.recoveries[0].state,
+        RecoveryState::WindowOpen {
+            until: at(82 * HOUR)
+        }
+    );
     let entries = [ahead.clone(), recovery, objected];
     let (devices, contested) = followed(&p, &p.devices, &set, &entries);
     assert!(contested);

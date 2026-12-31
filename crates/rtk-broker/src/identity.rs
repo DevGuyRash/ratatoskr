@@ -994,9 +994,8 @@ where
             .ok_or_else(|| BrokerError::refused(Outcome::PolicyInputStale))?;
         let trust = crate::org_root::trust(shared, credential.org).await?;
         let (root, _) = trust.current()?;
-        let now = entries
-            .last()
-            .map_or(shared.now(), |entry| shared.now().max(entry.sequenced_at));
+        // A receipt dated before a clock correction cannot advance an objection deadline.
+        let now = shared.now();
         let entries = rtk_identity::recertified(&entries, principal, |cert, time| {
             root.vouched(cert, time).is_ok()
         });
