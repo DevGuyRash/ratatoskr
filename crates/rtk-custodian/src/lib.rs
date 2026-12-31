@@ -67,6 +67,7 @@
 
 mod accept;
 pub mod adapter;
+pub mod assurance;
 mod authority;
 mod authorize;
 pub mod backup;
@@ -80,6 +81,12 @@ pub mod counter;
 mod custodian;
 mod delivery;
 mod designations;
+#[cfg(all(
+    any(feature = "adapter-pkcs11", feature = "remote-custodian"),
+    target_os = "linux"
+))]
+pub mod device;
+mod dpop;
 pub use designations::Designations;
 mod entropy;
 mod envelope;
@@ -98,7 +105,9 @@ pub mod model;
 mod named;
 mod net;
 pub mod pair;
+mod server_keys;
 pub use model::ModelReservation;
+mod probe;
 pub mod protocol;
 mod remote_config;
 pub use remote_config::{Ownership, Placement, REMOTE, RemoteConfig, host_mark};

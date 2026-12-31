@@ -96,7 +96,8 @@ async fn answer(question: SecurityQuestion, context: &DispatchContext) -> Result
         }
         SecurityQuestion::Guarantee { space, guarantee } => {
             let evidence = context.config.verified_evidence(&context.state_dir).await?;
-            let observed = super::diagnostics::diagnostic_endpoint(context, endpoint).await;
+            let observed =
+                super::diagnostics::diagnostic_endpoint(context, endpoint, Some(space)).await;
             guarantees(&observed, space, guarantee, evidence.as_ref()).await?
         }
     })
@@ -424,6 +425,10 @@ async fn secret(
         bits_spent: panel.spent_bits,
         bits_remaining: panel.remaining_bits,
         lifetime_cap: panel.cap,
+        leak_ledger: data_encoding::BASE64.encode(
+            &rtk_codec::to_vec(&panel.leak_ledger)
+                .map_err(|_| Error::malformed("leak ledger statement"))?,
+        ),
         statements,
         use_ledger: panel
             .ledger

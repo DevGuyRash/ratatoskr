@@ -51,6 +51,7 @@ pub(crate) mod implementation {
         sandbox::{SandboxRequest, ToolBootstrap},
         secret_proxy::{ProxyConnection, ProxyEvent, ProxyRequest},
     };
+    use rtk_api::dto::{SecretMount, SecretPlacement};
     use rtk_crypto::{KeyClass, OsRng, SigningKey};
     use rtk_custodian::protocol::{GateAnswer, GateCall, GateFacts, UseAnswer, UseCall};
     use rtk_proto::{Signed, UseEffect, UseRequest, UseResult};
@@ -428,6 +429,7 @@ pub(crate) mod implementation {
                     revoked: [state.revoked, self.revoked.clone()].concat(),
                     revocation_as_of: state.revocation_as_of,
                     grant: self.record.grant(&clause.name).cloned(),
+                    confirmed: None,
                 },
                 // The content stays with the custodian's session, which adds it in custody.
                 content: None,
@@ -491,14 +493,9 @@ pub(crate) mod implementation {
             .await
             .map(Some)
         }
-        async fn ledger(
-            &self,
-            ledger: Signed<rtk_custodian::UseLedgerEntry>,
-            client: &rtk_sdk::BrokerClient,
-        ) -> Result<()> {
-            crate::ops::secret::post_ledger(&self.endpoint, client, self.record.space, &ledger)
-                .await
-                .map(|_| ())
+        async fn ledger(&self, ledger: Signed<rtk_custodian::UseLedgerEntry>) -> Result<()> {
+            let runtime = self.context.endpoint()?;
+            crate::secret_reception::tell_use(&runtime, self.record.space, &ledger).await
         }
         /// §7.11 `sequenced`: before a use, win the next slot of the creating space's spend
         /// register (§6.13). The custodian runs the use's every check, signs its reservation and
@@ -541,6 +538,10 @@ pub(crate) mod implementation {
         parameters: Option<BTreeMap<String, Parameter>>,
         /// The journaled request's arguments: the approval digest, and a typed use's parameters.
         arguments: Vec<u8>,
+        /// The request changes who may do what: a person has to confirm it, and only then is
+        /// `confirmed` set.
+        change: Option<Box<rtk_custodian::protocol::AuthorityChange>>,
+        confirmed: Mutex<Option<[u8; 32]>>,
         target: String,
         client: &'a rtk_sdk::BrokerClient,
         /// The proxy's pending request has its one decision: a permit or a refusal.
@@ -672,7 +673,13 @@ pub(crate) mod implementation {
                 )
                 .await
             {
-                Ok(call) => call,
+                Ok(mut call) => {
+                    call.facts.confirmed = *self
+                        .confirmed
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    call
+                }
                 Err(error) => return (self.not_sent(error).await, None, false),
             };
             // A sequenced use wins its slot before the tool's pending request gets its one
@@ -760,7 +767,7 @@ pub(crate) mod implementation {
                 kept.push(entry);
                 return Ok(());
             }
-            self.binding.ledger(entry, self.client).await
+            self.binding.ledger(entry).await
         }
         /// The gate refuses a use it never sent; the run reports this typed outcome.
         async fn not_sent(&self, error: Error) -> CallResult {
@@ -839,6 +846,8 @@ pub(crate) mod implementation {
             content_digest: request.content_digest,
             parameters: request.parameters,
             arguments: arguments.clone(),
+            change: request.change,
+            confirmed: Mutex::new(None),
             target: request.origin,
             client,
             decided: AtomicBool::new(false),
@@ -870,9 +879,19 @@ pub(crate) mod implementation {
     ) -> Result<()> {
         let decided = AtomicBool::new(false);
         let result = async {
-            client.refresh_use_authority().await.map_err(|error| {
-                crate::endpoint::assembly(error, "secret use authority refresh")
-            })?;
+            let endpoint = binding.context.endpoint()?;
+            let read = async {
+                client.refresh_use_authority().await.map_err(|error| {
+                    crate::endpoint::assembly(error, "secret use authority refresh")
+                })
+            };
+            crate::secret_reception::read_for_use(
+                &endpoint,
+                binding.record.policy.budget.mode,
+                rtk_types::EffectClass::E1,
+                read,
+            )
+            .await?;
             let call = binding
                 .call(
                     random_id(),
@@ -922,7 +941,7 @@ pub(crate) mod implementation {
                 }
             };
             if let Some(ledger) = answer.ledger.clone() {
-                binding.ledger(ledger, client).await?;
+                binding.ledger(ledger).await?;
             }
             match answer.result {
                 UseResult::Done { .. } => Ok(()),
@@ -996,7 +1015,8 @@ pub(crate) mod implementation {
         system: &ProxyEffect<'_>,
     ) -> Result<Option<Arc<rtk_sdk::Steps>>> {
         let space = binding.record.space;
-        if binding.provider_use(&system.use_name)?.is_some()
+        if system.change.is_some()
+            || binding.provider_use(&system.use_name)?.is_some()
             || rtk_sdk::secret_driver::bound::asks_approval(&binding.endpoint, space)
                 .await
                 .map_err(domain)?
@@ -1100,6 +1120,60 @@ pub(crate) mod implementation {
         Ok(deadline)
     }
 
+    /// Wait until a person confirmed the change `system` makes, if it makes one.
+    async fn confirm_change(
+        binding: &Binding,
+        system: &ProxyEffect<'_>,
+        client: &rtk_sdk::BrokerClient,
+        id: RequestId,
+        deadline: rtk_types::Timestamp,
+    ) -> Result<()> {
+        let Some(change) = &system.change else {
+            return Ok(());
+        };
+        let policy = &binding.record.policy;
+        let ask = rtk_sdk::SecretChangeAsk {
+            handle: policy.handle,
+            generation: policy.generation,
+            creator: policy.creator,
+            requester: binding.principal,
+            on_behalf_of: binding.behalf.as_ref().map(|live| live.delegate.principal),
+            origin: system.target.clone(),
+            change: change.as_ref().clone(),
+            request: id,
+            expires: deadline,
+        };
+        loop {
+            if let Some(live) = &binding.behalf {
+                live.require_active()?;
+            }
+            if binding.endpoint.now() >= deadline {
+                return Err(Error::refused(
+                    Outcome::TimedOut,
+                    "nobody confirmed the change in time",
+                ));
+            }
+            match binding
+                .endpoint
+                .secret_change_approval(client, binding.record.space, ask.clone(), WAIT)
+                .await
+                .map_err(|error| {
+                    Error::refused(
+                        error.outcome(),
+                        "this request changes who may do what, and a person has to confirm it",
+                    )
+                })? {
+                rtk_sdk::SecretApproval::Approved(_) => break,
+                rtk_sdk::SecretApproval::Asked => tokio::time::sleep(Duration::from_secs(1)).await,
+            }
+        }
+        *system
+            .confirmed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(change.digest().map_err(domain)?);
+        Ok(())
+    }
+
     async fn perform_request(
         binding: &Binding,
         system: &ProxyEffect<'_>,
@@ -1180,7 +1254,7 @@ pub(crate) mod implementation {
                 }
                 tokio::time::sleep(Duration::from_millis(250)).await;
             }
-            Ok(())
+            confirm_change(binding, system, client, id, deadline).await
         };
         tokio::time::timeout(WAIT, approval).await.map_err(|_| {
             Error::refused(
@@ -1321,10 +1395,21 @@ pub(crate) mod implementation {
             .clone();
         // Decide on current authority: a restarted endpoint refreshes it before its first use.
         let client = endpoint.sequencer().await?;
-        client
-            .refresh_secret_authority(record.space)
-            .await
-            .map_err(crate::secret_reception::feed_error)?;
+        let read = async {
+            client
+                .refresh_secret_authority(record.space)
+                .await
+                .map_err(crate::secret_reception::feed_error)
+        };
+        // Each use decides again. A run starts without the server where one of them can go on.
+        let least = clauses.iter().map(|clause| clause.effect).min();
+        crate::secret_reception::read_for_use(
+            &endpoint,
+            record.policy.budget.mode,
+            least.unwrap_or(rtk_types::EffectClass::E3),
+            read,
+        )
+        .await?;
         endpoint
             .endpoint()
             .secret_gate_state(record.space, "secret:use".into())
@@ -1356,6 +1441,7 @@ pub(crate) mod implementation {
                 request
             }
         };
+        let place = Place::of(&clauses[0], mount, origin.is_some())?;
         let (mut tool, report) = Tool::launch(&peer, sandbox).await?;
         report.require_s2()?;
         // The caller's floor: a run never starts below the enforcement class it asked for.
@@ -1378,6 +1464,18 @@ pub(crate) mod implementation {
                 endpoint.principal(),
                 key.verifying_key(),
                 expires,
+                clauses
+                    .iter()
+                    .filter(|clause| clause.charged)
+                    .map(|clause| {
+                        clause
+                            .response_alphabet
+                            .factor()
+                            .next_power_of_two()
+                            .ilog2()
+                    })
+                    .max()
+                    .unwrap_or(0),
             )
             .await?;
         let run_id = random_id();
@@ -1409,8 +1507,11 @@ pub(crate) mod implementation {
                 Some(_) => proxy.info.placeholder.clone(),
                 None => format!("{address}{}", rtk_custodian::sidecar::TYPED_USE_PATH),
             };
-            let environment = BTreeMap::from([("PATH".into(), PROGRAMS.into()), ("LANG".into(), "C".into()), (mount.environment_name.clone(), mounted), ("HTTPS_PROXY".into(), address.clone()), ("https_proxy".into(), address), ("CURL_CA_BUNDLE".into(), "/tmp/rtk-proxy-ca.pem".into()), ("SSL_CERT_FILE".into(), "/tmp/rtk-proxy-ca.pem".into()), ("REQUESTS_CA_BUNDLE".into(), "/tmp/rtk-proxy-ca.pem".into())]);
-            tool.release(&proxy, &ToolBootstrap { environment, files: BTreeMap::from([("rtk-proxy-ca.pem".into(), ca)]) }).await?;
+            let mut files = BTreeMap::from([("rtk-proxy-ca.pem".into(), ca)]);
+            let (variable, stdin) = place.hold(mounted, &mut files);
+            let mut environment = BTreeMap::from([("PATH".into(), PROGRAMS.into()), ("LANG".into(), "C".into()), ("HTTPS_PROXY".into(), address.clone()), ("https_proxy".into(), address), ("CURL_CA_BUNDLE".into(), "/tmp/rtk-proxy-ca.pem".into()), ("SSL_CERT_FILE".into(), "/tmp/rtk-proxy-ca.pem".into()), ("REQUESTS_CA_BUNDLE".into(), "/tmp/rtk-proxy-ca.pem".into())]);
+            environment.extend(variable.map(|held| (mount.environment_name.clone(), held)));
+            tool.release(&proxy, &ToolBootstrap { environment, files, input: stdin }).await?;
             let deadline = tokio::time::Instant::now() + proxy.info.request_deadline();
             let mut pending = next_event(proxy.clone());
             let ended = async {
@@ -1433,7 +1534,7 @@ pub(crate) mod implementation {
                         }
                         ProxyEvent::Output(scrubbed) => {
                             let scrubbed = (*scrubbed).map_err(|outcome| binding.withheld(outcome))?;
-                            for ledger in scrubbed.echoes { binding.ledger(ledger, &client).await?; }
+                            for ledger in scrubbed.echoes { binding.ledger(ledger).await?; }
                             // The custodian refused, before this gate saw it, the tool's last
                             // request or all of them.
                             if let Some(outcome) = scrubbed.refused {
@@ -1517,6 +1618,68 @@ pub(crate) mod implementation {
     /// `secret.use{use, parameters}` to its session naming any operation of the adapter the
     /// policy allows (no origin, no fixed parameters). `veiled` mounts the policy's veiled uses
     /// the same way: the tool names one, and its program runs in a fresh T-CELL cell.
+    /// Where the tool of a run finds its placeholder.
+    enum Place {
+        Environment,
+        /// A file in /tmp, by its name there.
+        File(String),
+        Stdin,
+    }
+    impl Place {
+        fn of(clause: &UseClause, mount: &SecretMount, pass_through: bool) -> Result<Self> {
+            use rtk_secrets::policy::ContainedForm;
+            let other = || {
+                Error::denied(
+                    "the secret's policy grants another variable, file or input than this",
+                )
+            };
+            let asked = mount.placement;
+            if let UseForm::Contained { form, position, .. } = &clause.form {
+                let granted = match form {
+                    ContainedForm::Env if *position == mount.environment_name => {
+                        Some((SecretPlacement::Environment, Self::Environment))
+                    }
+                    ContainedForm::Env => return Err(other()),
+                    ContainedForm::File => {
+                        let name = position.strip_prefix("/tmp/").ok_or_else(other)?;
+                        Some((SecretPlacement::File, Self::File(name.to_owned())))
+                    }
+                    ContainedForm::Stdin => Some((SecretPlacement::Stdin, Self::Stdin)),
+                    _ => None,
+                };
+                if let Some((placement, place)) = granted {
+                    if asked != SecretPlacement::Environment && asked != placement {
+                        return Err(other());
+                    }
+                    return Ok(place);
+                }
+            }
+            match asked {
+                SecretPlacement::Environment => Ok(Self::Environment),
+                // The address of a typed use is no credential a tool would read there.
+                _ if !pass_through => Err(Error::malformed("a typed use has no placeholder")),
+                SecretPlacement::File => Ok(Self::File("rtk-credential".into())),
+                SecretPlacement::Stdin => Ok(Self::Stdin),
+            }
+        }
+        /// What the mount's variable holds, and the tool's standard input.
+        fn hold(
+            self,
+            placeholder: String,
+            files: &mut BTreeMap<String, String>,
+        ) -> (Option<String>, Option<String>) {
+            match self {
+                Self::Environment => (Some(placeholder), None),
+                Self::File(name) => {
+                    let path = format!("/tmp/{name}");
+                    files.insert(name, placeholder);
+                    (Some(path), None)
+                }
+                Self::Stdin => (None, Some(placeholder)),
+            }
+        }
+    }
+
     fn mount_clauses(policy: &rtk_secrets::policy::UsePolicy, destination: &str) -> Result<Mount> {
         let unknown = || {
             Error::refused(

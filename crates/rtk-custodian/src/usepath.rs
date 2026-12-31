@@ -101,6 +101,10 @@ pub(crate) struct Bound {
     refused: bool,
 }
 
+/// How long after its scheduled emission an open release may take to commit before a delivery
+/// queued behind it gives up.
+const BARRIER_SETTLES: std::time::Duration = std::time::Duration::from_secs(2);
+
 fn bound(request: &UseRequest) -> Option<Bound> {
     match request.effect {
         UseEffect::Journaled {
@@ -895,7 +899,38 @@ impl Custodian {
                 })
                 .await?;
             match planned {
+                #[cfg(feature = "adapter-platform")]
+                Ok(Plan::Platform(mut plan)) => {
+                    plan.serve(crate::adapter::platform::minted::Parent {
+                        handle: policy.handle,
+                        generation: policy.generation,
+                        lineage: record.lineage,
+                        policy: policy.digest()?,
+                    });
+                    prepared.plan = Some(Plan::Platform(plan));
+                }
+                // Each such request runs on a person's word about it, and on no other.
+                #[cfg(feature = "adapter-aws")]
+                Ok(Plan::Aws(plan))
+                    if match &plan.change {
+                        Some(change) => facts.confirmed != Some(change.digest()?),
+                        None => false,
+                    } =>
+                {
+                    prepared.plan_error = Some(Outcome::CeremonyRequired.into());
+                }
                 Ok(plan) => prepared.plan = Some(plan),
+                Err(error) => prepared.plan_error = Some(error),
+            }
+        }
+        // A person decides about each token before anything is spent on it.
+        #[cfg(feature = "adapter-cloud")]
+        if let Some(Plan::Assertion(plan)) = &mut prepared.plan {
+            match self
+                .issuance_ceremony(plan, record, principal, &prepared.clause, now)
+                .await
+            {
+                Ok(confirmed) => plan.ceremony = Some(confirmed),
                 Err(error) => prepared.plan_error = Some(error),
             }
         }
@@ -1187,21 +1222,13 @@ impl Custodian {
                 )?),
                 None => None,
             };
-            if prepared
-                .adapter
-                .as_ref()
-                .is_some_and(|a| a.manifest().id == "assertion-exchange")
-                && !grant.as_ref().is_some_and(|g| {
-                    g.permits(
-                        rtk_secrets::policy::ControllerGrantKind::HighValueWrite,
-                        policy,
-                        cell.principal,
-                        &prepared.clause,
-                        now,
-                    )
-                })
-            {
-                return Err(Outcome::CeremonyRequired.into());
+            #[cfg(feature = "adapter-cloud")]
+            if matches!(&prepared.plan, Some(Plan::Assertion(plan)) if plan.ceremony.is_none()) {
+                // Refused before the use is counted: nobody decided about this token.
+                return Err(prepared.plan_error.as_ref().map_or_else(
+                    || Outcome::CeremonyRequired.into(),
+                    |error| Error::new(error.outcome.clone(), error.reason),
+                ));
             }
             let me = keys.named_in(policy);
             let count_slice = policy
@@ -1481,6 +1508,44 @@ impl Custodian {
                     Ok(admitted)
                 }
             });
+            // What this answer would add to the cell, and what the cell supplies toward the
+            // destination, are settled before anything is sent (CI-1′).
+            let mut supplied = None;
+            let decision = decision.and_then(|admitted| {
+                if prepared.clause.form.is_veiled() {
+                    return Ok(admitted);
+                }
+                let mut ledgers =
+                    std::collections::BTreeMap::from([(record.lineage, ledger.clone())]);
+                let releases = txn.releases();
+                let sources = charge_sources(releases, cell_id, record.lineage, me)
+                    .map_err(|e| rtk_secrets::Error::new(e.outcome, e.reason))?;
+                for id in sources.keys().filter(|id| **id != record.lineage) {
+                    if let Some(held) = txn.registry().ledgers().get(id) {
+                        ledgers.insert(*id, held.clone());
+                    }
+                }
+                releases.check_delivery(
+                    cell_id,
+                    cell.fence,
+                    record.lineage,
+                    output_provenance(admitted.class(), admitted.charged()),
+                    &ledgers,
+                    &sources,
+                )?;
+                if matches!(prepared.clause.destination, Destination::Origin { .. }) {
+                    releases.supply(
+                        cell_id,
+                        cell.fence,
+                        admitted.release(),
+                        prepared.clause.supplied(),
+                        &sources,
+                        &mut ledgers,
+                    )?;
+                }
+                supplied = Some(ledgers);
+                Ok(admitted)
+            });
             match decision {
                 // Unreachable: without its winner a sequenced use stops at its spend.
                 Ok(_) if reserve_only => Err(Error::denied("reserve preflight admitted a use")),
@@ -1499,7 +1564,9 @@ impl Custodian {
                     if let Some(r) = txn.handle_mut(&request.handle) {
                         r.state = state;
                     }
-                    txn.registry_mut().ledgers_mut().insert(lineage, ledger);
+                    let changed = supplied
+                        .unwrap_or_else(|| std::collections::BTreeMap::from([(lineage, ledger)]));
+                    txn.registry_mut().ledgers_mut().extend(changed);
                     let bound = bound(request);
                     if let (Some(bound), UseEffect::Journaled { class, .. }) =
                         (bound, request.effect)
@@ -1520,6 +1587,7 @@ impl Custodian {
                                 issued_versions: Vec::new(),
                                 settlement_client: None,
                                 pair: None,
+                                created: None,
                             },
                         );
                     }
@@ -1697,11 +1765,7 @@ impl Custodian {
                     )
                     .await?;
                 let release = match self
-                    .deliver_into_cell(
-                        cell_id,
-                        record,
-                        rtk_secrets::release::Provenance::UncertifiedMediated,
-                    )
+                    .deliver_into_cell(cell_id, record, rtk_secrets::release::Provenance::Contained)
                     .await
                 {
                     Ok(()) => release,
@@ -1751,7 +1815,13 @@ impl Custodian {
                     {
                         return 1;
                     }
-                    let run = Box::pin(self.execute_assertion(plan, record, &admitted, &value));
+                    let run = Box::pin(self.execute_assertion(
+                        plan,
+                        record,
+                        &admitted,
+                        &value,
+                        attempt.map(|bound| bound.key),
+                    ));
                     let phase =
                         match tokio::time::timeout(std::time::Duration::from_millis(19_500), run)
                             .await
@@ -1773,8 +1843,6 @@ impl Custodian {
                     .unwrap_or(1)
                 })
                 .await?;
-            // Child handles become visible only after the fixed C3 observation slot.
-            Box::pin(self.recover_issued()).await?;
             return self
                 .finish_use(
                     record,
@@ -2029,6 +2097,18 @@ impl Custodian {
                         .execute_ssh(ssh, &prepared.clause.destination, value, received)
                         .await;
                 }
+                #[cfg(feature = "adapter-pkcs11")]
+                Plan::Device(device) => {
+                    let policy = &record.bundle.policy;
+                    return self
+                        .execute_device(
+                            device,
+                            &prepared.clause.destination,
+                            (policy.handle, policy.generation),
+                            value,
+                        )
+                        .await;
+                }
                 #[cfg(feature = "adapter-git")]
                 Plan::Git(git) => {
                     return self
@@ -2158,6 +2238,8 @@ impl Custodian {
     /// Λ (CI-1′): a non-certified mediated output returned into a cell adds the lineage to the
     /// cell's label, refused with `cell-would-seal` when the lineage cannot cover the cell's
     /// declared release need.
+    /// What waits longer than the open release's own schedule and [`BARRIER_SETTLES`] is not
+    /// delivered. The effect stands, and its caller learns that the answer is missing.
     async fn deliver_into_cell(
         &self,
         cell: CellId,
@@ -2168,7 +2250,23 @@ impl Custodian {
         let me = self.inner.keys.ledger_owner();
         // A delivery during a cell's open release transaction waits for its commit (CI-4′:
         // nothing enters the cell between reserve and commit).
-        for _ in 0..100 {
+        let scheduled = self
+            .read(|state, _| {
+                Ok(state
+                    .open_releases
+                    .values()
+                    .filter(|open| open.cell == cell)
+                    .filter_map(|open| open.channel.emits_at(0).ok())
+                    .max())
+            })
+            .await?
+            .map_or(rtk_types::DurationMs::ZERO, |at| {
+                at.saturating_since(self.now())
+            });
+        let deadline = tokio::time::Instant::now()
+            + std::time::Duration::from_millis(scheduled.as_millis())
+            + BARRIER_SETTLES;
+        loop {
             let delivered = self
                 .transact(|txn, _| {
                     let fence = txn
@@ -2184,6 +2282,9 @@ impl Custodian {
                 .await?;
             if delivered {
                 return Ok(());
+            }
+            if tokio::time::Instant::now() >= deadline {
+                break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
@@ -2220,6 +2321,17 @@ impl Custodian {
                 if echo && let Some(r) = txn.handle_mut(&record.bundle.policy.handle) {
                     r.state.record_echo();
                     r.echoes += 1;
+                }
+                if output.is_ok()
+                    && request.effect == UseEffect::Internal
+                    && let Some(mut reads) = txn
+                        .handle(&request.handle)
+                        .filter(|held| held.version == record.version)
+                        .map(|held| held.reads.clone())
+                    && crate::probe::remember(&mut reads, request)
+                    && let Some(held) = txn.handle_mut(&request.handle)
+                {
+                    held.reads = reads;
                 }
                 let signed = txn.finalize_debit(
                     self,
@@ -2875,6 +2987,8 @@ fn output_provenance(class: UseClass, charged: bool) -> rtk_secrets::release::Pr
         Provenance::ChargedProjection
     } else if class == UseClass::Mediated(MraClass::Mra1) {
         Provenance::KeyBound
+    } else if class == UseClass::Mediated(MraClass::Mra4) {
+        Provenance::Contained
     } else {
         Provenance::UncertifiedMediated
     }
@@ -3022,7 +3136,7 @@ impl Custodian {
         cut: &crate::protocol::SpendCut,
         items: &[ReserveProofItem],
     ) -> Result<crate::protocol::SpendReview> {
-        self.transact(|txn, _| {
+        self.transact(|txn, durable| {
             let mut record = txn.handle(&cut.handle).cloned().ok_or(Outcome::NotFound)?;
             let policy = &record.bundle.policy;
             if record.space != cut.source
@@ -3053,6 +3167,32 @@ impl Custodian {
             } else {
                 Vec::new()
             };
+            // The open debit is committed before any outside call. Closing
+            // moves it to the ledger. Never infer an attempt by timestamp,
+            // slot number alone or a match on another policy generation.
+            let mut attempts = std::collections::BTreeSet::new();
+            if !unknown.is_empty() {
+                let state = &durable.state;
+                for entry in state
+                    .open_uses
+                    .values()
+                    .chain(state.ledger.values().map(|e| &e.statement))
+                {
+                    if entry.handle == cut.handle
+                        && entry.event == LedgerEvent::Use
+                        && entry.scope.is_some_and(|scope| {
+                            scope.space == cut.source
+                                && scope.generation == policy.generation
+                                && scope.principal == cut.principal
+                        })
+                        && let Some(SpendStamp::Sequenced { seq, .. }) = entry.stamp
+                        && unknown.binary_search(&seq).is_ok()
+                        && let Some(attempt) = entry.attempt
+                    {
+                        attempts.insert((seq, attempt));
+                    }
+                }
+            }
             let remaining = complete.then(|| projection.remaining());
             if !items.is_empty() {
                 record.projection = Some((cut.clone(), projection));
@@ -3070,6 +3210,7 @@ impl Custodian {
                 through,
                 remaining,
                 unknown,
+                attempts: attempts.into_iter().collect(),
             })
         })
         .await

@@ -44,6 +44,26 @@ fn fenced() -> BrokerError {
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum HistoryGap {
     #[error(
+        "This principal votes from its first current roster slot ({device}). Use that device, or retire it in the home authority and remove its old admission before making another inspection."
+    )]
+    VotingDevice { device: DeviceId },
+    #[error(
+        "The published threshold of {required} is no longer an attainable majority of the {members} current administrators. The current authority must publish a new threshold. The operator cannot change it during an appointment."
+    )]
+    Electorate { required: usize, members: usize },
+    #[error(
+        "Recovery needs more than {limit} {index}. The operator must keep the complete stores and use a server with a larger recovery limit. Do not trim either journal or repeat outside work."
+    )]
+    Capacity { index: &'static str, limit: usize },
+    #[error(
+        "A later server already served another conversation from these stores. Move that conversation to this replacement first, then inspect this one again."
+    )]
+    EarlierServer,
+    #[error(
+        "A partner organization's server orders this conversation. Its replacement can be reached only by that organization's own devices. You can still read what this device holds. To go on together, start a new conversation with rtk space create on a working server and invite the others."
+    )]
+    PartnerServer,
+    #[error(
         "Start the original server once to finish the partner return and record its evidence gaps. Stop it before attempting succession again."
     )]
     PartnerReturn,
@@ -108,9 +128,12 @@ pub enum HistoryGap {
 impl rtk_types::HasOutcome for HistoryGap {
     fn outcome(&self) -> Outcome {
         match self {
+            Self::Electorate { .. } | Self::VotingDevice { .. } => Outcome::PolicyDenied,
+            Self::Capacity { .. } => Outcome::Overloaded,
+            Self::EarlierServer => Outcome::Fenced,
             Self::PartnerReturn => Outcome::JournalUnavailable,
             Self::Guest | Self::RevokedMember | Self::Auditor => Outcome::PolicyDenied,
-            Self::Prepared => Outcome::CapabilityAbsent,
+            Self::Prepared | Self::PartnerServer => Outcome::CapabilityAbsent,
             Self::LeftOut => Outcome::NotAdmitted,
             Self::Different { .. } => Outcome::HeaderMismatch,
             Self::Unverified { .. } | Self::Admission { .. } => Outcome::DependencyMissing,
@@ -297,8 +320,36 @@ impl Plan {
         }
     }
 
-    /// The plan records a fixed set. A temporary role ending changes that
-    /// set even when nobody has published another policy (§12.2, §18.4).
+    /// Keep the k that the policy published. The electorate is the current
+    /// holders of the right at the inspected decision (§12.2, §18.4).
+    pub fn electorate(&mut self, principals: BTreeSet<PrincipalId>) -> BrokerResult<()> {
+        let group = self.group.as_mut().ok_or_else(denied)?;
+        let members = principals.len();
+        let required = group.required;
+        if required > members || required <= members / 2 {
+            rtk_env::log::note!(
+                Refused,
+                rtk_env::log::Step::Admission,
+                "published threshold cannot form a current majority",
+                members,
+                required
+            );
+            return Err(HistoryGap::Electorate { members, required }.into());
+        }
+        if group.principals != principals {
+            rtk_env::log::note!(
+                Info,
+                rtk_env::log::Step::Admission,
+                "retaining the published threshold with the current administrators",
+                members,
+                required
+            );
+            group.principals = principals;
+        }
+        Ok(())
+    }
+
+    /// The signed set still has to match when the fence changes hands.
     pub fn check_administrators(
         &self,
         policy: &SpacePolicy,
@@ -357,6 +408,22 @@ impl Plan {
 /// Only metadata digests travel to voters. Every position must be
 /// accounted for, including messages erased under a verified burn.
 pub const PAGE: usize = 128;
+
+/// Bound whole indexes independently of the size of one transport page.
+/// Stop before certifying a partial inspection, even on a retry.
+pub fn check_capacity(index: &'static str, used: usize, limit: usize) -> Result<(), HistoryGap> {
+    if used > limit {
+        rtk_env::log::note!(
+            Refused,
+            rtk_env::log::Step::Broker,
+            "recovery index exceeds its limit, keep the complete stores",
+            count = used,
+            limit = limit
+        );
+        return Err(HistoryGap::Capacity { index, limit });
+    }
+    Ok(())
+}
 // Retain exact position comparisons for recent disagreements, including
 // an incomplete final page and the last two completed pages.
 const RECENT: usize = 2 * PAGE;
@@ -380,6 +447,28 @@ pub struct Proposal {
 }
 
 pub type Devices = BTreeMap<DeviceId, (PrincipalId, VerifyingKey)>;
+
+/// The key an appointment bound to this person's device. Two people can share a device
+/// number, so the second of them has a slot of their own.
+pub(crate) fn bound(
+    devices: &Devices,
+    person: PrincipalId,
+    device: DeviceId,
+) -> Option<&VerifyingKey> {
+    [device, crate::wire::qualified_device(person, device)]
+        .iter()
+        .find_map(|slot| devices.get(slot).filter(|(p, _)| *p == person))
+        .map(|(_, key)| key)
+}
+
+/// Every participant derives the same single voting leaf from the
+/// ordered roster bound to the anchor. Other leaves may follow.
+pub fn voting_device(devices: &Devices, person: PrincipalId) -> BrokerResult<DeviceId> {
+    devices
+        .iter()
+        .find_map(|(id, (p, _))| (*p == person).then_some(*id))
+        .ok_or_else(denied)
+}
 
 /// A ballot can circulate freely. Withdrawing it needs a separate
 /// signature of the same voting device.
@@ -558,6 +647,7 @@ impl Proposal {
         {
             return Err(denied());
         }
+        check_capacity("checkpoint pages", self.pages.len(), 12_288)?;
         let mut previous = 0;
         for end in self.pages.keys() {
             if end.0 == 0 || end.0 - previous > PAGE as u64 {
@@ -572,21 +662,10 @@ impl Proposal {
         }
         let members: BTreeSet<_> = devices.values().map(|(p, _)| *p).collect();
         let keys: std::collections::HashSet<_> = devices.values().map(|(_, key)| *key).collect();
-        // All devices are bound to the checkpoint. Only a voter could
-        // issue competing ballots from two different devices (§18.4).
-        let voting_devices = devices
-            .values()
-            .filter(|(p, _)| electorate.contains(p))
-            .count();
-        // A represented voter can be outside the MLS roster. Their one
-        // enrolled device is bound separately by the pair rule below.
-        if keys.len() != devices.len()
-            || voting_devices != electorate.intersection(&members).count()
-        {
+        if keys.len() != devices.len() {
             return Err(denied());
         }
-        // An administrator change requires a new plan. Neither the proposer nor
-        // the presented votes can define which of the live members hold the right.
+        // Unexpired rights are checked again under the transfer lock.
         let actual: BTreeSet<_> = members
             .into_iter()
             .filter(|p| {
@@ -612,7 +691,9 @@ impl Proposal {
                     return Err(denied());
                 }
             }
-        } else if actual != electorate {
+        } else if (plan.group.is_some() && !electorate.is_subset(&actual))
+            || (plan.group.is_none() && actual != electorate)
+        {
             return Err(denied());
         }
         Ok(SuccessionStatement {
@@ -671,6 +752,10 @@ impl Proposal {
             }
             _ => return Err(denied()),
         }
+        // A principal has only one voting device, even if several can
+        // read the space. The pair rule explicitly names its outside leaf.
+        let mut seen = BTreeSet::new();
+        voters.retain(|_, (principal, _)| seen.insert(*principal));
         verify_succession(
             &statement,
             &decision.votes,
@@ -760,8 +845,8 @@ fn agrees(applied: JournalHead, head: JournalHead) -> bool {
         && applied.generation <= head.generation
 }
 
-async fn source<T: ApplyTxn>(tx: &mut T) -> BrokerResult<Source> {
-    let policy: SpacePolicy = decode(&tx.get(policy_key()).await?.ok_or_else(denied)?)?;
+async fn source<T: ApplyTxn>(tx: &mut T, at: Option<Timestamp>) -> BrokerResult<Source> {
+    let mut policy: SpacePolicy = decode(&tx.get(policy_key()).await?.ok_or_else(denied)?)?;
     let plan = policy.succession.as_ref().ok_or_else(denied)?;
     let previous = match tx.get(current_key()).await? {
         Some(bytes) => decode::<Appointment>(&bytes)?.statement.new_broker,
@@ -791,7 +876,10 @@ async fn source<T: ApplyTxn>(tx: &mut T) -> BrokerResult<Source> {
     let mut devices = Devices::new();
     for (&device, entry) in &roster.members {
         let cert = &entry.certificate.statement;
-        if device != cert.device || entry.principal != cert.principal || entry.guest.is_some() {
+        if device != roster.slot(cert.principal, cert.device)
+            || entry.principal != cert.principal
+            || entry.guest.is_some()
+        {
             return Err(denied());
         }
         devices.insert(device, (cert.principal, cert.device_key));
@@ -811,6 +899,21 @@ async fn source<T: ApplyTxn>(tx: &mut T) -> BrokerResult<Source> {
         {
             return Err(denied());
         }
+    }
+    if plan.group.is_some() {
+        let at = at.max(state.last_at).unwrap_or_default();
+        let admins = devices
+            .values()
+            .map(|(p, _)| *p)
+            .filter(|p| {
+                crate::policy::holds(&policy.rights_at(*p, at), crate::policy::rights::ADMIN)
+            })
+            .collect();
+        policy
+            .succession
+            .as_mut()
+            .ok_or_else(denied)?
+            .electorate(admins)?;
     }
     let blobs = tx
         .get_sequenced(StateTable::Registers, crate::blob::inventory_key())
@@ -848,6 +951,7 @@ pub async fn propose<P: JournalApplier, J: JournalStore>(
         space,
         successor,
         Phase::Inspect,
+        None,
     )
     .await?
     .0)
@@ -860,6 +964,7 @@ enum Phase<'a> {
     Reopen(&'a Appointment),
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn checkpoint<P: JournalApplier, J: JournalStore>(
     primary: &P,
     authority: &J,
@@ -868,6 +973,7 @@ async fn checkpoint<P: JournalApplier, J: JournalStore>(
     space: SpaceId,
     successor: VerifyingKey,
     phase: Phase<'_>,
+    at: Option<Timestamp>,
 ) -> BrokerResult<(Proposal, Source)> {
     let pending = match phase {
         Phase::Resume(appointment) | Phase::Reopen(appointment) => Some(appointment),
@@ -912,7 +1018,17 @@ async fn checkpoint<P: JournalApplier, J: JournalStore>(
     {
         return Err(fenced());
     }
-    let source = source(&mut tx).await?;
+    let at = if pending.is_some() {
+        let saved: History = decode(
+            &tx.get_sequenced(StateTable::Registers, history_key())
+                .await?
+                .ok_or_else(fenced)?,
+        )?;
+        Some(saved.decided_at.ok_or_else(fenced)?)
+    } else {
+        at
+    };
+    let source = source(&mut tx, at).await?;
     // A complete pair of journals need not include every ordered message.
     // Installation reads this state again under the transfer lock.
     if source.state.gap.is_some() {
@@ -942,6 +1058,7 @@ async fn checkpoint<P: JournalApplier, J: JournalStore>(
             && source.roster.member(cert.principal, cert.device).is_none()
         {
             former.insert((cert.principal, cert.device));
+            check_capacity("former voting devices", former.len(), 65_536)?;
         }
     }
     let mut pages = BTreeMap::new();
@@ -959,6 +1076,7 @@ async fn checkpoint<P: JournalApplier, J: JournalStore>(
         if n <= count.saturating_sub(RECENT as u64)
             && (history.len() == PAGE || joins.contains(&n) || joins.contains(&(n + 1)))
         {
+            check_capacity("checkpoint pages", pages.len() + 1, 12_288)?;
             pages.insert(Seq(n), page_digest(&history)?);
             history.clear();
         }
@@ -1006,6 +1124,7 @@ async fn checkpoint<P: JournalApplier, J: JournalStore>(
                 && source.roster.member(cert.principal, cert.device).is_none()
             {
                 former.insert((cert.principal, cert.device));
+                check_capacity("former voting devices", former.len(), 65_536)?;
             }
         }
         append(n, hash)?;
@@ -1111,9 +1230,8 @@ async fn checkpoint<P: JournalApplier, J: JournalStore>(
     Ok((proposal, source))
 }
 
-// An ordinary daemon also publishes its private notebook. It stays on its
-// old route. Only a verified retirement can associate an archive with
-// the appointed group.
+// Follow only the independently recorded origin of each group. Other
+// conversations on the volume grant no rights to this appointment.
 async fn check_companions<
     P: JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
@@ -1129,36 +1247,34 @@ async fn check_companions<
         .transpose()?
         .and_then(|policy| policy.succession)
         .is_some_and(|plan| plan.pair.is_some());
-    let mut origin = journals
-        .primary
-        .read_register(target, switch::origin_key())
-        .await?;
+    let mut parents = BTreeMap::new();
     for scope in journals.authority.scopes().await? {
-        if let Scope::Space(id) = scope
-            && id != target
-            && Some(id) != destination
-        {
-            if let Some(cut) = switch::held(&journals.primary, id).await?
-                && cut.plan.destination == target
-            {
-                if origin.take().is_none() || cut.plan.statement.space != id {
-                    return Err(fenced());
-                }
-                cut.verify_origin(&journals.primary, target).await?;
-                continue;
-            }
-            let policy: SpacePolicy = decode(
-                &journals
-                    .authority_state(scope, policy_key())
-                    .await?
-                    .ok_or_else(fenced)?,
-            )?;
-            if dedicated || !matches!(policy.lock, MembershipLock::Solo(_)) {
-                return Err(BrokerError::refused(Outcome::CapabilityAbsent));
+        let Scope::Space(id) = scope else { continue };
+        if id == target || Some(id) == destination {
+            continue;
+        }
+        if dedicated {
+            return Err(BrokerError::refused(Outcome::CapabilityAbsent));
+        }
+        if let Some(cut) = switch::held(&journals.primary, id).await? {
+            let dest = cut.plan.destination;
+            cut.verify_origin(&journals.primary, dest).await?;
+            if cut.plan.statement.space != id || parents.insert(dest, id).is_some() {
+                return Err(fenced());
             }
         }
     }
-    if origin.is_some() {
+    let mut at = target;
+    while let Some(parent) = parents.remove(&at) {
+        at = parent;
+    }
+    // The remaining chains belong to other conversations of the same server.
+    if journals
+        .primary
+        .read_register(at, switch::origin_key())
+        .await?
+        .is_some()
+    {
         return Err(fenced());
     }
     Ok(())
@@ -1190,6 +1306,7 @@ pub(crate) async fn inspect<
         space,
         key,
         Phase::Inspect,
+        Some(checked_at),
     )
     .await?;
     let mut proposal = proposal;
@@ -1223,7 +1340,7 @@ pub(crate) async fn inspect<
             checked_at.max(source.state.last_at.unwrap_or(checked_at)),
         )?;
     let past = tenures(journals, space).await?;
-    check_audit(journals, space, &source, &past, audit).await?;
+    check_audit(journals, space, &source, &past, key, audit).await?;
     let signers = fresh::Signers {
         current: past
             .current
@@ -1240,14 +1357,16 @@ pub(crate) async fn inspect<
             .collect(),
     };
     let mut generations = BTreeMap::new();
-    for (&device, &(principal, _)) in &source.devices {
+    for (&slot, entry) in &source.roster.members {
+        let principal = entry.principal;
+        let device = entry.certificate.statement.device;
         let mut tx = journals
             .primary
             .begin_apply(JournalKind::Authority, Scope::Principal(principal), None)
             .await?;
         let (registered, sent) =
             crate::endpoint_state::observed_generation(&mut tx, device).await?;
-        generations.insert(device, registered.max(sent).unwrap_or(0));
+        generations.insert(slot, registered.max(sent).unwrap_or(0));
     }
     let decision = proposal.statement(&source.policy, &source.devices)?;
     let former = SequencerLease::new(proposal.authority.generation, source.previous);
@@ -1294,9 +1413,11 @@ async fn check_devices<P: JournalApplier + Clone + 'static, J: JournalStore + Cl
             return Err(BrokerError::refused(Outcome::NotAdmitted));
         }
     }
-    for (device, (principal, _)) in &source.devices {
-        check_removal(journals, *principal, *device).await?;
-        if journals.is_revoked(*principal, *device).await? {
+    for entry in source.roster.members.values() {
+        let principal = entry.principal;
+        let device = entry.certificate.statement.device;
+        check_removal(journals, principal, device).await?;
+        if journals.is_revoked(principal, device).await? {
             tracing::info!("a device or principal at the proposed checkpoint was revoked");
             return Err(BrokerError::refused(Outcome::NotAdmitted));
         }
@@ -1350,7 +1471,7 @@ pub(crate) async fn start<P, J>(
     clock: &dyn rtk_env::Clock,
     audit: &mut crate::audit::AuditStore,
     files: &Files<'_>,
-) -> BrokerResult<(Option<SpaceId>, Option<Archive>)>
+) -> BrokerResult<(BTreeSet<SpaceId>, Vec<Archive>)>
 where
     P: JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
@@ -1359,15 +1480,22 @@ where
         return if requested.is_some() {
             Err(BrokerError::refused(Outcome::JournalUnavailable))
         } else {
-            Ok((None, None))
+            Ok((BTreeSet::new(), Vec::new()))
         };
     }
     let key = keys.verifying_key();
     let broker = BrokerId::from_key(&key);
     let scopes = journals.authority.scopes().await?;
-    let mut restricted = None;
-    let mut archive = None;
-    let mut accompanying = None;
+    // Each conversation moves by its own appointment. Several can name the
+    // same replacement, which then serves exactly those (§18.4).
+    let mut appointed = BTreeSet::new();
+    let mut archive = Vec::new();
+    let mut accompanying = BTreeMap::new();
+    let mut installed = Vec::new();
+    if Terms::load(journals).await?.retired(&key) {
+        return Err(fenced());
+    }
+    let mut foreign_owner = false;
     let mut found = false;
     for scope in scopes {
         let Scope::Space(space) = scope else { continue };
@@ -1386,10 +1514,13 @@ where
         if let Some(saved) = &cut
             && saved.plan.statement.new_broker != broker
         {
-            if request.is_some() || saved.plan.statement.space != space || accompanying.is_some() {
+            if request.is_some() || saved.plan.statement.space != space {
                 return Err(fenced());
             }
-            accompanying = cut;
+            let dest = saved.plan.destination;
+            if accompanying.insert(dest, cut.ok_or_else(fenced)?).is_some() {
+                return Err(fenced());
+            }
             continue;
         }
         if let Some(saved) = &cut
@@ -1415,10 +1546,18 @@ where
                     .as_ref()
                     .map(|plan| BrokerId::from_key(&plan.origin))
             });
-        if pending.is_some() || request.is_some() || current.is_some() {
+        // Its members appointed another server and have not moved it here.
+        // It waits, closed, while this one serves what was appointed to it.
+        let elsewhere = pending.is_none()
+            && request.is_none()
+            && cut.is_none()
+            && current.is_some()
+            && owner.is_some_and(|owner| owner != broker);
+        if !elsewhere && (pending.is_some() || request.is_some() || current.is_some()) {
+            installed.push(space);
+            appointed.insert(space);
             check_companions(journals, space, cut.as_ref().map(|c| c.plan.destination)).await?;
             check_projection(&journals.primary, space, keys).await?;
-            restricted = Some(space);
             let history = tenures(journals, space).await?;
             if pending.is_none()
                 && current.is_some()
@@ -1428,7 +1567,6 @@ where
             {
                 return Err(fenced());
             }
-            audit.past = history.past.into();
         }
         if let Some(pending) = pending {
             if request.is_some_and(|r| r.statement != pending.statement) {
@@ -1462,11 +1600,16 @@ where
                 .await?;
             }
         } else if owner.is_some_and(|owner| owner != broker) {
-            return Err(fenced());
+            if cut.is_some() {
+                return Err(fenced());
+            }
+            // A policy can name candidates for another space. Serving
+            // without a verified restriction to appointed spaces stays forbidden.
+            foreign_owner = true;
         }
         // Before anything serves or moves the lease on. The files of an
         // archive stay with it, whatever the destination does.
-        if restricted == Some(space) {
+        if appointed.contains(&space) {
             files.settle(journals, space, clock.now()).await?;
         }
         if let Some(cut) = cut {
@@ -1480,9 +1623,11 @@ where
             {
                 files.settle(journals, opened, clock.now()).await?;
             }
-            restricted = Some(opened);
-            archive = Some(Archive {
+            appointed.remove(&space);
+            appointed.insert(opened);
+            archive.push(Archive {
                 space,
+                group: opened,
                 through: cut.plan.statement.anchor.seq,
                 lease: SequencerLease::new(cut.plan.statement.generation, broker),
             });
@@ -1491,13 +1636,33 @@ where
     if requested.is_some() && !found {
         return Err(denied());
     }
-    if let Some(cut) = accompanying {
-        if archive.is_some() || restricted != Some(cut.plan.destination) {
-            return Err(fenced());
-        }
-        archive = Some(switch::carry(journals, keys, cut, files, clock.now()).await?);
+    if foreign_owner && appointed.is_empty() {
+        return Err(fenced());
     }
-    Ok((restricted, archive))
+    // Walk backwards from the actually installed decisions. Every ancestor
+    // moves under its own lease. A crash may leave only a suffix moved.
+    for installed in installed {
+        let mut at = installed;
+        while let Some(cut) = accompanying.remove(&at) {
+            at = cut.plan.statement.space;
+            archive.push(switch::carry(journals, keys, cut, installed, files, clock.now()).await?);
+        }
+    }
+    // An archive waits together with a conversation that has not moved here.
+    if !accompanying.is_empty() && !foreign_owner {
+        return Err(fenced());
+    }
+    audit.past = Terms::load(journals).await?.past.into();
+    if !appointed.is_empty() {
+        rtk_env::log::note!(
+            Info,
+            rtk_env::log::Step::Broker,
+            "serves the conversations whose members appointed this server",
+            count = appointed.len(),
+            waiting = foreign_owner
+        );
+    }
+    Ok((appointed, archive))
 }
 
 /// Only the completed opening can authorize maintenance of the original
@@ -1505,6 +1670,8 @@ where
 #[derive(Clone, Copy)]
 pub(crate) struct Archive {
     pub space: SpaceId,
+    /// The conversation that goes on from it, after every later opening.
+    pub group: SpaceId,
     pub through: Seq,
     pub lease: SequencerLease,
 }
@@ -1560,7 +1727,7 @@ where
     {
         return Err(fenced());
     }
-    let source = source(&mut read).await?;
+    let source = source(&mut read, None).await?;
     drop(read);
     let plan = source.policy.succession.as_ref().ok_or_else(denied)?;
     let (eligible, required) = plan.quorum(&source.policy.lock)?.required()?;
@@ -1663,6 +1830,7 @@ where
             (true, false) => Phase::Resume(decision),
             (false, false) => Phase::Install(decision),
         },
+        Some(clock.now()),
     )
     .await?;
     let mut proposal = proposal;
@@ -1672,23 +1840,28 @@ where
     check_devices(journals, &source).await?;
     let mut history = tenures(journals, space).await?;
     if !resuming {
-        check_audit(journals, space, &source, &history, audit).await?;
+        check_audit(journals, space, &source, &history, key, audit).await?;
+        let former = history
+            .current
+            .unwrap_or(source.policy.succession.as_ref().ok_or_else(denied)?.origin);
+        // It stopped signing when the first of its conversations moved.
+        let heads = match Terms::load(journals).await?.of(&former) {
+            Some(term) => term.heads.clone(),
+            None => audit.heads()?,
+        };
         history.past.push(crate::audit::Tenure {
             authority: Some(proposal.authority),
             through: Seq(source.state.next_seq.0.checked_sub(1).ok_or_else(fenced)?),
-            key: history
-                .current
-                .unwrap_or(source.policy.succession.as_ref().ok_or_else(denied)?.origin),
-            heads: audit.heads()?,
+            key: former,
+            heads,
         });
         history.current = Some(key);
     } else {
         if history.current != Some(key) {
             return Err(fenced());
         }
-        check_audit(journals, space, &source, &history, audit).await?;
+        check_audit(journals, space, &source, &history, key, audit).await?;
     }
-    audit.past = history.past.clone().into();
     let previous = SequencerLease::new(proposal.authority.generation, proposal.previous);
     let heads = (proposal.authority, proposal.evidence);
     if decision.votes.is_empty() || decision.votes.len() > MAX_VOTES {
@@ -1766,7 +1939,10 @@ where
             return Err(BrokerError::refused(Outcome::PolicyStaleSyncRequired));
         }
         if let Some(cut) = cut {
-            cut.retire(&mut tx, &plan.origin, at).await?;
+            // A fresh namespace starts a new message history. Its home
+            // still signs as the original organization in the audit chain.
+            let home = history.past.first().map_or(&plan.origin, |term| &term.key);
+            cut.retire(&mut tx, home, at).await?;
         }
         files
             .hand_over(
@@ -1882,7 +2058,7 @@ where
 {
     let cert = &certificate.statement;
     let history = tenures(&shared.journals, space).await?;
-    if history.current != Some(shared.keys.verifying_key()) || history.devices.is_empty() {
+    if !history.current.is_some_and(|key| shared.keys.is_own(&key)) || history.devices.is_empty() {
         return Err(fenced());
     }
     let refused = || {
@@ -1891,13 +2067,7 @@ where
         );
         BrokerError::refused(Outcome::NotAdmitted)
     };
-    if ![
-        cert.device,
-        crate::wire::qualified_device(cert.principal, cert.device),
-    ]
-    .into_iter()
-    .any(|slot| history.devices.get(&slot) == Some(&(cert.principal, cert.device_key)))
-    {
+    if bound(&history.devices, cert.principal, cert.device) != Some(&cert.device_key) {
         return Err(refused());
     }
     let entry = crate::space::listed(shared, (cert.principal, cert.device), space)
@@ -1912,9 +2082,71 @@ where
     check_removal(&shared.journals, cert.principal, cert.device).await
 }
 
+/// A session opens for a member of any conversation appointed to this server.
+/// Requests about the others still need the proof for those.
+pub(crate) async fn check_any<P, J>(
+    shared: &std::sync::Arc<crate::context::Shared<P, J>>,
+    certificate: &Signed<rtk_proto::DeviceCertificate>,
+    org: rtk_types::OrgId,
+) -> BrokerResult<()>
+where
+    P: JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    use rtk_types::HasOutcome as _;
+    let mut refused = None;
+    for &space in &shared.appointed {
+        match check_member(shared, space, certificate, org).await {
+            Ok(()) => return Ok(()),
+            Err(error) if error.outcome() == Outcome::NotAdmitted => refused = Some(error),
+            Err(error) => return Err(error),
+        }
+    }
+    Err(refused.unwrap_or_else(fenced))
+}
+
 fn history_key() -> DedupKey {
     state_key("succession.audit", &[])
 }
+/// Who signed for this service so far, over all its conversations. They move one
+/// at a time, but the audit log is one and changes its signer only once.
+#[derive(Default)]
+struct Terms {
+    /// In the order in which the servers stopped.
+    past: Vec<crate::audit::Tenure>,
+    serving: Vec<VerifyingKey>,
+}
+
+impl Terms {
+    async fn load<P: JournalApplier, J: JournalStore>(
+        journals: &Journals<P, J>,
+    ) -> BrokerResult<Self> {
+        let mut terms = Self::default();
+        for scope in journals.authority.scopes().await? {
+            let Scope::Space(space) = scope else { continue };
+            let history = tenures(journals, space).await?;
+            terms.past.extend(history.past);
+            terms.serving.extend(history.current);
+        }
+        // A later server continued the log, so its heads cover more entries.
+        terms.past.sort_by_key(|term| {
+            term.heads
+                .iter()
+                .map(|head| u128::from(head.position))
+                .sum::<u128>()
+        });
+        Ok(terms)
+    }
+
+    fn of(&self, key: &VerifyingKey) -> Option<&crate::audit::Tenure> {
+        self.past.iter().find(|term| term.key == *key)
+    }
+
+    fn retired(&self, key: &VerifyingKey) -> bool {
+        self.of(key).is_some()
+    }
+}
+
 async fn tenures<P: JournalApplier, J>(
     journals: &Journals<P, J>,
     space: SpaceId,
@@ -1932,12 +2164,25 @@ async fn check_audit<P, J>(
     space: SpaceId,
     source: &Source,
     history: &History,
+    own: VerifyingKey,
     audit: &mut crate::audit::AuditStore,
-) -> BrokerResult<()> {
-    let key = history
+) -> BrokerResult<()>
+where
+    P: JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let mut key = history
         .current
         .unwrap_or(source.policy.succession.as_ref().ok_or_else(denied)?.origin);
-    audit.past = history.past.clone().into();
+    let terms = Terms::load(journals).await?;
+    // One signed log covers the whole service. The replacement goes on in it
+    // from the first conversation it takes over.
+    if terms.serving.contains(&own) {
+        key = own;
+    } else if terms.retired(&key) {
+        return Err(HistoryGap::EarlierServer.into());
+    }
+    audit.past = terms.past.into();
     let log = audit.clone();
     journals
         .compute()
@@ -1970,16 +2215,15 @@ pub(crate) async fn lost_files<
     shared: &crate::context::Shared<P, J>,
     space: SpaceId,
 ) -> BrokerResult<crate::blob::FileRecovery> {
-    if shared.appointed != Some(space) {
+    if !shared.appointed.contains(&space) {
         return Ok(Default::default());
     }
     let primary = &shared.journals.primary;
-    let own = crate::blob::succession::loss(primary, space).await?;
-    // The files of a fresh group's past are in the archive it goes on from.
-    let Some(archive) = shared.archive else {
-        return Ok(own);
-    };
-    Ok(own.after(crate::blob::succession::loss(primary, archive.space).await?))
+    let mut total = crate::blob::succession::loss(primary, space).await?;
+    for archive in shared.archive.iter().filter(|a| a.group == space) {
+        total = total.after(crate::blob::succession::loss(primary, archive.space).await?);
+    }
+    Ok(total)
 }
 
 pub(crate) async fn proof<
@@ -1996,7 +2240,7 @@ pub(crate) async fn proof<
         .ok_or_else(BrokerError::not_found)?;
     let appointment: Appointment = decode(&record)?;
     if shared.journals.mode() != ServingMode::Serving
-        || shared.appointed != Some(space)
+        || !shared.appointed.contains(&space)
         || appointment.statement.new_broker != shared.broker_id()
         || shared
             .journals

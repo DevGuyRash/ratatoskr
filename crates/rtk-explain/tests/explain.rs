@@ -144,7 +144,7 @@ fn secret() -> SecretReport {
             attempt: None,
         }],
         containment: guarantee("secrets-containment"),
-        opacity: guarantee("secrets-opacity-pass-through"),
+        opacity: vec![guarantee("secrets-opacity-pass-through")],
         use_policy_and_pinning: guarantee("secrets-use-policy-and-destination-pinning"),
         budget_guarantee: guarantee("secrets-budgets"),
     }

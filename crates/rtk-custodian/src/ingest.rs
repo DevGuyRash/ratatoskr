@@ -18,6 +18,7 @@ use crate::protocol::{
 };
 use crate::state::PendingImport;
 use crate::value::SecretValue;
+use rtk_env::log::{Step, note};
 use rtk_proto::{
     CeremonyConfirmation, CustodianRecipient, IngestOrigin, IngestRequest, SecretPayload, Signed,
 };
@@ -30,7 +31,7 @@ use zeroize::Zeroizing;
 
 /// The public keys the service administrator admitted for its own imports (§17.5).
 /// Read from the installation, never from the endpoint's delivery evidence.
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct ImportDevice {
     pub principal: rtk_types::PrincipalId,
     pub device: rtk_types::DeviceId,
@@ -99,12 +100,9 @@ pub fn version_id(handle: SecretHandleId, generation: rtk_types::Generation) -> 
     VersionId(id)
 }
 
-/// A redeemed credential, its lifetime in seconds and its scope, as the issuer states them.
-type Issued = (
-    Zeroizing<Vec<u8>>,
-    Option<u64>,
-    Option<crate::state::IssuerScope>,
-);
+/// A redeemed credential with the key it is bound to, if the issuer binds one, its lifetime in
+/// seconds and its scope, as the issuer states them.
+type Issued = (SecretValue, Option<u64>, Option<crate::state::IssuerScope>);
 
 /// The staging binding a pending import's value is sealed under, to this custodian only.
 pub(crate) fn staging(policy: &rtk_secrets::policy::UsePolicy) -> rtk_secrets::policy::UsePolicy {
@@ -126,12 +124,29 @@ impl Custodian {
             .await
     }
 
+    /// §7.11 "Custodian-side unwrap": the first line is the passphrase of the OpenSSH key after it.
+    /// Only the key is kept, as a secret of its own. `None` for any other value.
+    async fn unwrapped(&self, value: &Zeroizing<Vec<u8>>) -> Result<Option<Zeroizing<Vec<u8>>>> {
+        const HEADER: &[u8] = b"-----BEGIN OPENSSH PRIVATE KEY-----";
+        let Some(end) = value.iter().position(|byte| *byte == b'\n') else {
+            return Ok(None);
+        };
+        if value.starts_with(HEADER) || !value[end + 1..].starts_with(HEADER) {
+            return Ok(None);
+        }
+        let given = value.clone();
+        let seed = self
+            .compute(move || rtk_crypto::unwrap_ssh_key(&given[..end], &given[end + 1..]))
+            .await??;
+        Ok(Some(Zeroizing::new(seed.to_vec())))
+    }
+
     pub(crate) async fn put_with_exposure(
         &self,
         creator: &CreatorContext,
-        request: IngestRequest,
-        value: Zeroizing<Vec<u8>>,
-        exposure: Vec<String>,
+        mut request: IngestRequest,
+        mut value: Zeroizing<Vec<u8>>,
+        mut exposure: Vec<String>,
     ) -> IngestAnswer {
         if value.len() as u64 != request.value_len {
             return IngestAnswer::Refused(Outcome::Malformed);
@@ -141,6 +156,25 @@ impl Custodian {
             IngestOrigin::Import | IngestOrigin::ImportFromDevice
         ) {
             return IngestAnswer::Refused(Outcome::PolicyDenied);
+        }
+        let unwraps = matches!(
+            request.kind,
+            rtk_types::SecretKind::SshKey | rtk_types::SecretKind::SigningKey
+        );
+        let unwrapped = match unwraps {
+            true => match self.unwrapped(&value).await {
+                Ok(unwrapped) => unwrapped,
+                Err(error) => return IngestAnswer::Refused(error.outcome),
+            },
+            false => None,
+        };
+        if let Some(key) = unwrapped {
+            value = key;
+            request.value_len = value.len() as u64;
+            exposure.push(
+                "the passphrase opened the key once, inside the custodian, which does not keep it"
+                    .to_owned(),
+            );
         }
         let estimated = match crate::envelope::PolicyBundle::decode(&request.policy) {
             Ok(bundle) => crate::entropy::estimate_for_policy(&value, request.kind, &bundle.policy),
@@ -159,7 +193,30 @@ impl Custodian {
         .unwrap_or_else(|e| IngestAnswer::Refused(e.outcome))
     }
 
-    async fn creation_targets(
+    /// The person's confirmation of exactly this creation, on a separate device (§20.1).
+    pub(crate) fn confirmed_creation<'a>(
+        &self,
+        creator: &CreatorContext,
+        policy: &rtk_secrets::policy::UsePolicy,
+        approval: &'a CreationApproval,
+    ) -> Result<&'a CeremonyConfirmation> {
+        let statement = approval
+            .confirmation
+            .verify(&approval.device_key)
+            .map_err(|_| Error::from(Outcome::SignatureInvalid))?;
+        if statement.class != rtk_proto::CeremonyClass::SecretActivation
+            || statement.channel != rtk_proto::CeremonyChannel::SeparateDevice
+            || statement.confirmed_at > self.now()
+            || !activates(statement, policy, &approval.grants)
+            || statement.rendered != activation_grant_digest(policy, &approval.grants)
+            || creator.principal != policy.creator
+        {
+            return Err(Outcome::CeremonyRequired.into());
+        }
+        Ok(statement)
+    }
+
+    pub(crate) async fn creation_targets(
         &self,
         creator: &CreatorContext,
         request: &IngestRequest,
@@ -180,19 +237,7 @@ impl Custodian {
             self.can_check_named_keys()?;
         }
         let approval = approval.ok_or_else(|| Error::from(Outcome::CeremonyRequired))?;
-        let statement = approval
-            .confirmation
-            .verify(&approval.device_key)
-            .map_err(|_| Error::from(Outcome::SignatureInvalid))?;
-        if statement.class != rtk_proto::CeremonyClass::SecretActivation
-            || statement.channel != rtk_proto::CeremonyChannel::SeparateDevice
-            || statement.confirmed_at > self.now()
-            || !activates(statement, &policy, &approval.grants)
-            || statement.rendered != activation_grant_digest(&policy, &approval.grants)
-            || creator.principal != policy.creator
-        {
-            return Err(Outcome::CeremonyRequired.into());
-        }
+        let statement = self.confirmed_creation(creator, &policy, approval)?;
         policy.validate(self.now())?;
         if local {
             return Ok(None);
@@ -368,6 +413,12 @@ impl Custodian {
         };
         self.check_bridge_policy(&policy, request.origin)?;
         let handle = policy.handle;
+        // Each half of a pair replaces in its own slot, so each has its own recovery sum.
+        let mut replacing = vec![(handle, policy.acknowledgments.recovery)];
+        if let Some(twin) = &spec.twin {
+            let other = PolicyBundle::decode(&twin.request.policy)?.policy;
+            replacing.push((other.handle, other.acknowledgments.recovery));
+        }
         let digest = if let Some(twin) = &spec.twin {
             rtk_proto::tagged_digest(
                 "ratatoskr.secret.pair-exchange/1",
@@ -417,6 +468,11 @@ impl Custodian {
                 {
                     return Err(Error::malformed("an exchange needs its authorization code"));
                 }
+                // The last moment at which a refusal leaves nothing behind at the issuer.
+                for (slot, shown) in &replacing {
+                    txn.registry()
+                        .admits_replacement(*slot, *shown, self.now())?;
+                }
                 txn.put_attempt(
                     spec.ext_key.0,
                     crate::state::AttemptBinding {
@@ -424,6 +480,7 @@ impl Custodian {
                         handle,
                         use_name: crate::settle::EXCHANGE.to_owned(),
                         pair: spec.twin.as_ref().map(|_| Default::default()),
+                        created: None,
                         caller: creator.principal,
                         class: rtk_proto::ExternalClass::E3,
                         attempt: spec.attempt_id,
@@ -449,7 +506,7 @@ impl Custodian {
         let issued = self
             .redeem_code(
                 &spec,
-                &policy.evidence,
+                &policy,
                 spec.ext_key,
                 spec.code.expose(),
                 spec.code_verifier.as_ref().map(SecretText::expose),
@@ -515,7 +572,7 @@ impl Custodian {
                     twin.request.clone(),
                     self.redeem_code(
                         spec,
-                        &PolicyBundle::decode(&twin.request.policy)?.policy.evidence,
+                        &PolicyBundle::decode(&twin.request.policy)?.policy,
                         crate::settle::companion_key(spec.ext_key)?,
                         twin.code.expose(),
                         twin.code_verifier.as_ref().map(SecretText::expose),
@@ -525,7 +582,7 @@ impl Custodian {
             }
             None => None,
         };
-        let entropy = crate::entropy::estimate_kind(&value, request.kind);
+        let entropy = crate::entropy::estimate_kind(value.expose(), request.kind);
         let exposure =
             vec!["the issuer and the custodian, and nothing on the agent's side".to_owned()];
         if let Some((_, (other, _, scope))) = &twin {
@@ -538,7 +595,9 @@ impl Custodian {
                 Ok(())
             })
             .await?;
-            if self.inner.keys.fingerprint(&value) == self.inner.keys.fingerprint(other) {
+            if self.inner.keys.fingerprint(value.expose())
+                == self.inner.keys.fingerprint(other.expose())
+            {
                 return Err(Outcome::TwinNotDistinct.into());
             }
             if !issuer_scope.as_ref().is_some_and(|s| {
@@ -553,7 +612,7 @@ impl Custodian {
                 creator.principal,
                 request,
                 targets.clone(),
-                SecretValue::new(value),
+                value,
                 Some(entropy),
                 true,
                 issuer_expires,
@@ -575,14 +634,14 @@ impl Custodian {
                         .policy
                         .generation,
                 );
-                let entropy = crate::entropy::estimate_kind(&twin_value, twin_request.kind);
+                let entropy = crate::entropy::estimate_kind(twin_value.expose(), twin_request.kind);
                 match self
                     .create_from(
                         creator,
                         creator.principal,
                         twin_request,
                         targets,
-                        SecretValue::new(twin_value),
+                        twin_value,
                         Some(entropy),
                         true,
                         twin_expiry.and_then(|s| {
@@ -664,11 +723,12 @@ impl Custodian {
         Ok(answer)
     }
 
-    /// One OAuth 2.0 authorization-code redemption (RFC 6749 §4.1.3) through rtk-net.
+    /// One OAuth 2.0 authorization-code redemption (RFC 6749 §4.1.3) through rtk-net, with a
+    /// proof key for the issuer to bind the token to (RFC 9449 §5) if every use can show one.
     async fn redeem_code(
         &self,
         spec: &ExchangeSpec,
-        evidence: &rtk_secrets::custody::CapabilityEvidence,
+        policy: &rtk_secrets::policy::UsePolicy,
         key: rtk_proto::ExtKey,
         code: &str,
         verifier: Option<&str>,
@@ -687,36 +747,64 @@ impl Custodian {
         if let Some(v) = verifier {
             form.push_str(&format!("&code_verifier={}", form_encode(v)));
         }
-        let mut request = rtk_net::HttpRequest::new(
-            http::Method::POST,
-            destination,
-            Zeroizing::new(form.into_bytes()),
-        );
-        request.headers.insert(
+        let form = Zeroizing::new(form.into_bytes());
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
             http::header::CONTENT_TYPE,
             http::HeaderValue::from_static("application/x-www-form-urlencoded"),
         );
-        request.headers.insert(
+        headers.insert(
             http::header::ACCEPT,
             http::HeaderValue::from_static("application/json"),
         );
         if spec.settlement_url.is_some() {
-            request.headers.insert(
+            headers.insert(
                 "idempotency-key",
                 http::HeaderValue::from_str(&crate::settle::external(&key))
                     .map_err(|_| Error::malformed("external key"))?,
             );
         }
-        let progress = rtk_net::SendProgress::default();
-        let response = match network
-            .send(request, rtk_net::Limits::default(), progress.clone())
-            .await
-        {
-            Ok(r) => r,
-            Err(e) if e.is_pre_send() && !progress.first_byte_written() => {
-                return Err(Error::new(e.outcome(), crate::net::NOT_SENT));
+        let proof_key = crate::dpop::carried_by(policy, |adapter| {
+            let adapter = self.inner.adapters.get(adapter)?;
+            Some(adapter.manifest().placement)
+        })
+        .then(crate::dpop::ProofKey::generate)
+        .transpose()?;
+        let mut nonce = None;
+        let response = loop {
+            let mut request =
+                rtk_net::HttpRequest::new(http::Method::POST, destination.clone(), form.clone());
+            request.headers = headers.clone();
+            if let Some(key) = &proof_key {
+                crate::dpop::offer(
+                    &mut request.headers,
+                    key,
+                    &request.method,
+                    destination.url(),
+                    nonce.as_ref(),
+                    self.now(),
+                )?;
             }
-            Err(_) => return Err(Error::unknown("the issuer may have issued a credential")),
+            let progress = rtk_net::SendProgress::default();
+            let response = match network
+                .send(request, rtk_net::Limits::default(), progress.clone())
+                .await
+            {
+                Ok(r) => r,
+                Err(e) if e.is_pre_send() && !progress.first_byte_written() => {
+                    return Err(Error::new(e.outcome(), crate::net::NOT_SENT));
+                }
+                Err(_) => return Err(Error::unknown("the issuer may have issued a credential")),
+            };
+            // An issuer that wants its nonce in the proof has not looked at the code (RFC 9449 §8).
+            if proof_key.is_some()
+                && nonce.is_none()
+                && let Some(asked) = crate::dpop::asked_nonce(response.status, &response.headers)
+            {
+                nonce = Some(asked);
+                continue;
+            }
+            break response;
         };
         if !response.status.is_success() {
             // Any other answer, such as a 500, does not say that nothing was issued (§17.3).
@@ -733,9 +821,11 @@ impl Custodian {
             .map_err(|_| Error::unknown("the issuer's credential cannot be read"))?;
         // A subject is needed for twin comparison, never for the custody floor.
         if token.scope.as_ref().is_some_and(|scope| {
-            self.inner
-                .designations
-                .unsigned_minting_scope(&issuer, scope.as_str(), evidence)
+            self.inner.designations.unsigned_minting_scope(
+                &issuer,
+                scope.as_str(),
+                &policy.evidence,
+            )
         }) {
             return Err(Error::unknown(
                 "issuer reported minting authority outside the signed floor",
@@ -748,8 +838,24 @@ impl Custodian {
                 token.subject.as_ref().map(|s| s.as_str()),
             )
         });
+        let bound = token
+            .token_type
+            .as_ref()
+            .is_some_and(|kind| kind.eq_ignore_ascii_case("DPoP"));
+        if bound && proof_key.is_none() {
+            return Err(Error::unknown(
+                "the issuer bound its credential to a key nobody offered",
+            ));
+        }
+        note!(
+            Info,
+            Step::Custodian,
+            "an issuer redeemed an authorization code",
+            sender_constrained = bound
+        );
         Ok((
-            Zeroizing::new(token.value.as_bytes().to_vec()),
+            SecretValue::new(Zeroizing::new(token.value.as_bytes().to_vec()))
+                .with_proof_key(proof_key.filter(|_| bound)),
             token.expires_in,
             scope,
         ))
@@ -1262,7 +1368,7 @@ impl Custodian {
 
     /// Validate, register and seal one value (all creation paths).
     #[allow(clippy::too_many_arguments)]
-    async fn create_from(
+    pub(crate) async fn create_from(
         &self,
         creator: &CreatorContext,
         importer: rtk_types::PrincipalId,
@@ -1282,7 +1388,9 @@ impl Custodian {
         } else {
             rtk_secrets::ledger::import_entropy(request.declared_entropy_bits, estimated)
         };
-        let value = value.with_entropy(entropy);
+        let value = value
+            .with_entropy(entropy)
+            .with_issuer_expires(issuer_expires);
         self.check_creation(creator, &request, &bundle, &value)?;
         if self.names_others(creator.principal, &request.recipients) {
             // Imported values wait for activation. Created values need prior approval.
@@ -1507,15 +1615,13 @@ impl Custodian {
             value.expose(),
             bundle.policy.evidence.kind,
         )?);
-        let handle = creation_handle(
-            &bundle.policy,
-            &state,
-            display_name,
-            origin,
-            importer,
-            basis,
-            self.inner.adapters.reviews().custody(),
-        );
+        let version = version_id(bundle.policy.handle, bundle.policy.generation);
+        let labels = self
+            .read(|held, _| {
+                Ok(self.published_labels(held, bundle, version, origin, importer, basis))
+            })
+            .await?;
+        let handle = creation_handle(&bundle.policy, &state, display_name, labels);
         Ok(SecretPayload {
             handle,
             envelopes,
@@ -1525,16 +1631,25 @@ impl Custodian {
     }
 }
 
-/// The label recording a secret's creation path and importer (§7.11: every path records both,
-/// and opacity is never claimed toward the importer).
-pub fn creation_label(origin: IngestOrigin, importer: rtk_types::PrincipalId) -> String {
+/// The labels recording a secret's creation path and importer (§7.11: every path records both,
+/// opacity is never claimed toward the importer, and containment starts at sealing).
+pub(crate) fn creation_labels(
+    origin: IngestOrigin,
+    importer: rtk_types::PrincipalId,
+) -> Vec<String> {
     let path = match origin {
         IngestOrigin::Generate => "generate",
         IngestOrigin::Exchange => "exchange",
         IngestOrigin::Import => "import",
         IngestOrigin::ImportFromDevice => "import from another device",
     };
-    format!("creation path {path}; importer {importer}; opacity not claimed toward the importer")
+    let mut labels = vec![format!(
+        "creation path {path}; importer {importer}; opacity not claimed toward the importer"
+    )];
+    if matches!(origin, IngestOrigin::Import) {
+        labels.push("the value was exposed to the importing path before sealing".to_owned());
+    }
+    labels
 }
 
 /// The handle a new secret shows before any custodian evidence accrues.
@@ -1542,21 +1657,8 @@ fn creation_handle(
     policy: &rtk_secrets::policy::UsePolicy,
     state: &UseState,
     display_name: &str,
-    origin: IngestOrigin,
-    importer: rtk_types::PrincipalId,
-    basis: rtk_secrets::custody::KindBasis,
-    custody_reviewed: bool,
+    labels: Vec<String>,
 ) -> SecretHandle {
-    let mut labels = vec![
-        basis.label().to_owned(),
-        rtk_secrets::labels::count_claim(policy.budget.mode, custody_reviewed).to_owned(),
-        rtk_secrets::labels::CHARGED_SCOPE.to_owned(),
-        creation_label(origin, importer),
-    ];
-    if matches!(origin, IngestOrigin::Import) {
-        labels.push("the value was exposed to the importing path before sealing".to_owned());
-    }
-    labels.extend(crate::adapter::slack_sockets::labels(&policy.uses));
     SecretHandle::new(
         policy.handle,
         display_name.to_owned(),

@@ -12,8 +12,11 @@ use std::{
     process::Command,
 };
 
-/// Wait for the bootstrap on the gate, put its files into /tmp and return the environment.
-pub(super) fn take_bootstrap(request: &SandboxRequest) -> Result<BTreeMap<String, String>> {
+/// Wait for the bootstrap on the gate, put its files into /tmp and return the environment, and the
+/// program's standard input where that is not the gate.
+pub(super) fn take_bootstrap(
+    request: &SandboxRequest,
+) -> Result<(BTreeMap<String, String>, Option<std::io::PipeReader>)> {
     // Read without a buffer: what follows the bootstrap is the program's own input, and
     // whatever a buffer took of it would be lost to the program.
     let mut input =
@@ -42,7 +45,19 @@ pub(super) fn take_bootstrap(request: &SandboxRequest) -> Result<BTreeMap<String
             .open(Path::new("/tmp").join(name))?
             .write_all(content.as_bytes())?;
     }
-    Ok(validated.environment)
+    let input = bootstrap
+        .input
+        .map(|content| {
+            // Nobody reads yet, so all of it has to fit into an empty pipe.
+            if content.len() > 4096 {
+                return Err(Error::malformed("tool bootstrap input"));
+            }
+            let (reader, mut writer) = std::io::pipe()?;
+            writer.write_all(content.as_bytes())?;
+            Ok(reader)
+        })
+        .transpose()?;
+    Ok((validated.environment, input))
 }
 /// Replace this process by the confined program. It returns only when that failed.
 pub(super) fn become_program(
@@ -50,17 +65,19 @@ pub(super) fn become_program(
     args: &[String],
     environment: &BTreeMap<String, String>,
     directory: &str,
+    input: Option<std::io::PipeReader>,
 ) -> Result<i32> {
     // stdout previously belonged only to the trusted setup channel. Untrusted code gets the
     // gate instead; it cannot forge a setup reply or inherit the parent's reporting stream.
     unistd::dup2_stdout(std::io::stdin()).map_err(|_| Error::absent("gate stdout"))?;
     unistd::dup2_stderr(std::io::stdin()).map_err(|_| Error::absent("gate stderr"))?;
     std::env::set_current_dir(directory)?;
-    let error = Command::new(program)
-        .args(args)
-        .env_clear()
-        .envs(environment)
-        .env("RTK_GATE_FD", "0")
-        .exec();
+    let mut command = Command::new(program);
+    command.args(args).env_clear().envs(environment);
+    let error = match input {
+        Some(input) => command.stdin(input).env("RTK_GATE_FD", "1"),
+        None => command.env("RTK_GATE_FD", "0"),
+    }
+    .exec();
     Err(Error::Io(error))
 }

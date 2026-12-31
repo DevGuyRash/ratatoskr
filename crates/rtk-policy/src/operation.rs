@@ -380,6 +380,33 @@ const CORE_SPECS: &[CoreSpec] = &[
         approval: false,
         ceremony: false,
     },
+    // §6.9: only where the secret's policy names who approves.
+    CoreSpec {
+        op: "secret:relay-approval",
+        rights: &["secret:share"],
+        class: OpClass::Act,
+        effect: EffectClass::E2,
+        approval: true,
+        ceremony: true,
+    },
+    // §7.11: the second signature under a large top-up of uses.
+    CoreSpec {
+        op: "secret:top-up-approval",
+        rights: &["secret:share"],
+        class: OpClass::Act,
+        effect: EffectClass::E1,
+        approval: true,
+        ceremony: true,
+    },
+    // §7.11 ORP (b): one request, made with a secret, that changes who may do what.
+    CoreSpec {
+        op: "secret:change-approval",
+        rights: &["secret:use"],
+        class: OpClass::Act,
+        effect: EffectClass::E3,
+        approval: true,
+        ceremony: true,
+    },
     CoreSpec {
         op: "declassify",
         rights: &["declassify"],

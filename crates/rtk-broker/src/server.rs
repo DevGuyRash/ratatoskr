@@ -10,7 +10,8 @@
 //!   and nonce;
 //! - `POST /v1/recovery`: what a device without a session may say about a recovery of its principal
 //!   ([`RecoveryAppeal`](crate::wire::RecoveryAppeal)), signed with its device key;
-//! - unauthenticated reads: `GET /v1/operator-statement` (and its release-log inclusion,
+//! - unauthenticated reads: `GET /v1/journals` (what it sees of its own journals, signed),
+//!   `GET /v1/operator-statement` (and its release-log inclusion,
 //!   `GET /v1/operator-statement/inclusion`), `GET /v1/directory?q=`, and the KT reads
 //!   (`POST /v1/kt/lookup`, `GET /v1/kt/checkpoint`, `GET /v1/kt/consistency`).
 //!
@@ -1196,6 +1197,28 @@ where
                 "application/vnd.ratatoskr.partner-orgs",
                 Bytes::from(body),
             )
+        }
+        // Signed, so that a member can keep it as what this server said of itself then.
+        (Method::GET, "/v1/journals") => {
+            let report = crate::journal_report::report(
+                &server.shared.journals,
+                server.shared.journals.mode(),
+                server.shared.now(),
+            )
+            .await;
+            let signed = Signed::sign(report, server.shared.keys.signing());
+            match signed.map(|signed| rtk_codec::to_vec(&signed)) {
+                Ok(Ok(bytes)) => respond(
+                    StatusCode::OK,
+                    "application/vnd.ratatoskr.journal-report",
+                    Bytes::from(bytes),
+                ),
+                _ => respond(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "text/plain",
+                    Bytes::from_static(b"journal report"),
+                ),
+            }
         }
         (Method::GET, path @ ("/v1/operator-statement" | "/v1/operator-statement/inclusion")) => {
             let Some(proof) = server.shared.operator.proof() else {

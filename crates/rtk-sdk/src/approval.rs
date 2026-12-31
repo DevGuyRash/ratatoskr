@@ -504,12 +504,16 @@ pub(crate) fn asks_for(
 
 /// Who is asked whether the request `asked` names may go ahead (§6.3, §6.9): whoever it was made to,
 /// whoever made it, and the approvers. Only the request this device validated says so, and only where
-/// it is the very thing asked about. What covers future messages is asked of the whole space.
+/// it is the very thing asked about. What covers future messages is asked of the whole space, and a
+/// request made with a secret only of those who can say yes to it.
 pub(crate) fn asked_of(
     ctx: &Ctx<'_>,
     space: SpaceId,
     asked: &ApprovalRequestPayload,
 ) -> Result<Audience> {
+    if let Some(told) = crate::bridge_approval::told(ctx, space, asked)? {
+        return Ok(Audience::Principals(told));
+    }
     if crate::bridge_approval::is_standing(asked) {
         return Ok(Audience::ThreadSubscribers);
     }

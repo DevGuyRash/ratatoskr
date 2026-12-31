@@ -25,7 +25,7 @@ use rtk_custodian::{
 };
 use rtk_proto::{Signed, UseEffect};
 use rtk_secrets::policy::{Destination, Parameter, ParameterRule, UseClause};
-use rtk_types::{DurationMs, HasOutcome, MraClass, Outcome, SecretHandleId, UseClass};
+use rtk_types::{DurationMs, HasOutcome, Outcome, SecretHandleId};
 use rtk_webhooks::workers::{WorkerLimits, Workers};
 use std::{collections::BTreeMap, future::Future, sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
@@ -419,6 +419,21 @@ impl<G: Gate> SecretUse<G> {
         performed
     }
 
+    /// What the custodian has on record of this endpoint's call under `ext_key`.
+    pub(crate) async fn attempted(
+        &self,
+        ext_key: rtk_proto::ExtKey,
+    ) -> Result<rtk_custodian::protocol::AttemptReport> {
+        let principal = self.context.endpoint()?.principal();
+        match BridgeGate(self.gate.as_ref())
+            .ask(GateCall::Attempted { principal, ext_key })
+            .await?
+        {
+            GateAnswer::Attempted(report) => Ok(report),
+            _ => Err(Error::malformed("custodian attempt reply")),
+        }
+    }
+
     /// The same for a local delegate of the endpoint, while it can act (§12.5).
     pub(crate) fn on_behalf_of(self, behalf: Option<Arc<crate::delegates::Live>>) -> Self {
         Self { behalf, ..self }
@@ -546,10 +561,12 @@ impl<G: Gate> SecretUse<G> {
     async fn grant(&self, handle: SecretHandleId, wanted: &BoundUse) -> Result<()> {
         let name = wanted.name.clone();
         let (call, record) = self.call(handle, wanted, UseEffect::Internal, None).await?;
-        let reveal_equivalent = record.policy.uses.iter().any(|clause| {
-            clause.name == name && clause.class == UseClass::Mediated(MraClass::Mra4)
-        });
-        // A pass-through grant records exposure to an agent recipient (PRD §7.11 D4). A service
+        let granted = record
+            .policy
+            .uses
+            .iter()
+            .any(|clause| clause.name == name && record.policy.needed_grant(clause).is_some());
+        // A grant records what an agent recipient got (PRD §25 D3, D4). A service
         // or a person using their own credential has no such exposure to record, and the
         // custodian refuses a grant for one.
         let me = self.context.endpoint()?.principal();
@@ -558,7 +575,7 @@ impl<G: Gate> SecretUse<G> {
             .recipients
             .iter()
             .any(|recipient| recipient.agent && recipient.principal == me);
-        if !agent || !reveal_equivalent {
+        if !agent || !granted {
             return Ok(());
         }
         match self
@@ -595,10 +612,7 @@ impl<G: Gate> SecretUse<G> {
                 .await
                 .map(drop);
         }
-        let client = runtime.sequencer().await?;
-        crate::ops::secret::post_ledger(runtime.endpoint(), &client, space, ledger)
-            .await
-            .map(|_| ())
+        crate::secret_reception::tell_use(&runtime, space, ledger).await
     }
 }
 /// One use as the secret's policy names it (PRD §7.11): a bound one with its adapter's parameters, a
@@ -623,9 +637,11 @@ enum Answers {
     Symbol,
 }
 impl Answers {
-    fn read(self, output: &[u8]) -> Option<serde_json::Value> {
+    fn read(self, clause: &UseClause, output: &[u8]) -> Option<serde_json::Value> {
         match self {
-            Self::Projection => serde_json::from_slice(output).ok(),
+            Self::Projection => {
+                serde_json::from_slice(&rtk_custodian::adapter::readable(clause, output)?).ok()
+            }
             #[cfg(feature = "egress-proxy")]
             Self::Response => {
                 let response: rtk_custodian::sidecar::HttpOutput =
@@ -707,6 +723,10 @@ impl BoundUse {
     /// What the use signs: its parameters, a document by its digest.
     pub(crate) fn parameters(&self) -> &rtk_custodian::adapter::ParamMap {
         &self.parameters
+    }
+    /// The document the use consumes.
+    pub(crate) fn content(&self) -> Option<&[u8]> {
+        self.content.as_deref()
     }
 }
 /// Whether the use `name` only judges a signature someone presented.
@@ -886,9 +906,12 @@ impl<G: Gate> SecretUse<G> {
         let in_doubt = answer.in_doubt();
         let nothing_sent = before || answer.before_call;
         let mut used = match answer.result {
-            rtk_proto::UseResult::Done { output, .. } => wanted
-                .answers
-                .read(&output)
+            rtk_proto::UseResult::Done { output, .. } => record
+                .policy
+                .uses
+                .iter()
+                .find(|clause| clause.name == wanted.name)
+                .and_then(|clause| wanted.answers.read(clause, &output))
                 .map_or(Used::Unknown, Used::Done),
             _ if in_doubt => Used::Unknown,
             rtk_proto::UseResult::Refused(outcome) => Used::Refused(outcome),

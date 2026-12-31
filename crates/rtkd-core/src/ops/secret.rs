@@ -22,7 +22,7 @@ pub(crate) mod recipients;
 pub(crate) mod relay;
 pub(crate) use creation::finish_exchange;
 pub(crate) use creation::origin as creation_origin;
-pub use creation::{CreationDecision, activation_decision};
+pub use creation::{Creation, CreationDecision, activation_decision};
 
 pub(crate) fn require_native(endpoint: &crate::endpoint::EndpointRuntime) -> Result<()> {
     if matches!(endpoint.enrolls_as(), crate::endpoint::EnrollAs::Bridge(_)) {
@@ -117,13 +117,28 @@ pub(super) async fn dispatch(
                 ));
             }
             let custodian = peer(&context)?;
-            let confirmed = input.client_id.is_some();
+            let evidence = match (&input.client_id, input.propagation_seconds) {
+                (Some(_), Some(_)) => {
+                    return Err(Error::malformed(
+                        "name the client or the propagation time, not both",
+                    ));
+                }
+                (Some(_), None) => "issuer-confirmed revocation",
+                (None, Some(_)) => {
+                    "asked for; the old value is tried until every destination has refused it for that time, and the handle then shows \"probe-evidenced, not issuer-confirmed\""
+                }
+                (None, None) => "claimed revoked; this report retires nothing",
+            };
             match custodian
                 .gate(GateCall::RetireReplaced {
                     handle: input.handle,
                     generation: input.generation,
                     creator,
                     client_id: input.client_id,
+                    propagation: input
+                        .propagation_seconds
+                        .map(rtk_types::DurationMs::from_secs),
+                    tell: Some(Box::new((record.space, record.policy.clone()))),
                 })
                 .await?
             {
@@ -133,9 +148,11 @@ pub(super) async fn dispatch(
                         operation,
                         outcome,
                         None,
-                        Some(
-                            "No new issuer confirmation. Check the generation and original exchange client ID.",
-                        ),
+                        Some(if input.propagation_seconds.is_some() {
+                            "The old value is not being tried. Its custodian must still hold it, and each of its destinations needs a read that the custodian can repeat."
+                        } else {
+                            "No new issuer confirmation. Check the generation and original exchange client ID."
+                        }),
                     );
                 }
                 _ => return Err(Error::malformed("replacement evidence")),
@@ -153,12 +170,7 @@ pub(super) async fn dispatch(
             crate::api::completed(
                 operation,
                 rtk_api::dto::ReplacementResult {
-                    evidence: if confirmed {
-                        "issuer-confirmed revocation"
-                    } else {
-                        "claimed revoked; this report retires nothing"
-                    }
-                    .into(),
+                    evidence: evidence.into(),
                     live_values: summary.live,
                 },
             )
@@ -203,7 +215,8 @@ pub(super) async fn dispatch(
             )
         }
         // §7.11 changes a secret's policy only by rotation (a new generation with a new value)
-        // or by a relay's narrowing; the controller statements that concern a secret are its
+        // or by a relay's narrowing; uses are added by a rotation that carries the count (`add`). The
+        // controller statements that concern a secret are its
         // reveal (§12.9). No in-place controller policy edit is built.
         Request::SecretPolicy(_) => {
             context.endpoint()?;
@@ -211,7 +224,9 @@ pub(super) async fn dispatch(
                 operation,
                 Outcome::CapabilityAbsent,
                 None,
-                Some("a secret's policy changes by rotation or by a relay's narrowing"),
+                Some(
+                    "a secret's policy changes by rotation, which can add uses to a count it carries, or by a relay's narrowing",
+                ),
             )
         }
         _ => Err(Error::malformed("secret operation mismatch")),
@@ -721,9 +736,14 @@ async fn prepare_put(
         .copied()
         .filter(|recipient| !local || *recipient != principal)
         .collect();
-    let created = match (metadata.origin, input.generate, &input.exchange) {
-        (IngestOrigin::Import | IngestOrigin::ImportFromDevice, None, None) => None,
-        (IngestOrigin::Generate, Some(spec), None) if metadata.value_len == 0 => {
+    let created = match (
+        metadata.origin,
+        input.generate,
+        &input.exchange,
+        &input.mint,
+    ) {
+        (IngestOrigin::Import | IngestOrigin::ImportFromDevice, None, None, None) => None,
+        (IngestOrigin::Generate, Some(spec), None, None) if metadata.value_len == 0 => {
             let spec = creation::generate_spec(spec);
             if !spec.creates(metadata.kind) {
                 return Err(Error::refused(
@@ -733,9 +753,16 @@ async fn prepare_put(
             }
             Some(creation::Creation::Generate(spec))
         }
-        (IngestOrigin::Exchange, None, Some(exchange)) if metadata.value_len > 0 => Some(
+        (IngestOrigin::Exchange, None, Some(exchange), None) if metadata.value_len > 0 => Some(
             creation::Creation::Exchange(creation::exchange_target(exchange)?),
         ),
+        (IngestOrigin::Exchange, None, None, Some(mint))
+            if metadata.value_len == 0 && !remote_entry =>
+        {
+            Some(creation::Creation::Mint(Box::new(
+                creation::mint_target(mint, &metadata, &context).await?,
+            )))
+        }
         _ => {
             return Err(Error::refused(
                 Outcome::PolicyDenied,
@@ -743,7 +770,11 @@ async fn prepare_put(
             ));
         }
     };
-    if others.is_empty() && created.is_none() && !remote_entry {
+    // These rest on what the custodian itself checks of the person's decision.
+    if others.is_empty()
+        && matches!(created, None | Some(creation::Creation::Mint(_)))
+        && !remote_entry
+    {
         let custodian = peer(&context)?;
         if custodian.needs_import_evidence(principal)? {
             recipients::check_import_device(&endpoint, custodian).await?;
@@ -907,6 +938,24 @@ async fn prepare_put(
     )
     .await?;
     let (policy, proposal) = (record.policy.clone(), record.proposal.clone());
+    if rtk_secrets::policy::ControllerGrant::top_up(&policy).is_some() {
+        let own = endpoint.endpoint().controller_set().await.map_err(domain)?;
+        let another = endpoint
+            .endpoint()
+            .can_second_top_up(record.space, endpoint.principal())
+            .await
+            .map_err(domain)?;
+        if own.keys().len() < 2 && !another {
+            return Err(Error::refused(
+                Outcome::PolicyDenied,
+                "this many more uses need a second signature, and there is nobody to give it: put a new secret instead",
+            ));
+        }
+        if another {
+            // Asked now, so that the answer can be there when the owner confirms.
+            second_top_up(&endpoint, &policy, &proposal, record.space).await?;
+        }
+    }
     let creator = record.creator.clone();
     let custodian = context
         .custodian
@@ -970,7 +1019,7 @@ async fn prepare_put(
             && !policy
                 .uses
                 .iter()
-                .any(|clause| clause.class == UseClass::Mediated(MraClass::Mra4))
+                .any(|clause| policy.needed_grant(clause).is_some())
         {
             let decision = creation::CreationDecision {
                 creation: creation::Creation::Generate(*spec),
@@ -1009,6 +1058,19 @@ async fn prepare_put(
         );
     }
     drop(_write);
+    if let Some(creation::Creation::Mint(target)) = &created {
+        // Nothing is uploaded here either, and nothing was asked of the issuer yet.
+        return crate::api::reported(
+            OperationId::SecretPut,
+            Outcome::CeremonyRequired,
+            Some(proposal.id),
+            Some(&format!(
+                "No token exists yet. Confirm this proposal on your separate device to have one issued with the key {:?}. It is usable here until {}.",
+                target.key_name,
+                policy.expires.rfc3339()
+            )),
+        );
+    }
     let connection = custodian.http_creator(principal).await?;
     let import = crate::ingest_http::HttpImport { creator, request };
     let plan = prepare_import(&connection, &import).await?;
@@ -1222,7 +1284,6 @@ async fn plan_record(
     )
     .await?;
     if policy.acknowledgments.accept_unevidenced_recovery {
-        use rtk_custodian::protocol::{GateAnswer, GateCall};
         let previous = current.filter(|_| created.is_some()).ok_or_else(|| {
             Error::refused(
                 Outcome::PolicyDenied,
@@ -1230,20 +1291,14 @@ async fn plan_record(
             )
         })?;
         policy.acknowledgments.recovery = Some(
-            match custodian
-                .gate(GateCall::Recovery {
-                    handle: policy.handle,
-                    generation: previous.policy.generation,
-                    creator: principal,
-                })
-                .await?
-            {
-                GateAnswer::Recovery(disclosure, _) => disclosure,
-                GateAnswer::Refused(outcome) => {
-                    return Err(Error::refused(outcome, "replacement recovery disclosure"));
-                }
-                _ => return Err(Error::malformed("replacement recovery disclosure")),
-            },
+            recovery_shown(
+                custodian,
+                policy.handle,
+                previous.policy.generation,
+                principal,
+            )
+            .await?
+            .ok_or_else(|| Error::refused(Outcome::NotFound, "replacement recovery disclosure"))?,
         );
     }
     if *carry {
@@ -1429,6 +1484,20 @@ async fn plan_record(
                         ));
                     }
                     other.reveal = rtk_secrets::policy::Reveal::Never;
+                    // The other half replaces in a slot of its own, or in none.
+                    if let Some(previous) = current
+                        && other.acknowledgments.accept_unevidenced_recovery
+                    {
+                        let shown = recovery_shown(
+                            custodian,
+                            handle,
+                            previous.policy.generation,
+                            principal,
+                        )
+                        .await?;
+                        other.acknowledgments.accept_unevidenced_recovery = shown.is_some();
+                        other.acknowledgments.recovery = shown;
+                    }
                     other.validate(created_at).map_err(domain)?;
                     target.companion = Some(Box::new(other));
                 }
@@ -1688,6 +1757,38 @@ pub(super) fn use_clauses(
                 None,
             ),
         };
+        let process = matches!(
+            form,
+            ContainedForm::Env | ContainedForm::File | ContainedForm::Stdin
+        );
+        if process && !matches!(destination, Destination::Origin { .. }) {
+            return Err(Error::refused(
+                Outcome::UnsupportedForRecipient,
+                "a program gets a value itself only in a veiled use; name the origin it calls, and `rtk run` gives it a placeholder",
+            ));
+        }
+        match form {
+            ContainedForm::Env => crate::forms::check_variable(&position)?,
+            ContainedForm::File
+                if !position
+                    .strip_prefix("/tmp/")
+                    .is_some_and(crate::sandbox::valid_file_name)
+                    || position == "/tmp/rtk-proxy-ca.pem" =>
+            {
+                return Err(Error::malformed(
+                    "a run keeps the file with the placeholder in /tmp, by a plain name",
+                ));
+            }
+            _ => {}
+        }
+        if input.require_charged {
+            return Err(Error::refused(
+                Outcome::BoundViolated {
+                    parameter: rtk_types::Param::QL,
+                },
+                "a contained use returns an unrestricted answer, which cannot be charged",
+            ));
+        }
         let rate = Rate {
             count: u64::from(contained.rate.uses),
             per: contained.rate.per,
@@ -1717,7 +1818,19 @@ pub(super) fn use_clauses(
         uses.push(veiled_clause(index, veiled)?);
     }
     for bound in &input.bound_uses {
-        let clause = bound_clause(bound, generation)?;
+        // A policy that charges every mediated answer declares each one's whole alphabet here,
+        // or refuses an operation whose answer is too large before anything is imported.
+        // So does every other answer to a high-value secret than a key's or a twin's (§25 D3).
+        let itself = bound.twin.is_none()
+            && rtk_custodian::adapter::built(&bound.adapter).is_some_and(|manifest| {
+                !matches!(
+                    manifest.kind,
+                    rtk_custodian::adapter::AdapterKind::Crypto
+                        | rtk_custodian::adapter::AdapterKind::Decrypt
+                )
+            });
+        let charged = bound.charged || input.require_charged || input.high_value && itself;
+        let clause = bound_clause(bound, charged, generation)?;
         if input.adapter_domain.as_ref().is_some_and(
             |domain| !matches!(&clause.form, UseForm::Bound { domain: own, .. } if own == domain),
         ) {
@@ -1789,6 +1902,31 @@ pub(super) async fn classed(
     Ok(uses)
 }
 
+/// The recovery sum of a slot at the creating custodian, or `None` where it holds no such version.
+async fn recovery_shown(
+    custodian: &crate::custody::CustodianPeer,
+    handle: SecretHandleId,
+    generation: Generation,
+    creator: rtk_types::PrincipalId,
+) -> Result<Option<rtk_secrets::registry::RecoveryDisclosure>> {
+    use rtk_custodian::protocol::{GateAnswer, GateCall};
+    match custodian
+        .gate(GateCall::Recovery {
+            handle,
+            generation,
+            creator,
+        })
+        .await?
+    {
+        GateAnswer::Recovery(disclosure, _) => Ok(Some(disclosure)),
+        GateAnswer::Refused(Outcome::NotFound) => Ok(None),
+        GateAnswer::Refused(outcome) => {
+            Err(Error::refused(outcome, "replacement recovery disclosure"))
+        }
+        _ => Err(Error::malformed("replacement recovery disclosure")),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn policy_from_input(
     input: &rtk_api::dto::SecretMetadataInput,
@@ -1815,7 +1953,7 @@ async fn policy_from_input(
     )
     .await?;
     let budget = match &input.policy.budget {
-        rtk_api::dto::SecretBudgetInput::Carry {} => {
+        rtk_api::dto::SecretBudgetInput::Carry { add } => {
             let old = previous.filter(|p| p.budget.mode == BudgetMode::Partitioned
                 && p.recipients.len() == recipients.len()
                 && p.recipients.iter().all(|r| recipients.contains(r)))
@@ -1825,6 +1963,29 @@ async fn policy_from_input(
             // The entire previous allocation fits under the unchanged ceiling,
             // including spends made while this proposal awaits confirmation.
             budget.carry = Some(budget.slices.iter().map(|s| (s.id, s.size)).collect());
+            let overflow = || Error::malformed("added uses");
+            let mut added = 0u64;
+            for more in add {
+                let custodian = recipients
+                    .iter()
+                    .find(|recipient| recipient.principal == more.recipient)
+                    .map(|recipient| recipient.custodian)
+                    .ok_or_else(|| {
+                        Error::refused(Outcome::NotAdmitted, "slice recipient custodian")
+                    })?;
+                let slice = budget
+                    .slices
+                    .iter_mut()
+                    .find(|slice| slice.custodian == custodian)
+                    .ok_or_else(overflow)?;
+                slice.size = slice.size.checked_add(more.size).ok_or_else(overflow)?;
+                added = added.checked_add(more.size).ok_or_else(overflow)?;
+            }
+            budget.grown = old.budget.grow(added).map_err(domain)?;
+            budget.count = budget
+                .count
+                .map(|count| count.checked_add(added).ok_or_else(overflow))
+                .transpose()?;
             budget
         }
         rtk_api::dto::SecretBudgetInput::None {} => BudgetPolicy {
@@ -1832,12 +1993,14 @@ async fn policy_from_input(
             count: None,
             slices: Vec::new(),
             carry: None,
+            grown: None,
         },
         rtk_api::dto::SecretBudgetInput::Sequenced { uses } => BudgetPolicy {
             mode: BudgetMode::Sequenced,
             count: Some(*uses),
             slices: Vec::new(),
             carry: None,
+            grown: None,
         },
         rtk_api::dto::SecretBudgetInput::Partitioned { uses, slices } => BudgetPolicy {
             mode: BudgetMode::Partitioned,
@@ -1870,6 +2033,7 @@ async fn policy_from_input(
                 })
                 .collect::<Result<_>>()?,
             carry: None,
+            grown: None,
         },
     };
     let reveal = match input.policy.reveal {
@@ -1906,6 +2070,7 @@ async fn policy_from_input(
         relay: (!input.policy.relay_to.is_empty()).then(|| rtk_secrets::policy::RelayPolicy {
             targets: input.policy.relay_to.clone(),
             maximum_depth: input.policy.max_relay_depth,
+            approvers: input.policy.relay_approvers.iter().copied().collect(),
         }),
         depth: 0,
         budget,
@@ -1977,6 +2142,7 @@ pub(crate) fn sent_to(clause: &UseClause) -> Option<&str> {
 /// the adapter recorded (§25 E1). A paired read needs a review of its own.
 fn bound_clause(
     input: &rtk_api::dto::BoundUseInput,
+    charged: bool,
     generation: Option<Generation>,
 ) -> Result<UseClause> {
     use rtk_custodian::adapter::{AdapterKind, ParamType};
@@ -2009,7 +2175,7 @@ fn bound_clause(
             return Err(absent());
         };
         if !rtk_custodian::adapter::twin_review::available(manifest.id, operation.name, origin)
-            || input.charged
+            || charged
         {
             return Err(absent());
         }
@@ -2026,8 +2192,14 @@ fn bound_clause(
         && matches!(input.parameters.get("hosting"),
         Some(rtk_api::dto::SecretParameterRule::Enumeration {values})
         if values.len() == 1 && values.iter().any(|mode| mode == "shared-operator"));
-    // The host key of an SSH server, whose operator may pin it instead (§7.11).
-    let pinned = shared || (manifest.id == "ssh" && input.parameters.contains_key("identity_pin"));
+    // No authority vouches for the key of an SSH server, so the policy names it (§7.11).
+    let pinned = shared || manifest.id == "ssh";
+    if manifest.id == "ssh" && !input.parameters.contains_key("identity_pin") {
+        return Err(Error::refused(
+            Outcome::PolicyDenied,
+            "an SSH use names its server's key: `identity_pin`, the SHA-256 of the public key in lower-case hexadecimal",
+        ));
+    }
     let mut identity_pin = [0; 32];
     if pinned {
         let Some(rtk_api::dto::SecretParameterRule::Enumeration { values }) =
@@ -2052,6 +2224,21 @@ fn bound_clause(
         !(pinned && name == "identity_pin" || operation.params.iter().any(|spec| spec.name == name))
     }) {
         return Err(outside());
+    }
+    // A person decides about each token a cloud provider issues with this key, and what they read
+    // names the account and the scope: the policy leaves no choice between two of either. The
+    // custodian answers with nothing but how the issuance went, which it charges.
+    let issues = manifest.id == "assertion-exchange";
+    let charged = charged || issues;
+    if issues
+        && input.parameters.values().any(|rule| {
+            !matches!(rule, rtk_api::dto::SecretParameterRule::Enumeration { values } if values.len() == 1)
+        })
+    {
+        return Err(Error::refused(
+            Outcome::PolicyDenied,
+            "a key that issues tokens names one account and one scope: put the key once for each",
+        ));
     }
     let mut parameters = BTreeMap::new();
     for spec in operation.params {
@@ -2126,8 +2313,9 @@ fn bound_clause(
             // An SSH key signs one session with the server it names.
             || manifest.id == "ssh"
             // A MAC goes nowhere but the sink its gate sends to, or the verdict it gives (§7.11
-            // "Where the output goes").
-            || operation.output == Some(rtk_secrets::custody::CryptoOutput::Mac) =>
+            // "Where the output goes"), and a signed assertion nowhere but the issuer.
+            || operation.output == Some(rtk_secrets::custody::CryptoOutput::Mac)
+            || issues =>
         {
             let target = rtk_net::Destination::parse(origin).map_err(domain)?;
             let platform = match parameters.get("platform") {
@@ -2159,11 +2347,16 @@ fn bound_clause(
         }
         (
             Some(rtk_api::dto::SecretDestination::Executable { digest, arguments }),
-            AdapterKind::Crypto | AdapterKind::Decrypt,
-        ) => Destination::Executable {
-            digest: *digest,
-            arguments: arguments.clone(),
-        },
+            kind,
+            // A PIN goes to the device module with that digest.
+        ) if matches!(kind, AdapterKind::Crypto | AdapterKind::Decrypt)
+            || manifest.id == "pkcs11" =>
+        {
+            Destination::Executable {
+                digest: *digest,
+                arguments: arguments.clone(),
+            }
+        }
         _ => return Err(Error::malformed("bound use destination")),
     };
     let rate = input
@@ -2196,8 +2389,8 @@ fn bound_clause(
         }),
         parameters,
         effect: operation.effect,
-        charged: input.charged,
-        response_alphabet: if input.charged {
+        charged,
+        response_alphabet: if charged {
             operation.charged_alphabet().map_err(domain)?
         } else {
             Charge::bits(1).map_err(domain)?
@@ -2542,9 +2735,37 @@ pub fn render_activation(
     use std::fmt::Write;
     if policy.budget.carry.is_some() {
         text.push_str("Keep the previous use limits. Earlier uses and transfers still count.\n");
+        if let Some(grown) = policy.budget.grown {
+            let _ = writeln!(
+                text,
+                "The secret was first given {} uses. With this it may be used {} times in all, earlier uses included. Added on one signature since the last addition with two: {}.",
+                grown.first,
+                policy.budget.count.unwrap_or(0),
+                grown.alone,
+            );
+            if grown.seconded != 0 {
+                let _ = writeln!(
+                    text,
+                    "This adds {} uses, more than one signature is enough for. It needs a second one: another controller's of yours, or that of somebody who may share secrets in the space.",
+                    grown.seconded
+                );
+            }
+        }
     }
-    if policy.acknowledgments.accept_unevidenced_recovery {
-        let shown = policy
+    let companion = created
+        .as_ref()
+        .and_then(|created| match &created.creation {
+            creation::Creation::Exchange(target) => target.companion.as_deref(),
+            _ => None,
+        });
+    for replacing in std::iter::once(&policy).chain(companion) {
+        if !replacing.acknowledgments.accept_unevidenced_recovery {
+            continue;
+        }
+        if companion.is_some() {
+            let _ = writeln!(text, "For the credential {}:", replacing.handle);
+        }
+        let shown = replacing
             .acknowledgments
             .recovery
             .ok_or_else(|| Error::malformed("replacement recovery disclosure"))?;
@@ -2585,12 +2806,21 @@ pub fn render_activation(
                 }
             }
         }
+        if !relay.approvers.is_empty() {
+            text.push_str("Each time, one of these has to approve it first.\n");
+            for approver in &relay.approvers {
+                let _ = writeln!(text, "Principal {approver}");
+            }
+        }
         if let Some(count) = policy.budget.count {
             let _ = writeln!(
                 text,
                 "The total allowance is {count}. Each transfer reduces the sender’s remaining allowance by the amount sent."
             );
         }
+    }
+    if let Some(readers) = rtk_secrets::labels::readable(policy.reveal) {
+        let _ = writeln!(text, "{readers}");
     }
     if shared(&policy) || policy.relay.is_some() {
         let _ = writeln!(
@@ -2609,8 +2839,33 @@ pub fn render_activation(
         if let Some(said) = rtk_custodian::adapter::slack_sockets::said_of(clause) {
             let _ = writeln!(text, "For {:?}, {said}.", clause.name);
         }
+        if let Some((authority, whose)) = rtk_custodian::adapter::authority_of(clause) {
+            let _ = writeln!(
+                text,
+                "{:?} lets whoever may use it have {authority}, as {whose}.",
+                clause.name
+            );
+        }
+        if let Some(rate) = clause.rate {
+            let custodians = policy.recipients.len();
+            let _ = writeln!(
+                text,
+                "At most {} uses of {:?} in {} minutes at each custodian, {} at all {custodians} together.",
+                rate.count,
+                clause.name,
+                rate.per.as_millis() as f64 / 60_000.0,
+                rate.aggregate(custodians).map_err(domain)?.count,
+            );
+        }
         if clause.class == UseClass::Mediated(MraClass::Mra4) {
             text.push_str("Authorize pass-through only with the creator controller's signed grant: reveal-equivalent if your agent tries; scrubbing is advisory.\n");
+        } else if policy.needed_grant(clause).is_some() {
+            let _ = writeln!(
+                text,
+                "Use {:?} writes with this high-value secret itself. Authorize it only if you accept what the write may leave at its destination: {}.",
+                clause.name,
+                rtk_secrets::labels::WRITE_RESIDUAL,
+            );
         }
     }
     for grant in grants {
@@ -2836,7 +3091,27 @@ async fn ceremony_inner(
     let separated = confirmed.channel == rtk_proto::CeremonyChannel::SeparateDevice
         && confirmed.rendered == digest;
     let controllers = endpoint.endpoint().controller_set().await.map_err(domain)?;
-    let grantees = pass_through_grantees(&record.policy);
+    let grantees = grantees(&record.policy);
+    let created = creation::activation_decision(&record.proposal.decision)?.1;
+    // The key a token is to be issued with, as it stands now.
+    let issuing = match created.as_ref().map(|created| &created.creation) {
+        Some(creation::Creation::Mint(target)) => {
+            let key = crate::bound_use::usable(&context, target.key).await?;
+            if key.policy.generation != target.generation
+                || key.policy.clause(&target.clause.name).map_err(domain)? != &target.clause
+            {
+                return Err(Error::refused(
+                    Outcome::PolicyDenied,
+                    "the issuing key was replaced after this was proposed: put the secret again",
+                ));
+            }
+            Some((key, target))
+        }
+        _ => None,
+    };
+    let mut issuers = std::collections::BTreeSet::new();
+    let top_up = rtk_secrets::policy::ControllerGrant::top_up(&record.policy);
+    let mut topping_up = std::collections::BTreeSet::new();
     let mut bound: BTreeMap<
         (String, rtk_types::PrincipalId),
         (
@@ -2867,6 +3142,30 @@ async fn ceremony_inner(
             now,
         )
         .map_err(|error| Error::refused(error.outcome(), "creator controller grant evidence"))?;
+        if let Some((held, target)) = &issuing
+            && grant.statement.handle == target.key
+        {
+            if grant.statement.expires != record.proposal.expiry
+                || !verified.permits(
+                    rtk_secrets::policy::ControllerGrantKind::Issue,
+                    &held.policy,
+                    endpoint.principal(),
+                    &target.clause,
+                    now,
+                )
+            {
+                return Err(Error::refused(
+                    Outcome::PolicyDenied,
+                    "controller grant to issue a token",
+                ));
+            }
+            issuers.insert(rtk_proto::KeyMaterial::Ed25519(key).id().map_err(domain)?);
+            continue;
+        }
+        if top_up.as_ref() == Some(&grant.statement) {
+            topping_up.insert(rtk_proto::KeyMaterial::Ed25519(key).id().map_err(domain)?);
+            continue;
+        }
         let clause = record
             .policy
             .clause(&grant.statement.use_name)
@@ -2874,14 +3173,10 @@ async fn ceremony_inner(
         let recipient = grant.statement.recipient;
         if grant.statement.expires != record.policy.expires
             || !grantees.contains(&recipient)
-            || clause.class != UseClass::Mediated(MraClass::Mra4)
-            || !verified.permits(
-                rtk_secrets::policy::ControllerGrantKind::PassThrough,
-                &record.policy,
-                recipient,
-                clause,
-                now,
-            )
+            || !record
+                .policy
+                .needed_grant(clause)
+                .is_some_and(|kind| verified.permits(kind, &record.policy, recipient, clause, now))
         {
             return Err(Error::refused(
                 Outcome::PolicyDenied,
@@ -2910,7 +3205,9 @@ async fn ceremony_inner(
     let grants_by_use = bound;
     if grants_by_use
         .values()
-        .any(|(_, keys)| keys.len() < usize::from(controllers.use_threshold()))
+        .map(|(_, keys)| keys)
+        .chain(issuing.is_some().then_some(&issuers))
+        .any(|keys| keys.len() < usize::from(controllers.use_threshold()))
     {
         return Err(Error::refused(
             Outcome::CeremonyRequired,
@@ -2918,14 +3215,14 @@ async fn ceremony_inner(
         ));
     }
     if record.policy.uses.iter().any(|clause| {
-        clause.class == UseClass::Mediated(MraClass::Mra4)
+        record.policy.needed_grant(clause).is_some()
             && record.policy.recipients.iter().any(|recipient| {
                 !grants_by_use.contains_key(&(clause.name.clone(), recipient.principal))
             })
     }) {
         return Err(Error::refused(
             Outcome::CeremonyRequired,
-            "creator pass-through grant is required for each use",
+            "a controller's grant is required for each use that needs one",
         ));
     }
     if record.payload.is_some() || record.outbox.is_some() {
@@ -2935,6 +3232,16 @@ async fn ceremony_inner(
         ));
     }
     crate::secret_ends::require_givable(&context, &endpoint, &record).await?;
+    if top_up.is_some()
+        && topping_up.len() < 2
+        && second_top_up(&endpoint, &record.policy, &record.proposal, record.space).await?
+            == rtk_sdk::SecretApproval::Asked
+    {
+        return Err(Error::refused(
+            Outcome::PolicyDenied,
+            "this many more uses need a second signature. Whoever may share secrets in the space was asked: send the same confirmation again once one of them approved",
+        ));
+    }
     endpoint
         .endpoint()
         .secret_burn(record.space, record.policy.expires)
@@ -2948,7 +3255,7 @@ async fn ceremony_inner(
             .map(|(grant, _)| grant)
             .collect(),
     };
-    let answer = match creation::activation_decision(&record.proposal.decision)?.1 {
+    let answer = match created {
         // An import becomes usable only through the custodian's own check of this ceremony.
         None => {
             let custodian = peer(&context)?;
@@ -3074,15 +3381,54 @@ async fn install(
     Ok((record, message))
 }
 
+/// The second signature under the uses `policy` adds, from somebody else who may share secrets in
+/// `space` (§7.11): spent on this proposal, or asked for.
+async fn second_top_up(
+    endpoint: &crate::endpoint::EndpointRuntime,
+    policy: &UsePolicy,
+    proposal: &rtk_proto::Proposal,
+    space: rtk_types::SpaceId,
+) -> Result<rtk_sdk::SecretApproval> {
+    let grown = policy
+        .budget
+        .grown
+        .ok_or_else(|| Error::malformed("added uses"))?;
+    let ask = rtk_sdk::SecretTopUpAsk {
+        handle: policy.handle,
+        generation: policy.generation,
+        creator: policy.creator,
+        first: grown.first,
+        added: grown.seconded,
+        count: policy.budget.count.unwrap_or(0),
+        proposal: proposal.id,
+        expires: proposal.expiry,
+    };
+    if !endpoint
+        .endpoint()
+        .can_second_top_up(space, policy.creator)
+        .await
+        .map_err(domain)?
+    {
+        return Err(Error::refused(
+            Outcome::PolicyDenied,
+            "this many more uses need a second signature, and only another controller of yours can give it: confirm with two of them, or put a new secret instead",
+        ));
+    }
+    let client = endpoint.sequencer().await?;
+    endpoint
+        .endpoint()
+        .secret_top_up_approval(&client, space, ask, relay::ACCEPTANCE)
+        .await
+        .map_err(domain)
+}
+
 /// Controller grants one activation carries: a use, for a recipient, from a key.
 const MAX_GRANTS: usize = 256;
 
-/// Whom a policy's pass-through uses are granted to at its activation (§25 D4: "per (secret,
-/// agent, pinned destination)"): its recipients, and the principals it may be relayed to by name,
+/// Whom the uses of a policy that need a grant are granted to at its activation (§25 D3: "each
+/// grant of that write to an agent"; D4: "per (secret, agent, pinned destination)"): its recipients, and the principals it may be relayed to by name,
 /// since no controller of the creator's takes part in a relay.
-pub(crate) fn pass_through_grantees(
-    policy: &UsePolicy,
-) -> std::collections::BTreeSet<rtk_types::PrincipalId> {
+pub(crate) fn grantees(policy: &UsePolicy) -> std::collections::BTreeSet<rtk_types::PrincipalId> {
     let relayed = policy.relay.iter().flat_map(|relay| &relay.targets);
     policy
         .recipients
@@ -3258,13 +3604,14 @@ pub fn render_reveal(
     use std::fmt::Write;
     let policy = &decision.policy;
     let mut text = format!(
-        "Reveal secret {} (policy generation {}, reveal {:?}) to principal {} on device {}, sealed to its reveal key {}. Once shown, the value is readable (S3): rotate the credential at its source afterwards.\n",
+        "Reveal secret {} (policy generation {}, reveal {:?}) to principal {} on device {}, sealed to its reveal key {}. Once shown, the value is readable (S3). {} \"Directed not to read it\" is an instruction, not a control. Rotate the credential at its source afterwards.\n",
         policy.handle,
         policy.generation.0,
         policy.reveal,
         decision.recipient,
         device,
         data_encoding::HEXLOWER.encode(&decision.reveal_key.to_bytes()),
+        rtk_secrets::labels::carry_assurance(rtk_secrets::custody::CarryMode::S3, false),
     );
     for grant in grants {
         let grant = &grant.statement;
@@ -3663,6 +4010,7 @@ async fn confirm_reveal(
                 .concat(),
                 revocation_as_of: state.revocation_as_of,
                 grant: None,
+                confirmed: None,
             },
             grants: granted,
             confirmation: confirmation.clone(),

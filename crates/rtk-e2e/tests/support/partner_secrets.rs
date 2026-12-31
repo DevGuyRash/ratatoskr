@@ -170,15 +170,23 @@ async fn journey(carry: bool) {
         .b_pki
         .connection(world.bobs().addr, world.env.ca.cert_der().to_vec());
     let [other_list, list] = world.partners();
-    assert!(rtkd_core::partners::pin_custodian(&holder, &home.broker, other_list).is_err());
+    assert!(
+        rtkd_core::partners::pin_custodian(&holder, &home.broker, other_list)
+            .await
+            .is_err()
+    );
     let unsigned_change = Signed::sign(list.statement.clone(), &world.a_pki.root).unwrap();
-    assert!(rtkd_core::partners::pin_custodian(&holder, &home.broker, unsigned_change).is_err());
+    assert!(
+        rtkd_core::partners::pin_custodian(&holder, &home.broker, unsigned_change)
+            .await
+            .is_err()
+    );
     // Its list is dated an hour ahead when it starts. The right one, installed meanwhile, counts.
     let mut ahead = list.statement.clone();
     ahead.issued_at = rtk_env::Clock::now(&rtk_env::SystemClock)
         .saturating_add(rtk_types::DurationMs::from_mins(65));
     let ahead = Signed::sign(ahead, &world.b_pki.root).unwrap();
-    let refused = rtkd_core::partners::pin_custodian(&holder, &home.broker, ahead.clone());
+    let refused = rtkd_core::partners::pin_custodian(&holder, &home.broker, ahead.clone()).await;
     assert_eq!(
         refused.unwrap_err().outcome(),
         rtk_types::Outcome::PolicyInputStale
@@ -297,6 +305,31 @@ async fn journey(carry: bool) {
             args: json!({"parameters":{"owner":"acme","repo":"widgets","run_id":42}}),
             deadline: b.endpoint().now().saturating_add(DurationMs::from_mins(3)),
         };
+        // What the creator's limits, the operation's parameters or the adapter's own grammar
+        // cannot express leaves nothing behind: no use is spent and no attempt is kept, so the
+        // same request ID is still free for the call that is meant.
+        let typed = json!({"owner":"acme","repo":"widgets","run_id":42});
+        for args in [
+            json!({"parameters":{"owner":"acme","repo":"widgets","run_id":101}}),
+            json!({"parameters":{"owner":"acme","repo":"gadgets","run_id":42}}),
+            json!({"parameters":{"owner":"acme","repo":"widgets","run_id":42,"force":true}}),
+            json!({"parameters":typed,"content_base64":"aGVsbG8="}),
+        ] {
+            let outside = SecretUseRequest { args, ..request(1) };
+            let refused = b.daemon.call::<ops::SecretUse>(&outside).await.reply;
+            assert!(
+                matches!(
+                    refused,
+                    Reply::Reported {
+                        outcome: Outcome::SecretUseDenied { .. },
+                        ..
+                    }
+                ),
+                "{refused:?}"
+            );
+        }
+        assert_eq!(b.remaining(handle).await, Some(8));
+        assert!(!server.is_finished(), "nothing was sent");
         let used = b.daemon.call::<ops::SecretUse>(&request(1)).await.reply;
         assert!(matches!(used, Reply::Completed { .. }), "{used:?}");
         tokio::time::timeout(sdk::WAIT, server)

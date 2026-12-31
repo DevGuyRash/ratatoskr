@@ -223,9 +223,7 @@ pub(crate) fn ungranted(
     all(any(unix, windows), feature = "egress-proxy")
 ))]
 pub(crate) fn grant_confirmation(proposal: Option<rtk_types::ProposalId>) -> Result<&'static str> {
-    proposal
-        .map(|_| "creator pass-through grant")
-        .ok_or_else(no_grant)
+    proposal.map(|_| "creator's grant").ok_or_else(no_grant)
 }
 #[cfg(any(
     test,
@@ -934,6 +932,8 @@ enum Command {
         principal: PrincipalId,
         key: rtk_crypto::VerifyingKey,
         valid_until: rtk_types::Timestamp,
+        /// The bits its largest charged answer needs (CI-1′).
+        need_bits: u32,
     },
     AcceptInCell {
         payload: rtk_proto::SecretPayload,
@@ -1447,6 +1447,7 @@ impl CustodianPeer {
         principal: PrincipalId,
         key: rtk_crypto::VerifyingKey,
         valid_until: rtk_types::Timestamp,
+        need_bits: u32,
     ) -> Result<(rtk_secrets::CellId, Vec<u8>)> {
         match decode(
             &self
@@ -1454,6 +1455,7 @@ impl CustodianPeer {
                     principal,
                     key,
                     valid_until,
+                    need_bits,
                 })?)
                 .await?,
         )? {
@@ -2472,6 +2474,16 @@ impl Calls {
             .clone()
     }
 
+    /// The device the administrator of an installed service admitted, for the person's decisions
+    /// this custodian checks itself (§17.5).
+    fn admitted(&self) -> Result<Option<rtk_custodian::ingest::ImportDevice>> {
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        if let Some(installed) = &self.installed {
+            return crate::service::import_device(installed.service);
+        }
+        Ok(None)
+    }
+
     async fn answer(&self, bytes: &[u8]) -> Result<Answer> {
         use rtk_env::log::{self, Context, Step};
         let command = decode::<Command>(bytes);
@@ -2542,9 +2554,17 @@ impl Calls {
                     Answer::Refused(error.outcome)
                 }
             },
-            Ok(Command::Gate(call)) => Answer::Gate(Box::new(
-                rtk_custodian::serve::answer_gate(&self.custodian, *call).await,
-            )),
+            Ok(Command::Gate(call)) => {
+                #[cfg(feature = "adapter-cloud")]
+                if matches!(&*call, rtk_custodian::protocol::GateCall::Use(asked)
+                    if asked.passport.statement.use_name == rtk_custodian::settle::ISSUE)
+                {
+                    self.custodian.admit_import_device(self.admitted()?);
+                }
+                Answer::Gate(Box::new(
+                    rtk_custodian::serve::answer_gate(&self.custodian, *call).await,
+                ))
+            }
             Ok(Command::Activate {
                 creator,
                 handle,
@@ -2553,15 +2573,7 @@ impl Calls {
                 grants,
                 evidence,
             }) => {
-                #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-                let admitted = self
-                    .installed
-                    .as_ref()
-                    .map(|installed| crate::service::import_device(installed.service))
-                    .transpose()?
-                    .flatten();
-                #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-                let admitted = None;
+                let admitted = self.admitted()?;
                 Answer::Ingest(Box::new(
                     self.custodian
                         .activate_delivery(
@@ -2708,9 +2720,10 @@ impl Calls {
                 principal,
                 key,
                 valid_until,
+                need_bits,
             }) => Answer::Gate(Box::new(
                 self.custodian
-                    .register_isolated_execution(principal, key, valid_until, 0)
+                    .register_isolated_execution(principal, key, valid_until, need_bits)
                     .await
                     .map_or_else(
                         |error| GateAnswer::Refused(error.outcome()),

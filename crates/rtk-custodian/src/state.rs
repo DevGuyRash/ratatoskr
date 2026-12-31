@@ -54,6 +54,9 @@ pub(crate) struct Meta {
     /// The spaces that left this organization's server for a successor.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub followed: crate::follow::Spaces,
+    /// The signed changes of the servers' keys that this custodian followed (§7.6).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub server_keys: Vec<rtk_broker::ServerKeyRotation>,
 }
 impl<'de> Deserialize<'de> for Meta {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -77,6 +80,8 @@ impl<'de> Deserialize<'de> for Meta {
             #[serde(default)]
             followed: compat::Newer<crate::follow::Spaces>,
             #[serde(default)]
+            server_keys: compat::Newer<Vec<rtk_broker::ServerKeyRotation>>,
+            #[serde(default)]
             log_head: compat::Newer<Option<(u64, [u8; 32])>>,
         }
         let fields: Fields = compat::fields(deserializer)?;
@@ -91,6 +96,7 @@ impl<'de> Deserialize<'de> for Meta {
             partner_heads: fields.partner_heads.0,
             rotated_roots: fields.rotated_roots.0,
             followed: fields.followed.0,
+            server_keys: fields.server_keys.0,
         })
     }
 }
@@ -158,6 +164,12 @@ pub(crate) struct HandleRecord {
     pub relay_signers: Vec<(X25519Public, VerifyingKey)>,
     /// Revoked here.
     pub revoked: bool,
+    /// The last ordinary read under each use of this generation.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub reads: crate::probe::Reads,
+    /// Earlier values that independent ones replaced, until their death is evidenced.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub replaced: BTreeMap<VersionId, crate::probe::Replaced>,
 }
 
 /// A cell the custodian knows: an E cell running a tool or an agent under the sandbox
@@ -236,6 +248,9 @@ pub(crate) struct AttemptBinding {
     pub settlement_client: Option<[u8; 32]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pair: Option<PairSettlement>,
+    /// The sealed answer of a use that issued a new secret, until its endpoint has it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created: Option<serde_bytes::ByteBuf>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -553,6 +568,9 @@ pub enum LedgerEvent {
     Rotation,
     /// Revocation.
     Revocation,
+    /// The issuer itself confirmed that the value of this generation is revoked there. The creator's
+    /// custodian says so, and so does every custodian that held a copy, once it was told.
+    IssuerConfirmed,
     /// Burn: the envelope was deleted.
     Burn,
     /// The value or one of its common encodings was in a confined tool's output and was
@@ -594,16 +612,14 @@ pub(crate) struct IssuanceState {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub relays:
         BTreeMap<(rtk_types::PrincipalId, rtk_types::RequestId), crate::protocol::RelayCopy>,
-    pub pending: BTreeMap<SecretHandleId, IssuedSecret>,
+    /// What an aborted issuance left: sealed, given to nobody, until its authority is dead.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub quarantined: BTreeMap<SecretHandleId, IssuedSecret>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct IssuedSecret {
     pub parent: SecretHandleId,
-    pub parent_policy: [u8; 32],
     pub payload: rtk_proto::SecretPayload,
-    pub creator_root: CapabilityRoot,
-    pub space: SpaceId,
-    pub aborted: bool,
 }
 
 /// AF5 (§7.11): each issuer-side authority target of a credential (an adapter that lists its
@@ -687,6 +703,7 @@ impl State {
                 partner_heads: Default::default(),
                 rotated_roots: Default::default(),
                 followed: Default::default(),
+                server_keys: Default::default(),
                 certifier: None,
             },
             registry: LineageRegistry::default(),

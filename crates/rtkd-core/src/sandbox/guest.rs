@@ -371,13 +371,13 @@ pub(super) fn program() -> Result<i32> {
         .and_then(|plan| serde_json::from_str(&plan).ok())
         .ok_or_else(|| Error::malformed("sandbox plan"))?;
     system::filter()?;
-    let environment = confined::take_bootstrap(&request)?;
+    let (environment, input) = confined::take_bootstrap(&request)?;
     let program = found(&request.executable, environment.get("PATH"))?;
     let directory = match request.workspace {
         Some(_) => WORKSPACE,
         None => "/tmp",
     };
-    confined::become_program(&program, &request.args, &environment, directory)
+    confined::become_program(&program, &request.args, &environment, directory, input)
 }
 
 /// The program in this image: a path, or a name on the `PATH` it will have.

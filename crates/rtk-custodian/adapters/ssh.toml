@@ -34,9 +34,9 @@ projection = [{ name = "stdout_base64", type = "text", max = 700000, rule = "com
 [[operations]]
 name = "host_exec"
 effect = "E3"
-class = "MRA-1"
+class = "MRA-4"
 safe_idempotent = false
 output = "attached-signature"
 params = [{ name = "username", type = "text", max = 64, charset = "id", fixed = true },
- { name = "command", type = "enum", values = ["uname", "uptime"], fixed = true }]
+ { name = "command", type = "text", max = 4096, charset = "printable" }]
 projection = [{ name = "stdout_base64", type = "text", max = 700000, rule = "compared" }, { name = "status", type = "integer", min = 0, max = 255, rule = "compared" }]

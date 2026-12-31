@@ -1400,8 +1400,13 @@ async fn a_saved_feed_follows_only_a_continuous_chain_to_the_installed_server() 
     };
     let before = query(&holder).await;
     drop(holder);
-    let first = original.rotate(dir.path(), None, env.now()).unwrap();
-    let second = load().rotate(dir.path(), None, env.now()).unwrap();
+    let change = |keys: &BrokerKeys| {
+        let cut = rtk_broker::cut::Cut::new(keys.verifying_key(), Vec::new());
+        keys.rotate(dir.path(), None, None, &cut, env.now())
+            .unwrap()
+    };
+    let first = change(&original);
+    let second = change(&load());
     let live = load().verifying_key();
     let holder = env.open().await;
     assert!(

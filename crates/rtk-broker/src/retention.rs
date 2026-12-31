@@ -19,8 +19,7 @@ where
     // acquire a lease, advance a fence or publish a new witnessed head (§8.1, §19).
     for scope in shared.journals.authority.scopes().await? {
         let Scope::Space(space) = scope else { continue };
-        if shared.appointed.is_some_and(|only| only != space) && shared.archive_for(space).is_none()
-        {
+        if shared.elsewhere(space) {
             continue;
         }
         match stored_deadline(shared, space).await {

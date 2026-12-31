@@ -400,13 +400,20 @@ pub(crate) fn verify_custodian_list(
 
 /// Install the host's broker and the partner list signed under its
 /// independent root. The list is replaced only on a fresh start.
-pub fn pin_custodian(
+pub async fn pin_custodian(
     custodian: &rtk_custodian::Custodian,
     home: &crate::endpoint::RemoteBrokerProvision,
     list: Signed<PartnerList>,
 ) -> Result<()> {
     verify_custodian_list(home, &list)?;
     custodian.pin_feed(home.broker).map_err(domain)?;
+    // What was accepted from a partner's server under an earlier key goes on.
+    for partner in &list.statement.partners {
+        custodian
+            .follow_history(partner.broker.broker, &partner.broker.server_rotations)
+            .await
+            .map_err(domain)?;
+    }
     let pins = list
         .statement
         .partners
@@ -439,15 +446,15 @@ pub async fn pin_at_start(
         .await
         .map_err(domain)?;
     let (custodian, home) = (custodian.clone(), home.clone());
-    let check = move || {
+    let check = async move |entry: Result<Option<Signed<PartnerList>>>| {
         use rtk_env::log::{Step, note};
         let mut ahead = false;
-        let result = installed().and_then(|list| {
-            if let Some(list) = list {
+        let result: Result<()> = async {
+            if let Some(list) = entry? {
                 ahead = list
                     .statement
                     .dated_ahead(rtk_env::Clock::now(&rtk_env::SystemClock));
-                pin_custodian(&custodian, &home, list)?;
+                pin_custodian(&custodian, &home, list).await?;
                 note!(
                     Info,
                     Step::Custodian,
@@ -455,7 +462,8 @@ pub async fn pin_at_start(
                 );
             }
             Ok(())
-        });
+        }
+        .await;
         let outcome = result.err().map(|error| error.outcome());
         custodian.partner_refusal(outcome.clone());
         if let Some(outcome) = outcome {
@@ -471,12 +479,12 @@ pub async fn pin_at_start(
         }
         false
     };
-    if check() {
+    if check(installed()).await {
         tokio::spawn(async move {
             loop {
                 tokio::select! {
                     () = stop.cancelled() => return,
-                    () = tokio::time::sleep(CLOCK_RETRY) => if !check() { return; },
+                    () = tokio::time::sleep(CLOCK_RETRY) => if !check(installed()).await { return; },
                 }
             }
         });

@@ -48,6 +48,7 @@
 
 #[cfg(feature = "calls")]
 pub mod calls;
+mod server_keys;
 
 pub mod public_fetch;
 mod push;
@@ -118,8 +119,9 @@ mod capability;
 pub use bridge_approval::{
     ATTACHMENT_CONTROL as BRIDGE_ATTACHMENT_CONTROL, ApprovalAsk, BridgeAnnouncement,
     BridgeApproved, BridgeAttachment, BridgeDeclaration, EgressWebhook, HeldAttachment,
-    MIRROR_APPROVAL, OP as BRIDGE_ATTACH_OP, RELAY_LABEL, StandingApproval, UNPROTECTED_FIELDS,
-    attachment_of, platform_display, platform_effect,
+    MIRROR_APPROVAL, OP as BRIDGE_ATTACH_OP, RELAY_LABEL, SecretApproval, SecretChangeAsk,
+    SecretRelayAsk, SecretTopUpAsk, StandingApproval, UNPROTECTED_FIELDS, attachment_of,
+    platform_display, platform_effect,
 };
 pub use bridge_support::{BridgeCandidate, BridgeMessage, ControlRecord, MessageFacts};
 mod burn_sync;
@@ -127,6 +129,7 @@ mod ceremony;
 mod chain;
 mod client;
 mod compaction;
+mod conditions;
 mod conformance;
 mod consent;
 mod consent_ask;
@@ -246,6 +249,7 @@ mod org_reissue;
 mod quiet_hours;
 mod quorum;
 mod reminder;
+pub use conditions::CustodyObservations;
 pub use reminder::{Reminder, ReminderId};
 pub use security_answers::{CheckedConditions, HeldVisibility};
 mod openings;

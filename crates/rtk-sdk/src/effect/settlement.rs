@@ -1332,6 +1332,11 @@ impl EffectRunner {
         let (plan, certificate) = self.endpoint.appointed_space(space).await?;
         let proposal = &certificate.offer.statement.proposal;
         let proof = work.verify(&proposal.successor)?;
+        let destination = self
+            .endpoint
+            .archive_holder(space)
+            .await?
+            .ok_or(Outcome::Fenced)?;
         if self.endpoint.retired_destination(space).await? != Some(plan.destination)
             || proof.appointment != plan.statement.anchor.hash
             || proof.head != proposal.evidence
@@ -1349,7 +1354,7 @@ impl EffectRunner {
         }
         self.endpoint
             .run_changed(move |ctx| {
-                if !holds_reconcile(ctx, space)? || !holds_reconcile(ctx, plan.destination)? {
+                if !holds_reconcile(ctx, space)? || !holds_reconcile(ctx, destination)? {
                     return Err(Outcome::PolicyDenied.into());
                 }
                 let key = crate::evidence::outcome_key(space, attempt);
@@ -1360,7 +1365,7 @@ impl EffectRunner {
                     ctx,
                     crate::ceremony::TypedDecision::ReconcileEvidenceGap(
                         crate::ceremony::GapResolution {
-                            destination: Some(plan.destination),
+                            destination: Some(destination),
                             space,
                             request,
                             attempt: Some(attempt),
@@ -1385,9 +1390,13 @@ impl EffectRunner {
         let space = decision.space;
         let (plan, _) = self.endpoint.appointed_space(space).await?;
         let destination = decision.destination.ok_or(Outcome::Fenced)?;
+        if Some(destination) != client.successor_space
+            || self.endpoint.archive_holder(space).await? != Some(destination)
+        {
+            return Err(Outcome::Fenced.into());
+        }
         let proposal = ceremony.confirmation.statement.proposal;
         let attempt = decision.attempt.ok_or(Outcome::Fenced)?;
-        let key = crate::evidence::outcome_key(space, attempt);
         let observed = self
             .endpoint
             .run_changed(move |ctx| {
@@ -1441,21 +1450,86 @@ impl EffectRunner {
                 Ok(saved)
             })
             .await?;
-        let receipt = self
-            .commit_original(client, space, &plan, &observed)
+        self.finish_original(client, space, &plan, observed)
+            .await
+            .map(|_| ())
+    }
+
+    /// Whether a person already decided about this attempt of a retired space here.
+    pub async fn decided_original(&self, space: SpaceId, attempt: AttemptId) -> Result<bool> {
+        let key = crate::evidence::outcome_key(space, attempt);
+        self.endpoint
+            .run(move |ctx| {
+                Ok(ctx
+                    .tx
+                    .get::<Observation>(OBSERVED, &key)?
+                    .is_some_and(|saved| saved.record.statement.ceremony.is_some()))
+            })
+            .await
+    }
+
+    /// Bring a person's saved decision to the new server. An interruption can outlast the proposal
+    /// it came from, so the same signed decision goes again and nobody has to decide twice.
+    pub async fn resend_original(
+        &self,
+        client: &BrokerClient,
+        space: SpaceId,
+        request: RequestId,
+        attempt: AttemptId,
+        resolution: Resolution,
+    ) -> Result<Signed<rtk_proto::ReconciliationCommit>> {
+        let _guard = self.lock(space, request).await;
+        let (plan, _) = self.endpoint.appointed_space(space).await?;
+        let key = crate::evidence::outcome_key(space, attempt);
+        let observed = self
+            .endpoint
+            .run(move |ctx| {
+                let saved: Observation = ctx.tx.get(OBSERVED, &key)?.ok_or(Outcome::NotFound)?;
+                let record = &saved.record.statement;
+                if record.request_id != request {
+                    return Err(Outcome::NotFound.into());
+                }
+                if record.resolution != resolution || record.ceremony.is_none() {
+                    return Err(Outcome::CasConflict.into());
+                }
+                Ok(saved)
+            })
             .await?;
+        self.finish_original(client, space, &plan, observed).await
+    }
+
+    async fn finish_original(
+        &self,
+        client: &BrokerClient,
+        space: SpaceId,
+        plan: &rtk_broker::succession::fresh::Plan,
+        observed: Observation,
+    ) -> Result<Signed<rtk_proto::ReconciliationCommit>> {
+        if let Some(receipt) = observed.receipt {
+            return Ok(receipt);
+        }
+        let receipt = self.commit_original(client, space, plan, &observed).await?;
+        let statement = &observed.record.statement;
+        let key = crate::evidence::outcome_key(space, statement.attempt_id);
+        let proposal = statement
+            .ceremony
+            .as_ref()
+            .ok_or(Outcome::Fenced)?
+            .confirmation
+            .statement
+            .proposal;
         self.endpoint
             .run_changed(move |ctx| {
                 let mut saved: Observation = ctx.tx.get(OBSERVED, &key)?.ok_or(Outcome::Fenced)?;
                 if saved.record != observed.record {
                     return Err(Outcome::CasConflict.into());
                 }
-                saved.receipt = Some(receipt);
+                saved.receipt = Some(receipt.clone());
                 ctx.tx.put(OBSERVED, &key, &saved)?;
                 ctx.tx.delete(kind::PROPOSAL, proposal.as_bytes())?;
                 ctx.tx.delete(ORIGINAL_REVIEW, proposal.as_bytes())?;
                 ctx.next_generation()?;
-                Ok(())
+                Ok(receipt)
             })
             .await
     }
@@ -1476,7 +1550,7 @@ impl EffectRunner {
                 rtk_broker::succession::fresh::SETTLE.into(),
                 rtk_broker::succession::fresh::Settlement {
                     source: space,
-                    destination: plan.destination,
+                    destination: client.successor_space.ok_or(Outcome::Fenced)?,
                     agreement: plan
                         .agreement_id()
                         .map_err(|_| SdkError::Outcome(Outcome::Fenced))?,
@@ -1532,7 +1606,8 @@ impl EffectRunner {
                 "The journal cannot place this E3 action before the checkpoint. Ask the original executor for evidence.",
             ));
         }
-        if item.executor != self.endpoint.device() {
+        let more = proof.part.is_some_and(|(n, count)| n < count);
+        if !more && item.executor != self.endpoint.device() {
             return Err(SdkError::OriginalUnknown(
                 "Ask the device that ran this request to check its original receipt.",
             ));
@@ -1552,17 +1627,37 @@ impl EffectRunner {
                 "This device lacks a complete journal acknowledgment. Ask the operator to recover the original evidence journal.",
             ));
         }
+        // Store coverage separately so a missing page, a crash or an
+        // unrelated appointment cannot turn partial evidence into a lookup.
+        let effect = log.effect;
+        let index = rtk_proto::tagged_digest(
+            "ratatoskr.original.pages/1",
+            &(space, request, effect, proof.head, proof.appointment),
+        )?;
+        let item = item.clone();
+        let required = log.attempts.clone();
+        let complete = self.endpoint.run(move |ctx| {
+            use rtk_broker::succession::fresh::WorkProgress;
+            const COVERAGE:&str = "original-work-pages";
+            let mut progress = ctx.tx.get::<WorkProgress>(COVERAGE,&index)?.unwrap_or_default();
+            let complete = progress.include(&work.statement,request,effect,&required)
+                .map_err(|_| SdkError::OriginalUnknown("Check the signed attempts against the executor’s log. Supply this request’s work pages in order starting with its first page."))?;
+            if work.statement.part.is_some() {
+                ctx.tx.put(COVERAGE,&index,&progress)?;
+                rtk_env::log::note!(Info,rtk_env::log::Step::Broker,
+                    "checked a signed work page against the original appointment",space=space,request=request,complete=complete);
+            }
+            Ok(complete)
+        }).await?;
+        if !complete {
+            return Err(SdkError::OriginalUnknown(
+                "Page checked. Repeat reconcile with the next work page for this request. No lookup has run.",
+            ));
+        }
         if log.effect != item.effect
             || !item
                 .matches(record)
                 .map_err(|_| SdkError::Outcome(Outcome::HeaderMismatch))?
-            || !log.attempts.iter().all(|attempt| {
-                proof.attempts.iter().any(|other| {
-                    other.request == request
-                        && other.effect == log.effect
-                        && other.attempt == *attempt
-                })
-            })
         {
             return Err(SdkError::OriginalUnknown(
                 "The signed attempts disagree. Ask the operator and executor to compare their records.",
@@ -1574,7 +1669,11 @@ impl EffectRunner {
         let check = key.clone();
         let signed = record.clone();
         let inspection = certificate.offer.statement;
-        let destination = plan.destination;
+        let destination = self
+            .endpoint
+            .archive_holder(space)
+            .await?
+            .unwrap_or(plan.destination);
         let (allowed, observed) = self
             .endpoint
             .run(move |ctx| {
@@ -1730,7 +1829,7 @@ impl EffectRunner {
         let _guard = self.lock(space, request).await;
         let (plan, _) = self.endpoint.appointed_space(space).await?;
         if self.endpoint.retired_destination(space).await? != Some(plan.destination)
-            || client.successor_space != Some(plan.destination)
+            || client.successor_space != self.endpoint.archive_holder(space).await?
         {
             return Err(Outcome::Fenced.into());
         }

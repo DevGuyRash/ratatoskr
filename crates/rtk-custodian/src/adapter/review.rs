@@ -151,7 +151,7 @@ impl Reviews {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(_) => return Err(crate::Error::failed("cannot read component-reviews.json")),
         }
-        Ok(match trust() {
+        let reviews = match trust() {
             Some(trust) => Self::verified(&records, &trust.signers, &trust.log),
             None => {
                 if !records.is_empty() {
@@ -164,7 +164,19 @@ impl Reviews {
                 }
                 Self::default()
             }
-        })
+        };
+        // Only a fixture build takes adapter names in place of signed records.
+        #[cfg(feature = "adapter-reference")]
+        let reviews = {
+            let mut reviews = reviews;
+            match std::fs::read_to_string(directory.join("reviewed-adapters")) {
+                Ok(names) => reviews.0.extend(names.lines().map(review_identity)),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return Err(crate::Error::failed("cannot read reviewed-adapters")),
+            }
+            reviews
+        };
+        Ok(reviews)
     }
 
     /// The reviews among `records` that passed for this build and carry the threshold's

@@ -70,6 +70,32 @@ impl Drop for TerminalEchoGuard {
     }
 }
 
+/// The Windows console returns to its former mode when this ends.
+#[cfg(windows)]
+struct TerminalEchoGuard {
+    original: u32,
+}
+
+#[cfg(windows)]
+impl TerminalEchoGuard {
+    fn disable() -> Result<Self, SurfaceError> {
+        use winapi_util::{HandleRef, console};
+        /// `ENABLE_ECHO_INPUT`. Line input stays on, so a mistyped key can still be taken back.
+        const ECHO: u32 = 0x0004;
+        let original = console::mode(HandleRef::stdin()).map_err(|_| SurfaceError::Malformed)?;
+        console::set_mode(HandleRef::stdin(), original & !ECHO)
+            .map_err(|_| SurfaceError::Malformed)?;
+        Ok(Self { original })
+    }
+}
+
+#[cfg(windows)]
+impl Drop for TerminalEchoGuard {
+    fn drop(&mut self) {
+        let _ = winapi_util::console::set_mode(winapi_util::HandleRef::stdin(), self.original);
+    }
+}
+
 pub(crate) struct DriverTask(pub(crate) Option<tokio::task::JoinHandle<()>>);
 
 impl Drop for DriverTask {
@@ -1324,13 +1350,19 @@ pub(crate) fn read_secret_value_with_capacity(
         return Err(SurfaceError::Malformed);
     }
     if file.is_none() && io::stdin().is_terminal() {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             let _echo = TerminalEchoGuard::disable()?;
             let mut input = stdin_file()?;
-            return read_terminal_value(&mut input, expected_len);
+            let value = read_terminal_value(&mut input, expected_len)?;
+            // A Windows console hands other characters over in its own code page, so what custody
+            // kept would differ from what was typed. A pipe or a file carries them unchanged.
+            if cfg!(windows) && !value.is_ascii() {
+                return Err(SurfaceError::Malformed);
+            }
+            return Ok(value);
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             return Err(SurfaceError::Malformed);
         }
@@ -1364,11 +1396,7 @@ fn stdin_file() -> Result<std::fs::File, SurfaceError> {
 #[cfg(windows)]
 fn stdin_file() -> Result<std::fs::File, SurfaceError> {
     use std::os::windows::io::AsHandle;
-    let input = io::stdin();
-    if input.is_terminal() {
-        return Err(SurfaceError::Malformed);
-    }
-    input
+    io::stdin()
         .as_handle()
         .try_clone_to_owned()
         .map(std::fs::File::from)
@@ -1378,7 +1406,6 @@ fn stdin_file() -> Result<std::fs::File, SurfaceError> {
 pub(crate) fn read_stdin_line(capacity: usize) -> Result<Zeroizing<Vec<u8>>, SurfaceError> {
     #[cfg(any(unix, windows))]
     {
-        #[cfg(unix)]
         let _echo = io::stdin()
             .is_terminal()
             .then(TerminalEchoGuard::disable)
@@ -1419,7 +1446,8 @@ fn read_terminal_value<R: io::Read>(
     capacity: Option<usize>,
 ) -> Result<Zeroizing<Vec<u8>>, SurfaceError> {
     let limit = capacity.unwrap_or(MAX_SECRET_BYTES);
-    let mut value = Zeroizing::new(Vec::with_capacity(limit));
+    // One more for the carriage return that ends a line on Windows.
+    let mut value = Zeroizing::new(Vec::with_capacity(limit + 1));
     let mut byte = Zeroizing::new([0_u8; 1]);
     loop {
         let read = reader
@@ -1428,7 +1456,7 @@ fn read_terminal_value<R: io::Read>(
         if read == 0 || byte[0] == b'\n' {
             break;
         }
-        if value.len() == limit {
+        if value.len() > limit {
             return Err(SurfaceError::Malformed);
         }
         value.push(byte[0]);
@@ -1436,12 +1464,26 @@ fn read_terminal_value<R: io::Read>(
     if value.last() == Some(&b'\r') {
         value.pop();
     }
+    if value.len() > limit {
+        return Err(SurfaceError::Malformed);
+    }
     Ok(value)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A Windows console ends a line with both characters, also after a value of full length.
+    #[test]
+    fn a_typed_value_ends_at_either_kind_of_line() {
+        for ending in ["\n", "\r\n", ""] {
+            let line = format!("abcd{ending}");
+            let read = |limit| read_terminal_value(&mut line.as_bytes(), Some(limit));
+            assert_eq!(read(4).unwrap().as_slice(), b"abcd");
+            assert!(read(3).is_err());
+        }
+    }
 
     #[test]
     fn human_report_keeps_proposal_and_retry_fields() {

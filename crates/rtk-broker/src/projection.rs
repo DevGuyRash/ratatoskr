@@ -80,11 +80,7 @@ where
     let space = query.sources[0].space;
     let scope = Scope::Space(space);
     // The stores of a replacement can hold more than it was appointed to.
-    if shared
-        .appointed
-        .is_some_and(|only| only != space && shared.archive_for(space).is_none())
-        || shared.journals.authority.head(scope).await?.position == 0
-    {
+    if shared.elsewhere(space) || shared.journals.authority.head(scope).await?.position == 0 {
         return Ok(None);
     }
     let checked_at = shared.now();
@@ -167,7 +163,11 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
-    let Some(&source) = query.sources.first().filter(|_| shared.appointed.is_some()) else {
+    let Some(&source) = query
+        .sources
+        .first()
+        .filter(|_| !shared.appointed.is_empty())
+    else {
         return Ok(None);
     };
     // The digest of the header, not the space's name, is what entitles to an answer.

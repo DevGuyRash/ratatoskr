@@ -506,7 +506,7 @@ where
                 )
             })?;
             if recovered.origin != old.origin
-                || recovered.log_key != old.log_key
+                || !self.keys.is_own_log(&recovered.log_key)
                 || recovered.policy != old.policy
             {
                 return Err(BrokerError::Config("partner-recovery.rce has a different journal identity. Preserve both checkpoints and recover from verified copies".into()));
@@ -654,7 +654,7 @@ where
         )
         .await?;
         let blobs = files.store;
-        if self.storage.is_some() && appointed.is_none() {
+        if self.storage.is_some() && appointed.is_empty() {
             return Err(BrokerError::refused(rtk_types::Outcome::Fenced));
         }
         let audit_check = audit.clone();

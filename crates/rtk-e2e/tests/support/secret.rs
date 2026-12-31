@@ -674,6 +674,25 @@ impl Fixture {
             .await;
         self.pending(status, response).await
     }
+    /// Ask for a token the fixture API issues with `key` (§7.11 "exchange"), usable for `minutes`,
+    /// through `rtk secret put`: nothing is uploaded.
+    #[allow(dead_code)] // Only the program about cloud keys builds the adapter.
+    pub async fn mint(&self, key: SecretHandleId, minutes: u64) -> serde_json::Value {
+        let metadata = self.metadata(0, |metadata| {
+            metadata["origin"] = "exchange".into();
+            metadata["policy"]["expiry"] = serde_json::json!(
+                rtk_env::Clock::now(&rtk_env::SystemClock)
+                    .saturating_add(DurationMs::from_mins(minutes))
+            );
+        });
+        let request = serde_json::json!({"metadata": metadata, "mint": {"key": key}});
+        let (status, response) = self
+            .daemon
+            .cli(&["secret", "put", "--metadata", &request.to_string()], None)
+            .await;
+        assert!(!status.success(), "{response}");
+        response
+    }
     /// The proposal a put named.
     pub async fn proposal(
         &self,
@@ -839,7 +858,42 @@ impl Fixture {
         .await
         .unwrap()
     }
-    /// The pass-through grants the confirming device's controller signs for `proposal`.
+    /// The person decides `proposal`, which asks for something else than a secret, on their phone:
+    /// what it showed them, and their answer.
+    pub async fn decide(&self, proposal: &rtk_proto::Proposal) -> (String, ConfirmRequest) {
+        let mut command = self.phone.command(
+            &self.binary,
+            &[
+                "secret-confirm",
+                "--state-dir",
+                self.phone.state.to_str().unwrap(),
+            ],
+        );
+        let proposal = rtk_codec::to_vec(proposal).unwrap();
+        tokio::task::spawn_blocking(move || {
+            use std::io::BufRead as _;
+            let mut device = command
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut input = device.stdin.take().unwrap();
+            input
+                .write_all(&(proposal.len() as u32).to_be_bytes())
+                .unwrap();
+            input.write_all(&proposal).unwrap();
+            let mut lines = std::io::BufReader::new(device.stdout.take().unwrap()).lines();
+            let shown: serde_json::Value =
+                serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+            writeln!(input, "CONFIRM {}", shown["code"].as_str().unwrap()).unwrap();
+            let answer = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+            assert!(device.wait().unwrap().success());
+            (shown["rendered"].as_str().unwrap().to_owned(), answer)
+        })
+        .await
+        .unwrap()
+    }
+    /// The grants the confirming device's controller signs for the uses of `proposal`.
     pub fn grants(
         &self,
         proposal: &rtk_proto::Proposal,
@@ -848,11 +902,12 @@ impl Fixture {
         policy
             .uses
             .iter()
-            .filter(|clause| clause.class == UseClass::Mediated(MraClass::Mra4))
-            .map(|clause| {
+            .filter_map(|clause| Some((clause, policy.needed_grant(clause)?)))
+            .map(|(clause, kind)| {
                 rtk_proto::Signed::sign(
                     rtk_secrets::policy::ControllerGrant {
-                        kind: rtk_secrets::policy::ControllerGrantKind::PassThrough,
+                        acknowledgment: kind.acknowledgment().into(),
+                        kind,
                         creator: policy.creator,
                         handle: policy.handle,
                         generation: policy.generation,
@@ -860,7 +915,6 @@ impl Fixture {
                         destination: clause.destination.clone(),
                         use_name: clause.name.clone(),
                         expires: policy.expires,
-                        acknowledgment: "acknowledged: reveal-equivalent".into(),
                     },
                     &self.keys.controller,
                 )

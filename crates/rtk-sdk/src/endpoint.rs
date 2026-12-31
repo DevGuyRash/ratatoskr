@@ -130,7 +130,7 @@ pub(crate) struct Inner {
     pub profiles: ApprovedProfiles,
     pub supported: BTreeSet<CapabilityId>,
     pub registry: OperationRegistry,
-    pub trust: TrustAnchors,
+    pub trust: crate::server_keys::Trust,
     pub changes: watch::Sender<u64>,
     pub route_change: watch::Sender<()>,
     pub successors_compared: Mutex<BTreeMap<SpaceId, VerifyingKey>>,
@@ -239,7 +239,7 @@ impl Inner {
 pub struct Endpoint {
     pub(crate) inner: Arc<Inner>,
     pub(crate) delegate: Option<Arc<crate::DelegateContext>>,
-    v_quorum: Option<bool>,
+    custody: Arc<crate::CustodyObservations>,
     // Worker jobs retain Inner, never their own pool. Cancelling the last caller must not
     // make a worker drop and join the ComputePool thread it is currently running on.
     pub(crate) pool: Arc<ComputePool>,
@@ -249,7 +249,7 @@ pub struct Endpoint {
 pub(crate) struct Ctx<'a> {
     pub inner: &'a Inner,
     pub preview: Option<Preview>,
-    pub v_quorum: Option<bool>,
+    pub custody: Arc<crate::CustodyObservations>,
     pub tx: &'a Tx<'a>,
     /// The time to judge by: this device's own, or an item's while that is judged at the time the
     /// sequencer gave it.
@@ -539,11 +539,9 @@ tokio::task_local! {
 }
 
 impl Endpoint {
-    /// A diagnostic read with the custodian's current §3.9 observation. The shared
-    /// endpoint retains no verdict across calls or custodian restarts.
-    pub fn with_v_quorum(&self, v_quorum: Option<bool>) -> Self {
+    pub(crate) fn observing(&self, custody: Arc<crate::CustodyObservations>) -> Self {
         Self {
-            v_quorum,
+            custody,
             ..self.clone()
         }
     }
@@ -592,6 +590,7 @@ impl Endpoint {
     /// never authorizes replacement of an already published device key.
     pub async fn open_or_create(store: EndpointStore, config: EndpointConfig) -> Result<Endpoint> {
         let endpoint = Self::initialize(store, config, true).await?;
+        endpoint.resume_server_keys().await?;
         endpoint.recover().await?;
         Ok(endpoint)
     }
@@ -804,7 +803,7 @@ impl Endpoint {
         Endpoint {
             pool: config.pool,
             delegate: None,
-            v_quorum: None,
+            custody: Arc::default(),
             inner: Arc::new(Inner {
                 native_calls: Default::default(),
                 ceremony_client: Default::default(),
@@ -820,7 +819,7 @@ impl Endpoint {
                 profiles: config.profiles,
                 supported: supported(),
                 registry: config.operations,
-                trust: config.trust,
+                trust: crate::server_keys::Trust::new(config.trust),
                 changes,
                 route_change: watch::channel(()).0,
                 successors_compared: Default::default(),
@@ -913,13 +912,13 @@ impl Endpoint {
         let inner = self.inner.clone();
         let delegate = self.delegate.clone();
         let own = delegate.is_none();
-        let v_quorum = self.v_quorum;
+        let custody = self.custody.clone();
         let preview = PREVIEW.try_with(|head| *head).ok();
         self.pool
             .submit(move || {
                 let result = inner.transaction(preview, |ctx| {
                     ctx.delegate = delegate;
-                    ctx.v_quorum = v_quorum;
+                    ctx.custody = custody;
                     apply(ctx)
                 });
                 if preview.is_none()
@@ -927,6 +926,12 @@ impl Endpoint {
                     && let Err(crate::SdkError::AudienceChanged(space, text)) = &result
                 {
                     inner.transaction(None, |ctx| crate::egress::reported(ctx, *space, text))?;
+                }
+                // The next session asks the server what the replaced key had vouched for.
+                if preview.is_none()
+                    && let Err(crate::SdkError::RetiredSigner { space, seq }) = &result
+                {
+                    inner.transaction(None, |ctx| crate::server_keys::ask(ctx, *space, *seq))?;
                 }
                 // Save only the question after the refused send has rolled back (§6.7).
                 if preview.is_none()
@@ -1351,7 +1356,7 @@ impl Inner {
                 startup_change: std::cell::Cell::new(None),
                 regression_change: &regression_change,
                 delegate: None,
-                v_quorum: None,
+                custody: Arc::default(),
                 unjudged: std::cell::Cell::new(false),
                 consent_before: Default::default(),
                 repairing: std::cell::Cell::default(),

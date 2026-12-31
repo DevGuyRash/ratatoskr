@@ -333,3 +333,41 @@ fn every_catalog_condition_distinguishes_missing_failure_and_success() {
         }
     }
 }
+
+#[test]
+fn a_condition_nobody_can_see_says_why_and_never_holds_a_guarantee() {
+    use rtk_labels::basis::{Basis, KEY_UNCOMPROMISED, UNOBSERVABLE};
+    use rtk_labels::guarantees::{Observations, catalog};
+    for (name, why) in UNOBSERVABLE {
+        let entry = catalog()
+            .find(|entry| entry.conditions.contains(name))
+            .unwrap_or_else(|| panic!("no guarantee depends on {name}"));
+        let view = Observations::default().view(entry.id, None).unwrap();
+        let condition = view
+            .record
+            .conditions
+            .iter()
+            .find(|condition| condition.name == *name)
+            .unwrap();
+        let basis = condition.basis.as_ref().unwrap();
+        assert_eq!(condition.holds, None, "{name}");
+        assert!(!basis.observable, "{name}");
+        assert_eq!(basis.seen, *why);
+        let answer = SecurityAnswer::guarantee(std::slice::from_ref(&view), &Default::default());
+        assert!(answer.text().contains("cannot be observed"), "{name}");
+        assert!(answer.text().contains(why), "{name}");
+    }
+
+    // What was seen to go wrong still fails it, with its own reason.
+    let mut facts = Observations::default();
+    facts.observe(KEY_UNCOMPROMISED, false, Basis::now("a device was revoked"));
+    let view = facts.view("authenticity", None).unwrap();
+    assert!(view.is_unavailable());
+    let checked = [KEY_UNCOMPROMISED.to_owned()].into();
+    let answer = SecurityAnswer::guarantee(&[view], &checked);
+    assert!(
+        answer
+            .text()
+            .contains("does not hold (a device was revoked)")
+    );
+}

@@ -14,6 +14,29 @@ use zeroize::Zeroizing;
 
 /// The use name an `exchange` is bound under.
 pub(crate) const EXCHANGE: &str = "exchange";
+/// The use that has a cloud provider issue a token (`adapter/cloud.rs`).
+pub const ISSUE: &str = "bound:assertion-exchange:exchange";
+/// A new token's policy ends within this. Either provider's token lives an hour at least by default,
+/// often stated as a second less, and the policy must not outlast it.
+pub const SHORTEST_TOKEN: rtk_types::DurationMs = rtk_types::DurationMs::from_mins(59);
+
+/// What a completed [`ISSUE`] says where no sealed answer waits. The use shows only a phase.
+fn issued(output: &[u8]) -> AttemptReport {
+    let phase = crate::adapter::built("assertion-exchange")
+        .and_then(|manifest| manifest.operation("exchange").ok())
+        .and_then(|operation| operation.decode_charged(output).ok())
+        .and_then(|answer| match answer.get("phase") {
+            Some(crate::adapter::ProjectedValue::Text(phase)) => Some(phase.clone()),
+            _ => None,
+        });
+    match phase.as_deref() {
+        // The issuer issued nothing, or what it issued is sealed for nobody until it is dead.
+        Some("rejected" | "issuance-aborted") => AttemptReport::Refused(Outcome::PolicyDenied),
+        // The endpoint has fetched it and said so.
+        Some("ready") => AttemptReport::Done { created: None },
+        _ => AttemptReport::Unknown,
+    }
+}
 
 /// A same-process retry cannot overtake the owner between admission and the Calling write.
 /// The owned use task releases this guard on completion; the persisted stage governs later retries.
@@ -119,9 +142,28 @@ impl Custodian {
                 .get(&ext_key.0)
                 .filter(|binding| binding.caller == principal)
             else {
-                return Ok(AttemptReport::Unknown);
+                return Ok(AttemptReport::Absent);
             };
             let exchange = binding.use_name == EXCHANGE;
+            if binding.class == rtk_proto::ExternalClass::E2
+                && let Some(release) = binding.release
+                && state.releases.stored(release).is_some()
+                && let Some(record) = state.handles.get(&binding.handle)
+            {
+                return Ok(AttemptReport::Kept {
+                    until: record.bundle.policy.expires,
+                });
+            }
+            if binding.use_name == ISSUE
+                && let Some(answer) = &binding.created
+            {
+                // Sealed before the use itself finished, so this holds after a crash as well.
+                return Ok(AttemptReport::Done {
+                    created: Some(Box::new(
+                        rtk_codec::from_slice(answer).map_err(Error::unreadable)?,
+                    )),
+                });
+            }
             Ok(match &binding.stage {
                 AttemptStage::Done {
                     output,
@@ -136,6 +178,7 @@ impl Custodian {
                         _ => AttemptReport::Unknown,
                     }
                 }
+                AttemptStage::Done { output, .. } if binding.use_name == ISSUE => issued(output),
                 AttemptStage::Done { output, .. } => AttemptReport::Done {
                     created: exchange
                         .then(|| rtk_codec::from_slice(output).ok().map(Box::new))
@@ -166,8 +209,18 @@ impl Custodian {
         self.transact(|txn, _| {
             let binding = txn
                 .attempt(&ext_key.0)
-                .filter(|b| b.caller == principal && b.handle == handle && b.use_name == EXCHANGE)
+                .filter(|b| b.caller == principal)
                 .ok_or_else(|| Error::denied("unknown exchange"))?;
+            if binding.use_name == ISSUE {
+                // The binding is the key's. Its envelopes go, and what the use answered stays.
+                if let Some(binding) = txn.attempt_mut(&ext_key.0) {
+                    binding.created = None;
+                }
+                return Ok(());
+            }
+            if binding.handle != handle || binding.use_name != EXCHANGE {
+                return Err(Error::denied("unknown exchange"));
+            }
             match binding.stage {
                 AttemptStage::Done { .. } => {
                     if let Some(binding) = txn.attempt_mut(&ext_key.0) {
@@ -190,6 +243,7 @@ impl Custodian {
         handle: rtk_types::SecretHandleId,
         generation: rtk_types::Generation,
         client_id: Option<&str>,
+        tell: Option<Box<(rtk_types::SpaceId, rtk_secrets::policy::UsePolicy)>>,
     ) -> Result<()> {
         use rtk_secrets::registry::DeathEvidence;
         let version = crate::ingest::version_id(handle, generation);
@@ -228,9 +282,89 @@ impl Custodian {
             })
             .await?;
         match self.close_exchange(principal, key, &url, client_id).await? {
-            ExchangeEnd::Revoked => Ok(()),
-            _ => Err(Error::from(Outcome::TargetUnavailable)),
+            ExchangeEnd::Revoked => {}
+            _ => return Err(Error::from(Outcome::TargetUnavailable)),
         }
+        let Some((space, policy)) = tell
+            .map(|tell| *tell)
+            .filter(|(_, policy)| policy.handle == handle && policy.creator == principal)
+        else {
+            return Ok(());
+        };
+        let entry = crate::UseLedgerEntry {
+            receipt: None,
+            readers: crate::state::ledger_readers(&policy),
+            scope: Some(crate::LedgerScope {
+                space,
+                principal,
+                generation,
+                grantee: None,
+                grant_digest: None,
+            }),
+            seq: 0,
+            handle,
+            use_class: None,
+            event: crate::LedgerEvent::IssuerConfirmed,
+            use_name: String::new(),
+            destination: String::new(),
+            stamp: None,
+            at: self.now(),
+            outcome: None,
+            reveal_equivalent: false,
+            echo_detected: false,
+            attempt: None,
+            on_behalf_of: None,
+        };
+        self.transact(|txn, durable| {
+            let told = durable.state.ledger.values().any(|signed| {
+                let held = &signed.statement;
+                held.event == entry.event
+                    && held.handle == entry.handle
+                    && held.scope == entry.scope
+                    && held.readers == entry.readers
+            });
+            if !told {
+                let signed = txn.record(&self.inner.keys, entry.clone())?;
+                txn.put_unposted(signed.statement.seq, principal);
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    /// The issuer confirmed to the creator's custodian that a value held here is revoked. The
+    /// endpoint read that custodian's key from KT; its creator alone can say so.
+    pub(crate) async fn issuer_confirmed(
+        &self,
+        entry: &rtk_proto::Signed<crate::UseLedgerEntry>,
+        key: &rtk_crypto::VerifyingKey,
+    ) -> Result<()> {
+        let said = entry
+            .verify(key)
+            .map_err(|_| Error::new(Outcome::SignatureInvalid, "issuer confirmation"))?;
+        let scope = said
+            .scope
+            .filter(|_| said.event == crate::LedgerEvent::IssuerConfirmed)
+            .ok_or_else(|| Error::malformed("issuer confirmation"))?;
+        let version = crate::ingest::version_id(said.handle, scope.generation);
+        self.transact(|txn, _| {
+            let registry = txn.registry_mut();
+            if !registry
+                .version(version)
+                .is_some_and(|held| held.slot == said.handle && held.principal == scope.principal)
+            {
+                return Err(Outcome::NotFound.into());
+            }
+            registry.record_death(
+                version,
+                rtk_secrets::registry::DeathEvidence::IssuerConfirmed {
+                    authenticated: true,
+                },
+                self.now(),
+            )?;
+            Ok(())
+        })
+        .await
     }
 
     /// Have the issuer close `ext_key` at `settlement_url` (docs/operations.md, "When an exchange

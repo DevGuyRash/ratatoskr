@@ -151,6 +151,7 @@ impl Proposal {
             let (principal, key) = devices.get(&device).ok_or_else(denied)?;
             let history = signed.verify(key)?;
             if !eligible.contains(principal)
+                || super::voting_device(devices, *principal)? != device
                 || !voters.insert(*principal)
                 || history.inspection != inspected.anchor.hash
                 || settings
@@ -471,6 +472,9 @@ pub fn checkpoint_digest(at: &rtk_proto::Checkpoint) -> BrokerResult<[u8; 32]> {
 pub struct Work {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub page: Option<(u64, u64)>,
+    /// A request split across pages occupies consecutive pages on its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part: Option<(u64, u64)>,
     pub appointment: [u8; 32],
     pub head: rtk_proto::JournalHead,
     pub attempts: Vec<OriginalAttempt>,
@@ -479,7 +483,7 @@ pub struct Work {
 impl Work {
     /// Keep all attempts of a normal request together. Bound each signed
     /// handover even when there are more attempts than fit in a frame.
-    pub(crate) fn pages(self) -> Vec<Work> {
+    pub fn pages(self) -> Vec<Work> {
         const LIMIT: usize = 128;
         if self.attempts.len() <= LIMIT {
             return vec![self];
@@ -495,22 +499,28 @@ impl Work {
         let mut attempts = Vec::new();
         for group in by_request.into_values() {
             if !attempts.is_empty() && attempts.len() + group.len() > LIMIT {
-                pages.push(std::mem::take(&mut attempts));
+                pages.push((std::mem::take(&mut attempts), None));
             }
-            for item in group {
-                if attempts.len() == LIMIT {
-                    pages.push(std::mem::take(&mut attempts));
+            if group.len() <= LIMIT {
+                attempts.extend(group);
+            } else {
+                let chunks = group.chunks(LIMIT);
+                let count = chunks.len() as u64;
+                for (i, chunk) in chunks.enumerate() {
+                    pages.push((chunk.to_vec(), Some((i as u64 + 1, count))));
                 }
-                attempts.push(item);
             }
         }
-        pages.push(attempts);
+        if !attempts.is_empty() {
+            pages.push((attempts, None));
+        }
         let count = pages.len() as u64;
         pages
             .into_iter()
             .enumerate()
-            .map(|(i, attempts)| Work {
+            .map(|(i, (attempts, part))| Work {
                 page: Some((i as u64 + 1, count)),
+                part,
                 head: self.head,
                 appointment: self.appointment,
                 attempts,
@@ -518,6 +528,58 @@ impl Work {
             .collect()
     }
 }
+
+/// Saved only after the executor verifies the page signature, appointment
+/// and exact journal head. It contains no outcome or permission to retry.
+#[derive(Default, Serialize, Deserialize)]
+pub struct WorkProgress {
+    next: u64,
+    total: u64,
+    seen: BTreeSet<rtk_types::AttemptId>,
+}
+
+impl WorkProgress {
+    /// Repeat from the first page to restart, or replay the last page
+    /// after a lost answer. Require every attempt known to this executor.
+    pub fn include(
+        &mut self,
+        work: &Work,
+        request: rtk_types::RequestId,
+        effect: rtk_types::EffectId,
+        required: &[rtk_types::AttemptId],
+    ) -> BrokerResult<bool> {
+        let (part, total) = work.part.unwrap_or((1, 1));
+        if part == 0 || part > total || total > 512 || work.attempts.len() > 128 {
+            return Err(fenced());
+        }
+        if part == 1 {
+            *self = Self {
+                next: 1,
+                total,
+                seen: BTreeSet::new(),
+            };
+        }
+        if self.total != total || (part != self.next && part + 1 != self.next) {
+            return Err(fenced());
+        }
+        for item in &work.attempts {
+            if item.request == request && item.effect == effect {
+                self.seen.insert(item.attempt);
+            }
+        }
+        super::check_capacity("execution attempts", self.seen.len(), MAX_ATTEMPTS)?;
+        self.next = part + 1;
+        if part != total {
+            return Ok(false);
+        }
+        if !required.iter().all(|id| self.seen.contains(id)) {
+            return Err(fenced());
+        }
+        Ok(true)
+    }
+}
+
+const MAX_ATTEMPTS: usize = 65_536;
 
 impl Statement for Work {
     fn statement_class(&self) -> StatementClass {
@@ -587,6 +649,7 @@ pub(crate) async fn original_work(
                     {
                         return Err(fenced());
                     }
+                    super::check_capacity("execution attempts", attempts.len() + 1, MAX_ATTEMPTS)?;
                     attempts.push(OriginalAttempt {
                         request: r.request_id,
                         effect: r.effect_id,
@@ -617,6 +680,7 @@ pub(crate) async fn original_work(
                     let r = result.statement;
                     if let Some(epoch) = r.next_attempt_epoch {
                         epochs.insert(r.effect_id, epoch);
+                        super::check_capacity("execution epochs", epochs.len(), MAX_ATTEMPTS)?;
                     }
                     // A decision about a journal gap may name no existing attempt.
                     if let Some(index) = positions.get(&(r.effect_id, r.attempt_id)) {
@@ -636,6 +700,7 @@ pub(crate) async fn original_work(
     }
     Ok(Work {
         page: None,
+        part: None,
         appointment: plan.statement.anchor.hash,
         head,
         attempts,

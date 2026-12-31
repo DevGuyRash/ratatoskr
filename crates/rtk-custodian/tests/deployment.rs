@@ -172,6 +172,8 @@ async fn shared_register(store: Option<StoreConfig>) {
             key,
             id,
             attestation,
+            rest: Vec::new(),
+            calls: Default::default(),
         };
         done(
             &custodian
@@ -240,7 +242,7 @@ async fn shared_register(store: Option<StoreConfig>) {
         "receipt preserves the creator's lower entropy declaration"
     );
     // It is used under its own policy, and what that discloses counts for the value.
-    let cell = Cell::register(&second, first_env.now()).await;
+    let cell = Cell::each_use(&second, first_env.now()).await;
     done(
         &second
             .use_secret(cell.call(
@@ -516,6 +518,8 @@ async fn concurrent_uses(store: Option<StoreConfig>) {
             key,
             id,
             attestation,
+            rest: Vec::new(),
+            calls: Default::default(),
         };
         cells.push(cell);
     }

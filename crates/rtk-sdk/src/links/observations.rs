@@ -145,8 +145,8 @@ pub(crate) fn observe(
     if rows.is_empty() {
         return Ok(());
     }
-    let key = crate::sequencer::key(ctx, space)?;
     for (_, receipt) in rows {
+        let key = crate::sequencer::kept_key(ctx, space, &receipt)?;
         match ledger.observe(receipt, &key) {
             Ok(()) => {}
             Err(e) if matches!(e.outcome(), Outcome::NotFound | Outcome::CasConflict) => {}

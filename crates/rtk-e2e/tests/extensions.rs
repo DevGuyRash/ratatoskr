@@ -3352,19 +3352,19 @@ async fn an_e2_effect_cut_off_by_a_crash_is_settled_by_its_key_and_not_sent_agai
 /// any lookup. The question and the eventual result need the new route.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_interrupted_extension_is_settled_only_once_after_succession() {
-    interrupted_extension(common::Backend::Sqlite, false, KEEPS_KEYS).await;
+    interrupted_extension(common::Backend::Sqlite, false, false, KEEPS_KEYS).await;
 }
 
 /// After another member wrote past the executor's last checked position
 /// the old journal and the original outside key still identify the call.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_fresh_appointment_checks_the_original_effect_once_after_restart() {
-    interrupted_extension(common::Backend::Sqlite, true, KEEPS_KEYS).await;
+    interrupted_extension(common::Backend::Sqlite, true, false, KEEPS_KEYS).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn postgres_fresh_appointment_checks_the_original_effect_after_opening() {
-    interrupted_extension(common::Backend::Postgres, true, KEEPS_KEYS).await;
+    interrupted_extension(common::Backend::Postgres, true, false, KEEPS_KEYS).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -3372,9 +3372,17 @@ async fn a_fresh_appointment_with_a_missing_outside_receipt_cannot_justify_repea
     interrupted_extension(
         common::Backend::Sqlite,
         true,
+        false,
         rtk_testkit::ExternalMode::NonConforming,
     )
     .await;
+}
+
+/// The outside system keeps no key for this call, so nobody can look it up (E3). It counts as
+/// unknown after the move, and only a person's separate decision settles it at the new server.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_person_settles_an_outside_action_of_the_lost_server_at_the_new_one() {
+    interrupted_extension(common::Backend::Sqlite, true, true, KEEPS_KEYS).await;
 }
 
 // A live preflight waits for the receiver to apply the sequencer's
@@ -3393,6 +3401,7 @@ async fn catch_up(executor: &Endpoint) {
 async fn interrupted_extension(
     backend: common::Backend,
     fresh: bool,
+    once: bool,
     mode: rtk_testkit::ExternalMode,
 ) {
     use std::{fs, time::Duration};
@@ -3421,11 +3430,11 @@ async fn interrupted_extension(
     budgets.invocation.wall_clock = DurationMs::from_secs(15);
     provision_with_network(
         daemon.state.path(),
-        vec![e2_module(
-            &url,
-            &fake.outcome_url(""),
-            DurationMs::from_days(30),
-        )],
+        vec![if once {
+            network_module(&[("pinned", &url, 4096)], &[origin_of(&url)], b'e', &[200])
+        } else {
+            e2_module(&url, &fake.outcome_url(""), DurationMs::from_days(30))
+        }],
         budgets,
         rtkd_core::extension::NetworkProvision {
             ca: vec![env.ca.cert_der().to_vec()],
@@ -3594,7 +3603,7 @@ async fn interrupted_extension(
         assert_eq!(inspected["actions"][0]["review"], "outcome-unknown");
         // SQLite observes the receipt before activation. PostgreSQL
         // first looks it up after the new conversation is already live.
-        let checks = if backend == common::Backend::Postgres {
+        let checks = if once || backend == common::Backend::Postgres {
             0
         } else {
             2
@@ -3693,7 +3702,7 @@ async fn interrupted_extension(
             let (mut replacement, _, _) = support::Process::broker_at(
                 &config,
                 &env.path("captures"),
-                Some("succession.settlement_applied=crash"),
+                (!once).then_some("succession.settlement_applied=crash"),
                 false,
                 succession::THREE_DAYS,
             )
@@ -3725,8 +3734,39 @@ async fn interrupted_extension(
             // may do the lookup on behalf of the retired executor.
             assert_eq!(
                 k.fake.counts().lookups,
-                u64::from(backend == common::Backend::Sqlite)
+                u64::from(!once && backend == common::Backend::Sqlite)
             );
+            if once {
+                let action = &inspected["actions"][0];
+                assert_eq!(action["class"], json!(EffectClass::E3));
+                let resolve = json!({
+                    "step":"resolve-attempt", "space":space, "request":request,
+                    "attempt":action["attempt"], "resolution":"confirmed-done",
+                    "work":inspected["work"]
+                });
+                let ask = recovery_step(daemon, resolve.clone()).await;
+                assert_eq!(ask["outcome"], "ceremony-required", "{ask}");
+                let (shown, settled) =
+                    succession::decided(daemon, &key, owner.device, &ask["proposal_id"]).await;
+                assert!(shown.contains(&request.to_string()), "{shown}");
+                assert_eq!(settled["outcome"], "durably-queued", "{settled}");
+                daemon.restart().await;
+                // Asking again after an interruption brings the same decision and its receipt.
+                let same = recovery_step(daemon, resolve.clone()).await;
+                assert!(same["result"]["handovers"][0]["text"].is_string(), "{same}");
+                let mut other = resolve;
+                other["resolution"] = json!("abandoned");
+                let again = recovery_step(daemon, other).await;
+                assert_eq!(again["outcome"], "cas-conflict", "{again}");
+                let reason = again["reason"].as_str().unwrap();
+                assert!(reason.contains("already settled"), "{again}");
+                let counts = k.fake.counts();
+                assert_eq!(
+                    (counts.requests, counts.performed, counts.lookups),
+                    (1, 1, 0)
+                );
+                return;
+            }
             let mut refused = serde_json::Value::Null;
             succession::until("the retired journal commits before the reply", async || {
                 let reply = recovery_step(daemon, review.clone()).await;

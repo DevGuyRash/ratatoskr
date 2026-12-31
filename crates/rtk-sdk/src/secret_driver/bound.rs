@@ -8,9 +8,7 @@ use rtk_custodian::{
 };
 use rtk_proto::{Signed, UseRequest};
 use rtk_secrets::policy::{Parameter, PolicyCredential, UseClause, UsePolicy};
-use rtk_types::{
-    DurationMs, EnforcementClass, MraClass, PrincipalId, RequestId, SpaceId, Timestamp, UseClass,
-};
+use rtk_types::{DurationMs, EnforcementClass, PrincipalId, RequestId, SpaceId, Timestamp};
 use std::collections::BTreeSet;
 
 pub const CELL_LIFETIME: DurationMs = DurationMs::from_mins(15);
@@ -41,8 +39,8 @@ pub fn sign_content(parameters: &mut ParamMap, content: Option<&[u8]>) {
     }
 }
 
-pub fn needs_grant(clause: &UseClause, grant: Option<&GrantFacts>) -> bool {
-    clause.class == UseClass::Mediated(MraClass::Mra4) && grant.is_none()
+pub fn needs_grant(policy: &UsePolicy, clause: &UseClause, grant: Option<&GrantFacts>) -> bool {
+    policy.needed_grant(clause).is_some() && grant.is_none()
 }
 
 pub fn received_token(
@@ -93,6 +91,7 @@ pub fn signed_call(
             revoked: [state.revoked, revoked].concat(),
             revocation_as_of: state.revocation_as_of,
             grant,
+            confirmed: None,
         },
         content: content.map(Into::into),
         register: None,
@@ -357,6 +356,17 @@ pub fn declaration() -> crate::ExternalDeclaration {
         durable_external_keys: false,
         external_lookup: false,
         external_retention: DurationMs::ZERO,
+        duplicate_tolerant: false,
+    }
+}
+
+/// The custodian itself keeps a charged release under its key for as long as it keeps the secret
+/// (PRD §7.11 CI-4′), so the same call gets the same bytes.
+pub fn kept_declaration() -> crate::ExternalDeclaration {
+    crate::ExternalDeclaration {
+        durable_external_keys: true,
+        external_lookup: true,
+        external_retention: DurationMs::from_millis(u64::MAX),
         duplicate_tolerant: false,
     }
 }

@@ -1162,6 +1162,12 @@ pub struct LinkPostArgs {
 pub struct RunArgs {
     #[arg(long = "secret", value_name = "NAME=HANDLE@DESTINATION")]
     pub secrets: Vec<String>,
+    /// As --secret, for a tool that reads its credential from a file. NAME holds the file's path.
+    #[arg(long = "secret-file", value_name = "NAME=HANDLE@ORIGIN")]
+    pub secret_files: Vec<String>,
+    /// As --secret, for a tool that reads its credential from its standard input.
+    #[arg(long = "secret-stdin", value_name = "HANDLE@ORIGIN")]
+    pub secret_stdin: Option<String>,
     #[arg(long, default_value = "X0")]
     pub enforcement: String,
     /// The monetary ledger (its RCE encoding in base64) a provider adapter's calls reserve
@@ -1189,6 +1195,10 @@ pub struct SecretPutArgs {
     pub metadata: Option<String>,
     #[arg(long = "value-file")]
     pub value_file: Option<PathBuf>,
+    /// The value file is an OpenSSH private key under a passphrase. Reads the passphrase from the
+    /// terminal with echo off, or as a line of standard input. Only the custodian opens the key.
+    #[arg(long, requires = "value_file", conflicts_with = "entry")]
+    pub passphrase: bool,
     /// Make a Standard Webhooks secret here, put it in custody, and show it once for the other
     /// side (PRD §17.3 `compat-hmac`). The metadata declares an imported mac-key of length 0.
     #[arg(long = "webhook-secret", conflicts_with = "value_file")]
@@ -2890,9 +2900,16 @@ fn daemon_invocation(
 }
 
 fn parse_secret_mounts(args: &RunArgs) -> Result<Vec<SecretMount>, SurfaceError> {
+    let stdin = args.secret_stdin.as_ref();
+    // The input has no name; the field that names a variable needs one that is valid.
+    let stdin = stdin.map(|mount| format!("CREDENTIAL={mount}"));
+    let placed = |placement| move |value| (placement, value);
     args.secrets
         .iter()
-        .map(|value| {
+        .map(placed(SecretPlacement::Environment))
+        .chain(args.secret_files.iter().map(placed(SecretPlacement::File)))
+        .chain(stdin.iter().map(placed(SecretPlacement::Stdin)))
+        .map(|(placement, value)| {
             let (name, rest) = value.split_once('=').ok_or(SurfaceError::Malformed)?;
             if name.is_empty() || rest.is_empty() {
                 return Err(SurfaceError::Malformed);
@@ -2906,6 +2923,7 @@ fn parse_secret_mounts(args: &RunArgs) -> Result<Vec<SecretMount>, SurfaceError>
                 .map_err(|_| SurfaceError::Malformed)?;
             Ok(SecretMount {
                 environment_name: name.to_owned(),
+                placement,
                 handle,
                 destination: destination.to_owned(),
             })
@@ -2915,7 +2933,11 @@ fn parse_secret_mounts(args: &RunArgs) -> Result<Vec<SecretMount>, SurfaceError>
 
 fn run_invocation(args: &RunArgs) -> Result<Invocation, SurfaceError> {
     if let Some(raw) = &args.args {
-        if !args.command.is_empty() || !args.secrets.is_empty() {
+        if !args.command.is_empty()
+            || !args.secrets.is_empty()
+            || !args.secret_files.is_empty()
+            || args.secret_stdin.is_some()
+        {
             return Err(SurfaceError::Malformed);
         }
         return generic(
@@ -3936,6 +3958,7 @@ fn webhook_secret_invocation(mut request: SecretPutRequest) -> Result<Invocation
         || request.metadata.value_len != 0
         || request.generate.is_some()
         || request.exchange.is_some()
+        || request.mint.is_some()
     {
         return Err(SurfaceError::Malformed);
     }
@@ -3979,8 +4002,9 @@ fn secret_put_invocation(args: &SecretPutArgs) -> Result<Invocation, SurfaceErro
     if args.webhook_secret {
         return webhook_secret_invocation(request);
     }
-    // A generated value is created inside the custodian (§7.11 "generate"): nothing is read.
-    if request.generate.is_some() {
+    // A generated value is created inside the custodian (§7.11 "generate"), and a cloud provider's
+    // token arrives there: nothing is read.
+    if request.generate.is_some() || request.mint.is_some() {
         if request.metadata.value_len != 0 || args.value_file.is_some() {
             return Err(SurfaceError::Malformed);
         }
@@ -3998,7 +4022,25 @@ fn secret_put_invocation(args: &SecretPutArgs) -> Result<Invocation, SurfaceErro
     };
     let expected_len =
         usize::try_from(request.metadata.value_len).map_err(|_| SurfaceError::Malformed)?;
-    let value = read_secret_value_with_capacity(args.value_file.as_deref(), Some(expected_len))?;
+    let mut value =
+        read_secret_value_with_capacity(args.value_file.as_deref(), Some(expected_len))?;
+    if args.passphrase {
+        if request.metadata.value_len != value.len() as u64 {
+            return Err(SurfaceError::Malformed);
+        }
+        if io::stdin().is_terminal() {
+            eprintln!("Enter the passphrase of the key with echo off.");
+        }
+        let passphrase = crate::read_stdin_line(1024)?;
+        // Sized once, so that no copy stays behind in memory that was given back.
+        let mut wrapped =
+            zeroize::Zeroizing::new(Vec::with_capacity(passphrase.len() + 1 + value.len()));
+        wrapped.extend_from_slice(&passphrase);
+        wrapped.push(b'\n');
+        wrapped.extend_from_slice(&value);
+        value = wrapped;
+        request.metadata.value_len = value.len() as u64;
+    }
     if request.metadata.value_len != value.len() as u64 {
         return Err(SurfaceError::Malformed);
     }
@@ -5805,6 +5847,7 @@ where
             Command::Secret {
                 command: SecretCommand::Put(SecretPutArgs {
                     value_file: None,
+                    passphrase: false,
                     at_custodian: false,
                     webhook_secret: false,
                     ..

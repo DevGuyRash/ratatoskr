@@ -9,7 +9,7 @@ use crate::{Error, Result};
 use rtk_crypto::{KeyStore, SigningKey};
 use rtk_proto::{CeremonyChannel, CeremonyConfirmation, CeremonyDecision, Signed};
 use rtk_secrets::policy::{ControllerGrant, ControllerGrantKind, Destination, Reveal};
-use rtk_types::{HasOutcome, MraClass, Outcome, UseClass};
+use rtk_types::{HasOutcome, Outcome};
 use std::{
     io::{Read, Write},
     path::Path,
@@ -346,27 +346,29 @@ pub async fn confirm_device(state: &Path, reveal: bool) -> Result<()> {
         let confirmation = device.confirm(&mut input, &proposal).await?;
         return print_confirmation(&proposal, &confirmation, &[]);
     }
-    let (policy, _) = crate::ops::secret::activation_decision(&proposal.decision)?;
+    let (policy, created) = crate::ops::secret::activation_decision(&proposal.decision)?;
     // The grants are rendered and covered by the confirmed digest; they leave this device
     // only together with the human's confirmation of exactly this rendering.
     let mut grants = Vec::new();
-    let pass_through: Vec<_> = policy
+    let granted: Vec<_> = policy
         .uses
         .iter()
-        .filter(|clause| clause.class == UseClass::Mediated(MraClass::Mra4))
+        .filter_map(|clause| Some((clause, policy.needed_grant(clause)?)))
         .collect();
-    if !pass_through.is_empty() {
+    if !granted.is_empty() {
         let controllers = controller_keys(endpoint, keys.as_ref()).await?;
-        let recipients = crate::ops::secret::pass_through_grantees(&policy);
-        for (clause, recipient) in pass_through
-            .into_iter()
-            .flat_map(|clause| recipients.iter().map(move |recipient| (clause, *recipient)))
-        {
+        let recipients = crate::ops::secret::grantees(&policy);
+        for ((clause, kind), recipient) in granted.into_iter().flat_map(|granted| {
+            recipients
+                .iter()
+                .map(move |recipient| (granted.clone(), *recipient))
+        }) {
             for controller in &controllers {
                 grants.push(
                     Signed::sign(
                         ControllerGrant {
-                            kind: ControllerGrantKind::PassThrough,
+                            acknowledgment: kind.acknowledgment().into(),
+                            kind: kind.clone(),
                             creator: policy.creator,
                             handle: policy.handle,
                             generation: policy.generation,
@@ -374,13 +376,28 @@ pub async fn confirm_device(state: &Path, reveal: bool) -> Result<()> {
                             destination: clause.destination.clone(),
                             use_name: clause.name.clone(),
                             expires: policy.expires,
-                            acknowledgment: "acknowledged: reveal-equivalent".into(),
                         },
                         controller,
                     )
                     .map_err(super::custody::domain)?,
                 );
             }
+        }
+    }
+    if let Some(crate::ops::secret::Creation::Mint(target)) =
+        created.as_ref().map(|created| &created.creation)
+    {
+        for controller in &controller_keys(endpoint, keys.as_ref()).await? {
+            grants.push(
+                Signed::sign(target.grant(policy.creator, proposal.expiry), controller)
+                    .map_err(super::custody::domain)?,
+            );
+        }
+    }
+    // With two of the owner's controllers here, nobody else has to sign.
+    if let Some(top_up) = ControllerGrant::top_up(&policy) {
+        for controller in &controller_keys(endpoint, keys.as_ref()).await? {
+            grants.push(Signed::sign(top_up.clone(), controller).map_err(super::custody::domain)?);
         }
     }
     let (mut text, digest) = crate::ops::secret::render_activation(&proposal, &grants)?;

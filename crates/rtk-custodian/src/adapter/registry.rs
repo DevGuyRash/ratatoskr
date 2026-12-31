@@ -231,6 +231,8 @@ impl Registry {
         all.extend(super::packages::adapters());
         #[cfg(feature = "adapter-ssh")]
         all.push(Arc::new(super::ssh::Adapter));
+        #[cfg(feature = "adapter-pkcs11")]
+        all.push(Arc::new(super::pkcs11::Adapter));
         #[cfg(feature = "adapter-ci")]
         all.push(Arc::new(super::ci::Adapter));
         #[cfg(feature = "adapter-postgres")]

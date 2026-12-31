@@ -58,10 +58,12 @@ pub fn policy() -> UsePolicy {
         relay: Some(RelayPolicy {
             targets: vec![rtk_proto::RelayTarget::Principal(principal(3))],
             maximum_depth: 3,
+            approvers: Default::default(),
         }),
         depth: 0,
         budget: BudgetPolicy {
             carry: None,
+            grown: None,
             mode: BudgetMode::Partitioned,
             count: Some(100),
             slices: vec![SliceGrant {

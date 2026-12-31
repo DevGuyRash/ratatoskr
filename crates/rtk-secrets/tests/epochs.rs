@@ -342,7 +342,6 @@ fn anchored_commit_rejects_a_fenced_out_custodian_without_redeeming_authorizatio
 #[test]
 fn every_staged_ledger_transition_is_bound_to_online_v_and_the_current_head() {
     use rtk_secrets::ledger::*;
-    use std::collections::BTreeMap;
     let mut v = VerifierState::new(set()).unwrap();
     let mut anchor = AnchorGuard::new(AnchoredHead {
         epoch: v.epoch(),
@@ -375,12 +374,7 @@ fn every_staged_ledger_transition_is_bound_to_online_v_and_the_current_head() {
                 )
                 .unwrap(),
             4 => staged.revise_entropy_down(110).unwrap(),
-            _ => staged
-                .reconcile_slices(&BTreeMap::from([
-                    (SliceId([1; 16]), 18),
-                    (SliceId([2; 16]), 12),
-                ]))
-                .unwrap(),
+            _ => staged.lower_cap(20).unwrap(),
         }
         let bytes = rtk_codec::to_vec(&staged).unwrap();
         anchor_snapshot(&mut anchor, &mut v, &bytes, n);
@@ -391,7 +385,8 @@ fn every_staged_ledger_transition_is_bound_to_online_v_and_the_current_head() {
         );
     }
     assert_eq!(committed.spent_bits(), 1.0);
-    assert_eq!(committed.cap(), 30);
+    assert_eq!(committed.cap(), 20);
+    assert_eq!(committed.slice_cap(SliceId([1; 16])), Some(8));
     assert_eq!(committed.status(), LedgerStatus::Active);
 }
 

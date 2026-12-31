@@ -126,6 +126,7 @@ pub(super) async fn load(
                     return Err(HistoryGap::Unverified { position: seq.0 }.into());
                 }
             };
+            check_capacity("burn records", erased.messages.len() + 1, 1_048_576)?;
             if erased.messages.insert(seq, digest).is_some() {
                 return Err(fenced());
             }
@@ -152,6 +153,14 @@ pub(crate) fn project(
     {
         checked(&signer, entry, notice, proof)?;
         proof.0 = Signed::sign(proof.0.statement.clone(), keys.signing())?;
+    } else if let Some(proof) = &mut data.burn_proof
+        && proof.0.verify(&keys.verifying_key()).is_err()
+    {
+        // From before this server replaced its key (§7.6). The entry stands in its own journal, so
+        // the server says the same again under the key it uses now.
+        checked(&keys.own_signer(&proof.0)?, entry, notice, proof)?;
+        proof.0 = Signed::sign(proof.0.statement.clone(), keys.signing())?;
+        proof.1 = Signed::sign(proof.1.statement.clone(), keys.signing())?;
     }
     Ok(())
 }

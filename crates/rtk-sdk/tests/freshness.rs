@@ -514,6 +514,14 @@ async fn guarantee_failures_follow_posture_and_each_feed_deadline() {
         assert!(current.parameters[&parameter], "{parameter}");
         clock.advance(DurationMs::from_millis(1));
         let stale = endpoint.checked_conditions(space).await.unwrap();
+        let basis = &stale.bases[&format!("bound:{parameter}")];
+        assert_eq!(basis.at, Some(enrolled), "{parameter}: {basis}");
+        assert_eq!(
+            basis.age,
+            Some(DurationMs::from_mins(minutes).saturating_add(DurationMs::from_millis(1))),
+            "{parameter}"
+        );
+        assert!(basis.bound.is_some(), "{parameter}");
         for &id in ids {
             let view = stale.view(id, None).unwrap();
             assert_eq!(
@@ -1022,4 +1030,72 @@ async fn a_space_the_server_closed_is_its_loss_and_opens_with_its_record() {
     );
     client.wait_accepted(waiting, common::WAIT).await.unwrap();
     client.close().await;
+}
+
+/// §3.9, §19. What a server signs of its journals is what the answer rests on: only from the
+/// pinned server, never an older report over a newer one, and only while it is fresh.
+#[tokio::test]
+async fn an_answer_about_journals_rests_on_the_servers_newest_signed_report() {
+    use rtk_broker::{JournalReport, JournalSeen, ServingMode};
+    use rtk_labels::basis::JOURNAL_DURABLE;
+    use rtk_store::{IndependentKind, Qualification};
+
+    let clock = Arc::new(ManualClock::new(SystemClock.now()));
+    let pki = Pki::new(clock.clone());
+    let member = Member::enroll(&pki, 3522, PrincipalKind::Human).await;
+    let endpoint = &member.endpoint;
+    let space = endpoint
+        .create_space(pki.template(SpaceTemplate::Solo), SpaceKind::Solo)
+        .await
+        .unwrap();
+    let report = |store, at| {
+        let seen = JournalSeen {
+            store,
+            reachable: true,
+        };
+        JournalReport {
+            authority: seen,
+            evidence: seen,
+            mode: ServingMode::Serving,
+            at,
+        }
+    };
+    let independent = Qualification::Independent {
+        kind: IndependentKind::ObjectStore,
+    };
+    let start = clock.now();
+
+    let before = endpoint.checked_conditions(space).await.unwrap();
+    assert_eq!(before.conditions.get(JOURNAL_DURABLE), None);
+
+    let forged = rtk_proto::Signed::sign(report(independent, start), &pki.root).unwrap();
+    endpoint.record_journal_report(forged).await.unwrap_err();
+    let forged = endpoint.checked_conditions(space).await.unwrap();
+    assert_eq!(forged.conditions.get(JOURNAL_DURABLE), None);
+
+    clock.advance(DurationMs::from_mins(1));
+    let newest = report(Qualification::LocalOnly, clock.now());
+    for signed in [newest, report(independent, start)] {
+        endpoint
+            .record_journal_report(rtk_proto::Signed::sign(signed, &pki.broker).unwrap())
+            .await
+            .unwrap();
+        let held = endpoint.checked_conditions(space).await.unwrap();
+        assert_eq!(held.conditions.get(JOURNAL_DURABLE), Some(&false));
+        assert_eq!(held.bases[JOURNAL_DURABLE].at, Some(clock.now()));
+    }
+
+    clock.advance(DurationMs::from_mins(1));
+    let moved = report(independent, clock.now());
+    endpoint
+        .record_journal_report(rtk_proto::Signed::sign(moved, &pki.broker).unwrap())
+        .await
+        .unwrap();
+    let held = endpoint.checked_conditions(space).await.unwrap();
+    assert_eq!(held.conditions.get(JOURNAL_DURABLE), Some(&true));
+
+    clock.advance(DurationMs::from_hours(25));
+    let old = endpoint.checked_conditions(space).await.unwrap();
+    assert_eq!(old.conditions.get(JOURNAL_DURABLE), None);
+    assert!(old.bases[JOURNAL_DURABLE].age.is_some());
 }

@@ -4,7 +4,9 @@
 //! uses; only the value's public part ever leaves the custodian. `exchange` has the creator
 //! upload an authorization code straight to the custodian; at activation the endpoint journals
 //! the E3 creation and the custodian redeems the code at the issuer under that attempt's key, so
-//! the issuer and the custodian alone see the credential.
+//! the issuer and the custodian alone see the credential. A [`MintTarget`] is the same creation with
+//! a cloud provider's key in place of the code: the activation is the person's decision about this
+//! one token, and the custodian checks it before it asks the provider.
 //!
 //! An exchange nobody knows the end of is not begun again. [`finish_exchange`] asks the custodian,
 //! which keeps how it ended, and then the issuer, if that offers to close the exchange's key. It
@@ -52,6 +54,145 @@ pub enum Creation {
     Generate(GenerateSpec),
     /// The custodian redeems the uploaded authorization code at the issuer (§7.11 "exchange").
     Exchange(ExchangeTarget),
+    /// The custodian has a cloud provider issue one token with a key it holds (§7.11 "exchange").
+    Mint(Box<MintTarget>),
+}
+
+/// The key a token is issued with, and the one use of it that does.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MintTarget {
+    pub key: SecretHandleId,
+    pub key_name: String,
+    pub generation: Generation,
+    /// The use in the key's policy: its destination is the issuer, and its parameters name one
+    /// account and one scope.
+    pub clause: UseClause,
+}
+
+impl MintTarget {
+    /// The use's parameters. The policy leaves no choice in any of them.
+    fn parameters(&self) -> Result<rtk_custodian::adapter::ParamMap> {
+        self.clause
+            .parameters
+            .iter()
+            .filter(|(name, _)| *name != "content_sha256")
+            .map(|(name, rule)| match rule {
+                ParameterRule::Enumeration(values) if values.len() == 1 => {
+                    Ok(values.iter().next().map(|value| {
+                        (
+                            name.clone(),
+                            rtk_secrets::policy::Parameter::Text(value.clone()),
+                        )
+                    }))
+                }
+                _ => Err(Error::refused(
+                    Outcome::PolicyDenied,
+                    "an issuing key names one account and one scope",
+                )),
+            })
+            .filter_map(Result::transpose)
+            .collect()
+    }
+    fn shown(&self, name: &str) -> String {
+        match self.clause.parameters.get(name) {
+            Some(ParameterRule::Enumeration(values)) => {
+                format!("{:?}", values.iter().next().map_or("", String::as_str))
+            }
+            _ => "(not named)".to_owned(),
+        }
+    }
+    /// The issuer's token endpoint.
+    fn issuer(&self) -> String {
+        let origin = match &self.clause.destination {
+            Destination::Origin { origin, .. } => origin.as_str(),
+            _ => "",
+        };
+        let path = match self.clause.parameters.get("token_path") {
+            Some(ParameterRule::Enumeration(values)) => {
+                values.iter().next().map_or("", String::as_str)
+            }
+            _ => "",
+        };
+        format!("{origin}{path}")
+    }
+    /// The controllers' grant this token needs, which counts only inside the confirmation that
+    /// shows it.
+    pub(crate) fn grant(
+        &self,
+        creator: rtk_types::PrincipalId,
+        expires: rtk_types::Timestamp,
+    ) -> rtk_secrets::policy::ControllerGrant {
+        rtk_secrets::policy::ControllerGrant {
+            kind: rtk_secrets::policy::ControllerGrantKind::Issue,
+            creator,
+            handle: self.key,
+            generation: self.generation,
+            recipient: creator,
+            destination: self.clause.destination.clone(),
+            use_name: self.clause.name.clone(),
+            expires,
+            acknowledgment: rtk_secrets::policy::ISSUE_ACKNOWLEDGMENT.into(),
+        }
+    }
+}
+
+/// The key `input` names, if its creator may have a token issued with it for a secret that ends at
+/// `expiry`.
+pub(super) async fn mint_target(
+    input: &rtk_api::dto::SecretMintInput,
+    metadata: &rtk_api::dto::SecretMetadataInput,
+    context: &DispatchContext,
+) -> Result<MintTarget> {
+    let refused = |reason: &'static str| Error::refused(Outcome::PolicyDenied, reason);
+    if rtk_custodian::adapter::built("assertion-exchange").is_none() {
+        return Err(Error::absent(
+            "secret.adapter.assertion-exchange is not built",
+        ));
+    }
+    let endpoint = context.endpoint()?;
+    let key = crate::bound_use::usable(context, input.key).await?;
+    if key.space != metadata.space {
+        return Err(Error::refused(
+            Outcome::NotFound,
+            "the issuing key is not of this space",
+        ));
+    }
+    if key.policy.creator != endpoint.principal() {
+        return Err(refused("only the key's creator issues with it"));
+    }
+    if metadata.kind != rtk_types::SecretKind::Token {
+        return Err(refused("a cloud provider issues a secret of kind token"));
+    }
+    let clause = key
+        .policy
+        .uses
+        .iter()
+        .find(|clause| clause.name == rtk_custodian::settle::ISSUE)
+        .cloned()
+        .ok_or_else(|| refused("the key's policy does not let it issue a token"))?;
+    if metadata.policy.expiry > key.policy.expires
+        || metadata.policy.expiry
+            > endpoint
+                .endpoint()
+                .now()
+                .saturating_add(rtk_custodian::settle::SHORTEST_TOKEN)
+    {
+        return Err(refused(
+            "the provider's token may live only an hour: let the new secret end within 59 minutes, and not after its key",
+        ));
+    }
+    let target = MintTarget {
+        key: input.key,
+        key_name: key
+            .payload
+            .as_ref()
+            .map(|payload| payload.handle.display_name().to_owned())
+            .unwrap_or_default(),
+        generation: key.policy.generation,
+        clause,
+    };
+    target.parameters()?;
+    Ok(target)
 }
 
 impl Creation {
@@ -81,6 +222,16 @@ impl Creation {
                 }
                 text
             }
+            Self::Mint(target) => format!(
+                "The custodian has {} issue one access token with your key {:?} ({} generation {}), for the {} account {} with scope {}. The issuer and the custodian alone see the token. You decide about this one token. Nobody can list or revoke it at the issuer: it works until it expires there, which is an hour or more and at most 28 hours after it is issued, even if you end this secret sooner.",
+                target.issuer(),
+                target.key_name,
+                target.key,
+                target.generation.0,
+                target.shown("profile"),
+                target.shown("client_id"),
+                target.shown("scope"),
+            ),
         }
     }
 }
@@ -104,7 +255,7 @@ pub(crate) fn origin(record: &crate::secret_state::Record) -> Result<IngestOrigi
             .map_or(IngestOrigin::Import, |authority| authority.statement.origin),
         Some(created) => match created.creation {
             Creation::Generate(_) => IngestOrigin::Generate,
-            Creation::Exchange(_) => IngestOrigin::Exchange,
+            Creation::Exchange(_) | Creation::Mint(_) => IngestOrigin::Exchange,
         },
     })
 }
@@ -161,7 +312,7 @@ pub(super) async fn create(
         kind: record.policy.evidence.kind,
         origin: match decision.creation {
             Creation::Generate(_) => IngestOrigin::Generate,
-            Creation::Exchange(_) => IngestOrigin::Exchange,
+            Creation::Exchange(_) | Creation::Mint(_) => IngestOrigin::Exchange,
         },
         declared_entropy_bits: decision.declared_entropy_bits,
         policy: crate::secret_state::policy_bundle(
@@ -208,7 +359,20 @@ pub(super) async fn create(
             exchange(
                 record,
                 request,
-                target,
+                Way::Code(target),
+                context,
+                activation,
+                (approval, agreed),
+            )
+            .await
+        }
+        Creation::Mint(target) => {
+            let activation = activation
+                .ok_or_else(|| Error::refused(Outcome::CeremonyRequired, "secret issuance"))?;
+            exchange(
+                record,
+                request,
+                Way::Key(*target),
                 context,
                 activation,
                 (approval, agreed),
@@ -218,19 +382,102 @@ pub(super) async fn create(
     }
 }
 
+/// What the issuer takes for the new credential.
+enum Way {
+    Code(ExchangeTarget),
+    Key(MintTarget),
+}
+impl Way {
+    /// What the journal binds: the creation and its issuer, never the code or the credential.
+    fn arguments(&self, record: &Record) -> Result<Vec<u8>> {
+        let policy = record.policy.digest().map_err(domain)?;
+        match self {
+            Self::Code(target) => rtk_codec::to_vec(&(
+                record.policy.handle,
+                record.policy.generation,
+                &target.token_url,
+                &target.client_id,
+                policy,
+                target
+                    .companion
+                    .as_ref()
+                    .map(|p| p.digest())
+                    .transpose()
+                    .map_err(domain)?,
+            )),
+            Self::Key(target) => rtk_codec::to_vec(&(
+                record.policy.handle,
+                record.policy.generation,
+                target.issuer(),
+                policy,
+                target.key,
+                target.generation,
+            )),
+        }
+        .map_err(domain)
+    }
+}
+
+/// The document of the key's one use (`rtk_custodian::adapter::cloud`).
+#[cfg(feature = "adapter-cloud")]
+async fn issuance(
+    record: &Record,
+    child: IngestRequest,
+    approval: Option<rtk_custodian::ingest::CreationApproval>,
+    target: &MintTarget,
+    sdk: &rtk_sdk::Endpoint,
+) -> Result<crate::notify_worker::BoundUse> {
+    let controllers = sdk.controller_set().await.map_err(domain)?;
+    let document = rtk_codec::to_vec(&rtk_custodian::adapter::cloud::Exchange {
+        child,
+        creator: record.creator.clone(),
+        approval,
+        controllers: controllers
+            .keys()
+            .iter()
+            .filter_map(|material| match material {
+                rtk_proto::KeyMaterial::Ed25519(key) => Some(*key),
+                _ => None,
+            })
+            .collect(),
+    })
+    .map_err(domain)?;
+    Ok(crate::notify_worker::BoundUse::typed(
+        target.clause.name.clone(),
+        target.parameters()?,
+        Some(document),
+    ))
+}
+
 fn read_answer(response: &ExternalResponse) -> Result<IngestAnswer> {
     rtk_codec::from_slice(&response.body).map_err(|_| Error::malformed("secret exchange answer"))
 }
 
-/// The issuer an exchange of `record` goes to.
-fn target_of(record: &Record) -> Result<ExchangeTarget> {
+/// How `record` gets its credential from an issuer.
+fn way_of(record: &Record) -> Result<Way> {
     match activation_decision(&record.proposal.decision)?.1 {
         Some(CreationDecision {
             creation: Creation::Exchange(target),
             ..
-        }) => Ok(target),
+        }) => Ok(Way::Code(target)),
+        Some(CreationDecision {
+            creation: Creation::Mint(target),
+            ..
+        }) => Ok(Way::Key(*target)),
         _ => Err(Error::malformed("secret exchange decision")),
     }
+}
+
+/// Whether the person's decision about `record` has the custodian use one of their keys, which it
+/// checks as it checks the activation of an import.
+pub(super) fn mints(record: &Record) -> Result<bool> {
+    Ok(matches!(
+        activation_decision(&record.proposal.decision)?.1,
+        Some(CreationDecision {
+            creation: Creation::Mint(_),
+            ..
+        })
+    ))
 }
 
 /// Under the handle lock, carry outstanding receipts forward across a rotation.
@@ -389,17 +636,23 @@ pub(super) async fn require_exchange_over(
             Outcome::CasConflict,
             "the rotation before this one is activated and is being finished: try again shortly",
         )),
-        Ended::Unknown { .. } => Err(open_exchange(exchanging.request)),
+        Ended::Unknown { .. } => Err(open_exchange(record, exchanging.request)),
     }
 }
 
 /// What a person can do about an exchange that neither the custodian nor the issuer settles.
-fn open_exchange(request: rtk_types::RequestId) -> Error {
+fn open_exchange(record: &Record, request: rtk_types::RequestId) -> Error {
     Error::Explained {
         outcome: Outcome::OutcomeUnknown { reason: None },
-        reason: format!(
-            "the issuer may have issued a credential that nobody holds. Once you revoked it there, or found none, settle request {request} as `abandoned` with rtk reconcile"
-        ),
+        reason: if matches!(way_of(record), Ok(Way::Key(_))) {
+            format!(
+                "the issuer may have issued a token that nobody holds. It cannot be revoked there, and it expires by itself within 28 hours. Settle request {request} as `abandoned` with rtk reconcile, then put a new secret"
+            )
+        } else {
+            format!(
+                "the issuer may have issued a credential that nobody holds. Once you revoked it there, or found none, settle request {request} as `abandoned` with rtk reconcile"
+            )
+        },
     }
 }
 
@@ -459,6 +712,17 @@ async fn how_ended(
             }
             AttemptReport::Done { created: Some(_) } if over => {
                 retire_copy(context, endpoint, record.policy.handle, &permit).await?;
+                if matches!(way_of(record)?, Way::Key(_)) {
+                    let shown = nothing_returned(
+                        Resolution::Abandoned,
+                        "the secret ended first: the custodian dropped the token unused, and it expires at the issuer",
+                    );
+                    return Ok(if recorded(&runner, endpoint, &permit, shown).await {
+                        Ended::Nothing
+                    } else {
+                        Ended::Unknown { asked }
+                    });
+                }
             }
             AttemptReport::ExchangeRevoked => {
                 let shown = nothing_returned(
@@ -482,11 +746,16 @@ async fn how_ended(
                     Ended::Unknown { asked }
                 });
             }
-            AttemptReport::Done { .. } | AttemptReport::Webhook { .. } | AttemptReport::Unknown => {
-            }
+            AttemptReport::Done { .. }
+            | AttemptReport::Kept { .. }
+            | AttemptReport::Webhook { .. }
+            | AttemptReport::Absent
+            | AttemptReport::Unknown => {}
         }
-        let target = target_of(record)?;
-        if ask_issuer && let Some(url) = target.settlement_url {
+        if ask_issuer
+            && let Way::Code(target) = way_of(record)?
+            && let Some(url) = target.settlement_url
+        {
             asked = true;
             let end = peer(context)?
                 .close_exchange(endpoint.principal(), permit.ext_key, url, target.client_id)
@@ -575,7 +844,7 @@ async fn recorded(
 async fn exchange(
     record: &Record,
     request: IngestRequest,
-    target: ExchangeTarget,
+    way: Way,
     context: &Arc<DispatchContext>,
     activation: &Activation,
     (approval, agreed): (
@@ -588,7 +857,7 @@ async fn exchange(
         match how_ended(record, earlier.request, true, context, &endpoint).await? {
             Ended::Created(answer) => return Ok(*answer),
             Ended::Nothing => {}
-            Ended::Unknown { .. } => return Err(open_exchange(earlier.request)),
+            Ended::Unknown { .. } => return Err(open_exchange(record, earlier.request)),
         }
     }
     let client = endpoint.sequencer().await?;
@@ -614,21 +883,7 @@ async fn exchange(
         )
         .await
         .map_err(|error| Error::refused(error.outcome(), "secret exchange capability"))?;
-    // The journal binds the creation and its issuer, never the code or the credential.
-    let arguments = rtk_codec::to_vec(&(
-        record.policy.handle,
-        record.policy.generation,
-        &target.token_url,
-        &target.client_id,
-        record.policy.digest().map_err(domain)?,
-        target
-            .companion
-            .as_ref()
-            .map(|p| p.digest())
-            .transpose()
-            .map_err(domain)?,
-    ))
-    .map_err(domain)?;
+    let arguments = way.arguments(record)?;
     let id = rtk_types::RequestId::from_bytes(random());
     // Before anything leaves: a crash from here on leaves an exchange that is found again.
     secret_state::save_waiting(
@@ -670,30 +925,60 @@ async fn exchange(
         .claim(&client, record.space, id, Generation(1))
         .await
         .map_err(|error| Error::refused(error.outcome(), "secret exchange claim"))?;
-    let companion = if let Some(other) = &target.companion {
-        let issuer = secret_state::issuer(endpoint.policy_keys(false).await?.as_ref(), record)?;
-        Some(Box::new(IngestRequest {
-            policy: secret_state::policy_bundle(
-                other,
-                &issuer,
-                sdk.now(),
-                sdk.security_bounds().await.map_err(domain)?,
-            )?,
-            ..request.clone()
-        }))
-    } else {
-        None
+    let (target, asked) = match way {
+        Way::Code(target) => {
+            let companion = if let Some(other) = &target.companion {
+                let issuer =
+                    secret_state::issuer(endpoint.policy_keys(false).await?.as_ref(), record)?;
+                Some(Box::new(IngestRequest {
+                    policy: secret_state::policy_bundle(
+                        other,
+                        &issuer,
+                        sdk.now(),
+                        sdk.security_bounds().await.map_err(domain)?,
+                    )?,
+                    ..request.clone()
+                }))
+            } else {
+                None
+            };
+            (
+                target.token_url.clone(),
+                Asked::Code {
+                    companion,
+                    approval,
+                    request: Box::new(request),
+                    target,
+                },
+            )
+        }
+        #[cfg(not(feature = "adapter-cloud"))]
+        Way::Key(_) => {
+            return Err(Error::absent(
+                "secret.adapter.assertion-exchange is not built",
+            ));
+        }
+        #[cfg(feature = "adapter-cloud")]
+        Way::Key(target) => (
+            target.issuer(),
+            Asked::Key {
+                handle: target.key,
+                wanted: issuance(record, request, approval, &target, sdk).await?,
+                uses: crate::notify_worker::SecretUse::new(
+                    context.clone(),
+                    Arc::new(peer(context)?.clone()),
+                ),
+            },
+        ),
     };
     let system = Issuer {
-        companion,
-        approval,
         agreed,
         sdk: sdk.clone(),
         sealed: std::sync::OnceLock::new(),
         peer: peer(context)?,
         creator: record.creator.clone(),
-        request,
         target,
+        asked,
     };
     rtk_env::failpoints::rendezvous("secret.exchange.claimed").await;
     let outcome = Box::pin(runner.run(&client, record.space, id, &system))
@@ -734,8 +1019,6 @@ async fn exchange(
 
 /// The issuer an exchange reaches, through the custodian: its code and credential stay there.
 struct Issuer<'a> {
-    companion: Option<Box<IngestRequest>>,
-    approval: Option<rtk_custodian::ingest::CreationApproval>,
     /// The recipients' yes, and where it is looked at again right before the call.
     agreed: Option<recipients::Agreed>,
     sdk: rtk_sdk::Endpoint,
@@ -744,8 +1027,91 @@ struct Issuer<'a> {
     sealed: std::sync::OnceLock<IngestAnswer>,
     peer: &'a CustodianPeer,
     creator: CreatorContext,
-    request: IngestRequest,
-    target: ExchangeTarget,
+    target: String,
+    asked: Asked,
+}
+
+/// What the custodian is asked to do at the issuer.
+enum Asked {
+    Code {
+        companion: Option<Box<IngestRequest>>,
+        approval: Option<rtk_custodian::ingest::CreationApproval>,
+        request: Box<IngestRequest>,
+        target: ExchangeTarget,
+    },
+    #[cfg(feature = "adapter-cloud")]
+    Key {
+        handle: SecretHandleId,
+        wanted: crate::notify_worker::BoundUse,
+        uses: crate::notify_worker::SecretUse<CustodianPeer>,
+    },
+}
+
+impl Issuer<'_> {
+    /// The answer to the call `permit` allows. The use of a key shows only how it went, and the
+    /// sealed token waits in custody under the same attempt.
+    async fn ask(&self, permit: &EffectPermit) -> Result<IngestAnswer> {
+        match &self.asked {
+            Asked::Code {
+                companion,
+                approval,
+                request,
+                target,
+            } => {
+                self.peer
+                    .exchange(
+                        self.creator.clone(),
+                        ((**request).clone(), companion.clone()),
+                        approval.clone(),
+                        target.clone(),
+                        permit.attempt,
+                        permit.ext_key,
+                    )
+                    .await
+            }
+            #[cfg(feature = "adapter-cloud")]
+            Asked::Key {
+                handle,
+                wanted,
+                uses,
+            } => self.ask_with_key(permit, *handle, wanted, uses).await,
+        }
+    }
+
+    #[cfg(feature = "adapter-cloud")]
+    async fn ask_with_key(
+        &self,
+        permit: &EffectPermit,
+        handle: SecretHandleId,
+        wanted: &crate::notify_worker::BoundUse,
+        uses: &crate::notify_worker::SecretUse<CustodianPeer>,
+    ) -> Result<IngestAnswer> {
+        use crate::notify_worker::Used;
+        let unknown = IngestAnswer::Refused(Outcome::OutcomeUnknown { reason: None });
+        Ok(
+            match uses
+                .perform_once(handle, wanted.clone(), Some(permit))
+                .await
+                .used
+            {
+                Used::Refused(outcome) => IngestAnswer::Refused(outcome),
+                Used::Unknown => unknown,
+                Used::Done(_) => {
+                    match self
+                        .peer
+                        .attempted(self.creator.principal, permit.ext_key)
+                        .await?
+                    {
+                        AttemptReport::Done {
+                            created: Some(answer),
+                        } => *answer,
+                        AttemptReport::Refused(outcome) => IngestAnswer::Refused(outcome),
+                        _ => unknown,
+                    }
+                }
+            },
+        )
+    }
 }
 
 impl ExternalSystem for Issuer<'_> {
@@ -759,7 +1125,14 @@ impl ExternalSystem for Issuer<'_> {
         }
     }
     fn target(&self) -> &str {
-        &self.target.token_url
+        &self.target
+    }
+    #[cfg(feature = "adapter-cloud")]
+    async fn uses(&self, _: Option<rtk_proto::LedgerId>, _: &str, _: &[u8]) -> Option<[u8; 32]> {
+        match &self.asked {
+            Asked::Key { handle, wanted, .. } => wanted.digest(*handle),
+            Asked::Code { .. } => None,
+        }
     }
     async fn call(&self, permit: &EffectPermit, _: &str, _: &[u8]) -> CallResult {
         let response = |answer: &IngestAnswer| ExternalResponse {
@@ -773,18 +1146,7 @@ impl ExternalSystem for Issuer<'_> {
         {
             return CallResult::Refused(response(&IngestAnswer::Refused(error.outcome())));
         }
-        match self
-            .peer
-            .exchange(
-                self.creator.clone(),
-                (self.request.clone(), self.companion.clone()),
-                self.approval.clone(),
-                self.target.clone(),
-                permit.attempt,
-                permit.ext_key,
-            )
-            .await
-        {
+        match self.ask(permit).await {
             Ok(answer @ IngestAnswer::Sealed { .. }) => {
                 let _ = self.sealed.set(answer);
                 CallResult::Done(ExternalResponse {

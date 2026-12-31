@@ -220,7 +220,18 @@ async fn put_streams_the_value_to_the_ingest_socket_and_the_message_carries_only
     .await
     .unwrap();
     let payload = sealed(answer);
+    // The published handle and the held one say the same of the value's past and its uses.
     let declared = |handle: &rtk_types::SecretHandle| {
+        for told in [
+            "the value was exposed to the importing path before sealing",
+            rtk_secrets::labels::carry_assurance(rtk_secrets::custody::CarryMode::S2Bound, false),
+        ] {
+            assert!(
+                handle.labels().iter().any(|label| label == told),
+                "{told}: {:?}",
+                handle.labels()
+            );
+        }
         assert!(
             handle
                 .labels()

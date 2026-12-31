@@ -29,6 +29,26 @@ pub(crate) struct Progress {
     evidence: crate::evidence::Step,
 }
 impl Progress {
+    /// Who signs the pages of it.
+    pub(crate) fn key(&self) -> VerifyingKey {
+        self.key
+    }
+
+    /// The same log goes on under `key`: what was read stays read, and the next page is asked for
+    /// anew.
+    pub(crate) fn go_on_under(&mut self, key: VerifyingKey, nonce: [u8; 32]) {
+        if self.key != key {
+            self.key = key;
+            self.complete = false;
+            self.next.nonce = nonce;
+        }
+    }
+
+    /// When the space's log was last read to its end.
+    pub(crate) fn read_at(&self) -> Option<Timestamp> {
+        self.read.filter(|_| self.complete)
+    }
+
     pub(crate) fn authority(&self) -> Option<&crate::evidence::Authority> {
         self.evidence.authority.as_ref().filter(|_| self.complete)
     }
@@ -138,7 +158,7 @@ impl Custodian {
     // The delivery's asserted sequencer is only a selector. A partner cannot
     // advance even the first cursor without the completed admission below.
     fn reader_key(&self, record: &HandleRecord, home: VerifyingKey) -> Result<VerifyingKey> {
-        let key = record.sequencer.unwrap_or(home);
+        let key = self.newest_key(record.sequencer.unwrap_or(home));
         // Of a space that moved, only the successor speaks, and nobody else for the successor.
         if let Some(followed) = self.followed(&record.space) {
             return if key == followed.key {
@@ -152,7 +172,7 @@ impl Custodian {
                 .inner
                 .partners
                 .get()
-                .is_some_and(|p| p.listed.iter().any(|(k, _)| *k == key))
+                .is_some_and(|p| p.listed.iter().any(|(k, _)| self.newest_key(*k) == key))
         {
             return Err(Outcome::NotAdmitted.into());
         }
@@ -168,66 +188,34 @@ impl Custodian {
         key: VerifyingKey,
         history: &[rtk_broker::ServerKeyRotation],
     ) -> Result<()> {
+        self.follow_history(key, history).await?;
+        self.pin_feed(key)
+    }
+
+    /// Take the signed changes that lead to `key`, this organization's server or a partner's, from
+    /// a file or list that the installation trusts. At process setup only.
+    pub async fn follow_history(
+        &self,
+        key: VerifyingKey,
+        history: &[rtk_broker::ServerKeyRotation],
+    ) -> Result<()> {
         if history.is_empty() {
-            return self.pin_feed(key);
+            return Ok(());
         }
-        let history = history.to_vec();
-        let earlier = self
-            .compute(move || rtk_broker::ServerKeyRotation::predecessors(key, None, history.iter()))
-            .await?
-            .map_err(|_| Error::new(Outcome::SignatureInvalid, "server rotation history"))?;
-        self.pin_feed(key)?;
-        let updated = self
-            .transact(|txn, durable| {
-                let mut changed = Vec::new();
-                for (&space, held) in &durable.state.meta.followed {
-                    if earlier.contains(&held.key) {
-                        let mut next = held.clone();
-                        next.key = key;
-                        txn.meta_mut().followed.insert(space, next.clone());
-                        changed.push((space, next));
-                    }
-                }
-                for (id, held) in &durable.state.handles {
-                    let explicit = held.sequencer.is_some_and(|old| earlier.contains(&old));
-                    let reading = held
-                        .feed
-                        .as_ref()
-                        .is_some_and(|feed| earlier.contains(&feed.key));
-                    if !explicit && !reading {
-                        continue;
-                    }
-                    let record = txn.handle_mut(id).ok_or(Outcome::NotFound)?;
-                    if explicit {
-                        record.sequencer = Some(key);
-                    }
-                    if let Some(feed) = &mut record.feed
-                        && reading
-                    {
-                        feed.key = key;
-                        feed.complete = false;
-                        feed.next.nonce = self.random();
-                    }
-                }
-                Ok(changed)
-            })
-            .await?;
-        self.inner
-            .followed
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .extend(updated);
-        rtk_env::log::note!(
-            Info,
-            rtk_env::log::Step::Custodian,
-            "checked the server rotations and required fresh pages for earlier deliveries"
-        );
-        Ok(())
+        let steps = history.to_vec();
+        let history = steps.clone();
+        self.compute(move || {
+            rtk_broker::ServerKeyRotation::predecessors(key, None, history.iter())
+        })
+        .await?
+        .map_err(|_| Error::new(Outcome::SignatureInvalid, "server rotation history"))?;
+        self.adopt_keys(&steps).await
     }
 
     /// Pin at process setup only. There is no gate request for changing trust.
     pub fn pin_feed(&self, key: VerifyingKey) -> Result<()> {
-        if self.inner.feed_key.get_or_init(|| key) != &key {
+        // After a key change either end of it may be what is installed.
+        if self.newest_key(*self.inner.feed_key.get_or_init(|| key)) != self.newest_key(key) {
             return Err(Error::denied("conflicting authority feed keys"));
         }
         Ok(())
@@ -235,7 +223,7 @@ impl Custodian {
 
     pub(crate) fn feed_key(&self) -> Result<Option<VerifyingKey>> {
         if let Some(key) = self.inner.feed_key.get() {
-            return Ok(Some(*key));
+            return Ok(Some(self.newest_key(*key)));
         }
         // An isolated installation never falls back to gate timestamps,
         // even if its conformance class is temporarily withheld.
@@ -569,7 +557,7 @@ impl Custodian {
         }
         #[cfg(feature = "adapter-platform")]
         if let Some(through) = ended {
-            self.inner.platform_sessions.retire(handle, through).await?;
+            self.retire_platform(handle, through).await?;
         }
         #[cfg(not(feature = "adapter-platform"))]
         let _ = ended;

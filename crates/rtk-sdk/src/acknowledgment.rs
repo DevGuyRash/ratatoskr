@@ -67,9 +67,10 @@ pub(crate) fn members_changed(
     space: SpaceId,
     seq: Seq,
     adds: &[DeviceId],
-    removes: impl Iterator<Item = DeviceId>,
+    removes: &[rtk_proto::DeviceCertificate],
 ) -> Result<()> {
-    for device in removes {
+    for member in removes {
+        let device = crate::chain::slot(tx, space, member.principal, member.device)?;
         tx.delete(MEMBER_SINCE, &member_key(space, device))?;
     }
     for device in adds {
@@ -151,9 +152,11 @@ pub(crate) fn settle(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
         let (receipts, issuers, unknown) = verify(ctx, target, &evidence.acknowledgments)?;
         let recipients = recipients(ctx, &held)?;
         if !recipients.is_empty()
-            && recipients
-                .iter()
-                .all(|device| issuers.iter().any(|(issuer, ..)| issuer == device))
+            && recipients.iter().all(|(p, d)| {
+                issuers
+                    .iter()
+                    .any(|(issuer, person, _)| issuer == d && person == p)
+            })
         {
             ctx.tx.put(
                 ACKNOWLEDGED,
@@ -224,7 +227,10 @@ fn awaits(held: &MessageRecord) -> bool {
             .contains(&BurnTrigger::AfterAck)
 }
 
-fn recipients(ctx: &mut Ctx<'_>, held: &MessageRecord) -> Result<BTreeSet<DeviceId>> {
+fn recipients(
+    ctx: &mut Ctx<'_>,
+    held: &MessageRecord,
+) -> Result<BTreeSet<(PrincipalId, DeviceId)>> {
     let header = &held.header.statement;
     let mut recipients = BTreeSet::new();
     for member in crate::space::roster(ctx, header.space)? {
@@ -232,9 +238,10 @@ fn recipients(ctx: &mut Ctx<'_>, held: &MessageRecord) -> Result<BTreeSet<Device
             Audience::ThreadSubscribers => true,
             Audience::Principals(named) => named.contains(&member.principal),
         };
-        let since = member_since(ctx.tx, header.space, member.device)?.unwrap_or(Seq(0));
+        let slot = crate::chain::slot(ctx.tx, header.space, member.principal, member.device)?;
+        let since = member_since(ctx.tx, header.space, slot)?.unwrap_or(Seq(0));
         if addressed && member.principal != held.sender && since < held.annotation.statement.seq {
-            recipients.insert(member.device);
+            recipients.insert((member.principal, member.device));
         }
     }
     Ok(recipients)
@@ -264,14 +271,21 @@ fn verify(
         };
         if !statement.kind().acknowledges()
             || statement.subject() != &rtk_proto::ReceiptSubject::Message(target)
-            || issuers.iter().any(|(issuer, ..)| *issuer == device)
         {
             continue;
         }
-        let Some(principal) = crate::facts::principal_of(ctx.tx, device)? else {
+        let Some(principal) =
+            crate::facts::signer(ctx.tx, device, |key| receipt.verify(key).is_ok())?
+        else {
             unknown = true;
             continue;
         };
+        if issuers
+            .iter()
+            .any(|(issuer, person, _)| *issuer == device && *person == principal)
+        {
+            continue;
+        }
         if !crate::activation::authorized_report(ctx, principal, statement.kind())? {
             unknown = true;
             continue;

@@ -500,6 +500,11 @@ impl Endpoint {
                 Some(list) => crate::receive::verdict(accept(ctx, list).and_then(|()| {
                     let previous = ctx.tx.get::<PartnerList>(kind::SINGLETON, LATEST)?;
                     list.statement.check_update(previous.as_ref(), ctx.now)?;
+                    // A partner's space goes on under the key that the signed changes lead to
+                    // (§18.1). Another key without them stays another server.
+                    for partner in &list.statement.partners {
+                        crate::server_keys::take(ctx.tx, &partner.broker.server_rotations)?;
+                    }
                     ctx.tx.put(kind::SINGLETON, LATEST, &list.statement)?;
                     Ok(())
                 }))?,

@@ -352,6 +352,11 @@ impl Daemon {
         if let Some(spec) = failpoints {
             command.env("RTK_FAILPOINTS", spec);
         }
+        // Where a test's own PKCS#11 token is.
+        let device = state.join("softhsm2.conf");
+        if device.exists() {
+            command.env("SOFTHSM2_CONF", device);
+        }
         let mut process = Process::spawn(command, &state.join("captures"), "daemon");
         process
             .child

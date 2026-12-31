@@ -446,12 +446,12 @@ impl TwinGate {
         for id in [self.pair.primary, self.pair.twin] {
             next.get_mut(&id)
                 .ok_or_else(|| Error::denied("missing twin lineage"))?
-                .consume(alarm_id(release))?;
+                .settle(alarm_id(release))?;
         }
         if capacity.factor() > 1 {
             next.get_mut(&self.pair.primary)
                 .ok_or_else(|| Error::denied("missing primary"))?
-                .consume(release)?;
+                .settle(release)?;
         }
         *ledgers = next;
         self.pending = None;
@@ -565,7 +565,7 @@ impl TwinGate {
             let l = next
                 .get_mut(&id)
                 .ok_or_else(|| Error::denied("missing twin lineage"))?;
-            l.consume(alarm_id(charge.release))?;
+            l.settle(alarm_id(charge.release))?;
         }
         *ledgers = next;
         self.pending = None;

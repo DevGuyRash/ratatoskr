@@ -178,6 +178,13 @@ pub enum FieldType {
     },
     /// A boolean.
     Boolean,
+    /// At most `items` texts, each of at most `max` bytes.
+    List {
+        /// Maximum number of texts.
+        items: usize,
+        /// Maximum length of one in bytes.
+        max: i64,
+    },
     /// One of the listed values.
     Enum(&'static [&'static str]),
 }
@@ -199,10 +206,29 @@ pub enum FieldRuleSpec {
     SecretDerived,
     /// An issuer-assigned identifier under a declared reviewed scheme.
     Identifier {
-        /// The scheme (`uuid-v4`, `monotonic-integer`, `recomputed`).
-        scheme: &'static str,
+        /// The scheme.
+        scheme: IdentifierSpec,
         /// Its secret-conditional capacity in bits.
         capacity_bits: u32,
+    },
+}
+
+/// A reviewed scheme an issuer assigns an identifier by. The field's own type states the value space
+/// of all but the last.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IdentifierSpec {
+    /// A random UUID.
+    UuidV4,
+    /// A counter up to the field's maximum.
+    MonotonicInteger,
+    /// A server time within the field's range.
+    Timestamp,
+    /// One of the field's values.
+    Enumeration,
+    /// The parameter `from` of the same request.
+    Recomputed {
+        /// The parameter's name.
+        from: &'static str,
     },
 }
 
@@ -228,6 +254,11 @@ pub struct HttpOperation {
     pub json_body: bool,
 }
 
+/// What the two symbols of a credential predicate say. One bit leaves no symbol for a failed call
+/// (Appendix G), so the lower one names both of its meanings and never reads as a plain "no".
+pub const MATCH: &str = "match";
+pub const NO_MATCH: &str = "no match, or the call failed";
+
 /// A deliberately admitted charged credential predicate (C2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PredicateSpec {
@@ -248,6 +279,9 @@ pub struct OperationManifest {
     pub class: MraClass,
     /// Whether the operation is safe to execute twice (a read).
     pub safe_idempotent: bool,
+    /// What it releases verified under a public key the policy names, whatever answered: it
+    /// carries no candidate value (§7.11 Tier L).
+    pub verified: bool,
     /// Its typed parameters.
     pub params: &'static [ParamSpec],
     /// A document the operation consumes, bound by `content_sha256`, up to this many bytes.
@@ -304,6 +338,21 @@ pub struct AuthorityListing {
     /// The identifier field of each element.
     pub id: &'static str,
 }
+impl AuthorityListing {
+    /// The listing's request, with the credential.
+    pub(crate) fn request(&self) -> super::HttpPlan {
+        super::HttpPlan {
+            method: ::http::Method::GET,
+            path: self.path.to_owned(),
+            headers: vec![(
+                ::http::header::ACCEPT,
+                ::http::HeaderValue::from_static("application/json"),
+            )],
+            body: Vec::new(),
+            credential: true,
+        }
+    }
+}
 impl AdapterManifest {
     /// The operation named `name`, or `secret-use-denied: outside adapter`.
     pub fn operation(&self, name: &str) -> Result<&'static OperationManifest> {
@@ -317,11 +366,13 @@ impl AdapterManifest {
 impl OperationManifest {
     /// Every field the operation releases is a boolean or one of its enumerated values: its
     /// release comes from a public alphabet whatever the destination answers, so it can carry
-    /// no candidate value (§7.11 Tier L).
+    /// no candidate value (§7.11 Tier L). Neither can one that verified under the policy's key.
     pub(crate) fn closed_release(&self) -> bool {
-        self.projection
-            .iter()
-            .all(|field| matches!(field.ty, FieldType::Boolean | FieldType::Enum(_)))
+        self.verified
+            || self
+                .projection
+                .iter()
+                .all(|field| matches!(field.ty, FieldType::Boolean | FieldType::Enum(_)))
     }
     /// The schema's entire response alphabet, including sealed and error symbols, with one
     /// fixed timing bucket. A projection too large for Q_L cannot be made a charged channel.
@@ -408,7 +459,10 @@ impl OperationManifest {
             }
             return Ok(Projection::new(
                 self.name,
-                vec![(predicate.field, ProjectedValue::Boolean(symbol == 1))],
+                vec![(
+                    predicate.field,
+                    ProjectedValue::Text(if symbol == 1 { MATCH } else { NO_MATCH }.to_owned()),
+                )],
             ));
         }
         if symbol == 0 {
@@ -452,6 +506,8 @@ impl OperationManifest {
                     }
                     ProjectedValue::Text(String::from_utf8(bytes).map_err(|_| fixed_error())?)
                 }
+                // No list has an alphabet small enough to be charged.
+                FieldType::List { .. } => return Err(alphabet_error()),
             };
             fields.push((field.name, value));
         }
@@ -496,6 +552,8 @@ pub enum ProjectedValue {
     Integer(i64),
     /// A boolean.
     Boolean(bool),
+    /// Texts, in the order the destination gave them.
+    List(Vec<String>),
 }
 impl ProjectedValue {
     /// The canonical bytes compared under twin gating.
@@ -510,6 +568,8 @@ impl ProjectedValue {
                     b"false".to_vec()
                 }
             }
+            // The brackets and quotes keep one list from reading as another.
+            Self::List(_) => self.json().to_string().into_bytes(),
         }
     }
     fn json(&self) -> serde_json::Value {
@@ -517,6 +577,7 @@ impl ProjectedValue {
             Self::Text(s) => serde_json::Value::from(s.clone()),
             Self::Integer(n) => serde_json::Value::from(*n),
             Self::Boolean(b) => serde_json::Value::from(*b),
+            Self::List(texts) => serde_json::Value::from(texts.clone()),
         }
     }
 }
@@ -650,6 +711,34 @@ pub(crate) fn encode_segment(value: &str) -> String {
     out
 }
 
+fn bounded(value: &str, max: i64) -> bool {
+    value.len() as i64 <= max
+        && !value
+            .chars()
+            .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+}
+
+#[cfg(feature = "adapter-reference")]
+pub(crate) fn project_list(
+    object: &serde_json::Map<String, serde_json::Value>,
+    spec: &FieldSpec,
+) -> Result<Vec<String>> {
+    let FieldType::List { items, max } = spec.ty else {
+        return Err(fixed_error());
+    };
+    object
+        .get(spec.name)
+        .and_then(serde_json::Value::as_array)
+        .filter(|texts| texts.len() <= items)
+        .ok_or_else(fixed_error)?
+        .iter()
+        .map(|text| match text.as_str() {
+            Some(text) if bounded(text, max) => Ok(text.to_owned()),
+            _ => Err(fixed_error()),
+        })
+        .collect()
+}
+
 pub(crate) fn project_text(
     object: &serde_json::Map<String, serde_json::Value>,
     spec: &FieldSpec,
@@ -659,14 +748,7 @@ pub(crate) fn project_text(
         .and_then(serde_json::Value::as_str)
         .ok_or_else(fixed_error)?;
     match spec.ty {
-        FieldType::Text { max }
-            if value.len() as i64 <= max
-                && !value
-                    .chars()
-                    .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t')) =>
-        {
-            Ok(value.to_owned())
-        }
+        FieldType::Text { max } if bounded(value, max) => Ok(value.to_owned()),
         FieldType::Enum(values) if values.contains(&value) => Ok(value.to_owned()),
         _ => Err(fixed_error()),
     }

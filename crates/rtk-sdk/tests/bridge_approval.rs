@@ -7,7 +7,8 @@ use rtk_policy::{Right, SpaceTemplate};
 use rtk_proto::{ApprovalDecision, ApprovalScope, Audience, BridgeMode, PrincipalKind};
 use rtk_sdk::{BridgeAttachment, BrokerClient, SpaceKind, space_management::PolicyChange};
 use rtk_types::{
-    DurationMs, E3Stance, HasOutcome, Outcome, PrincipalId, RegistrationId, Seq, WakeLevel,
+    DurationMs, E3Stance, Generation, HasOutcome, Outcome, PrincipalId, RegistrationId, Seq,
+    WakeLevel,
 };
 
 fn attachment(bridge: PrincipalId, attacher: PrincipalId, pki: &Pki) -> BridgeAttachment {
@@ -366,5 +367,115 @@ async fn a_made_up_request_under_a_registration_changes_nothing() {
     }
     for client in [a, b, d] {
         client.close().await;
+    }
+}
+
+/// §7.11, "two-signer for large use-count top-ups": the second signature is that of a person who may
+/// share secrets in the space. It is asked for once, counts for these uses alone and stays spent on
+/// them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn whoever_may_share_secrets_gives_the_second_signature_under_a_top_up() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 7301, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 7302, PrincipalKind::Human).await;
+    introduce(&alice, &bob).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    let space = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    join(&pki, &alice, &a, &bob, space).await;
+    let through = async |member: &Member, seq: Seq| {
+        eventually(&member.endpoint, || async {
+            member.endpoint.space_info(space).await.unwrap().cursor >= seq
+        })
+        .await;
+    };
+    let could = async || {
+        let endpoint = &alice.endpoint;
+        endpoint.can_second_top_up(space, alice.principal).await
+    };
+    let share = async |may: bool| {
+        let view = alice.endpoint.authority_view(space, bob.principal).await;
+        let mut rights = view.unwrap().rights;
+        let right = Right::new("secret:share").unwrap();
+        if may {
+            rights.insert(right);
+        } else {
+            rights.remove(&right);
+        }
+        let rules = rtk_sdk::AuthorityRules {
+            rights: Some(rights),
+            ..Default::default()
+        };
+        let endpoint = &alice.endpoint;
+        let sent = endpoint.publish_authority(space, bob.principal, rules);
+        let seq = a.wait_accepted(sent.await.unwrap(), WAIT).await.unwrap();
+        through(&alice, seq).await;
+        through(&bob, seq).await;
+    };
+    share(false).await;
+    assert!(!could().await.unwrap(), "an approver who may not share");
+    share(true).await;
+    assert!(could().await.unwrap());
+
+    let top_up = |added| rtk_sdk::SecretTopUpAsk {
+        handle: rtk_types::SecretHandleId::from_bytes([3; 16]),
+        generation: Generation(2),
+        creator: alice.principal,
+        first: 10,
+        added,
+        count: 10 + added,
+        proposal: rtk_types::ProposalId::from_bytes([4; 16]),
+        expires: pki.now().saturating_add(DurationMs::from_mins(30)),
+    };
+    let wanted = top_up(500);
+    let second = async |ask: &rtk_sdk::SecretTopUpAsk| {
+        let endpoint = &alice.endpoint;
+        endpoint
+            .secret_top_up_approval(&a, space, ask.clone(), WAIT)
+            .await
+            .unwrap()
+    };
+    for _ in 0..2 {
+        assert_eq!(second(&wanted).await, rtk_sdk::SecretApproval::Asked);
+    }
+    through(&bob, alice.endpoint.space_info(space).await.unwrap().cursor).await;
+    let mut asks = bob.endpoint.approval_asks(space).await.unwrap();
+    assert_eq!(asks.len(), 1, "one question for one top-up");
+    let ask = asks.remove(0);
+    for told in ["add 500 uses", "first given 10 uses", "510 times in all"] {
+        assert!(ask.rendered.contains(told), "{}", ask.rendered);
+    }
+    let until = pki.now().saturating_add(DurationMs::from_mins(10));
+    let proposed = bob
+        .endpoint
+        .approve(ask.request, ApprovalDecision::Approve, until);
+    let Err(rtk_sdk::SdkError::CeremonyRequired(proposal)) = proposed.await else {
+        panic!("a top-up is seconded by a ceremony");
+    };
+    let confirmed = common::confirmed(&bob, proposal).await;
+    let sent = bob.endpoint.approve_with_ceremony(proposal, confirmed);
+    let answer = b.wait_accepted(sent.await.unwrap(), WAIT).await.unwrap();
+    through(&alice, answer).await;
+    let more = alice
+        .endpoint
+        .secret_top_up_approval(&a, space, top_up(501), WAIT)
+        .await;
+    assert_ne!(
+        more.ok(),
+        Some(rtk_sdk::SecretApproval::Approved(bob.principal)),
+        "a yes to 500 uses is none to 501"
+    );
+    for _ in 0..2 {
+        assert_eq!(
+            second(&wanted).await,
+            rtk_sdk::SecretApproval::Approved(bob.principal)
+        );
     }
 }

@@ -131,6 +131,7 @@ impl Gate<'_> {
             revoked: [state.revoked, revoked].concat(),
             revocation_as_of: state.revocation_as_of,
             grant: record.grant(self.name).cloned(),
+            confirmed: None,
         })
     }
 }

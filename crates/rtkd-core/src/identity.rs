@@ -891,47 +891,11 @@ async fn member_rounds(runtime: &Arc<EndpointRuntime>, agents: &crate::api::Agen
 /// little a turn that ends just after one, and the member would stay for another whole interval. A
 /// turn further away is left to a later round.
 async fn take_turn(endpoint: Arc<EndpointRuntime>) {
-    use rtk_env::log::{Step, note};
-    let until = tokio::time::Instant::now() + MAINTENANCE_INTERVAL;
-    loop {
-        let left = match endpoint.endpoint().next_departure_turn().await {
-            Ok(Some(left)) => left,
-            Ok(None) => return,
-            Err(error) => {
-                note!(
-                    Warn,
-                    Step::Enrollment,
-                    "could not determine the next removal turn",
-                    outcome = error.outcome()
-                );
-                return;
-            }
-        };
-        let began = tokio::time::Instant::now();
-        if left > until.saturating_duration_since(began) || left.is_zero() {
-            return;
-        }
-        tokio::time::sleep_until(began + left).await;
-        note!(
-            Wait,
-            Step::Enrollment,
-            "next eligible member removal",
-            limit = left,
-            elapsed = began.elapsed()
-        );
-        let Ok(client) = endpoint.sequencer().await else {
-            return;
-        };
-        if let Err(error) = endpoint.endpoint().remove_departed(&client).await {
-            note!(
-                Warn,
-                Step::Enrollment,
-                "member removal pass failed",
-                outcome = error.outcome()
-            );
-        }
-        // This pass can change both the roster and our place in another removal.
-        // Recompute through the end of this interval, even after a refusal.
+    if let Ok(client) = endpoint.sequencer().await {
+        endpoint
+            .endpoint()
+            .take_departure_turns(&client, MAINTENANCE_INTERVAL)
+            .await;
     }
 }
 

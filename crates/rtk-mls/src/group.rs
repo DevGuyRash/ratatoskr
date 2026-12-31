@@ -547,13 +547,25 @@ impl Group {
         device: DeviceId,
         v: &Validation<'_>,
     ) -> Result<Vec<u8>, Error> {
+        self.remove_leaf(p, signer, header, (None, device), v)
+    }
+
+    /// A device number is scoped to its principal across homes (§18.1).
+    pub fn remove_leaf<K: MlsKv>(
+        &self,
+        p: &Provider<'_, K>,
+        signer: &DeviceSigner,
+        header: &SignedHeader,
+        (principal, device): (Option<rtk_types::PrincipalId>, DeviceId),
+        v: &Validation<'_>,
+    ) -> Result<Vec<u8>, Error> {
         let mut group = self.operational(p, v)?;
         let own = self.own(&group, signer, v)?;
         let mut target = None;
         for member in group.members() {
-            if v.recorded_credential(&member.credential, &member.signature_key)?
-                .device
-                == device
+            let cert = v.recorded_credential(&member.credential, &member.signature_key)?;
+            if principal.is_none_or(|id| id == cert.principal)
+                && cert.device == device
                 && target.replace(member.index).is_some()
             {
                 return Err(Error::Refused(Outcome::PolicyDenied));

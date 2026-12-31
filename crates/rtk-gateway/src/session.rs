@@ -3,7 +3,7 @@
 //! §8.5), owned by the gateway's own process.
 use crate::{Error, Result};
 use rtk_sdk::services::{
-    crypto::{self, ComputePool, KeyClass, KeyStore, SigningKey, VerifyingKey},
+    crypto::{self, ComputePool, KeyClass, KeyStore, SigningKey},
     env::Clock,
     mls, policy,
     store::EndpointStore,
@@ -41,10 +41,6 @@ impl Trust {
         Ok(self.0.fingerprint()?)
     }
 
-    pub fn broker_key(&self) -> VerifyingKey {
-        self.0.broker.broker
-    }
-
     pub fn connector(&self, clock: Arc<dyn Clock>) -> Result<WssConnector> {
         self.0
             .connector(clock)
@@ -75,7 +71,7 @@ impl Trust {
         })?;
         let path = state.join("endpoint.db");
         let store = pool.submit(move || EndpointStore::open(path))?.await??;
-        Ok(Endpoint::open_or_create(
+        let endpoint = Endpoint::open_or_create(
             store,
             EndpointConfig {
                 keystore: keys,
@@ -93,7 +89,10 @@ impl Trust {
                 wake: Default::default(),
             },
         )
-        .await?)
+        .await?;
+        // A connection file issued after the server replaced its keys carries the signed changes.
+        endpoint.take_installed_changes(&self.0.broker).await?;
+        Ok(endpoint)
     }
 }
 

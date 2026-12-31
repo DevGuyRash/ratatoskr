@@ -313,6 +313,7 @@ pub async fn answer_gate(custodian: &Custodian, call: GateCall) -> GateAnswer {
             .feed_query(handle, true)
             .await
             .unwrap_or_else(refused),
+        GateCall::FollowKeys(news) => custodian.follow_keys(&news).await.unwrap_or_else(refused),
         GateCall::Follow { space, moves } => {
             custodian.follow(space, moves).await.unwrap_or_else(refused)
         }
@@ -481,9 +482,35 @@ pub async fn answer_gate(custodian: &Custodian, call: GateCall) -> GateAnswer {
             handle,
             generation,
             creator,
-            client_id,
+            client_id: None,
+            propagation: Some(bound),
+            tell: _,
         } => custodian
-            .retire_replaced(creator, handle, generation, client_id.as_deref())
+            .probe_replaced(
+                creator,
+                handle,
+                crate::ingest::version_id(handle, generation),
+                bound,
+            )
+            .await
+            .map_or_else(refused, |()| GateAnswer::Done),
+        GateCall::RetireReplaced {
+            propagation: Some(_),
+            ..
+        } => GateAnswer::Refused(rtk_types::Outcome::Malformed),
+        GateCall::RetireReplaced {
+            handle,
+            generation,
+            creator,
+            client_id,
+            propagation: None,
+            tell,
+        } => custodian
+            .retire_replaced(creator, handle, generation, client_id.as_deref(), tell)
+            .await
+            .map_or_else(refused, |()| GateAnswer::Done),
+        GateCall::IssuerConfirmed { entry, key } => custodian
+            .issuer_confirmed(&entry, &key)
             .await
             .map_or_else(refused, |()| GateAnswer::Done),
         GateCall::Recovery {
@@ -516,11 +543,11 @@ pub async fn answer_gate(custodian: &Custodian, call: GateCall) -> GateAnswer {
         GateCall::Explain { handle } => custodian
             .explain_page(handle, None)
             .await
-            .map_or_else(refused, GateAnswer::Explained),
+            .map_or_else(refused, |held| GateAnswer::Explained(Box::new(held))),
         GateCall::ExplainPage { handle, after } => custodian
             .explain_page(handle, Some(after))
             .await
-            .map_or_else(refused, GateAnswer::Explained),
+            .map_or_else(refused, |held| GateAnswer::Explained(Box::new(held))),
         GateCall::Classify { uses, mut evidence } => {
             crate::adapter::registry::observe_operations(&uses, &mut evidence);
             custodian.inner.designations.classify(&uses, &mut evidence);
@@ -658,6 +685,10 @@ pub async fn answer_gate(custodian: &Custodian, call: GateCall) -> GateAnswer {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone(),
         },
+        GateCall::Assurance { principal, space } => custodian
+            .assurance(principal, space)
+            .await
+            .map_or_else(refused, GateAnswer::Assurance),
         GateCall::Conformance => custodian
             .statement()
             .map_or_else(refused, GateAnswer::Conformance),

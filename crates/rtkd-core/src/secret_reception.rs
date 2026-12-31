@@ -727,7 +727,13 @@ pub(crate) async fn take_in(
         .now()
         .saturating_add(rtk_types::DurationMs::from_mins(1));
     let (cell, _) = custodian
-        .isolated_cell(confined, endpoint.principal(), key.verifying_key(), until)
+        .isolated_cell(
+            confined,
+            endpoint.principal(),
+            key.verifying_key(),
+            until,
+            0,
+        )
         .await?;
     let taken = custodian.accept_in_cell(payload, facts, cell).await;
     if let Err(error) = custodian.gate(GateCall::DestroyCell { cell }).await {
@@ -869,6 +875,92 @@ pub(crate) fn feed_error(error: rtk_sdk::SdkError) -> Error {
             "check space membership and the signed partner lists installed on this device and its custodian",
         ),
         _ => domain(error),
+    }
+}
+
+/// How long a use waits for a server that this device has no connection to.
+#[cfg(any(feature = "notify", feature = "egress-proxy"))]
+const AWAY: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Whether this device has no connection to its server now. One that stopped at something it could
+/// not apply is not away: what it holds back may be the end of a secret.
+#[cfg(any(feature = "notify", feature = "egress-proxy"))]
+async fn away(runtime: &EndpointRuntime) -> bool {
+    use rtk_sdk::ClientStatus::{Connecting, Disconnected};
+    matches!(
+        runtime.broker_status().await,
+        None | Some(Connecting | Disconnected(_))
+    )
+}
+
+/// `read` what ended before a use of a secret. A use that acts on nothing outside and takes nothing
+/// from a shared count goes on while the server is away, `None`, with what was read last: the
+/// custodian refuses it once that is older than the secret allows. A shared count is spent only
+/// there (§7.11 "Budgets").
+#[cfg(any(feature = "notify", feature = "egress-proxy"))]
+pub(crate) async fn read_for_use<T>(
+    runtime: &EndpointRuntime,
+    budget: rtk_secrets::budget::BudgetMode,
+    effect: rtk_types::EffectClass,
+    read: impl Future<Output = Result<T>>,
+) -> Result<Option<T>> {
+    let error = if away(runtime).await {
+        match tokio::time::timeout(AWAY, read).await {
+            Ok(Ok(read)) => return Ok(Some(read)),
+            Ok(Err(error)) => error,
+            Err(_) => Error::refused(
+                Outcome::TargetUnavailable,
+                "this device has no connection to the server of the secret's space",
+            ),
+        }
+    } else {
+        match read.await {
+            Ok(read) => return Ok(Some(read)),
+            Err(error) => error,
+        }
+    };
+    if !away(runtime).await {
+        return Err(error);
+    }
+    match (budget, effect) {
+        (rtk_secrets::budget::BudgetMode::Sequenced, _) => Err(Error::refused(
+            Outcome::SecretBudgetUnreachable,
+            "the uses of this secret are counted in its space, whose server can't be reached",
+        )),
+        (_, rtk_types::EffectClass::E1) => Ok(None),
+        _ => Err(error),
+    }
+}
+
+/// Tell the secret's space of a use. What acted outside or took from a shared count is told before
+/// the caller goes on. Any other use needs no server, so while that is away its record waits in the
+/// durable outbox.
+#[cfg(any(feature = "notify", feature = "egress-proxy"))]
+pub(crate) async fn tell_use(
+    runtime: &EndpointRuntime,
+    space: rtk_types::SpaceId,
+    ledger: &rtk_proto::Signed<rtk_custodian::UseLedgerEntry>,
+) -> Result<()> {
+    let entry = &ledger.statement;
+    let waits = entry.attempt.is_none()
+        && !matches!(
+            entry.stamp,
+            Some(rtk_secrets::budget::SpendStamp::Sequenced { .. })
+        );
+    if waits && away(runtime).await {
+        return crate::ops::secret::queue_ledger(runtime.endpoint(), space, ledger)
+            .await
+            .map(drop);
+    }
+    let client = runtime.sequencer().await?;
+    match crate::ops::secret::post_ledger(runtime.endpoint(), &client, space, ledger).await {
+        // Queued under its own key all the same.
+        Err(_) if waits && away(runtime).await => {
+            crate::ops::secret::queue_ledger(runtime.endpoint(), space, ledger)
+                .await
+                .map(drop)
+        }
+        told => told.map(drop),
     }
 }
 

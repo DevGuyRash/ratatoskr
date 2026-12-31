@@ -14,7 +14,7 @@ use rtk_types::{
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// A question of the §20 table, in its order.
 #[derive(
@@ -515,6 +515,9 @@ pub struct SecretAnswer {
     pub bits_spent: f64,
     pub bits_remaining: f64,
     pub lifetime_cap: u32,
+    /// The custodian's signed statement of that ledger, base64 of its canonical encoding. A later
+    /// one of the same lineage never shows less spent.
+    pub leak_ledger: String,
     /// The handle's own normative statements, one for every class of use it allows.
     pub statements: Vec<String>,
     pub use_ledger: Vec<SecretUseEntry>,
@@ -810,6 +813,9 @@ pub struct UnknownAnswer {
 pub struct GuaranteeLine {
     #[serde(default)]
     pub conditions: crate::guarantees::ConditionStates,
+    /// By condition: what was looked at and when, with its bound, or why nobody can look.
+    #[serde(default)]
+    pub bases: BTreeMap<String, crate::basis::Basis>,
     pub id: String,
     pub statement: String,
     /// `false` when a bound or condition fails; `null` when some condition was not checked or
@@ -838,6 +844,12 @@ impl GuaranteeLine {
             .collect();
         Self {
             conditions,
+            bases: view
+                .record
+                .conditions
+                .iter()
+                .filter_map(|c| Some((c.name.clone(), c.basis.clone()?)))
+                .collect(),
             id: view.record.id.clone(),
             statement: view.record.statement.clone(),
             in_force: if view.is_unavailable() && view.evidence_label != "unproven in this build" {
@@ -1004,7 +1016,7 @@ impl SecurityAnswer {
         ));
         for member in &answer.roster {
             text.push_str(&format!(
-                "\n- {} on {}: admitted by {}{}; key {}",
+                "\n- {} on {}: admitted by {}{}; key {}{}",
                 member.principal,
                 member.device,
                 member.admission,
@@ -1014,6 +1026,9 @@ impl SecurityAnswer {
                     ""
                 },
                 member.key_custody,
+                crate::platform::custody_warning(member.custodian_class)
+                    .map(|warning| format!("; {warning}"))
+                    .unwrap_or_default(),
             ));
         }
         text.push_str("\nOperator statement: ");
@@ -1383,9 +1398,17 @@ impl SecurityAnswer {
                     text.push_str(". ");
                     text.push_str(&line.statement);
                 }
-                if !line.unchecked.is_empty() {
-                    text.push_str(". Not checked here: ");
-                    text.push_str(&line.unchecked.join(", "));
+                for (name, holds) in &line.conditions {
+                    let state = match (holds, line.bases.get(name)) {
+                        (Some(true), _) => "holds",
+                        (Some(false), _) => "does not hold",
+                        (None, Some(basis)) if !basis.observable => "cannot be observed",
+                        (None, _) => "not known",
+                    };
+                    text.push_str(&format!("\n  {name}: {state}"));
+                    if let Some(basis) = line.bases.get(name) {
+                        text.push_str(&format!(" ({basis})"));
+                    }
                 }
                 text
             })

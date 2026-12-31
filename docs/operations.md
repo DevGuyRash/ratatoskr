@@ -123,13 +123,21 @@ Check the expiry shown for the certificate served to members, including with ACM
 
 Stop the server, its operator daemon and any separately started broker. On the original installation run `rtkd server rotate-keys --dir SERVER`. If interrupted after the private keys changed, run it again with `--resume` to publish the same step. Keep the public `SERVER/server-keys.rce` from each step in order. Only the most recent one stays at that path. Keep `broker.seed` private. Protect or destroy earlier backups as appropriate because copies made before the change still contain the retired signing keys.
 
-Give the public step to every existing member and independent witness. Stop the corresponding service and run `rtkd server follow-keys --state-dir STATE --change server-keys.rce`, adding `--witness` on a witness. Use the state directory passed when starting that service. Repeat in order for any missed steps. A different predecessor or an altered step is refused. The witnesses keep their previous heads. Restart them first, then the server and member daemons. Run `rtkd server check --dir SERVER` and confirm the witness count. Make a fresh backup. New installations use the new connection file and fingerprint.
+Give the public step to every independent witness first. Stop the witness, run `rtkd server follow-keys --state-dir STATE --change server-keys.rce --witness` with the state directory it starts with, and start it again. Repeat in order for any missed steps. A different predecessor or an altered step is refused. The witnesses keep their previous heads. Then start the server and run `rtkd server check --dir SERVER` to confirm the witness count. Make a fresh backup. New installations use the new connection file and fingerprint.
+
+Members do nothing. When a member's daemon connects, the server shows it the signed changes, and the daemon goes on under the new key and writes a line about it to its log. It follows a change that both keys signed and, where its organization has independent witnesses, that enough of them confirm by signing the log under its new key. A member who was away follows several changes at once. Anything else that claims the server's place is refused. A stopped member can also take a step as a file, with the same command without `--witness`.
+
+What the old key signed before the change can still be checked, because the change names it: the server signs the root of a list of every message position and journal it had vouched for, and keeps the list in `broker/key-cut-*.rce`. Keep these files with the server's backups. A signature that the old key makes afterwards is not on the list and counts for nothing.
+
+For a cluster, stop every node. On the first one run `rtkd server rotate-node-keys --config broker.toml`. Copy its new `cluster.seed` privately to each other node, into another directory than the node's own, and run the same command there with `--cluster-seed FILE`. Start the nodes when all have changed and the witnesses have a step.
 
 The connection file now carries the signed changes in order. The member's own custodian reads them on restart. For an installed service, compare the new connection fingerprint independently, then give the installer `--broker SERVICE=connection.toml`. For a separate custodian run `rtkd remote-custodian trust --state-dir DIR --connection connection.toml --fingerprint FINGERPRINT` on its own machine. Restart the affected services. A custodian checks the signatures before moving existing deliveries to the current signer. It keeps the journal positions and spent allowances and waits for a fresh page from the new signer.
 
+Give each partner organization the new connection file as well. Its administrator signs a new partner list from it with `rtkd org-root partners`. The members and custodians there then accept the new key, because the file carries the signed changes. A new key without them counts as another server. The partner's own server also needs a new peer entry for the key.
+
 Organization root changes use the separate threshold procedure. The daemon includes the signed rotations with evidence for a device. A separated custodian starts with its own root pin, checks each new step and retains the latest verified root. For a replacement after compromise, compare and install the new pin independently.
 
-This procedure assumes control of the original standalone server and both signers. It changes neither the organization root nor the TLS certificate. If control of the machine was lost, verify the replacement independently before trusting it. A signature from a stolen key cannot establish who has control.
+This procedure assumes control of the original server and all its signers. It changes neither the organization root nor the TLS certificate. If control of the machine was lost, verify the replacement independently before trusting it. A signature from a stolen key cannot establish who has control.
 
 ## Let people and agents join
 
@@ -1176,6 +1184,24 @@ One production destination raises the entire secret to SC-1 unless the creator s
 
 On a handle, `kind: creator-declared` means custody could not corroborate the declared kind from the value's format. Only a format that identifies a single kind counts as corroboration. A corroborated format alone establishes neither the issuer's permissions nor hardware attestation. A refused operation can appear as `unknown-use` in the use ledger. A refusal before journaling carries no attempt ID or spend stamp.
 
+## Use a smartcard or an HSM with a PIN in custody
+
+On Linux, a custodian built with `adapter-pkcs11` can keep the PIN of a card and let the card's own key sign files for an agent, which never sees the PIN.
+
+1. On the custodian's machine, install OpenSC (`/usr/bin/pkcs11-tool`) and the vendor's module. The module and every folder above it must belong to root or to the custodian's account, without symlinks and without write access for others.
+2. Allow the module in `custody-policy.json`, for example `"devices": ["/usr/lib/vendor/pkcs11.so"]`, and restart the custodian. No policy or request can name another path.
+3. Put the PIN with a bound use of `pkcs11` and its operation `sign`. Fix `namespace`, `token` (the token's label), `key_id` (in hexadecimal) and `public_key` (an OpenSSH line, P-256 or Ed25519) to one value each. The destination is an executable with the module's SHA-256 as `digest` and no arguments. After an update of the module, put the PIN again with the new digest.
+
+The answer is an OpenSSH signature that verified under `public_key`, so `ssh-keygen -Y verify` checks it. If the card refuses the PIN, the custodian doesn't try that PIN again until it restarts, because a card locks after a few wrong ones. Put the right PIN instead.
+
+## Put a key that a passphrase protects
+
+`rtk secret put --value-file KEYFILE --passphrase` asks for the passphrase and gives both to the custodian, which opens the OpenSSH key and keeps the bare Ed25519 key under its own handle. The passphrase is not kept. A wrong one answers `decrypt-failed`.
+
+## Give a tool its placeholder in a file or on its input
+
+`rtk run --secret-file NAME=HANDLE@ORIGIN` puts the placeholder into a file in the tool's own cell and that file's path into the variable `NAME`. `--secret-stdin HANDLE@ORIGIN` puts the placeholder on the tool's standard input. Use them for a program that reads its password there instead of from a variable. The secret's policy still decides where the value goes in the request: a header, basic authentication or a form field.
+
 ## Paired exchange
 
 A reviewed twin read requires two different authorization codes for the same subject and scope. Upload both directly to the custodian in one message, each as a code optionally followed by LF and its PKCE verifier. Separate the two entries with two LF bytes. Leave off the trailing newline. The ordinary single-code format stays unchanged. No production operation currently has the required signed release review.
@@ -1190,11 +1216,27 @@ To keep the same partitioned limit across rotations, set `policy.budget` to `{"m
 
 ### Revoking a replaced key
 
-On the creating device, run `rtk secret retire --args '{"handle":"HANDLE","generation":1}'` to record a report about a frozen generation. It stays in the sum as “claimed revoked”. For an exchange with a [settlement endpoint](#when-an-exchange-ends-without-an-answer), add `"client_id":"PUBLIC_CLIENT_ID"` to ask that issuer to revoke the old credential. This closes both keys of an exchanged pair. Only an authenticated answer for the original issuance or an enforced issuer expiry removes a term. A failed request can be retried. Check the count in the result and the remaining terms with `rtk secret get --args '{"handle":"HANDLE"}'` or `rtk explain secret HANDLE`. The new generation stays in use.
+On the creating device, run `rtk secret retire --args '{"handle":"HANDLE","generation":1}'` to record a report about a frozen generation. It stays in the sum as “claimed revoked”. For an exchange with a [settlement endpoint](#when-an-exchange-ends-without-an-answer), add `"client_id":"PUBLIC_CLIENT_ID"` to ask that issuer to revoke the old credential. This closes both keys of an exchanged pair. Once the issuer has confirmed that, your handle and those of everybody the secret was shared with say so. If the issuer has no such endpoint, revoke the old credential there yourself, look up how long the issuer says that takes to spread, and add `"propagation_seconds":SECONDS` instead of `client_id`. Your custodian then sends the old value, at times nobody can predict, to every destination it had, always with a read it was used for before. Once all of them have answered 401 without a break for that time, the term shows “probe-evidenced, not issuer-confirmed”. It stays in the sum, because a destination could tell such a try from a real use. A destination without a read that the custodian can repeat makes the request fail. Only an authenticated answer for the original issuance or an enforced issuer expiry removes a term. A failed request can be retried. Check the count in the result and the remaining terms with `rtk secret get --args '{"handle":"HANDLE"}'` or `rtk explain secret HANDLE`. The new generation stays in use.
 
 ## Ending a shared credential
 
 Use `rtk explain secret HANDLE` to check what this device knows, even if you gave away every use. A missing ledger leaves other devices’ activity unknown. Neither `rtk secret revoke HANDLE` nor burning the message undoes disclosure. If an agent could use it in containment, a destination echoed it, scrubbing matched it, it was readable, or you are unsure, rotate the credential at its source.
+
+## Have a cloud provider issue a token
+
+A build with `adapter-cloud`, as the released one is, keeps the private key of a Google Cloud service account or a Microsoft Entra application in custody and has the provider issue access tokens with it. Neither provider can list or revoke such a token ([what they document](notes/cloud-token-issuers.md)), so a person confirms each one on their separate device.
+
+1. **Put the key.** Import it as a `signing-key` in DER with one bound use: adapter `assertion-exchange`, operation `exchange`, the provider's token endpoint as `destination`, and exactly one value for each of `profile` (`gcp` or `azure`), `token_path`, `client_id`, `scope` and `kid`. The operator pins that origin like every other destination. Confirm the import. For another account or scope put the key again.
+2. **Ask for a token.** Run `rtk secret put` with `origin` `exchange`, `kind` `token`, `value_len` 0 and `"mint": {"key": "KEY"}` beside the metadata. Its policy is the new secret's own: who may use it, where and how often. It ends within 59 minutes. The answer is `ceremony-required` with a proposal. No token exists yet.
+3. **Confirm the proposal.** The separate device shows the provider, the account, the scope and what the token may be used for. It signs a grant to use the key for this one token. The custodian checks the confirmation and only then asks the provider.
+
+The token stays in custody and works like any other secret. `secret use` on the key itself is refused and names this way. Ending the secret drops the copy in custody. The token itself lives until it expires at the provider.
+
+If the answer is lost, the daemon fetches the sealed token from the custodian by itself. If the custodian doesn't know the outcome either, a token may exist that nobody holds. It expires by itself within 28 hours. Settle the request as `abandoned` with `rtk reconcile` and put a new secret.
+
+## A token that works only with its key
+
+When the custodian redeems an authorization code, it offers the issuer a key of its own (DPoP, RFC 9449). An issuer that supports this binds the token to that key. The key stays in custody with the token, and each use proves it, so the token alone is of no use to whoever finds it. There is nothing to set up. The key is offered if every use of the secret sends the token as `Authorization: Bearer`: a bound use whose adapter does so, or a contained use in the `authorization` header. A policy with any other use gets an ordinary token, because that use could not show a proof.
 
 ## When an exchange ends without an answer
 

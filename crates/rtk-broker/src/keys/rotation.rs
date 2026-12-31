@@ -1,6 +1,11 @@
-//! Stopped, standalone broker and checkpoint signer replacement (§7.6, §23.4).
+//! Replacing the signing and log keys of a stopped server or cluster (§7.6, §23.4).
 //! A one-record tree in a dedicated origin lets both C2SP keys endorse
 //! exactly the same transition without giving them a second signing format.
+//!
+//! What a retired key signed counts only as far as the change says so: the change commits to
+//! everything the key had vouched for when it was retired (its cut, [`super::cut`]). A date in a
+//! signature proves nothing, because whoever holds the key writes the date.
+use super::cut::Cut;
 use super::*;
 use rtk_crypto::{Signature, StatementClass};
 use rtk_kt::{CheckpointNote, MemoryStore, RecordLog, TransparencyPublicKey, VrfPublicKey};
@@ -18,6 +23,8 @@ pub struct KeyChange {
     pub previous_log: TransparencyPublicKey,
     pub log: TransparencyPublicKey,
     pub vrf: VrfPublicKey,
+    /// Everything the outgoing key had vouched for.
+    pub cut: rtk_kt::LogHead,
 }
 
 impl KeyChange {
@@ -42,13 +49,14 @@ pub struct ServerKeyRotation {
 }
 
 impl ServerKeyRotation {
-    fn issue(old: &BrokerKeys, new: &BrokerKeys) -> BrokerResult<Self> {
+    fn issue(old: &BrokerKeys, new: &BrokerKeys, cut: &Cut) -> BrokerResult<Self> {
         let change = KeyChange {
             previous: old.verifying_key(),
             broker: new.verifying_key(),
             previous_log: old.transparency_key(),
             log: new.transparency_key(),
             vrf: old.transparency_vrf(),
+            cut: cut.head()?,
         };
         let record = change.record()?;
         Ok(Self {
@@ -91,6 +99,7 @@ impl ServerKeyRotation {
         if c.previous == c.broker
             || c.previous_log.name() != c.log.name()
             || c.previous_log == c.log
+            || c.cut.origin != super::cut::origin(&c.previous)
             || self.old_note.head() != &head
             || self.new_note.head() != &head
         {
@@ -101,6 +110,136 @@ impl ServerKeyRotation {
         self.old_note.verify_log_signature(&c.previous_log)?;
         self.new_note.verify_log_signature(&c.log)?;
         Ok(c)
+    }
+
+    /// The change, without a check. Only for one that was verified when it was taken in.
+    pub fn verified(&self) -> &KeyChange {
+        &self.change
+    }
+}
+
+/// The changes of one server, oldest first, as it hands them to whoever still pins an older key.
+/// They prove themselves, so it doesn't matter who brings them.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyLine(Vec<ServerKeyRotation>);
+
+/// More than anybody makes in the life of a server, and still a small message.
+const STEPS: usize = 64;
+const LIMITS: rtk_codec::Limits = rtk_codec::Limits {
+    max_size: 1024 * 1024,
+    max_depth: 16,
+    max_seq_len: 4096,
+};
+
+impl KeyLine {
+    pub fn new(steps: Vec<ServerKeyRotation>) -> Self {
+        Self(steps)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// The key that the oldest change retired.
+    pub fn first(&self) -> Option<VerifyingKey> {
+        self.0.first().map(|step| step.change.previous)
+    }
+
+    pub fn decode(bytes: &[u8]) -> BrokerResult<Self> {
+        Ok(rtk_codec::from_slice_with_limits(bytes, LIMITS)?)
+    }
+
+    /// The steps that lead away from `pinned`, each signed by the key before it and by its own.
+    /// Empty where `pinned` is the newest. A line that doesn't name `pinned` proves nothing to
+    /// whoever pins it.
+    pub fn since(&self, pinned: &VerifyingKey) -> BrokerResult<&[ServerKeyRotation]> {
+        if self.0.len() > STEPS {
+            return Err(BrokerError::refused(Outcome::Malformed));
+        }
+        let mut from = None;
+        let mut last: Option<&KeyChange> = None;
+        for (index, step) in self.0.iter().enumerate() {
+            let change = step.verify()?;
+            if last.is_some_and(|last| {
+                last.broker != change.previous
+                    || last.log != change.previous_log
+                    || last.vrf != change.vrf
+            }) {
+                return Err(BrokerError::refused(Outcome::PolicyDenied));
+            }
+            if change.previous == *pinned {
+                from = Some(index);
+            }
+            last = Some(change);
+        }
+        match (from, last) {
+            (Some(index), _) => Ok(&self.0[index..]),
+            (None, Some(last)) if last.broker == *pinned => Ok(&[]),
+            _ => Err(BrokerError::refused(Outcome::SignatureInvalid)),
+        }
+    }
+}
+
+/// What a server tells whoever connects with an older key: its changes, and its log's present head
+/// with the witnesses' signatures. The witnesses follow one change of a log and no other, so they
+/// tell the server's own change from one that a thief of the old key signed.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct KeyNews {
+    pub line: KeyLine,
+    pub head: CheckpointNote,
+}
+
+impl KeyNews {
+    /// Empty where the keys never changed.
+    pub(crate) fn of<P, J>(shared: &crate::context::Shared<P, J>) -> BrokerResult<Vec<u8>> {
+        let line = shared.keys.line();
+        if line.is_empty() {
+            return Ok(Vec::new());
+        }
+        Ok(rtk_codec::to_vec(&Self {
+            line,
+            head: shared.kt.checkpoint(shared.keys.kt_log())?,
+        })?)
+    }
+
+    pub fn decode(bytes: &[u8]) -> BrokerResult<Self> {
+        Ok(rtk_codec::from_slice_with_limits(bytes, LIMITS)?)
+    }
+
+    /// The steps from `pinned` to the key that is in use now. `witnesses` are those the reader
+    /// pins. Where they are independent of the server, enough of them have to have signed the
+    /// log's head under its new key: they are who can tell two competing changes apart.
+    pub fn follow(
+        &self,
+        pinned: &VerifyingKey,
+        origin: &str,
+        witnesses: &rtk_kt::WitnessPolicy,
+        now: rtk_types::Timestamp,
+        max_staleness: rtk_types::DurationMs,
+    ) -> BrokerResult<&[ServerKeyRotation]> {
+        let steps = self.line.since(pinned)?;
+        let Some(last) = steps.last() else {
+            return Ok(steps);
+        };
+        let log = &last.change.log;
+        self.head.verify_log_signature(log)?;
+        if self.head.head().origin != origin {
+            return Err(BrokerError::refused(Outcome::SignatureInvalid));
+        }
+        if !witnesses.is_member_operated() {
+            rtk_kt::evaluate_freshness(
+                &self.head,
+                None,
+                &[],
+                witnesses,
+                now,
+                max_staleness,
+                origin,
+                log,
+            )?
+            .require_fresh(now)?;
+        }
+        Ok(steps)
     }
 }
 
@@ -145,8 +284,8 @@ struct Material {
 }
 
 impl Material {
-    fn read(dir: &Path) -> BrokerResult<Self> {
-        let mut file = rtk_crypto::private_fs::open(dir.join(SEED_FILE)).map_err(io)?;
+    fn read(path: &Path) -> BrokerResult<Self> {
+        let mut file = rtk_crypto::private_fs::open(path).map_err(io)?;
         let length = usize::try_from(file.metadata().map_err(io)?.len()).map_err(|_| invalid())?;
         if length > LIMIT {
             return Err(invalid());
@@ -187,8 +326,14 @@ impl Material {
         })
     }
 
-    fn keys(&self, name: &str) -> BrokerResult<BrokerKeys> {
-        let mut keys = BrokerKeys::build(&self.seed, None, name, Some(&self.stable))?;
+    /// The keys of a server whose own material this is. The nodes of a cluster share `cluster`.
+    fn keys(&self, cluster: Option<&Self>, name: &str) -> BrokerResult<BrokerKeys> {
+        let mut keys = BrokerKeys::build(
+            &self.seed,
+            cluster.map(|shared| (&*shared.seed, Some(shared.stable.as_slice()))),
+            name,
+            Some(&self.stable),
+        )?;
         ServerKeyRotation::predecessors(
             keys.verifying_key(),
             Some((&keys.transparency_key(), keys.transparency_vrf())),
@@ -199,7 +344,7 @@ impl Material {
         Ok(keys)
     }
 
-    fn persist(&self, dir: &Path) -> BrokerResult<()> {
+    fn persist(&self, dir: &Path, name: &str) -> BrokerResult<()> {
         let history = rtk_codec::to_vec(&self.history)?;
         let mut file = tempfile::Builder::new()
             .make_in(dir, |path| rtk_crypto::private_fs::create(path))
@@ -218,7 +363,7 @@ impl Material {
         file.write_all(&hmac_sha256(mac.as_slice(), &payload))
             .map_err(io)?;
         file.as_file().sync_all().map_err(io)?;
-        file.persist(dir.join(SEED_FILE)).map_err(|e| io(e.error))?;
+        file.persist(dir.join(name)).map_err(|e| io(e.error))?;
         rtk_crypto::private_fs::sync_directory(dir).map_err(io)
     }
 }
@@ -242,9 +387,30 @@ fn digest(path: &Path) -> BrokerResult<Option<[u8; 32]>> {
     }
 }
 
+/// The material the nodes of a cluster share, where `dir` belongs to one.
+fn shared(path: &Path) -> BrokerResult<Option<Material>> {
+    match path.try_exists().map_err(io)? {
+        true => Material::read(path)
+            .map(Some)
+            .map_err(|_| BrokerError::Config("expected a private cluster.seed".into())),
+        false => Ok(None),
+    }
+}
+
 impl BrokerKeys {
     pub fn load(dir: &Path, log_name: &str) -> BrokerResult<Self> {
-        Material::read(dir)?.keys(log_name)
+        let cluster = shared(&dir.join(CLUSTER_FILE))?;
+        Material::read(&dir.join(SEED_FILE))?.keys(cluster.as_ref(), log_name)
+    }
+
+    /// Every change of this server's keys, oldest first.
+    pub fn line(&self) -> KeyLine {
+        KeyLine(self.history.iter().map(|r| r.rotation.clone()).collect())
+    }
+
+    /// The keys this server signed with before, oldest first.
+    pub fn retired(&self) -> impl Iterator<Item = &KeyChange> {
+        self.history.iter().map(|r| r.rotation.verified())
     }
 
     pub(crate) fn original_id(&self) -> BrokerId {
@@ -275,6 +441,56 @@ impl BrokerKeys {
         );
     }
 
+    /// Whether `key` is this server's: the present one or one it replaced. For names that this
+    /// server had recorded itself. Never for who signs something now.
+    pub(crate) fn is_own(&self, key: &VerifyingKey) -> bool {
+        *key == self.verifying_key() || self.retired().any(|change| change.previous == *key)
+    }
+
+    /// The key that this server signed one of its own kept records with. The caller has the record
+    /// from its own journal, or bound to a head of it: the signature alone proves nothing about
+    /// when it was made.
+    pub(crate) fn own_signer<T: rtk_proto::Statement>(
+        &self,
+        signed: &rtk_proto::Signed<T>,
+    ) -> BrokerResult<VerifyingKey> {
+        std::iter::once(self.verifying_key())
+            .chain(self.retired().map(|change| change.previous))
+            .find(|key| signed.verify(key).is_ok())
+            .ok_or_else(|| BrokerError::refused(Outcome::SignatureInvalid))
+    }
+
+    /// Where `log` stands among the keys of this server's log, the first one at 0.
+    fn log_at(&self, log: &TransparencyPublicKey) -> Option<usize> {
+        self.retired()
+            .map(|change| change.previous_log.clone())
+            .chain(std::iter::once(self.transparency_key()))
+            .position(|own| own == *log)
+    }
+
+    /// Check that `heads` of this server's own journals go on from `old`, also where the server
+    /// replaced its log key in between. Both keep their witnesses' signatures.
+    pub(crate) fn check_own_heads(
+        &self,
+        heads: &crate::WitnessedHeads,
+        old: &crate::WitnessedHeads,
+        now: rtk_types::Timestamp,
+    ) -> BrokerResult<()> {
+        let (Some(before), Some(after)) = (self.log_at(&old.log_key), self.log_at(&heads.log_key))
+        else {
+            return Err(BrokerError::refused(Outcome::PolicyDenied));
+        };
+        if after < before || old.origin != heads.origin || old.policy != heads.policy {
+            return Err(BrokerError::refused(Outcome::PolicyDenied));
+        }
+        heads.check_positions(Some(old), now)
+    }
+
+    /// Whether `log` is or was the key of this server's log.
+    pub(crate) fn is_own_log(&self, log: &TransparencyPublicKey) -> bool {
+        self.log_at(log).is_some()
+    }
+
     // A retired log can authenticate only the exact bytes already held at
     // the cut. All subsequent publications require the live signer.
     pub(crate) fn retained_log(&self, bytes: &[u8], audit: bool) -> TransparencyPublicKey {
@@ -295,17 +511,26 @@ impl BrokerKeys {
             .ok_or_else(|| BrokerError::refused(Outcome::NotFound))
     }
 
-    /// Caller holds the whole stopped server, including the operator.
+    /// Caller holds the whole stopped server, including the operator, or this node of a stopped
+    /// cluster. The first node of a cluster makes the new shared keys. Each other one is given
+    /// the first one's new `cluster.seed` in `cluster`.
     pub fn rotate(
         &self,
         dir: &Path,
+        cluster: Option<&Path>,
         witnessing: Option<&crate::witnessing::JournalWitnessing>,
+        cut: &Cut,
         now: rtk_types::Timestamp,
     ) -> BrokerResult<ServerKeyRotation> {
-        let mut material = Material::read(dir)?;
-        if self.cluster
-            || dir.join("cluster.seed").try_exists().map_err(io)?
-            || material.keys(self.kt_log.name())?.verifying_key() != self.verifying_key()
+        let mut material = Material::read(&dir.join(SEED_FILE))?;
+        let held = shared(&dir.join(CLUSTER_FILE))?;
+        if held.is_some() != self.cluster
+            || (cluster.is_some() && !self.cluster)
+            || self.history.len() >= STEPS
+            || material
+                .keys(held.as_ref(), self.kt_log.name())?
+                .verifying_key()
+                != self.verifying_key()
         {
             return Err(BrokerError::refused(Outcome::Fenced));
         }
@@ -320,21 +545,80 @@ impl BrokerKeys {
             audit_file = digest(&config.retained_heads.with_extension("audit.rce"))?;
         }
         rtk_crypto::rand_core::RngCore::fill_bytes(&mut OsRng, material.seed.as_mut());
+        let next = match (held, cluster) {
+            (None, _) => None,
+            (Some(_), Some(path)) => Some(
+                shared(path)?
+                    // The other node's step has to leave from the keys that this one still holds.
+                    .filter(|given| {
+                        given.history.last().is_some_and(|r| {
+                            r.rotation.change.previous_log == self.transparency_key()
+                                && r.rotation.change.vrf == self.transparency_vrf()
+                        })
+                    })
+                    .ok_or_else(|| BrokerError::refused(Outcome::PolicyDenied))?,
+            ),
+            (Some(mut own), None) => {
+                rtk_crypto::rand_core::RngCore::fill_bytes(&mut OsRng, own.seed.as_mut());
+                Some(own)
+            }
+        };
         let new = Self::build(
             &material.seed,
-            None,
+            next.as_ref()
+                .map(|shared| (&*shared.seed, Some(shared.stable.as_slice()))),
             self.kt_log.name(),
             Some(&material.stable),
         )?;
-        let rotation = ServerKeyRotation::issue(self, &new)?;
-        material.history.push(Retirement {
+        let rotation = ServerKeyRotation::issue(self, &new, cut)?;
+        // The log key a cluster was given has to be the one its first step names.
+        rotation.verify()?;
+        let step = Retirement {
             rotation: rotation.clone(),
             audit: audit.heads()?,
             retained,
             audit_file,
-        });
-        material.keys(self.kt_log.name())?;
-        material.persist(dir)?;
+        };
+        material.history.push(step.clone());
+        // Before the keys: a cut without its change is a file nobody asks for.
+        cut.write(dir)?;
+        if let Some(mut next) = next {
+            if cluster.is_none() {
+                next.history.push(step);
+            }
+            // The shared keys wait beside the node's own until these are written.
+            next.persist(dir, CLUSTER_NEXT)?;
+            material.keys(Some(&next), self.kt_log.name())?;
+            material.persist(dir, SEED_FILE)?;
+            finish_cluster(dir)?;
+        } else {
+            material.keys(None, self.kt_log.name())?;
+            material.persist(dir, SEED_FILE)?;
+        }
         Ok(rotation)
     }
+}
+
+const CLUSTER_NEXT: &str = "cluster.seed.next";
+
+/// Put the shared keys in place that a change left waiting. Where the node's own keys were never
+/// written, the change didn't happen and the waiting file goes.
+fn finish_cluster(dir: &Path) -> BrokerResult<()> {
+    let waiting = dir.join(CLUSTER_NEXT);
+    let Some(next) = shared(&waiting)? else {
+        return Ok(());
+    };
+    let own = Material::read(&dir.join(SEED_FILE))?;
+    if !own.history.is_empty() && own.keys(Some(&next), crate::KT_KEY_NAME).is_ok() {
+        std::fs::rename(&waiting, dir.join(CLUSTER_FILE)).map_err(io)?;
+    } else {
+        std::fs::remove_file(&waiting).map_err(io)?;
+    }
+    rtk_crypto::private_fs::sync_directory(dir).map_err(io)
+}
+
+/// The keys in `dir`, after whatever an interrupted change left undone.
+pub(super) fn open(dir: &Path, log_name: &str) -> BrokerResult<BrokerKeys> {
+    finish_cluster(dir)?;
+    BrokerKeys::load(dir, log_name)
 }

@@ -1182,3 +1182,111 @@ async fn conflicting_uses_of_a_relayed_slice_stop_the_space() {
 async fn conflicting_slice_uses_stop_the_space() {
     conflicting_uses(Again::Ordinal).await;
 }
+
+/// §7.11 R-IND′: the creator's custodian signs that the issuer revoked a replaced value. A holder
+/// keeps that word for the generations it had, and only from the principal that made the secret.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_issuers_confirmation_counts_only_from_whoever_made_the_secret() {
+    use rtk_crypto::{KeyClass, SeededRng, SigningKey, X25519Secret};
+    use rtk_custodian::{LedgerEvent, LedgerScope, UseLedgerEntry};
+    use rtk_proto::{Audience, ControlPayload, Payload, Signed};
+
+    let world = Deployment::start().await;
+    let creator = member(&world, 7481, PrincipalKind::Human).await;
+    let holder = member(&world, 7482, PrincipalKind::Human).await;
+    introduce(&creator, &holder).await;
+    let creators = world.client(&creator).await;
+    let holders = world.client(&holder).await;
+    let from = (&creator, &*creators);
+    let space = world.team(from, &[(&holder, &holders)]).await;
+    let (_, gift) = sealed(&creator, space, 6, 2, &[&holder]).await;
+    let mut rng = SeededRng::from_u64(7483);
+    let mut certify = async |who: &Member, client: &BrokerClient| {
+        let signer = SigningKey::generate(&mut rng, KeyClass::Device);
+        who.endpoint
+            .certify_custodian(
+                X25519Secret::generate(&mut rng).public_key(),
+                signer.verifying_key(),
+                vec![],
+                rtk_types::CustodianClass::Sc2,
+                [5; 32],
+            )
+            .await
+            .unwrap();
+        who.endpoint.state_custodian(client).await.unwrap();
+        signer
+    };
+    let creators_custodian = certify(&creator, &creators).await;
+    let holders_custodian = certify(&holder, &holders).await;
+    for (who, client) in [(&creator, &creators), (&holder, &holders)] {
+        who.endpoint.sync_member_identities(client).await.unwrap();
+    }
+    let thread = creator
+        .endpoint
+        .space_info(space)
+        .await
+        .unwrap()
+        .main_thread;
+    let readers: std::collections::BTreeSet<_> = [creator.principal, holder.principal].into();
+    let publish = async |who: &Member, client: &BrokerClient, generation, signer: &SigningKey| {
+        let entry = UseLedgerEntry {
+            receipt: None,
+            readers: readers.clone(),
+            scope: Some(LedgerScope {
+                space,
+                principal: who.principal,
+                generation: rtk_types::Generation(generation),
+                grantee: None,
+                grant_digest: None,
+            }),
+            seq: generation,
+            handle: gift.handle,
+            use_class: None,
+            event: LedgerEvent::IssuerConfirmed,
+            use_name: String::new(),
+            destination: String::new(),
+            stamp: None,
+            at: world.pki.now(),
+            outcome: None,
+            reveal_equivalent: false,
+            echo_detected: false,
+            attempt: None,
+            on_behalf_of: None,
+        };
+        let signed = Signed::sign(entry, signer).unwrap();
+        let mut compose = rtk_sdk::Compose::new(
+            space,
+            thread,
+            Payload::Control(ControlPayload::Domain {
+                name: "rtk.secret.use-ledger/1".into(),
+                body: rtk_codec::to_vec(&signed).unwrap(),
+            }),
+        );
+        compose.audience = Audience::Principals(readers.clone());
+        let out = who.endpoint.send(compose).await.unwrap();
+        client.wait_accepted(out, WAIT).await.unwrap();
+        for (reader, client) in [(&creator, &creators), (&holder, &holders)] {
+            read((reader, &**client), who, space).await;
+        }
+    };
+    let confirmed = async || {
+        let said = holder.endpoint.issuer_confirmed(gift).await.unwrap();
+        for (entry, key) in &said {
+            assert_eq!(*key, creators_custodian.verifying_key());
+            entry.verify(key).unwrap();
+        }
+        let of = |(entry, _): &(Signed<UseLedgerEntry>, _)| entry.statement.scope.unwrap();
+        said.iter()
+            .map(|entry| of(entry).generation.0)
+            .collect::<Vec<_>>()
+    };
+    // The holder's own word about somebody else's secret, and a key that KT lists for nobody.
+    publish(&holder, &holders, 1, &holders_custodian).await;
+    let unlisted = SigningKey::generate(&mut SeededRng::from_u64(7484), KeyClass::Device);
+    publish(&creator, &creators, 1, &unlisted).await;
+    assert!(confirmed().await.is_empty());
+    publish(&creator, &creators, 1, &creators_custodian).await;
+    // One of a generation that this holder does not have yet waits for it.
+    publish(&creator, &creators, 3, &creators_custodian).await;
+    assert_eq!(confirmed().await, [1]);
+}

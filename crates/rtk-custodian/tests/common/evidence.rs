@@ -59,6 +59,7 @@ impl Default for SignedSpace {
                     )
                     .unwrap(),
                 succession: None,
+                administrators: BTreeMap::new(),
             },
             members: MEMBERS.map(|n| (device_of(n), member(n, 1))).collect(),
             anchored_by: device_of(OPERATOR),

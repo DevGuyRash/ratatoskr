@@ -267,7 +267,9 @@ async fn confirmed(
         let mut signers = std::collections::BTreeSet::new();
         let mut first = None;
         for grant in bundle.grants.iter().filter(|grant| {
-            grant.statement.recipient == me && grant.statement.use_name == clause.name
+            grant.statement.kind == rtk_secrets::policy::ControllerGrantKind::PassThrough
+                && grant.statement.recipient == me
+                && grant.statement.use_name == clause.name
         }) {
             let Some(key) = controllers
                 .keys()
@@ -440,9 +442,19 @@ pub async fn follow_space(
     space: rtk_types::SpaceId,
 ) -> Result<bool> {
     use rtk_custodian::protocol::{GateAnswer, GateCall};
+    // A server that replaced its key first: the votes may already be under the new one.
+    let news = sdk.server_key_news().await?;
+    let changed = news.is_some();
+    if let Some(news) = news {
+        match gate.ask(GateCall::FollowKeys(news)).await? {
+            GateAnswer::Done => {}
+            GateAnswer::Refused(outcome) => return Err(outcome.into()),
+            _ => return Err(Outcome::Malformed.into()),
+        }
+    }
     let moves = sdk.moved_from_home(space).await?;
     if moves.is_empty() {
-        return Ok(false);
+        return Ok(changed);
     }
     match gate.ask(GateCall::Follow { space, moves }).await? {
         GateAnswer::Done => Ok(true),

@@ -2,6 +2,7 @@
 //! `rtk-policy`; the audience commits to the canonical policy, including acknowledgments.
 use crate::budget::{BudgetPolicy, Rate};
 use crate::custody::CapabilityEvidence;
+use crate::ledger::Charge;
 use crate::{CustodianId, Error, Result, VersionId};
 use rtk_crypto::{KeyClass, Rng, StatementClass, VerifyingKey};
 use rtk_policy::{
@@ -60,6 +61,18 @@ impl ParameterRule {
             (Self::Enumeration(v), Parameter::Text(s)) => v.contains(s),
             (Self::Boolean, Parameter::Boolean(_)) => true,
             _ => false,
+        }
+    }
+    /// How many values it allows, if a leakage budget could ever cover that many.
+    fn cardinality(&self) -> Option<u64> {
+        match self {
+            Self::Integer { min, max } => {
+                u64::try_from(i128::from(*max) - i128::from(*min) + 1).ok()
+            }
+            Self::Text { max_bytes } => (0..=*max_bytes)
+                .try_fold(0u64, |sum, len| sum.checked_add(256u64.checked_pow(len)?)),
+            Self::Enumeration(values) => u64::try_from(values.len()).ok(),
+            Self::Boolean => Some(2),
         }
     }
     /// The values both rules allow, or nothing where they share none.
@@ -193,11 +206,28 @@ impl UseClause {
         }
         Ok(())
     }
+    /// What the caller supplies toward the destination in one use: the number of requests its
+    /// parameters leave open (CI-1′). `None` is more than any leakage budget covers.
+    pub fn supplied(&self) -> Option<Charge> {
+        if matches!(self.form, UseForm::Contained { .. }) {
+            return None;
+        }
+        self.parameters
+            .values()
+            .try_fold(1u64, |all, rule| all.checked_mul(rule.cardinality()?))
+            .and_then(|all| Charge::alphabet(all, 1).ok())
+    }
     fn narrows(&self, parent: &Self) -> bool {
         let mut allowed = self.clone();
         allowed.parameters = parent.parameters.clone();
         allowed.rate = parent.rate;
         allowed.charged = parent.charged;
+        if self.charged
+            && !parent.charged
+            && self.response_alphabet.factor() >= parent.response_alphabet.factor()
+        {
+            allowed.response_alphabet = parent.response_alphabet;
+        }
         allowed == *parent
             && (!parent.charged || self.charged)
             && match (self.rate, parent.rate) {
@@ -242,6 +272,15 @@ pub struct Recipient {
 pub struct RelayPolicy {
     pub targets: Vec<RelayTarget>,
     pub maximum_depth: u32,
+    /// Whom the creator lets approve a relay (§6.9): one of them has to, for each. Nobody where it
+    /// is empty. It goes with the secret unchanged.
+    pub approvers: BTreeSet<PrincipalId>,
+}
+impl RelayPolicy {
+    /// Whether an approval by `by` lets a relay go on.
+    pub fn approved(&self, by: Option<PrincipalId>) -> bool {
+        self.approvers.is_empty() || by.is_some_and(|by| self.approvers.contains(&by))
+    }
 }
 
 impl UsePolicy {
@@ -473,6 +512,19 @@ impl UsePolicy {
     pub fn audience(&self) -> Result<String> {
         Ok(format!("secret-policy:{}", hex(&self.digest()?)))
     }
+    /// The grant a controller of the creator's signs before an agent has this use: of a
+    /// pass-through (§25 D4), and of a write with a high-value value that goes out itself (§25 D3).
+    pub fn needed_grant(&self, clause: &UseClause) -> Option<ControllerGrantKind> {
+        match clause.class {
+            UseClass::Mediated(MraClass::Mra4) => Some(ControllerGrantKind::PassThrough),
+            UseClass::Mediated(MraClass::Mra2 | MraClass::Mra3)
+                if self.high_value && clause.effect != EffectClass::E1 =>
+            {
+                Some(ControllerGrantKind::HighValueWrite)
+            }
+            _ => None,
+        }
+    }
     pub fn clause(&self, name: &str) -> Result<&UseClause> {
         self.uses
             .iter()
@@ -496,6 +548,7 @@ impl UsePolicy {
             (None, _) => true,
             (Some(c), Some(p)) => {
                 c.maximum_depth <= p.maximum_depth
+                    && c.approvers == p.approvers
                     && c.targets.iter().all(|t| p.targets.contains(t))
             }
             _ => false,
@@ -826,11 +879,37 @@ impl VerifiedPolicy<'_> {
     }
 }
 
+/// What a controller acknowledges with each [`ControllerGrantKind::Issue`].
+pub const ISSUE_ACKNOWLEDGMENT: &str =
+    "issues authority that nobody can list or revoke before it expires";
+
+/// What a controller acknowledges with a [`ControllerGrantKind::TopUp`].
+pub const TOP_UP_ACKNOWLEDGMENT: &str = "adds uses to a secret already in use";
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ControllerGrantKind {
     PassThrough,
     HighValueWrite,
+    /// One issuance with a key whose issuer can neither list nor revoke what it issues (§7.11 AF5:
+    /// "only with a human ceremony per use"). It counts only inside the confirmation of the new
+    /// secret it is for.
+    Issue,
+    /// The uses a carried count gets with this generation. Two controllers' together are the two
+    /// signatures a large top-up needs.
+    TopUp,
     Reveal,
+}
+impl ControllerGrantKind {
+    /// What a controller acknowledges with a grant of this kind.
+    pub const fn acknowledgment(&self) -> &'static str {
+        match self {
+            Self::PassThrough => "acknowledged: reveal-equivalent",
+            Self::HighValueWrite => crate::labels::WRITE_RESIDUAL,
+            Self::Issue => ISSUE_ACKNOWLEDGMENT,
+            Self::TopUp => TOP_UP_ACKNOWLEDGMENT,
+            Self::Reveal => "reveal",
+        }
+    }
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ControllerGrant {
@@ -843,6 +922,24 @@ pub struct ControllerGrant {
     pub use_name: String,
     pub expires: Timestamp,
     pub acknowledgment: String,
+}
+impl ControllerGrant {
+    /// The one grant a controller signs for the uses `policy` adds on two signatures.
+    pub fn top_up(policy: &UsePolicy) -> Option<Self> {
+        let clause = policy.uses.first()?;
+        policy.budget.grown.filter(|grown| grown.seconded != 0)?;
+        Some(Self {
+            kind: ControllerGrantKind::TopUp,
+            creator: policy.creator,
+            handle: policy.handle,
+            generation: policy.generation,
+            recipient: policy.creator,
+            destination: clause.destination.clone(),
+            use_name: clause.name.clone(),
+            expires: policy.expires,
+            acknowledgment: TOP_UP_ACKNOWLEDGMENT.into(),
+        })
+    }
 }
 impl Statement for ControllerGrant {
     fn statement_class(&self) -> StatementClass {
@@ -884,14 +981,7 @@ impl VerifiedControllerGrant {
         if grant.expires <= now {
             return Err(Error::denied("controller grant expired"));
         }
-        let ack = match grant.kind {
-            ControllerGrantKind::PassThrough => "acknowledged: reveal-equivalent",
-            ControllerGrantKind::HighValueWrite => {
-                "write side effects: reviewed, not tested (T-ORP-CHANNEL)"
-            }
-            ControllerGrantKind::Reveal => "reveal",
-        };
-        if grant.acknowledgment != ack {
+        if grant.acknowledgment != grant.kind.acknowledgment() {
             return Err(Outcome::CeremonyRequired.into());
         }
         Ok(Self {

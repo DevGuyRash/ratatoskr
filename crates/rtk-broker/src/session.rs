@@ -69,6 +69,7 @@ pub(crate) fn is_core(cap: &str, op: &str) -> bool {
                 | "endpoint.checkpoint"
                 | "endpoint.feeds"
                 | crate::report_tag::CHECK
+                | crate::cut::VOUCHED
                 | crate::endpoint_feeds::SPACE_FEEDS
                 | "burn.sync"
                 | crate::burn_feed::CLOSED
@@ -193,6 +194,7 @@ pub(crate) fn only_asks(cap: &str, op: &str) -> bool {
                 | crate::endpoint_feeds::SPACE_FEEDS
                 | "endpoint.evidence"
                 | crate::report_tag::CHECK
+                | crate::cut::VOUCHED
                 | "burn.sync"
                 | crate::burn_feed::CLOSED
                 | crate::succession::FILES
@@ -422,6 +424,7 @@ impl Sessions {
             offer,
             selection,
             issued_at: now,
+            key_changes: crate::keys::KeyNews::of(shared)?,
         };
         let key = shared.keys.signing().clone();
         let challenge =
@@ -1177,7 +1180,7 @@ where
     J: JournalStore + Clone + 'static,
 {
     // A space appointment never authorizes enrollment into a new home log.
-    if shared.appointed.is_some() {
+    if !shared.appointed.is_empty() {
         return Ok(());
     }
     let Some(service) = &shared.enrollment else {
@@ -1241,10 +1244,10 @@ where
     J: JournalStore + Clone + 'static,
 {
     crate::kt::refresh(shared).await?;
-    if let Some(space) = shared.appointed {
-        crate::succession::check_member(shared, space, certificate, credential.org).await?;
+    let appointed = !shared.appointed.is_empty();
+    if appointed {
+        crate::succession::check_any(shared, certificate, credential.org).await?;
     }
-    let appointed = shared.appointed.is_some();
     let kt = shared.kt.clone();
     let trust = match crate::org_root::trust(shared, credential.org).await {
         Ok(trust) => Some(trust),
@@ -1397,7 +1400,7 @@ impl Session {
             .map_err(|_| BrokerError::refused(Outcome::JournalUnavailable))?;
         let standing = async {
             crate::device_sessions::check(shared, self).await?;
-            if shared.appointed.is_some() {
+            if !shared.appointed.is_empty() {
                 crate::succession::check_removal(
                     &shared.journals,
                     self.caller.principal,
@@ -1435,7 +1438,7 @@ impl Session {
                     Err(BrokerError::refused(Outcome::PolicyDenied))
                 }
                 Ok(false) => Ok(()),
-                Err(_) if recovery_read && shared.appointed.is_none() && !shared.keys.cluster => {
+                Err(_) if recovery_read && shared.appointed.is_empty() && !shared.keys.cluster => {
                     Ok(())
                 }
                 Err(error) => Err(error),
@@ -3239,40 +3242,57 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
-    if let Some(only) = shared.appointed {
-        // A replacement serves this conversation only, including the compound
-        // frames that the ordinary local/remote dispatcher splits by space.
+    if !shared.appointed.is_empty() {
+        // A replacement serves only the conversations it was appointed to, including
+        // the compound frames that the ordinary dispatcher splits by space. The device
+        // established its place in one of them. Every other needs the same proof.
+        let mut spaces = BTreeSet::new();
+        let mut within = |space: SpaceId| {
+            spaces.insert(space);
+            shared.appointed.contains(&space)
+        };
         let allowed = match (frame.cap.as_str(), frame.op.as_str()) {
             (caps::SIGNATURE_BINDING, core_ops::SESSION_CLOSE | wire::ops::PUSH_REGISTER) => true,
             (caps::SIGNATURE_BINDING, core_ops::SESSION_RESUME) => frame
                 .open::<SessionResume>()?
                 .cursors
                 .iter()
-                .all(|c| c.space == only),
+                .all(|c| within(c.space)),
             (caps::SIGNATURE_BINDING, core_ops::RECEIPTS) => {
                 frame.open::<Receipts>()?.receipts.iter().all(|r| {
                     matches!(
                         r.statement.subject(),
-                        rtk_proto::ReceiptSubject::Message(m) if m.space == only
+                        rtk_proto::ReceiptSubject::Message(m) if within(m.space)
                     )
                 })
             }
-            // It answers for no other conversation itself, and asks for its readers.
-            (AUTHORITY_CAP, wire::ops::CHECK_PROJECTION) if !shared.sources.is_empty() => true,
+            // Whoever holds a copy may ask about its original, here or at a listed replacement.
+            (AUTHORITY_CAP, wire::ops::CHECK_PROJECTION)
+                if !shared.sources.is_empty() || shared.appointed.len() > 1 =>
+            {
+                true
+            }
             _ => spaces_of(&frame)
-                .is_some_and(|ids| !ids.is_empty() && ids.iter().all(|s| *s == only)),
+                .is_some_and(|ids| !ids.is_empty() && ids.iter().all(|s| within(*s))),
         };
         if !allowed {
             let archive = shared
                 .archive
+                .iter()
+                .find(|archive| archive_request(&frame, archive.space))
                 .ok_or_else(|| BrokerError::refused(Outcome::Fenced))?;
-            if !archive_request(&frame, archive.space) {
-                return Err(BrokerError::refused(Outcome::Fenced));
-            }
             // The authenticated session already checked the appointed
             // device. Require continuing membership as well as the source
             // checks in the ordinary burn, view and blob handlers below.
-            member_of(shared, &session.caller, only).await?;
+            member_of(shared, &session.caller, archive.group).await?;
+            spaces = BTreeSet::from([archive.group]);
+        }
+        if shared.appointed.len() > 1 {
+            let caller = &session.caller;
+            for space in spaces {
+                crate::succession::check_member(shared, space, &caller.certificate, caller.org)
+                    .await?;
+            }
         }
     }
     let mut caller = session.caller.clone();
@@ -3497,6 +3517,9 @@ where
         (caps::SIGNATURE_BINDING, crate::report_tag::CHECK) => Ok(vec![
             crate::report_tag::handle(shared, &caller, &frame).await?,
         ]),
+        (caps::SIGNATURE_BINDING, crate::cut::VOUCHED) => {
+            Ok(vec![crate::cut::handle(shared, &caller, &frame).await?])
+        }
         (
             caps::SIGNATURE_BINDING,
             crate::read_claim::READ_CLAIM | crate::read_claim::CLAIM_WITH_EVIDENCE,
@@ -4034,11 +4057,9 @@ where
         (caps::SIGNATURE_BINDING, wire::ops::PUSH_REGISTER) => {
             let register: wire::PushRegister = frame.open()?;
             // Withdrawal stays available after leaving. Only a current member
-            // can register on this single-space service.
-            if let Some(only) = shared.appointed
-                && !register.token.is_empty()
-            {
-                member_of(shared, &caller, only).await?;
+            // of a conversation served here can register.
+            if !shared.appointed.is_empty() && !register.token.is_empty() {
+                crate::succession::check_any(shared, &caller.certificate, caller.org).await?;
             }
             if register.token.len() > 4_096 {
                 return Err(BrokerError::refused(Outcome::Malformed));
@@ -5580,6 +5601,10 @@ pub fn spaces_of(frame: &Frame) -> Option<Vec<SpaceId>> {
         (caps::SIGNATURE_BINDING, crate::report_tag::CHECK) => {
             let query: Signed<crate::report_tag::Query> = wire::decode(&frame.body).ok()?;
             query.statement.annotation.statement.space
+        }
+        (caps::SIGNATURE_BINDING, crate::cut::VOUCHED) => {
+            let query: Signed<crate::cut::CutQuery> = wire::decode(&frame.body).ok()?;
+            query.statement.space
         }
         (caps::SIGNATURE_BINDING, "burn.sync" | crate::burn_feed::CLOSED) => {
             let query: Signed<crate::burn_feed::Query> = wire::decode(&frame.body).ok()?;

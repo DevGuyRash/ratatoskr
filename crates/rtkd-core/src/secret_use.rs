@@ -14,7 +14,9 @@
 //!
 //! The use goes through the same gate path as the daemon's own workers ([`SecretUse`]). One with an
 //! external effect is journaled before the custodian is asked, under the caller's request ID: the
-//! same call again reads that effect's outcome and never causes a second one. A provider call
+//! same call again reads that effect's outcome and never causes a second one. A use whose answer is
+//! charged to the secret's leak budget is journaled too, whatever its effect: the custodian keeps
+//! the answer under the attempt's key, and the same call again gets the same bytes. A provider call
 //! reserves its maximum against the monetary ledger the caller names ([`ProviderBudget`]).
 use crate::{
     Error, Result,
@@ -34,7 +36,7 @@ use rtk_sdk::{
 use rtk_secrets::policy::{ContainedForm, Destination, Parameter, UseClause, UseForm};
 use rtk_types::{
     AttemptId, CustodianClass, EffectClass, EnforcementClass, Generation, HasOutcome, MraClass,
-    Outcome, SecretUseDeniedReason, UseClass,
+    Outcome, SecretUseDeniedReason, Timestamp, UseClass,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -226,7 +228,7 @@ struct Asked {
         &'static rtk_custodian::adapter::OperationManifest,
         rtk_delivery::BudgetId,
     )>,
-    /// How the use is journaled; one without an external effect is not.
+    /// How the use is journaled; one without an external effect or a charged answer is not.
     journaled: Option<Call>,
 }
 struct Call {
@@ -235,6 +237,8 @@ struct Call {
     arguments: Vec<u8>,
     target: String,
     intent: [u8; 32],
+    /// The custodian keeps the answer (§7.11 CI-4′).
+    kept: bool,
 }
 impl Asked {
     async fn read(
@@ -260,6 +264,15 @@ impl Asked {
             context.endpoint()?.enrolls_as(),
             matches!(clause.form, UseForm::Bound { .. }),
         )?;
+        if clause.name == rtk_custodian::settle::ISSUE {
+            return Err(Error::Explained {
+                outcome: Outcome::CeremonyRequired,
+                reason: format!(
+                    "a person decides about each token this key has issued: put the new secret with `origin: exchange` and `mint: {{\"key\": \"{}\"}}`, then confirm it on a separate device",
+                    input.handle
+                ),
+            });
+        }
         let built = match &clause.form {
             UseForm::Bound {
                 adapter, operation, ..
@@ -320,11 +333,21 @@ impl Asked {
             (None, Some(_)) => return Err(Error::malformed("only a provider call takes a budget")),
             (None, None) => None,
         };
-        let journaled = if clause.effect == EffectClass::E1 {
+        let internal = clause.effect == EffectClass::E1;
+        let kept = internal
+            && (clause.form.is_veiled()
+                || clause.charged
+                || record.policy.require_charged
+                || record.policy.high_value
+                || built.is_some_and(|operation| operation.predicate.is_some()));
+        let journaled = if internal && !kept {
             None
         } else {
-            let Destination::Origin { origin, .. } = &clause.destination else {
-                return Err(outside("the use's destination"));
+            let target = match &clause.destination {
+                Destination::Origin { origin, .. } => origin.clone(),
+                // The program runs in the custodian's own cell.
+                Destination::Executable { .. } if kept => "custodian:cell".to_owned(),
+                _ => return Err(outside("the use's destination")),
             };
             // A request is journaled as the custodian gets it, so that it can compare the two.
             let arguments = if clause.form.is_veiled() || built.is_some() {
@@ -338,7 +361,8 @@ impl Asked {
                 generation: record.policy.generation,
                 intent,
                 arguments,
-                target: origin.clone(),
+                target,
+                kept,
             })
         };
         Ok(Self {
@@ -363,7 +387,11 @@ fn confirmation(
     if record.payload.is_none() {
         return Ok(Some("secret activation"));
     }
-    if rtk_sdk::secret_driver::bound::needs_grant(clause, record.grant(&clause.name)) {
+    if rtk_sdk::secret_driver::bound::needs_grant(
+        &record.policy,
+        clause,
+        record.grant(&clause.name),
+    ) {
         return crate::custody::grant_confirmation(record.proposal).map(Some);
     }
     Ok(None)
@@ -394,7 +422,7 @@ pub(crate) async fn preview(
     if input.deadline.min(asked.record.policy.expires) <= context.endpoint()?.endpoint().now() {
         return Err(Error::refused(Outcome::TimedOut, "secret use deadline"));
     }
-    validate_parameters(&asked)?;
+    check_request(&asked, context.endpoint()?.endpoint().now())?;
     if let Some((operation, ledger)) = asked.provider {
         let UseForm::Bound { adapter, .. } = &asked.clause.form else {
             return Err(outside("a provider call requires a bound use"));
@@ -406,11 +434,21 @@ pub(crate) async fn preview(
     Ok(None)
 }
 
-fn validate_parameters(asked: &Asked) -> Result<()> {
+/// What the creator's constraints or the adapter's own grammar cannot express is refused before
+/// an effect is submitted and before a use is spent.
+fn check_request(asked: &Asked, now: Timestamp) -> Result<()> {
     asked
         .clause
         .validate_before_reservation(asked.wanted.parameters())
-        .map_err(domain)
+        .map_err(domain)?;
+    rtk_custodian::adapter::check_grammar(
+        &asked.clause,
+        asked.wanted.parameters(),
+        asked.wanted.content(),
+        now,
+        asked.record.policy.expires,
+    )
+    .map_err(domain)
 }
 
 pub(crate) async fn use_secret(
@@ -462,7 +500,7 @@ pub(crate) async fn use_secret(
     // submitting an effect or reserving anything. A replay reads its prior result.
     let asked = asked.and_then(|asked| {
         if !begun && asked.record.payload.is_some() {
-            validate_parameters(&asked)?;
+            check_request(&asked, endpoint.endpoint().now())?;
         }
         Ok(asked)
     });
@@ -605,11 +643,7 @@ pub(crate) async fn use_secret(
     }
 
     // Decide on current authority: a restarted endpoint refreshes it before its first use.
-    let client = endpoint.sequencer().await?;
-    client
-        .refresh_secret_authority(record.space)
-        .await
-        .map_err(crate::secret_reception::feed_error)?;
+    let client = current(&endpoint, &record, &clause).await?;
     endpoint
         .endpoint()
         .secret_gate_state(record.space, "secret:use".into())
@@ -629,7 +663,7 @@ pub(crate) async fn use_secret(
         None => None,
     };
 
-    let Some(call) = journaled else {
+    let (Some(call), Some(client)) = (journaled, client) else {
         return match custody.perform_once(handle, wanted, None).await.used {
             Used::Done(output) => answer(output, None),
             Used::Refused(outcome) => Err(refusal(outcome)),
@@ -722,6 +756,25 @@ pub(crate) async fn use_secret(
     answer(output, attempt)
 }
 
+/// The server of the secret's space, once this device read there what ended. `None` where the use
+/// goes on without it.
+async fn current(
+    runtime: &crate::endpoint::EndpointRuntime,
+    record: &crate::secret_state::Usable,
+    clause: &UseClause,
+) -> Result<Option<Arc<rtk_sdk::BrokerClient>>> {
+    let read = async {
+        let client = runtime.sequencer().await?;
+        client
+            .refresh_secret_authority(record.space)
+            .await
+            .map_err(crate::secret_reception::feed_error)?;
+        Ok(client)
+    };
+    crate::secret_reception::read_for_use(runtime, record.policy.budget.mode, clause.effect, read)
+        .await
+}
+
 /// Authority to read the private result, on the first answer and every replay.
 async fn may_release(
     context: &DispatchContext,
@@ -733,13 +786,7 @@ async fn may_release(
         return false;
     };
     let endpoint = runtime.endpoint();
-    let Ok(client) = runtime.sequencer().await else {
-        return false;
-    };
-    if client
-        .refresh_secret_authority(original.space)
-        .await
-        .is_err()
+    if current(&runtime, original, clause).await.is_err()
         || !separate(context).await
         || crate::bound_use::require_path(
             endpoint,
@@ -816,7 +863,8 @@ async fn outcome(
 }
 
 /// One use as the effect runner calls it. No destination of an adapter keeps an idempotency key
-/// for us or answers a lookup, so every such use is at most once.
+/// for us or answers a lookup, so every such use is at most once. A charged answer is the
+/// custodian's to keep, so a lost one is asked for again.
 struct Journaled<'a> {
     custody: &'a SecretUse<crate::custody::CustodianPeer>,
     custodian: &'a crate::custody::CustodianPeer,
@@ -826,6 +874,7 @@ struct Journaled<'a> {
     generation: Generation,
     arguments: Vec<u8>,
     target: String,
+    kept: bool,
     /// A provider call's reservation, made once its request is sequenced.
     provider: Option<(&'a rtk_sdk::Endpoint, ProviderBudget)>,
     attempt: Mutex<Option<AttemptId>>,
@@ -847,14 +896,25 @@ impl<'a> Journaled<'a> {
             generation: call.generation,
             arguments: call.arguments.clone(),
             target: call.target.clone(),
+            kept: call.kept,
             provider: None,
             attempt: Mutex::new(None),
+        }
+    }
+    fn answered(&self, output: Value) -> ExternalResponse {
+        ExternalResponse {
+            status: None,
+            body: serde_json::to_vec(&(self.generation, output)).unwrap_or_default(),
         }
     }
 }
 impl ExternalSystem for Journaled<'_> {
     fn declaration(&self) -> ExternalDeclaration {
-        rtk_sdk::secret_driver::bound::declaration()
+        if self.kept {
+            rtk_sdk::secret_driver::bound::kept_declaration()
+        } else {
+            rtk_sdk::secret_driver::bound::declaration()
+        }
     }
     fn target(&self) -> &str {
         &self.target
@@ -907,14 +967,32 @@ impl ExternalSystem for Journaled<'_> {
             provider_budget::settle(endpoint, budget.ledger, permit.request, true, usage).await;
         }
         match performed.used {
-            Used::Done(output) => CallResult::Done(response(
-                serde_json::to_vec(&(self.generation, output)).unwrap_or_default(),
-            )),
+            Used::Done(output) => CallResult::Done(self.answered(output)),
             Used::Unknown => CallResult::Ambiguous(response(Vec::new())),
             Used::Refused(outcome) => refused(outcome),
         }
     }
-    async fn lookup(&self, _: &EffectPermit) -> LookupAnswer {
-        LookupAnswer::Unknown
+    async fn lookup(&self, permit: &EffectPermit) -> LookupAnswer {
+        use rtk_custodian::protocol::AttemptReport;
+        if !self.kept {
+            return LookupAnswer::Unknown;
+        }
+        match self.custody.attempted(permit.ext_key).await {
+            // Never admitted, so nothing was computed or charged. Were the first call still on its
+            // way, the custodian would admit only one of the two under this key.
+            Ok(AttemptReport::Absent) => LookupAnswer::NotFound,
+            // The caller's authority is checked anew, and the custodian computes nothing.
+            Ok(AttemptReport::Kept { .. }) => {
+                let work =
+                    self.custody
+                        .perform_once(self.handle, self.wanted.clone(), Some(permit));
+                match work.await.used {
+                    Used::Done(output) => LookupAnswer::Found(self.answered(output)),
+                    Used::Refused(outcome) => LookupAnswer::Refused(outcome),
+                    Used::Unknown => LookupAnswer::Unknown,
+                }
+            }
+            _ => LookupAnswer::Unknown,
+        }
     }
 }

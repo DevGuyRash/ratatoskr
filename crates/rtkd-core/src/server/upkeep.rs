@@ -646,10 +646,9 @@ fn write_followed(
 
 /// Replace both signers with the whole server stopped. The private file
 /// commits first. Its last public transition is also the recovery record.
-pub fn rotate_keys(layout: &Layout, resume: bool) -> Result<PathBuf> {
-    use rtk_env::Clock;
+pub async fn rotate_keys(layout: &Layout, resume: bool) -> Result<PathBuf> {
     layout.require()?;
-    let _lock = layout.lock_whole()?;
+    let lock = layout.lock_whole()?;
     layout.require_own_broker()?;
     if !matches!(layout.standing()?, Standing::Whole) {
         return Err(Error::denied(
@@ -684,12 +683,10 @@ pub fn rotate_keys(layout: &Layout, resume: bool) -> Result<PathBuf> {
                 ));
             }
         }
-        let change = keys
-            .rotate(
-                &layout.broker(),
-                layout.witnessing()?.as_ref(),
-                rtk_env::SystemClock.now(),
-            )
+        let config = std::fs::read_to_string(layout.broker().join("broker.toml"))?;
+        let config = rtk_broker::BrokerConfig::parse(&config).map_err(domain)?;
+        let change = rtk_broker::change_keys(&config, None, lock.broker()?)
+            .await
             .map_err(domain)?;
         note!(
             Info,
@@ -720,6 +717,50 @@ pub fn rotate_keys(layout: &Layout, resume: bool) -> Result<PathBuf> {
         resumed = resume
     );
     Ok(layout.root.join(name))
+}
+
+/// Replace the keys of one node of a stopped cluster. The first node makes the shared log key; its
+/// new `cluster.seed` goes privately to each other node, which names it in `cluster`. The nodes
+/// answer with their changes themselves, so members and their services follow without a file.
+pub async fn rotate_node(config: &Path, cluster: Option<&Path>, resume: bool) -> Result<PathBuf> {
+    let text = std::fs::read_to_string(config)?;
+    let config = rtk_broker::BrokerConfig::parse(&text).map_err(domain)?;
+    let state = &config.state.dir;
+    let held = rtk_broker::place::hold(state)?
+        .ok_or_else(|| Error::denied("stop every node of the cluster before replacing its keys"))?;
+    let step = if resume {
+        rtk_broker::BrokerKeys::load_or_create(state, rtk_broker::KT_KEY_NAME)
+            .and_then(|keys| keys.latest_rotation())
+    } else {
+        rtk_broker::change_keys(&config, cluster, &held).await
+    }
+    .map_err(domain)?;
+    let name = "server-keys.rce";
+    crate::connection::replace(state, name, &rtk_codec::to_vec(&step).map_err(domain)?)?;
+    Ok(state.join(name))
+}
+
+/// Bring the installed pins and the endpoint to the same key. A command moved the pins while the
+/// daemon was stopped, or the endpoint followed its server in a session. The connection file keeps
+/// the signed changes for both, and for a custodian that starts from it.
+pub(crate) async fn settle_keys(state: &Path, endpoint: &rtk_sdk::Endpoint) -> Result<()> {
+    let Some(mut connection) = crate::connection::pinned(state)? else {
+        return Ok(());
+    };
+    endpoint
+        .take_installed_changes(&connection.broker)
+        .await
+        .map_err(domain)?;
+    let line = endpoint.server_key_line().await.map_err(domain)?;
+    if line.is_empty() {
+        return Ok(());
+    }
+    let steps = line.since(&connection.broker.broker).map_err(domain)?;
+    for step in steps {
+        follow(&mut connection, step)?;
+        write_followed(state, &connection, step.verify().map_err(domain)?)?;
+    }
+    Ok(())
 }
 
 /// Follow exactly one authenticated step on an existing deployment (§7.6).

@@ -411,6 +411,7 @@ async fn seed(
         depth: 0,
         budget: BudgetPolicy {
             carry: None,
+            grown: None,
             mode: BudgetMode::None,
             count: None,
             slices: Vec::new(),
@@ -1075,6 +1076,7 @@ async fn unusable_secret_forms_and_operations_are_absent_capabilities() {
         .call::<ops::Preflight>(
             &PreflightRequest {
                 action: PreflightAction::Secret(SecretPutRequest {
+                    mint: None,
                     source: Default::default(),
                     metadata: bound.clone(),
                     generate: None,
@@ -1121,6 +1123,7 @@ async fn unusable_secret_forms_and_operations_are_absent_capabilities() {
         .call::<ops::Preflight>(
             &PreflightRequest {
                 action: PreflightAction::Secret(SecretPutRequest {
+                    mint: None,
                     source: Default::default(),
                     metadata: veiled.clone(),
                     generate: None,
@@ -1156,6 +1159,7 @@ async fn unusable_secret_forms_and_operations_are_absent_capabilities() {
             .client
             .call::<ops::SecretPut>(
                 &SecretPutRequest {
+                    mint: None,
                     source: Default::default(),
                     metadata,
                     generate: None,
@@ -1241,6 +1245,7 @@ async fn a_bridge_uses_a_secret_through_a_bound_adapter_alone() {
         command: vec!["true".into()],
         secrets: vec![SecretMount {
             environment_name: "CREDENTIAL".into(),
+            placement: Default::default(),
             handle: held,
             destination: destination.into(),
         }],
@@ -1322,6 +1327,7 @@ async fn a_bridge_uses_a_secret_through_a_bound_adapter_alone() {
     }
     for metadata in [contained, veiled, mixed] {
         let put = SecretPutRequest {
+            mint: None,
             source: Default::default(),
             metadata,
             generate: None,
@@ -1660,6 +1666,7 @@ async fn a_person_keeps_the_contained_use_of_their_own_secret() {
         command: vec!["true".into()],
         secrets: vec![SecretMount {
             environment_name: "CREDENTIAL".into(),
+            placement: Default::default(),
             handle: upload(&daemon, import_metadata(&up)).await,
             destination: "https://example.org".into(),
         }],
@@ -1826,6 +1833,7 @@ async fn shared_shlink_pins_the_exact_server_in_the_activation_policy() {
                 .client
                 .call::<ops::SecretPut>(
                     &SecretPutRequest {
+                        mint: None,
                         source: Default::default(),
                         metadata,
                         generate: None,
@@ -1841,6 +1849,56 @@ async fn shared_shlink_pins_the_exact_server_in_the_activation_policy() {
     daemon.stop().await;
 }
 
+/// §7.11 `require_charged`: every mediated answer is declared with its whole alphabet, and an
+/// answer too large for the budget is refused before anything is imported.
+#[tokio::test]
+async fn a_policy_that_charges_every_answer_declares_each_whole_alphabet() {
+    let state = tempfile::tempdir().unwrap();
+    let daemon = Daemon::start(state.path()).await;
+    let mut metadata = import_metadata(&up(&daemon).await);
+    metadata.policy.require_charged = true;
+    let put = async |metadata: &SecretMetadataInput| {
+        let request = SecretPutRequest {
+            mint: None,
+            source: Default::default(),
+            metadata: metadata.clone(),
+            generate: None,
+            exchange: None,
+            rotates: None,
+        };
+        reported(
+            daemon
+                .client
+                .call::<ops::SecretPut>(&request, DEADLINE)
+                .await,
+        )
+    };
+    let bound = |operation: &str| {
+        serde_json::from_value::<BoundUseInput>(serde_json::json!({
+            "adapter":"shlink","operation":operation,"charged":false,
+            "parameters":{"hosting":{"kind":"enumeration","values":["principal-own-instance"]}},
+            "destination":{"kind":"origin","origin":"https://short.example"},
+            "rate":{"uses":10,"per":60000}
+        }))
+        .unwrap()
+    };
+    let too_large = Outcome::BoundViolated {
+        parameter: Param::QL,
+    };
+    assert_eq!(put(&metadata).await, too_large, "a contained use");
+    metadata.policy.contained_uses.clear();
+    metadata.policy.bound_uses = vec![bound("health")];
+    assert_eq!(put(&metadata).await, too_large, "128 bytes of free text");
+
+    metadata.policy.bound_uses = vec![bound("delete")];
+    let policy = uploaded_policy(&daemon, metadata).await;
+    let clause = policy.clause("bound:shlink:delete").unwrap();
+    assert!(clause.charged);
+    // Deleted or not, the fixed error and `sealed`.
+    assert_eq!(clause.response_alphabet.factor(), 4);
+    daemon.stop().await;
+}
+
 async fn uploaded_policy(daemon: &Daemon, metadata: SecretMetadataInput) -> UsePolicy {
     use http_body_util::{BodyExt, Full};
     use hyper_util::rt::TokioIo;
@@ -1850,6 +1908,7 @@ async fn uploaded_policy(daemon: &Daemon, metadata: SecretMetadataInput) -> UseP
         .client
         .call::<ops::SecretPut>(
             &SecretPutRequest {
+                mint: None,
                 source: Default::default(),
                 metadata,
                 generate: None,
@@ -1982,6 +2041,7 @@ async fn import_plan_uploads_directly_and_does_not_skip_activation() {
         .client
         .call::<ops::SecretPut>(
             &SecretPutRequest {
+                mint: None,
                 source: Default::default(),
                 metadata,
                 generate: None,
@@ -2053,6 +2113,7 @@ async fn a_stray_file_beside_the_policy_records_leaves_proposals_readable() {
         .client
         .call::<ops::SecretPut>(
             &SecretPutRequest {
+                mint: None,
                 source: Default::default(),
                 metadata: import_metadata(&up),
                 generate: None,
@@ -2118,6 +2179,7 @@ async fn import_preparation_rejects_an_excessive_ceiling_and_no_recipient() {
         .client
         .call::<ops::SecretPut>(
             &SecretPutRequest {
+                mint: None,
                 source: Default::default(),
                 metadata: input,
                 generate: None,
@@ -2140,6 +2202,7 @@ async fn import_preparation_rejects_an_excessive_ceiling_and_no_recipient() {
         .client
         .call::<ops::SecretPut>(
             &SecretPutRequest {
+                mint: None,
                 source: Default::default(),
                 metadata: input,
                 generate: None,
@@ -2430,6 +2493,7 @@ async fn a_configured_remote_custodian_serves_the_daemon_over_its_use_api() {
         .client
         .call::<ops::SecretPut>(
             &SecretPutRequest {
+                mint: None,
                 source: Default::default(),
                 metadata: import_metadata(&up),
                 generate: None,
@@ -2611,6 +2675,7 @@ async fn remote_secret(
         depth: 0,
         budget: BudgetPolicy {
             carry: None,
+            grown: None,
             mode: BudgetMode::None,
             count: None,
             slices: Vec::new(),
@@ -2721,6 +2786,7 @@ async fn a_twin_without_signed_release_acceptance_is_absent() {
                 .client
                 .call::<ops::SecretPut>(
                     &SecretPutRequest {
+                        mint: None,
                         source: Default::default(),
                         metadata,
                         generate: None,
@@ -2788,6 +2854,7 @@ async fn a_mail_credential_names_its_smtp_and_imap_servers() {
                     metadata: serde_json::from_value(metadata).unwrap(),
                     generate: None,
                     exchange: None,
+                    mint: None,
                     rotates: None,
                 },
                 DEADLINE,

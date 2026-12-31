@@ -705,50 +705,64 @@ where
     };
     // The credential shows whose principal it is, as of its issuance: a revocation only takes
     // authority away, so one of a principal whose credential has since expired still applies.
-    let verified =
-        match crate::session::verify_credential(shared, credential, credential.statement.issued_at)
-            .await
-        {
-            Ok(verified) => verified,
-            // No key signed it that this broker holds for the org, or the org's root is declared
-            // compromised and vouches for nothing until the operator pins another.
-            Err(BrokerError::Refused(Outcome::NotAdmitted | Outcome::PolicyInputStale)) => {
-                if let Some(issuer) = issuer {
-                    let trust = crate::org_root::trust(shared, credential.statement.org).await?;
-                    let issuer = issuer.clone();
-                    let signed = credential.clone();
-                    let proven = crate::space::run_compute(shared, move || {
-                        Ok(trust.current().is_ok_and(|(root, _)| {
-                            rtk_identity::verify_principal_credential(
-                                &signed,
-                                &issuer,
-                                root,
-                                signed.statement.issued_at,
-                            )
+    let verified = match crate::session::verify_credential(
+        shared,
+        credential,
+        credential.statement.issued_at,
+    )
+    .await
+    {
+        Ok(verified) => verified,
+        // No key signed it that this broker holds for the org, or the org's root is declared
+        // compromised and vouches for nothing until the operator pins another.
+        Err(BrokerError::Refused(Outcome::NotAdmitted | Outcome::PolicyInputStale)) => {
+            let trust = crate::org_root::trust(shared, credential.statement.org).await?;
+            let issuer = issuer.cloned();
+            let signed = credential.clone();
+            let proven = crate::space::run_compute(shared, move || {
+                let issued = signed.statement.issued_at;
+                let verifies = |root: &rtk_identity::OrgRoot,
+                                    certificate: &rtk_identity::IdentityAuthorityKeyCertificate| {
+
+                        rtk_identity::verify_principal_credential(&signed,certificate,root,issued)
                             .is_ok_and(|verified| verified.principal_id == principal)
-                        }))
-                    })
-                    .await?;
-                    if proven {
-                        rtk_env::log::note!(
-                            Info,
-                            rtk_env::log::Step::Admission,
-                            "the pinned root confirms the issuer of a partner revocation",
-                            principal
-                        );
-                        return Ok(Foreign::Proven);
-                    }
-                }
-                // A repeat of one in force needs no proof again: the key that gave it may be gone.
-                let known = shared.journals.applied(event.scope(), event.dedup_key()?);
-                return Ok(if known.await? {
-                    Foreign::Applied
-                } else {
-                    Foreign::Unproven
-                });
+                    };
+                Ok(trust.current().is_ok_and(|(current, _)| {
+                    issuer.as_ref().is_some_and(|cert| verifies(current, cert))
+                        || trust.revocation_roots(issued).any(|earlier| {
+                            earlier
+                                .authorities()
+                                .chain(issuer.iter())
+                                .any(|cert| verifies(earlier, cert))
+                        })
+                }))
+            })
+            .await?;
+            if proven {
+                rtk_env::log::note!(
+                    Info,
+                    rtk_env::log::Step::Admission,
+                    "verified a partner revocation against the issuer history from the pinned root",
+                    principal
+                );
+                return Ok(Foreign::Proven);
             }
-            Err(error) => return Err(error),
-        };
+            rtk_env::log::note!(
+                Warn,
+                rtk_env::log::Step::Admission,
+                "partner credential lacks an issuer under the pinned root or a verified earlier root",
+                principal
+            );
+            // A repeat of one in force needs no proof again: the key that gave it may be gone.
+            let known = shared.journals.applied(event.scope(), event.dedup_key()?);
+            return Ok(if known.await? {
+                Foreign::Applied
+            } else {
+                Foreign::Unproven
+            });
+        }
+        Err(error) => return Err(error),
+    };
     if verified.principal_id != principal {
         tracing::warn!(%principal, credential = %verified.principal_id, "a peer's revocation came with somebody else's credential; ignored");
         return Ok(Foreign::Ignored);

@@ -146,6 +146,15 @@ fn grants(ctx: &mut Ctx<'_>, record: &SpaceRecord) -> Result<UseGrants> {
         changed,
         policy_signature: record.policy_statement.signature,
         succession: successors(record)?,
+        administrators: if policy
+            .succession
+            .as_ref()
+            .is_some_and(|plan| plan.group.is_some())
+        {
+            holders("space:admin")
+        } else {
+            BTreeMap::new()
+        },
     })
 }
 
@@ -637,8 +646,8 @@ fn page_due(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<bool> {
     };
     let members: BTreeSet<_> = crate::space::roster(ctx, space)?
         .into_iter()
-        .map(|member| member.device)
-        .collect();
+        .map(|member| crate::chain::slot(ctx.tx, space, member.principal, member.device))
+        .collect::<Result<_>>()?;
     Ok(page
         .custody
         .as_ref()

@@ -1322,14 +1322,16 @@ pub(crate) fn render_arguments(value: &HumanApprovalDecision) -> Result<String> 
                 plan.projection
             ))
         }
-        op @ (crate::bridge_approval::OP | crate::bridge_approval::EGRESS_OP) => {
-            crate::bridge_approval::render_standing(
-                op,
-                &value.args,
-                value.approval.space_id,
-                &value.scope,
-            )
-        }
+        op @ (crate::bridge_approval::OP
+        | crate::bridge_approval::EGRESS_OP
+        | crate::bridge_approval::RELAY_OP
+        | crate::bridge_approval::TOP_UP_OP
+        | crate::bridge_approval::CHANGE_OP) => crate::bridge_approval::render_standing(
+            op,
+            &value.args,
+            value.approval.space_id,
+            &value.scope,
+        ),
         "declassify" => {
             let plan: crate::ArchivePlan = rtk_codec::from_slice(&value.args)
                 .map_err(|_| SdkError::Outcome(Outcome::CapabilityAbsent))?;

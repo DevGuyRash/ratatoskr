@@ -38,7 +38,15 @@ pub(crate) struct Partner {
 
 /// The partner whose broker sequences `space`; `None` for the home broker.
 pub(crate) fn partner(tx: &Tx<'_>, space: SpaceId) -> Result<Option<Partner>> {
-    tx.get(ELSEWHERE, space.as_bytes())
+    let partner: Option<Partner> = tx.get(ELSEWHERE, space.as_bytes())?;
+    partner
+        .map(|partner| {
+            Ok(Partner {
+                key: crate::server_keys::newest(tx, partner.key)?,
+                ..partner
+            })
+        })
+        .transpose()
 }
 
 /// The key `space`'s sequencer signs with.
@@ -59,8 +67,25 @@ pub(crate) fn id(ctx: &Ctx<'_>, space: SpaceId) -> Result<BrokerId> {
     Ok(BrokerId::from_key(&key(ctx, space)?))
 }
 
+/// The key that `annotation` counts under: that of the server that sequenced the position, as it
+/// is now, or one it replaced that had vouched for exactly this ([`crate::server_keys`]).
 /// Historical items remain attributable after multiple changes of sequencer.
-pub(crate) fn key_at(ctx: &Ctx<'_>, space: SpaceId, seq: rtk_types::Seq) -> Result<VerifyingKey> {
+pub(crate) fn key_of(ctx: &Ctx<'_>, annotation: &SignedAnnotation) -> Result<VerifyingKey> {
+    let of = &annotation.statement;
+    crate::server_keys::of_annotation(ctx, sequenced_by(ctx, of.space, of.seq)?, annotation)
+}
+
+/// The key that `signed`, which this endpoint had checked and kept, was signed with.
+pub(crate) fn kept_key<T: rtk_proto::Statement>(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    signed: &rtk_proto::Signed<T>,
+) -> Result<VerifyingKey> {
+    crate::server_keys::of_kept(ctx.tx, key(ctx, space)?, signed)
+}
+
+/// A key of the server that sequenced position `seq`.
+fn sequenced_by(ctx: &Ctx<'_>, space: SpaceId, seq: rtk_types::Seq) -> Result<VerifyingKey> {
     let moves = crate::succession::moves(ctx.tx, space)?;
     let current = match moves.last() {
         Some(m) => m.successor,
@@ -88,11 +113,7 @@ pub(crate) fn verify_item<'a>(
     ctx: &Ctx<'_>,
     annotation: &'a SignedAnnotation,
 ) -> Result<&'a DeliveryAnnotation> {
-    Ok(annotation.verify(&key_at(
-        ctx,
-        annotation.statement.space,
-        annotation.statement.seq,
-    )?)?)
+    Ok(annotation.verify(&key_of(ctx, annotation)?)?)
 }
 
 /// Whether this endpoint takes and sends anything in `space` now: its own broker sequences it, or
@@ -119,8 +140,10 @@ pub(crate) fn held(ctx: &Ctx<'_>, space: SpaceId) -> Result<Option<Outcome>> {
 
 /// Whether the installed list names `partner` with the key it has here.
 pub(crate) fn listed(tx: &Tx<'_>, partner: &Partner) -> Result<bool> {
-    Ok(crate::partner::find(tx, partner.org)?
-        .is_some_and(|listed| listed.broker.broker == partner.key))
+    let Some(listed) = crate::partner::find(tx, partner.org)? else {
+        return Ok(false);
+    };
+    Ok(crate::server_keys::newest(tx, listed.broker.broker)? == partner.key)
 }
 
 /// The spaces that wait for a partner's broker ([`followed`]).
@@ -234,17 +257,28 @@ pub(crate) fn is_compared(ctx: &Ctx<'_>, partner: &Partner) -> bool {
 /// The partner that `named`, the sequencer an invitation names, belongs to; `None` for the home
 /// broker. `not-admitted` for a broker that the installed list does not name.
 pub(crate) fn named(ctx: &Ctx<'_>, named: Option<BrokerId>) -> Result<Option<Partner>> {
-    let Some(named) = named.filter(|id| *id != BrokerId::from_key(&ctx.inner.trust.broker)) else {
+    let home = ctx.inner.trust.broker;
+    let former = crate::server_keys::led_to(ctx.tx, home)?;
+    let Some(named) = named.filter(|id| {
+        *id != BrokerId::from_key(&home)
+            && !former
+                .iter()
+                .any(|change| BrokerId::from_key(&change.previous) == *id)
+    }) else {
         return Ok(None);
     };
     for org in crate::partner::orgs(ctx.tx)? {
-        if let Some(listed) = crate::partner::find(ctx.tx, org)?
-            && BrokerId::from_key(&listed.broker.broker) == named
-        {
-            return Ok(Some(Partner {
-                org,
-                key: listed.broker.broker,
-            }));
+        if let Some(listed) = crate::partner::find(ctx.tx, org)? {
+            let key = crate::server_keys::newest(ctx.tx, listed.broker.broker)?;
+            let former = crate::server_keys::led_to(ctx.tx, key)?;
+            // An invitation from before a change names the key of its day.
+            if BrokerId::from_key(&key) == named
+                || former
+                    .iter()
+                    .any(|change| BrokerId::from_key(&change.previous) == named)
+            {
+                return Ok(Some(Partner { org, key }));
+            }
         }
     }
     Err(SdkError::Outcome(Outcome::NotAdmitted))
@@ -255,12 +289,11 @@ pub(crate) fn joined(ctx: &Ctx<'_>, space: SpaceId, partner: Option<Partner>) ->
     match partner {
         Some(partner) => {
             // The first space with this partner: it has nothing of this device to compare with.
-            if !ctx
-                .tx
-                .scan::<Partner>(ELSEWHERE, &[])?
-                .iter()
-                .any(|(_, known)| known.key == partner.key)
-            {
+            let mut known = false;
+            for (_, held) in ctx.tx.scan::<Partner>(ELSEWHERE, &[])? {
+                known |= crate::server_keys::newest(ctx.tx, held.key)? == partner.key;
+            }
+            if !known {
                 compared(ctx, &partner);
             }
             ctx.tx.put(ELSEWHERE, space.as_bytes(), &partner)

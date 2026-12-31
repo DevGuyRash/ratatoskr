@@ -25,7 +25,7 @@ fn installations(tx: &Tx<'_>, space: SpaceId) -> Result<Vec<Local>> {
             proof: m.installed,
         })
         .collect();
-    if let Some((dest, _, _)) = super::archive(tx, space)? {
+    if let Some(dest) = tx.get::<SpaceId>(fresh::RETIRED, space.as_bytes())? {
         let active = fresh::live(tx, dest)?.ok_or(Outcome::Fenced)?;
         let policy = crate::space::load(tx, space)?.policy;
         entries.push(Local {
@@ -172,7 +172,7 @@ pub(crate) fn sign(ctx: &Ctx<'_>, statement: SuccessionStatement) -> Result<Succ
     Ok(Signed::sign(
         rtk_delivery::BindingVote {
             retirement: release(ctx.tx, &statement)?,
-            device: ctx.inner.device,
+            device: super::own_slot(ctx, statement.space)?,
             decision: statement,
         },
         ctx.inner.keys().signing(),
@@ -240,7 +240,7 @@ impl Endpoint {
         self.run(move |ctx| {
             let vote = live(ctx.tx, space)?;
             if ctx.delegate.is_some()
-                || vote.statement.device != ctx.inner.device
+                || vote.statement.device != super::own_slot(ctx, space)?
                 || super::retired(ctx.tx, space)?
             {
                 return Err(Outcome::PolicyDenied.into());
@@ -295,7 +295,7 @@ impl Endpoint {
                 return Ok(space);
             }
             let vote = live(ctx.tx, space)?;
-            if vote.statement.device != ctx.inner.device
+            if vote.statement.device != super::own_slot(ctx, space)?
                 || &vote
                     .verify(&ctx.inner.keys().signing().verifying_key())?
                     .decision

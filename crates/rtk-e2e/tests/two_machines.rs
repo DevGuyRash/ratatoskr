@@ -3047,10 +3047,9 @@ fn members_and_witnesses_follow_a_server_key_change() {
         std::fs::read(&monitor_file).unwrap(),
         rtk_codec::to_vec(&monitor).unwrap()
     );
+    // Ada takes the change from a file. Bob gets it from the server when he connects.
     follow(&ada, false, false);
-    for machine in [&ada, &bob] {
-        follow(machine, false, true);
-    }
+    follow(&ada, false, true);
     let mut witnesses = Vec::new();
     for party in &parties {
         follow(party, true, false);
@@ -3083,5 +3082,49 @@ fn members_and_witnesses_follow_a_server_key_change() {
     }
     for witness in witnesses {
         witness.stop();
+    }
+}
+
+/// Nobody hands these members a file. They were away through two changes, and the server's own
+/// signed line brings them to its present key with the conversation whole.
+#[test]
+fn members_who_were_away_through_two_key_changes_follow_by_connecting() {
+    let server = Server::set_up(rtk_testkit::free_port());
+    let service = server.run();
+    let (ada, first, _) = server.enroll_agent();
+    let (bob, second, bob_id) = server.enroll_agent();
+    let space = open_direct(&ada, &bob_id);
+    say(&ada, &space, "before two changes");
+    hears(&bob, "before two changes");
+    for daemon in [first, second, service] {
+        daemon.stop();
+    }
+    for _ in 0..2 {
+        let result = server
+            .machine
+            .command(rtkd())
+            .args(["server", "rotate-keys", "--dir"])
+            .arg(&server.directory)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+    let running = server.run();
+    let (first, _) = ada.up();
+    let (second, _) = bob.up();
+    say(&ada, &space, "after two changes");
+    hears(&bob, "after two changes");
+    hears(&bob, "before two changes");
+    // They keep what they followed: another start needs no proof again.
+    first.stop();
+    let (first, _) = ada.up();
+    say(&ada, &space, "after another start");
+    hears(&bob, "after another start");
+    for daemon in [first, second, running] {
+        daemon.stop();
     }
 }

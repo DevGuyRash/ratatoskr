@@ -168,7 +168,7 @@ async fn late_approval() {
 "/usr/bin/sh".into(),
 "-c".into(),
 r#"curl --fail --silent --show-error -H "Authorization: Bearer $CREDENTIAL" "$1/resource""#.into(),"tool".into(),api.origin()],
-        secrets:vec![SecretMount{environment_name:"CREDENTIAL".into(),handle,destination:api.origin()}],
+        secrets:vec![SecretMount{environment_name:"CREDENTIAL".into(),handle,destination:api.origin(),placement:Default::default()}],
         enforcement:EnforcementClass::X2,budget:None,
     };
     let first = owner.daemon.call::<ops::Run>(&input).await.reply;

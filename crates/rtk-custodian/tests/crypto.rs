@@ -535,27 +535,7 @@ async fn git_commit_and_sshsig_signatures_verify_against_the_public_key() {
     ));
 }
 
-/// SEC-7.11-ADAPTER-CRYPTO-SIGN (Standard Webhooks), the ingest `verify-mac` operation: the
-/// custodian signs the delivery it sends to the one pinned sink (the signature is never
-/// returned), and verifies a provider's signature, returning only the verdict.
-#[tokio::test]
-async fn webhook_deliveries_are_signed_for_the_pinned_sink_and_verify_mac_returns_a_verdict() {
-    let env = Env::new();
-    let ca = rtk_testkit::TestCa::new();
-    let sink = Fake::start(&ca, |_| Reply::Json(200, json!({}))).await;
-    let mut config = env.config();
-    config.reviewed_adapters = REVIEWED.iter().map(|a| reviewed(a)).collect();
-    config.network = Some(network(&ca, &[sink.origin.as_str()], env.clock.clone()));
-    let custodian = Custodian::open(config).await.unwrap();
-    let creator = Creator::new(1);
-    let key = custodian.identity().custodian_key;
-    let raw = random32();
-    // The Standard Webhooks secret format, assembled at run time.
-    let value = [
-        ["whs", "ec_"].concat().into_bytes(),
-        data_encoding::BASE64.encode(&raw).into_bytes(),
-    ]
-    .concat();
+fn webhook_delivery(sink: &Fake) -> UseClause {
     let mut deliver = clause(
         "webhook-v1",
         "deliver",
@@ -577,6 +557,31 @@ async fn webhook_deliveries_are_signed_for_the_pinned_sink_and_verify_mac_return
     );
     deliver.destination = sink.destination();
     deliver.effect = EffectClass::E3;
+    deliver
+}
+
+/// SEC-7.11-ADAPTER-CRYPTO-SIGN (Standard Webhooks), the ingest `verify-mac` operation: the
+/// custodian signs the delivery it sends to the one pinned sink (the signature is never
+/// returned), and verifies a provider's signature, returning only the verdict.
+#[tokio::test]
+async fn webhook_deliveries_are_signed_for_the_pinned_sink_and_verify_mac_returns_a_verdict() {
+    let env = Env::new();
+    let ca = rtk_testkit::TestCa::new();
+    let sink = Fake::start(&ca, |_| Reply::Json(200, json!({}))).await;
+    let mut config = env.config();
+    config.reviewed_adapters = REVIEWED.iter().map(|a| reviewed(a)).collect();
+    config.network = Some(network(&ca, &[sink.origin.as_str()], env.clock.clone()));
+    let custodian = Custodian::open(config).await.unwrap();
+    let creator = Creator::new(1);
+    let key = custodian.identity().custodian_key;
+    let raw = random32();
+    // The Standard Webhooks secret format, assembled at run time.
+    let value = [
+        ["whs", "ec_"].concat().into_bytes(),
+        data_encoding::BASE64.encode(&raw).into_bytes(),
+    ]
+    .concat();
+    let deliver = webhook_delivery(&sink);
     let verify = clause(
         "webhook-verify",
         "verify",
@@ -629,7 +634,7 @@ async fn webhook_deliveries_are_signed_for_the_pinned_sink_and_verify_mac_return
         env.now(),
     );
     import(&custodian, &creator, &policy, &value, env.now()).await;
-    let cell = Cell::register(&custodian, env.now()).await;
+    let cell = Cell::each_use(&custodian, env.now()).await;
     let payload = br#"{"subject":"order-1","type":"order.created"}"#;
     let mut call = cell.call(
         &creator,
@@ -1456,6 +1461,7 @@ async fn a_restored_custodian_never_reuses_a_sequenced_winner() {
     );
     policy.budget = BudgetPolicy {
         carry: None,
+        grown: None,
         mode: BudgetMode::Sequenced,
         count: Some(1),
         slices: vec![],
@@ -1536,6 +1542,7 @@ async fn relay_moves_uses_to_the_recipient_custodian_and_never_widens() {
     parent.relay = Some(RelayPolicy {
         targets: vec![RelayTarget::Principal(principal(3))],
         maximum_depth: 1,
+        approvers: Default::default(),
     });
     let request = creator.request(&parent, IngestOrigin::Generate, key, 0, env_a.now());
     let IngestAnswer::Sealed { payload, .. } = a
@@ -1560,6 +1567,7 @@ async fn relay_moves_uses_to_the_recipient_custodian_and_never_widens() {
     }];
     child.budget = BudgetPolicy {
         carry: None,
+        grown: None,
         mode: BudgetMode::Partitioned,
         count: Some(4),
         slices: vec![SliceGrant {
@@ -1571,6 +1579,7 @@ async fn relay_moves_uses_to_the_recipient_custodian_and_never_widens() {
     let b_cell_key = rtk_crypto::SigningKey::generate(&mut OsRng, rtk_crypto::KeyClass::Session);
     let relayer = rtk_crypto::SigningKey::generate(&mut OsRng, rtk_crypto::KeyClass::Session);
     let relay = |child: &UsePolicy| RelayCall {
+        approved_by: None,
         intent: [0; 32],
         after: rtk_types::Seq(1),
         evidence: None,
@@ -1674,6 +1683,8 @@ async fn relay_moves_uses_to_the_recipient_custodian_and_never_widens() {
         key: b_cell_key,
         id,
         attestation,
+        rest: Vec::new(),
+        calls: Default::default(),
     };
     let token = creator.token(&parent, &cell.key.verifying_key(), env_b.now());
     let call = || UseCall {
@@ -1699,6 +1710,102 @@ async fn relay_moves_uses_to_the_recipient_custodian_and_never_widens() {
     );
 }
 
+/// PRD §18.4. The earlier call stays charged. Identify only the
+/// excluded call and make no second delivery during review.
+#[tokio::test]
+async fn an_excluded_spend_names_its_own_outside_attempt() {
+    let env = Env::new();
+    let ca = rtk_testkit::TestCa::new();
+    let sink = Fake::start(&ca, |_| Reply::Json(200, json!({}))).await;
+    let mut config = env.config();
+    config.reviewed_adapters = REVIEWED.iter().map(|a| reviewed(a)).collect();
+    config.network = Some(network(&ca, &[sink.origin.as_str()], env.clock.clone()));
+    let custodian = Custodian::open(config).await.unwrap();
+    let creator = Creator::new(1);
+    let key = custodian.identity().custodian_key;
+    let raw = random32();
+    // The Standard Webhooks secret format, assembled at run time.
+    let value = [
+        ["whs", "ec_"].concat().into_bytes(),
+        data_encoding::BASE64.encode(&raw).into_bytes(),
+    ]
+    .concat();
+    let deliver = webhook_delivery(&sink);
+    let mut policy = policy(
+        &creator,
+        key,
+        SecretKind::MacKey,
+        vec![deliver],
+        None,
+        env.now(),
+    );
+    policy.budget = BudgetPolicy {
+        grown: None,
+        carry: None,
+        mode: BudgetMode::Sequenced,
+        count: Some(2),
+        slices: vec![],
+    };
+    let sequencer = rtk_crypto::SigningKey::generate(&mut OsRng, rtk_crypto::KeyClass::Broker);
+    let payload = import_payload(&custodian, &creator, &policy, &value, env.now()).await;
+    let mut facts = creator.facts(IngestOrigin::Import);
+    facts.sequencer = Some(sequencer.verifying_key());
+    custodian.accept(payload, facts).await.unwrap();
+    let cell = Cell::register(&custodian, env.now()).await;
+    let mut pages = Vec::new();
+    let attempts = [
+        AttemptId::from_bytes(random16()),
+        AttemptId::from_bytes(random16()),
+    ];
+    for (index, attempt_id) in attempts.into_iter().enumerate() {
+        let n = index as u64 + 1;
+        let call = cell.call(
+            &creator,
+            &policy,
+            "bound:webhook-v1:deliver",
+            &params(&[
+                ("path", text("/hooks")),
+                ("msg_id", text(&format!("msg_{n}"))),
+                ("timestamp", Parameter::Integer(1_791_000_000)),
+                ("event", text("order.created")),
+                ("subject", text("order-1")),
+            ]),
+            UseEffect::Journaled {
+                class: ExternalClass::E3,
+                attempt_id,
+                ext_key: ExtKey(random32()),
+            },
+            None,
+            env.now(),
+        );
+        assert!(custodian.use_secret(call.clone()).await.reserve.is_some());
+        let proposal = custodian.prepare_reserve(&call.passport).await.unwrap();
+        let page = reserve_message(&proposal, &sequencer, n, env.now());
+        custodian
+            .replay_reserve(
+                &call.passport,
+                rtk_types::Seq(n),
+                std::slice::from_ref(&page),
+            )
+            .await
+            .unwrap();
+        pages.push(page);
+        done(&custodian.use_secret(call).await);
+    }
+    let cut = rtk_custodian::protocol::SpendCut {
+        principal: policy.recipients[0].principal,
+        handle: policy.handle,
+        source: space(),
+        destination: rtk_types::SpaceId::from_bytes([75; 16]),
+        anchor: rtk_types::Seq(1),
+        commitment: [63; 32],
+    };
+    let review = custodian.recover_spend(&cut, &pages[..1]).await.unwrap();
+    assert_eq!(review.unknown, [rtk_types::Seq(2)]);
+    assert_eq!(review.attempts, [(rtk_types::Seq(2), attempts[1])]);
+    assert_eq!(sink.seen().len(), 2);
+}
+
 /// Spend registers (§7.11 `sequenced`, §6.13): a sequenced budget's use is performed only after
 /// the space's spend register sequenced a conditional write and it won its slot; the custodian
 /// asks for the reservation, verifies the sequencer's signature on the winner, and never
@@ -1719,6 +1826,7 @@ async fn sequenced_uses_wait_for_a_winning_spend_register_slot() {
     );
     policy.budget = BudgetPolicy {
         carry: None,
+        grown: None,
         mode: BudgetMode::Sequenced,
         count: Some(2),
         slices: vec![],
@@ -1871,6 +1979,10 @@ async fn sequenced_uses_wait_for_a_winning_spend_register_slot() {
     let review = custodian.recover_spend(&cut, &pages[..1]).await.unwrap();
     assert_eq!(review.remaining, Some(1));
     assert_eq!(review.unknown, [rtk_types::Seq(2)]);
+    assert!(
+        review.attempts.is_empty(),
+        "an internal use has no outside attempt"
+    );
     drop(custodian);
     custodian = open(&env).await;
     assert_eq!(custodian.recover_spend(&cut, &[]).await.unwrap(), review);
@@ -1905,6 +2017,7 @@ async fn the_last_sequenced_slot_goes_to_the_first_sequenced_reservation() {
     );
     policy.budget = BudgetPolicy {
         carry: None,
+        grown: None,
         mode: BudgetMode::Sequenced,
         count: Some(1),
         slices: vec![],
@@ -2100,7 +2213,7 @@ async fn a_rotated_custodian_key_keeps_every_secret_and_every_spent_use() {
         .accept(payload.clone(), facts.clone())
         .await
         .unwrap();
-    let cell = Cell::register(&custodian, env.now()).await;
+    let cell = Cell::each_use(&custodian, env.now()).await;
     let used = jwt_call(&cell, &creator, &counted, 60, &env);
     done(&custodian.use_secret(used.clone()).await);
     let before = remaining(&custodian.explain(counted.handle).await.unwrap());
