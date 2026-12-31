@@ -342,6 +342,20 @@ fn sliding_rates_and_revocation_freshness() {
         per: DurationMs::from_mins(1),
     };
     assert_eq!(rate.aggregate(3).unwrap().count, 6);
+    // Two uses a minute and five an hour, at three custodians: 125 an hour each.
+    let hourly = Rate {
+        count: 5,
+        per: DurationMs::from_hours(1),
+    };
+    assert_eq!(
+        Rate::total([Some(rate), Some(hourly)], 3).unwrap(),
+        Some(Rate {
+            count: 375,
+            per: DurationMs::from_hours(1),
+        })
+    );
+    assert_eq!(Rate::total([Some(rate), None], 3).unwrap(), None);
+    assert_eq!(Rate::total([], 3).unwrap(), None);
     let mut w = RateWindow::default();
     w.admit(rate, Timestamp::from_millis(0)).unwrap();
     w.admit(rate, Timestamp::from_millis(1)).unwrap();

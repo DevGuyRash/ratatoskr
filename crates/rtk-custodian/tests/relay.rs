@@ -587,6 +587,17 @@ async fn relays_move_uses_along_a_chain_and_stop_at_its_depth() {
     );
     assert_eq!(ledger.statement.destination, c.principal.to_string());
     assert_eq!(ledger.statement.scope.unwrap().principal, b.principal);
+    // What the policy makes of each use is on the handle that travels, before C holds anything.
+    let held = b.custodian.explain(policy.handle).await.unwrap().handle;
+    let adapters: Vec<_> = held
+        .labels()
+        .iter()
+        .filter(|label| label.contains(": adapter "))
+        .collect();
+    assert!(!adapters.is_empty());
+    for told in adapters {
+        assert!(to_c.handle.labels().contains(told), "{told}");
+    }
     // Without the relayer's published statement key the chain proves nothing.
     assert!(
         c.custodian

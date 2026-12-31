@@ -225,12 +225,19 @@ pub struct Unconfined {
 /// PRD §12.6. A hook does not confer confinement on the rest of an agent.
 pub const X1_SCOPE: &str = "Enforcement covers mediated paths only. Secrets are used only on those paths. A hook can gate specific tools, leaving other tools and the declared unmediated paths outside its control.";
 
+const NO_CUSTODY: &str = "secret custody: none";
+
+/// PRD §7.11: what a member's card says of a custodian whose keys its own agent can read.
+pub fn custody_warning(class: CustodianClass) -> Option<&'static str> {
+    (class == CustodianClass::Sc3).then_some(NO_CUSTODY)
+}
+
 pub fn unconfined(platform: Platform, install: InstallType) -> Unconfined {
     Unconfined {
         row: PLATFORM_TABLE
             .iter()
             .find(|r| r.platform == platform && r.install == install),
-        sc: reported(CustodianClass::Sc3, "secret custody: none", "none"),
+        sc: reported(CustodianClass::Sc3, NO_CUSTODY, "none"),
         x: reported(EnforcementClass::X1, X1_SCOPE, "local-api-gate"),
         cc: reported(
             ControllerSeparation::Cc3,

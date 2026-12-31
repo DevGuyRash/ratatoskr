@@ -121,7 +121,7 @@ impl Custodian {
                     .handles
                     .values()
                     .filter(|record| {
-                        !record.bundle.pair.as_ref().is_some_and(|pair| {
+                        !record.bundle.pair.as_deref().is_some_and(|pair| {
                             pair.proof.statement.second == record.bundle.policy.handle
                         }) && space.is_none_or(|space| record.space == space)
                             && self
@@ -349,6 +349,127 @@ impl Custodian {
         Ok(self.panel(record).await?.0.handle)
     }
 
+    fn adapters_of<'a>(
+        &self,
+        state: &'a crate::state::State,
+        policy: &rtk_secrets::policy::UsePolicy,
+        pair: Option<&crate::pair::Delivery>,
+    ) -> std::collections::BTreeMap<String, rtk_secrets::machine::AdapterAdmission<'a>> {
+        policy
+            .uses
+            .iter()
+            .filter_map(|clause| {
+                let manifest = self.adapter_of(clause)?;
+                let reviewed =
+                    self.review_of(clause, manifest, pair) == crate::adapter::ReviewState::Reviewed;
+                Some((
+                    clause.name.clone(),
+                    crate::adapter::admission_metadata(
+                        manifest,
+                        clause,
+                        reviewed,
+                        &state.reflection,
+                        state.twins.get(&policy.handle),
+                    ),
+                ))
+            })
+            .collect()
+    }
+
+    /// What a handle says for its policy, its adapters and the issuer's scope alone: the same when
+    /// the secret is published, passed on and held (§7.11).
+    fn policy_labels(
+        &self,
+        state: &crate::state::State,
+        policy: &rtk_secrets::policy::UsePolicy,
+        pair: Option<&crate::pair::Delivery>,
+        version: rtk_secrets::VersionId,
+    ) -> Vec<String> {
+        let mut labels: Vec<_> = policy
+            .uses
+            .iter()
+            .filter_map(|clause| {
+                let review = self.review_of(clause, self.adapter_of(clause)?, pair);
+                Some(format!("{}: adapter {}", clause.name, review_label(review)))
+            })
+            .collect();
+        labels.extend(authority_ceiling(policy, state.issuer_scopes.get(&version)));
+        labels.extend(crate::adapter::slack_sockets::labels(&policy.uses));
+        let low = |ledger: &rtk_secrets::ledger::LeakageLedger| {
+            ledger.tier() == rtk_secrets::ledger::Tier::L
+        };
+        if state
+            .registry
+            .ledgers()
+            .get(&policy.lineage)
+            .is_some_and(low)
+        {
+            labels.push(crate::scrub::comparison_bound_label());
+        }
+        labels.push(crate::scrub::SCRUBBING_IS_ADVISORY.to_owned());
+        labels
+    }
+
+    /// The labels of a handle that is published or passed on, before its recipient's custodian has
+    /// any state of its own to show.
+    pub(crate) fn published_labels(
+        &self,
+        state: &crate::state::State,
+        bundle: &PolicyBundle,
+        version: rtk_secrets::VersionId,
+        origin: rtk_proto::IngestOrigin,
+        importer: rtk_types::PrincipalId,
+        basis: rtk_secrets::custody::KindBasis,
+    ) -> Vec<String> {
+        let policy = &bundle.policy;
+        let mode = carry_mode(policy);
+        let mut labels = vec![
+            rtk_secrets::labels::carry_assurance(mode).to_owned(),
+            basis.label().to_owned(),
+            rtk_secrets::labels::count_claim(policy.budget.mode).to_owned(),
+            rtk_secrets::labels::CHARGED_SCOPE.to_owned(),
+        ];
+        let pair = bundle.pair.as_deref();
+        if let Some(ledger) = state.registry.ledgers().get(&policy.lineage) {
+            let adapters = self.adapters_of(state, policy, pair);
+            labels.extend(rtk_secrets::labels::use_labels(
+                policy,
+                ledger,
+                Some(&adapters),
+                false,
+            ));
+        }
+        labels.extend(self.policy_labels(state, policy, pair, version));
+        labels.extend(crate::ingest::creation_labels(origin, importer));
+        labels
+    }
+
+    fn adapter_of(
+        &self,
+        clause: &rtk_secrets::policy::UseClause,
+    ) -> Option<&'static crate::adapter::AdapterManifest> {
+        let UseForm::Bound { adapter, .. } = &clause.form else {
+            return None;
+        };
+        Some(self.inner.adapters.get(adapter)?.manifest())
+    }
+
+    fn review_of(
+        &self,
+        clause: &rtk_secrets::policy::UseClause,
+        manifest: &crate::adapter::AdapterManifest,
+        pair: Option<&crate::pair::Delivery>,
+    ) -> crate::adapter::ReviewState {
+        let issuer = pair.map(|pair| pair.proof.statement.issuer.as_str());
+        if clause.twin.is_none() {
+            self.inner.adapters.review_state(manifest)
+        } else if self.twin_reviewed(clause, issuer) {
+            crate::adapter::ReviewState::Reviewed
+        } else {
+            crate::adapter::ReviewState::Unreviewed
+        }
+    }
+
     async fn panel(
         &self,
         record: &HandleRecord,
@@ -364,14 +485,7 @@ impl Custodian {
                 .get(&record.lineage)
                 .ok_or_else(|| Error::failed("lineage ledger"))?;
             let operator = rollback_protection(durable);
-            let adapters = record.bundle.policy.uses.iter().filter_map(|clause| {
-                let UseForm::Bound { adapter, .. } = &clause.form else { return None; };
-                let adapter = self.inner.adapters.get(adapter)?;
-                Some((clause.name.clone(), crate::adapter::admission_metadata(
-                    adapter.manifest(), clause, if clause.twin.is_some() { self.twin_reviewed(clause,record.bundle.pair.as_ref().map(|p|p.proof.statement.issuer.as_str())) } else { self.inner.adapters.reviewed(adapter.manifest()) },
-                    &state.reflection, state.twins.get(&record.bundle.policy.handle),
-                )))
-            }).collect();
+            let adapters = self.adapters_of(state, &record.bundle.policy, record.bundle.pair.as_deref());
             let recovery = state.registry.recovery(record.bundle.policy.handle, self.now());
             let mut observed_policy = record.bundle.policy.clone();
             observed_policy.evidence = self.held_capabilities(state, record);
@@ -382,11 +496,7 @@ impl Custodian {
                 &observed_policy,
                 &record.state,
                 ledger,
-                if record.bundle.policy.uses.iter().any(|u| matches!(u.form, UseForm::Contained { .. })) {
-                    CarryMode::S2Contained
-                } else {
-                    CarryMode::S2Bound
-                },
+                carry_mode(&record.bundle.policy),
                 custody,
                 EnforcementClass::X1,
                 &operator,
@@ -408,38 +518,20 @@ impl Custodian {
             if observed_policy.evidence.issuer_scope_mints {
                 labels.push("issuer scope requires SC-1 and bound use".to_owned());
             }
-            for u in &record.bundle.policy.uses {
-                if let UseForm::Bound { adapter, .. } = &u.form
-                    && let Some(a) = self.inner.adapters.get(adapter)
-                {
-                    labels.push(format!(
-                        "{}: adapter {}",
-                        u.name,
-                        review_label(if u.twin.is_some() && self.twin_reviewed(u,record.bundle.pair.as_ref().map(|p|p.proof.statement.issuer.as_str())) {
-                            crate::adapter::ReviewState::Reviewed
-                        } else {self.inner.adapters.review_state(a.manifest())})
-                    ));
-                }
-            }
-            labels.extend(authority_ceiling(record, state.issuer_scopes.get(&record.version)));
+            labels.extend(self.policy_labels(state, &record.bundle.policy, record.bundle.pair.as_deref(), record.version));
             if let Some(until) = state.issuance.book.orphan(record.lineage, self.now()) {
                 labels.push(match until {
                     Some(until) => format!("orphan possible: an exchange ended without a known answer; what it may have issued is dead by {}", until.rfc3339()),
                     None => "orphan possible: an exchange ended without a known answer".to_owned(),
                 });
             }
-            labels.extend(crate::adapter::slack_sockets::labels(&record.bundle.policy.uses));
-            labels.push(crate::ingest::creation_label(record.origin, record.importer));
+            labels.extend(crate::ingest::creation_labels(record.origin, record.importer));
             if let OperatorGuarantee::Unavailable(_) = operator {
                 labels.push("T-ROOT: one operator-run V; rollback resistance and Q_L against the operator are not enforced".to_owned());
             }
             if restored {
                 labels.push("Unavailable: this custodian was restored from an earlier state; its slices were discarded and its leakage ledger cannot be shown complete".to_owned());
             }
-            if ledger.tier() == rtk_secrets::ledger::Tier::L {
-                labels.push(crate::scrub::comparison_bound_label());
-            }
-            labels.push(crate::scrub::SCRUBBING_IS_ADVISORY.to_owned());
             // A fresh use machine starts at the policy maximum, including after a
             // custody restore. Only a verified prefix can substantiate that balance.
             let sequenced = observed_policy.budget.mode == rtk_secrets::budget::BudgetMode::Sequenced;
@@ -565,17 +657,7 @@ impl Custodian {
                 .local_recipient(&record.bundle.policy)?
                 .principal,
             policy: record.bundle.policy.clone(),
-            mode: if record
-                .bundle
-                .policy
-                .uses
-                .iter()
-                .any(|use_clause| matches!(use_clause.form, UseForm::Contained { .. }))
-            {
-                CarryMode::S2Contained
-            } else {
-                CarryMode::S2Bound
-            },
+            mode: carry_mode(&record.bundle.policy),
             creation: record.origin,
             importer: record.importer,
             handle: panel.handle,
@@ -674,20 +756,30 @@ fn clear_staging(
     staged
 }
 
+fn carry_mode(policy: &rtk_secrets::policy::UsePolicy) -> CarryMode {
+    let contained =
+        |clause: &rtk_secrets::policy::UseClause| matches!(clause.form, UseForm::Contained { .. });
+    if policy.uses.iter().any(contained) {
+        CarryMode::S2Contained
+    } else {
+        CarryMode::S2Bound
+    }
+}
+
 /// What a misclassified operation could at most do with this credential (PRD §7.11 "Authority
 /// ceiling"): the scope its issuer enforces, or the whole account where the issuer confirmed none
 /// narrower. Keys that open no account have none.
 fn authority_ceiling(
-    record: &HandleRecord,
+    policy: &rtk_secrets::policy::UsePolicy,
     issued: Option<&crate::state::IssuerScope>,
 ) -> Option<String> {
     use rtk_types::SecretKind;
-    let exchanges = record.bundle.policy.uses.iter().any(|clause| {
+    let exchanges = policy.uses.iter().any(|clause| {
         matches!(&clause.form, UseForm::Bound { adapter, .. } if adapter == "assertion-exchange")
     });
     if !exchanges
         && !matches!(
-            record.bundle.policy.evidence.kind,
+            policy.evidence.kind,
             SecretKind::Token | SecretKind::Password | SecretKind::Login | SecretKind::SshKey
         )
     {

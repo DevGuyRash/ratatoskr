@@ -193,6 +193,49 @@ async fn a_credential_goes_to_no_recipient_whose_custody_does_not_allow_it() {
             "{what}"
         );
     }
+    // The refusal says what the creator can do instead, S1 or S3 in its own words.
+    let metadata = credential(space, 64, &[(shared.member.principal, 1)], &[]);
+    let refused = person
+        .daemon
+        .call::<ops::SecretPut>(&SecretPutRequest {
+            mint: None,
+            source: Default::default(),
+            metadata: serde_json::from_value(metadata).unwrap(),
+            generate: None,
+            exchange: None,
+            rotates: None,
+        })
+        .await
+        .reply;
+    let Reply::Reported {
+        reason: Some(reason),
+        ..
+    } = refused
+    else {
+        panic!("the refusal is explained: {refused:?}")
+    };
+    for told in ["rtk secret forward", "Advisory, no bound"] {
+        assert!(reason.contains(told), "{told}: {reason}");
+    }
+    // And who looks at the member sees it before giving it anything.
+    let shown = person
+        .daemon
+        .call::<ops::SpaceGet>(&SpaceRequest { space })
+        .await
+        .reply;
+    let Reply::Completed { result } = shown else {
+        panic!("the space: {shown:?}")
+    };
+    let member = result
+        .member_classes
+        .iter()
+        .find(|row| row.principal == shared.member.principal)
+        .unwrap();
+    assert_eq!(member.declared_custody, Some(CustodianClass::Sc3));
+    assert_eq!(
+        member.secret_custody.as_deref(),
+        Some("secret custody: none")
+    );
     assert!(
         !person.state.path().join("secret-policies").exists(),
         "a refused put leaves nothing behind"
@@ -941,6 +984,15 @@ async fn giving_and_ending() {
     assert_eq!(d.remaining(passed).await, None);
     assert_eq!(b.remaining(passed).await, Some(5));
     assert_eq!(b.relay(passed, who(&d), 3, 12).await, Ok(3));
+    // §21.1: whoever passed it on sees to whom, in the ledger that says so.
+    let explain = ExplainRequest {
+        target: ExplainTarget::Secret(passed),
+        diagram: false,
+    };
+    let Reply::Completed { result } = b.daemon.call::<ops::Explain>(&explain).await.reply else {
+        panic!("the relayed gift is explained")
+    };
+    assert_eq!(result.secret.unwrap().relays, [who(&d)]);
     eventually("the transferred partition", || async {
         b.remaining(passed).await == Some(5) && d.remaining(passed).await == Some(3)
     })

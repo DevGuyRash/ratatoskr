@@ -1564,14 +1564,13 @@ impl Custodian {
             value.expose(),
             bundle.policy.evidence.kind,
         )?);
-        let handle = creation_handle(
-            &bundle.policy,
-            &state,
-            display_name,
-            origin,
-            importer,
-            basis,
-        );
+        let version = version_id(bundle.policy.handle, bundle.policy.generation);
+        let labels = self
+            .read(|held, _| {
+                Ok(self.published_labels(held, bundle, version, origin, importer, basis))
+            })
+            .await?;
+        let handle = creation_handle(&bundle.policy, &state, display_name, labels);
         Ok(SecretPayload {
             handle,
             envelopes,
@@ -1581,16 +1580,25 @@ impl Custodian {
     }
 }
 
-/// The label recording a secret's creation path and importer (§7.11: every path records both,
-/// and opacity is never claimed toward the importer).
-pub fn creation_label(origin: IngestOrigin, importer: rtk_types::PrincipalId) -> String {
+/// The labels recording a secret's creation path and importer (§7.11: every path records both,
+/// opacity is never claimed toward the importer, and containment starts at sealing).
+pub(crate) fn creation_labels(
+    origin: IngestOrigin,
+    importer: rtk_types::PrincipalId,
+) -> Vec<String> {
     let path = match origin {
         IngestOrigin::Generate => "generate",
         IngestOrigin::Exchange => "exchange",
         IngestOrigin::Import => "import",
         IngestOrigin::ImportFromDevice => "import from another device",
     };
-    format!("creation path {path}; importer {importer}; opacity not claimed toward the importer")
+    let mut labels = vec![format!(
+        "creation path {path}; importer {importer}; opacity not claimed toward the importer"
+    )];
+    if matches!(origin, IngestOrigin::Import) {
+        labels.push("the value was exposed to the importing path before sealing".to_owned());
+    }
+    labels
 }
 
 /// The handle a new secret shows before any custodian evidence accrues.
@@ -1598,20 +1606,8 @@ fn creation_handle(
     policy: &rtk_secrets::policy::UsePolicy,
     state: &UseState,
     display_name: &str,
-    origin: IngestOrigin,
-    importer: rtk_types::PrincipalId,
-    basis: rtk_secrets::custody::KindBasis,
+    labels: Vec<String>,
 ) -> SecretHandle {
-    let mut labels = vec![
-        basis.label().to_owned(),
-        rtk_secrets::labels::count_claim(policy.budget.mode).to_owned(),
-        rtk_secrets::labels::CHARGED_SCOPE.to_owned(),
-        creation_label(origin, importer),
-    ];
-    if matches!(origin, IngestOrigin::Import) {
-        labels.push("the value was exposed to the importing path before sealing".to_owned());
-    }
-    labels.extend(crate::adapter::slack_sockets::labels(&policy.uses));
     SecretHandle::new(
         policy.handle,
         display_name.to_owned(),

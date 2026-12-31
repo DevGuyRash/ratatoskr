@@ -44,6 +44,19 @@ pub fn carry_assurance(mode: CarryMode) -> &'static str {
         CarryMode::S3 => "Advisory, no bound.",
     }
 }
+/// Who may have the value shown, where the policy lets anybody (§7.11, S3).
+pub fn readable(reveal: crate::policy::Reveal) -> Option<String> {
+    use crate::policy::Reveal;
+    let who = match reveal {
+        Reveal::Never => return None,
+        Reveal::Controller => "a recipient whose controller approves it",
+        Reveal::HumanRecipient => "a person it is given to",
+    };
+    Some(format!(
+        "The value can be shown to {who}. Then it is readable (S3): {}",
+        carry_assurance(CarryMode::S3)
+    ))
+}
 pub fn count_claim(mode: BudgetMode) -> &'static str {
     match mode {
         BudgetMode::None => "No count; expiry and per-custodian rate apply.",
@@ -144,65 +157,29 @@ pub struct HandleEvidence<'a> {
 pub const AUTHORITY_POSSIBLY_LIVE: &str = "authority possibly live.";
 pub const PROBE_EVIDENCED: &str = "probe-evidenced, not issuer-confirmed";
 pub const CLAIMED_REVOKED: &str = "claimed revoked";
-/// Custodian-state labels, never an agent's claim. `colluding` is the observed destination
-/// condition (MRA-5), not an admission class. It cannot remove MRA-1's key-bound guarantee.
-#[allow(clippy::too_many_arguments)] // Projections from separate trusted decision machines.
-pub fn handle_panel(
-    name: String,
+type Adapters<'a, 'b> =
+    Option<&'a std::collections::BTreeMap<String, crate::machine::AdapterAdmission<'b>>>;
+
+fn current_class(
+    u: &crate::policy::UseClause,
     p: &UsePolicy,
-    state: &UseState,
     l: &LeakageLedger,
-    mode: CarryMode,
-    custody: Custody,
-    enforcement: EnforcementClass,
-    operator: &OperatorGuarantee,
+    adapters: Adapters<'_, '_>,
+) -> UseClass {
+    adapters
+        .and_then(|a| a.get(&u.name))
+        .map_or(u.class, |a| a.effective_class(u, l.id(), p.creator))
+}
+
+/// What the policy and its adapters make of each use, the same for the handle a secret is published
+/// with and for the one a custodian shows that holds it (§7.11).
+pub fn use_labels(
+    p: &UsePolicy,
+    l: &LeakageLedger,
+    adapters: Adapters<'_, '_>,
     colluding: bool,
-    evidence: &HandleEvidence<'_>,
-) -> HandlePanel {
-    // The count claim follows the counts this custodian enforces, not whichever policy the
-    // caller renders: a refused rotation never shows the newer policy's claim.
-    let mut labels = vec![
-        carry_assurance(mode).into(),
-        CHARGED_SCOPE.into(),
-        count_claim(state.counts().mode()).into(),
-        rtk_types::SECRET_END_NOTICE.into(),
-    ];
-    if state.held_generation() != state.generation() {
-        labels.push(format!(
-            "Unavailable: generation {} could not be applied; uses are refused until the creator signs a newer generation",
-            state.held_generation().0
-        ));
-    }
-    if let OperatorGuarantee::Unavailable(reason) = operator {
-        labels.push((*reason).into());
-    }
-    if evidence.authority_possibly_live {
-        labels.push(AUTHORITY_POSSIBLY_LIVE.into());
-    }
-    if state.write_residual() {
-        labels.push(WRITE_RESIDUAL.into());
-    }
-    if let Some(recovery) = evidence.recovery {
-        labels.extend(recovery_labels(
-            &name,
-            p.generation.0,
-            evidence.version,
-            l,
-            recovery,
-        ));
-    }
-    if let Some(version) = evidence.version {
-        labels.push(format!(
-            "creation path {:?}; importer {}; opacity not claimed toward the importer",
-            version.origin, version.importer
-        ));
-    }
-    let current_class = |u: &crate::policy::UseClause| {
-        evidence
-            .adapters
-            .and_then(|a| a.get(&u.name))
-            .map_or(u.class, |a| a.effective_class(u, l.id(), p.creator))
-    };
+) -> Vec<String> {
+    let mut labels: Vec<_> = readable(p.reveal).into_iter().collect();
     if l.tier() == crate::ledger::Tier::L {
         labels.push(format!(
             "whole-value comparison recovery bound N_try · 2^−H = {}, counting the comparisons made here",
@@ -213,8 +190,8 @@ pub fn handle_panel(
         labels.push("acknowledged: same-host-custody".into());
     }
     for u in &p.uses {
-        let class = current_class(u);
-        let adapter = evidence.adapters.and_then(|a| a.get(&u.name));
+        let class = current_class(u, p, l, adapters);
+        let adapter = adapters.and_then(|a| a.get(&u.name));
         if let Some(a) = adapter {
             if class == UseClass::Mediated(MraClass::Mra2)
                 && a.reviewed
@@ -310,6 +287,63 @@ pub fn handle_panel(
             ));
         }
     }
+    labels
+}
+
+/// Custodian-state labels, never an agent's claim. `colluding` is the observed destination
+/// condition (MRA-5), not an admission class. It cannot remove MRA-1's key-bound guarantee.
+#[allow(clippy::too_many_arguments)] // Projections from separate trusted decision machines.
+pub fn handle_panel(
+    name: String,
+    p: &UsePolicy,
+    state: &UseState,
+    l: &LeakageLedger,
+    mode: CarryMode,
+    custody: Custody,
+    enforcement: EnforcementClass,
+    operator: &OperatorGuarantee,
+    colluding: bool,
+    evidence: &HandleEvidence<'_>,
+) -> HandlePanel {
+    // The count claim follows the counts this custodian enforces, not whichever policy the
+    // caller renders: a refused rotation never shows the newer policy's claim.
+    let mut labels = vec![
+        carry_assurance(mode).into(),
+        CHARGED_SCOPE.into(),
+        count_claim(state.counts().mode()).into(),
+        rtk_types::SECRET_END_NOTICE.into(),
+    ];
+    if state.held_generation() != state.generation() {
+        labels.push(format!(
+            "Unavailable: generation {} could not be applied; uses are refused until the creator signs a newer generation",
+            state.held_generation().0
+        ));
+    }
+    if let OperatorGuarantee::Unavailable(reason) = operator {
+        labels.push((*reason).into());
+    }
+    if evidence.authority_possibly_live {
+        labels.push(AUTHORITY_POSSIBLY_LIVE.into());
+    }
+    if state.write_residual() {
+        labels.push(WRITE_RESIDUAL.into());
+    }
+    if let Some(recovery) = evidence.recovery {
+        labels.extend(recovery_labels(
+            &name,
+            p.generation.0,
+            evidence.version,
+            l,
+            recovery,
+        ));
+    }
+    if let Some(version) = evidence.version {
+        labels.push(format!(
+            "creation path {:?}; importer {}; opacity not claimed toward the importer",
+            version.origin, version.importer
+        ));
+    }
+    labels.extend(use_labels(p, l, evidence.adapters, colluding));
     for agent in state.revealed_agents() {
         labels.push(format!("revealed by equivalence to {agent}"));
     }
@@ -333,7 +367,7 @@ pub fn handle_panel(
             .iter()
             .map(|u| HandleUse {
                 name: u.name.clone(),
-                class: current_class(u),
+                class: current_class(u, p, l, evidence.adapters),
                 enforcement,
             })
             .collect(),

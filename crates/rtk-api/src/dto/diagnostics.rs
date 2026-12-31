@@ -161,8 +161,16 @@ pub struct SecretTrace {
     pub relays: Vec<PrincipalId>,
     #[schemars(with = "Via<rtk_proto::IngestOrigin>")]
     pub creation_path: rtk_proto::IngestOrigin,
-    #[schemars(with = "Vec<Via<MessageRef>>")]
-    pub echo_records: Vec<MessageRef>,
+    pub echo_records: Vec<SecretEchoTrace>,
+}
+
+/// The value or an encoding of it came back from a use and was withheld; never its bytes.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SecretEchoTrace {
+    #[schemars(with = "Via<Timestamp>")]
+    pub at: Timestamp,
+    #[schemars(with = "Option<Via<AttemptId>>")]
+    pub attempt: Option<AttemptId>,
 }
 
 /// Accounted handle use without request/response secret bytes.
@@ -253,7 +261,9 @@ pub struct PreflightResult {
     pub burn_conflicts: Vec<Outcome>,
     pub registration: Option<RegistrationPrediction>,
     pub secrets: Vec<SecretPrediction>,
-    pub aggregate_rate: Option<u64>,
+    /// The most uses all recipients' custodians together allow in the longest window: the sum of
+    /// their rates (§7.11). Null when a use has no rate or it is not a secret's preview.
+    pub aggregate_rate: Option<super::SecretUseRate>,
     #[schemars(with = "Via<EffectClass>")]
     /// Operation class. Check `unavailable` for store.e1 before relying on E1 durability.
     pub effect: EffectClass,
@@ -326,6 +336,9 @@ pub struct SecretPrediction {
     pub reveal_equivalent: bool,
     #[schemars(with = "Option<Via<Outcome>>")]
     pub outcome: Option<Outcome>,
+    /// What the creator can do instead where this recipient can't be given a secret to use.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alternative: Option<String>,
 }
 
 /// The three distinct revocation consequences required by §4.7 and §21.1.

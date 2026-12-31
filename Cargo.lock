@@ -6723,6 +6723,7 @@ dependencies = [
  "rtk-webhooks",
  "rtkd-core",
  "rusqlite",
+ "russh",
  "rustls",
  "serde",
  "serde_json",

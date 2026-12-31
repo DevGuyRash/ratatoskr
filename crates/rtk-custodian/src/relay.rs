@@ -430,13 +430,14 @@ impl Custodian {
                             .collect(),
                         (child.budget.mode != BudgetMode::None).then_some(decided.transferred),
                         child.expires,
-                        vec![
-                            rtk_secrets::labels::count_claim(child.budget.mode).to_owned(),
-                            rtk_secrets::custody::KindBasis::observed(record.recognized)
-                                .label()
-                                .to_owned(),
-                            crate::ingest::creation_label(record.origin, record.importer),
-                        ],
+                        self.published_labels(
+                            &durable.state,
+                            &bundle,
+                            record.version,
+                            record.origin,
+                            record.importer,
+                            rtk_secrets::custody::KindBasis::observed(record.recognized),
+                        ),
                     ),
                     envelopes: vec![envelope],
                     policy: bundle.encode()?,

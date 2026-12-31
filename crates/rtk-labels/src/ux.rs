@@ -988,7 +988,7 @@ impl SecurityAnswer {
         ));
         for member in &answer.roster {
             text.push_str(&format!(
-                "\n- {} on {}: admitted by {}{}; key {}",
+                "\n- {} on {}: admitted by {}{}; key {}{}",
                 member.principal,
                 member.device,
                 member.admission,
@@ -998,6 +998,9 @@ impl SecurityAnswer {
                     ""
                 },
                 member.key_custody,
+                crate::platform::custody_warning(member.custodian_class)
+                    .map(|warning| format!("; {warning}"))
+                    .unwrap_or_default(),
             ));
         }
         text.push_str("\nOperator statement: ");

@@ -100,6 +100,11 @@ pub struct MemberClassView {
     pub declared_enforcement: Option<EnforcementClass>,
     #[schemars(with = "Option<Via<WakeTier>>")]
     pub declared_wake_tier: Option<WakeTier>,
+    #[schemars(with = "Option<Via<CustodianClass>>")]
+    pub declared_custody: Option<CustodianClass>,
+    /// "secret custody: none" for a device that no secret is given to (§7.11).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_custody: Option<String>,
 }
 
 /// A member kept the same principal through this rename (§25 F4).

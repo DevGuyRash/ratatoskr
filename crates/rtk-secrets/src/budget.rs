@@ -606,6 +606,32 @@ impl Rate {
     pub fn narrows(self, parent: Self) -> bool {
         self.per == parent.per && self.count <= parent.count
     }
+    /// The most uses `custodians` together allow in the longest of the windows of `clauses`: the
+    /// sum of their rates (§7.11), because each custodian counts its own. `None` where one clause
+    /// has no rate, for then nothing bounds the sum.
+    pub fn total(
+        clauses: impl IntoIterator<Item = Option<Self>>,
+        custodians: usize,
+    ) -> Result<Option<Self>> {
+        let Some(clauses) = clauses.into_iter().collect::<Option<Vec<_>>>() else {
+            return Ok(None);
+        };
+        let Some(per) = clauses.iter().map(|rate| rate.per).max() else {
+            return Ok(None);
+        };
+        let mut count = 0u64;
+        for rate in clauses {
+            rate.validate()?;
+            // Every window that a stretch of `per` touches can be used up within it.
+            let windows = per.as_millis().div_ceil(rate.per.as_millis());
+            count = rate
+                .count
+                .checked_mul(windows)
+                .and_then(|uses| count.checked_add(uses))
+                .ok_or_else(|| Error::policy("aggregate rate overflow"))?;
+        }
+        Self { count, per }.aggregate(custodians).map(Some)
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
