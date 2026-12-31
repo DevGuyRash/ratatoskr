@@ -340,11 +340,16 @@ async fn closed_authors(
     if authors.is_empty() {
         return Ok(None);
     }
-    let explanation = String::from(
-        "These members have no current permission for disclosure. Delegates get `not-found`. \
-         A returning daemon renews an expired allow. Members can opt in with `rtk consent \
-         publish-derivatives`, or `rtk consent widen` if they once allowed less.",
-    );
+    let explanation = match gateway.endpoint.require_mechanism("consent.manifest").await {
+        Err(error) if matches!(error.outcome(), Outcome::CapabilityWithdrawn { .. }) => 
+            "Consent publication has been withdrawn. Delegates get `not-found`. Ask members to read the space in their native client until a release restores this capability.".to_owned(),
+        Err(error) => return Err(error.into()),
+        Ok(()) => format!(
+        "Delegates get `not-found` until the author permits disclosure. An expired allow is renewed on reconnect. \
+         For a first decision the author can run `rtk consent publish-derivatives --args '{{\"space\":\"{space}\",\"value\":\"allow\"}}'`. \
+         To change an earlier restriction, run `rtk consent widen {space}` and confirm the displayed decision.",
+    ),
+    };
     Ok(Some(dto::GatewayClosedAuthors {
         space,
         authors: authors.into_iter().collect(),
