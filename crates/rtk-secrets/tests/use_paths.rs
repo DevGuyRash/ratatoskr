@@ -1866,12 +1866,12 @@ fn carried_rotation_cannot_change_budget_mode() {
         assert!(
             labels
                 .iter()
-                .any(|l| l == labels::count_claim(old.budget.mode))
+                .any(|l| l == labels::count_claim(old.budget.mode, false))
         );
         assert!(
             !labels
                 .iter()
-                .any(|l| l == labels::count_claim(next.budget.mode))
+                .any(|l| l == labels::count_claim(next.budget.mode, false))
         );
         assert!(
             labels

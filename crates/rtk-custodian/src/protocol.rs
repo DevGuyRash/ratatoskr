@@ -835,6 +835,10 @@ pub enum GateCall {
     },
     /// Read the installed, reviewed adapter classes without planning or invoking a use.
     AdapterClasses { operations: Vec<(String, String)> },
+    /// The class each proposed use may be granted at under the reviews recorded here.
+    AdmissibleClasses {
+        uses: Vec<rtk_secrets::policy::UseClause>,
+    },
     /// Metadata with a page starting at this inclusive sequence.
     ExplainPage { handle: SecretHandleId, after: u64 },
     /// Signed uses still awaiting durable enqueue by this principal.
@@ -898,6 +902,7 @@ impl GateCall {
                 | Self::Queued { .. }
                 | Self::Classify { .. }
                 | Self::AdapterClasses { .. }
+                | Self::AdmissibleClasses { .. }
                 | Self::CancelGeneration { .. }
                 | Self::Conformance
                 | Self::VQuorum
@@ -935,6 +940,7 @@ pub enum GateAnswer {
     /// Current metadata only.
     Inventory(Vec<(SecretHandle, Generation)>),
     AdapterClasses(Vec<Option<(rtk_types::UseClass, rtk_types::EffectClass)>>),
+    AdmissibleClasses(Vec<rtk_types::UseClass>),
     /// The handle a delivered secret shows.
     Accepted(SecretHandle),
     /// A cell's attestation bytes for its passports.

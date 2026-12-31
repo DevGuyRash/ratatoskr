@@ -125,6 +125,7 @@ pub(super) fn run(
         revocation_as_of: now,
         grant: None,
         veiled_cell_available: true,
+        surface_reviewed: false,
         count_slice: source.id,
         register: None,
         count_epoch: 0,

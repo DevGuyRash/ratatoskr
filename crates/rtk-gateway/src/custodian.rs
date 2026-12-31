@@ -536,7 +536,8 @@ pub async fn run_custodian(state: PathBuf, principal: PrincipalId) -> Result<()>
         gate_minted_lifetime: custodian::CustodianConfig::DEFAULT_GATE_MINTED_LIFETIME,
         designations: custodian::Designations::load(&state)
             .map_err(|e| Error::from(e.outcome()))?,
-        reviewed_adapters: Default::default(),
+        reviewed_adapters: custodian::adapter::review::Reviews::load(&state)
+            .map_err(|e| Error::from(e.outcome()))?,
     })
     .await
     .map_err(|e| Error::from(e.outcome()))?;

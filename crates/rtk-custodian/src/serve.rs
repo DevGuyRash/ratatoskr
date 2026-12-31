@@ -514,6 +514,19 @@ pub async fn answer_gate(custodian: &Custodian, call: GateCall) -> GateAnswer {
             custodian.inner.designations.classify(&uses, &mut evidence);
             GateAnswer::Classified(evidence)
         }
+        GateCall::AdmissibleClasses { uses } => {
+            if uses.len() > 256 {
+                return refused(crate::Error::new(
+                    rtk_types::Outcome::Overloaded,
+                    "proposed use count",
+                ));
+            }
+            GateAnswer::AdmissibleClasses(
+                uses.iter()
+                    .map(|clause| custodian.inner.adapters.admissible_class(clause))
+                    .collect(),
+            )
+        }
         GateCall::AdapterClasses { operations } => {
             if operations.len() > 256 {
                 return refused(crate::Error::new(

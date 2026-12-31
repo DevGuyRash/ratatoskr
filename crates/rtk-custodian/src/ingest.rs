@@ -1510,6 +1510,7 @@ impl Custodian {
             origin,
             importer,
             basis,
+            self.inner.adapters.reviews().custody(),
         );
         Ok(SecretPayload {
             handle,
@@ -1540,10 +1541,11 @@ fn creation_handle(
     origin: IngestOrigin,
     importer: rtk_types::PrincipalId,
     basis: rtk_secrets::custody::KindBasis,
+    custody_reviewed: bool,
 ) -> SecretHandle {
     let mut labels = vec![
         basis.label().to_owned(),
-        rtk_secrets::labels::count_claim(policy.budget.mode).to_owned(),
+        rtk_secrets::labels::count_claim(policy.budget.mode, custody_reviewed).to_owned(),
         rtk_secrets::labels::CHARGED_SCOPE.to_owned(),
         creation_label(origin, importer),
     ];

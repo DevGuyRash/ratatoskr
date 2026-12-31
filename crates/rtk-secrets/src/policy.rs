@@ -359,7 +359,10 @@ impl UsePolicy {
                     }
                     domains.insert(domain);
                 }
-                (UseForm::Contained { form, position, .. }, UseClass::Mediated(MraClass::Mra4)) => {
+                (
+                    UseForm::Contained { form, position, .. },
+                    UseClass::Mediated(class @ (MraClass::Mra3 | MraClass::Mra4)),
+                ) => {
                     // These forms select a fixed input, with no caller-supplied field name.
                     let fixed = matches!(form, ContainedForm::Stdin | ContainedForm::HttpBasic);
                     if (!fixed && position.is_empty()) || u.rate.is_none() {
@@ -368,7 +371,7 @@ impl UsePolicy {
                     if self.high_value || self.evidence.hard_floor() {
                         return Err(Error::policy("pass-through forbidden for this capability"));
                     }
-                    if agent && !self.acknowledgments.reveal_equivalent {
+                    if class == MraClass::Mra4 && agent && !self.acknowledgments.reveal_equivalent {
                         return Err(Error::policy("reveal-equivalent acknowledgment required"));
                     }
                     if matches!(

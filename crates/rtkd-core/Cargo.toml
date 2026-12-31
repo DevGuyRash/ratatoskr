@@ -137,7 +137,7 @@ rustix = { workspace = true, features = ["fs"] }
 [dev-dependencies]
 matrix-sdk-crypto.workspace = true
 ruma.workspace = true
-rtk-custodian = { workspace = true, features = ["adapter-ci", "cell-test-backend", "remote-custodian"] }
+rtk-custodian = { workspace = true, features = ["adapter-ci", "cell-test-backend", "remote-custodian", "test-support"] }
 rtk-net.workspace = true
 proptest.workspace = true
 rand_chacha.workspace = true

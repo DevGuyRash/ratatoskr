@@ -137,6 +137,9 @@ pub struct UseContext<'a> {
     pub network_policy_allowed: bool,
     pub adapter: Option<&'a AdapterAdmission<'a>>,
     pub contained: Option<ContainedRequest<'a>>,
+    /// An independent review found that nothing of the credential comes back from the paths this
+    /// contained use may reach (§7.11, the upgrade of MRA-4 to MRA-3).
+    pub surface_reviewed: bool,
     /// Custodian decryption result: format, authenticated integrity, accepted provenance.
     pub decryption: Option<(crate::custody::DecryptionFormat, bool, bool)>,
     /// Effective authority, approval and andon decisions from the domain evaluators.
@@ -390,7 +393,11 @@ impl UseState {
     ) -> Result<()> {
         self.live(policy, now, now)?;
         let clause = policy.clause(use_name)?;
-        if clause.form.is_veiled() || clause.class != UseClass::Mediated(MraClass::Mra4) {
+        // A contained tool holds what it is answered whatever its class: it stays compared.
+        if clause.form.is_veiled()
+            || clause.class != UseClass::Mediated(MraClass::Mra4)
+                && !matches!(clause.form, UseForm::Contained { .. })
+        {
             return Err(Error::denied(
                 "value comparison outside a reveal-equivalent use",
             ));
@@ -713,7 +720,17 @@ impl UseState {
                 if p.high_value {
                     return Err(Error::denied("high-value pass-through refused"));
                 }
-                if recipient.agent
+                let reviewed = class == UseClass::Mediated(MraClass::Mra3);
+                if reviewed && !context.surface_reviewed {
+                    return Err(Error::outside());
+                }
+                if reviewed && recipient.agent && !p.acknowledgments.reviewed_not_tested {
+                    return Err(Error::denied(
+                        "a reviewed surface requires reviewed-not-tested acknowledgment",
+                    ));
+                }
+                if !reviewed
+                    && recipient.agent
                     && !context.grant.is_some_and(|g| {
                         g.permits(
                             ControllerGrantKind::PassThrough,

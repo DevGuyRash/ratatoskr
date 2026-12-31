@@ -398,6 +398,7 @@ impl Custodian {
                     recovery: Some(&recovery),
                     custodian: Some(self.inner.keys.named_in(&record.bundle.policy)),
                     version: state.registry.version(record.version),
+                    custody_reviewed: self.inner.adapters.reviews().custody(),
                     // An open issuance closure, AF5's detections included (§7.11 closure
                     // semantics 4, AF5).
                     authority_possibly_live: state
@@ -577,7 +578,7 @@ impl Custodian {
             v_quorum,
             custody: custody.class,
             attested: custody.basis == rtk_secrets::custody::ClassBasis::Attested,
-            evidence: EvidenceStatus::Unreviewed,
+            evidence: panel.evidence,
             spent_bits: panel.spent_bits,
             remaining_bits: panel.remaining_bits,
             cap: panel.cap,

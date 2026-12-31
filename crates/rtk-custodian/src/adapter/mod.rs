@@ -27,6 +27,7 @@ pub mod platform;
 #[cfg(feature = "adapter-postgres")]
 pub mod postgres;
 pub(crate) mod registry;
+pub mod review;
 pub mod schema;
 #[cfg(feature = "adapter-http")]
 pub mod shlink;

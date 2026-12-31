@@ -1226,6 +1226,7 @@ impl Custodian {
                         None
                     }
                 },
+                surface_reviewed: self.inner.adapters.reviews().surface(&prepared.clause),
                 decryption: prepared.decryption,
                 authority_allowed: call.facts.authority_allowed,
                 approvals_satisfied: call.facts.approvals_satisfied,

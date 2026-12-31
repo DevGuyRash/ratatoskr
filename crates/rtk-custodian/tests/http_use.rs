@@ -204,7 +204,7 @@ impl World {
         std::fs::write(env.dir.path().join("ca.der"), ca.cert_der().as_ref()).unwrap();
         std::fs::write(env.dir.path().join("origin"), &fake.origin).unwrap();
         if reviewed {
-            config.reviewed_adapters = BTreeSet::from([common::reviewed("acme-http")]);
+            config.reviewed_adapters = [common::reviewed("acme-http")].into();
         }
         let custodian = Custodian::open(config).await.unwrap();
         if reviewed {
@@ -2567,7 +2567,7 @@ async fn af5_watches_every_destination_and_a_slow_issuer_delays_no_other() {
         &[fast.origin.as_str(), slow.origin.as_str()],
         env.clock.clone(),
     ));
-    config.reviewed_adapters = BTreeSet::from([common::reviewed("acme-http")]);
+    config.reviewed_adapters = [common::reviewed("acme-http")].into();
     let custodian = Custodian::open(config).await.unwrap();
     let creator = Creator::new(1);
     let mut handles = Vec::new();
@@ -2832,7 +2832,7 @@ async fn af5_lists_a_healthy_destination_within_its_cadence_behind_the_longest_p
         &[fast.origin.as_str(), slow.origin.as_str()],
         env.clock.clone(),
     ));
-    config.reviewed_adapters = BTreeSet::from([common::reviewed("acme-http")]);
+    config.reviewed_adapters = [common::reviewed("acme-http")].into();
     let custodian = Custodian::open(config).await.unwrap();
     let key = custodian.identity().custodian_key;
     let creator = Creator::new(1);
@@ -5824,6 +5824,131 @@ async fn a_mismatch_is_remembered_when_the_reissue_fails() {
         assert_eq!(
             world.custodian.explain(handle).await.unwrap().spent_bits,
             1.0
+        );
+    }
+}
+
+/// §22.3, §25 E1: a review counts only for this build, complete and signed by the release
+/// threshold. Then the custodian offers the operation's own class, and counts are called enforced
+/// only once the custodian itself was reviewed.
+#[tokio::test]
+async fn a_component_review_counts_with_its_threshold_its_build_and_its_rehearsal() {
+    use rtk_custodian::adapter::review::{Acceptance, Component, Review, Reviews};
+    use rtk_custodian::protocol::{GateAnswer, GateCall};
+
+    let first = rtk_crypto::SigningKey::generate(&mut rand_core::OsRng, rtk_crypto::KeyClass::ReleaseSigner);
+    let second = rtk_crypto::SigningKey::generate(&mut rand_core::OsRng, rtk_crypto::KeyClass::ReleaseSigner);
+    let signers =
+        rtk_kt::ReleaseSignerSet::new(vec![first.verifying_key(), second.verifying_key()], 2)
+            .unwrap();
+    let log = "fixture/log";
+    let passed = |component| Review {
+        reviewer: "fixture".into(),
+        date: "2026-01-01".into(),
+        declaration_reviewed: true,
+        reflection_rehearsed: true,
+        ..Review::of(component)
+    };
+    let sign = |review: &Review, keys: &[&rtk_crypto::SigningKey]| Acceptance {
+        review: review.clone(),
+        signatures: keys
+            .iter()
+            .map(|key| rtk_kt::sign_release(key, log, 0, &review.artifact().unwrap()).unwrap())
+            .collect(),
+    };
+    let both = [&first, &second];
+    let adapter = passed(Component::Adapter {
+        id: "acme-http".into(),
+    });
+
+    let clause = create_order(Destination::Origin {
+        origin: "https://acme.example".into(),
+        identity_pin: [0; 32],
+    });
+    let mut contained = clause.clone();
+    contained.form = rtk_secrets::policy::UseForm::Contained {
+        form: rtk_secrets::policy::ContainedForm::HttpHeader,
+        position: "authorization".into(),
+        method: Some("GET".into()),
+        path_prefix: Some("/orders".into()),
+    };
+    contained.class = UseClass::Mediated(MraClass::Mra4);
+    let surface = passed(Component::Surface {
+        origin: "https://acme.example".into(),
+        method: "GET".into(),
+        path_prefix: "/orders".into(),
+    });
+    let classes = async |reviews: Reviews| {
+        let env = Env::new();
+        let mut config = env.config();
+        config.reviewed_adapters = reviews;
+        let custodian = Custodian::open(config).await.unwrap();
+        let mut proposed = clause.clone();
+        proposed.class = UseClass::Mediated(MraClass::Mra4);
+        match answer_gate(
+            &custodian,
+            GateCall::AdmissibleClasses {
+                uses: vec![proposed, contained.clone()],
+            },
+        )
+        .await
+        {
+            GateAnswer::AdmissibleClasses(classes) => classes,
+            other => panic!("{other:?}"),
+        }
+    };
+    let pass_through = UseClass::Mediated(MraClass::Mra4);
+    let reviewed = UseClass::Mediated(MraClass::Mra3);
+
+    let mut unrehearsed = adapter.clone();
+    unrehearsed.reflection_rehearsed = false;
+    let mut other_build = adapter.clone();
+    other_build.build = "acme-http@00".into();
+    let mut open = adapter.clone();
+    open.open_findings.push("one".into());
+    for refused in [
+        sign(&adapter, &[&first]),
+        sign(&unrehearsed, &both),
+        sign(&other_build, &both),
+        sign(&open, &both),
+    ] {
+        let reviews = Reviews::verified(&[refused], &signers, log);
+        assert_eq!(classes(reviews).await, [pass_through, pass_through]);
+    }
+    let reviews = Reviews::verified(&[sign(&adapter, &both)], &signers, log);
+    assert_eq!(classes(reviews).await, [reviewed, pass_through]);
+    let reviews = Reviews::verified(&[sign(&surface, &both)], &signers, log);
+    assert_eq!(classes(reviews).await, [pass_through, reviewed]);
+
+    // What the handle says of a count follows the custodian's own review.
+    let custody = sign(&passed(Component::Custody), &both);
+    for (records, enforced) in [(vec![], false), (vec![custody], true)] {
+        let env = Env::new();
+        let mut config = env.config();
+        config.reviewed_adapters = Reviews::verified(&records, &signers, log);
+        let custodian = Custodian::open(config).await.unwrap();
+        let creator = Creator::new(1);
+        let mut clause = clause.clone();
+        clause.class = pass_through;
+        let policy = policy(
+            &creator,
+            custodian.identity().custodian_key,
+            SecretKind::Token,
+            vec![clause],
+            Some(3),
+            env.now(),
+        );
+        let handle = import(&custodian, &creator, &policy, &bearer(), env.now()).await;
+        let labels = handle.labels().join("\n");
+        assert_eq!(
+            labels.contains("Enforced-conditional"),
+            enforced,
+            "{labels}"
+        );
+        assert_eq!(
+            labels.contains("unproven in this build"),
+            !enforced,
+            "{labels}"
         );
     }
 }

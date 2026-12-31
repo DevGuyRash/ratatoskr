@@ -6843,6 +6843,7 @@ dependencies = [
  "rtk-broker",
  "rtk-codec",
  "rtk-crypto",
+ "rtk-custodian",
  "rtk-delivery",
  "rtk-env",
  "rtk-identity",

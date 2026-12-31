@@ -133,6 +133,8 @@ struct Session {
     /// The session's uses are veiled: each answers one charged symbol, and none takes a
     /// document (§7.11 veiled uses).
     veiled: bool,
+    /// What the tool sends and prints is compared with the value.
+    compared: bool,
     /// `secret-echo-detected` records of what the tool sent, each committed when its check
     /// matched; the tool's output reports them.
     echoes: Mutex<Vec<rtk_proto::Signed<crate::UseLedgerEntry>>>,
@@ -326,9 +328,9 @@ impl OutputCollector {
                 "tool output without an admitted use",
             ));
         }
-        // A veiled session's tool never held the value, only charged symbols: comparing what it
-        // prints with the value would be an uncharged oracle (§7.11 veiled uses).
-        if session.veiled {
+        // The tool of a veiled session, or of a reviewed adapter's, never held the value:
+        // comparing what it prints with the value would be an uncharged oracle (§7.11).
+        if !session.compared {
             return Ok(ToolOutput {
                 output: captured.to_vec(),
                 echoes: reported(),
@@ -589,14 +591,9 @@ impl EgressProxy {
                     UseForm::Bound {
                         adapter, operation, ..
                     } if adapter == "aws-sigv4" && operation == "request" => Route::Resign,
-                    // A session's tool output leaves scrubbed, which a reveal-equivalent use
-                    // alone admits; `rtk run` mounts no other.
-                    UseForm::Bound { .. }
-                        if clause.class
-                            == rtk_types::UseClass::Mediated(rtk_types::MraClass::Mra4) =>
-                    {
-                        Route::Typed
-                    }
+                    // The tool sends typed uses. What a reviewed adapter answers holds nothing of
+                    // the credential; a reveal-equivalent use's session is scrubbed.
+                    UseForm::Bound { .. } => Route::Typed,
                     // A veiled use's tool never holds the value: it names the use, the value
                     // goes into a fresh T-CELL cell, and one charged symbol comes back.
                     UseForm::Veiled { .. } | UseForm::VeiledAt { .. }
@@ -629,8 +626,7 @@ impl EgressProxy {
                         .iter()
                         .filter(|other| {
                             matches!(&other.form, UseForm::Bound { adapter: own, .. } if own == adapter)
-                                && other.class
-                                    == rtk_types::UseClass::Mediated(rtk_types::MraClass::Mra4)
+                                && pass_through(other) == pass_through(clause)
                         })
                         .map(|other| (other.name.clone(), other.clone()))
                         .collect(),
@@ -651,8 +647,10 @@ impl EgressProxy {
                 Ok((origin, record.clone(), route, tier_l, uses))
             })
             .await?;
-        let form = &record.bundle.policy.clause(&use_name)?.form;
+        let mounted = record.bundle.policy.clause(&use_name)?;
+        let form = &mounted.form;
         let veiled = form.is_veiled();
+        let compared = !veiled && (route != Route::Typed || pass_through(mounted));
         let slot = match form {
             UseForm::Contained { form, position, .. } => Some((*form, position.clone())),
             _ => None,
@@ -761,6 +759,7 @@ impl EgressProxy {
                 tier_l,
                 uses,
                 veiled,
+                compared,
                 echoes: Mutex::new(Vec::new()),
                 refused: Mutex::default(),
                 admitted: AtomicU64::new(0),
@@ -1270,9 +1269,9 @@ async fn typed_use(
     {
         fields.push(content);
     }
-    // Nothing crosses from a veiled session's tool, which never held the value; a comparison
-    // would only be an uncharged oracle.
-    if !session.veiled {
+    // Nothing crosses from a tool that never held the value; a comparison would only be an
+    // uncharged oracle.
+    if session.compared {
         refuse_carried(&session, &typed.use_name, true, &fields).await?;
     }
     let content_digest = content.as_deref().map(rtk_crypto::sha256);
@@ -1353,6 +1352,11 @@ async fn typed_use(
         }
         UseResult::Refused(outcome) => Err(outcome.into()),
     }
+}
+
+/// Whether a use is reveal-equivalent (MRA-4), as every use of an unreviewed adapter is.
+fn pass_through(clause: &rtk_secrets::policy::UseClause) -> bool {
+    clause.class == rtk_types::UseClass::Mediated(rtk_types::MraClass::Mra4)
 }
 
 /// A veiled run's released symbol as the tool reads it.

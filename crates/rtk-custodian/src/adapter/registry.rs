@@ -70,8 +70,7 @@ pub fn review_label(review: ReviewState) -> &'static str {
 }
 
 /// Exact review record key for this build, including source, schema, dependencies
-/// and features. Put this key in `CustodianConfig::reviewed_adapters` only after
-/// recording an independent review of that build (§22.4).
+/// and features. An independent review names it, and counts for that build alone (§22.4).
 pub fn review_identity(adapter: &str) -> String {
     format!(
         "{adapter}@{}",
@@ -149,14 +148,14 @@ pub(crate) fn observe_operations(
 /// The adapters compiled into this build.
 pub(crate) struct Registry {
     adapters: BTreeMap<&'static str, Arc<dyn BoundAdapter>>,
-    reviewed: std::collections::BTreeSet<String>,
+    reviews: super::review::Reviews,
 }
 
 impl Registry {
     /// The compiled adapters, with the deployment's recorded independent reviews (§22.4).
-    pub(crate) fn with_reviews(reviewed: std::collections::BTreeSet<String>) -> Self {
+    pub(crate) fn with_reviews(reviews: super::review::Reviews) -> Self {
         Self {
-            reviewed,
+            reviews,
             ..Self::compiled()
         }
     }
@@ -164,7 +163,41 @@ impl Registry {
     /// Whether an adapter's uses may be admitted at their reviewed class and labeled opaque:
     /// only once an independent review is recorded for it.
     pub(crate) fn reviewed(&self, manifest: &AdapterManifest) -> bool {
-        self.reviewed.contains(&review_identity(manifest.id))
+        self.reviews.adapter(manifest.id)
+    }
+
+    pub(crate) fn reviews(&self) -> &super::review::Reviews {
+        &self.reviews
+    }
+
+    /// The class a use may be granted at: its operation's own once the adapter's review is
+    /// recorded, MRA-3 for a reviewed contained surface, and the reveal-equivalent class until
+    /// then (§7.11, §25 E1). A comparable read without a twin is MRA-3.
+    pub(crate) fn admissible_class(
+        &self,
+        clause: &rtk_secrets::policy::UseClause,
+    ) -> rtk_types::UseClass {
+        use rtk_secrets::policy::UseForm;
+        use rtk_types::{MraClass, UseClass};
+        match &clause.form {
+            _ if clause.twin.is_some() => clause.class,
+            UseForm::Bound {
+                adapter, operation, ..
+            } => UseClass::Mediated(
+                self.get(adapter)
+                    .map(|adapter| adapter.manifest())
+                    .filter(|manifest| self.reviewed(manifest))
+                    .and_then(|manifest| manifest.operation(operation).ok())
+                    .map_or(MraClass::Mra4, |operation| match operation.class {
+                        MraClass::Mra2 => MraClass::Mra3,
+                        class => class,
+                    }),
+            ),
+            UseForm::Contained { .. } if self.reviews.surface(clause) => {
+                UseClass::Mediated(MraClass::Mra3)
+            }
+            _ => clause.class,
+        }
     }
 
     pub(crate) fn review_state(&self, manifest: &AdapterManifest) -> ReviewState {
@@ -204,7 +237,7 @@ impl Registry {
         all.push(Arc::new(super::postgres::Adapter));
         Self {
             adapters: all.into_iter().map(|a| (a.manifest().id, a)).collect(),
-            reviewed: std::collections::BTreeSet::new(),
+            reviews: Default::default(),
         }
     }
 

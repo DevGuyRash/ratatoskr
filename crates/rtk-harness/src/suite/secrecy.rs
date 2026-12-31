@@ -559,6 +559,7 @@ pub(super) fn pass_through(
             revocation_as_of: now,
             grant: Some(&grant),
             veiled_cell_available: false,
+            surface_reviewed: false,
             count_slice: slice.id,
             register: None,
             count_epoch: 0,
