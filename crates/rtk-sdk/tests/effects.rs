@@ -3336,6 +3336,33 @@ async fn whoever_returned_can_still_take_an_approval_back() {
     c.close().await;
 }
 
+/// Whoever gave a grant narrowed it, and the device that is to use it missed that for good (§14.9). It
+/// can't say what is left of the grant, so nothing is started with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_grant_that_may_have_been_narrowed_starts_nothing() {
+    let _serial = FAILPOINTS.lock().await;
+    let t = team(366, PrincipalKind::Human).await;
+    let grant = effect_request(&t.alice, &[&t.carol], &t.a, t.space, CHARGE_E2, 5).await;
+    let starts = async || {
+        let operation = Some((CHARGE_E2.to_owned(), Vec::new()));
+        let verified = t.carol.endpoint.verified_grant(t.space, grant, operation);
+        verified.await.map(drop).map_err(|error| error.outcome())
+    };
+    assert_eq!(starts().await, Ok(()));
+    t.c.close().await;
+    miss_a_limit(
+        &t.pki,
+        &t.broker,
+        (&t.alice, &t.a),
+        &t.carol,
+        (t.space, grant),
+    )
+    .await;
+    assert_eq!(starts().await, Err(Outcome::PolicyInputStale));
+    t.a.close().await;
+    t.b.close().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_human_approval_needs_a_ceremony_from_a_verified_client_on_a_separated_channel() {
     let _serial = FAILPOINTS.lock().await;

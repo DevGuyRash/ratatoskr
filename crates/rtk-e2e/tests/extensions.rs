@@ -2513,6 +2513,50 @@ async fn a_grant_stops_authorizing_when_it_expires() {
     );
 }
 
+/// §14.9, §16.4. Whoever gave a grant narrows it before it is used. What an operation starts with it
+/// then keeps to that, although the operation's own request was never narrowed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_narrowed_grant_starts_nothing_beyond_what_is_left_of_it() {
+    let n = networked(unhurried()).await;
+    let (request, grants) = n.call(10).await;
+    let grant = RequestRef {
+        space: n.e.space,
+        request: grants[0],
+    };
+    let none = rtk_policy::InheritedConstraints::default()
+        .attenuate([rtk_policy::Constraint::NoExternalEffects]);
+    let narrowed =
+        n.e.daemon
+            .call::<ops::RequestConstraintsAdd>(&ConstraintAddRequest {
+                space: grant.space,
+                request: grant.request,
+                additional: Rce::new(&none).unwrap(),
+            })
+            .await;
+    completed(narrowed);
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        loop {
+            let held = n.e.daemon.call::<ops::RequestConstraintsGet>(&grant).await;
+            if completed(held).decode().unwrap() == none {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the daemon reads its own restriction");
+    assert_eq!(
+        outcome_of(n.e.invoke(request, grants).await),
+        Outcome::PolicyDenied
+    );
+    assert!(n.sink.deliveries().is_empty());
+
+    // Another grant of the same is as wide as it was given.
+    let (request, grants) = n.call(40).await;
+    completed_invocation(n.e.invoke(request, grants).await);
+    assert_eq!(n.sink.deliveries().len(), 1);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_invocation_that_succeeds_beside_a_running_one_still_returns_its_result() {
     let mut slow = operation("test.conc.slow", &["test:run"]);
