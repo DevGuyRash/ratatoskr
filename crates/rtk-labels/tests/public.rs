@@ -4149,6 +4149,16 @@ fn disclosure_answer_filters_attempt_and_link_observations_by_entry() {
         answer.observed_by_broker,
         ["webhook delivered", "link redeemed"]
     );
+    // §17.3 "Burn and webhooks": what a sink was sent stays with it, and the words say so.
+    let told = answer.summary();
+    let webhook = told
+        .lines()
+        .find(|line| line.contains("Emitted to a named sink at "));
+    assert!(
+        webhook.is_some_and(|line| line.contains("Not recallable.")),
+        "{told}"
+    );
+    assert_eq!(told.matches("Not recallable.").count(), 1);
     // An exposure that may have happened is never reported as harmless.
     assert!(answer.declared.iter().all(|line| line.state == "possible"));
     assert_ne!(link_attempt.attempt_id, unrelated_attempt.attempt_id);

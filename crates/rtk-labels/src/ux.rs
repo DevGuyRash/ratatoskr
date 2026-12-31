@@ -253,6 +253,8 @@ impl Visibility {
     }
 }
 
+/// The `path` of an egress webhook's delivery.
+const WEBHOOK: &str = "webhook";
 /// What an endpoint declared it sent out of the group, and what the broker saw of it (§7.10).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct DisclosureLine {
@@ -283,6 +285,16 @@ impl DisclosureAnswer {
     pub fn summary(&self) -> String {
         let mut lines = Vec::new();
         for line in self.declared.iter().filter(|line| line.left()) {
+            if line.path == WEBHOOK {
+                lines.push(format!(
+                    "{}: Emitted to {} at {}. Not recallable. ({})",
+                    line.object,
+                    line.recipient_class,
+                    when(line.at),
+                    line.state
+                ));
+                continue;
+            }
             lines.push(format!(
                 "{} via {} to {} at {} ({}).",
                 line.object,
@@ -369,7 +381,7 @@ impl DisclosureLine {
                 rtk_proto::DisclosurePath::Link(level) => format!("link {level}"),
                 rtk_proto::DisclosurePath::HostEnlistment(service) => format!("host service enrollment ({service:?})"),
                 rtk_proto::DisclosurePath::HostIngest => "host-terminated inbound event".into(),
-                rtk_proto::DisclosurePath::Webhook => "webhook".into(),
+                rtk_proto::DisclosurePath::Webhook => WEBHOOK.into(),
                 rtk_proto::DisclosurePath::Bridge(mode) => format!("bridge ({mode})"),
                 rtk_proto::DisclosurePath::Notify(event) => format!("notify notice ({event})"),
                 rtk_proto::DisclosurePath::Projection => "projection".into(),
