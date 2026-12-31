@@ -5298,6 +5298,19 @@ where
         let shared = self.shared.clone();
         let header = commit.header.statement.clone();
         let digest = commit.header.digest()?;
+        // A restored member can replace only its own leaf. No change to the broker
+        // roster or signing key. Members check the actual proposals in MLS (§4.6).
+        if envelope.sender == Some(crate::mls::SenderType::NewMemberCommit) {
+            if !self.policy.external_rejoin
+                || !commit.adds.is_empty()
+                || !commit.removes.is_empty()
+                || !commit.welcome.is_empty()
+                || commit.rotation.is_some()
+            {
+                return Err(BrokerError::refused(Outcome::PolicyDenied));
+            }
+            self.member(&caller)?;
+        }
         if header.op_class != OpClass::Membership || envelope.content_type != ContentType::Commit {
             return Err(BrokerError::refused(Outcome::HeaderMismatch));
         }

@@ -138,6 +138,9 @@ const OWNER: &str = "owner";
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(remote = "Self", deny_unknown_fields)]
 pub struct SpacePolicy {
+    /// §4.6. Members of this group permit self-replacement by external commit.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub external_rejoin: bool,
     /// Confirmed time limits for already sequenced messages (§8.3).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tightenings: Vec<rtk_retention::policy::Tightening>,
@@ -243,6 +246,7 @@ impl SpacePolicy {
         .filter_map(|right| Right::new(right).ok())
         .collect();
         Self {
+            external_rejoin: false,
             tightenings: Vec::new(),
             generation: Generation(1),
             roles: BTreeMap::from([(OWNER.to_owned(), owner), ("member".to_owned(), member)]),
@@ -662,7 +666,8 @@ impl SpacePolicy {
             return Err(BrokerError::refused(Outcome::PolicyDenied));
         }
         // Whether the space is transparent is fixed with its MLS group (§6.2).
-        if self.lock != current.lock
+        if self.external_rejoin != current.external_rejoin
+            || self.lock != current.lock
             || self.confidentiality != current.confidentiality
             || self.only_thread != current.only_thread
         {

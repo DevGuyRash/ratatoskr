@@ -5775,7 +5775,8 @@ pub(crate) fn envelope_of(
     let envelope = crate::mls::read_envelope(mls)?;
     if envelope.space != header.statement.space
         || envelope.authenticated_data != header.aad()?
-        || envelope.sender == Some(crate::mls::SenderType::NewMemberCommit)
+        || (envelope.sender == Some(crate::mls::SenderType::NewMemberCommit)
+            && envelope.content_type != crate::mls::ContentType::Commit)
     {
         return Err(BrokerError::refused(Outcome::SignatureInvalid));
     }

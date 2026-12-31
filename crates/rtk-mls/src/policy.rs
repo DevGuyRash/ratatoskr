@@ -182,7 +182,8 @@ impl GroupPolicy {
             .any(|id| id.as_str() == rtk_types::capabilities::SPACE_TRANSPARENT)
     }
     pub(crate) fn transition(&self, next: &Self) -> Result<(), Error> {
-        if self.profile != next.profile
+        if self.external_rejoin != next.external_rejoin
+            || self.profile != next.profile
             || self.membership != next.membership
             || self.is_transparent() != next.is_transparent()
             || !self.required.is_subset(&next.required)
