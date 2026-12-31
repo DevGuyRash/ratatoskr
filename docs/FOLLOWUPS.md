@@ -478,16 +478,14 @@ What was only shown against stand-ins is in the [release notes](RELEASE-NOTES.md
 
 **Shown there:** only root can install, and only a properly signed release. An installation that was cut off is finished by the next run. A second device takes over the deciding keys, and a team space works on the installed service. SC-2 is reported once the record and the log entry exist, and not before. No other user, no agent under the operator's own account and no other service can read the custodian's keys, trace it, use its socket or replace what it runs, and nothing the operator's own token can ask for gives out a value or a key. The operator can give each service a credential that only that service can use, and it outlives the hour of its tokens. Damage takes the class away until it is repaired. A crash or restart keeps the secrets. Upgrades keep state and secrets, one that fails goes back, and an older version needs the signers' word. A bridge enrolls in an organization. The installed `rtkd run` sends a notice and the installed `rtkd bridge slack` mirrors both ways, by themselves, against a stand-in for Slack: what was said during a restart crosses once, and nothing crosses after a detach. A veiled use runs in a hardware cell. Removal leaves nothing behind.
 
+Written and not run yet, in the same test: the program that is being installed does the upgrade, a service that does not come up goes back by itself while the others stay, one that did not come to serve started no authority, one bridge is removed while the others run on, and one custodian's account reaches nothing of another.
+
 Open:
 
 - **Installed bridges to anything but Slack** were not tried.
 - **A real host.** The guest is one kernel and one systemd version, without a security module, package manager, desktop or network.
 - **A bridge that is an organization of its own** cannot enter its operator's spaces. With a custodian on another machine the workers of bridges and notices have no path either.
 - **Two versions with different stores.** No two released versions exist, so going back was shown with files in place of a store.
-- **A release that changes what the installer writes.** The installed program upgrades and knows the units and accounts of its own version, so a release that cannot start without new ones is rolled back every time. *By hand:* put the new `rtkd` into a directory only root can write to, check it there, and run `install --system` with that file.
-- **One mark for all services.** When one service of a new version served and another cannot start, the new version stays, and the saved stores of both are given up.
-- **An authority or enrollment broker inside a service** starts before the service says that it serves, so going back could undo what it issued. The installer sets up neither.
-- **Removing one bridge** is not possible. `--uninstall` removes everything, with every key.
 
 ## macOS system install
 
@@ -506,7 +504,6 @@ Open:
 - **FreeBSD service confinement** (PRD §17.5). The system installer creates service accounts and rc.d scripts. The launcher starts agents in VNET jails. Capsicum confinement is absent from this build. These paths still need validation on FreeBSD.
 - **No release ships the C library or its bindings.** Build and generate them as the [README](../crates/rtk-ffi/README.md#other-languages) says.
 - **App Sandbox doesn't confine our own services** (PRD §17.5). It needs a signature with entitlements, on a program apart from the one of user installs. See the [note](notes/service-confinement.md#macos).
-- **One custodian can look into another.** All run as `rtk-custodian`, and macOS has no setting without `unsafe` code that forbids a process of the same account to trace it, as Linux does. It matters only on an installation with bridges, whose custodian was taken over. A signature with Apple's hardened runtime closes it.
 - **Reports of a crash** go to `/Library/Logs/DiagnosticReports`, where an administrator's programs may read them. They hold the registers of the crashed process, and nobody has looked whether a piece of a key can be among them. Core dumps are off.
 - **Logs in `/var/log/ratatoskr` are not rotated.**
 - **Not in the proof:** a bridge, a restart of the machine, an organization's broker, an Intel Mac, and a person's second device on another Mac (the proof plays that one).
