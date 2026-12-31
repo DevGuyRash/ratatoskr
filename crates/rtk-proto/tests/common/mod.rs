@@ -1220,6 +1220,7 @@ pub fn use_request(keys: &Keys) -> UseRequest {
             class: ExternalClass::E3,
             attempt_id: attempt(),
             ext_key: ExtKey([60; 32]),
+            claim_generation: None,
         },
         clause: "bound:github:get_repo".to_owned(),
         nonce: [61; 32],

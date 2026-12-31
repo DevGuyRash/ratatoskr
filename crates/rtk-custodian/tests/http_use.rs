@@ -297,6 +297,7 @@ fn journaled() -> UseEffect {
         class: ExternalClass::E3,
         attempt_id: AttemptId::from_bytes(random16()),
         ext_key: ExtKey(random32()),
+        claim_generation: Some(rtk_types::Generation(3)),
     }
 }
 
@@ -356,6 +357,9 @@ async fn a_bound_http_use_places_the_credential_at_the_pinned_origin_and_returns
         request.idempotency.as_deref(),
         Some(data_encoding::HEXLOWER.encode(&ext_key.0).as_str())
     );
+    // An outside system that checks fences can refuse whoever held an earlier claim.
+    let fence = ("fencing-token".to_owned(), "3".to_owned());
+    assert!(request.headers.contains(&fence), "{:?}", request.headers);
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&request.body).unwrap(),
         json!({"sku": "widget", "quantity": 2})
@@ -3654,6 +3658,7 @@ mod untrusted_responses {
                 now: Timestamp::from_millis(0),
                 expires: Timestamp::from_millis(1000),
                 ext_key: None,
+                fence: None,
             };
             // Always exercise a successful projection, even when the arbitrary input is invalid.
             let example = serde_json::to_vec(&json!({"outcome":"created","id":"ord-7","extra":body})).unwrap();

@@ -1870,7 +1870,7 @@ impl rtk_sdk::ExternalSystem for DelayedSystem {
         args: &[u8],
     ) -> rtk_sdk::CallResult {
         assert!(
-            matches!(permit.custodian_effect(), rtk_proto::UseEffect::Journaled { class: rtk_proto::ExternalClass::E3, attempt_id, ext_key } if attempt_id == permit.attempt && ext_key == permit.ext_key)
+            matches!(permit.custodian_effect(), rtk_proto::UseEffect::Journaled { class: rtk_proto::ExternalClass::E3, attempt_id, ext_key, claim_generation } if attempt_id == permit.attempt && ext_key == permit.ext_key && claim_generation == Some(permit.claim_generation))
         );
         self.inner.call(permit, op, args).await
     }
@@ -3798,12 +3798,14 @@ impl rtk_sdk::ExternalSystem for CustodianUseContract {
             class,
             attempt_id,
             ext_key,
+            claim_generation,
         } = received.effect
         else {
             panic!("an external use needs journal evidence")
         };
         assert_eq!(attempt_id, record.attempt_id);
         assert_eq!(ext_key, permit.ext_key);
+        assert_eq!(claim_generation, Some(record.claim_generation));
         assert_eq!(
             class,
             if self.class == rtk_types::EffectClass::E2 {

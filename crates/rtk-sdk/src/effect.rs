@@ -180,6 +180,7 @@ impl EffectPermit {
             class: self.class,
             attempt_id: self.attempt,
             ext_key: self.ext_key,
+            claim_generation: Some(self.claim_generation),
         }
     }
 }

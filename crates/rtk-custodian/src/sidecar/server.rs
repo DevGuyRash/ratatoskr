@@ -1483,6 +1483,10 @@ async fn forward_public(
         http::HeaderValue::from_str(&data_encoding::HEXLOWER.encode(&permit.ext_key.0))
             .map_err(|_| Error::malformed("public effect key"))?,
     ));
+    headers.push((
+        http::HeaderName::from_static("fencing-token"),
+        permit.claim_generation.0.into(),
+    ));
     let plan = crate::adapter::HttpPlan {
         method: request
             .method

@@ -18,6 +18,10 @@ use rtk_types::EffectClass;
 /// The request header carrying a journaled E2/E3 use's external idempotency key.
 pub const IDEMPOTENCY_KEY: &str = "idempotency-key";
 
+/// The request header carrying the claim generation of such a use. A system that checks fences
+/// refuses whoever held an earlier claim (§10.4).
+pub const FENCING_TOKEN: &str = "fencing-token";
+
 /// Build an operation's request from its generated path and body.
 pub(crate) fn plan(
     input: &PlanInput<'_>,
@@ -43,6 +47,9 @@ pub(crate) fn plan(
         let value = HeaderValue::from_str(&data_encoding::HEXLOWER.encode(&key.0))
             .map_err(|_| outside())?;
         headers.push((HeaderName::from_static(IDEMPOTENCY_KEY), value));
+        if let Some(fence) = input.fence {
+            headers.push((HeaderName::from_static(FENCING_TOKEN), fence.0.into()));
+        }
     }
     Ok(Plan::Http(HttpPlan {
         method,

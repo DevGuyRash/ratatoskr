@@ -134,6 +134,8 @@ pub struct PlanInput<'a> {
     pub expires: Timestamp,
     /// The external idempotency key of a journaled E2/E3 use.
     pub ext_key: Option<ExtKey>,
+    /// The generation of the claim such a use is made under.
+    pub fence: Option<rtk_types::Generation>,
 }
 
 /// An HTTP request built entirely by an adapter. Its origin is the policy's pinned destination;

@@ -822,9 +822,13 @@ impl Custodian {
             }
             _ => false,
         };
-        let ext_key = match request.effect {
-            UseEffect::Journaled { ext_key, .. } => Some(ext_key),
-            UseEffect::Internal => None,
+        let (ext_key, fence) = match request.effect {
+            UseEffect::Journaled {
+                ext_key,
+                claim_generation,
+                ..
+            } => (Some(ext_key), claim_generation),
+            UseEffect::Internal => (None, None),
         };
         if content_ok && prepared.plan_error.is_none() {
             prepared.content = content.map(<[u8]>::to_vec);
@@ -839,6 +843,7 @@ impl Custodian {
                 now,
                 expires: policy.expires,
                 ext_key,
+                fence,
             };
             let planner = bound.clone();
             let params = input.params.clone();
@@ -860,6 +865,7 @@ impl Custodian {
                         now,
                         expires,
                         ext_key,
+                        fence,
                     })
                 })
                 .await?;
@@ -1936,9 +1942,13 @@ impl Custodian {
         received: &Received,
     ) -> Result<Projection> {
         let op = prepared.operation.ok_or_else(outside)?;
-        let ext_key = match request.effect {
-            UseEffect::Journaled { ext_key, .. } => Some(ext_key),
-            UseEffect::Internal => None,
+        let (ext_key, fence) = match request.effect {
+            UseEffect::Journaled {
+                ext_key,
+                claim_generation,
+                ..
+            } => (Some(ext_key), claim_generation),
+            UseEffect::Internal => (None, None),
         };
         let input = PlanInput {
             model_reservation: prepared.model_reservation.as_ref(),
@@ -1951,6 +1961,7 @@ impl Custodian {
             now: prepared.planned_at,
             expires: record.bundle.policy.expires,
             ext_key,
+            fence,
         };
         let mut plan = prepared.plan.clone().ok_or_else(outside)?;
         for _ in 0..3 {

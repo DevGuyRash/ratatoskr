@@ -86,6 +86,7 @@ fn plan_input<'a>(
         now: NOW,
         expires: EXPIRY,
         ext_key,
+        fence: None,
     }
 }
 

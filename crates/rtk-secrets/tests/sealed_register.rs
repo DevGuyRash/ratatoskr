@@ -222,6 +222,7 @@ fn effect_command_stays_stable_across_fresh_retry_passports() {
         class: rtk_proto::ExternalClass::E2,
         attempt_id: rtk_types::AttemptId::from_bytes([1; 16]),
         ext_key: rtk_proto::ExtKey([7; 32]),
+        claim_generation: None,
     };
     let mut retry = first.clone();
     retry.nonce = [2; 32];
@@ -230,6 +231,7 @@ fn effect_command_stays_stable_across_fresh_retry_passports() {
         class: rtk_proto::ExternalClass::E2,
         attempt_id: rtk_types::AttemptId::from_bytes([2; 16]),
         ext_key: rtk_proto::ExtKey([7; 32]),
+        claim_generation: None,
     };
     assert_eq!(
         rtk_secrets::budget::use_count_command(&first).unwrap(),
