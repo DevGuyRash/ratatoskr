@@ -21,6 +21,10 @@ mod server_copies;
 #[path = "support/security_key.rs"]
 mod security_key;
 use first_device::Enrolling;
+#[cfg(target_os = "linux")]
+use rtk_env::{Clock, SystemClock};
+#[cfg(target_os = "linux")]
+use rtk_types::DurationMs;
 use serde_json::{Value, json};
 use std::{
     io::{BufRead, BufReader, Write},
@@ -456,6 +460,107 @@ fn enroll_command(machine: &Machine) -> Command {
         .arg("--invitation")
         .arg(machine.invitation());
     command
+}
+
+/// The key agent a person already has, with a new key of theirs. It ends with the test.
+#[cfg(target_os = "linux")]
+struct KeyAgent {
+    agent: std::process::Child,
+    socket: PathBuf,
+    selection: PathBuf,
+}
+#[cfg(target_os = "linux")]
+impl KeyAgent {
+    fn start(directory: &Path) -> Self {
+        let (socket, key) = (directory.join("agent"), directory.join("key"));
+        let agent = Command::new("ssh-agent")
+            .args(["-D", "-a"])
+            .arg(&socket)
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let made = Command::new("ssh-keygen")
+            .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+            .arg(&key)
+            .status();
+        assert!(made.unwrap().success());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !socket.exists() {
+            assert!(Instant::now() < deadline, "the key agent never listened");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let added = Command::new("ssh-add")
+            .arg("-q")
+            .arg(&key)
+            .env("SSH_AUTH_SOCK", &socket)
+            .status();
+        assert!(added.unwrap().success());
+        // The agent alone holds it now.
+        std::fs::remove_file(&key).unwrap();
+        let selection = directory.join("selection.json");
+        let public = json!({"agent": "ssh", "public_key": key.with_extension("pub")});
+        std::fs::write(&selection, public.to_string()).unwrap();
+        Self {
+            agent,
+            socket,
+            selection,
+        }
+    }
+}
+#[cfg(target_os = "linux")]
+impl Drop for KeyAgent {
+    fn drop(&mut self) {
+        let _ = self.agent.kill();
+        let _ = self.agent.wait();
+    }
+}
+
+/// §3.9 and §4.11: a person binds a key they already have while they enroll, and the binding lasts no
+/// longer than their deployment allows, though no daemon ran on this computer before.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_key_bound_at_enrollment_ends_with_the_deployments_bound() {
+    let server = Server::set_up(rtk_testkit::free_port());
+    let running = server.run();
+    let machine = server.join();
+    std::fs::write(
+        machine.state.join("daemon.toml"),
+        "[bounds]\nexternal-key-role-binding-lifetime = \"240h\"\n",
+    )
+    .unwrap();
+    std::fs::write(machine.invitation(), server.invitation(&["--human"])).unwrap();
+    let keys = KeyAgent::start(machine.disk.path());
+    let page = page_lock();
+    let mut command = enroll_command(&machine);
+    command
+        .arg("--attest")
+        .arg(&keys.selection)
+        .env("SSH_AUTH_SOCK", &keys.socket);
+    let mut client = Enrolling::start(command);
+    client.confirm();
+    drop(page);
+
+    let (_, shown) = client.line_with(r#"{"code":"#);
+    let shown: Value = serde_json::from_str(&format!(r#"{{"code":{shown}"#)).unwrap();
+    let rendered = shown["rendered"].as_str().unwrap();
+    let (_, dates) = rendered.split_once(", from ").unwrap();
+    let (_, rest) = dates.split_once(" until ").unwrap();
+    let (until, _) = rest.split_once(". ").unwrap();
+    // Dates in this form sort as text.
+    let latest = SystemClock.now().saturating_add(DurationMs::from_days(10));
+    let earliest = latest.saturating_sub(DurationMs::from_mins(10));
+    assert!(
+        *until > *earliest.rfc3339() && *until <= *latest.rfc3339(),
+        "{rendered}"
+    );
+    let code = shown["code"].as_str().unwrap();
+    writeln!(client.client.stdin.as_mut().unwrap(), "CONFIRM {code}").unwrap();
+    let (_, code) = client.line_with("To confirm, type CONFIRM ");
+    writeln!(client.client.stdin.as_mut().unwrap(), "CONFIRM {code}").unwrap();
+    let (said, _) = client.line_with("Identity attestation submitted");
+    assert!(!said.contains("Recovery code"), "{said}");
+    client.finish();
+    running.stop();
 }
 
 /// How long an introduction takes at most. An entry of the log counts once its witnesses signed it,
