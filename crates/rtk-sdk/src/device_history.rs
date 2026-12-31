@@ -187,7 +187,7 @@ pub(crate) fn derive(
         matches!(r, IdentityRecord::BindingEvidence{..} | IdentityRecord::BindingRevocation{..}) || objects(r)
             || matches!(
                 r,
-                IdentityRecord::DeviceStanding(_)
+                IdentityRecord::Posture {status:Some(_),..} | IdentityRecord::DeviceStanding(_)
                     | IdentityRecord::Recovery {
                         controllers: Some(_),
                         ..

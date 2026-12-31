@@ -135,10 +135,11 @@ pub use rotation::{
     revocation_effects, role_allowed, rotation_text, verify_openpgp_binding_evidence,
 };
 pub use separation::{
-    CONTROLLER_HOLDING, ControllerHolding, CustodyBasis, CustodyRecords, DEVICE_CLASSES,
-    DEVICE_CUSTODIAN, DEVICE_STANDING, DeviceClasses, DeviceCustodian, DeviceStanding, HostMark,
-    KeyCustodyClass, NAMED_DEVICE, NamedDevice, ORG_CONTROLLER_CUSTODY, OrgControllerCustody,
-    OrgHolder, SettledReveal, SignedOrgCustody, controller_custody, render_device_removal,
+    CONTROLLER_HOLDING, ControllerHolding, ControllerStatus, CustodyBasis, CustodyRecords,
+    DEVICE_CLASSES, DEVICE_CUSTODIAN, DEVICE_STANDING, DeviceClasses, DeviceCustodian,
+    DeviceStanding, HostMark, KeyCustodyClass, NAMED_DEVICE, NamedDevice, ORG_CONTROLLER_CUSTODY,
+    OrgControllerCustody, OrgHolder, SettledReveal, SignedOrgCustody, controller_custody,
+    render_device_removal,
 };
 pub use settlement::{RecoverySettlement, SettlementProof, SettlementRequest};
 pub use successor::*;

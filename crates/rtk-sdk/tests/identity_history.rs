@@ -5555,6 +5555,39 @@ async fn members_require_the_deciding_devices_own_removal_confirmation() {
         (100, remove(approved(&j.phone.key), 9)),
         (10, remove(approved(&j.phone.key), 10)),
     ]);
+    // The authority can disclose this one fact without a device's host
+    // marks or the identities of any other device.
+    let status = rtk_identity::ControllerStatus {
+        principal,
+        deciding: Some(device),
+        set: common::controllers(principal),
+        authority: j.met.pki.authority_cert.clone(),
+        at: j.at(5),
+    };
+    let signed = Signed::sign(status, &j.met.pki.authority).unwrap();
+    let mut forged = signed.clone();
+    forged.statement.deciding = Some(j.tablet.id);
+    let root = rtk_identity::OrgRoot::new(j.met.pki.org, j.met.pki.root.verifying_key());
+    assert!(rtk_identity::ControllerStatus::verify(&forged, principal, &root, j.at(5)).is_err());
+    let mut limited = entries.clone();
+    let index = limited.len() - 6;
+    limited[index] = journaled(
+        &j.met.pki,
+        limited[index].receipt.statement.position,
+        j.at(5),
+        IdentityRecord::Posture {
+            principal,
+            status: Some(Box::new(signed)),
+            declaration: Vec::new(),
+        },
+    );
+    assert!(
+        j.agreed(&limited[..limited.len() - 1], &[])
+            .await
+            .0
+            .contains(&device)
+    );
+    assert!(!j.agreed(&limited, &[]).await.0.contains(&device));
     let before = j.agreed(&entries[..entries.len() - 1], &[]).await;
     assert!(before.0.contains(&device));
     let after = j.agreed(&entries, &[]).await;

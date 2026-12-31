@@ -412,6 +412,48 @@ impl NamedDevice {
     }
 }
 
+/// §4.5–4.6. A portable statement of the settled set and, only where
+/// applicable, the device whose removal requires a separate decision.
+/// No machine marks, agent paths, custodian or reveal history travel with it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControllerStatus {
+    pub principal: PrincipalId,
+    pub set: ControllerSet,
+    pub deciding: Option<DeviceId>,
+    pub authority: IdentityAuthorityKeyCertificate,
+    pub at: Timestamp,
+}
+
+impl Statement for ControllerStatus {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new(
+            "ratatoskr.identity.controller-status",
+            KeyClass::IdentityAuthority,
+        )
+    }
+}
+
+impl ControllerStatus {
+    pub fn verify<'a>(
+        signed: &'a Signed<Self>,
+        owner: PrincipalId,
+        root: &crate::OrgRoot,
+        at: Timestamp,
+    ) -> Result<&'a Self, IdentityError> {
+        let status = &signed.statement;
+        if status.principal != owner
+            || status.authority.org != root.org()
+            || status.at.is_ahead_of(at)
+        {
+            return Err(IdentityError::PolicyDenied);
+        }
+        root.vouched(&status.authority, at)?;
+        signed
+            .verify(&status.authority.key)
+            .map_err(|_| IdentityError::SignatureInvalid)
+    }
+}
+
 /// Everything a principal's journal says about where its controller keys are, verified.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CustodyRecords {

@@ -2607,6 +2607,7 @@ fn what_is_only_stated_counts_by_its_place_whatever_its_date() {
         ))
     };
     let posture = IdentityEvent::Record(IdentityRecord::Posture {
+        status: None,
         principal: p.id,
         declaration: Vec::new(),
     });

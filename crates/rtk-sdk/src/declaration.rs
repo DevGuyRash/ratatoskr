@@ -297,6 +297,23 @@ impl MemberPosture {
         })
     }
 
+    /// The public part members need to check a handover or a removal (§4.6).
+    pub fn controller_status(
+        &self,
+        records: &rtk_identity::CustodyRecords,
+    ) -> Result<rtk_identity::ControllerStatus> {
+        let issued = self.issued.as_ref().ok_or(Outcome::NotAdmitted)?;
+        Ok(rtk_identity::ControllerStatus {
+            principal: self.principal,
+            deciding: records
+                .holds_controllers(self.device, &issued.controller_set)
+                .then_some(self.device),
+            set: issued.controller_set.clone(),
+            authority: issued.authority.clone(),
+            at: self.at,
+        })
+    }
+
     /// Say in it, signed apart by the identity authority `authority`, whose key `keys` are (§7.11).
     pub fn name(&mut self, keys: DeviceKeys, authority: &rtk_crypto::SigningKey) -> Result<()> {
         let signed = Signed::sign(self.device_name(keys)?, authority)?;
@@ -434,6 +451,7 @@ fn journaled(entry: &IdentityRecord) -> Option<Signed<MemberPosture>> {
     let IdentityRecord::Posture {
         principal,
         declaration,
+        ..
     } = entry
     else {
         return None;
@@ -559,8 +577,16 @@ fn owed(
         if let Some(keys) = keys {
             posture.name(keys, authority)?;
         }
+        let status = Signed::sign(posture.controller_status(&records)?, authority)?;
+        rtk_env::log::note!(
+            Info,
+            rtk_env::log::Step::Admission,
+            "certified public controller status",
+            principal
+        );
         let signed = Signed::sign(posture, authority)?;
         owed.push(IdentityRecord::Posture {
+            status: Some(Box::new(status)),
             principal,
             declaration: rtk_codec::to_vec(&signed)?,
         });

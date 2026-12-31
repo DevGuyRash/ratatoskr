@@ -945,17 +945,25 @@ impl<'a> History<'a> {
             return true;
         };
         let device = removal.statement.device;
-        if !prefix
-            .iter()
-            .filter_map(record_in)
-            .any(|record| match record {
-                IdentityRecord::DeviceStanding(s) => s.statement.device == device,
-                IdentityRecord::Recovery {
-                    controllers: Some(c),
-                    ..
-                } => c.standing.statement.device == device,
-                _ => false,
-            })
+        // A public decision survives an omitted standing. A claimed approval
+        // must also verify when neither declaration has reached this reader.
+        let claimed = removal.statement.ground.is_some();
+        if !claimed
+            && !prefix
+                .iter()
+                .filter_map(record_in)
+                .any(|record| match record {
+                    IdentityRecord::Posture {
+                        status: Some(status),
+                        ..
+                    } => status.statement.deciding == Some(device),
+                    IdentityRecord::DeviceStanding(s) => s.statement.device == device,
+                    IdentityRecord::Recovery {
+                        controllers: Some(c),
+                        ..
+                    } => c.standing.statement.device == device,
+                    _ => false,
+                })
         {
             return true;
         }
@@ -970,10 +978,30 @@ impl<'a> History<'a> {
         let Ok(state) = crate::replay_identity(prefix, &cx, now) else {
             return false;
         };
-        if !state
-            .controller_set
-            .as_ref()
-            .is_some_and(|set| custody.holds_controllers(device, set))
+        if !claimed
+            && !state.controller_set.as_ref().is_some_and(|set| {
+                custody.holds_controllers(device, set)
+                    || prefix.iter().any(|entry| {
+                        let Some(IdentityRecord::Posture {
+                            status: Some(status),
+                            ..
+                        }) = record_in(entry)
+                        else {
+                            return false;
+                        };
+                        status.statement.deciding == Some(device)
+                            && &status.statement.set == set
+                            && root.is_some_and(|root| {
+                                crate::ControllerStatus::verify(
+                                    status,
+                                    owner,
+                                    root,
+                                    entry.sequenced_at,
+                                )
+                                .is_ok()
+                            })
+                    })
+            })
         {
             return true;
         }

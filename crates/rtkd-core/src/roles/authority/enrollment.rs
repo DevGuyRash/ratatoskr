@@ -1052,6 +1052,7 @@ pub(crate) async fn declaration(
         .submit_identity_record(
             client,
             rtk_identity::IdentityRecord::Posture {
+                status: None,
                 principal: posture.statement.principal,
                 declaration: rtk_codec::to_vec(&*posture).map_err(super::domain)?,
             },

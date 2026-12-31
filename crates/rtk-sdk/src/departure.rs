@@ -516,7 +516,7 @@ fn covered(ctx: &Ctx<'_>, departure: &Departure) -> Result<bool> {
 
 /// A history carried as evidence can contain a device signature which the journal rejected.
 /// Require the precise decision in the replayed prefix whenever the target has claimed custody.
-fn decision_read(
+pub(crate) fn decision_read(
     ctx: &Ctx<'_>,
     facts: &crate::PrincipalFacts,
     removal: &Signed<rtk_identity::DeviceSetRemoval>,
@@ -528,16 +528,22 @@ fn decision_read(
     let device = removal.statement.device;
     let mut entries =
         crate::identity_journal::journal_entries(ctx.tx, principal, principal == ctx.principal()?)?;
-    if !entries.iter().any(|entry| match &entry.event {
-        IdentityEvent::Record(IdentityRecord::DeviceStanding(s)) => {
-            s.statement.device == device && !s.statement.controllers.is_empty()
-        }
-        IdentityEvent::Record(IdentityRecord::Recovery {
-            controllers: Some(c),
-            ..
-        }) => c.standing.statement.device == device,
-        _ => false,
-    }) {
+    if removal.statement.ground.is_none()
+        && !entries.iter().any(|entry| match &entry.event {
+            IdentityEvent::Record(IdentityRecord::Posture {
+                status: Some(status),
+                ..
+            }) => status.statement.deciding == Some(device),
+            IdentityEvent::Record(IdentityRecord::DeviceStanding(s)) => {
+                s.statement.device == device && !s.statement.controllers.is_empty()
+            }
+            IdentityEvent::Record(IdentityRecord::Recovery {
+                controllers: Some(c),
+                ..
+            }) => c.standing.statement.device == device,
+            _ => false,
+        })
+    {
         return Ok(true);
     }
     let through = crate::identity_journal::read_through(ctx, principal)?;
@@ -551,6 +557,7 @@ fn decision_read(
         ctx.now,
         &index,
     )?
+    .with_credential(&facts.credential.statement)?
     .follow(
         &entries,
         &mut rtk_identity::ContestedDevices::default(),

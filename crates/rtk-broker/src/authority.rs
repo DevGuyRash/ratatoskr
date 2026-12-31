@@ -332,6 +332,9 @@ where
     else {
         return Ok(());
     };
+    let deciding = entry
+        .attributes
+        .contains(&rtk_kt::KtAttribute::DecidingDevice(device));
     let standings = crate::identity::standings(shared, principal).await?;
     let clock = shared.clone();
     let devices: Vec<_> = entry.devices.iter().map(|held| held.device).collect();
@@ -344,7 +347,7 @@ where
                 records.state(standing.clone());
             }
         }
-        if !records.holds_controllers(device, &set) {
+        if !deciding && !records.holds_controllers(device, &set) {
             return Ok(());
         }
         let decided = match &ground {

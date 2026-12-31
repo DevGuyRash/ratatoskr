@@ -233,7 +233,35 @@ pub(crate) fn device_events(
         if !matches!(notice.event, AuthorityEvent::IdentityRecord { .. }) {
             continue;
         }
-        let IdentityEvent::Record(IdentityRecord::DeviceSet(change)) = verify(ctx, &notice)? else {
+        let event = verify(ctx, &notice)?;
+        if let IdentityEvent::Record(IdentityRecord::Posture {
+            status: Some(status),
+            ..
+        }) = &event
+        {
+            let facts = crate::facts::load(ctx.tx, principal)?.ok_or(Outcome::NotAdmitted)?;
+            let root = crate::trust::root(ctx, facts.credential.statement.org)?;
+            if rtk_identity::ControllerStatus::verify(
+                status,
+                principal,
+                &root,
+                notice.receipt.statement.sequenced_at,
+            )
+            .is_ok_and(|status| status.deciding == Some(device))
+                && !events
+                    .iter()
+                    .any(|event: &rtk_explain::explain::DeviceEvent| {
+                        event.category == "deciding-device"
+                    })
+            {
+                events.push(rtk_explain::explain::DeviceEvent {
+                    position: notice.receipt.statement.position,
+                    at: notice.receipt.statement.sequenced_at,
+                    category: "deciding-device",
+                });
+            }
+        }
+        let IdentityEvent::Record(IdentityRecord::DeviceSet(change)) = event else {
             continue;
         };
         if change.principal() != principal {
@@ -246,6 +274,12 @@ pub(crate) fn device_events(
                 "device-admitted"
             }
             DeviceSetChange::Removed { removal, .. } if removal.statement.device == device => {
+                let facts = crate::facts::load(ctx.tx, principal)?.ok_or(Outcome::NotAdmitted)?;
+                if !facts.removals.iter().any(|held| held.removal == removal)
+                    || !crate::departure::decision_read(ctx, &facts, &removal)?
+                {
+                    continue;
+                }
                 "device-removal"
             }
             DeviceSetChange::KeyRotated { rotation, .. } if rotation.device == device => {

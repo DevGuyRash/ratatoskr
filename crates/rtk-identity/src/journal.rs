@@ -454,6 +454,9 @@ pub enum IdentityRecord {
     Posture {
         /// The principal.
         principal: PrincipalId,
+        /// A separately verifiable public decision, independent of the declaration.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        status: Option<Box<Signed<crate::ControllerStatus>>>,
         /// The signed declaration.
         #[serde(with = "serde_bytes")]
         declaration: Vec<u8>,
