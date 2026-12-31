@@ -1280,7 +1280,7 @@ async fn remove(
     // Only one commit can be outstanding. The other admissions are durable already.
     let mut refused = None;
     for (device, since) in &members {
-        match take_out(sdk, &client, space, *device, *since).await {
+        match take_out(sdk, &client, space, principal, *device, *since).await {
             Ok(()) => {}
             Err(NotOut::Unanswered) => break,
             Err(NotOut::Refused(error)) => {
@@ -1349,12 +1349,15 @@ async fn take_out(
     sdk: &rtk_sdk::Endpoint,
     client: &rtk_sdk::BrokerClient,
     space: rtk_types::SpaceId,
+    principal: rtk_types::PrincipalId,
     device: rtk_types::DeviceId,
     since: Option<rtk_types::Seq>,
 ) -> std::result::Result<(), NotOut> {
     let mut tries = 0;
     loop {
-        let queued = sdk.queue_removal_of(space, device, since).await;
+        let queued = sdk
+            .queue_member_removal(space, Some(principal), device, since)
+            .await;
         let Some(outbox) = queued.map_err(|error| NotOut::Refused(domain(error)))? else {
             return Ok(());
         };

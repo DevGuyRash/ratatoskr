@@ -1262,7 +1262,9 @@ impl Endpoint {
                         .is_some_and(|guest| guest.link == link)
                 });
                 match next {
-                    Some(member) => space::remove_device(ctx, space, member.device).map(drop),
+                    Some(member) => {
+                        space::remove_device(ctx, space, member.principal, member.device).map(drop)
+                    }
                     None => ctx.tx.delete(REMOVAL, &key),
                 }
             })

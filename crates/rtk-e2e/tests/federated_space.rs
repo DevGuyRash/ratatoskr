@@ -1283,7 +1283,7 @@ async fn a_number_shared_by_two_homes_keeps_separate_sender_chains() {
     let mut world = World::peered().await;
     world.a_pki.same_number = Some([53; 16]);
     world.b_pki.same_number = world.a_pki.same_number;
-    let (alice, bob, space) = together(&world, false).await;
+    let (alice, bob, space) = together(&world, true).await;
     assert_eq!(alice.member.device, bob.member.device);
     assert_ne!(alice.member.principal, bob.member.principal);
     assert_ne!(
@@ -1298,6 +1298,34 @@ async fn a_number_shared_by_two_homes_keeps_separate_sender_chains() {
         &["from one org", "from the other", "still separate"],
     )
     .await;
+    let endpoint = &alice.member.endpoint;
+    let device = bob.member.device;
+    assert!(endpoint.remove_device(space, device).await.is_err());
+    let removal = endpoint
+        .remove_member_device(space, bob.member.principal, device)
+        .await
+        .unwrap();
+    alice
+        .client
+        .wait_accepted(removal, sdk::WAIT)
+        .await
+        .unwrap();
+    sdk::eventually(&bob.member.endpoint, || async {
+        bob.member
+            .endpoint
+            .space_info(space)
+            .await
+            .is_ok_and(|s| s.state == rtk_sdk::SpaceState::Removed)
+    })
+    .await;
+    say(
+        &alice.member,
+        &alice.client,
+        space,
+        "only the other leaf left",
+    )
+    .await;
+    assert_eq!(texts(&bob.member, space).await.len(), 3);
     world.close([alice, bob]).await;
 }
 

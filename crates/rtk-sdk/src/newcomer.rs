@@ -491,13 +491,6 @@ pub(crate) fn epoch_started(
     adds: &[DeviceId],
     removes: &[DeviceCertificate],
 ) -> Result<()> {
-    crate::acknowledgment::members_changed(
-        ctx.tx,
-        space,
-        seq,
-        adds,
-        removes.iter().map(|removed| removed.device),
-    )?;
     if !ctx.tx.exists(
         crate::space_management::RENEWAL,
         &crate::store::seq_key(space, seq),

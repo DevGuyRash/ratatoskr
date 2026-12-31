@@ -145,7 +145,14 @@ pub(crate) async fn outbox_frame(
                     replaces,
                     ..
                 } => {
-                    commit.removes.extend(replaces);
+                    if let Some(old) = replaces {
+                        commit.removes.push(crate::chain::slot(
+                            ctx.tx,
+                            entry.space,
+                            candidate,
+                            old,
+                        )?);
+                    }
                     let facts =
                         crate::facts::load(ctx.tx, candidate)?.ok_or(Outcome::PolicyInputStale)?;
                     let certificate = facts

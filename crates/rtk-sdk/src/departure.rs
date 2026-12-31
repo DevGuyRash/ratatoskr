@@ -677,7 +677,13 @@ impl Endpoint {
     ) -> Result<Option<crate::OutboxId>> {
         self.run_changed(move |ctx| {
             let members = space::roster(ctx, space)?;
-            let Some(member) = members.iter().find(|member| member.device == device) else {
+            let Some(owner) = space::unique_owner(ctx, space, device)? else {
+                return Ok(None);
+            };
+            let Some(member) = members
+                .iter()
+                .find(|member| member.device == device && member.principal == owner)
+            else {
                 return Ok(None);
             };
             if reason(ctx, space, member)? != Some(DepartureReason::AttachmentEnded) {
@@ -688,7 +694,7 @@ impl Endpoint {
             if crate::newcomer::confirmation(ctx, space)? != crate::StateConfirmation::Confirmed {
                 return Err(rtk_types::Outcome::PolicyInputStale.into());
             }
-            crate::space_management::queue_removal(ctx, space, device).map(Some)
+            crate::space_management::queue_removal(ctx, space, member.principal, device).map(Some)
         })
         .await
     }
@@ -753,7 +759,7 @@ impl Endpoint {
                 {
                     return Err(rtk_types::Outcome::PolicyInputStale.into());
                 }
-                space::remove_device(ctx, space, departure.device).map(Some)
+                space::remove_device(ctx, space, departure.principal, departure.device).map(Some)
             })
             .await?;
         if queued.is_some() {
