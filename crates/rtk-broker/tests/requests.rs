@@ -3479,6 +3479,7 @@ async fn exports(env: Env) {
             disclosure_state: Some(state),
         };
         let result = AttemptAppend {
+            approvals_through: None,
             space,
             event: EvidenceEvent::Outcome(Signed::sign(outcome, &signer.id.key).unwrap()),
         };
@@ -3539,7 +3540,15 @@ async fn reconcile_evidence(env: Env) {
     };
     let submit = async |client: &mut Client, record: ReconciliationRecord| {
         let event = EvidenceEvent::Reconciliation(Signed::sign(record, &id.key).unwrap());
-        open_or_refusal::<AttemptAck>(&client.call(&AttemptAppend { space, event }).await)
+        open_or_refusal::<AttemptAck>(
+            &client
+                .call(&AttemptAppend {
+                    space,
+                    event,
+                    approvals_through: None,
+                })
+                .await,
+        )
     };
     assert_eq!(
         submit(&mut owner, token.clone()).await.unwrap_err(),

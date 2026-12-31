@@ -24,6 +24,10 @@ Before the first start or enrollment, set `RTK_DEVICE_PASSPHRASE_FILE` to the ab
 
 Supply the same path setting whenever you open that device, including `rtkd run`, stopped-device commands and server restore. The setting applies to every endpoint the process opens, including its agents. Each encrypted file has its own Argon2id salt and recorded parameters. No endpoint machine key is written in this mode. A missing or incorrect passphrase stops startup. Changing the setting does not convert existing files. This protects endpoint keys only. Broker and custodian storage have separate protection.
 
+## Withdraw an approval (§6.9)
+
+A successful withdrawal returns true. A false result means the approval was already spent and the operation can continue. The signed control marks a withdrawal for the sequencer and keeps the decision sealed to the original audience. An executor spending approvals checks them through the latest such control. On `policy-input-stale`, catch up and recheck before resubmitting the same attempt or E1 settlement. An unrelated withdrawal can require this refresh. Retries of committed operations keep their original result.
+
 ## Provision the approval service for an org-managed agent
 
 Run the authority separately from the agent. For the default controller set, configure the authority account’s `/usr/bin/openssl` (OpenSSL 3) with the `pkcs11` provider and the HSM vendor’s driver. Configure token login there using a protected PIN source. Keep the token and provider configuration out of the agent’s reach. The authority uses `/dev/stdin` for seekable input when signing.

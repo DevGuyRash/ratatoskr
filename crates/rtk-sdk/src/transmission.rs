@@ -394,7 +394,7 @@ pub(crate) fn answer(
         Outcome::Fenced => matches!(&entry.state, EntryState::Prepared { header, .. }
         if matches!(
             header.statement.claimed_state_change,
-            None | Some(rtk_proto::StateChange::Submit(_) | rtk_proto::StateChange::Subscription(_))
+            None | Some(rtk_proto::StateChange::Submit(_) | rtk_proto::StateChange::Subscription(_) | rtk_proto::StateChange::RevokeApproval)
         )),
         Outcome::Failed
         | Outcome::TimedOut

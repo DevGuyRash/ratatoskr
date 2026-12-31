@@ -3545,6 +3545,7 @@ where
             let result = ask_session(session, retry, space, |reply| Command::BudgetSettle {
                 caller,
                 settle,
+                approvals_through: None,
                 approvals: None,
                 reply,
             })
@@ -3557,6 +3558,7 @@ where
             let result = ask_session(session, retry, space, |reply| Command::BudgetSettle {
                 caller,
                 settle: approved.operation,
+                approvals_through: approved.approvals_through,
                 approvals: Some(approved.approvals),
                 reply,
             })
@@ -4146,6 +4148,7 @@ where
             let space = handle(shared, append.space);
             let ack = ask_session(session, retry, space, |reply| Command::Evidence {
                 caller,
+                approvals_through: append.approvals_through,
                 event: append.event,
                 reply,
             })

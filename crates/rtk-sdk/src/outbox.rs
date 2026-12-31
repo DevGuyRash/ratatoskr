@@ -1310,6 +1310,10 @@ pub(crate) fn queue_checked(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<O
     }
     if crate::state_control::journaled(&compose.payload) {
         compose.state_change = Some((StateChange::AuthorityChange, Generation(0)));
+    } else if crate::state_control::withdraws_approval(&compose.payload) {
+        compose.state_change = Some((StateChange::RevokeApproval, Generation(0)));
+    } else if matches!(compose.state_change, Some((StateChange::RevokeApproval, _))) {
+        return Err(Outcome::HeaderMismatch.into());
     }
     crate::ops::prepare_quote(ctx, &mut compose)?;
     if let Some(id) = crate::delegate::before(ctx, &compose)? {

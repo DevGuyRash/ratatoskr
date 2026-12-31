@@ -1331,8 +1331,9 @@ impl EffectRunner {
         client: &BrokerClient,
         space: SpaceId,
         event: EvidenceEvent,
+        approvals_through: Option<Seq>,
     ) -> Result<(JournalResult, Option<rtk_proto::AttemptAck>)> {
-        match client.append_evidence(space, event).await {
+        match client.append_checked(space, event, approvals_through).await {
             Ok(ack) => Ok((JournalResult::DurableApplied, Some(ack))),
             Err(SdkError::Outcome(Outcome::Fenced)) => Ok((JournalResult::Fenced, None)),
             Err(SdkError::Outcome(Outcome::JournalUnavailable)) => {
@@ -1993,7 +1994,7 @@ impl EffectRunner {
         log.answer_shown = false;
         self.save(log).await?;
         let dedup = event.dedup_key()?;
-        let (journaled, _) = self.append(client, log.space, event).await?;
+        let (journaled, _) = self.append(client, log.space, event, None).await?;
         let state = machine.journal_result(dedup, journaled)?;
         log.outcome_acked = true;
         self.save(log).await?;
@@ -2027,7 +2028,12 @@ impl EffectRunner {
             return Ok(());
         }
         match self
-            .append(client, log.space, EvidenceEvent::Outcome(outcome.clone()))
+            .append(
+                client,
+                log.space,
+                EvidenceEvent::Outcome(outcome.clone()),
+                None,
+            )
             .await?
             .0
         {
@@ -2760,7 +2766,7 @@ impl EffectRunner {
             now,
         )?;
         let dedup = event.dedup_key()?;
-        let (journaled, ack) = self.append(client, space, event).await?;
+        let (journaled, ack) = self.append(client, space, event, None).await?;
         machine.journal_result(dedup, journaled)?;
         let signature = ack
             .and_then(|ack| ack.reconciliation)
@@ -3631,14 +3637,15 @@ impl<S: ExternalSystem> Run<'_, S> {
         &self.runner.endpoint
     }
 
-    async fn recheck_approvals(&self, log: &AttemptLog) -> Result<()> {
+    async fn recheck_approvals(&self, log: &AttemptLog) -> Result<Option<Seq>> {
         let held = self.held.clone();
         let selected = log.approvals.clone();
         self.endpoint()
             .run(move |ctx| {
                 let record = space::load(ctx.tx, held.space)?;
                 let args = crate::request::args(ctx.tx, held.space, held.request_id())?;
-                crate::approval::recheck(ctx, &record, &held, &args, &selected)
+                crate::approval::recheck(ctx, &record, &held, &args, &selected)?;
+                Ok((!selected.is_empty()).then_some(record.cursor))
             })
             .await
     }
@@ -3854,7 +3861,6 @@ impl<S: ExternalSystem> Run<'_, S> {
         mut machine: EffectMachine,
         event: EvidenceEvent,
     ) -> Result<RunStep> {
-        self.recheck_approvals(&log).await?;
         if let Some(disclosure) = self.system.disclosure().filter(|d| d.host_operated) {
             let space = disclosed_space(Some(&disclosure.object), log.space);
             self.endpoint()
@@ -3887,7 +3893,13 @@ impl<S: ExternalSystem> Run<'_, S> {
             .clone()
             .ok_or(SdkError::Invalid("journal without an attempt"))?;
         let dedup = event.dedup_key()?;
-        let (journaled, position) = self.runner.append(self.client, log.space, event).await?;
+        // Capture the cursor in the very transaction that rechecks the approvals.
+        // A later cursor could include a withdrawal that this decision never saw.
+        let through = self.recheck_approvals(&log).await?;
+        let (journaled, position) = self
+            .runner
+            .append(self.client, log.space, event, through)
+            .await?;
         log.record_position = position.map(|ack| Seq(ack.position));
         log.commit = position.and_then(|ack| ack.commit);
         machine.journal_result(dedup, journaled)?;

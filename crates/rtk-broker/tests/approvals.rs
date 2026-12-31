@@ -8,6 +8,7 @@ use rtk_proto::{
 use rtk_types::{EffectClass, Generation, Outcome, RequestId, SpaceId};
 
 on_both! {
+    a_sealed_withdrawal_fences_stale_approval_checks_at_both_commits => approval_fence;
     a_policy_follows_the_repaired_settlement => repaired_policy;
     a_secret_end_follows_the_repaired_settlement => repaired_end;
     a_burn_can_follow_a_settlement_in_the_other_journal => settlement_before_burn;
@@ -50,6 +51,76 @@ async fn claimed(client: &mut Client, id: &Identity) -> (SpaceId, RequestId) {
     open_or_refusal::<SendAccepted>(&client.call(&message(id, space, 0, &claim, b"claim")).await)
         .unwrap();
     (space, request.request)
+}
+
+async fn withdrawal(
+    client: &mut Client,
+    id: &Identity,
+    space: SpaceId,
+    policy_generation: Generation,
+) -> rtk_types::Seq {
+    let spec = Spec {
+        kind: rtk_types::Kind::Control,
+        op_class: rtk_types::OpClass::Control,
+        claim: Some((rtk_proto::StateChange::RevokeApproval, Generation(0))),
+        policy_generation,
+        ..Spec::text()
+    };
+    let sent = message(id, space, 0, &spec, b"sealed withdrawal");
+    let accepted: SendAccepted = open_or_refusal(&client.call(&sent).await).unwrap();
+    accepted.annotation.statement.seq
+}
+
+async fn approval_fence(env: Env) {
+    use rtk_broker::wire::BudgetSettled;
+    let broker = env.start(Start::default()).await;
+    let id = env.org.identity();
+    let mut client = Client::connect(broker.addr, &env.ca, &id).await;
+    let (space, request) = claimed(&mut client, &id).await;
+    let mut append = approved(&id, space, request, ApprovalDigest([1; 32]));
+    // Even an unrelated withdrawal must be considered. Only the endpoint can
+    // see which approval it names. A check one message behind cannot commit.
+    let seq = withdrawal(&mut client, &id, space, Generation(1)).await;
+    append.approvals_through = Some(rtk_types::Seq(seq.0 - 1));
+    assert_eq!(
+        refused(&client.call(&append).await),
+        Outcome::PolicyInputStale
+    );
+    append.approvals_through = Some(seq);
+    assert!(
+        !open_or_refusal::<AttemptAck>(&client.call(&append).await)
+            .unwrap()
+            .deduplicated
+    );
+    withdrawal(&mut client, &id, space, Generation(1)).await;
+    assert!(
+        open_or_refusal::<AttemptAck>(&client.call(&append).await)
+            .unwrap()
+            .deduplicated
+    );
+
+    let space = funded(&mut client, &id).await;
+    let request = reserve(&mut client, &id, space).await;
+    let mut settle = e1_settle(space, request, ApprovalDigest([2; 32]));
+    let seq = withdrawal(&mut client, &id, space, Generation(2)).await;
+    assert_eq!(
+        refused(&client.call(&settle).await),
+        Outcome::PolicyInputStale
+    );
+    settle.approvals_through = Some(seq);
+    assert!(
+        !open_or_refusal::<BudgetSettled>(&client.call(&settle).await)
+            .unwrap()
+            .deduplicated
+    );
+    withdrawal(&mut client, &id, space, Generation(2)).await;
+    assert!(
+        open_or_refusal::<BudgetSettled>(&client.call(&settle).await)
+            .unwrap()
+            .deduplicated
+    );
+    client.close().await;
+    broker.stop().await;
 }
 
 async fn consume_once(env: Env) {
@@ -179,6 +250,7 @@ fn e1_settle(
     approval: ApprovalDigest,
 ) -> rtk_broker::wire::ApprovedBudgetSettle {
     rtk_broker::wire::ApprovedBudgetSettle {
+        approvals_through: None,
         operation: rtk_broker::wire::BudgetSettle {
             space,
             ledger: "compute".into(),

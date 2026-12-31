@@ -249,11 +249,18 @@ pub(crate) fn journaled(payload: &Payload) -> bool {
     )
 }
 
+pub(crate) fn withdraws_approval(payload: &Payload) -> bool {
+    matches!(payload, Payload::Control(ControlPayload::Domain { name, .. })
+        if name == crate::approval::REVOKE_CONTROL)
+}
+
 /// Whether `payload` takes something away and `header` does not say it. The sequencer orders commits
 /// against such controls by their headers (`rtk_broker::wire::CommitBasis`), and a member that never reads
 /// one learns from its header that it lacks it.
 pub(crate) fn hides_what_it_takes(header: &rtk_proto::PublicHeader, payload: &Payload) -> bool {
     (takes_away(payload) && header.op_class != rtk_types::OpClass::Control)
+        || (header.claimed_state_change == Some(rtk_proto::StateChange::RevokeApproval)
+            && !withdraws_approval(payload))
         || journaled(payload)
             != (header.claimed_state_change == Some(rtk_proto::StateChange::AuthorityChange))
 }

@@ -405,6 +405,7 @@ fn all_vectors() -> Vectors {
             Frame::wrap(
                 6,
                 &AttemptAppend {
+                    approvals_through: None,
                     space: space(),
                     event: evidence_events(&keys).remove(1).1,
                 },

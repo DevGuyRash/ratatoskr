@@ -677,6 +677,9 @@ pub struct BudgetSettle {
 /// and ownership of the reservation. Consumption and settlement have one durable journal append.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApprovedBudgetSettle {
+    /// Space cursor at which the executor last checked these approvals (§6.9).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approvals_through: Option<Seq>,
     pub operation: BudgetSettle,
     pub approvals: std::collections::BTreeSet<rtk_proto::ApprovalDigest>,
 }

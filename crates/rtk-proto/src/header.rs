@@ -342,6 +342,8 @@ pub enum StateChange {
     Submit(ClosingWindows),
     /// The sender follows or stops following the header's thread (§6.3, §6.8).
     Subscription(bool),
+    /// A sealed approval withdrawal. The approver and audience know which one (§6.9).
+    RevokeApproval,
 }
 
 /// The duration agreed by the broker and endpoints for an unqualified claim or renewal.

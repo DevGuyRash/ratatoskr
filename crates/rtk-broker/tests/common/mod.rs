@@ -2669,6 +2669,7 @@ pub fn attempt(
     )
     .unwrap();
     rtk_proto::AttemptAppend {
+        approvals_through: None,
         space,
         event: rtk_proto::EvidenceEvent::Attempt(Box::new(event)),
     }

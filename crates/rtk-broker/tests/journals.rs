@@ -327,12 +327,28 @@ async fn partner_marks(env: Env) {
     );
     let event = EvidenceEvent::Reconciliation(Signed::sign(archived, &id.key).unwrap());
     assert!(matches!(
-        open_or_refusal::<AttemptAck>(&owner.call(&AttemptAppend { space, event }).await),
+        open_or_refusal::<AttemptAck>(
+            &owner
+                .call(&AttemptAppend {
+                    space,
+                    event,
+                    approvals_through: None
+                })
+                .await
+        ),
         Err(Outcome::PolicyDenied)
     ));
     let event = EvidenceEvent::Reconciliation(Signed::sign(resolution, &id.key).unwrap());
-    let settled =
-        open_or_refusal::<AttemptAck>(&owner.call(&AttemptAppend { space, event }).await).unwrap();
+    let settled = open_or_refusal::<AttemptAck>(
+        &owner
+            .call(&AttemptAppend {
+                space,
+                event,
+                approvals_through: None,
+            })
+            .await,
+    )
+    .unwrap();
     assert_eq!(settled.position, 3);
     owner.close().await;
     broker.stop().await;
@@ -1072,6 +1088,7 @@ async fn keyed_lookup(env: Env) {
                 pending.remove(&record.request_id);
             }
             let result = AttemptAppend {
+                approvals_through: None,
                 space,
                 event: EvidenceEvent::Outcome(Signed::sign(record, &holder.key).unwrap()),
             };

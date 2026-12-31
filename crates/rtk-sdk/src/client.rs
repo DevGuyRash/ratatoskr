@@ -299,6 +299,7 @@ enum Command {
     },
     Evidence {
         space: SpaceId,
+        approvals_through: Option<Seq>,
         event: Box<EvidenceEvent>,
         reply: oneshot::Sender<Result<AttemptAck>>,
     },
@@ -414,9 +415,13 @@ impl Endpoint {
         let intent = event.disclosure().ok_or(Outcome::Malformed)?;
         let space = intent.statement.space;
         let attempt = intent.statement.attempt_id;
-        let ack =
-            BrokerClient::append_on(&commands, space, EvidenceEvent::Attempt(Box::new(event)))
-                .await?;
+        let ack = BrokerClient::append_on(
+            &commands,
+            space,
+            EvidenceEvent::Attempt(Box::new(event)),
+            None,
+        )
+        .await?;
         if ack.attempt_id != attempt || ack.position == 0 {
             return Err(Outcome::JournalUnavailable.into());
         }
@@ -941,18 +946,29 @@ impl BrokerClient {
         space: SpaceId,
         event: EvidenceEvent,
     ) -> Result<AttemptAck> {
-        Self::append_on(&self.commands, space, event).await
+        Self::append_on(&self.commands, space, event, None).await
+    }
+
+    pub(crate) async fn append_checked(
+        &self,
+        space: SpaceId,
+        event: EvidenceEvent,
+        approvals_through: Option<Seq>,
+    ) -> Result<AttemptAck> {
+        Self::append_on(&self.commands, space, event, approvals_through).await
     }
 
     async fn append_on(
         commands: &mpsc::Sender<Command>,
         space: SpaceId,
         event: EvidenceEvent,
+        approvals_through: Option<Seq>,
     ) -> Result<AttemptAck> {
         let (reply, response) = oneshot::channel();
         commands
             .send(Command::Evidence {
                 space,
+                approvals_through,
                 event: Box::new(event),
                 reply,
             })
@@ -2577,7 +2593,7 @@ async fn run_session<T: FrameTransport>(
                         session.send(vec![frame]).await?;
                     }
                 }
-                Some(Command::Evidence { space, event, reply }) => {
+                Some(Command::Evidence { space, event, approvals_through, reply }) => {
                     if !inflight.route.serves(space) {
                         let _ = reply.send(Err(Outcome::Fenced.into()));
                         continue;
@@ -2588,7 +2604,7 @@ async fn run_session<T: FrameTransport>(
                     if inflight.evidence.len() + inflight.domains.len() >= EVIDENCE_WINDOW {
                         let _ = reply.send(Err(SdkError::Outcome(Outcome::Overloaded)));
                     } else {
-                        match Frame::wrap(corr, &AttemptAppend { space, event: *event }) {
+                        match Frame::wrap(corr, &AttemptAppend { space, event: *event, approvals_through }) {
                             Ok(frame) => {
                                 inflight.evidence.insert(corr, reply);
                                 session.send(vec![frame]).await?;

@@ -404,7 +404,16 @@ where
 
     /// Journal `event` as the broker does for a client that dies before it sends anything else.
     pub async fn journal_evidence(&self, space: SpaceId, event: EvidenceEvent) {
-        let reply = self.evidence(0, AttemptAppend { space, event }).await;
+        let reply = self
+            .evidence(
+                0,
+                AttemptAppend {
+                    space,
+                    event,
+                    approvals_through: None,
+                },
+            )
+            .await;
         assert!(!reply.is::<Refused>(), "the journal takes the event");
     }
 

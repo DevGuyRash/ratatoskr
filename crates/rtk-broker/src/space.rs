@@ -115,6 +115,7 @@ pub(crate) enum Command {
     },
     BudgetSettle {
         caller: Caller,
+        approvals_through: Option<Seq>,
         settle: crate::wire::BudgetSettle,
         approvals: Option<BTreeSet<rtk_proto::ApprovalDigest>>,
         reply: oneshot::Sender<BrokerResult<crate::wire::BudgetSettled>>,
@@ -309,6 +310,7 @@ pub(crate) enum Command {
     },
     Evidence {
         caller: Caller,
+        approvals_through: Option<Seq>,
         event: EvidenceEvent,
         reply: oneshot::Sender<BrokerResult<AttemptAck>>,
     },
@@ -1006,6 +1008,10 @@ pub(crate) fn merge_replay_state(
 
     restored.last_at = restored.last_at.max(current.last_at);
     restored.wake_seq = current.wake_seq;
+    restored.controls = restored.controls.max(current.controls);
+    restored.approval_revocation = restored
+        .approval_revocation
+        .max(current.approval_revocation);
     let latest = |changes: &AuthorityChanges| changes.last.0;
     restored.changes = [restored.changes, current.changes]
         .into_iter()
@@ -2273,11 +2279,14 @@ where
             }
             Command::BudgetSettle {
                 caller,
+                approvals_through,
                 settle,
                 approvals,
                 reply,
             } => {
-                let result = self.settle_budget(caller, settle, approvals).await;
+                let result = self
+                    .settle_budget(caller, settle, approvals, approvals_through)
+                    .await;
                 let result = self.fenced(result).await;
                 let _ = reply.send(result);
             }
@@ -2650,10 +2659,11 @@ where
             }
             Command::Evidence {
                 caller,
+                approvals_through,
                 event,
                 reply,
             } => {
-                let result = self.evidence(caller, event).await;
+                let result = self.evidence(caller, event, approvals_through).await;
                 let result = self.fenced(result).await;
                 let _ = reply.send(result);
             }
@@ -3102,6 +3112,7 @@ where
             noticed_through: 0,
             changes: None,
             controls: None,
+            approval_revocation: None,
             last_at: None,
             wake_seq: None,
             retention_revision: None,
@@ -3373,6 +3384,7 @@ where
                             change,
                             StateChange::CloseSpace
                                 | StateChange::Subscription(_)
+                                | StateChange::RevokeApproval
                                 | StateChange::RoleChange
                                 | StateChange::AuthorityChange
                         )
@@ -3641,12 +3653,14 @@ where
             return Err(BrokerError::refused(Outcome::HeaderMismatch));
         }
         let closing = header.claimed_state_change == Some(StateChange::CloseSpace);
+        let withdrawal = header.claimed_state_change == Some(StateChange::RevokeApproval);
         let authority_change = matches!(
             header.claimed_state_change,
             Some(StateChange::RoleChange | StateChange::AuthorityChange)
         );
-        if authority_change
+        if (authority_change || withdrawal)
             && (header.op_class != OpClass::Control
+                || (withdrawal && has_files)
                 || header.wake_requested != WakeLevel::None
                 || !header.wake_targets.is_empty()
                 || header.retention_class.ceiling().is_some())
@@ -3655,6 +3669,7 @@ where
         }
         if header.kind != Kind::Reaction
             && !closing
+            && !withdrawal
             && self
                 .floor
                 .as_ref()
@@ -3662,10 +3677,10 @@ where
         {
             return Err(BrokerError::refused(Outcome::PolicyDenied));
         }
-        // Every member must receive the durable control and it carries no trigger of its own.
-        if (closing || authority_change)
+        // A withdrawal repeats the approval and must retain its restricted audience.
+        if (closing || authority_change || withdrawal)
             && (header.kind != Kind::Control
-                || header.audience != rtk_proto::Audience::ThreadSubscribers
+                || (!withdrawal && header.audience != rtk_proto::Audience::ThreadSubscribers)
                 || header.budget_claim.is_some()
                 || header.burn_class != Default::default())
         {
@@ -3808,6 +3823,7 @@ where
                 change,
                 StateChange::RoleChange
                     | StateChange::Subscription(_)
+                    | StateChange::RevokeApproval
                     | StateChange::RaiseRetentionFloor(_)
                     | StateChange::FollowBurn { .. }
                     | StateChange::AuthorityChange
@@ -3874,6 +3890,9 @@ where
             advance_sender(&mut txn, state.next_seq, &message.header, key.sender_device).await?;
         let mut next = state;
         next.retention_changed()?;
+        if withdrawal {
+            next.approval_revocation = Some(acceptance.seq);
+        }
         if let Some(applied) = applied {
             let head = shared.journals.authority.head(scope).await?;
             if head.position != applied.position || head.hash != applied.hash {
@@ -4119,7 +4138,7 @@ where
         machine.commit(request, &sequencer_decision)?;
         rtk_env::failpoint!("broker.before_send_commit")
             .map_err(|_| BrokerError::refused(Outcome::Failed))?;
-        if closing || authority_change {
+        if closing || authority_change || withdrawal {
             // Staging fixes the sequence and applies queue limits. Only the journal may
             // commit this control, before the sender or any member hears of it.
             let event = crate::closure::prepare(
@@ -4275,6 +4294,7 @@ where
         caller: Caller,
         settle: crate::wire::BudgetSettle,
         approvals: Option<BTreeSet<rtk_proto::ApprovalDigest>>,
+        approvals_through: Option<Seq>,
     ) -> BrokerResult<crate::wire::BudgetSettled> {
         if approvals
             .as_ref()
@@ -4334,6 +4354,8 @@ where
             .get(StateTable::LedgerSlices, crate::budget::key(&settle.ledger))
             .await?;
         if let Some(approvals) = &approvals {
+            // commit_e1 compares this exact state again under the journal fence.
+            state.check_approvals_through(approvals_through)?;
             let keys: Vec<_> = approvals
                 .iter()
                 .map(|approval| state_key("approval", &approval.0))
@@ -5109,6 +5131,7 @@ where
             | StateChange::ResolveDispute
             | StateChange::RoleChange
             | StateChange::Subscription(_)
+            | StateChange::RevokeApproval
             | StateChange::Submit(_)
             | StateChange::RaiseRetentionFloor(_)
             | StateChange::AuthorityChange
@@ -8750,7 +8773,12 @@ where
 
     /// Journal an execution-evidence event (§10.3): the attempt is acknowledged only once its
     /// append is durable in the independent journal.
-    async fn evidence(&mut self, caller: Caller, event: EvidenceEvent) -> BrokerResult<AttemptAck> {
+    async fn evidence(
+        &mut self,
+        caller: Caller,
+        event: EvidenceEvent,
+        approvals_through: Option<Seq>,
+    ) -> BrokerResult<AttemptAck> {
         self.member_write(&caller).await?;
         // How an attempt ended is worth knowing also in a space that a restore closed.
         let lease = match &event {
@@ -8856,6 +8884,18 @@ where
                     let Some((request, generation)) = live_claim else {
                         return Ok(());
                     };
+                    if !approvals.is_empty() {
+                        let bytes = rtk_store::ApplyTxn::get_sequenced(
+                            tx,
+                            StateTable::Registers,
+                            space_state_key(),
+                        )
+                        .await?
+                        .ok_or(rtk_store::StoreError::EvidenceGap)?;
+                        let state: SpaceState =
+                            rtk_codec::from_slice(&bytes).map_err(crate::journal::store_invalid)?;
+                        state.check_approvals_through(approvals_through)?;
+                    }
                     for approval in approvals {
                         if rtk_store::ApplyTxn::get(tx, state_key("approval", &approval.0))
                             .await?

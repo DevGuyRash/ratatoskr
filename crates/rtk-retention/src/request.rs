@@ -245,6 +245,7 @@ impl RequestParties {
             | StateChange::RoleChange
             | StateChange::Submit(_)
             | StateChange::Subscription(_)
+            | StateChange::RevokeApproval
             | StateChange::CloseSpace
             | StateChange::AuthorityChange
             | StateChange::RaiseRetentionFloor(_) => false,
