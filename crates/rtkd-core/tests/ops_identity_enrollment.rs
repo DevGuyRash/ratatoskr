@@ -1348,6 +1348,7 @@ async fn without_a_server_no_recovery_code_is_made_and_the_person_reads_why() {
     let a = api::Api::start(f.dirs[0].path(), first.clone()).await;
     let broker = f.dirs[0].path().join("broker");
     let provision = rtkd_core::endpoint::RemoteBrokerProvision {
+        server_rotations: Vec::new(),
         endpoint: f.address.clone(),
         ca: std::fs::read(broker.join("tls.der")).unwrap(),
         broker: rtk_sdk::local_broker::key(&broker).unwrap(),

@@ -843,7 +843,8 @@ async fn serve_on(
             &pins.broker,
             move || crate::partners::installed(&state),
             cancellation.clone(),
-        )?;
+        )
+        .await?;
         custodian.pin_keys(crate::connection::recipient_pins(&pins.broker, pins.kt)?);
     }
     let key = files.join("backup-key.rce");

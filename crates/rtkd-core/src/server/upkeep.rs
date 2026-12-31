@@ -590,7 +590,8 @@ pub fn read_witness(path: &Path, addresses: Vec<IpAddr>, ca: Option<&PathBuf>) -
 
 /// The stopped operator and members use the same four signatures. The log
 /// file is written first, so an interrupted write can finish in that order.
-fn follow(connection: &mut Connection, change: &rtk_broker::KeyChange) -> Result<()> {
+fn follow(connection: &mut Connection, rotation: &rtk_broker::ServerKeyRotation) -> Result<()> {
+    let change = rotation.verify().map_err(domain)?;
     let before = connection.broker.broker == change.previous;
     let after = connection.broker.broker == change.broker;
     if connection.kt.vrf != change.vrf
@@ -605,6 +606,9 @@ fn follow(connection: &mut Connection, change: &rtk_broker::KeyChange) -> Result
         return Err(Error::denied(
             "the change does not follow this broker and transparency log",
         ));
+    }
+    if before {
+        connection.broker.server_rotations.push(rotation.clone());
     }
     connection.broker.broker = change.broker;
     connection.kt.log_key = change.log.clone();
@@ -695,8 +699,8 @@ pub fn rotate_keys(layout: &Layout, resume: bool) -> Result<PathBuf> {
         change
     };
     let change = rotation.verify().map_err(domain)?;
-    follow(&mut connection, change)?;
-    follow(&mut operator, change)?;
+    follow(&mut connection, &rotation)?;
+    follow(&mut operator, &rotation)?;
     let name = "server-keys.rce";
     crate::connection::replace(
         &layout.root,
@@ -742,7 +746,7 @@ pub fn follow_keys(state: &Path, file: &Path, witness: bool) -> Result<()> {
             .ok_or_else(|| Error::denied("stop the daemon before replacing server pins"))?;
         let mut connection = crate::connection::pinned(state)?
             .ok_or_else(|| Error::denied("missing broker and log pins"))?;
-        follow(&mut connection, change)?;
+        follow(&mut connection, &rotation)?;
         write_followed(state, &connection, change)?;
     }
     note!(

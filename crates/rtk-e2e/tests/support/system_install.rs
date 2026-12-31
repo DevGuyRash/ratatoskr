@@ -1050,6 +1050,7 @@ async fn base(report: &mut Report, personal: bool) {
         fs::write(
             &path,
             rtk_codec::to_vec(&rtkd_core::endpoint::RemoteBrokerProvision {
+                server_rotations: Vec::new(),
                 endpoint: format!("wss://{address}/v1/ws"),
                 ca: env.ca.cert_der().to_vec(),
                 broker: broker_key,

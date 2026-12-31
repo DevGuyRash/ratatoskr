@@ -98,6 +98,7 @@ impl Installation {
         let broker = serve(&directory, &clock, 0).await;
         let address = format!("wss://127.0.0.1:{}/v1/ws", broker.local_addr().port());
         let provision = RemoteBrokerProvision {
+            server_rotations: Vec::new(),
             endpoint: address.clone(),
             ca: std::fs::read(directory.join("tls.der")).unwrap(),
             broker: local_broker::key(&directory).unwrap(),

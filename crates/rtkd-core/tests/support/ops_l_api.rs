@@ -197,6 +197,7 @@ pub async fn provision_broker(
     .unwrap();
     let endpoint = format!("wss://127.0.0.1:{}/v1/ws", server.local_addr().port());
     let provision = rtkd_core::endpoint::RemoteBrokerProvision {
+        server_rotations: Vec::new(),
         endpoint: endpoint.clone(),
         ca,
         broker: rtk_sdk::local_broker::key(&directory).unwrap(),

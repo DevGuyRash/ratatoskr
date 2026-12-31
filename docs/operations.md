@@ -125,6 +125,10 @@ Stop the server, its operator daemon and any separately started broker. On the o
 
 Give the public step to every existing member and independent witness. Stop the corresponding service and run `rtkd server follow-keys --state-dir STATE --change server-keys.rce`, adding `--witness` on a witness. Use the state directory passed when starting that service. Repeat in order for any missed steps. A different predecessor or an altered step is refused. The witnesses keep their previous heads. Restart them first, then the server and member daemons. Run `rtkd server check --dir SERVER` and confirm the witness count. Make a fresh backup. New installations use the new connection file and fingerprint.
 
+The connection file now carries the signed changes in order. The member's own custodian reads them on restart. For an installed service, compare the new connection fingerprint independently, then give the installer `--broker SERVICE=connection.toml`. For a separate custodian run `rtkd remote-custodian trust --state-dir DIR --connection connection.toml --fingerprint FINGERPRINT` on its own machine. Restart the affected services. A custodian checks the signatures before moving existing deliveries to the current signer. It keeps the journal positions and spent allowances and waits for a fresh page from the new signer.
+
+Organization root changes use the separate threshold procedure. The daemon includes the signed rotations with evidence for a device. A separated custodian starts with its own root pin, checks each new step and retains the latest verified root. For a replacement after compromise, compare and install the new pin independently.
+
 This procedure assumes control of the original standalone server and both signers. It changes neither the organization root nor the TLS certificate. If control of the machine was lost, verify the replacement independently before trusting it. A signature from a stolen key cannot establish who has control.
 
 ## Let people and agents join

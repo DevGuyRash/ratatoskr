@@ -47,6 +47,7 @@ pub async fn new_device(f: &Fixture) -> (tempfile::TempDir, Arc<EndpointRuntime>
     std::fs::write(
         dir.path().join("remote-broker.rce"),
         rtk_codec::to_vec(&RemoteBrokerProvision {
+            server_rotations: Vec::new(),
             endpoint: f.address.clone(),
             ca: std::fs::read(broker.join("tls.der")).unwrap(),
             broker: rtk_sdk::local_broker::key(&broker).unwrap(),

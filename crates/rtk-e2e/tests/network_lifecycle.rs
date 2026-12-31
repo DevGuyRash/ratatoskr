@@ -546,7 +546,7 @@ async fn native_fetches_use_the_registered_relay_and_never_retry_a_failed_relay_
         assert_eq!(result.response.status, status);
     }
     let root = fetch_inputs::signer(91, rtk_crypto::KeyClass::OrgRoot);
-    let provision = rtkd_core::endpoint::RemoteBrokerProvision { endpoint: format!("wss://{address}/v1/ws"), ca: pki.root.to_vec(), broker: keys.verifying_key(), anchor: serde_json::from_value(serde_json::json!({"org":rtk_types::OrgId::from_bytes([3;16]),"root":root.verifying_key(),"authorities":[],"namespace":null,"probationary":false})).unwrap(),addresses:vec!["127.0.0.1".parse().unwrap()],
+    let provision = rtkd_core::endpoint::RemoteBrokerProvision { server_rotations: Vec::new(), endpoint: format!("wss://{address}/v1/ws"), ca: pki.root.to_vec(), broker: keys.verifying_key(), anchor: serde_json::from_value(serde_json::json!({"org":rtk_types::OrgId::from_bytes([3;16]),"root":root.verifying_key(),"authorities":[],"namespace":null,"probationary":false})).unwrap(),addresses:vec!["127.0.0.1".parse().unwrap()],
 behind_proxy: false,
 };
     std::fs::write(
@@ -579,6 +579,7 @@ behind_proxy: false,
     );
 
     daemon.provision_remote(&rtkd_core::endpoint::RemoteBrokerProvision {
+        server_rotations: Vec::new(),
         endpoint: format!("wss://{address}/v1/ws"),
         ca: pki.root.to_vec(),
         broker: keys.verifying_key(),

@@ -93,6 +93,7 @@ async fn sibling_revocation() {
     // session. Only changing an already remote session's provisioned URL replaces its client.
     let directory = alice.directory.path().join("broker");
     let provision = rtkd_core::endpoint::RemoteBrokerProvision {
+        server_rotations: Vec::new(),
         endpoint: "wss://127.0.0.1:1/v1/ws".into(),
         ca: std::fs::read(directory.join("tls.der")).unwrap(),
         broker: rtk_sdk::local_broker::key(&directory).unwrap(),

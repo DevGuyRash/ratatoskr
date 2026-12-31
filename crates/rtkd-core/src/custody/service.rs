@@ -145,7 +145,8 @@ pub async fn run_service(service: Service, stop: impl Future<Output = ()>) -> Re
             &broker,
             move || crate::partners::readable(crate::service::partner_list(service)),
             cancellation.clone(),
-        )?;
+        )
+        .await?;
     }
     match crate::service::key_pins(service) {
         Ok(Some(pins)) => custodian.pin_keys(pins),

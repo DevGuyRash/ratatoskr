@@ -44,6 +44,7 @@ async fn remote_enrollment_and_display_publication_use_the_pinned_broker() {
     std::fs::write(
         state.path().join("remote-broker.rce"),
         rtk_codec::to_vec(&RemoteBrokerProvision {
+            server_rotations: Vec::new(),
             endpoint: endpoint.clone(),
             ca: ca.clone(),
             broker: rtk_sdk::local_broker::key(broker_state.path()).unwrap(),

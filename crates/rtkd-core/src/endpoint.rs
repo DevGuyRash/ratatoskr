@@ -1108,6 +1108,7 @@ impl EndpointRuntime {
         }
         let (origin, route) = self.broker_route().await?;
         Ok(RemoteBrokerProvision {
+            server_rotations: Vec::new(),
             endpoint: format!("{}/v1/ws", origin.replacen("https://", "wss://", 1)),
             ca: route.ca,
             // The installation's, which its further agents have no copy of.

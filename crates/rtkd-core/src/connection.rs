@@ -145,6 +145,12 @@ pub(crate) fn recipient_pins(
     broker: &RemoteBrokerProvision,
     log: rtk_sdk::KtTrust,
 ) -> Result<rtk_custodian::KeyPins> {
+    rtk_broker::ServerKeyRotation::predecessors(
+        broker.broker,
+        Some((&log.log_key, log.vrf)),
+        broker.server_rotations.iter(),
+    )
+    .map_err(domain)?;
     Ok(rtk_custodian::KeyPins {
         root: broker
             .anchor

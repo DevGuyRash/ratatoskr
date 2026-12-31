@@ -976,6 +976,7 @@ impl Org {
         )
         .unwrap();
         let provision = rtkd_core::endpoint::RemoteBrokerProvision {
+            server_rotations: Vec::new(),
             endpoint: format!("wss://127.0.0.1:{port}/v1/ws"),
             ca: std::fs::read(broker.join("tls.der")).unwrap(),
             broker: rtk_sdk::local_broker::key(&broker).unwrap(),

@@ -275,6 +275,7 @@ impl Running {
         std::fs::write(
             state.path().join("remote-broker.rce"),
             rtk_codec::to_vec(&rtkd_core::endpoint::RemoteBrokerProvision {
+                server_rotations: Vec::new(),
                 endpoint: format!("wss://127.0.0.1:{}/v1/ws", base.world.port),
                 ca: base.world.ca.cert_der().to_vec(),
                 broker: base.alice.endpoint.secret_sequencer_key(),

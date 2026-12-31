@@ -11,7 +11,7 @@ const CLASS: StatementClass =
     StatementClass::new("ratatoskr.broker.key-change/1", KeyClass::Broker);
 const ORIGIN: &str = "rtk.broker/key-change/1";
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KeyChange {
     pub previous: VerifyingKey,
     pub broker: VerifyingKey,
@@ -32,7 +32,7 @@ impl KeyChange {
 
 /// Public, portable evidence. Callers compare the returned predecessor
 /// with their local pins before changing any of them.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServerKeyRotation {
     change: KeyChange,
     outgoing: Signature,
@@ -58,6 +58,31 @@ impl ServerKeyRotation {
             new_note: record.checkpoint(new.kt_log())?,
             change,
         })
+    }
+
+    /// Check every link back from the installed pins. A predecessor identifies
+    /// state to migrate, never a second signer for new records.
+    pub fn predecessors<'a>(
+        mut broker: VerifyingKey,
+        mut log: Option<(&'a TransparencyPublicKey, VrfPublicKey)>,
+        history: impl DoubleEndedIterator<Item = &'a Self>,
+    ) -> BrokerResult<Vec<VerifyingKey>> {
+        let current = broker;
+        let mut previous = Vec::new();
+        for step in history.rev() {
+            let change = step.verify()?;
+            if change.broker != broker
+                || log.is_some_and(|(key, vrf)| *key != change.log || vrf != change.vrf)
+                || change.previous == current
+                || previous.contains(&change.previous)
+            {
+                return Err(BrokerError::refused(Outcome::PolicyDenied));
+            }
+            previous.push(change.previous);
+            broker = change.previous;
+            log = Some((&change.previous_log, change.vrf));
+        }
+        Ok(previous)
     }
 
     pub fn verify(&self) -> BrokerResult<&KeyChange> {
@@ -164,17 +189,12 @@ impl Material {
 
     fn keys(&self, name: &str) -> BrokerResult<BrokerKeys> {
         let mut keys = BrokerKeys::build(&self.seed, None, name, Some(&self.stable))?;
-        let mut broker = keys.verifying_key();
-        let mut log = keys.transparency_key();
-        let vrf = keys.transparency_vrf();
-        for old in self.history.iter().rev() {
-            let c = old.rotation.verify()?;
-            if c.broker != broker || c.log != log || c.vrf != vrf {
-                return Err(invalid());
-            }
-            broker = c.previous;
-            log = c.previous_log.clone();
-        }
+        ServerKeyRotation::predecessors(
+            keys.verifying_key(),
+            Some((&keys.transparency_key(), keys.transparency_vrf())),
+            self.history.iter().map(|old| &old.rotation),
+        )
+        .map_err(|_| invalid())?;
         keys.history = self.history.clone();
         Ok(keys)
     }

@@ -1350,6 +1350,69 @@ async fn generation_for_another_device_requires_the_exact_activation() {
     assert_eq!(payload.envelopes[0].custodian_key, target);
 }
 
+/// A stored delivery with an explicit server and a challenge already out (§7.6).
+#[tokio::test]
+async fn a_saved_feed_follows_only_a_continuous_chain_to_the_installed_server() {
+    use rtk_broker::{BrokerKeys, KT_KEY_NAME};
+    use rtk_custodian::{
+        protocol::{GateAnswer, GateCall},
+        serve::answer_gate,
+    };
+    let env = Env::new();
+    let dir = tempfile::tempdir().unwrap();
+    let load = || BrokerKeys::load_or_create(dir.path(), KT_KEY_NAME).unwrap();
+    let original = load();
+    let creator = Creator::new(1);
+    let holder = env.open().await;
+    holder.pin_feed(original.verifying_key()).unwrap();
+    let policy = own_policy(&creator, holder.identity().custodian_key, env.now());
+    let payload = import_payload(&holder, &creator, &policy, &token(), env.now()).await;
+    let mut facts = creator.facts(IngestOrigin::Import);
+    facts.sequencer = Some(original.verifying_key());
+    holder.accept(payload, facts).await.unwrap();
+    let query = async |holder: &Custodian| {
+        let GateAnswer::Feed(query) = answer_gate(
+            holder,
+            GateCall::Feed {
+                handle: policy.handle,
+            },
+        )
+        .await
+        else {
+            panic!("expected a fresh feed request");
+        };
+        query
+    };
+    let before = query(&holder).await;
+    drop(holder);
+    let first = original.rotate(dir.path(), None, env.now()).unwrap();
+    let second = load().rotate(dir.path(), None, env.now()).unwrap();
+    let live = load().verifying_key();
+    let holder = env.open().await;
+    assert!(
+        holder
+            .pin_feed_history(live, std::slice::from_ref(&first))
+            .await
+            .is_err()
+    );
+    assert!(
+        holder
+            .pin_feed_history(live, &[second.clone(), first.clone()])
+            .await
+            .is_err()
+    );
+    let path = [first, second];
+    holder.pin_feed_history(live, &path).await.unwrap();
+    let after = query(&holder).await;
+    assert_ne!(before.nonce, after.nonce);
+    assert_eq!(before.spaces, after.spaces);
+    assert_eq!(before.cursors, after.cursors);
+    drop(holder);
+    let holder = env.open().await;
+    holder.pin_feed_history(live, &path).await.unwrap();
+    assert_eq!(query(&holder).await, after);
+}
+
 /// A signed snapshot from a listed server is insufficient without the two brokers'
 /// completed admission for the device and space inside this delivery.
 #[tokio::test]

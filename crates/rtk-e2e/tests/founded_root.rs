@@ -149,6 +149,7 @@ impl Member {
             (
                 "remote-broker.rce",
                 rtk_codec::to_vec(&rtkd_core::endpoint::RemoteBrokerProvision {
+                    server_rotations: Vec::new(),
                     endpoint: endpoint.clone(),
                     ca: std::fs::read(broker.join("tls.der")).unwrap(),
                     broker: rtk_sdk::local_broker::key(&broker).unwrap(),
@@ -708,6 +709,7 @@ impl Site {
             .insert("member_operated_log".into(), true.into());
         std::fs::write(&config, toml::to_string(&settings).unwrap()).unwrap();
         operator.provision_remote(&rtkd_core::endpoint::RemoteBrokerProvision {
+            server_rotations: Vec::new(),
             endpoint: endpoint.clone(),
             broker: key,
             anchor: bootstrap.anchor,

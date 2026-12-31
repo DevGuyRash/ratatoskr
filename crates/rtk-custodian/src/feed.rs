@@ -149,6 +149,72 @@ impl Custodian {
         Ok(key)
     }
 
+    /// Pin the installed server at startup and carry saved deliveries, including
+    /// those restored from an older backup, through its signed changes (§7.6).
+    /// This is the same log. Keep cursors, stops and spends, but require a fresh
+    /// response signed by the new key before allowing another use.
+    pub async fn pin_feed_history(
+        &self,
+        key: VerifyingKey,
+        history: &[rtk_broker::ServerKeyRotation],
+    ) -> Result<()> {
+        if history.is_empty() {
+            return self.pin_feed(key);
+        }
+        let history = history.to_vec();
+        let earlier = self
+            .compute(move || rtk_broker::ServerKeyRotation::predecessors(key, None, history.iter()))
+            .await?
+            .map_err(|_| Error::new(Outcome::SignatureInvalid, "server rotation history"))?;
+        self.pin_feed(key)?;
+        let updated = self
+            .transact(|txn, durable| {
+                let mut changed = Vec::new();
+                for (&space, held) in &durable.state.meta.followed {
+                    if earlier.contains(&held.key) {
+                        let mut next = held.clone();
+                        next.key = key;
+                        txn.meta_mut().followed.insert(space, next.clone());
+                        changed.push((space, next));
+                    }
+                }
+                for (id, held) in &durable.state.handles {
+                    let explicit = held.sequencer.is_some_and(|old| earlier.contains(&old));
+                    let reading = held
+                        .feed
+                        .as_ref()
+                        .is_some_and(|feed| earlier.contains(&feed.key));
+                    if !explicit && !reading {
+                        continue;
+                    }
+                    let record = txn.handle_mut(id).ok_or(Outcome::NotFound)?;
+                    if explicit {
+                        record.sequencer = Some(key);
+                    }
+                    if let Some(feed) = &mut record.feed
+                        && reading
+                    {
+                        feed.key = key;
+                        feed.complete = false;
+                        feed.next.nonce = self.random();
+                    }
+                }
+                Ok(changed)
+            })
+            .await?;
+        self.inner
+            .followed
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extend(updated);
+        rtk_env::log::note!(
+            Info,
+            rtk_env::log::Step::Custodian,
+            "checked the server rotations and required fresh pages for earlier deliveries"
+        );
+        Ok(())
+    }
+
     /// Pin at process setup only. There is no gate request for changing trust.
     pub fn pin_feed(&self, key: VerifyingKey) -> Result<()> {
         if self.inner.feed_key.get_or_init(|| key) != &key {

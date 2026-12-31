@@ -569,6 +569,7 @@ async fn deployment_with_faults(
         Process::broker(&broker_config, &env.path("captures"), faults, false).await;
     assert_eq!(mode, "Serving");
     let remote = RemoteBrokerProvision {
+        server_rotations: Vec::new(),
         endpoint: format!("wss://{address}/v1/ws"),
         ca: env.ca.cert_der().to_vec(),
         broker: broker_key,

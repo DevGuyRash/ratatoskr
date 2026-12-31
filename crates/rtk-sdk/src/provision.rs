@@ -24,6 +24,9 @@ pub struct RemoteBrokerProvision {
     pub endpoint: String,
     /// DER-encoded private-CA certificate for the broker listener. Empty: the public web roots.
     pub ca: Vec<u8>,
+    /// Signed transitions to the current broker and transparency log, oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub server_rotations: Vec<rtk_broker::ServerKeyRotation>,
     /// Pinned broker signing key.
     pub broker: rtk_crypto::VerifyingKey,
     /// The org anchor that authenticates this endpoint.
@@ -111,6 +114,8 @@ struct Organization {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Broker {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rotations: Option<String>,
     address: String,
     key: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -235,6 +240,12 @@ impl Connection {
             authority.verify(&root, authority.issued_at)?;
         }
         let kt = &self.kt;
+        rtk_broker::ServerKeyRotation::predecessors(
+            self.broker.broker,
+            Some((&kt.log_key, kt.vrf)),
+            self.broker.server_rotations.iter(),
+        )
+        .map_err(|error| SdkError::Outcome(error.outcome()))?;
         rtk_kt::LogHead::empty(kt.origin.clone())?;
         VrfPublicKey::from_bytes(kt.vrf.to_bytes())?;
         if kt.witnesses.is_member_operated() {
@@ -301,6 +312,9 @@ impl Connection {
                 anchor: packed(anchor)?,
             },
             broker: Broker {
+                rotations: (!self.broker.server_rotations.is_empty())
+                    .then(|| packed(&self.broker.server_rotations))
+                    .transpose()?,
                 address: self.broker.endpoint.clone(),
                 key: HEXLOWER.encode(&self.broker.broker.to_bytes()),
                 addresses: self.broker.addresses.clone(),
@@ -389,6 +403,13 @@ impl Connection {
         }
         let connection = Self {
             broker: RemoteBrokerProvision {
+                server_rotations: file
+                    .broker
+                    .rotations
+                    .as_deref()
+                    .map(unpacked)
+                    .transpose()?
+                    .unwrap_or_default(),
                 endpoint: file.broker.address,
                 ca: authority_der(file.broker.certificate_authority.as_deref())?,
                 broker: verifying_key(&file.broker.key)?,

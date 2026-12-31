@@ -332,6 +332,7 @@ fn provision_broker(
     std::fs::write(
         state.join("remote-broker.rce"),
         rtk_codec::to_vec(&rtkd_core::endpoint::RemoteBrokerProvision {
+            server_rotations: Vec::new(),
             endpoint: format!("wss://127.0.0.1:{port}/v1/ws"),
             ca,
             broker: member.endpoint.secret_sequencer_key(),

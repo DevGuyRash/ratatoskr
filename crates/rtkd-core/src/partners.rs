@@ -388,7 +388,7 @@ pub fn pin_custodian(
 /// does not count leaves it without partners, and the own organization's secrets are served all the
 /// same. While the list is dated ahead of this machine's clock, what is installed is read again until
 /// it can count, unless `stop` ends the custodian before.
-pub fn pin_at_start(
+pub async fn pin_at_start(
     custodian: &rtk_custodian::Custodian,
     home: &crate::endpoint::RemoteBrokerProvision,
     installed: impl Fn() -> Option<Signed<PartnerList>> + Send + 'static,
@@ -396,7 +396,10 @@ pub fn pin_at_start(
 ) -> Result<()> {
     // What is wrong with the custodian's own organization or broker still ends it.
     home.anchor.org_root().map_err(domain)?;
-    custodian.pin_feed(home.broker).map_err(domain)?;
+    custodian
+        .pin_feed_history(home.broker, &home.server_rotations)
+        .await
+        .map_err(domain)?;
     let now = || rtk_env::Clock::now(&rtk_env::SystemClock);
     let Some(list) = installed() else {
         return Ok(());

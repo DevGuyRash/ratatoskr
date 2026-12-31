@@ -3043,7 +3043,8 @@ pub async fn run(mut context: RoleContext) -> Result<()> {
                 &provision,
                 move || crate::partners::installed(&state),
                 context.cancellation.clone(),
-            )?;
+            )
+            .await?;
         }
         None => custodian
             .pin_feed(rtk_sdk::local_broker::key(&state.join("broker")).map_err(domain)?)
