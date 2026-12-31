@@ -2410,7 +2410,7 @@ fn signers(
 }
 
 // Both device and controller narrowings have the same effect at every delivery boundary.
-fn install_narrowing(ctx: &mut Ctx<'_>, manifest: &ConsentManifest) -> Result<()> {
+pub(crate) fn install_narrowing(ctx: &mut Ctx<'_>, manifest: &ConsentManifest) -> Result<()> {
     let old = in_force(ctx)?;
     rtk_policy::validate_narrowing(&old, manifest)?;
     crate::consent::changing(ctx)?;
@@ -2418,6 +2418,7 @@ fn install_narrowing(ctx: &mut Ctx<'_>, manifest: &ConsentManifest) -> Result<()
     crate::identity_bindings::retain_manifest(ctx, &old)?;
     let denied = crate::consent_review::denied_here(ctx, Some(&old), manifest)?;
     crate::blocks::decided(ctx, &denied)?;
+    crate::blocks::edited(ctx, &old, manifest)?;
     ctx.tx.put(kind::SINGLETON, b"consent-manifest", manifest)
 }
 

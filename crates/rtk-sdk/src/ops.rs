@@ -1262,8 +1262,8 @@ pub(crate) fn apply_sequenced(
                 }
             }
             // Also from a stale bundle: the later decision holds, whichever arrives first.
-            crate::blocks::CONTROL if !own => {
-                let heard = crate::blocks::receive(ctx, record, sender, bytes);
+            crate::blocks::CONTROL | crate::blocks::CHANGES if !own => {
+                let heard = crate::blocks::receive(ctx, record, sender, name, bytes);
                 if let Err(outcome) = receive::verdict(heard)? {
                     tracing::info!(target: "rtk_sdk", %outcome, "ignored a word on blocks");
                 }
@@ -2072,11 +2072,12 @@ impl Endpoint {
                 {
                     return Err(Outcome::SeparationRequired.into());
                 }
-                if let Some(old) = &old {
-                    rtk_policy::validate_narrowing(old, new)?;
-                    crate::identity_bindings::retain_manifest(ctx, old)?;
+                if old.is_some() {
+                    crate::governance::install_narrowing(ctx, new)?;
+                    crate::blocks::tell(ctx, None)?;
+                } else {
+                    ctx.tx.put(kind::SINGLETON, CONSENT, new)?;
                 }
-                ctx.tx.put(kind::SINGLETON, CONSENT, new)?;
             }
             if let Some(policy) = &policy {
                 ctx.tx.put(kind::SINGLETON, AGENT_POLICY, policy)?;

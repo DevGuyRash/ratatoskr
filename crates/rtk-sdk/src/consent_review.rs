@@ -348,6 +348,17 @@ pub(crate) fn take_blocks(
     ctx.tx.put(kind::SINGLETON, b"consent-manifest", &next)
 }
 
+pub(crate) fn install_edit(
+    ctx: &Ctx<'_>,
+    held: &ConsentManifest,
+    next: &ConsentManifest,
+) -> Result<()> {
+    crate::identity_bindings::retain_manifest(ctx, held)?;
+    crate::consent::changing(ctx)?;
+    keep_decision(ctx, Some(held), next)?;
+    ctx.tx.put(kind::SINGLETON, b"consent-manifest", next)
+}
+
 /// Let `next`, which only refuses more than `held`, leave the decision in force the one it was.
 fn keep_decision(
     ctx: &Ctx<'_>,
@@ -396,9 +407,7 @@ pub(crate) fn keep_denials(
         // Do not add a block just to remove it again in a second
         // version. Peers can receive the next statement before the lift.
         let lifted = crate::blocks::lifted_by(ctx, statement.digest()?)?;
-        denials.retain(|rule| {
-            next.rules.contains(rule) || crate::blocks::is_block(rule) && !lifted.contains(rule)
-        });
+        denials.retain(|rule| next.rules.contains(rule) || !lifted.contains(rule));
         ctx.tx.put(kind::SINGLETON, DENIED_HERE, &denials)?;
     }
     for rule in denials {
@@ -407,6 +416,14 @@ pub(crate) fn keep_denials(
         }
     }
     Ok(next)
+}
+
+pub(crate) fn answers_withdrawal(rule: &ConsentRule, space: Option<rtk_types::SpaceId>) -> bool {
+    use rtk_proto::ConsentScope::{Space, Thread};
+    rule.decision() == ConsentDecision::Deny
+        && rule.action() == rtk_proto::ConsentAction::Derivatives
+        && *rule.subject() == rtk_proto::ConsentSubject::ViaBridge
+        && space.is_none_or(|id| matches!(rule.scope(), Space(s) | Thread(s, _) if s == id))
 }
 
 /// Take the withdrawals that `opt_in` answers out of `rules`: those of the same bridge, no wider
@@ -418,20 +435,17 @@ pub(crate) fn lift_withdrawals(
     opt_in: &ConsentRule,
     rules: &mut Vec<ConsentRule>,
 ) -> Result<()> {
-    use rtk_proto::ConsentScope::{Global, Space, Thread};
-    let answered = |rule: &ConsentRule| {
-        rule.decision() == ConsentDecision::Deny
-            && (rule.subject(), rule.action(), rule.bridge())
-                == (opt_in.subject(), opt_in.action(), opt_in.bridge())
-            && match (opt_in.scope(), rule.scope()) {
-                (Global, _) => true,
-                (Space(opted), Space(held) | Thread(held, _)) => opted == held,
-                _ => false,
-            }
+    let space = match opt_in.scope() {
+        rtk_proto::ConsentScope::Global => None,
+        rtk_proto::ConsentScope::Space(id) => Some(id),
+        _ => return Err(Outcome::PolicyDenied.into()),
     };
+    let answered =
+        |rule: &ConsentRule| rule.bridge() == opt_in.bridge() && answers_withdrawal(rule, space);
     let mut denials = denials(ctx)?;
     if ctx.tx.exists(SUBMITTED_HERE, &statement.digest()?)? {
-        denials.retain(|rule| !answered(rule));
+        let lifted = crate::blocks::lifted_by(ctx, statement.digest()?)?;
+        denials.retain(|rule| !answered(rule) || !lifted.contains(rule));
         ctx.tx.put(kind::SINGLETON, DENIED_HERE, &denials)?;
     }
     rules.retain(|rule| !answered(rule) || denials.contains(rule));
@@ -546,9 +560,7 @@ impl Endpoint {
         self.run(move |ctx| {
             let mut lifted = Vec::new();
             for rule in denials(ctx)? {
-                if !next.rules.contains(&rule)
-                    && (!crate::blocks::is_block(&rule) || crate::blocks::seen(ctx, &next, &rule)?)
-                {
+                if !next.rules.contains(&rule) && crate::blocks::seen(ctx, &next, &rule)? {
                     lifted.push(rule);
                 }
             }
