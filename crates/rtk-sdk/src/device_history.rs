@@ -71,31 +71,70 @@ fn objects(record: &IdentityRecord) -> bool {
 /// A space carried `change` of its principal's devices before the journal has it, or this device made
 /// it: take it on behind what the journal says. One that does not check there is left out.
 pub(crate) fn hear(ctx: &Ctx<'_>, change: DeviceSetChange) -> Result<()> {
-    let principal = change.principal();
-    // Whom the recovery code admitted comes in with its announcement alone, which opens the window to
-    // object (§4.6).
-    if matches!(
-        &change,
-        DeviceSetChange::Admitted { certificate, .. }
-            if matches!(certificate.statement.admitted_by, Admitter::RecoverySigner(_))
-    ) || facts::load(ctx.tx, principal)?.is_none_or(|held| has(&held, &change))
-    {
+    hear_all(ctx, change.principal(), vec![change])
+}
+
+/// [`hear`] of several changes of `principal`'s devices at once, in an order in which they check.
+pub(crate) fn hear_all(
+    ctx: &Ctx<'_>,
+    principal: PrincipalId,
+    changes: Vec<DeviceSetChange>,
+) -> Result<()> {
+    let Some(held) = facts::load(ctx.tx, principal)? else {
+        return Ok(());
+    };
+    let told: Vec<_> = (changes.into_iter())
+        .filter(|change| {
+            // Whom the recovery code admitted comes in with its announcement alone, which opens the
+            // window to object (§4.6).
+            let recovered = matches!(
+                change,
+                DeviceSetChange::Admitted { certificate, .. }
+                    if matches!(certificate.statement.admitted_by, Admitter::RecoverySigner(_))
+            );
+            !recovered && change.principal() == principal && !has(&held, change)
+        })
+        .map(|change| Told {
+            change,
+            follows: None,
+        })
+        .collect();
+    if told.is_empty() {
         return Ok(());
     }
-    let told = Told {
-        change,
-        follows: None,
-    };
-    derive(
-        ctx,
-        principal,
-        read_through(ctx, principal)?,
-        vec![told.clone()],
-    )?;
-    if !facts::load(ctx.tx, principal)?.is_some_and(|held| has(&held, &told.change)) {
+    derive(ctx, principal, read_through(ctx, principal)?, told.clone())?;
+    let held = facts::load(ctx.tx, principal)?.ok_or(Outcome::NotAdmitted)?;
+    if told.iter().any(|told| !has(&held, &told.change)) {
         tracing::info!(target: "rtk_sdk", %principal, "a device-set change that was told did not check");
     }
     Ok(())
+}
+
+/// How `device` came by the key it has, for somebody who knows its principal's first device: its
+/// admission and that of whoever admitted it, and what keys these had, in an order in which they check.
+pub(crate) fn lineage(facts: &PrincipalFacts, device: DeviceId) -> Vec<DeviceSetChange> {
+    let mut line = BTreeSet::new();
+    let mut next = Some(device);
+    while let Some(device) = next.filter(|device| line.insert(*device)) {
+        next =
+            facts
+                .entry(device)
+                .and_then(|entry| match entry.certificate.statement.admitted_by {
+                    Admitter::Device(admitter) => Some(admitter),
+                    _ => None,
+                });
+    }
+    told_in(facts)
+        .into_iter()
+        .map(|told| told.change)
+        .filter(|change| match change {
+            DeviceSetChange::Admitted { certificate, .. } => {
+                line.contains(&certificate.statement.device)
+            }
+            DeviceSetChange::KeyRotated { rotation, .. } => line.contains(&rotation.device),
+            _ => false,
+        })
+        .collect()
 }
 
 /// Take on `card`, what somebody showed of a principal. It has to check by itself. `record` verifies

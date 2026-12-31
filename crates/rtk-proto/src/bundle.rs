@@ -237,6 +237,10 @@ pub enum BundleItem {
     /// change none of it. It carries no authority by itself: the sequencer checks it exactly as a
     /// send from that device.
     SignedOutbound(Signed<SendMessage>),
+    /// A membership commit addressed to the sequencer, signed whole by the exporting device with whom
+    /// it adds and removes and the evidence for that, which the sequencer needs to take it. As
+    /// authority it is what [`Self::SignedOutbound`] is. Its schema lives with the broker.
+    SignedCommit(#[serde(with = "serde_bytes")] Vec<u8>),
     /// The same HPKE-sealed Welcome and bindings as the introduction service (§5.1).
     SealedWelcome {
         introduction: rtk_types::IntroductionId,
@@ -283,6 +287,7 @@ impl Statement for BundleManifest {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Bundle {
     manifest: Signed<BundleManifest>,
+    exporter_proof: Vec<u8>,
     items: Vec<BundleItem>,
 }
 
@@ -292,12 +297,16 @@ pub struct Bundle {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UnverifiedBundle {
     manifest: Signed<BundleManifest>,
+    exporter_proof: Vec<u8>,
     items: Vec<BundleItem>,
 }
 
 #[derive(Serialize, Deserialize)]
 struct BundleWire {
     manifest: Signed<BundleManifest>,
+    /// See [`Bundle::proving_exporter`].
+    #[serde(with = "serde_bytes", default, skip_serializing_if = "Vec::is_empty")]
+    exporter_proof: Vec<u8>,
     items: Vec<ByteBuf>,
 }
 
@@ -337,8 +346,17 @@ impl Bundle {
         };
         Ok(Bundle {
             manifest: Signed::sign(manifest, exporter_key)?,
+            exporter_proof: Vec::new(),
             items,
         })
+    }
+
+    /// Say in the file how the exporting device came by the key that signed it, for an importer that
+    /// knows its principal and not yet the device or the key (§4.5). The manifest does not cover
+    /// `proof`: whatever is in it has to be signed by itself.
+    pub fn proving_exporter(mut self, proof: Vec<u8>) -> Self {
+        self.exporter_proof = proof;
+        self
     }
 
     /// The manifest, with the freshness stamp the exporter signed.
@@ -360,6 +378,7 @@ impl Bundle {
     pub fn encode(&self) -> Result<Vec<u8>, ProtoError> {
         let wire = BundleWire {
             manifest: self.manifest.clone(),
+            exporter_proof: self.exporter_proof.clone(),
             items: encode_items(&self.items)?,
         };
         let bytes = rtk_codec::to_vec(&wire)?;
@@ -410,6 +429,7 @@ impl UnverifiedBundle {
         }
         Ok(UnverifiedBundle {
             manifest: wire.manifest,
+            exporter_proof: wire.exporter_proof,
             items,
         })
     }
@@ -425,6 +445,16 @@ impl UnverifiedBundle {
         self.manifest.statement.space
     }
 
+    /// What the file says about its exporter's key ([`Bundle::proving_exporter`]). Unauthenticated.
+    pub fn exporter_proof(&self) -> &[u8] {
+        &self.exporter_proof
+    }
+
+    /// Whether `key` signed the manifest, for an importer that knows several keys of the exporter.
+    pub fn is_signed_by(&self, key: &VerifyingKey) -> bool {
+        self.manifest.verify(key).is_ok()
+    }
+
     /// Verify the manifest's signature under the exporting device's key. The items are covered
     /// by the signed digest checked at decode, so a verified bundle is exactly what the exporter
     /// signed.
@@ -432,6 +462,7 @@ impl UnverifiedBundle {
         self.manifest.verify(exporter_key)?;
         Ok(Bundle {
             manifest: self.manifest,
+            exporter_proof: self.exporter_proof,
             items: self.items,
         })
     }

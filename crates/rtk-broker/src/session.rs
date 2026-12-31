@@ -115,6 +115,7 @@ pub(crate) fn is_core(cap: &str, op: &str) -> bool {
                 | wire::ops::POST_MODERATION
                 | wire::ops::SEND_CHILD
                 | wire::ops::SEND_RELAYED
+                | wire::ops::COMMIT_RELAYED
                 | wire::ops::BLOB_PUT
                 | wire::ops::BLOB_SEAL
                 | wire::ops::BLOB_GET
@@ -3136,7 +3137,11 @@ pub(crate) fn is_sequenced(cap: &str, op: &str) -> bool {
     cap == caps::SIGNATURE_BINDING
         && matches!(
             op,
-            core_ops::SEND | wire::ops::SEND_RELAYED | wire::ops::SEND_CHILD | wire::ops::COMMIT
+            core_ops::SEND
+                | wire::ops::SEND_RELAYED
+                | wire::ops::SEND_CHILD
+                | wire::ops::COMMIT
+                | wire::ops::COMMIT_RELAYED
         )
 }
 
@@ -3468,7 +3473,9 @@ where
                     Ok(relayed.clone())
                 })
                 .await?;
-                let sender = relayed_sender(shared, session, &relayed).await?;
+                let space = relayed.message.statement.header.statement.space;
+                let sender = (relayed.certificate, relayed.credential);
+                let sender = relayed_sender(shared, session, space, sender).await?;
                 let message = relayed.message.statement;
                 (sender, message)
             } else if frame.is::<wire::ChildSend>() {
@@ -3515,8 +3522,32 @@ where
                 },
             )?])
         }
-        (caps::SIGNATURE_BINDING, wire::ops::COMMIT) => {
-            let commit: wire::MembershipCommit = frame.open()?;
+        (caps::SIGNATURE_BINDING, wire::ops::COMMIT | wire::ops::COMMIT_RELAYED) => {
+            let (caller, commit) = if frame.is::<wire::RelayedCommit>() {
+                let relayed: wire::RelayedCommit = frame.open()?;
+                let relayed = run_compute(shared, move || {
+                    relayed
+                        .commit
+                        .verify(&relayed.certificate.statement.device_key)
+                        .map_err(|_| BrokerError::refused(Outcome::SignatureInvalid))?;
+                    Ok(relayed.clone())
+                })
+                .await?;
+                let space = relayed.commit.statement.header.statement.space;
+                let sender = (relayed.certificate, relayed.credential);
+                let sender = relayed_sender(shared, session, space, sender).await?;
+                rtk_env::log::note!(
+                    Info,
+                    rtk_env::log::Step::Admission,
+                    "a carried membership commit is checked",
+                    space,
+                    carrier = caller.device,
+                    committer = sender.device
+                );
+                (sender, relayed.commit.statement)
+            } else {
+                (caller, frame.open::<wire::MembershipCommit>()?)
+            };
             let envelope = prepare(shared, &caller, &commit.header, &commit.mls).await?;
             check_consents(shared, &commit).await?;
             crate::endpoint_state::observe(shared, &caller, commit.device_generation).await?;
@@ -4854,6 +4885,9 @@ where
     } else if frame.is::<wire::RelayedSend>() {
         let relayed = frame.open::<wire::RelayedSend>()?;
         presenting_session(shared, session, &relayed.message.statement.header.statement).await?;
+    } else if frame.is::<wire::RelayedCommit>() {
+        let relayed = frame.open::<wire::RelayedCommit>()?;
+        presenting_session(shared, session, &relayed.commit.statement.header.statement).await?;
     }
     let _place = session.peer_slots.take(peer, &shared.limits)?;
     let authorities = crate::org_root::trust(shared, session.caller.org)
@@ -5433,6 +5467,10 @@ pub fn spaces_of(frame: &Frame) -> Option<Vec<SpaceId>> {
                 .statement
                 .space
         }
+        (caps::SIGNATURE_BINDING, wire::ops::COMMIT_RELAYED) => {
+            let relayed = frame.open::<wire::RelayedCommit>().ok()?;
+            relayed.commit.statement.header.statement.space
+        }
         (caps::SIGNATURE_BINDING, wire::ops::SEND_CHILD) => {
             frame
                 .open::<wire::ChildSend>()
@@ -5668,78 +5706,71 @@ where
     })
 }
 
-/// The sender of a relayed send (§5.1), authenticated as its session would be: a current
+/// The sender of a relayed send or commit in `space` (§5.1), authenticated as its session would be: a current
 /// credential and a certificate its home still accepts. The file carrier proves neither.
 async fn relayed_sender<P, J>(
     shared: &Arc<Shared<P, J>>,
     session: &Session,
-    relayed: &wire::RelayedSend,
+    space: SpaceId,
+    (certificate, credential): (
+        Signed<rtk_proto::DeviceCertificate>,
+        Signed<rtk_proto::PrincipalCredential>,
+    ),
 ) -> BrokerResult<Caller>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
     let now = shared.now();
-    let certificate = relayed.certificate.statement.clone();
-    let presented = &relayed.credential.statement;
-    let (credential, home_probationary) = if let Some(federation) = shared
+    let named = certificate.statement.clone();
+    let presented = &credential.statement;
+    let (verified, home_probationary) = if let Some(federation) = shared
         .federation
         .as_ref()
         .filter(|federation| federation.home_of(presented.org).is_some())
     {
-        let space = relayed.message.statement.header.statement.space;
-        let sender = (certificate.principal, certificate.device);
+        let sender = (named.principal, named.device);
         if crate::space::listed(shared, sender, space)
             .await?
-            .is_none_or(|entry| entry.certificate != relayed.certificate)
+            .is_none_or(|entry| entry.certificate != certificate)
         {
             return Err(BrokerError::refused(Outcome::NotAdmitted));
         }
-        let verified = verify_origin(
-            shared,
-            &relayed.certificate,
-            &relayed.credential,
-            shared.now(),
-            true,
-        )
-        .await?;
+        let verified = verify_origin(shared, &certificate, &credential, shared.now(), true).await?;
         let _place = session.peer_slots.reserve(&shared.limits)?;
         let probationary = federation
-            .check_relay(relayed.certificate.clone(), relayed.credential.clone())
+            .check_relay(certificate.clone(), credential.clone())
             .await?;
         (verified, probationary)
     } else {
-        let credential = verify_credential(shared, &relayed.credential, now).await?;
-        if credential != *presented || credential.principal_id != certificate.principal {
+        let verified = verify_credential(shared, &credential, now).await?;
+        if verified != *presented || verified.principal_id != named.principal {
             return Err(BrokerError::refused(Outcome::NotAdmitted));
         }
         // A device may be heard of here for the first time through its courier.
         let asker = crate::limits::Subject::Principal(session.caller.principal);
-        enlist(shared, asker, &certificate).await?;
-        verify_certificate(shared, &relayed.certificate, &credential, now, false).await?;
-        if shared
-            .is_revoked(certificate.principal, certificate.device)
-            .await?
-        {
+        enlist(shared, asker, &named).await?;
+        verify_certificate(shared, &certificate, &verified, now, false).await?;
+        if shared.is_revoked(named.principal, named.device).await? {
             return Err(BrokerError::refused(Outcome::PolicyDenied));
         }
-        (credential, false)
+        (verified, false)
     };
-    if credential != *presented || credential.expiry <= shared.now() {
+    if verified != *presented || verified.expiry <= shared.now() {
         return Err(BrokerError::refused(Outcome::NotAdmitted));
     }
     let probationary = home_probationary
         || shared
-            .probationary(credential.org, credential.principal_id)
+            .probationary(verified.org, verified.principal_id)
             .await?;
     Ok(Caller {
-        device: certificate.device,
-        principal: certificate.principal,
-        org: credential.org,
-        key: certificate.device_key,
+        device: named.device,
+        principal: named.principal,
+        org: verified.org,
+        key: named.device_key,
         probationary,
-        certificate: relayed.certificate.clone(),
-        credential: relayed.credential.clone(),
+        certificate,
+        credential,
     })
 }
 

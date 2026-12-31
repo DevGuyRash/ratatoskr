@@ -125,62 +125,85 @@ pub(crate) async fn outbox_frame(
                 return Ok(Frame::wrap(corr, &message)?);
             }
             rtk_env::failpoint!("outbox.before_commit")?;
-            let mut commit = MembershipCommit {
-                device_generation: message.device_generation,
-                header: message.header,
-                mls: message.mls,
-                adds: Vec::new(),
-                removes: Vec::new(),
-                welcome: Vec::new(),
-                rotation: None,
-                consents: Vec::new(),
-                permissions: Vec::new(),
-                rests_on: crate::outbox::commit_basis(ctx.tx, id)?,
-            };
-            match *purpose {
-                crate::space::CommitPurpose::Add {
-                    consent,
-                    welcome,
-                    candidate,
-                    replaces,
-                    ..
-                } => {
-                    commit.removes.extend(replaces);
-                    let facts =
-                        crate::facts::load(ctx.tx, candidate)?.ok_or(Outcome::PolicyInputStale)?;
-                    let certificate = facts
-                        .chain
-                        .iter()
-                        .find(|c| consent.verify(&c.certificate.statement.device_key).is_ok())
-                        .ok_or(Outcome::NotAdmitted)?
-                        .certificate
-                        .clone();
-                    crate::facts::device_key(
-                        ctx.tx,
-                        ctx.now,
-                        &ctx.inner.trust,
-                        candidate,
-                        certificate.statement.device,
-                    )?;
-                    commit.adds.push(certificate);
-                    // The device's consent goes with it: the evidence of its admission the
-                    // space's sequencer gives the broker homing its principal (§4.6).
-                    if let Some(permission) = ctx.tx.get(
-                        "identity-join-permission",
-                        &crate::native_broker::permission_key(&consent)?,
-                    )? {
-                        commit.permissions.push(permission);
-                    }
-                    commit.consents.push(*consent);
-                    commit.welcome = welcome;
-                }
-                crate::space::CommitPurpose::Remove { device } => commit.removes.push(device),
-                crate::space::CommitPurpose::Update => {}
-                crate::space::CommitPurpose::Rotate(rotation) => commit.rotation = Some(rotation),
-            }
+            let commit = membership_commit(ctx, id, *purpose, message)?;
+            require_admitted(ctx, &commit)?;
             Frame::wrap(corr, &commit).map_err(SdkError::from)
         })
         .await
+}
+
+/// The commit entry `id` as the sequencer admits it (§4.3): the sealed commit `message` with whom it
+/// adds and removes, and the evidence for that.
+pub(crate) fn membership_commit(
+    ctx: &crate::endpoint::Ctx<'_>,
+    id: OutboxId,
+    purpose: crate::space::CommitPurpose,
+    message: SendMessage,
+) -> Result<MembershipCommit> {
+    let mut commit = MembershipCommit {
+        device_generation: message.device_generation,
+        header: message.header,
+        mls: message.mls,
+        adds: Vec::new(),
+        removes: Vec::new(),
+        welcome: Vec::new(),
+        rotation: None,
+        consents: Vec::new(),
+        permissions: Vec::new(),
+        rests_on: crate::outbox::commit_basis(ctx.tx, id)?,
+    };
+    match purpose {
+        crate::space::CommitPurpose::Add {
+            consent,
+            welcome,
+            candidate,
+            replaces,
+            ..
+        } => {
+            commit.removes.extend(replaces);
+            let facts = crate::facts::load(ctx.tx, candidate)?.ok_or(Outcome::PolicyInputStale)?;
+            let certificate = facts
+                .chain
+                .iter()
+                .find(|c| consent.verify(&c.certificate.statement.device_key).is_ok())
+                .ok_or(Outcome::NotAdmitted)?
+                .certificate
+                .clone();
+            commit.adds.push(certificate);
+            // The device's consent goes with it: the evidence of its admission the
+            // space's sequencer gives the broker homing its principal (§4.6).
+            if let Some(permission) = ctx
+                .tx
+                .get("identity-join-permission", &permission_key(&consent)?)?
+            {
+                commit.permissions.push(permission);
+            }
+            commit.consents.push(*consent);
+            commit.welcome = welcome;
+        }
+        crate::space::CommitPurpose::Remove { device } => commit.removes.push(device),
+        crate::space::CommitPurpose::Update => {}
+        crate::space::CommitPurpose::Rotate(rotation) => commit.rotation = Some(rotation),
+    }
+    Ok(commit)
+}
+
+/// Whoever `commit` adds still has the device that it adds.
+pub(crate) fn require_admitted(
+    ctx: &crate::endpoint::Ctx<'_>,
+    commit: &MembershipCommit,
+) -> Result<()> {
+    for added in &commit.adds {
+        let added = &added.statement;
+        crate::facts::device_key(
+            ctx.tx,
+            ctx.now,
+            &ctx.inner.trust,
+            added.principal,
+            added.device,
+        )?;
+    }
+    Ok(())
 }
 
 /// Bind the payload before a courier can put anything in the gap buffer.

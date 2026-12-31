@@ -156,6 +156,9 @@ pub mod ops {
     pub const SEND_CHILD: &str = "send.child";
     /// [`RelayedSend`](super::RelayedSend).
     pub const SEND_RELAYED: &str = "send.relayed";
+    /// Submit a membership commit from a bundle for the member that made it:
+    /// [`RelayedCommit`](super::RelayedCommit).
+    pub const COMMIT_RELAYED: &str = "commit.relayed";
     /// [`SpaceSearch`](super::SpaceSearch).
     pub const SPACE_SEARCH: &str = "space.search";
     /// [`SpaceSearchResults`](super::SpaceSearchResults).
@@ -768,6 +771,24 @@ pub struct RelayedSend {
     pub certificate: Signed<rtk_proto::DeviceCertificate>,
     /// The sender principal's credential.
     pub credential: Signed<rtk_proto::PrincipalCredential>,
+}
+
+/// A membership commit another member made while offline and put in a bundle (§5.1), as
+/// [`RelayedSend`] brings a send. Its admission is checked as if its committer had sent it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayedCommit {
+    /// The commit with whom it adds and removes, as the committer wrote and signed it.
+    pub commit: Signed<MembershipCommit>,
+    /// The committer device's certificate.
+    pub certificate: Signed<rtk_proto::DeviceCertificate>,
+    /// The committer principal's credential.
+    pub credential: Signed<rtk_proto::PrincipalCredential>,
+}
+
+impl rtk_proto::Statement for MembershipCommit {
+    fn statement_class(&self) -> rtk_crypto::StatementClass {
+        rtk_crypto::StatementClass::new("ratatoskr.bundle.commit", rtk_crypto::KeyClass::Device)
+    }
 }
 
 /// Search the posts of a transparent space at the broker (§6.10, §13.1). The broker reads the
@@ -1399,6 +1420,7 @@ frame_body!(Readmitters, caps::SIGNATURE_BINDING, ops::READMITTERS);
 frame_body!(SpaceLeave, caps::SIGNATURE_BINDING, ops::LEAVE);
 frame_body!(ChildSend, caps::SIGNATURE_BINDING, ops::SEND_CHILD);
 frame_body!(RelayedSend, caps::SIGNATURE_BINDING, ops::SEND_RELAYED);
+frame_body!(RelayedCommit, caps::SIGNATURE_BINDING, ops::COMMIT_RELAYED);
 frame_body!(
     SpaceSearchResults,
     caps::SIGNATURE_BINDING,

@@ -231,11 +231,19 @@ async fn control_allowed(endpoint: &Endpoint, frame: &Frame) -> Result<()> {
 /// The space in which the broker would sequence what `frame` asks for. The outbox holds messages in
 /// a space whose record is short (§19); these take a position there without passing through it.
 fn sequenced_in(frame: &Frame) -> Result<Option<SpaceId>> {
-    use rtk_broker::wire::{BurnSubmit, MembershipCommit, PolicyChange};
+    use rtk_broker::wire::{
+        BurnSubmit, MembershipCommit, PolicyChange, RelayedCommit, RelayedSend,
+    };
     use rtk_broker::{floor::FloorChange, request_control::ForceClose};
     Ok(if frame.is::<MembershipCommit>() {
         let commit: MembershipCommit = frame.open()?;
         Some(commit.header.statement.space)
+    } else if frame.is::<RelayedCommit>() {
+        let relayed: RelayedCommit = frame.open()?;
+        Some(relayed.commit.statement.header.statement.space)
+    } else if frame.is::<RelayedSend>() {
+        let relayed: RelayedSend = frame.open()?;
+        Some(relayed.message.statement.header.statement.space)
     } else if frame.is::<PolicyChange>() {
         Some(frame.open::<PolicyChange>()?.space)
     } else if frame.is::<FloorChange>() {
