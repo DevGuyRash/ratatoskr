@@ -645,6 +645,24 @@ impl BrokerClient {
     /// that is away is asked again with the next call, and one that is slow goes on there with the
     /// space after the last.
     pub async fn follow_partners(&self) -> Result<()> {
+        let awaited = self
+            .endpoint
+            .run(|ctx| crate::succession::awaited(ctx))
+            .await?;
+        for space in awaited {
+            let moved = tokio::time::timeout(PARTNER_LIMIT, self.follow_move(space)).await;
+            if let Err(error) = moved.unwrap_or(Err(Outcome::TimedOut.into())) {
+                // The replacement may not be serving yet, or the own operator has yet to add it as a
+                // peer. The other spaces go on.
+                rtk_env::log::note!(
+                    Warn,
+                    rtk_env::log::Step::Session,
+                    "a partner's conversation has another server now, and it did not confirm that yet. If this stays, ask your server's operator to add the replacement beside the lost server",
+                    space,
+                    outcome = error.outcome()
+                );
+            }
+        }
         let partners = self
             .endpoint
             .run(|ctx| crate::sequencer::partners(ctx))
@@ -663,12 +681,106 @@ impl BrokerClient {
         Ok(())
     }
 
+    /// Take the appointment of the server that a partner's `space` moved to (§18.4), once that server
+    /// installed it. The home broker passes the questions on. It cannot answer them: the votes and
+    /// the receipt are checked here.
+    async fn follow_move(&self, space: SpaceId) -> Result<()> {
+        let Some(proposal) = crate::succession::pending(&self.endpoint, space).await? else {
+            return Ok(());
+        };
+        let successor = proposal.successor;
+        let org = self
+            .endpoint
+            .run(move |ctx| {
+                Ok(crate::sequencer::partner(ctx.tx, space)?
+                    .ok_or(Outcome::Fenced)?
+                    .org)
+            })
+            .await?;
+        // It may have replaced the key that this device voted for.
+        self.follow_appointed_keys(space, org, successor).await?;
+        let (key, nonce, challenge) = self
+            .endpoint
+            .run(move |ctx| {
+                let state = crate::recovery_evidence::one_space(ctx, space)?;
+                let nonce = ctx.random();
+                Ok((
+                    crate::server_keys::newest(ctx.tx, successor)?,
+                    nonce,
+                    crate::StartupChallenge {
+                        nonce,
+                        local: Signed::sign(state, ctx.inner.keys().signing())?,
+                    },
+                ))
+            })
+            .await?;
+        let evidence = self.ask_core("endpoint.startup", challenge).await?;
+        crate::succession::compare(
+            &self.endpoint,
+            space,
+            key,
+            nonce,
+            rtk_codec::from_slice(&evidence)?,
+        )
+        .await?;
+        let installed = self
+            .ask_core(rtk_broker::succession::INSTALLED, space)
+            .await?;
+        let (decision, installed) = rtk_codec::from_slice(&installed)?;
+        self.endpoint
+            .adopt_succession(proposal, decision, installed)
+            .await
+    }
+
+    /// Follow the key changes of the server that members appointed to a partner's `space`, from the
+    /// key they voted for.
+    async fn follow_appointed_keys(
+        &self,
+        space: SpaceId,
+        org: rtk_types::OrgId,
+        appointed: rtk_crypto::VerifyingKey,
+    ) -> Result<()> {
+        let news = self.ask_core(rtk_broker::succession::KEYS, space).await?;
+        if news.is_empty() {
+            return Ok(());
+        }
+        self.endpoint
+            .follow_partner_keys(org, Some(appointed), news)
+            .await
+    }
+
+    async fn ask_core<T: serde::Serialize + Send + 'static>(
+        &self,
+        op: &str,
+        body: T,
+    ) -> Result<Vec<u8>> {
+        let capability = caps::SIGNATURE_BINDING
+            .parse()
+            .map_err(|_| SdkError::Invalid("capability"))?;
+        Ok(self.domain_request(capability, op.into(), body).await?.body)
+    }
+
     async fn follow(&self, partner: crate::sequencer::Partner) -> Result<()> {
         let began = tokio::time::Instant::now();
         // The two answers every space there waits for come first, however many there are.
-        tokio::time::timeout(PARTNER_LIMIT, self.listen_to(partner))
+        let heard = tokio::time::timeout(PARTNER_LIMIT, self.listen_to(partner))
             .await
-            .unwrap_or(Err(Outcome::TimedOut.into()))?;
+            .unwrap_or(Err(Outcome::TimedOut.into()));
+        if let Err(error) = heard {
+            let appointed = self
+                .endpoint
+                .run(move |ctx| crate::sequencer::appointed_to(ctx.tx, &partner))
+                .await?;
+            // One that signs with another key than the members voted for has to show the change. The
+            // next round then asks the same questions again.
+            if error.outcome() == Outcome::SignatureInvalid
+                && let Some(space) = appointed
+            {
+                self.follow_appointed_keys(space, partner.org, partner.key)
+                    .await?;
+            }
+            return Err(error);
+        }
         rtk_env::failpoints::rendezvous("partner.feeds_read").await;
         let mut failure = None;
         let round = self
@@ -679,7 +791,27 @@ impl BrokerClient {
         for space in round {
             let done = async {
                 self.synchronize_burns_in(vec![space]).await?;
-                self.endpoint.return_to_partner(self, space).await
+                // Only its deletions go on where the space was opened anew.
+                if self
+                    .endpoint
+                    .run(move |ctx| crate::succession::retired(ctx.tx, space))
+                    .await?
+                {
+                    return Ok(());
+                }
+                self.endpoint.return_to_partner(self, space).await?;
+                // Asked again each time, because a file can go missing later too.
+                if self
+                    .endpoint
+                    .run(move |ctx| Ok(crate::succession::current(ctx.tx, space)?.is_some()))
+                    .await?
+                {
+                    let lost = self.ask_core(rtk_broker::succession::FILES, space).await?;
+                    self.endpoint
+                        .note_lost_files(space, rtk_codec::from_slice(&lost)?)
+                        .await?;
+                }
+                Ok(())
             };
             let done = tokio::time::timeout(PARTNER_SPACE_LIMIT, done).await;
             if let Err(error) = done.unwrap_or(Err(Outcome::TimedOut.into())) {
@@ -728,13 +860,8 @@ impl BrokerClient {
     async fn compare_with(&self, partner: crate::sequencer::Partner) -> Result<()> {
         let challenge = self.endpoint.partner_challenge(partner).await?;
         let nonce = challenge.nonce;
-        let capability = caps::SIGNATURE_BINDING
-            .parse()
-            .map_err(|_| SdkError::Invalid("capability"))?;
-        let frame = self
-            .domain_request(capability, "endpoint.startup".into(), challenge)
-            .await?;
-        let evidence = rtk_codec::from_slice(&frame.body)?;
+        let evidence = self.ask_core("endpoint.startup", challenge).await?;
+        let evidence = rtk_codec::from_slice(&evidence)?;
         self.endpoint
             .compare_with_partner(partner, nonce, evidence)
             .await
@@ -2724,8 +2851,7 @@ async fn resume<T: FrameTransport>(
                     through = record.cursor
                 );
                 // The successor cannot produce a historical signature anew.
-                if route.space.is_some()
-                    && let Some(last) = crate::succession::moves(ctx.tx, record.space)?.last()
+                if let Some(last) = crate::succession::moves(ctx.tx, record.space)?.last()
                 {
                     after = after.max(last.installed.statement.0.anchor.seq);
                 }

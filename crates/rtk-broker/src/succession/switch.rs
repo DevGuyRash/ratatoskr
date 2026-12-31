@@ -27,6 +27,10 @@ pub(super) struct Cut {
     pub devices: Devices,
     pub first: RosterEntry,
     header: SpacePolicy,
+    /// The key of the partner's home that vouches for an organizer of another org. It counts while
+    /// the old log is retired. The cut then stands by itself.
+    #[serde(skip)]
+    vouching: Option<VerifyingKey>,
 }
 
 impl Cut {
@@ -109,7 +113,9 @@ impl Cut {
         home: &VerifyingKey,
         at: Timestamp,
     ) -> BrokerResult<()> {
-        self.opening.statement.check_home(home, at)?;
+        self.opening
+            .statement
+            .check_home(self.vouching.as_ref().unwrap_or(home), at)?;
         let mut saved = self.clone();
         for (name, slice) in &mut saved.header.budgets {
             *slice = crate::budget::remaining(tx, name, slice).await?;
@@ -150,6 +156,24 @@ pub(super) async fn held<P: PrimaryStore>(
         .transpose()
 }
 
+/// A partner's home server, by its present key, and the orgs whose people it vouches for.
+pub(crate) type PartnerHome = (VerifyingKey, BTreeSet<rtk_types::OrgId>);
+
+/// The partner whose home signed for the organizer in `opening`, and lists the device under an org
+/// that this partner speaks for. The members check the same against their own lists.
+fn vouching(opening: &fresh::Opening, partners: &[PartnerHome]) -> Option<VerifyingKey> {
+    let listed = opening.home.statement.directory.as_ref()?;
+    partners
+        .iter()
+        .find(|(key, orgs)| {
+            orgs.contains(&listed.org)
+                && listed.certificate.device == opening.device
+                && opening.home.verify(key).is_ok()
+        })
+        .map(|(key, _)| *key)
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn open<P, J>(
     journals: &Journals<P, J>,
     keys: &crate::BrokerKeys,
@@ -157,6 +181,7 @@ pub(crate) async fn open<P, J>(
     audit: &mut crate::audit::AuditStore,
     files: &Files<'_>,
     path: &std::path::Path,
+    partners: &[PartnerHome],
     opening: Signed<fresh::Opening>,
 ) -> BrokerResult<Signed<fresh::Receipt>>
 where
@@ -258,6 +283,7 @@ where
         first.joined_at = Seq(0);
         first.consent = None;
         first.journal_admission = None;
+        let vouching = vouching(&opening.statement, partners);
         let cut = Cut {
             maintenance: None,
             selection: offer.proposal.selection.clone(),
@@ -268,6 +294,7 @@ where
             devices,
             first,
             header,
+            vouching,
         };
         // No writer can slip between the final comparison and retirement.
         // install checks the exact inspected state again under the fence.
@@ -565,6 +592,17 @@ pub(crate) fn listed<'a, P, J>(
     now: Timestamp,
 ) -> Option<&'a rtk_proto::endpoint_feeds::DirectoryDevice> {
     let proof = proof?;
+    if let Some(federation) = &shared.federation
+        && let Some(entry) = &proof.statement.directory
+        && federation.homes(entry.org).any(|peer| {
+            federation
+                .peer_key(peer)
+                .is_some_and(|key| proof.verify(&key).is_ok())
+        })
+    {
+        // A partner's home, for one of its own people.
+        return proof.statement.listed(now);
+    }
     // By the last key that this server's stores show for it, or that it followed the home to since.
     let stored = shared
         .journals

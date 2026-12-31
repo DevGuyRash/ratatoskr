@@ -919,6 +919,10 @@ pub struct PeerConfig {
     /// witnesses have not signed yet. Otherwise this broker follows the peer by itself.
     #[serde(default)]
     pub key_changes: Vec<PathBuf>,
+    /// The key of the partner's server that this one stands in for, after the members of a shared
+    /// space appointed it (§18.4). That server's entry stays, with its orgs. This one names none.
+    #[serde(default)]
+    pub replaces: Option<String>,
 }
 
 /// A server that took over a conversation, as this one reaches it.

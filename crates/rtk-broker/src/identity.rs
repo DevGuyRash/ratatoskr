@@ -1888,7 +1888,7 @@ where
         .homes(org)
         .map(|home| (home, federation.peer_line(home)))
         .collect();
-    let sequencer = shared.keys.own_line();
+    let sequencer = shared.sequencer_keys();
     let principal = read.principal;
     let asked = crate::space::run_compute(shared, move || {
         // A routing hint never changes the audience of an admission receipt.
@@ -1967,7 +1967,7 @@ where
     let key = shared
         .federation
         .as_ref()
-        .map(|federation| federation.peer_line(peer))
+        .map(|federation| federation.admission_keys(peer))
         .ok_or_else(BrokerError::not_found)?;
     let home = shared.keys.own_line();
     evidence.truncate(EVIDENCE);
@@ -1997,7 +1997,7 @@ where
     J: JournalStore + Clone + 'static,
 {
     if proof_required {
-        let keys = shared.keys.own_line();
+        let keys = shared.sequencer_keys();
         let valid = crate::space::run_compute(shared, move || {
             Ok(evidence.iter().any(|receipt| {
                 crate::identity_admission::permits(receipt, &keys, &keys, principal, space).is_ok()

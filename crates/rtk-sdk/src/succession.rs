@@ -5,7 +5,8 @@
 mod fresh;
 pub(crate) mod retirement;
 pub(crate) use fresh::{
-    ARCHIVE, agreed_add, agreed_snapshot, consume, handover, invited, read_prefix, record_home,
+    ARCHIVE, agreed_add, agreed_snapshot, consume, handover, invited, opened_with, read_prefix,
+    record_home,
 };
 pub use fresh::{FreshArchive, FreshDraft};
 
@@ -60,16 +61,20 @@ pub(crate) fn invited_moves(ctx: &Ctx<'_>, letter: &space::Invitation) -> Result
         .succession
         .as_ref()
         .ok_or(Outcome::NotAdmitted)?;
-    let home = ctx.inner.trust.broker;
-    if crate::server_keys::newest(ctx.tx, plan.origin)? != home || plan.pair.is_some() {
+    if plan.pair.is_some() {
         return Err(Outcome::NotAdmitted.into());
     }
+    let origin = match invited_partner(ctx, letter)? {
+        // The list may name the lost server or the one that its org has now.
+        Some(_) => crate::server_keys::newest(ctx.tx, plan.origin)?,
+        None => ctx.inner.trust.broker,
+    };
     let quorum = plan
         .quorum(&space::admission_lock(&letter.group))
         .map_err(refused)?;
     let (eligible, required) = quorum.required().map_err(|e| SdkError::from(e.outcome()))?;
     crate::server_keys::require_uncontradicted(ctx.tx, &letter.appointed_keys)?;
-    let mut previous = home;
+    let mut previous = origin;
     let mut generation = rtk_types::Generation(1);
     let mut after = Seq(0);
     let mut result = Vec::new();
@@ -128,10 +133,63 @@ pub(crate) fn invited_moves(ctx: &Ctx<'_>, letter: &space::Invitation) -> Result
         generation = statement.generation;
         after = statement.anchor.seq;
     }
-    if Some(rtk_proto::BrokerId::from_key(&previous)) != letter.sequencer {
+    if letter.sequencer != Some(rtk_proto::BrokerId::from_key(&present_of(letter, previous)?)) {
         return Err(Outcome::Fenced.into());
     }
     Ok(result)
+}
+
+/// The key that the server `appointed` uses by the time of the letter. It may have changed its key
+/// after the appointment. The letter then has the changes as both keys signed them.
+fn present_of(letter: &space::Invitation, appointed: VerifyingKey) -> Result<VerifyingKey> {
+    for line in &letter.appointed_keys {
+        if let Some(last) = line.last()
+            && letter.sequencer == Some(rtk_proto::BrokerId::from_key(&last))
+            && line.names(&rtk_proto::BrokerId::from_key(&appointed))
+        {
+            line.since(&appointed)
+                .map_err(|_| Outcome::SignatureInvalid)?;
+            return Ok(last);
+        }
+    }
+    Ok(appointed)
+}
+
+/// The partner org whose server ordered the space of `letter` first; `None` for the own one. The
+/// installed list has to name that server, or one that the members appointed after it. With the
+/// home gone a list may name the replacement alone.
+fn invited_partner(ctx: &Ctx<'_>, letter: &space::Invitation) -> Result<Option<sequencer::Partner>> {
+    let plan = letter
+        .policy
+        .succession
+        .as_ref()
+        .ok_or(Outcome::NotAdmitted)?;
+    let appointed = letter
+        .appointments
+        .iter()
+        .map(|(installed, _)| installed.statement.2);
+    for key in std::iter::once(plan.origin).chain(appointed) {
+        let named = Some(rtk_proto::BrokerId::from_key(&key));
+        match sequencer::named(ctx, named) {
+            Err(error) if error.outcome() == Outcome::NotAdmitted => {}
+            found => return found,
+        }
+    }
+    Err(Outcome::NotAdmitted.into())
+}
+
+/// Who orders the space of `letter` for this device, where its members appointed the server.
+/// Absent where nobody did.
+pub(crate) fn invited_to(
+    ctx: &Ctx<'_>,
+    letter: &space::Invitation,
+) -> Result<Option<(VerifyingKey, Option<sequencer::Partner>)>> {
+    let Some(last) = invited_moves(ctx, letter)?.pop() else {
+        return Ok(None);
+    };
+    let key = present_of(letter, last.successor)?;
+    let partner = invited_partner(ctx, letter)?.map(|partner| sequencer::Partner { key, ..partner });
+    Ok(Some((key, partner)))
 }
 
 pub(crate) fn join_installed(ctx: &Ctx<'_>, letter: &space::Invitation) -> Result<()> {
@@ -163,6 +221,15 @@ pub(crate) fn join_installed(ctx: &Ctx<'_>, letter: &space::Invitation) -> Resul
     ctx.tx.put(MOVES, letter.space.as_bytes(), &incoming)?;
     ctx.inner.route_change.send_replace(());
     Ok(())
+}
+
+/// The key of the appointed server that this device has a session of its own with for `space`.
+/// None where the home session carries it, also to a server that a partner's space moved to.
+pub(crate) fn session_key(tx: &Tx<'_>, space: SpaceId) -> Result<Option<VerifyingKey>> {
+    if sequencer::through_home(tx, space)? {
+        return Ok(None);
+    }
+    current(tx, space)
 }
 
 pub(crate) fn current(tx: &Tx<'_>, space: SpaceId) -> Result<Option<VerifyingKey>> {
@@ -248,7 +315,7 @@ fn membership(
     {
         return Err(Outcome::Fenced.into());
     }
-    if ctx.delegate.is_some() || sequencer::partner(ctx.tx, space)?.is_some() {
+    if ctx.delegate.is_some() {
         return Err(Outcome::Fenced.into());
     }
     crate::server_keys::follow_proposed(ctx, space, proposal)?;
@@ -351,15 +418,6 @@ fn check_history(
     inspection: Option<&Offer>,
 ) -> Result<(rtk_broker::SpacePolicy, Devices, SuccessionStatement)> {
     let space = proposal.space;
-    if crate::sequencer::partner(ctx.tx, space)?.is_some() {
-        rtk_env::log::note!(
-            Refused,
-            rtk_env::log::Step::Admission,
-            "a partner's server orders this conversation, and this device could not reach its replacement",
-            space
-        );
-        return Err(HistoryGap::PartnerServer.into());
-    }
     crate::contradiction::require_consistent_broker(ctx, space)?;
     crate::contradiction::require_whole(ctx.tx, space)?;
     let record = space::load(ctx.tx, space)?;
@@ -494,17 +552,21 @@ impl Endpoint {
         .await
     }
 
-    /// How many people of partner organizations a replacement of this conversation's server would
-    /// leave behind. They are told before the server is lost, while everyone can still agree on
-    /// another conversation.
-    pub async fn left_behind_by_succession(&self, space: SpaceId) -> Result<usize> {
+    /// How many people reach the server of this conversation through a server of their own
+    /// organization. They reach a replacement only once their operator added it as a peer, so
+    /// whoever plans for one is told while the server is still there.
+    pub async fn people_behind_partners(&self, space: SpaceId) -> Result<usize> {
         self.run(move |ctx| {
+            let host = sequencer::partner(ctx.tx, space)?.map(|partner| partner.org);
+            let roots = &ctx.inner.trust.org_roots;
             let mut people = std::collections::BTreeSet::new();
             for cert in space::shown_roster(ctx, space)? {
                 let org = crate::facts::load(ctx.tx, cert.principal)?
                     .map(|facts| facts.credential.statement.org);
-                let roots = &ctx.inner.trust.org_roots;
-                if org.is_some_and(|org| roots.iter().all(|root| root.org() != org)) {
+                if org.is_some_and(|org| match host {
+                    Some(host) => org != host,
+                    None => roots.iter().all(|root| root.org() != org),
+                }) {
                     people.insert(cert.principal);
                 }
             }
@@ -668,29 +730,37 @@ impl Endpoint {
     pub async fn uses_space_session(&self, space: SpaceId) -> Result<bool> {
         // Exclude retired scopes from the home session too, even if
         // the source was never moved before this appointment.
-        self.run(move |ctx| Ok(retired(ctx.tx, space)? || current(ctx.tx, space)?.is_some()))
-            .await
+        // The home session carries what a partner's server orders, and what followed that.
+        self.run(move |ctx| {
+            Ok(!sequencer::through_home(ctx.tx, space)?
+                && (retired(ctx.tx, space)? || current(ctx.tx, space)?.is_some()))
+        })
+        .await
     }
     /// A connection made for one of these spaces waits for the installed proof.
     pub async fn succession_routes(&self) -> Result<Vec<SpaceId>> {
         self.run(|ctx| {
             let mut routes = std::collections::BTreeSet::new();
             for (_, p) in ctx.tx.scan::<Proposal>(APPROVED, &[])? {
-                if route_key(ctx.tx, &p)?.is_some() {
+                if route_key(ctx.tx, &p)?.is_some() && !sequencer::through_home(ctx.tx, p.space)? {
                     routes.insert(p.space);
                 }
             }
             for (_, active) in ctx.tx.scan::<fresh::Active>(fresh::ACTIVE, &[])? {
                 routes.remove(&active.plan.statement.space);
-                if !retired(ctx.tx, active.plan.destination)? {
-                    routes.insert(active.plan.destination);
+                let destination = active.plan.destination;
+                if !retired(ctx.tx, destination)?
+                    && !sequencer::through_home(ctx.tx, destination)?
+                {
+                    routes.insert(destination);
                 }
             }
             for (_, entries) in ctx.tx.scan::<Vec<Move>>(MOVES, &[])? {
-                if let Some(entry) = entries.last()
-                    && !retired(ctx.tx, entry.installed.statement.0.space)?
-                {
-                    routes.insert(entry.installed.statement.0.space);
+                if let Some(entry) = entries.last() {
+                    let space = entry.installed.statement.0.space;
+                    if !retired(ctx.tx, space)? && !sequencer::through_home(ctx.tx, space)? {
+                        routes.insert(space);
+                    }
                 }
             }
             routes.extend(crate::pair_service::space(ctx.tx)?);
@@ -1009,7 +1079,7 @@ pub(crate) fn maintains(tx: &Tx<'_>, only: Option<SpaceId>, space: SpaceId) -> R
     }
     Ok(match only {
         Some(named) if named != space => false,
-        _ => only.is_some() == current(tx, space)?.is_some(),
+        _ => only.is_some() == session_key(tx, space)?.is_some(),
     })
 }
 
@@ -1033,21 +1103,24 @@ impl Route {
             )?));
         }
         for (_, active) in ctx.tx.scan::<fresh::Active>(fresh::ACTIVE, &[])? {
-            if space.is_some()
-                && let Some((holder, through, _)) =
-                    self::archive(ctx.tx, active.plan.statement.space)?
-                && space == Some(holder)
+            if let Some((holder, through, _)) = self::archive(ctx.tx, active.plan.statement.space)?
+                && match space {
+                    Some(space) => space == holder,
+                    None => sequencer::through_home(ctx.tx, holder)?,
+                }
             {
                 archive.insert(active.plan.statement.space, through);
             }
             moved.insert(active.plan.statement.space);
-            moved.insert(active.plan.destination);
+            if !sequencer::through_home(ctx.tx, active.plan.destination)? {
+                moved.insert(active.plan.destination);
+            }
         }
         for (id, _) in ctx.tx.scan::<Vec<Move>>(MOVES, &[])? {
-            moved.insert(SpaceId::from_bytes(crate::store::exact(
-                &id,
-                "moved space",
-            )?));
+            let id = SpaceId::from_bytes(crate::store::exact(&id, "moved space")?);
+            if !sequencer::through_home(ctx.tx, id)? {
+                moved.insert(id);
+            }
         }
         let key = match space {
             Some(space) => candidate(ctx.tx, space)?,
@@ -1183,6 +1256,13 @@ pub(crate) fn require_agreed_add(ctx: &Ctx<'_>, space: SpaceId) -> Result<()> {
 }
 
 fn compared(ctx: &Ctx<'_>, space: SpaceId, key: VerifyingKey) -> bool {
+    // A partner's replacement answers for all of its spaces at once.
+    if let Ok(Some(partner)) = sequencer::partner(ctx.tx, space)
+        && partner.key == key
+        && sequencer::is_compared(ctx, &partner)
+    {
+        return true;
+    }
     ctx.inner
         .successors_compared
         .lock()
@@ -1214,6 +1294,17 @@ fn compare_state(
     let [(space, held)] = local.epochs.as_slice() else {
         return Err(Outcome::Fenced.into());
     };
+    // Another org's server knows only what this device sent there. A number it named that this
+    // device already began anew for says nothing more, and one it lacks is no loss.
+    let elsewhere = sequencer::partner(ctx.tx, *space)?;
+    let generation = match &elsewhere {
+        Some(partner)
+            if generation <= crate::recovery_evidence::partner_named(ctx.tx, partner)? =>
+        {
+            generation.min(local.generation)
+        }
+        _ => generation,
+    };
     let decision = rtk_identity::safe_rejoin_decision(rtk_identity::SafeRejoinInput {
         local_generation: local.generation,
         broker_generation: generation,
@@ -1224,7 +1315,9 @@ fn compare_state(
         checkpoint_generation: None,
         key_status: rtk_identity::KeyAdmissionStatus::Active,
     })?;
-    let confirmed = if crate::pair_service::space(ctx.tx)? == Some(*space) {
+    let confirmed = if elsewhere.is_some() {
+        Some(0)
+    } else if crate::pair_service::space(ctx.tx)? == Some(*space) {
         Some(crate::pair_service::confirmed(ctx.tx, *space)?)
     } else {
         crate::recovery_evidence::confirmed_generation(ctx.tx)?
@@ -1311,6 +1404,26 @@ pub(crate) async fn compare(
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .insert(space, key);
     Ok(())
+}
+
+/// The spaces of partners whose members agreed on another server, where this device has yet to take
+/// its installed appointment. The home session asks for it ([`crate::BrokerClient::follow_partners`]).
+pub(crate) fn awaited(ctx: &Ctx<'_>) -> Result<Vec<SpaceId>> {
+    let mut spaces = Vec::new();
+    for (_, proposal) in ctx.tx.scan::<Proposal>(APPROVED, &[])? {
+        let space = proposal.space;
+        if let Some(partner) = sequencer::partner(ctx.tx, space)?
+            && crate::partner::find(ctx.tx, partner.org)?.is_some()
+            && !retired(ctx.tx, space)?
+            && !frozen(ctx.tx, space)?
+            && !crate::contradiction::has_broker_evidence(ctx.tx, space)?
+            && current(ctx.tx, space)?
+                != Some(crate::server_keys::newest(ctx.tx, proposal.successor)?)
+        {
+            spaces.push(space);
+        }
+    }
+    Ok(spaces)
 }
 
 /// Recover a lost installation reply before subscribing or touching the outbox.

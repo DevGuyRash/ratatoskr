@@ -201,6 +201,39 @@ pub(crate) fn invited(ctx: &Ctx<'_>, invitation: &Invitation) -> Result<bool> {
     Ok(true)
 }
 
+/// The partner whose space the group `dest` goes on from, with the server that the group was opened
+/// at. `None` where the own server ordered the space before.
+pub(crate) fn opened_with(
+    ctx: &Ctx<'_>,
+    dest: SpaceId,
+) -> Result<Option<crate::sequencer::Partner>> {
+    let saved: Archive = ctx
+        .tx
+        .get(ARCHIVE, dest.as_bytes())?
+        .ok_or(Outcome::NotAdmitted)?;
+    let proposal = saved.certificate.offer.statement.proposal;
+    let Some(partner) = crate::sequencer::partner(ctx.tx, proposal.space)? else {
+        return Ok(None);
+    };
+    let key = crate::server_keys::newest(ctx.tx, proposal.successor)?;
+    Ok(Some(crate::sequencer::Partner { key, ..partner }))
+}
+
+/// The key of the server that vouches for the people of `person`'s org: the own home, or the one the
+/// installed list names for a partner.
+fn home_of(ctx: &Ctx<'_>, person: PrincipalId) -> Result<rtk_crypto::VerifyingKey> {
+    let org = crate::facts::load(ctx.tx, person)?
+        .ok_or(Outcome::PolicyInputStale)?
+        .credential
+        .statement
+        .org;
+    if ctx.identity()?.credential.statement.org == org {
+        return Ok(ctx.inner.trust.broker);
+    }
+    let listed = crate::partner::find(ctx.tx, org)?.ok_or(Outcome::NotAdmitted)?;
+    crate::server_keys::newest(ctx.tx, listed.broker.broker)
+}
+
 fn check_letter(ctx: &Ctx<'_>, plan: &Plan, letter: &Invitation) -> Result<()> {
     let me = ctx.principal()?;
     if letter.invitee != me
@@ -452,7 +485,7 @@ pub(super) fn decision(ctx: &mut Ctx<'_>, receipt: &Signed<Receipt>) -> Result<(
         crate::facts::device_key(ctx.tx, ctx.now, &ctx.inner.trust, plan.organizer, device)?;
     let opening = ready.opening.verify(&issuer)?;
     opening
-        .check_home(&ctx.inner.trust.broker, ready.at)
+        .check_home(&home_of(ctx, plan.organizer)?, ready.at)
         .map_err(super::refused)?;
     if super::renewal(ctx.tx, dest)?.is_some_and(|prior| &prior != receipt)
         || plan.destination != dest
@@ -579,6 +612,7 @@ fn activate(
     match (group, welcome) {
         (Some(group), None) => {
             let sealed = group.policy.generation;
+            crate::sequencer::joined(ctx, dest, opened_with(ctx, dest)?)?;
             space::materialize(ctx, group)?;
             crate::andon::replace(ctx.tx, dest, &held)?;
             space::begin_broker_generation(ctx.tx, dest, header.generation, sealed)?;
@@ -767,7 +801,10 @@ impl Endpoint {
         offer: JoinOffer,
     ) -> Result<crate::Welcome> {
         let dest = offer.invitation.statement.space;
-        if client.successor_space != Some(dest) {
+        let elsewhere = self
+            .run(move |ctx| crate::sequencer::through_home(ctx.tx, dest))
+            .await?;
+        if client.successor_space != (!elsewhere).then_some(dest) {
             return Err(Outcome::Fenced.into());
         }
         let check = offer.clone();

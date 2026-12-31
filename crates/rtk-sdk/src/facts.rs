@@ -1157,24 +1157,32 @@ pub(crate) fn put_sequencer_generation(
 const MARKS: &[u8] = b"marks";
 
 /// What is kept once for the feeds of each broker that sequences spaces of this endpoint: under
-/// `name` for the home broker's, and by its org for a partner's.
-fn kept_at(name: &[u8], at: Option<rtk_types::OrgId>) -> Vec<u8> {
-    match at {
+/// `name` for the home broker's, and beside it for each of a partner's
+/// ([`crate::sequencer::kept_under`]).
+fn kept_at(tx: &Tx<'_>, name: &[u8], at: Option<&Partner>) -> Result<Vec<u8>> {
+    Ok(match at {
         None => name.to_vec(),
-        Some(org) => [name, b"/", org.as_bytes()].concat(),
-    }
+        Some(partner) => {
+            let partner = crate::sequencer::kept_under(tx, partner)?;
+            [name, b"/", partner.as_slice()].concat()
+        }
+    })
 }
 
 /// How far this endpoint has read the feeds of the partner's broker `at`; none for one never read.
 pub(crate) fn partner_marks(tx: &Tx<'_>, at: &Partner) -> Result<Marks> {
     Ok(tx
-        .get(kind::SINGLETON, &kept_at(MARKS, Some(at.org)))?
+        .get(kind::SINGLETON, &kept_at(tx, MARKS, Some(at))?)?
         .unwrap_or_default())
 }
 
-/// Forget how current the feeds of the partner `org`'s broker are: a restored device reads them anew.
-pub(crate) fn forget_partner_marks(tx: &Tx<'_>, org: rtk_types::OrgId) -> Result<()> {
-    tx.delete(kind::SINGLETON, &kept_at(MARKS, Some(org)))
+/// Forget how current the feeds of the partner's broker `at` are, or of every partner's: a restored
+/// device reads them anew.
+pub(crate) fn forget_partner_marks(tx: &Tx<'_>, at: Option<&Partner>) -> Result<()> {
+    match at {
+        Some(at) => tx.delete(kind::SINGLETON, &kept_at(tx, MARKS, Some(at))?),
+        None => tx.delete_prefix(kind::SINGLETON, &[MARKS, b"/"].concat()),
+    }
 }
 
 const APPOINTED_FEEDS: &str = "appointed-space-feeds";
@@ -1230,7 +1238,7 @@ pub(crate) fn apply_appointed_feeds(
 /// change undoes that with it.
 pub(crate) fn marks_in(ctx: &Ctx<'_>, space: SpaceId) -> Result<Marks> {
     let mut marks = marks(ctx.tx)?;
-    if crate::succession::current(ctx.tx, space)?.is_some() {
+    if crate::succession::session_key(ctx.tx, space)?.is_some() {
         let read = ctx
             .tx
             .get::<Marks>(APPOINTED_FEEDS, space.as_bytes())?
@@ -1997,10 +2005,7 @@ fn apply_heads(
         None => stored_marks(ctx.tx)?,
         Some(partner) => partner_marks(ctx.tx, partner)?,
     };
-    let private_heads = kept_at(
-        b"private-authority-heads-v2",
-        from.map(|partner| partner.org),
-    );
+    let private_heads = kept_at(ctx.tx, b"private-authority-heads-v2", from)?;
     let (mut revocation_private, mut burn_private): (bool, bool) = ctx
         .tx
         .get(kind::SINGLETON, &private_heads)?
@@ -2055,7 +2060,7 @@ fn apply_heads(
     }
     ctx.tx.put(
         kind::SINGLETON,
-        &kept_at(MARKS, from.map(|partner| partner.org)),
+        &kept_at(ctx.tx, MARKS, from)?,
         &marks,
     )?;
     for tombstone in feeds.tombstones {

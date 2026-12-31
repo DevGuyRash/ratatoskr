@@ -363,7 +363,7 @@ pub(crate) fn space_feed_head(
     let at = crate::sequencer::partner(ctx.tx, space)?;
     let cursors = ctx
         .tx
-        .get::<Vec<FeedCursor>>(FEED_CURSORS, &cursors_of(at.as_ref()))?;
+        .get::<Vec<FeedCursor>>(FEED_CURSORS, &cursors_of(ctx.tx, at.as_ref())?)?;
     Ok(cursors.map(|cursors| {
         let scope = rtk_proto::Scope::Space(space);
         let read = cursors.iter().find(|cursor| cursor.scope == scope);
@@ -395,15 +395,18 @@ pub(crate) fn feeds_first(ctx: &Ctx<'_>, space: SpaceId) -> Result<bool> {
 }
 
 /// Where the cursors of the home broker's feeds are kept, or of a partner's.
-fn cursors_of(at: Option<&Partner>) -> Vec<u8> {
-    at.map_or_else(Vec::new, |partner| partner.org.as_bytes().to_vec())
+fn cursors_of(tx: &crate::store::Tx<'_>, at: Option<&Partner>) -> Result<Vec<u8>> {
+    at.map_or_else(
+        || Ok(Vec::new()),
+        |partner| crate::sequencer::kept_under(tx, partner),
+    )
 }
 
 /// The spaces a broker is asked about: it answers for those it sequences (§18.1).
 fn feed_spaces(ctx: &Ctx<'_>, at: Option<&Partner>, only: Option<SpaceId>) -> Result<Vec<SpaceId>> {
     if let Some(space) = only {
         if at.is_some()
-            || crate::succession::current(ctx.tx, space)?.is_none()
+            || crate::succession::session_key(ctx.tx, space)?.is_none()
             || !crate::rejoin::reads_feeds(ctx, &crate::space::load(ctx.tx, space)?)?
         {
             return Err(Outcome::Fenced.into());
@@ -412,8 +415,10 @@ fn feed_spaces(ctx: &Ctx<'_>, at: Option<&Partner>, only: Option<SpaceId>) -> Re
     }
     let mut spaces = Vec::new();
     for record in crate::space::all(ctx.tx)? {
-        if crate::succession::current(ctx.tx, record.space)?.is_none()
+        if crate::succession::session_key(ctx.tx, record.space)?.is_none()
             && crate::sequencer::partner(ctx.tx, record.space)?.as_ref() == at
+            // The server of the group that goes on keeps the record of the old one, not its feeds.
+            && (at.is_none() || !crate::succession::retired(ctx.tx, record.space)?)
             && crate::rejoin::reads_feeds(ctx, &record)?
         {
             spaces.push(record.space);
@@ -430,7 +435,7 @@ fn feed_cursors(
 ) -> Result<Vec<FeedCursor>> {
     let cursors = ctx
         .tx
-        .get::<Vec<FeedCursor>>(FEED_CURSORS, &cursors_of(at))?
+        .get::<Vec<FeedCursor>>(FEED_CURSORS, &cursors_of(ctx.tx, at)?)?
         .unwrap_or_default()
         .into_iter()
         .filter(|cursor| queried(cursor, spaces, only))
@@ -627,7 +632,7 @@ impl crate::BrokerClient {
                     return Err(Outcome::PolicyDenied.into());
                 }
                 let at = route(ctx, space)?;
-                let moved = crate::succession::current(ctx.tx, space)?.map(|_| space);
+                let moved = crate::succession::session_key(ctx.tx, space)?.map(|_| space);
                 if !feed_spaces(ctx, at.as_ref(), moved)?.contains(&space) {
                     return Err(Outcome::PolicyDenied.into());
                 }
@@ -659,7 +664,7 @@ impl crate::BrokerClient {
         let shown = self
             .endpoint
             .run(move |ctx| {
-                let moved = crate::succession::current(ctx.tx, space)?.map(|_| space);
+                let moved = crate::succession::session_key(ctx.tx, space)?.map(|_| space);
                 if route(ctx, space)? != at
                     || !feed_spaces(ctx, at.as_ref(), moved)?.contains(&space)
                 {
@@ -839,7 +844,7 @@ fn apply_feed_snapshot(
     }
     let mut stored = ctx
         .tx
-        .get::<Vec<FeedCursor>>(FEED_CURSORS, &cursors_of(at))?
+        .get::<Vec<FeedCursor>>(FEED_CURSORS, &cursors_of(ctx.tx, at)?)?
         .unwrap_or_default();
     // A space came in since, or came back with a fresh leaf. The answer is dated after that and says
     // nothing of it (§4.6 step 5): ask again.
@@ -929,7 +934,7 @@ fn apply_feed_snapshot(
     stored.retain(|cursor| !queried(cursor, &query.spaces, only));
     stored.extend(snapshot.cursors.iter().copied());
     stored.sort_by_key(|cursor| cursor.scope);
-    ctx.tx.put(FEED_CURSORS, &cursors_of(at), &stored)?;
+    ctx.tx.put(FEED_CURSORS, &cursors_of(ctx.tx, at)?, &stored)?;
     if snapshot.feeds.is_some() {
         if organizer.is_none() {
             crate::receive::retry_waiting(ctx)?;

@@ -5579,8 +5579,9 @@ where
                 continue;
             }
             // The appointed server has already checked the original home's
-            // signed binding. It cannot issue a home journal receipt itself.
-            if self.shared.appointed.contains(&self.space) {
+            // signed binding. It cannot issue a home journal receipt itself. A partner's
+            // home is not the lost one and answers for its people as before.
+            if !remote && self.shared.appointed.contains(&self.space) {
                 continue;
             }
             if remote || self.shared.kt.entry(value.principal)?.is_some() {
@@ -5859,7 +5860,9 @@ where
                     return Err(BrokerError::refused(Outcome::NotAdmitted));
                 }
                 for (added, permission) in commit.adds.iter().zip(&commit.permissions) {
+                    // The partner's home confirmed its own person a moment ago (`validations`).
                     if !agreed
+                        && !Vouched::abroad(&shared, permission.statement.org)
                         && crate::succession::switch::listed(
                             &shared,
                             permission.statement.home.as_deref(),

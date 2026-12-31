@@ -2580,7 +2580,7 @@ impl EffectRunner {
         let _guard = self.lock(decided.space, decided.request).await;
         let latest = if let Some(destination) = decided.destination {
             if self.endpoint.retired_destination(decided.space).await? != Some(destination)
-                || client.successor_space != Some(destination)
+                || client.successor_space != self.endpoint.session_of(destination).await?
             {
                 return Err(Outcome::Fenced.into());
             }

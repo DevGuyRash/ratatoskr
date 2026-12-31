@@ -237,6 +237,38 @@ pub(crate) fn federation(
     }))
 }
 
+/// The partners' homes for an offline step, each by the key it is known to use now.
+fn partner_homes(
+    config: &BrokerConfig,
+) -> BrokerResult<Vec<crate::succession::switch::PartnerHome>> {
+    let Some(settings) = federation(config)? else {
+        return Ok(Vec::new());
+    };
+    let followed =
+        crate::partner_keys::PartnerKeys::open(&config.state.dir.join(crate::mirror::DIRECTORY))?;
+    Ok(settings
+        .peers
+        .into_iter()
+        .filter(|peer| !peer.orgs.is_empty())
+        .map(|peer| {
+            let key = followed.with(|known| known.newest(peer.key));
+            (key, peer.orgs.into_iter().collect())
+        })
+        .collect())
+}
+
+/// The partners' servers that stand in for others, with the key of the lost one (§18.4).
+fn stand_ins(
+    config: Option<&crate::config::FederationConfig>,
+) -> BrokerResult<Vec<(rtk_crypto::VerifyingKey, rtk_crypto::VerifyingKey)>> {
+    config
+        .into_iter()
+        .flat_map(|federation| &federation.peers)
+        .filter_map(|peer| Some((&peer.key, peer.replaces.as_ref()?)))
+        .map(|(new, lost)| Ok((peer_key(new)?, peer_key(lost)?)))
+        .collect()
+}
+
 /// The witnessing configuration, as the JSON an operator writes or as RCE.
 pub(crate) fn witnessing(
     path: &std::path::Path,
@@ -830,7 +862,6 @@ async fn launch_stores(
         && (!config.state.bootstrap_kt.is_empty()
             || config.lease != LeaseConfig::Single
             || config.state.embedded
-            || config.federation.is_some()
             || config.journal.witnessing.is_some()
             || config.journal.witnessed_heads.is_some()
             || config.operator.inclusion.is_some()
@@ -1210,10 +1241,10 @@ where
             witnessing.as_ref(),
             audit,
             &cut,
+            &appointed,
             now,
         )?;
-        let new = change.verify()?.broker;
-        crate::succession::own_keys::after_change(&journals, &keys, new, appointed).await?;
+        change.verify()?;
         return Ok(Opened::Changed(Box::new(change)));
     }
     let mut keys = BrokerKeys::load_or_create(&config.signing_directory(), KT_KEY_NAME)?;
@@ -1358,6 +1389,7 @@ where
                 &mut audit,
                 &files,
                 &path,
+                &partner_homes(config)?,
                 *opening,
             )
             .boxed()
@@ -1747,7 +1779,9 @@ where
         None => broker,
     };
     let broker = match federation(config)? {
-        Some(settings) => broker.federation(settings),
+        Some(settings) => broker
+            .federation(settings)
+            .stand_ins(stand_ins(config.federation.as_ref())?),
         None => broker,
     };
     let broker = broker.replacements(replacements(config)?);

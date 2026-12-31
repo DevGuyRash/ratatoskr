@@ -596,10 +596,12 @@ impl BrokerKeys {
         let mut audit =
             crate::audit::AuditStore::open(crate::witnessing::audit_database(witnessing, dir)?)?;
         self.audit_history(&mut audit);
-        self.rotate_beside(dir, cluster, witnessing, audit, cut, now)
+        self.rotate_beside(dir, cluster, witnessing, audit, cut, &[], now)
     }
 
     /// [`Self::rotate`], where the audit log is another directory's, as for an appointed server.
+    /// `appointed` are the spaces it holds by an appointment, whose copies need the old key's word.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn rotate_beside(
         &self,
         dir: &Path,
@@ -607,6 +609,7 @@ impl BrokerKeys {
         witnessing: Option<&crate::witnessing::JournalWitnessing>,
         audit: crate::audit::AuditStore,
         cut: &Cut,
+        appointed: &[(rtk_types::SpaceId, rtk_types::Generation)],
         now: rtk_types::Timestamp,
     ) -> BrokerResult<ServerKeyRotation> {
         let mut material = Material::read(&dir.join(SEED_FILE))?;
@@ -666,6 +669,8 @@ impl BrokerKeys {
         material.history.push(step.clone());
         // Before the keys: a cut without its change is a file nobody asks for.
         cut.write(dir)?;
+        // Afterwards nobody can sign with the old key any more.
+        crate::projection::vouch(dir, self, new.verifying_key(), appointed)?;
         if let Some(mut next) = next {
             if cluster.is_none() {
                 next.history.push(step);
@@ -701,12 +706,16 @@ struct PublicStep {
 pub(crate) struct Former {
     lines: Vec<Vec<PublicStep>>,
     dirs: Vec<PathBuf>,
+    /// What replaced keys of these servers said for the ones after them ([`crate::projection`]).
+    pub(crate) handovers: Vec<rtk_proto::Signed<rtk_proto::SequencerHandover>>,
 }
 
 impl Former {
     pub(crate) fn read(dirs: &[PathBuf]) -> BrokerResult<Self> {
         let mut lines: Vec<Vec<PublicStep>> = Vec::new();
+        let mut handovers = Vec::new();
         for dir in dirs {
+            handovers.extend(crate::projection::vouched(dir)?);
             let steps = if has_seed(dir) {
                 public(&Material::read(&dir.join(SEED_FILE))?.history)
             } else {
@@ -726,6 +735,7 @@ impl Former {
         Ok(Self {
             lines,
             dirs: dirs.to_vec(),
+            handovers,
         })
     }
 

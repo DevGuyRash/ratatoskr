@@ -4032,9 +4032,13 @@ fn invite_by(
     let moves = crate::succession::moves(ctx.tx, space)?;
     let mut appointed_keys = Vec::new();
     for step in &moves {
-        let line = crate::server_keys::line_to(ctx.tx, step.successor)?;
-        if !line.is_empty() {
-            appointed_keys.push(line);
+        let present = crate::server_keys::newest(ctx.tx, step.successor)?;
+        // It is recognized in the plan by the first and answers now under the second.
+        for key in [step.successor, present] {
+            let line = crate::server_keys::line_to(ctx.tx, key)?;
+            if !line.is_empty() && !appointed_keys.contains(&line) {
+                appointed_keys.push(line);
+            }
         }
     }
     let invitation = Invitation {
@@ -6174,9 +6178,17 @@ fn accept_welcome_by(ctx: &mut Ctx<'_>, mut welcome: Welcome, asked: Asked) -> R
     let statement = invitation.statement.clone();
     let sequencer = crate::pair_service::invited(ctx, &statement)?;
     let known = find(ctx.tx, statement.space)?;
-    // Who sequences a space this device has been in stays the same.
-    if known.is_some() && crate::sequencer::partner(ctx.tx, statement.space)? != sequencer {
-        return Err(Outcome::PolicyDenied.into());
+    // Who sequences a space this device has been in stays the same, unless its members appointed
+    // another server while the device was away. The org that it belongs to never changes.
+    if known.is_some() {
+        let held = crate::sequencer::partner(ctx.tx, statement.space)?;
+        let stays = held == sequencer
+            || held.zip(sequencer).is_some_and(|(held, now)| {
+                held.org == now.org && !statement.appointments.is_empty()
+            });
+        if !stays {
+            return Err(Outcome::PolicyDenied.into());
+        }
     }
     // One that stopped only because it missed a control comes back this way, with what it held.
     let behind = known.filter(|record| record.state == SpaceState::Contradicted);

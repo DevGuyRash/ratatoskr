@@ -44,6 +44,13 @@
 //!   Space-scoped secret ends use signed member notices on their own
 //!   bounded lane behind revocations. They replay by member cursor before ordinary
 //!   items, without giving a nonmember peer a copy of the journal.
+//! - **Replacements.** The members of a space can appoint another server of its sequencer's org
+//!   (§18.4). The operator of each partner pins it beside the lost one and says which one it
+//!   `replaces`. It homes nobody: it answers for the spaces it was appointed to, and passes on the
+//!   revocations of the org that its stores hold. Its link asks for no fresh head of the org's log,
+//!   which may have been lost with the home. Every admission still does. A peer's device goes
+//!   through its home to it like to any sequencer, and decides itself, by the votes, whether it
+//!   takes what comes from there.
 //! - **Handles.** A handle of a domain a peer hosts resolves through that peer's KT, by exact
 //!   match, and an unknown name gets the same not-found as any other (§18.1, §13.9).
 //! - **Introductions.** A sender's requests about an introduction to a principal of a peer's org go
@@ -743,10 +750,13 @@ pub(crate) struct Federation {
     /// By the name each one keeps here ([`crate::partner_keys`]). So is everything below that is
     /// filed by peer.
     peers: BTreeMap<BrokerId, Peer>,
+    /// The peers that stand in for another one whose spaces moved to them, with that one's name.
+    stand_ins: BTreeMap<BrokerId, BrokerId>,
     /// The key changes of those peers.
     followed: Arc<PartnerKeys>,
     server: Arc<rustls::ServerConfig>,
-    network: rtk_net::Network,
+    /// How to reach each peer. A replacement can use the lost server's name at another address.
+    networks: BTreeMap<BrokerId, rtk_net::Network>,
     listen: SocketAddr,
     pub(crate) sessions: Arc<Sessions>,
     pub(crate) router: Arc<Router>,
@@ -785,14 +795,14 @@ pub(crate) struct Federation {
 }
 
 /// Resolves only the configured peers' names, to their pinned addresses.
-struct PeerDns(BTreeMap<String, IpAddr>);
+struct PeerDns(String, IpAddr);
 
 impl rtk_net::Dns for PeerDns {
     fn resolve<'a>(
         &'a self,
         host: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<IpAddr>, rtk_net::Error>> + Send + 'a>> {
-        let answer = self.0.get(host).copied();
+        let answer = (self.0 == host).then_some(self.1);
         Box::pin(async move {
             answer
                 .map(|address| vec![address])
@@ -860,6 +870,7 @@ impl Federation {
         }
     }
     /// Federation over `settings`, for the broker that signed `own_statement`.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         settings: FederationSettings,
         clock: Arc<dyn rtk_env::Clock>,
@@ -868,12 +879,12 @@ impl Federation {
         router: Arc<Router>,
         own_statement: crate::wire::Forwarder,
         followed: Arc<PartnerKeys>,
+        replaces: &[(VerifyingKey, VerifyingKey)],
     ) -> BrokerResult<Self> {
         let id = BrokerId::from_key(&own_statement.key);
         let config = |what: &str| BrokerError::Config(format!("federation: {what}"));
         let mut roots = Vec::new();
-        let mut policy = rtk_net::NetworkPolicy::default();
-        let mut names = BTreeMap::new();
+        let mut routes = BTreeMap::new();
         let mut peers = BTreeMap::new();
         let mut peer_heads = BTreeMap::new();
         let mut logs = Vec::new();
@@ -898,6 +909,7 @@ impl Federation {
             roots.extend(peer.roots.iter().cloned());
             let destination = rtk_net::Destination::parse(&peer.url())
                 .map_err(|_| config("unusable peer name"))?;
+            let mut policy = rtk_net::NetworkPolicy::default();
             policy
                 .allowed_ports
                 .insert((rtk_net::Protocol::Wss, peer.address.port()));
@@ -907,13 +919,34 @@ impl Federation {
                     origin: destination.origin().clone(),
                     addresses: [peer.address.ip()].into(),
                 });
-            names.insert(peer.name.clone(), peer.address.ip());
+            routes.insert(
+                name,
+                (policy, PeerDns(peer.name.clone(), peer.address.ip())),
+            );
             if peers.insert(name, peer).is_some() {
                 return Err(config("two entries name the same server"));
             }
         }
         if roots.is_empty() {
             return Err(config("no peer CA configured"));
+        }
+        let mut stand_ins = BTreeMap::new();
+        for (new, lost) in replaces {
+            let [new, lost] = [new, lost].map(|key| followed.with(|known| known.name(key)));
+            if !peers
+                .get(&new)
+                .is_some_and(|peer| peer.orgs.is_empty() && peer.handle_domains.is_empty())
+            {
+                return Err(config(
+                    "a replacement homes nobody, so its entry names no orgs and no handle domains",
+                ));
+            }
+            if new == lost || !peers.get(&lost).is_some_and(|peer| !peer.orgs.is_empty()) {
+                return Err(config(
+                    "`replaces` has to name the key of the lost server, whose entry stays",
+                ));
+            }
+            stand_ins.insert(new, lost);
         }
         let server = rtk_net::tls::server_config(
             &settings.identity,
@@ -928,6 +961,13 @@ impl Federation {
             clock.clone(),
         )
         .map_err(|_| config("unusable TLS identity or peer CA"))?;
+        let networks = routes
+            .into_iter()
+            .map(|(peer, (policy, dns))| {
+                let network = rtk_net::Network::new(policy, Arc::new(dns), client.clone());
+                (peer, network)
+            })
+            .collect();
         let rooms = peers.keys().map(|peer| (*peer, Room::new())).collect();
         Ok(Self {
             id,
@@ -937,9 +977,10 @@ impl Federation {
             peer_heads: Mutex::new(peer_heads),
             logs,
             peers,
+            stand_ins,
             followed,
             server,
-            network: rtk_net::Network::new(policy, Arc::new(PeerDns(names)), client),
+            networks,
             listen: settings.listen,
             sessions,
             router,
@@ -963,11 +1004,30 @@ impl Federation {
     }
 
     /// Whether `peer` is pinned to speak for `org` (it homes the org's principals, or relays
-    /// for the broker that does).
+    /// for the broker that does, or took over spaces from it).
     pub(crate) fn speaks_for(&self, peer: BrokerId, org: OrgId) -> bool {
-        self.peers
-            .get(&peer)
-            .is_some_and(|pinned| pinned.orgs.contains(&org))
+        let speaks = |peer| {
+            self.peers
+                .get(peer)
+                .is_some_and(|pinned| pinned.orgs.contains(&org))
+        };
+        speaks(&peer) || self.stand_ins.get(&peer).is_some_and(speaks)
+    }
+
+    /// The keys that a completed admission can carry when `peer` shows it: its own, and those of
+    /// the server whose spaces moved to it (§18.4). An admission outlives the move.
+    pub(crate) fn admission_keys(&self, peer: BrokerId) -> Vec<VerifyingKey> {
+        let mut keys = self.peer_line(peer);
+        // A replacement can have been replaced itself, so the others count as well.
+        if let Some(lost) = self.stand_ins.get(&peer) {
+            for (other, _) in self.stand_ins.iter().filter(|(_, of)| *of == lost) {
+                if *other != peer {
+                    keys.extend(self.peer_line(*other));
+                }
+            }
+            keys.extend(self.peer_line(*lost));
+        }
+        keys
     }
 
     /// The peer that homes `org`, if any.
@@ -1815,7 +1875,7 @@ impl Federation {
         crate::identity_admission::permits(
             &admission,
             home,
-            &self.peer_line(peer),
+            &self.admission_keys(peer),
             recipient,
             space,
         )
@@ -2591,7 +2651,8 @@ where
         let connected = async {
             let destination = rtk_net::Destination::parse(&url).ok()?;
             let ws = federation
-                .network
+                .networks
+                .get(&peer)?
                 .connect_websocket(destination, link_limits(), rtk_net::SendProgress::default())
                 .await
                 .ok()?;
@@ -3155,6 +3216,13 @@ where
     {
         return false;
     }
+    if !shared.appointed.is_empty() && asks_a_home(&message) {
+        // The log in these stores ended with the lost server. No answer is no word about anybody.
+        if let PeerMessage::Lookup { id, .. } = message {
+            federation.notify(peer, PeerMessage::LookupUnavailable { id });
+        }
+        return true;
+    }
     if federation.members_only() && !for_agreement(&message) {
         // Unanswered. The link begins anew once this broker serves.
         return true;
@@ -3284,6 +3352,8 @@ where
                 let Ok(here) = crate::space::exists(&shared, space).await else {
                     return;
                 };
+                // The stores of a replacement hold more than what moved to it.
+                let here = here && !shared.elsewhere(space);
                 let relays = if here {
                     Some(0)
                 } else if path.len() < usize::from(MAX_HOPS) {
@@ -3626,7 +3696,7 @@ where
                 let check = async {
                     shared.journals.require_not_fail_closed()?;
                     let home = federation.peer_line(peer);
-                    let key = shared.keys.own_line();
+                    let key = shared.sequencer_keys();
                     if !federation.stands_for(&question.home, peer)
                         || question.sequencer != shared.broker_id()
                     {
@@ -3776,6 +3846,17 @@ where
         }
     }
     true
+}
+
+/// Whether only the home of a person can answer `message`, which a replacement is not (§18.4).
+fn asks_a_home(message: &PeerMessage) -> bool {
+    matches!(
+        message,
+        PeerMessage::CheckRelay { .. }
+            | PeerMessage::ValidateAdmission { .. }
+            | PeerMessage::AdmittedJournalRead { .. }
+            | PeerMessage::Lookup { .. }
+    )
 }
 
 /// What a peer's device hears when its request was refused with `error` before anything began. What
@@ -4728,6 +4809,7 @@ impl Fetch {
             Arc::new(PartnerKeys::open(
                 &config.state.dir.join(crate::mirror::DIRECTORY),
             )?),
+            &[],
         )?;
         let peer = links.followed.with(|known| known.name(&pinned));
         if links.require_trust(peer).is_err() {
@@ -4743,7 +4825,9 @@ impl Fetch {
         let destination =
             rtk_net::Destination::parse(&url).map_err(|_| BrokerError::Failed("mirror address"))?;
         let ws = links
-            .network
+            .networks
+            .get(&peer)
+            .ok_or(BrokerError::Failed("mirror address"))?
             .connect_websocket(destination, link_limits(), rtk_net::SendProgress::default())
             .await
             .map_err(|_| BrokerError::Failed("mirror connection"))?;

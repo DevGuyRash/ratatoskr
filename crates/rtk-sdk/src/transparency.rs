@@ -885,7 +885,7 @@ impl Endpoint {
             )
             .await?
         {
-            self.follow_partner_keys(org, news).await?;
+            self.follow_partner_keys(org, None, news).await?;
         }
         let (known, trust, conflict) = self
             .run(move |ctx| {

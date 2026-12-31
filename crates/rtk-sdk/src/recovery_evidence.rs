@@ -162,6 +162,19 @@ pub(crate) fn one_space(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<DeviceState
     })
 }
 
+fn named_by(tx: &crate::store::Tx<'_>, partner: &Partner) -> Result<Vec<u8>> {
+    let partner = crate::sequencer::kept_under(tx, partner)?;
+    Ok([ANSWERED, partner.as_slice()].concat())
+}
+
+/// The number above this device's own that the broker of `partner` named, after which the device
+/// already began anew there.
+pub(crate) fn partner_named(tx: &crate::store::Tx<'_>, partner: &Partner) -> Result<u64> {
+    Ok(tx
+        .get(kind::SINGLETON, &named_by(tx, partner)?)?
+        .unwrap_or(0))
+}
+
 /// The broker has this device's state `generation` on record.
 pub(crate) fn confirmed(tx: &crate::store::Tx<'_>, generation: u64) -> Result<()> {
     let known: Option<u64> = tx.get(kind::SINGLETON, CONFIRMED)?;
@@ -410,8 +423,7 @@ impl Endpoint {
             }
             require_current(ctx, value.at)?;
             let local = local_state(ctx, Some(&partner))?;
-            let seen = [ANSWERED, partner.org.as_bytes()].concat();
-            let answered: u64 = ctx.tx.get(kind::SINGLETON, &seen)?.unwrap_or(0);
+            let answered = partner_named(ctx.tx, &partner)?;
             let mut older = value.generation > local.generation.max(answered);
             for (space, epoch) in &local.epochs {
                 let told = value
@@ -424,7 +436,8 @@ impl Endpoint {
             if older {
                 crate::rejoin::give_up_with(ctx, &partner)?;
                 let told = value.generation.max(answered);
-                ctx.tx.put(kind::SINGLETON, &seen, &told)?;
+                ctx.tx
+                    .put(kind::SINGLETON, &named_by(ctx.tx, &partner)?, &told)?;
             }
             crate::sequencer::compared(ctx, &partner);
             Ok(())
@@ -601,7 +614,7 @@ impl crate::BrokerClient {
                         Some(only) => space.space == only,
                         None => {
                             !crate::succession::retired(ctx.tx, space.space)?
-                                && crate::succession::current(ctx.tx, space.space)?.is_none()
+                                && crate::succession::session_key(ctx.tx, space.space)?.is_none()
                         }
                     };
                     if here && space.state == crate::SpaceState::Active {

@@ -1390,7 +1390,7 @@ impl EffectRunner {
         let space = decision.space;
         let (plan, _) = self.endpoint.appointed_space(space).await?;
         let destination = decision.destination.ok_or(Outcome::Fenced)?;
-        if Some(destination) != client.successor_space
+        if client.successor_space != self.endpoint.session_of(destination).await?
             || self.endpoint.archive_holder(space).await? != Some(destination)
         {
             return Err(Outcome::Fenced.into());
@@ -1542,6 +1542,11 @@ impl EffectRunner {
         observed: &Observation,
     ) -> Result<Signed<rtk_proto::ReconciliationCommit>> {
         let event = EvidenceEvent::Reconciliation(observed.record.clone()).dedup_key()?;
+        let destination = self
+            .endpoint
+            .archive_holder(space)
+            .await?
+            .ok_or(Outcome::Fenced)?;
         let reply = client
             .domain_request(
                 rtk_proto::caps::SIGNATURE_BINDING
@@ -1550,7 +1555,7 @@ impl EffectRunner {
                 rtk_broker::succession::fresh::SETTLE.into(),
                 rtk_broker::succession::fresh::Settlement {
                     source: space,
-                    destination: client.successor_space.ok_or(Outcome::Fenced)?,
+                    destination,
                     agreement: plan
                         .agreement_id()
                         .map_err(|_| SdkError::Outcome(Outcome::Fenced))?,
@@ -1828,8 +1833,13 @@ impl EffectRunner {
     ) -> Result<Signed<rtk_proto::ReconciliationCommit>> {
         let _guard = self.lock(space, request).await;
         let (plan, _) = self.endpoint.appointed_space(space).await?;
+        let holder = self
+            .endpoint
+            .archive_holder(space)
+            .await?
+            .ok_or(Outcome::Fenced)?;
         if self.endpoint.retired_destination(space).await? != Some(plan.destination)
-            || client.successor_space != self.endpoint.archive_holder(space).await?
+            || client.successor_space != self.endpoint.session_of(holder).await?
         {
             return Err(Outcome::Fenced.into());
         }

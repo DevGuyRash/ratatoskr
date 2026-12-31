@@ -701,7 +701,7 @@ impl crate::BrokerClient {
                     let served = match only {
                         Some(own) => own == space,
                         None => {
-                            crate::succession::current(ctx.tx, space)?.is_none()
+                            crate::succession::session_key(ctx.tx, space)?.is_none()
                                 && crate::sequencer::partner(ctx.tx, space)?.is_none()
                         }
                     };

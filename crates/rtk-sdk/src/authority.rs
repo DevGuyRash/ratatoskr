@@ -977,6 +977,9 @@ impl Endpoint {
     /// ([`follow_partners`](crate::BrokerClient::follow_partners)) for the spaces it sequences.
     pub async fn partners_due(&self) -> Result<bool> {
         self.run(|ctx| {
+            if !crate::succession::awaited(ctx)?.is_empty() {
+                return Ok(true);
+            }
             for partner in crate::sequencer::partners(ctx)? {
                 if !crate::sequencer::is_compared(ctx, &partner)
                     || crate::facts::partner_due(ctx.tx, ctx.now, &partner)?

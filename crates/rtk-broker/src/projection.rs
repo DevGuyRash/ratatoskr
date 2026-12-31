@@ -66,14 +66,53 @@ pub(crate) async fn hand_over(
     Ok(())
 }
 
-/// [`hand_over`], from a server to itself under the key that replaced `old`.
-pub(crate) async fn renew(
-    tx: &mut impl rtk_store::ApplyTxn,
+/// The words of a server's replaced keys for the ones after them, beside its keys. They are signed
+/// before the change, because the old key is gone after it, and reach the stores at the next start.
+const VOUCHED_FILE: &str = "key-handovers.rce";
+
+/// [`hand_over`], from a server to itself under the key that is about to replace `old`.
+pub(crate) fn vouch(
+    dir: &std::path::Path,
     old: &BrokerKeys,
-    space: SpaceId,
     successor: VerifyingKey,
-    generation: Generation,
+    spaces: &[(SpaceId, Generation)],
 ) -> BrokerResult<()> {
+    if spaces.is_empty() {
+        return Ok(());
+    }
+    let mut kept = vouched(dir)?;
+    for (space, generation) in spaces {
+        kept.push(Signed::sign(
+            SequencerHandover {
+                source: SequencerHandover::source(*space)?,
+                former: old.verifying_key(),
+                successor,
+                generation: *generation,
+            },
+            old.signing(),
+        )?);
+    }
+    crate::witnessing::persist(&dir.join(VOUCHED_FILE), &encode(&kept)?)
+}
+
+/// What [`vouch`] kept in `dir`.
+pub(crate) fn vouched(dir: &std::path::Path) -> BrokerResult<Vec<Signed<SequencerHandover>>> {
+    match std::fs::read(dir.join(VOUCHED_FILE)) {
+        Ok(bytes) => decode(&bytes),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(_) => Err(BrokerError::Failed("cannot read the key handovers")),
+    }
+}
+
+/// Put what [`vouch`] kept about `space` into the stores. A change that ended before its new key
+/// was written names a key that this server never had, and is left out.
+pub(crate) async fn take_vouched(
+    tx: &mut impl rtk_store::ApplyTxn,
+    space: SpaceId,
+    keys: &BrokerKeys,
+    vouched: &[Signed<SequencerHandover>],
+) -> BrokerResult<bool> {
+    let source = SequencerHandover::source(space)?;
     let table = StateTable::Registers;
     let mut kept: Vec<Signed<SequencerHandover>> = tx
         .get_sequenced(table, handovers_key())
@@ -82,18 +121,23 @@ pub(crate) async fn renew(
         .map(decode)
         .transpose()?
         .unwrap_or_default();
-    kept.push(Signed::sign(
-        SequencerHandover {
-            source: SequencerHandover::source(space)?,
-            former: old.verifying_key(),
-            successor,
-            generation,
-        },
-        old.signing(),
-    )?);
+    let held = kept.len();
+    for word in vouched {
+        let of = &word.statement;
+        if of.source == source
+            && keys.is_own(&of.successor)
+            && word.verify(&of.former).is_ok()
+            && !kept.contains(word)
+        {
+            kept.push(word.clone());
+        }
+    }
+    if kept.len() == held {
+        return Ok(false);
+    }
     tx.put_sequenced(table, handovers_key(), encode(&kept)?)
         .await?;
-    Ok(())
+    Ok(true)
 }
 
 /// This server's own answer, or `None` where it does not sequence the space of the originals.

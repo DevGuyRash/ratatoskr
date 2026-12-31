@@ -3,7 +3,9 @@
 //! vote. Neither a report nor a vote is consent to join the new group.
 mod admission;
 mod home;
-pub(crate) use admission::{agreed_add, agreed_snapshot, consume, handover, invited};
+pub(crate) use admission::{
+    agreed_add, agreed_snapshot, consume, handover, invited, opened_with,
+};
 pub(crate) use home::{record_home, require_home};
 mod rules;
 use super::{INSPECTION_LIFETIME, VOTE, ballot_ready, membership, refused};
@@ -478,6 +480,20 @@ impl Endpoint {
     /// Current holder of the retired space's evidence and file duties.
     pub async fn archive_holder(&self, source: SpaceId) -> Result<Option<SpaceId>> {
         self.run(move |ctx| Ok(super::archive(ctx.tx, source)?.map(|(holder, _, _)| holder)))
+            .await
+    }
+
+    /// Whether the own home, which still serves, vouches for the organizer of the group `destination`:
+    /// a partner's server ordered the space that it goes on from.
+    pub async fn opens_beside_home(&self, destination: SpaceId) -> Result<bool> {
+        self.run(move |ctx| Ok(opened_with(ctx, destination)?.is_some()))
+            .await
+    }
+
+    /// The space whose own session reaches the server of `held`. None where the home session does,
+    /// because a partner's server ordered the space before.
+    pub async fn session_of(&self, held: SpaceId) -> Result<Option<SpaceId>> {
+        self.run(move |ctx| Ok((!sequencer::through_home(ctx.tx, held)?).then_some(held)))
             .await
     }
 

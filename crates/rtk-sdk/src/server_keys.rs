@@ -391,10 +391,12 @@ impl Endpoint {
 
     /// Follow the partner `org`'s server by what it shows beside its public log. Its people's
     /// administrator signed the pins this starts from, and its log's witnesses are those the list
-    /// names.
+    /// names. For one that members `appointed` to a space of that org it starts from the key they
+    /// voted for (§18.4).
     pub(crate) async fn follow_partner_keys(
         &self,
         org: rtk_types::OrgId,
+        appointed: Option<VerifyingKey>,
         news: Vec<u8>,
     ) -> Result<()> {
         let news = KeyNews::decode(&news).map_err(|_| Outcome::SignatureInvalid)?;
@@ -403,7 +405,7 @@ impl Endpoint {
                 let listed = crate::partner::find(ctx.tx, org)?.ok_or(Outcome::NotAdmitted)?;
                 let steps = news
                     .follow(
-                        &listed.broker.broker,
+                        &appointed.unwrap_or(listed.broker.broker),
                         &listed.kt.origin,
                         &listed.kt.witnesses,
                         ctx.now,

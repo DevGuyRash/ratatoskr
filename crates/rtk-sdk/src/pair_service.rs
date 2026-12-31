@@ -228,10 +228,11 @@ pub(crate) fn invited(
     if space(ctx.tx)? == Some(invitation.space) {
         return Err(Outcome::Fenced.into());
     }
-    if !crate::succession::invited_moves(ctx, invitation)?.is_empty()
-        || crate::succession::invited(ctx, invitation)?
-    {
-        return Ok(None);
+    if let Some((_, partner)) = crate::succession::invited_to(ctx, invitation)? {
+        return Ok(partner);
+    }
+    if crate::succession::invited(ctx, invitation)? {
+        return crate::succession::opened_with(ctx, invitation.space);
     }
     crate::sequencer::named(ctx, invitation.sequencer)
 }

@@ -584,8 +584,11 @@ pub(crate) fn refuse_welcome(ctx: &Ctx<'_>, welcome: &crate::Welcome) -> Result<
     if is_member(ctx, space)? || invitation.invitee != ctx.principal()? {
         return Err(Outcome::CasConflict.into());
     }
-    let partner = crate::sequencer::named(ctx, invitation.sequencer)?;
-    let key = partner.map_or(ctx.inner.trust.broker, |p| p.key);
+    let key = match crate::succession::invited_to(ctx, invitation)? {
+        Some((key, _)) => key,
+        None => crate::sequencer::named(ctx, invitation.sequencer)?
+            .map_or(ctx.inner.trust.broker, |partner| partner.key),
+    };
     let commit = welcome.commit.verify(&key)?;
     let header = &welcome.commit_header.statement;
     let inviter = facts::load(ctx.tx, invitation.inviter)?.ok_or(Outcome::PolicyInputStale)?;

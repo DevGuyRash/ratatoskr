@@ -62,10 +62,6 @@ pub enum HistoryGap {
     )]
     EarlierServer,
     #[error(
-        "A partner organization's server orders this conversation. Its replacement can be reached only by that organization's own devices. You can still read what this device holds. To go on together, start a new conversation with rtk space create on a working server and invite the others."
-    )]
-    PartnerServer,
-    #[error(
         "The lost server had replaced its signing key, and this device had not heard of it. Independent witnesses confirm such a change, and only the server could show their word. Ask its operator for the signed change and take it with rtkd server follow-keys. Then try again."
     )]
     ServerKey,
@@ -140,7 +136,7 @@ impl rtk_types::HasOutcome for HistoryGap {
             Self::PartnerReturn => Outcome::JournalUnavailable,
             Self::ServerKey => Outcome::PolicyInputStale,
             Self::Guest | Self::RevokedMember | Self::Auditor => Outcome::PolicyDenied,
-            Self::Prepared | Self::PartnerServer => Outcome::CapabilityAbsent,
+            Self::Prepared => Outcome::CapabilityAbsent,
             Self::LeftOut => Outcome::NotAdmitted,
             Self::Different { .. } => Outcome::HeaderMismatch,
             Self::Unverified { .. } | Self::Admission { .. } => Outcome::DependencyMissing,
@@ -2392,6 +2388,10 @@ where
 
 /// Authenticated WSS query by a voter. No caller supplies a key or a roster.
 pub const INSTALLED: &str = "succession.installed";
+
+/// A member asks for the signed key changes of the server that a space moved to. The devices of
+/// another org reach it through their home, so they see no handshake of its own that shows them.
+pub const KEYS: &str = "succession.keys";
 
 /// A member asks what the attachments of earlier messages lost with the move (§18.4).
 /// The answer counts. It names no file, no message and nobody else's upload.

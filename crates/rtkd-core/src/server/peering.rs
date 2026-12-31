@@ -12,6 +12,9 @@
 //! DIR/broker/peering/<generation>/  what it pins of one partner
 //! ```
 //!
+//! A partner's space can move to another server of its org after the first is lost (§18.4).
+//! [`replace_server`] pins that one beside the lost server, in a directory of the same kind.
+//!
 //! Only the directories named by the installed broker.toml count. Replacing that
 //! one file switches every reader to the new set of pins on its next start.
 use super::{Layout, issue_as, path_text, quoted, upkeep};
@@ -46,6 +49,18 @@ struct Peering {
     /// PEM.
     certificate_authority: String,
 }
+
+/// A partner's server that members appointed after its first, with the pins of its listener.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Replacement {
+    version: u32,
+    organization: OrgId,
+    /// The server's public key, in hex.
+    key: String,
+}
+
+const REPLACEMENT: &str = "replacement.toml";
 
 impl Layout {
     /// What the operator hands to a partner beside the connection file.
@@ -88,7 +103,7 @@ pub fn open(layout: &Layout, listen: SocketAddr, address: SocketAddr) -> Result<
     };
     let text = toml::to_string(&peering).map_err(|_| Error::malformed("peering file"))?;
     replace(&layout.root, PEERING, text.as_bytes())?;
-    configure(layout, partners(layout)?)
+    configure(layout, partners(layout)?, replacements(layout)?)
 }
 
 pub(super) fn own_name(connection: &Connection) -> Result<String> {
@@ -214,7 +229,7 @@ pub async fn add(
     rtk_env::failpoint!("server.peer.staged").map_err(domain)?;
     // A sync error can follow the rename. Never drop a possibly live directory.
     next.push((stage.keep(), partner.clone()));
-    configure(layout, next)?;
+    configure(layout, next, replacements(layout)?)?;
     rtk_env::log::note!(
         Info,
         rtk_env::log::Step::Operator,
@@ -256,7 +271,9 @@ pub fn remove(layout: &Layout, org: OrgId) -> Result<()> {
             "this server does not peer with that organization",
         ));
     }
-    configure(layout, next)?;
+    let mut replaced = replacements(layout)?;
+    replaced.retain(|(_, one)| one.organization != org);
+    configure(layout, next, replaced)?;
     rtk_env::log::note!(
         Info,
         rtk_env::log::Step::Operator,
@@ -264,6 +281,106 @@ pub fn remove(layout: &Layout, org: OrgId) -> Result<()> {
         org
     );
     Ok(())
+}
+
+/// Reach the server that members of shared spaces appointed after the one of `org` was lost (§18.4).
+/// `peering` is that server's own file, and `key` its public key, which the person compared with its
+/// operator. It vouches for nobody: the entry of the lost server stays, with the log it is pinned by.
+pub fn replace_server(layout: &Layout, org: OrgId, peering: &Path, key: &str) -> Result<()> {
+    layout.require()?;
+    let key = key.trim().to_ascii_lowercase();
+    let own = layout.read_connection()?;
+    let bytes: [u8; 32] = data_encoding::HEXLOWER
+        .decode(key.as_bytes())
+        .ok()
+        .and_then(|bytes| bytes.try_into().ok())
+        .ok_or_else(|| Error::malformed("the replacement's key"))?;
+    let server = rtk_crypto::VerifyingKey::from_bytes(&bytes).map_err(domain)?;
+    let reached = read_peering(peering)?;
+    if reached.organization != org.to_string() {
+        return Err(Error::refused(
+            Outcome::PolicyDenied,
+            "the peering file is another organization's",
+        ));
+    }
+    rtk_sdk::provision::certificate_from_pem(&reached.certificate_authority).map_err(domain)?;
+    if !layout.peers().try_exists()? {
+        return Err(Error::refused(Outcome::NotFound, "no partners installed"));
+    }
+    let _lock = layout.lock_peers()?;
+    let partners = partners(layout)?;
+    let Some((_, lost)) = partners.iter().find(|(_, p)| p.broker.anchor.org == org) else {
+        return Err(Error::refused(
+            Outcome::NotFound,
+            "this server does not peer with that organization. Keep the lost server's entry: its organization is known by it",
+        ));
+    };
+    if [lost.broker.broker, own.broker.broker].contains(&server) {
+        return Err(Error::refused(
+            Outcome::PolicyDenied,
+            "a replacement has a key of its own, and this one is already in use here",
+        ));
+    }
+    let mut next = replacements(layout)?;
+    next.retain(|(_, one)| one.key != key);
+    let stage = tempfile::Builder::new()
+        .prefix("pins-")
+        .tempdir_in(layout.peers())?;
+    let directory = stage.path().to_owned();
+    rtk_ipc::ensure_secure_socket_dir(&directory)?;
+    let replacement = Replacement {
+        version: 1,
+        organization: org,
+        key,
+    };
+    let text = |value: std::result::Result<String, toml::ser::Error>| {
+        value.map_err(|_| Error::malformed("replacement file"))
+    };
+    let pins = [
+        (REPLACEMENT, text(toml::to_string(&replacement))?),
+        (PEERING, text(toml::to_string(&reached))?),
+        ("ca.pem", reached.certificate_authority),
+    ];
+    for (file, contents) in pins {
+        replace(&directory, file, contents.as_bytes())?;
+    }
+    rtk_crypto::private_fs::sync_directory(layout.peers())?;
+    next.push((stage.keep(), replacement));
+    configure(layout, partners, next)?;
+    rtk_env::log::note!(
+        Info,
+        rtk_env::log::Step::Operator,
+        "pinned the replacement of a partner's lost server",
+        org
+    );
+    Ok(())
+}
+
+/// The committed replacements, found the same way as [`partners`].
+fn replacements(layout: &Layout) -> Result<Vec<(PathBuf, Replacement)>> {
+    let text = std::fs::read_to_string(layout.broker_configuration())?;
+    let config = rtk_broker::BrokerConfig::parse(&text).map_err(domain)?;
+    let peers = config.federation.into_iter().flat_map(|own| own.peers);
+    peers
+        .filter(|peer| peer.replaces.is_some())
+        .map(|peer| {
+            let wrong = || Error::malformed("replacement entry");
+            let relative = peer.ca.strip_prefix(DIRECTORY).map_err(|_| wrong())?;
+            let mut parts = relative.components();
+            let (Some(std::path::Component::Normal(name)), Some(_), None) =
+                (parts.next(), parts.next(), parts.next())
+            else {
+                return Err(wrong());
+            };
+            let directory = layout.peers().join(name);
+            let text = std::fs::read_to_string(directory.join(REPLACEMENT))?;
+            let one: Replacement = toml::from_str(&text).map_err(|_| wrong())?;
+            if one.version != 1 || one.key != peer.key {
+                return Err(wrong());
+            }
+            Ok((directory, one))
+        })
+        .collect()
 }
 
 /// Use the same committed paths as the broker. Staged and retired directories
@@ -296,7 +413,11 @@ pub(super) fn partners(layout: &Layout) -> Result<Vec<(PathBuf, Connection)>> {
 }
 
 /// Write what the broker is told of its partners.
-fn configure(layout: &Layout, mut installed: Vec<(PathBuf, Connection)>) -> Result<()> {
+fn configure(
+    layout: &Layout,
+    mut installed: Vec<(PathBuf, Connection)>,
+    mut replaced: Vec<(PathBuf, Replacement)>,
+) -> Result<()> {
     let rearranged = || {
         Error::refused(
             Outcome::PolicyDenied,
@@ -316,24 +437,47 @@ fn configure(layout: &Layout, mut installed: Vec<(PathBuf, Connection)>) -> Resu
         }
     }
     let mut section = String::new();
+    let named = |directory: &Path| {
+        let name = directory.file_name().and_then(|name| name.to_str());
+        name.map(ToOwned::to_owned)
+            .ok_or_else(|| Error::malformed("partner directory"))
+    };
+    let key_of = |partner: &Connection| {
+        data_encoding::HEXLOWER.encode(&partner.broker.broker.to_bytes())
+    };
+    let homes: BTreeMap<_, _> = installed
+        .iter()
+        .map(|(_, p)| (p.broker.anchor.org, key_of(p)))
+        .collect();
     installed.sort_by_key(|(_, p)| p.broker.anchor.org);
     for (directory, partner) in installed {
-        let name = directory
-            .file_name()
-            .and_then(|name| name.to_str())
-            .ok_or_else(|| Error::malformed("partner directory"))?;
+        let name = named(&directory)?;
         let at = |file: &str| quoted(&format!("{DIRECTORY}/{name}/{file}"));
         let peering = read_peering(&directory.join(PEERING))?;
         anchors.push(at("anchor.rce"));
         section.push_str(&format!(
             "\n[[federation.peers]]\nkey = \"{key}\"\nname = {peer}\naddress = \"{address}\"\nca = {ca}\norgs = [\"{org}\"]\nhandle_domains = [{domains}]\nkt = {kt}\n",
-            key = data_encoding::HEXLOWER.encode(&partner.broker.broker.to_bytes()),
+            key = key_of(&partner),
             peer = quoted(&peering.name),
             address = peering.address,
             ca = at("ca.pem"),
             org = partner.broker.anchor.org,
             domains = partner.domain().map(quoted).unwrap_or_default(),
             kt = at("kt.rce"),
+        ));
+    }
+    replaced.sort_by(|(_, a), (_, b)| (a.organization, &a.key).cmp(&(b.organization, &b.key)));
+    for (directory, one) in replaced {
+        let peering = read_peering(&directory.join(PEERING))?;
+        let lost = homes
+            .get(&one.organization)
+            .ok_or_else(|| Error::malformed("replacement without its partner"))?;
+        section.push_str(&format!(
+            "\n[[federation.peers]]\nkey = \"{key}\"\nreplaces = \"{lost}\"\nname = {peer}\naddress = \"{address}\"\nca = {ca}\norgs = []\n",
+            key = one.key,
+            peer = quoted(&peering.name),
+            address = peering.address,
+            ca = quoted(&format!("{DIRECTORY}/{}/ca.pem", named(&directory)?)),
         ));
     }
     let mut lines = 0;

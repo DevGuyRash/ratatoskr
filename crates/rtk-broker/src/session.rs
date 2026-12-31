@@ -64,6 +64,7 @@ pub(crate) fn is_core(cap: &str, op: &str) -> bool {
                 | "endpoint.startup"
                 | crate::succession::INSTALLED
                 | crate::succession::FILES
+                | crate::succession::KEYS
                 | crate::succession::fresh::SETTLE
                 | crate::endpoint_state::REJOIN_POINT
                 | "endpoint.checkpoint"
@@ -198,6 +199,7 @@ pub(crate) fn only_asks(cap: &str, op: &str) -> bool {
                 | "burn.sync"
                 | crate::burn_feed::CLOSED
                 | crate::succession::FILES
+                | crate::succession::KEYS
         ),
         caps::EVIDENCE_JOURNAL => op == wire::ops::APPROVAL_CONSUMPTION,
         AUTHORITY_CAP => matches!(
@@ -3543,6 +3545,14 @@ where
                 ..frame
             }])
         }
+        (caps::SIGNATURE_BINDING, crate::succession::KEYS) => {
+            let space = wire::decode(&frame.body)?;
+            member_of(shared, &caller, space).await?;
+            Ok(vec![Frame {
+                body: crate::KeyNews::of(shared)?,
+                ..frame
+            }])
+        }
         (caps::SIGNATURE_BINDING, crate::succession::FILES) => {
             let space = wire::decode(&frame.body)?;
             member_of(shared, &caller, space).await?;
@@ -5465,7 +5475,10 @@ pub fn spaces_of(frame: &Frame) -> Option<Vec<SpaceId>> {
                 .statement
                 .destination
         }
-        (caps::SIGNATURE_BINDING, crate::succession::INSTALLED | crate::succession::FILES) => {
+        (
+            caps::SIGNATURE_BINDING,
+            crate::succession::INSTALLED | crate::succession::FILES | crate::succession::KEYS,
+        ) => {
             wire::decode::<SpaceId>(&frame.body).ok()?
         }
         #[cfg(feature = "gateway-links")]

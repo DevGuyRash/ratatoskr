@@ -36,17 +36,36 @@ pub(crate) struct Partner {
     pub key: VerifyingKey,
 }
 
-/// The partner whose broker sequences `space`; `None` for the home broker.
+/// The partner whose broker sequences `space`; `None` for the home broker. Where its members
+/// appointed another server (§18.4) that one is meant, with the org the space belongs to. So it is
+/// for the record of a space that goes on as a new group: the group's server keeps it.
 pub(crate) fn partner(tx: &Tx<'_>, space: SpaceId) -> Result<Option<Partner>> {
     let partner: Option<Partner> = tx.get(ELSEWHERE, space.as_bytes())?;
     partner
         .map(|partner| {
-            Ok(Partner {
-                key: crate::server_keys::newest(tx, partner.key)?,
-                ..partner
-            })
+            let kept = crate::succession::archive(tx, space)?.map(|(_, _, key)| key);
+            let key = match kept.map_or_else(|| crate::succession::current(tx, space), |k| Ok(Some(k)))? {
+                Some(key) => key,
+                None => crate::server_keys::newest(tx, partner.key)?,
+            };
+            Ok(Partner { key, ..partner })
         })
         .transpose()
+}
+
+/// The present key of the server that sequenced `space` before any appointment, where a partner's
+/// did.
+fn first_partner_key(tx: &Tx<'_>, space: SpaceId) -> Result<Option<VerifyingKey>> {
+    tx.get::<Partner>(ELSEWHERE, space.as_bytes())?
+        .map(|partner| crate::server_keys::newest(tx, partner.key))
+        .transpose()
+}
+
+/// Whether the home session carries `space` although its own broker does not sequence it. The home
+/// broker passes the requests on, also to a server that the members appointed later. A space of the
+/// own org that moved has a session of its own instead ([`crate::succession::uses_session`]).
+pub(crate) fn through_home(tx: &Tx<'_>, space: SpaceId) -> Result<bool> {
+    tx.exists(ELSEWHERE, space.as_bytes())
 }
 
 /// The key `space`'s sequencer signs with.
@@ -54,7 +73,7 @@ pub(crate) fn key_in(tx: &Tx<'_>, trust: &TrustAnchors, space: SpaceId) -> Resul
     if let Some(key) = crate::succession::current(tx, space)? {
         return Ok(key);
     }
-    Ok(partner(tx, space)?.map_or(trust.broker, |partner| partner.key))
+    Ok(first_partner_key(tx, space)?.unwrap_or(trust.broker))
 }
 
 /// [`key_in`], for a running transaction.
@@ -90,7 +109,8 @@ fn sequenced_by(ctx: &Ctx<'_>, space: SpaceId, seq: rtk_types::Seq) -> Result<Ve
     let current = match moves.last() {
         Some(m) => m.successor,
         None => crate::succession::current(ctx.tx, space)?
-            .unwrap_or(partner(ctx.tx, space)?.map_or(ctx.inner.trust.broker, |p| p.key)),
+            .or(first_partner_key(ctx.tx, space)?)
+            .unwrap_or(ctx.inner.trust.broker),
     };
     Ok(rtk_retention::integrity::annotation_key(
         seq,
@@ -138,12 +158,50 @@ pub(crate) fn held(ctx: &Ctx<'_>, space: SpaceId) -> Result<Option<Outcome>> {
     })
 }
 
-/// Whether the installed list names `partner` with the key it has here.
+/// Whether the installed list names `partner` with the key it has here, or names its org and the
+/// members of one of that org's spaces appointed the key ([`appointed`]).
 pub(crate) fn listed(tx: &Tx<'_>, partner: &Partner) -> Result<bool> {
     let Some(listed) = crate::partner::find(tx, partner.org)? else {
         return Ok(false);
     };
-    Ok(crate::server_keys::newest(tx, listed.broker.broker)? == partner.key)
+    Ok(
+        crate::server_keys::newest(tx, listed.broker.broker)? == partner.key
+            || appointed(tx, partner)?,
+    )
+}
+
+/// Whether the members of a space that `partner`'s org sequenced appointed the server with this key.
+/// Their votes stand in place of the list: a list that names the lost server cannot name this one.
+fn appointed(tx: &Tx<'_>, partner: &Partner) -> Result<bool> {
+    Ok(appointed_to(tx, partner)?.is_some())
+}
+
+/// A space whose members appointed `partner`'s server.
+pub(crate) fn appointed_to(tx: &Tx<'_>, partner: &Partner) -> Result<Option<SpaceId>> {
+    for (id, held) in tx.scan::<Partner>(ELSEWHERE, &[])? {
+        let space = SpaceId::from_bytes(crate::store::exact(&id, "space of a partner")?);
+        if held.org == partner.org
+            && crate::succession::current(tx, space)? == Some(partner.key)
+        {
+            return Ok(Some(space));
+        }
+    }
+    Ok(None)
+}
+
+/// Under which name everything is kept that counts for one server of a partner: how far its feeds
+/// were read, and what it knew of this device. One org can have several, the listed one and those
+/// that members appointed. Each has journals of its own, so none may speak for another. The name
+/// of an appointed one stays when it changes its key.
+pub(crate) fn kept_under(tx: &Tx<'_>, partner: &Partner) -> Result<Vec<u8>> {
+    let mut name = partner.org.as_bytes().to_vec();
+    if appointed(tx, partner)? {
+        let first = crate::server_keys::led_to(tx, partner.key)?
+            .first()
+            .map_or(partner.key, |change| change.previous);
+        name.extend_from_slice(&first.to_bytes());
+    }
+    Ok(name)
 }
 
 /// The spaces that wait for a partner's broker ([`followed`]).
@@ -254,7 +312,7 @@ pub(crate) fn is_compared(ctx: &Ctx<'_>, partner: &Partner) -> bool {
         .contains(&BrokerId::from_key(&partner.key))
 }
 
-/// The partner that `named`, the sequencer an invitation names, belongs to; `None` for the home
+/// The partner that `named`, a sequencer an invitation names, belongs to; `None` for the home
 /// broker. `not-admitted` for a broker that the installed list does not name.
 pub(crate) fn named(ctx: &Ctx<'_>, named: Option<BrokerId>) -> Result<Option<Partner>> {
     let home = ctx.inner.trust.broker;
@@ -288,10 +346,12 @@ pub(crate) fn named(ctx: &Ctx<'_>, named: Option<BrokerId>) -> Result<Option<Par
 pub(crate) fn joined(ctx: &Ctx<'_>, space: SpaceId, partner: Option<Partner>) -> Result<()> {
     match partner {
         Some(partner) => {
-            // The first space with this partner: it has nothing of this device to compare with.
-            let mut known = false;
-            for (_, held) in ctx.tx.scan::<Partner>(ELSEWHERE, &[])? {
-                known |= crate::server_keys::newest(ctx.tx, held.key)? == partner.key;
+            // The first space with this partner: it has nothing of this device to compare with. A
+            // server that took over the records of an earlier one has.
+            let mut known = crate::succession::is_fresh_group(ctx.tx, space)?;
+            for (id, _) in ctx.tx.scan::<Partner>(ELSEWHERE, &[])? {
+                let id = SpaceId::from_bytes(crate::store::exact(&id, "space of a partner")?);
+                known |= self::partner(ctx.tx, id)?.is_some_and(|held| held.key == partner.key);
             }
             if !known {
                 compared(ctx, &partner);

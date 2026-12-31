@@ -131,6 +131,18 @@ where
             && self.archive_for(space).is_none()
     }
 
+    /// Every key that sequenced the spaces of these stores, the present one first: this server's,
+    /// and those of the servers it was appointed after (§18.4).
+    pub(crate) fn sequencer_keys(&self) -> Vec<rtk_crypto::VerifyingKey> {
+        let mut keys = self.keys.own_line();
+        for term in self.audit.past.iter() {
+            if !keys.contains(&term.key) {
+                keys.push(term.key);
+            }
+        }
+        keys
+    }
+
     pub(crate) fn archive_for(
         &self,
         space: rtk_types::SpaceId,

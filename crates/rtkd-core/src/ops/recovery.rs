@@ -1396,14 +1396,14 @@ async fn succession(
             )
         })
         .unwrap_or_default();
-    let left_behind = endpoint
-        .left_behind_by_succession(space)
+    let behind_partners = endpoint
+        .people_behind_partners(space)
         .await
         .map_err(domain)?;
-    let rule = match left_behind {
+    let rule = match behind_partners {
         0 => rule,
         n => format!(
-            "{rule} People of partner organizations here: {n}. They cannot reach a replacement server. Agree with them now on where to go on if this server is lost, for example a conversation on their server."
+            "{rule} People who reach this conversation through another organization's server: {n}. They reach a replacement once the operator of that server added it beside the lost one with rtkd server peer replace. Tell them which servers you name here."
         ),
     };
     let eligible = policy.succession.as_ref().is_some_and(|plan| {

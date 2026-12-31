@@ -68,6 +68,7 @@ pub struct BrokerBuilder<P, J> {
     behind_proxy: bool,
     member_operated_log: bool,
     federation: Option<crate::federation::FederationSettings>,
+    stand_ins: Vec<(rtk_crypto::VerifyingKey, rtk_crypto::VerifyingKey)>,
     enrollment: Option<Arc<dyn crate::DeviceCodeService>>,
     links: Option<Arc<dyn crate::router::LinkService>>,
     witnessed: Option<crate::journal::WitnessedHeads>,
@@ -174,6 +175,7 @@ where
             behind_proxy: false,
             member_operated_log: false,
             federation: None,
+            stand_ins: Vec::new(),
             enrollment: None,
             links: None,
             witnessed: None,
@@ -299,6 +301,15 @@ where
     /// Peer with other brokers (§18).
     pub fn federation(mut self, settings: crate::federation::FederationSettings) -> Self {
         self.federation = Some(settings);
+        self
+    }
+
+    /// The peers that took over a space from another one, each with the key of that one (§18.4).
+    pub fn stand_ins(
+        mut self,
+        replaces: Vec<(rtk_crypto::VerifyingKey, rtk_crypto::VerifyingKey)>,
+    ) -> Self {
+        self.stand_ins = replaces;
         self
     }
 
@@ -750,6 +761,7 @@ where
                         router,
                         own_statement,
                         followed,
+                        &self.stand_ins,
                     )
                 })?;
                 Some(Arc::new(prepared.await??))

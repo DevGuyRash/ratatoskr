@@ -42,11 +42,11 @@ async fn read<P: rtk_store::PrimaryStore, T: Serialize + serde::de::DeserializeO
 
 /// Before the change, while this server still has the key that it was appointed under: keep its
 /// acknowledgments, because members who come later hold them against the votes. The answer names
-/// the spaces that the server holds by an appointment.
+/// the spaces that the server holds by an appointment, with the generation of each.
 pub(crate) async fn before_change<P, J>(
     journals: &Journals<P, J>,
     keys: &crate::BrokerKeys,
-) -> BrokerResult<Vec<SpaceId>>
+) -> BrokerResult<Vec<(SpaceId, Generation)>>
 where
     P: JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
@@ -79,14 +79,14 @@ where
                         .is_ok_and(|history| history.current.is_some_and(|key| keys.is_own(&key)))
                 })
             {
-                appointed.push(space);
+                appointed.push((space, primary.generation(space).await?));
             }
             continue;
         };
         if !keys.is_own_id(&current.statement.new_broker) {
             continue;
         }
-        appointed.push(space);
+        appointed.push((space, primary.generation(space).await?));
         if let Some(cut) = &cut
             && !cut.opened(primary).await?
         {
@@ -126,29 +126,6 @@ where
         tx.commit().await?;
     }
     Ok(appointed)
-}
-
-/// After the change: the old key's word for the new one, for whoever holds only a copy.
-pub(crate) async fn after_change<P, J>(
-    journals: &Journals<P, J>,
-    old: &crate::BrokerKeys,
-    new: VerifyingKey,
-    appointed: Vec<SpaceId>,
-) -> BrokerResult<()>
-where
-    P: JournalApplier + Clone + 'static,
-    J: JournalStore + Clone + 'static,
-{
-    for space in appointed {
-        let generation = journals.primary.generation(space).await?;
-        let mut tx = journals
-            .primary
-            .begin_apply(JournalKind::Authority, Scope::Space(space), None)
-            .await?;
-        crate::projection::renew(&mut tx, old, space, new, generation).await?;
-        tx.commit().await?;
-    }
-    Ok(())
 }
 
 /// Before `space` is served: the stores name this server by its present key. An archive has no
@@ -192,6 +169,8 @@ where
         changed = true;
     }
     changed |= crate::blob::succession::follow_keys(&mut tx, keys).await?;
+    changed |=
+        crate::projection::take_vouched(&mut tx, space, keys, &journals.former.handovers).await?;
     let lease = match cut {
         Some(cut) => {
             changed |= cut.renew(&mut tx, keys).await?;

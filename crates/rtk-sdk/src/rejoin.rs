@@ -63,12 +63,17 @@ const PARTNER_FEEDS_OWED: &str = "partner-space-feeds-owed";
 // Count both Welcome and external readmissions in the accepting transaction.
 const READMISSIONS: &str = "feed-readmissions";
 
-fn feed_key(partner: Option<&Partner>) -> &[u8] {
-    partner.map_or(&[], |p| p.org.as_bytes())
+fn feed_key(tx: &Tx<'_>, partner: Option<&Partner>) -> Result<Vec<u8>> {
+    partner.map_or_else(
+        || Ok(Vec::new()),
+        |partner| crate::sequencer::kept_under(tx, partner),
+    )
 }
 
 pub(crate) fn readmissions(tx: &Tx<'_>, partner: Option<&Partner>) -> Result<u64> {
-    Ok(tx.get(READMISSIONS, feed_key(partner))?.unwrap_or_default())
+    Ok(tx
+        .get(READMISSIONS, &feed_key(tx, partner)?)?
+        .unwrap_or_default())
 }
 
 /// Record, with the Welcome's acceptance, that a rejoining space was readmitted. Its request is
@@ -82,7 +87,7 @@ pub(crate) fn readmitted(tx: &Tx<'_>, space: SpaceId) -> Result<()> {
     let next = readmissions(tx, partner.as_ref())?
         .checked_add(1)
         .ok_or(Outcome::PolicyInputStale)?;
-    tx.put(READMISSIONS, feed_key(partner.as_ref()), &next)?;
+    tx.put(READMISSIONS, &feed_key(tx, partner.as_ref())?, &next)?;
     if partner.is_some() {
         if tx.exists(PARTNER_HELD, space.as_bytes())? {
             tx.put(PARTNER_FEEDS_OWED, space.as_bytes(), &())?;
@@ -384,9 +389,7 @@ fn discard_restored_state(tx: &Tx<'_>) -> Result<()> {
     crate::link_enroll::restored(tx, None)?;
     // A restored device has no high-water marks: it resynchronizes every feed (§4.6, §5.1).
     facts::put_marks(tx, &facts::Marks::default())?;
-    for org in crate::partner::orgs(tx)? {
-        facts::forget_partner_marks(tx, org)?;
-    }
+    facts::forget_partner_marks(tx, None)?;
     hold_partners(tx, true)?;
     tx.delete_prefix(kind::SEQ_GENERATION, &[])?;
     facts::resume_burn_feeds(tx)?;
@@ -423,7 +426,7 @@ pub(crate) fn give_up_with(ctx: &mut crate::endpoint::Ctx<'_>, partner: &Partner
         ctx.tx.put(PARTNER_HELD, space.as_bytes(), &true)?;
         rejoin_anew(ctx.tx, record)?;
     }
-    facts::forget_partner_marks(ctx.tx, partner.org)
+    facts::forget_partner_marks(ctx.tx, Some(partner))
 }
 
 /// A restored copy cannot know whether a per-principal (view-once, after-n-reads) message was
