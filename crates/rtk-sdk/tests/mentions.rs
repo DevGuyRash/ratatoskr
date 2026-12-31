@@ -539,6 +539,82 @@ async fn an_agents_controllers_let_a_mention_pull_it_in() {
     a.close().await;
     b.close().await;
 }
+/// Group and role mentions are limited for each member and by when the space took them (§6.8, §15.2):
+/// one member's flood silences nobody else, and a member who was away finds what was said meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_flood_of_role_mentions_silences_only_its_sender() {
+    let clock = common::OffClock::default();
+    let pki = Pki::new(std::sync::Arc::new(clock.clone()));
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 4811, PrincipalKind::Human).await;
+    let mut bob = Member::enroll(&pki, 4812, PrincipalKind::Human).await;
+    let carol = Member::enroll(&pki, 4813, PrincipalKind::Human).await;
+    introduce(&alice, &bob).await;
+    introduce(&alice, &carol).await;
+    introduce(&bob, &carol).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    let c = BrokerClient::start(carol.endpoint.clone(), broker.connector());
+    for client in [&a, &b, &c] {
+        client.connected(WAIT).await.unwrap();
+    }
+    let template = pki.template(SpaceTemplate::Team);
+    let space = alice.endpoint.create_space(template, SpaceKind::Group);
+    let space = space.await.unwrap();
+    join(&pki, &alice, &a, &bob, space).await;
+    join(&pki, &alice, &a, &carol, space).await;
+    role(&alice, &a, &bob, space, 0, [bob.principal].into(), &[]).await;
+    eventually(&carol.endpoint, || async {
+        let held = carol.endpoint.role_record(space, "reviewers".into()).await;
+        held.is_ok()
+    })
+    .await;
+
+    b.close().await;
+    let window = rtk_types::DurationMs::from_secs(60);
+    let limits = rtk_sdk::WakeLimits {
+        per_sender: 1,
+        per_recipient: 64,
+        window,
+    };
+    bob.reopen_with_wake(&pki, limits).await;
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let mentions = async |member: &Member, client: &BrokerClient| {
+        let mention = Mention {
+            target: MentionTarget::Role {
+                role: "reviewers".into(),
+                membership_epoch: 0,
+            },
+            start: 4,
+            end: 14,
+        };
+        let queued = text(space, thread, "ask @reviewers", mention);
+        let id = member.endpoint.send(queued).await.unwrap();
+        client.wait_accepted(id, WAIT).await.unwrap();
+        member.endpoint.sent_ref(id).await.unwrap()
+    };
+    let mut sent = vec![
+        (mentions(&alice, &a).await, true),
+        (mentions(&alice, &a).await, false),
+        (mentions(&carol, &c).await, true),
+    ];
+    clock.advance(window);
+    sent.push((mentions(&alice, &a).await, true));
+
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    b.connected(WAIT).await.unwrap();
+    for (message, mentioned) in sent {
+        eventually(&bob.endpoint, || async {
+            bob.endpoint.inbox_entry(message).await.unwrap().is_some()
+        })
+        .await;
+        let entry = bob.endpoint.inbox_entry(message).await.unwrap().unwrap();
+        assert_eq!(entry.mentioned, mentioned, "{message:?}");
+    }
+    for client in [a, b, c] {
+        client.close().await;
+    }
+}
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn mention_roles_on_sqlite() {
     let pki = common::system_pki();
