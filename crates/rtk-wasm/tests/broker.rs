@@ -85,7 +85,7 @@ fn a_spent_instance_budget_is_renewed_by_the_next_window() {
                 axis: MeterAxis::WallClock
             }
         );
-        clock.advance(BROKER_BUDGET_WINDOW);
+        clock.advance(BUDGET_WINDOW);
         assert!(
             policy.admit(&header).is_ok(),
             "the next window admits again"

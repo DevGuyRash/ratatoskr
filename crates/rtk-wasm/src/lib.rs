@@ -17,14 +17,12 @@ mod error;
 mod handles;
 mod manifest;
 mod meter;
-pub use broker::{
-    BROKER_BUDGET_WINDOW, BrokerDecision, BrokerMetadataHost, BrokerOptions, BrokerPolicy,
-};
+pub use broker::{BrokerDecision, BrokerMetadataHost, BrokerOptions, BrokerPolicy};
 pub use checkpoint::InstanceCheckpoint;
 pub use error::{Error, Invalid, Result};
 use handles::{Handle, HandleTable, Resource};
 pub use manifest::*;
-pub use meter::{Budget, Budgets, Usage};
+pub use meter::{BUDGET_WINDOW, Budget, Budgets, Usage};
 
 mod host;
 mod instance;
