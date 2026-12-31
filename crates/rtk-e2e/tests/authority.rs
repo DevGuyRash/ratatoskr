@@ -1444,6 +1444,21 @@ async fn register_opaque(
         &human.device_key,
     )
     .unwrap();
+    let backup = if let Some(bytes) = backup.filter(|b| b.len() > rtk_authority::BACKUP_PART) {
+        let mut offset = 0;
+        for part in bytes.chunks(rtk_authority::BACKUP_PART) {
+            let step = OpaqueOperation::StageBackup {
+                authorization: authorization.clone(),
+                offset,
+                bytes: part.to_vec(),
+            };
+            daemon.call(AuthorityRequest::Opaque(step)).await?;
+            offset += part.len() as u32;
+        }
+        None
+    } else {
+        backup
+    };
     daemon
         .call_with(
             AuthorityRequest::Opaque(OpaqueOperation::Upload {
@@ -2033,23 +2048,44 @@ async fn fetch_backup(
     else {
         panic!("a login response")
     };
-    let (finalization, _, _) = client.finish(passphrase, &response).unwrap();
-    let (
-        AuthorityResponse::OpaqueAccess {
-            encrypted_backup, ..
-        },
-        _,
-    ) = daemon
+    let (finalization, session, _) = client.finish(passphrase, &response).unwrap();
+    let mut reply = daemon
         .call_with(
             AuthorityRequest::Opaque(OpaqueOperation::Finish(id)),
             Some(&finalization),
         )
         .await
         .unwrap()
-    else {
-        panic!("an access")
-    };
-    encrypted_backup.expect("the stored backup")
+        .0;
+    let mut read = Vec::new();
+    loop {
+        match reply {
+            AuthorityResponse::OpaqueAccess {
+                encrypted_backup: Some(bytes),
+                ..
+            } => return bytes,
+            AuthorityResponse::BackupPart {
+                principal,
+                total,
+                digest,
+                bytes,
+            } => {
+                assert_eq!(principal, human.principal);
+                read.extend_from_slice(&bytes);
+                if read.len() == total as usize {
+                    assert_eq!(rtk_crypto::sha256(&read), digest);
+                    return read;
+                }
+                let offset = read.len() as u32;
+                let next =
+                    || AuthorityRequest::Opaque(OpaqueOperation::ReadBackup { login: id, offset });
+                assert!(daemon.call(next()).await.is_err());
+                let proof = id.part_proof(&session, offset);
+                reply = daemon.call_with(next(), Some(&proof)).await.unwrap().0;
+            }
+            _ => panic!("expected an encrypted backup"),
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2076,6 +2112,43 @@ async fn backups_up_to_the_declared_limit_come_back_whole_and_larger_ones_are_re
         );
         stored = backup;
     }
+    // A staged prefix is not a replacement. A premature finalization fails
+    // the signed whole-file digest and leaves the original readable.
+    let partial = Signed::sign(
+        rtk_authority::OpaqueRegistrationUpload {
+            purpose: rtk_authority::OpaquePurpose::BackupRetrieval,
+            principal: human.principal,
+            device: human.device,
+            previous: 2,
+            record_digest: rtk_crypto::sha256(&[1]),
+            backup_digest: Some(rtk_crypto::sha256(&stored)),
+            nonce: [4; 16],
+            expiry: SystemClock.now().saturating_add(DurationMs::from_mins(4)),
+        },
+        &human.device_key,
+    )
+    .unwrap();
+    use rtkd_core::roles::OpaqueOperation;
+    daemon
+        .call(AuthorityRequest::Opaque(OpaqueOperation::StageBackup {
+            authorization: partial.clone(),
+            offset: 0,
+            bytes: stored[..128].to_vec(),
+        }))
+        .await
+        .unwrap();
+    let refused = daemon
+        .call_with(
+            AuthorityRequest::Opaque(OpaqueOperation::Upload {
+                authorization: partial,
+                encrypted_backup: None,
+            }),
+            Some(&[1]),
+        )
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(refused.outcome(), Outcome::PolicyDenied);
     // One byte more is the service's refusal, not a malformed frame, and replaces nothing.
     let too_big = vec![1; MAX_ENCRYPTED_BACKUP + 1];
     let refusal = store_backup(&daemon, &mut org, &human, &passphrase, &too_big, 3)

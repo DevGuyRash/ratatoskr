@@ -111,7 +111,7 @@ pub(crate) async fn store(
     {
         return Err(Error::refused(
             Outcome::Overloaded,
-            "the authority holds up to 960 KiB including encryption. Choose less history or keep the file locally",
+            "the authority holds up to 15 MiB including encryption. Choose less history or keep the file locally",
         ));
     }
     let client = Client::new(runtime.enrollment()?)?;
@@ -177,9 +177,26 @@ pub(crate) async fn store(
         &signer,
     )
     .map_err(domain)?;
+    let encrypted_backup = if encrypted.len() > rtk_authority::BACKUP_PART {
+        let mut offset = 0;
+        for part in encrypted.chunks(rtk_authority::BACKUP_PART) {
+            let step = Op::StageBackup {
+                authorization: authorization.clone(),
+                offset,
+                bytes: part.to_vec(),
+            };
+            if !matches!(exchange(&client, step, None).await?, Response::Done) {
+                return Err(Error::malformed("backup part receipt"));
+            }
+            offset += part.len() as u32;
+        }
+        None
+    } else {
+        Some(encrypted)
+    };
     let upload = Op::Upload {
         authorization,
-        encrypted_backup: Some(encrypted),
+        encrypted_backup,
     };
     match exchange(&client, upload, Some(&record)).await {
         Ok(Response::Done) => Ok(()),
@@ -208,10 +225,10 @@ pub(crate) async fn fetch(
     else {
         return Err(Error::malformed("OPAQUE challenge"));
     };
-    let (proof, export, phrase) = tokio::task::spawn_blocking(move || {
+    let (proof, session, export, phrase) = tokio::task::spawn_blocking(move || {
         state
             .finish(&phrase, &response)
-            .map(|(proof, _, export)| (Zeroizing::new(proof), export, phrase))
+            .map(|(proof, session, export)| (Zeroizing::new(proof), session, export, phrase))
     })
     .await
     .map_err(|_| Error::refused(Outcome::TargetUnavailable, "OPAQUE login"))?
@@ -221,18 +238,56 @@ pub(crate) async fn fetch(
             "this passphrase did not open an authority backup",
         )
     })?;
-    let Response::OpaqueAccess {
-        principal: owner,
-        purpose: BackupRetrieval,
-        encrypted_backup: Some(bytes),
-        ..
-    } = exchange(&client, Op::FinishBackup(id), Some(&proof)).await?
-    else {
-        return Err(Error::malformed("OPAQUE backup"));
+    let malformed = || Error::malformed("OPAQUE backup");
+    let mut response = exchange(&client, Op::FinishBackup(id), Some(&proof)).await?;
+    let mut assembled = Vec::new();
+    let mut expected = None;
+    let bytes = loop {
+        match response {
+            Response::OpaqueAccess {
+                principal: owner,
+                purpose: BackupRetrieval,
+                encrypted_backup: Some(bytes),
+                ..
+            } if owner == principal
+                && expected.is_none()
+                && bytes.len() <= rtk_authority::BACKUP_PART =>
+            {
+                break bytes;
+            }
+            Response::BackupPart {
+                principal: owner,
+                total,
+                digest,
+                bytes,
+            } => {
+                let length = total as usize;
+                if owner != principal
+                    || length > rtk_authority::MAX_ENCRYPTED_BACKUP
+                    || bytes.is_empty()
+                    || bytes.len()
+                        != length
+                            .saturating_sub(assembled.len())
+                            .min(rtk_authority::BACKUP_PART)
+                    || *expected.get_or_insert((length, digest)) != (length, digest)
+                {
+                    return Err(malformed());
+                }
+                assembled.extend_from_slice(&bytes);
+                if assembled.len() == length {
+                    if sha256(&assembled) != digest {
+                        return Err(malformed());
+                    }
+                    break assembled;
+                }
+                let offset = assembled.len() as u32;
+                let proof = id.part_proof(&session, offset);
+                response =
+                    exchange(&client, Op::ReadBackup { login: id, offset }, Some(&proof)).await?;
+            }
+            _ => return Err(malformed()),
+        }
     };
-    if owner != principal || bytes.len() > rtk_authority::MAX_ENCRYPTED_BACKUP {
-        return Err(Error::malformed("OPAQUE backup"));
-    }
     let (nonce, ciphertext) = bytes
         .split_first_chunk()
         .ok_or_else(|| Error::malformed("OPAQUE backup"))?;

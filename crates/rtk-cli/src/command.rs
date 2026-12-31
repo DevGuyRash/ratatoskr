@@ -1695,7 +1695,7 @@ simple_group!(EgressCommand { PrepareJoin => EgressPrepareJoin, Publish => Egres
 simple_group!(BlobCommand { Write => BlobWrite, Read => BlobRead, Remove => BlobRemove });
 #[derive(Subcommand, Debug)]
 pub enum BackupCommand {
-    /// Inspect local files in order (repeat --backup) and/or the 960 KiB authority slot.
+    /// Inspect local files in order (repeat --backup) and/or the 15 MiB authority slot.
     List {
         #[arg(long, required_unless_present = "at_authority")]
         backup: Vec<PathBuf>,
@@ -1747,7 +1747,7 @@ pub enum BackupCommand {
         /// this device knows none, alone. The answer says which.
         #[arg(long)]
         passphrase_file: Option<PathBuf>,
-        /// Also replace the authority's backup (960 KiB via OPAQUE). The host can test guesses offline.
+        /// Also replace the authority's backup (15 MiB via OPAQUE). The host can test guesses offline.
         #[arg(long, requires = "passphrase_file")]
         at_authority: bool,
         /// Add a FIDO2 passkey with PIN and hmac-secret. Carry this new credential file with the backup.

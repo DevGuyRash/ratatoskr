@@ -506,7 +506,7 @@ async fn manage(input: BackupManageRequest, context: &DispatchContext) -> Result
                     let status = remote::control(&endpoint, None).await?;
                     if status.present {
                         view.backups.push(authority_entry(status.generation));
-                        view.notices.push("Authority copy (960 KiB maximum including encryption). The host can test guesses offline. The expiry is inside the encrypted file.".into());
+                        view.notices.push("Authority copy (15 MiB maximum including encryption). The host can test guesses offline. The expiry is inside the encrypted file.".into());
                     } else {
                         view.notices.push("No backup at the authority.".into());
                     }

@@ -188,7 +188,7 @@ What was only shown against stand-ins is in the [release notes](RELEASE-NOTES.md
 
 
 - **A founded broker cannot replace its own signing and log keys.** Giving the organization another root does not replace the broker keys kept on the same machine.
-- **Backups past one frame** (`MAX_ENCRYPTED_BACKUP` in `rtk-authority`). A backup at the authority crosses the local connection in one piece, so 960 KiB is the limit. More needs an upload in chunks. The authority retires each old journal key on replacement or removal. Snapshots that include the old key can still open the record. The passkey change journey uses a software authenticator. PIN, touch and swapping physical keys remain to be checked.
+- **Authority backup hardware checks** (§4.11). The authority retires each old journal key on replacement or removal. Snapshots that include the old key can still open the record. The passkey change journey uses a software authenticator. PIN, touch and swapping physical keys remain to be checked.
 - **Bridge web sessions** (OPAQUE; PRD §4.11). Sign-in, lookup and sign-out were tested. What a person then does on a live platform was not.
 
 ## Devices, recovery and backups
