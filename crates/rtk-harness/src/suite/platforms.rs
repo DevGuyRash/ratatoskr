@@ -63,6 +63,7 @@ pub(crate) fn matrix(seed: u64) -> Result<Checks, Error> {
                                 Sc::Sc2,
                                 _,
                             )
+                            | (Platform::Linux, InstallType::Container, Sc::Sc2, _)
                             | (Platform::Linux, InstallType::User, _, X::X2) => Sc::Sc2,
                             _ => Sc::Sc3,
                         };
