@@ -49,7 +49,7 @@ use installation::configuration;
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
 pub(crate) use installation::credential_file;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-use installation::record;
+use installation::record_file;
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
 pub use installation::{Access, Installation, administered, adopt, credential, own_installer};
 #[cfg(windows)]
@@ -416,7 +416,7 @@ fn import_device_file(service: Service) -> PathBuf {
 pub(crate) fn import_device(
     service: Service,
 ) -> Result<Option<rtk_custodian::ingest::ImportDevice>> {
-    record(&import_device_file(service))?
+    record_file(&import_device_file(service))?
         .map(|bytes| {
             rtk_codec::from_slice(&bytes).map_err(|_| Error::malformed("installed import device"))
         })

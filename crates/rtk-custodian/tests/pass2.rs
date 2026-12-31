@@ -2134,6 +2134,34 @@ async fn a_secret_follows_its_space_to_the_server_its_members_appointed() {
         answer_gate(&custodian, moved(&former, &stranger, &[1, 2])).await,
         GateAnswer::Refused(Outcome::Fenced)
     );
+    // Nor to a space that nobody opened, though a step already taken is not judged again.
+    let opening = random32();
+    let (elsewhere, hash) = rtk_delivery::opened_space(&opening).unwrap();
+    for generation in [1, 2] {
+        let GateCall::Follow { mut moves, .. } = moved(&former, &successor, &[3]) else {
+            unreachable!()
+        };
+        let mut decision = moves[0].votes[0].statement.decision.clone();
+        decision.generation = rtk_types::Generation(generation);
+        decision.anchor.hash = hash;
+        let vote = rtk_delivery::BindingVote {
+            device: device_of(3),
+            decision,
+            retirement: None,
+        };
+        moves[0].votes = vec![rtk_proto::Signed::sign(vote, &DEVICE).unwrap()];
+        moves[0].opening = Some(opening);
+        let call = GateCall::Follow {
+            space: elsewhere,
+            moves,
+        };
+        assert_eq!(
+            answer_gate(&custodian, call).await,
+            GateAnswer::Refused(Outcome::Fenced),
+            "generation {generation}"
+        );
+    }
+    assert_eq!(read(&custodian, &successor).await.0, GateAnswer::Done);
     session.tasks.shutdown().await;
     drop(session);
     drop(custodian);

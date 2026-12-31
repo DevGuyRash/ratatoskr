@@ -616,7 +616,7 @@ async fn give_again(
         return Ok(false);
     };
     // The count of a sequenced one is in the old space's log, sealed to that group's key.
-    let counted = created.policy.budget.mode == rtk_secrets::policy::BudgetMode::Sequenced;
+    let counted = created.policy.budget.mode == rtk_secrets::budget::BudgetMode::Sequenced;
     let (Some(payload), Some(authority), false) =
         (&mut created.payload, &created.authority, counted)
     else {

@@ -175,11 +175,18 @@ impl Custodian {
             generation: Generation(0),
             former: Vec::new(),
         });
+        let generation = decision.generation;
         let left = self
             .compute(move || {
-                moves
+                let (opening, earlier) = moves.split_last().ok_or(Outcome::Malformed)?;
+                let at = earlier
                     .iter()
-                    .try_fold(from, |at, step| at.step(source, step))
+                    .try_fold(from, |at, step| at.step(source, step))?;
+                // A step that was already taken passes without a look at its votes.
+                if generation <= at.generation {
+                    return Err(Outcome::Fenced.into());
+                }
+                at.step(source, opening)
             })
             .await??;
         let there = Followed {
@@ -203,7 +210,7 @@ impl Custodian {
                 .filter(|(_, record)| {
                     record.space == source
                         && record.bundle.policy.budget.mode
-                            != rtk_secrets::policy::BudgetMode::Sequenced
+                            != rtk_secrets::budget::BudgetMode::Sequenced
                 })
                 .map(|(id, _)| *id)
                 .collect();

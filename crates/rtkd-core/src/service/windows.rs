@@ -555,10 +555,10 @@ pub fn adopt(service: Service, kind: &str, target: &Path) -> Result<()> {
 
 /// The administrator's configuration of `kind` for `service`, if there is one.
 pub(super) fn configuration(service: Service, kind: &str) -> Result<Option<Vec<u8>>> {
-    record(&service.configured(kind, "rce"))
+    record_file(&service.configured(kind, "rce"))
 }
 /// What an administrator wrote at `path`, if anything.
-pub(super) fn record(path: &Path) -> Result<Option<Vec<u8>>> {
+pub(super) fn record_file(path: &Path) -> Result<Option<Vec<u8>>> {
     optional(acl::read_administered(path, MAX_FILE))
 }
 
