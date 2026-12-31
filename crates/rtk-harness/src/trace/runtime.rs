@@ -90,6 +90,16 @@ fn replay(record: &TraceRecord, wakes: &mut BTreeMap<SpaceId, Wakes>) -> Result<
                 removed, persisted, same, expires, at,
             ))?);
         }
+        rtk_adapters::activation::WakeBatch::MACHINE => {
+            let input: rtk_adapters::activation::WakeBatch =
+                rtk_codec::from_slice_with_limits(bytes, LIMITS)?;
+            return Ok(rtk_codec::to_vec(&input.decide())?);
+        }
+        rtk_adapters::pty::Injection::MACHINE => {
+            let input: rtk_adapters::pty::Injection =
+                rtk_codec::from_slice_with_limits(bytes, LIMITS)?;
+            return Ok(rtk_codec::to_vec(&input.decide(at))?);
+        }
         "runtime.activation" => {
             let input: rtk_adapters::activation::RecoveryInput =
                 rtk_codec::from_slice_with_limits(bytes, LIMITS)?;

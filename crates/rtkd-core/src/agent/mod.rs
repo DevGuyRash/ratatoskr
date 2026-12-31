@@ -1056,10 +1056,14 @@ async fn prepare(
         RUN_LIMIT,
     )
     .await?;
-    let authorized = Authorized::by(
+    let endpoint = agent.runtime.endpoint();
+    let authorized = Authorized::by_traced(
         agent.runtime.principal(),
         wakes.iter().map(|wake| &wake.evidence),
         &briefing,
+        endpoint
+            .decision_trace()
+            .map(|sink| (sink.as_ref(), endpoint.now())),
     )
     .map_err(domain)?;
     let ready = match &agent.host {

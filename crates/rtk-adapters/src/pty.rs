@@ -665,17 +665,58 @@ pub fn frame_quoted_message(message: &DispatchableMessage) -> Result<Vec<u8>, Ad
     Ok(frame.into_bytes())
 }
 
+/// Terminal observations for §15.4. Screen text, the listing and the pasted
+/// message stay local. A permit alone never earns a receipt.
+#[derive(Serialize, Deserialize)]
+pub struct Injection {
+    level: WakeLevel,
+    screen: Option<Screen>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Screen {
+    closed: bool,
+    awaiting_redraw: bool,
+    rows: u16,
+    cols: u16,
+    paste: bool,
+    last_output: Option<Timestamp>,
+    matches_listing: bool,
+}
+
+impl Screen {
+    fn idle(&self, now: Timestamp) -> bool {
+        !self.closed
+            && !self.awaiting_redraw
+            && self.rows == REQUIRED_ROWS
+            && self.cols == REQUIRED_COLS
+            && self.paste
+            && self
+                .last_output
+                .and_then(|last| now.checked_since(last))
+                .is_some_and(|elapsed| elapsed >= DurationMs::from_millis(100))
+            && self.matches_listing
+    }
+}
+
+impl Injection {
+    pub const MACHINE: &'static str = "runtime.pty.inject";
+
+    pub fn decide(&self, now: Timestamp) -> bool {
+        matches!(self.level, WakeLevel::Normal | WakeLevel::Urgent)
+            && self.screen.as_ref().is_some_and(|screen| screen.idle(now))
+    }
+}
+
 #[cfg(all(feature = "pty", unix))]
 mod runtime {
     use super::*;
     use filedescriptor::{AsRawFileDescriptor, FileDescriptor};
     use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
     use rtk_env::Clock;
-    use rtk_types::DurationMs;
     use std::io::{self, Write};
     use std::sync::Arc;
 
-    const QUIET: DurationMs = DurationMs::from_millis(100);
     const MAX_DRAIN_BYTES: usize = 4 * 1024 * 1024;
 
     /// Owns the terminal emulator, nonblocking master and child. There is no detached reader
@@ -687,6 +728,7 @@ mod runtime {
         io: FileDescriptor,
         parser: vt100::Parser,
         clock: Arc<dyn Clock>,
+        trace: Option<Arc<dyn rtk_env::TraceSink>>,
         last_output: Option<Timestamp>,
         awaiting_redraw: bool,
         closed: bool,
@@ -758,6 +800,7 @@ mod runtime {
                 io,
                 parser: vt100::Parser::new(REQUIRED_ROWS, REQUIRED_COLS, 0),
                 clock,
+                trace: None,
                 last_output: None,
                 awaiting_redraw: true,
                 closed: false,
@@ -815,25 +858,30 @@ mod runtime {
         /// Whether the real terminal shows the complete idle screen, quietly, with bracketed paste
         /// on: the only state anything is written in.
         pub fn is_idle(&mut self) -> Result<bool, AdapterError> {
+            Ok(self.observe()?.idle(self.clock.now()))
+        }
+
+        pub fn trace_decisions(&mut self, sink: Arc<dyn rtk_env::TraceSink>) {
+            self.trace = Some(sink);
+        }
+
+        fn observe(&mut self) -> Result<Screen, AdapterError> {
             self.pump()?;
             let size = self.master.get_size().map_err(|_| AdapterError::Pty)?;
-            Ok(!self.closed
-                && !self.awaiting_redraw
-                && size.rows == REQUIRED_ROWS
-                && size.cols == REQUIRED_COLS
-                && self.parser.screen().bracketed_paste()
-                && self.last_output.is_some_and(|last| {
-                    self.clock
-                        .now()
-                        .checked_since(last)
-                        .is_some_and(|elapsed| elapsed >= QUIET)
-                })
-                && self
+            Ok(Screen {
+                closed: self.closed,
+                awaiting_redraw: self.awaiting_redraw,
+                rows: size.rows,
+                cols: size.cols,
+                paste: self.parser.screen().bracketed_paste(),
+                last_output: self.last_output,
+                matches_listing: self
                     .wrapper
                     .listing
                     .idle_screen
                     .matches(&self.parser.screen().contents())
-                    .is_some())
+                    .is_some(),
+            })
         }
 
         /// Writes the message where the terminal [is idle](Self::is_idle), and returns a receipt
@@ -842,9 +890,29 @@ mod runtime {
             &mut self,
             message: &DispatchableMessage,
         ) -> Result<TierCDecision, AdapterError> {
-            if !matches!(message.level(), WakeLevel::Normal | WakeLevel::Urgent)
-                || !self.is_idle()?
-            {
+            let level = message.level();
+            let screen = matches!(level, WakeLevel::Normal | WakeLevel::Urgent)
+                .then(|| self.observe())
+                .transpose()?;
+            let input = Injection { level, screen };
+            let now = self.clock.now();
+            let allowed = input.decide(now);
+            if let Some(sink) = &self.trace {
+                sink.record(rtk_env::TraceRecord::new(
+                    Injection::MACHINE,
+                    rtk_codec::to_vec(&input).unwrap_or_default(),
+                    rtk_codec::to_vec(&allowed).unwrap_or_default(),
+                    now,
+                ));
+            }
+            if !allowed {
+                rtk_env::log::note!(
+                    Debug,
+                    rtk_env::log::Step::Agent,
+                    "terminal fallback requires a wake and a quiet idle prompt",
+                    level,
+                    idle = input.screen.is_some_and(|s| s.idle(now))
+                );
                 return Ok(TierCDecision::Fallback);
             }
             let bytes = frame_quoted_message(message)?;

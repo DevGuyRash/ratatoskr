@@ -559,7 +559,7 @@ fn egress_record_replays_a_per_principal_burn_refusal() {
 proptest::proptest! {
     #[test]
     fn malformed_runtime_records_fail_closed(bytes in proptest::collection::vec(proptest::prelude::any::<u8>(),0..1024)) {
-        for name in ["runtime.maximum", "runtime.consent.private", "runtime.activation", "runtime.bridge.live", "runtime.wake.start", "runtime.wake", "runtime.burn", "runtime.register", "runtime.authorize.claim", "webhook.egress.authorize"] {
+        for name in [rtk_adapters::activation::WakeBatch::MACHINE, rtk_adapters::pty::Injection::MACHINE, rtk_bridges::trace::GATE, rtk_bridges::trace::CROSSING, rtk_bridges::trace::START, rtk_bridges::trace::CHOICE, "runtime.maximum", "runtime.consent.private", "runtime.activation", "runtime.bridge.live", "runtime.wake.start", "runtime.wake", "runtime.burn", "runtime.register", "runtime.authorize.claim", "webhook.egress.authorize"] {
             let record = rtk_env::TraceRecord::new(name, bytes.clone(), vec![255], Timestamp::UNIX_EPOCH);
             proptest::prop_assert!(check_runtime_trace(&[record], &[name]).is_err());
         }

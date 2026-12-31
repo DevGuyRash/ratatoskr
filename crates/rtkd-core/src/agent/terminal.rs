@@ -69,7 +69,10 @@ impl Terminal {
             return;
         }
         match open(&agent.config, agent.runtime.endpoint().clock()).await {
-            Ok(session) => {
+            Ok(mut session) => {
+                if let Some(sink) = agent.runtime.endpoint().decision_trace() {
+                    session.trace_decisions(sink.clone());
+                }
                 let (jobs, received) = sync_channel(1);
                 let kept = std::thread::Builder::new()
                     .name("agent-terminal".into())
