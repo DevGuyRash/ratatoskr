@@ -35,7 +35,7 @@ use rtk_secrets::policy::{
     VerifiedControllerGrant,
 };
 use rtk_secrets::release::ObservationClass;
-use rtk_secrets::{CellId, CustodianId, SliceId};
+use rtk_secrets::{CellId, SliceId};
 use rtk_types::{AttemptId, EffectClass, MraClass, Outcome, Timestamp, UseClass};
 use std::sync::Arc;
 use tokio::sync::oneshot;
