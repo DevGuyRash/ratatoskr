@@ -5485,6 +5485,7 @@ where
         let mut added = BTreeSet::new();
         let mut readmission = false;
         let mut guests = BTreeMap::new();
+        let mut change = crate::membership::Change::default();
         for cert in &commit.adds {
             let statement = &cert.statement;
             // A commit that both removes and adds a device replaces its leaf (§4.6 step 4): only
@@ -5590,7 +5591,7 @@ where
             // (there is no header claim for it to mismatch).
             crate::mls::check_welcome(&commit.welcome)
                 .map_err(|_| BrokerError::refused(Outcome::Malformed))?;
-            guests = self.guests(&mut txn, &commit, now).await?;
+            guests = self.guests(&mut txn, &commit, now, &mut change).await?;
         } else if !commit.welcome.is_empty() {
             return Err(BrokerError::refused(Outcome::Malformed));
         }
@@ -5730,7 +5731,6 @@ where
             ));
         }
         let mut roster = (*self.roster).clone();
-        let mut change = crate::membership::Change::default();
         if let LogRecord::Commit(c) = &record {
             for device in &c.removes {
                 let before = match roster.departed.contains_key(device) {
@@ -5842,6 +5842,10 @@ where
         rtk_env::failpoint!("broker.before_membership_commit")
             .map_err(|_| BrokerError::refused(Outcome::Failed))?;
         let journaled = shared.journals.mode() == crate::journal::ServingMode::Serving;
+        #[cfg(feature = "gateway-links")]
+        if !journaled && !change.guest_uses.is_empty() {
+            return Err(BrokerError::refused(Outcome::JournalUnavailable));
+        }
         let committed = if journaled {
             // Staging found the place and the queue limits. Only the journal may commit it.
             drop(txn);
@@ -5910,6 +5914,10 @@ where
             space: self.space,
             record: encode(accepted).map_err(|error| (false, error))?,
         };
+        #[cfg(feature = "gateway-links")]
+        let uses = accepted.change.guest_uses.clone();
+        #[cfg(feature = "gateway-links")]
+        let shared = self.shared.clone();
         let earlier = self.unplaced().await.map_err(|error| (false, error))?;
         self.shared
             .journals
@@ -5930,6 +5938,15 @@ where
                         let held = held.as_deref().map(decode::<SpaceState>).transpose();
                         if held.map_err(crate::journal::store_invalid)? != Some(state) {
                             return Err(StoreError::Refused(Outcome::PolicyInputStale));
+                        }
+                        #[cfg(feature = "gateway-links")]
+                        for guest in &uses {
+                            guest
+                                .validate(tx, state.time(shared.now()))
+                                .await
+                                .map_err(|e| {
+                                    StoreError::Refused(rtk_types::HasOutcome::outcome(&e))
+                                })?;
                         }
                         Ok(())
                     })
@@ -7328,6 +7345,7 @@ where
         txn: &mut P::Txn,
         commit: &MembershipCommit,
         now: Timestamp,
+        change: &mut crate::membership::Change,
     ) -> BrokerResult<BTreeMap<DeviceId, crate::wire::Guest>> {
         // Read once for the whole commit: a large one names as many packages as it adds devices.
         #[cfg(feature = "gateway-links")]
@@ -7351,7 +7369,7 @@ where
             redeemed.push((held, decode(&row)?));
         }
         #[cfg(not(feature = "gateway-links"))]
-        let _ = txn;
+        let _ = (txn, change);
         let mut guests = BTreeMap::new();
         for certificate in &commit.adds {
             let (principal, device) = (
@@ -7372,6 +7390,20 @@ where
                 if self.roster.principals().contains(&principal) {
                     return Err(BrokerError::refused(Outcome::NotAdmitted));
                 }
+                let approved = held
+                    .approved()
+                    .ok_or_else(|| BrokerError::refused(Outcome::NotAdmitted))?;
+                if link.declaration().device != commit.header.statement.sender_device
+                    || !commit
+                        .consents
+                        .iter()
+                        .any(|c| approved.matches(&c.statement))
+                    || change.guest_uses.contains(approved)
+                    || guests.contains_key(&device)
+                {
+                    return Err(BrokerError::refused(Outcome::NotAdmitted));
+                }
+                change.guest_uses.push(approved.clone());
                 guests.insert(
                     device,
                     crate::wire::Guest {

@@ -5,8 +5,8 @@
 //! credential from inside the box and a redemption its device signed. A valid one reserves one of
 //! the uses the ticket has left, and the same redemption is answered alike from then on, so a lost
 //! response is retried with the same bytes. When every use is reserved or taken, anybody else gets
-//! the uniform not-found. The creating device collects reservations, then either consumes the use
-//! or refuses that device and frees it. Most tickets have one use.
+//! the uniform not-found. The creator authorizes an Add or consumes an enrollment. A guest reservation
+//! stays revocable until the membership journal commits the Add. Most tickets have one use.
 //!
 //! The broker learns who redeemed and what it already knew about the link. What the two parties
 //! hand each other (`claim` and `reply`) is opaque here and authenticates itself to its recipient.
@@ -393,7 +393,7 @@ pub fn package_key(package: KeyPackageRef) -> DedupKey {
         &[b"ratatoskr.link.ticket-package/1".as_slice(), &package.0].concat(),
     ))
 }
-/// The one redemption a KeyPackage makes, and the guest it admits once its creator consumed it.
+/// The one redemption a KeyPackage makes, and the guest it admits once its creator authorizes it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PackageUse {
     exchange: RequestId,
@@ -401,6 +401,8 @@ pub struct PackageUse {
     device: DeviceId,
     guest: TicketGuest,
     consumed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    approved: Option<GuestUse>,
 }
 impl PackageUse {
     /// Where the space keeps the link this redeemed: a [`LinkRecord`].
@@ -409,7 +411,7 @@ impl PackageUse {
     }
 
     /// The guest an Add of `device` makes, when its KeyPackage redeemed a ticket for this device.
-    /// Such an Add is valid only once the creator consumed the ticket, and only while the link has
+    /// Such an Add is valid only once the creator authorizes the ticket, and only while the link has
     /// neither expired nor been revoked: the Add may have waited for long, and the members void
     /// one that comes after the link's end (§13.8). A redemption somebody else made naming this
     /// KeyPackage says nothing about it.
@@ -423,13 +425,101 @@ impl PackageUse {
         if (self.principal, self.device) != (principal, device) {
             return Ok(None);
         }
-        if !self.consumed
+        if self.approved.is_none()
+            || self.consumed
             || now >= link.declaration.expiry
             || !matches!(link.state(now), State::Live | State::Consumed)
         {
             return Err(crate::admission::not_admitted());
         }
         Ok(Some(&self.guest))
+    }
+}
+
+/// The use carried by a journaled Add (§13.8, §19). No box, credential,
+/// identity card or address goes into the membership journal.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuestUse {
+    link: LinkId,
+    package: KeyPackageRef,
+    consent: [u8; 32],
+    exchange: RequestId,
+    until: Timestamp,
+    ip: IpClass,
+    receipt: Signed<rtk_proto::Receipt>,
+}
+
+impl PackageUse {
+    pub fn approved(&self) -> Option<&GuestUse> {
+        self.approved.as_ref()
+    }
+}
+
+impl GuestUse {
+    pub fn matches(&self, consent: &rtk_proto::JoinConsent) -> bool {
+        consent.key_package_ref == self.package && consent.redemption == Some(self.consent)
+    }
+
+    /// Recheck after reacquiring the membership fence. A withdrawal,
+    /// expiry or later redemption can have won since staging.
+    pub async fn validate(&self, tx: &mut impl ApplyTxn, now: Timestamp) -> Result<()> {
+        let package: PackageUse = read(tx, package_key(self.package))
+            .await?
+            .ok_or_else(Error::unused)?;
+        let row: LinkRecord = read(tx, row_key(self.link))
+            .await?
+            .ok_or_else(Error::unused)?;
+        let state: TicketState = read(tx, state_key(self.link))
+            .await?
+            .ok_or_else(Error::unused)?;
+        if package.approved() != Some(self)
+            || package.consumed
+            || self.until <= now
+            || !state.holds(self.exchange, now)
+            || state.holders.get(&self.exchange) != Some(&false)
+            || row.state(now) != State::Live
+            || creator_left(tx, &row).await?
+        {
+            return Err(Error::unused());
+        }
+        Ok(())
+    }
+
+    /// Replay with the roster even when the primary backup predates the
+    /// reservation. Only a confirmed Add spends a use and deletes the box.
+    pub async fn apply(&self, tx: &mut impl ApplyTxn) -> Result<()> {
+        let mut state: TicketState = read(tx, state_key(self.link)).await?.unwrap_or_default();
+        if state.holders.insert(self.exchange, true) == Some(true) {
+            return Ok(());
+        }
+        state.reserved.remove(&self.exchange);
+        write(tx, state_key(self.link), &state).await?;
+        if let Some(mut package) = read::<PackageUse>(tx, package_key(self.package)).await? {
+            package.consumed = true;
+            write(tx, package_key(self.package), &package).await?;
+        }
+        if let Some(mut holder) = read::<Holder>(tx, holder_key(self.exchange)).await? {
+            holder.consumed = true;
+            holder.claim.clear();
+            write(tx, holder_key(self.exchange), &holder).await?;
+        }
+        let Some(mut row) = read::<LinkRecord>(tx, row_key(self.link)).await? else {
+            // Do not let a delayed create reintroduce a spent box after restore.
+            tx.put(crate::serving::ended_key(self.link), vec![1])
+                .await?;
+            return Ok(());
+        };
+        row.record_use(self.ip)?;
+        if !row.ciphertext_available {
+            tx.delete(box_key(self.link)).await?;
+        }
+        let key = crate::serving::receipt_key(self.link, row.redemptions)?;
+        tx.put_sequenced(StateTable::Receipts, key, encode(&self.receipt)?)
+            .await?;
+        write(tx, row_key(self.link), &row).await?;
+        tx.put(gate_key(self.link), encode(&row.serving_gate())?)
+            .await?;
+        Ok(())
     }
 }
 
@@ -632,7 +722,7 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
                 Err(Error::hidden())
             };
         }
-        if lost {
+        if lost || state.holders.get(&exchange) == Some(&true) {
             return Err(Error::hidden());
         }
         row.check(facts, now)?;
@@ -682,6 +772,7 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
                     threads: row.declaration.guest_threads.clone(),
                 },
                 consumed: false,
+                approved: None,
             };
             write(&mut tx, package_key(package), &held).await?;
         }
@@ -856,6 +947,37 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
         }
         row.check(facts, now)?;
         let ip = holder.ip;
+        if let Some(package) = grant.redemption.key_package {
+            let mut held: PackageUse = read(&mut tx, package_key(package))
+                .await?
+                .ok_or_else(Error::unused)?;
+            if held.exchange != exchange || held.consumed {
+                return Err(Error::unused());
+            }
+            if held.approved.is_some() {
+                return Ok(());
+            }
+            held.approved = Some(GuestUse {
+                link: id,
+                package,
+                consent: crate::ticket::consent_digest(&row.declaration, &grant.redemption)?,
+                exchange,
+                until: grant.expiry.min(state.until(exchange, &row)),
+                ip,
+                receipt: crate::serving::redemption_receipt(&row, ip, now, broker).await?,
+            });
+            write(&mut tx, package_key(package), &held).await?;
+            settle(&mut tx, self.space, &[exchange]).await?;
+            crate::serving::begin_effect();
+            tx.commit().await?;
+            rtk_env::log::note!(
+                Info,
+                rtk_env::log::Step::Admission,
+                "authorized a guest reservation pending its membership commit",
+                space = self.space
+            );
+            return Ok(());
+        }
         holder.consumed = true;
         holder.consumed_at = Some(now);
         holder.claim = Vec::new();
@@ -867,12 +989,6 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
             tx.delete(box_key(id)).await?;
         }
         record_receipt(&mut tx, &row, ip, now, broker).await?;
-        if let Some(package) = grant.redemption.key_package
-            && let Some(mut held) = read::<PackageUse>(&mut tx, package_key(package)).await?
-        {
-            held.consumed = true;
-            write(&mut tx, package_key(package), &held).await?;
-        }
         write(&mut tx, holder_key(exchange), &holder).await?;
         write(&mut tx, state_key(id), &state).await?;
         write(&mut tx, row_key(id), &row).await?;

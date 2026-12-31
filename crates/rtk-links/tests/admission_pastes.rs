@@ -1310,6 +1310,30 @@ async fn ticket_reservation_is_bound_once_and_enrollment_is_probationary() {
         for _ in 0..2 {
             finish(consume.clone(), None).await.unwrap();
         }
+        if verb == LinkVerb::JoinGuest {
+            let guest = admitted(proof.statement.device).await.unwrap().unwrap();
+            assert_eq!((guest.link, guest.creator), (id(n), creator()));
+            assert_eq!(guest.threads, declaration.guest_threads);
+            // The same KeyPackage named by somebody else's redemption says nothing.
+            assert_eq!(admitted(device()).await.unwrap(), None);
+            use rtk_store::{ApplyTxn, JournalApplier, JournalKind, Scope};
+            assert_eq!(store.inspect(id(n)).await.unwrap().redemptions(), 0);
+            let bytes = primary
+                .read_register(space(), tickets::package_key(request.key_package_ref))
+                .await
+                .unwrap()
+                .unwrap();
+            let held: tickets::PackageUse = rtk_codec::from_slice(&bytes).unwrap();
+            let approved = held.approved().unwrap();
+            let mut tx = primary
+                .begin_apply(JournalKind::Authority, Scope::Space(space()), Some(lease))
+                .await
+                .unwrap();
+            approved.validate(&mut tx, NOW).await.unwrap();
+            approved.apply(&mut tx).await.unwrap();
+            tx.commit().await.unwrap();
+            assert!(admitted(proof.statement.device).await.is_err());
+        }
         let row = store.inspect(id(n)).await.unwrap();
         assert_eq!((row.state(NOW), row.redemptions()), (State::Consumed, 1));
         reconcile().await.unwrap();
@@ -1343,13 +1367,6 @@ async fn ticket_reservation_is_bound_once_and_enrollment_is_probationary() {
                 .unwrap()
                 .is_empty()
         );
-        if verb == LinkVerb::JoinGuest {
-            let guest = admitted(proof.statement.device).await.unwrap().unwrap();
-            assert_eq!((guest.link, guest.creator), (id(n), creator()));
-            assert_eq!(guest.threads, declaration.guest_threads);
-            // The same KeyPackage named by somebody else's redemption says nothing.
-            assert_eq!(admitted(device()).await.unwrap(), None);
-        }
         // Only the redeemer's own bytes are answered now, and with what the creator left for it.
         assert_eq!(
             reserve(&credential, &proof, &claim).await.unwrap().answer,

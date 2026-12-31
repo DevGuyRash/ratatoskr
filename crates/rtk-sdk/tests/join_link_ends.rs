@@ -1102,7 +1102,7 @@ async fn a_cancel_holds_against_an_answer_that_is_under_way() {
 }
 
 /// The same for the creator: it takes its yes back while the server's answer about the use of the
-/// ticket is under way. The use is spent, and nobody comes in.
+/// ticket is under way. The next guest can use the same link.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_no_holds_against_a_use_that_is_under_way() {
     let _turn = turn().await;
@@ -1142,6 +1142,9 @@ async fn a_no_holds_against_a_use_that_is_under_way() {
     .await;
     let members = alice.space_info(space).await.unwrap().members;
     assert!(!members.contains(&carol.principal));
+    let (other, waiting) = stranger(&world, 432).await;
+    admit(&world, link, &url, &other, &waiting).await;
+    waiting.stop().await.ok();
     for client in [client, bob_client] {
         client.stop().await.ok();
     }
@@ -2593,9 +2596,9 @@ async fn one_join(
     if meaning != Meaning::LinkEnded {
         let info = world.client.link_get(space, link, world.origin()).await;
         let info = info.unwrap();
-        assert_eq!(info.redemptions, if is_in { 1 } else { used }, "{case}");
+        assert_eq!(info.redemptions, u32::from(is_in), "{case}");
         // Unless its last use is spent, the link is still there.
-        let stands = !is_in && used < uses;
+        let stands = !is_in;
         if stands && meaning == Meaning::No {
             stays_out(world, link, &url, (&carol, &client)).await;
         }
