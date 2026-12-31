@@ -195,6 +195,24 @@ pub(crate) fn wait_for_word(ctx: &Ctx<'_>, notice: &BurnNotice) -> Result<bool> 
     Ok(restored)
 }
 
+/// Whether the device that `signer` names signed `compaction`, under a key it has or had.
+fn signed_by(ctx: &Ctx<'_>, compaction: &Compaction, signer: &CompactSigner) -> Result<bool> {
+    let named = &signer.certificate.statement;
+    let said = &signer.statement.statement;
+    if *said != compaction.statement(said.from, named.device)? {
+        return Ok(false);
+    }
+    let keys = crate::facts::device_keys_at(
+        ctx.tx,
+        ctx.now,
+        &ctx.inner.trust,
+        named.principal,
+        named.device,
+    );
+    let keys = crate::receive::verdict(keys)?.unwrap_or_default();
+    Ok(crate::facts::verify_with_one(&signer.statement, &keys).is_ok())
+}
+
 /// Whether this device can go by the word of `signers` that the message at `seq` was deleted by
 /// right: another device of the same person checked it, or somebody who is in the space today.
 fn vouched(
@@ -211,23 +229,10 @@ fn vouched(
     let mut found = false;
     for signer in signers {
         let named = &signer.certificate.statement;
-        let said = &signer.statement.statement;
-        if said.from >= seq
-            || *said != compaction.statement(said.from, named.device)?
+        if signer.statement.statement.from >= seq
             || named.principal != me && !present.contains(&named.principal)
+            || !signed_by(ctx, compaction, signer)?
         {
-            continue;
-        }
-        let keys = crate::facts::device_keys_at(
-            ctx.tx,
-            ctx.now,
-            &ctx.inner.trust,
-            named.principal,
-            named.device,
-        );
-        let keys = crate::receive::verdict(keys)?.unwrap_or_default();
-        let right = keys.iter().any(|key| signer.statement.verify(key).is_ok());
-        if !right {
             continue;
         }
         if named.principal == me {
@@ -251,9 +256,12 @@ pub(crate) fn settle(
     }
     let device = ctx.inner.device;
     let from = crate::chain::began_at(ctx.tx, space)?;
-    let asked = signers
-        .iter()
-        .any(|signer| signer.certificate.statement.device == device);
+    // What the sequencer says this device signed counts only with the signature.
+    let mut asked = false;
+    for signer in signers {
+        asked |=
+            signer.certificate.statement.device == device && signed_by(ctx, compaction, signer)?;
+    }
     let mut count = 0;
     for record in &compaction.records {
         let key = seq_key(space, record.seq);

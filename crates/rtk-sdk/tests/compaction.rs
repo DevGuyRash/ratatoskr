@@ -1737,6 +1737,27 @@ async fn proofs_held(world: &world::World, space: rtk_types::SpaceId) -> (usize,
     (told, beside)
 }
 
+/// Alice's space chooses to reduce what a deletion leaves.
+async fn choose_compaction(world: &world::World, base: &rtk_sdk::SpaceInfo) {
+    let space = base.space;
+    let change = rtk_sdk::space_management::PolicyChange {
+        retention_options: Some(rtk_sdk::space_management::RetentionOptions {
+            allowed_triggers: Default::default(),
+            compact_tombstones: true,
+            force_mls_update: false,
+            reporting: true,
+        }),
+        ..Default::default()
+    };
+    let (change, _) = world
+        .alice
+        .endpoint
+        .change_space_policy(space, base.policy_generation, change)
+        .await
+        .unwrap();
+    world.client.wait_accepted(change, WAIT).await.unwrap();
+}
+
 /// Ask the server what it proposes, with `signed` as the answer.
 async fn asks(
     client: &BrokerClient,
@@ -1763,22 +1784,7 @@ async fn the_server_reduces_a_deletion_once_every_device_agreed() {
     let mut world = world::world().await;
     let space = world::bare_space(&world).await;
     let base = world.alice.endpoint.space_info(space).await.unwrap();
-    let change = rtk_sdk::space_management::PolicyChange {
-        retention_options: Some(rtk_sdk::space_management::RetentionOptions {
-            allowed_triggers: Default::default(),
-            compact_tombstones: true,
-            force_mls_update: false,
-            reporting: true,
-        }),
-        ..Default::default()
-    };
-    let (change, _) = world
-        .alice
-        .endpoint
-        .change_space_policy(space, base.policy_generation, change)
-        .await
-        .unwrap();
-    world.client.wait_accepted(change, WAIT).await.unwrap();
+    choose_compaction(&world, &base).await;
     let (mut bob, b) = world::second_member(&world, space, 15_461).await;
     let says = async |world: &world::World, text: &str| {
         let alice = &world.alice.endpoint;
@@ -1903,5 +1909,259 @@ async fn the_server_reduces_a_deletion_once_every_device_agreed() {
     let open = asks(&world.client, space, None).await.unwrap();
     assert!(open.proposal.is_none(), "it is done with that deletion");
     b.close().await;
+    world::shutdown(world).await;
+}
+
+/// The member feed of a server that says `gone` was deleted, without a proof, and that the devices in
+/// each list of `lists` agreed to reduce that.
+fn reduced_feed(
+    pki: &common::Pki,
+    gone: rtk_types::MessageRef,
+    through: rtk_types::Seq,
+    lists: Vec<(rtk_proto::Compaction, Vec<rtk_proto::CompactSigner>)>,
+) -> rtk_broker::burn_feed::Page {
+    let space = gone.space;
+    let notice = rtk_proto::BurnNotice {
+        space,
+        seq: gone.seq,
+        header_digest: gone.header_digest,
+        trigger_class: rtk_proto::BurnTriggerClass::Explicit,
+        authorization_ref: [93; 32],
+    };
+    let told = std::iter::once((Some(notice), None));
+    let agreed = lists.into_iter().map(|list| (None, Some(Box::new(list))));
+    let mut head = rtk_proto::JournalHead::genesis(rtk_proto::Scope::Space(space));
+    let mut entries = Vec::new();
+    for (notice, compacted) in told.chain(agreed) {
+        let prev_hash = head.hash;
+        head.position += 1;
+        head.generation = Generation(1);
+        head.hash = rtk_proto::EntryHash([u8::try_from(head.position).unwrap(); 32]);
+        let record = rtk_retention::feed::BurnFeedRecord {
+            head,
+            prev_hash,
+            notice,
+            proof: None,
+            compacted,
+        };
+        entries.push(rtk_proto::Signed::sign(record, &pki.broker).unwrap());
+    }
+    let signed_head = rtk_retention::feed::BurnFeedHead {
+        space,
+        journal: rtk_proto::FeedHead {
+            position: head.position,
+            hash: head.hash.0,
+        },
+        through,
+        at: pki.now(),
+    };
+    rtk_broker::burn_feed::Page {
+        query: rtk_broker::burn_feed::Query {
+            space,
+            after: 0,
+            nonce: [0; 32],
+        },
+        entries,
+        head: rtk_proto::Signed::sign(signed_head, &pki.broker).unwrap(),
+    }
+}
+
+/// What reduces only `gone`.
+fn reduction(gone: rtk_types::MessageRef, through: rtk_types::Seq) -> rtk_proto::Compaction {
+    rtk_proto::Compaction {
+        space: gone.space,
+        through,
+        chain_heads: Vec::new(),
+        records: vec![rtk_proto::CompactTombstone {
+            seq: gone.seq,
+            link: rtk_proto::ChainLink([7; 32]),
+        }],
+    }
+}
+
+/// `named` as one that agreed to `list`, under the key of `signs`.
+async fn agreed(
+    list: &rtk_proto::Compaction,
+    named: &Member,
+    signs: &Member,
+) -> rtk_proto::CompactSigner {
+    let key = rtk_crypto::KeyStore::signing_key(&*signs.keystore, rtk_sdk::DEVICE_KEY);
+    let statement = list.statement(rtk_types::Seq(0), named.device).unwrap();
+    rtk_proto::CompactSigner {
+        certificate: named.endpoint.identity().await.unwrap().certificate,
+        statement: rtk_proto::Signed::sign(statement, &key.unwrap().unwrap()).unwrap(),
+    }
+}
+
+/// §8.6. A server that reduces a deletion past a device that was in the space, and never showed it the
+/// proof, contradicts the space there, also when it claims that this device agreed. The message stays.
+#[tokio::test]
+async fn a_server_that_passes_over_a_device_contradicts_the_space() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 19_111, PrincipalKind::Human).await;
+    let mallory = Member::enroll(&pki, 19_112, PrincipalKind::Human).await;
+    let client = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    client.connected(WAIT).await.unwrap();
+    for claimed in [false, true] {
+        let template = pki.template(SpaceTemplate::Solo);
+        let space = alice.endpoint.create_space(template, SpaceKind::Solo).await;
+        let space = space.unwrap();
+        let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+        let sent = alice.endpoint.send_text(space, thread, "still here".into());
+        let sent = sent.await.unwrap();
+        client.wait_accepted(sent, WAIT).await.unwrap();
+        let target = alice.endpoint.sent_ref(sent).await.unwrap();
+        let through = alice.endpoint.space_info(space).await.unwrap().cursor;
+        let list = reduction(target, through);
+        let signers = if claimed {
+            vec![agreed(&list, &alice, &mallory).await]
+        } else {
+            Vec::new()
+        };
+        broker.burn_sync_page(
+            space,
+            Ok(reduced_feed(&pki, target, through, vec![(list, signers)])),
+        );
+        client.synchronize_burns().await.unwrap();
+        assert_eq!(
+            alice.endpoint.space_info(space).await.unwrap().state,
+            rtk_sdk::SpaceState::Contradicted,
+            "claimed: {claimed}"
+        );
+        let held = alice.endpoint.history_entry(target).await.unwrap();
+        assert!(held.is_some(), "claimed: {claimed}");
+    }
+    client.close().await;
+}
+
+/// §8.6. A copy from a backup is not given up on the word of the server, of a stranger, or of a
+/// known device whose signature is wrong. The person's own other device can say it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restored_copy_stays_until_somebody_known_vouches_for_the_deletion() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let mut alice = Member::enroll(&pki, 19_121, PrincipalKind::Human).await;
+    let mallory = Member::enroll(&pki, 19_122, PrincipalKind::Human).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    let template = pki.template(SpaceTemplate::Team);
+    let space = alice
+        .endpoint
+        .create_space(template, SpaceKind::Group)
+        .await;
+    let space = space.unwrap();
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let sent = alice
+        .endpoint
+        .send_text(space, thread, "worth a backup".into());
+    let sent = sent.await.unwrap();
+    a.wait_accepted(sent, WAIT).await.unwrap();
+    let target = alice.endpoint.sent_ref(sent).await.unwrap();
+    let recovery =
+        || rtk_crypto::X25519Secret::generate(&mut rtk_crypto::SeededRng::from_u64(19_123));
+    let plan = rtk_sdk::BackupPlan {
+        space,
+        history: vec![target],
+        recovery: Some(recovery().public_key()),
+        expires: pki
+            .now()
+            .saturating_add(rtk_types::DurationMs::from_days(2)),
+    };
+    let backup = alice.endpoint.create_backup(plan, None).await.unwrap();
+
+    let phone = alice.link_device(&pki, 19_124).await;
+    common::introduce(&alice, &phone).await;
+    common::introduce(&mallory, &phone).await;
+    let opened = phone
+        .endpoint
+        .open_backup(backup.envelope, recovery())
+        .await;
+    let restored = phone.endpoint.restore_backup(opened.unwrap()).await;
+    assert_eq!(restored.unwrap().messages, 1);
+    let p = BrokerClient::start(phone.endpoint.clone(), broker.connector());
+    p.connected(WAIT).await.unwrap();
+    common::join(&pki, &alice, &a, &phone, space).await;
+    let copies = async || {
+        let held = phone.endpoint.restored_messages(None, 16).await.unwrap();
+        held.len()
+    };
+    let through = phone.endpoint.space_info(space).await.unwrap().cursor;
+    let list = reduction(target, through);
+    let doubtful = vec![
+        agreed(&list, &mallory, &mallory).await,
+        agreed(&list, &alice, &mallory).await,
+    ];
+    let mut lists = vec![(list.clone(), doubtful)];
+    let page = reduced_feed(&pki, target, through, lists.clone());
+    broker.burn_sync_page(space, Ok(page));
+    p.synchronize_burns().await.unwrap();
+    p.synchronize_burns().await.unwrap();
+    assert_eq!(
+        broker.burn_sync_query(space).unwrap().after,
+        2,
+        "the phone has read both entries"
+    );
+    assert_eq!(copies().await, 1, "nobody it knows said so");
+
+    lists.push((list.clone(), vec![agreed(&list, &alice, &alice).await]));
+    let page = reduced_feed(&pki, target, through, lists);
+    broker.burn_sync_page(space, Ok(page));
+    p.synchronize_burns().await.unwrap();
+    assert_eq!(copies().await, 0, "its first device checked the deletion");
+    p.close().await;
+    a.close().await;
+}
+
+/// §8.6. A server that stops after it journaled the decision, and before it removed the proofs beside
+/// the journal, removes them when it is asked next after its start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_server_that_stopped_before_it_removed_the_proofs_removes_them_later() {
+    let mut world = world::world().await;
+    let space = world::bare_space(&world).await;
+    let base = world.alice.endpoint.space_info(space).await.unwrap();
+    choose_compaction(&world, &base).await;
+    let alice = &world.alice.endpoint;
+    let sent = alice.send_text(space, base.main_thread, "said in haste".into());
+    let sent = sent.await.unwrap();
+    world.client.wait_accepted(sent, WAIT).await.unwrap();
+    let gone = alice.sent_ref(sent).await.unwrap();
+    let request = alice.request_burn(gone).await.unwrap();
+    world.client.burn(request).await.unwrap();
+    world.client.synchronize_burns().await.unwrap();
+    assert_eq!(proofs_held(&world, space).await, (1, 1));
+
+    // Nothing can be removed beside the journal until the server has stopped.
+    let journal = || rusqlite::Connection::open(world._dir.path().join("authority.db")).unwrap();
+    let stop = "CREATE TRIGGER stopped BEFORE DELETE ON journal_beside
+         BEGIN SELECT RAISE(ABORT, 'the server stopped'); END";
+    journal().execute_batch(stop).unwrap();
+    common::eventually(alice, || async {
+        world.client.agree_to_compact().await.unwrap();
+        proofs_held(&world, space).await == (0, 1)
+    })
+    .await;
+    world.client.stop().await.unwrap();
+    world.broker.shutdown().await;
+    journal().execute_batch("DROP TRIGGER stopped").unwrap();
+    let clock = world.pki.clock.clone();
+    let primary = world.primary.clone();
+    world.broker = world::start(&world.pki, &world._dir, primary, &world.ca, clock).await;
+    world.port = world.broker.local_addr().port();
+    world.alice.reopen(&world.pki).await;
+    world.client = world::connect(&world, &world.alice);
+    world.client.connected(WAIT).await.unwrap();
+    assert_eq!(proofs_held(&world, space).await, (0, 1));
+
+    world.client.agree_to_compact().await.unwrap();
+    assert_eq!(proofs_held(&world, space).await, (0, 0));
+    world.client.synchronize_burns().await.unwrap();
+    let endpoint = &world.alice.endpoint;
+    let gone = endpoint.body(gone).await.unwrap_err();
+    assert_eq!(gone.outcome(), Outcome::TargetBurned);
+    assert_eq!(
+        endpoint.space_info(space).await.unwrap().state,
+        rtk_sdk::SpaceState::Active
+    );
     world::shutdown(world).await;
 }

@@ -1205,6 +1205,22 @@ async fn a_daemon_compacts_what_burned_in_a_space_that_chose_it() {
         owner.body(target).await.unwrap_err().outcome(),
         rtk_types::Outcome::TargetBurned
     );
+    // The same round tells the server that this device needs no proof any more.
+    let journal = f.dirs[0].path().join("broker").join("authority.db");
+    let beside = || -> i64 {
+        rusqlite::Connection::open(&journal)
+            .unwrap()
+            .query_row("SELECT count(*) FROM journal_beside", [], |row| row.get(0))
+            .unwrap()
+    };
+    tokio::time::timeout(WAIT, async {
+        while beside() != 0 {
+            rtkd_core::identity::maintain(runtime).await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
     drop(client);
     f.close().await;
 }
