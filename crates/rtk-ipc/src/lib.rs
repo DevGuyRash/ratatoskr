@@ -37,6 +37,8 @@ use std::fs;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 
 #[cfg(windows)]
+pub mod door;
+#[cfg(windows)]
 mod windows;
 #[cfg(unix)]
 use tokio::net::UnixListener as Listener;
@@ -45,7 +47,7 @@ pub use tokio::net::UnixStream as LocalStream;
 #[cfg(windows)]
 pub use windows::{
     ADMINISTRATORS, LocalStream, account_id, account_named, account_sid, connect_stream,
-    current_account, peer_credentials,
+    contained, container_sid, current_account, peer_credentials,
 };
 #[cfg(windows)]
 use windows::{Listener, accept as accept_transport};
@@ -60,6 +62,23 @@ pub use {
 };
 #[cfg(windows)]
 pub use {IpcListener as NamedPipeListener, connect_local as connect_named_pipe};
+
+/// Listen on `address`, and say by which address callers reach it. An installed service on Windows
+/// is in a container that nothing on the same computer can call, and there the process that
+/// started it listens in its place ([`door`]).
+#[cfg(any(unix, windows))]
+pub async fn listen(
+    address: std::net::SocketAddr,
+) -> std::io::Result<(tokio::net::TcpListener, std::net::SocketAddr)> {
+    #[cfg(windows)]
+    return door::listen(address).await;
+    #[cfg(not(windows))]
+    {
+        let listener = tokio::net::TcpListener::bind(address).await?;
+        let address = listener.local_addr()?;
+        Ok((listener, address))
+    }
+}
 
 /// The Unix effective UID, or zero on Windows, where `account_id` numbers the other accounts.
 /// Windows authorization compares the full token SID at the OS boundary.
