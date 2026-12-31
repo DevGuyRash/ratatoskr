@@ -38,7 +38,7 @@ pub(crate) struct Move {
     pub installed: Signed<Installed>,
     /// What a custodian accepts the move by, where this device had it from the former server.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub proof: Option<(crate::custody_evidence::ServerPage, Vec<SuccessionVote>)>,
+    pub proof: Option<rtk_custodian::follow::Moved>,
 }
 
 pub(crate) fn moves(tx: &Tx<'_>, space: SpaceId) -> Result<Vec<Move>> {
@@ -432,10 +432,7 @@ impl Endpoint {
         self.run(move |ctx| {
             Ok(moves(ctx.tx, space)?
                 .into_iter()
-                .map_while(|step| {
-                    let (page, votes) = step.proof?;
-                    Some(page.shown(step.successor, votes))
-                })
+                .map_while(|step| step.proof)
                 .collect())
         })
         .await
@@ -621,12 +618,17 @@ impl Endpoint {
             }
             let previous = sequencer::key(ctx, space)?;
             moves.push(Move {
-                eligible: policy.succession.ok_or(Outcome::Fenced)?.brokers,
+                eligible: policy
+                    .succession
+                    .as_ref()
+                    .ok_or(Outcome::Fenced)?
+                    .brokers
+                    .clone(),
                 previous,
                 successor: proposal.successor,
-                installed,
                 proof: crate::custody_evidence::take_page(ctx, space)?
-                    .map(|page| (page, decision.votes)),
+                    .map(|page| page.shown(proposal.clone(), policy, decision, installed.clone())),
+                installed,
             });
             crate::evidence::install_appointment(
                 ctx.tx,

@@ -6613,6 +6613,7 @@ dependencies = [
  "pgp",
  "proptest",
  "rcgen",
+ "rtk-broker",
  "rtk-codec",
  "rtk-crypto",
  "rtk-delivery",

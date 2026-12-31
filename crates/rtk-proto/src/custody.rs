@@ -34,19 +34,7 @@ pub struct UseGrants {
     pub policy_signature: rtk_crypto::Signature,
     /// Who may put another server in the place of this one, where the space says so (§18.4).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub succession: Option<Successors>,
-}
-
-/// The succession rule of a space, as its members' own policy has it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Successors {
-    /// The servers that may follow.
-    pub brokers: BTreeSet<crate::BrokerId>,
-    pub voters: BTreeSet<PrincipalId>,
-    /// How many of them it takes.
-    pub needed: usize,
-    /// The one device of a voter who is represented by a bridge and is no member.
-    pub represented: Option<(PrincipalId, DeviceId, VerifyingKey)>,
+    pub succession: Option<[u8; 32]>,
 }
 
 /// Who stands behind a grant: its issuer, and the issuer's device where the grant is signed with a

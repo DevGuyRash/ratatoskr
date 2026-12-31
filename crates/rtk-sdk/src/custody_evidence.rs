@@ -150,23 +150,14 @@ fn grants(ctx: &mut Ctx<'_>, record: &SpaceRecord) -> Result<UseGrants> {
 }
 
 /// Who may appoint the successor of the space's server, by the space's own policy (§18.4).
-fn successors(record: &SpaceRecord) -> Result<Option<rtk_proto::custody::Successors>> {
-    let Some(plan) = &record.policy.succession else {
-        return Ok(None);
-    };
-    let quorum = plan
-        .quorum(&crate::space::admission_lock(&record.group))
-        .and_then(|quorum| Ok(quorum.required()?));
-    let Ok((voters, needed)) = quorum else {
-        // A rule that names no quorum lets nobody appoint anyone.
-        return Ok(None);
-    };
-    Ok(Some(rtk_proto::custody::Successors {
-        brokers: plan.brokers.clone(),
-        voters,
-        needed,
-        represented: plan.pair.as_ref().and_then(|pair| pair.represented),
-    }))
+fn successors(record: &SpaceRecord) -> Result<Option<[u8; 32]>> {
+    record
+        .policy
+        .succession
+        .as_ref()
+        .map(|plan| plan.custody_commitment(&crate::space::admission_lock(&record.group)))
+        .transpose()
+        .map_err(|error| rtk_types::HasOutcome::outcome(&error).into())
 }
 
 /// The last control that changes who may do what which this device knows of in `space`: one it read, or
@@ -593,14 +584,18 @@ pub(crate) struct ServerPage {
 impl ServerPage {
     pub(crate) fn shown(
         self,
-        successor: rtk_crypto::VerifyingKey,
-        votes: Vec<rtk_delivery::SuccessionVote>,
+        proposal: rtk_broker::succession::Proposal,
+        policy: rtk_broker::SpacePolicy,
+        decision: rtk_broker::succession::Appointment,
+        installed: Signed<rtk_broker::succession::Installed>,
     ) -> rtk_custodian::follow::Moved {
         rtk_custodian::follow::Moved {
             page: self.page,
             grants: self.grants,
-            successor,
-            votes,
+            proposal,
+            policy,
+            decision,
+            installed,
         }
     }
 }

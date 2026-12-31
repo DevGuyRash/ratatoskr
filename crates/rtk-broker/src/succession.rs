@@ -251,6 +251,14 @@ pub struct AdministratorVote {
 }
 
 impl Plan {
+    /// The exact succession rule in a member's signed grants, including the membership lock.
+    pub fn custody_commitment(&self, lock: &MembershipLock) -> BrokerResult<[u8; 32]> {
+        Ok(tagged_digest(
+            "ratatoskr.custody.succession/1",
+            &(self, lock),
+        )?)
+    }
+
     pub fn quorum(&self, lock: &MembershipLock) -> BrokerResult<SuccessionQuorum> {
         if let Some(pair) = &self.pair {
             let represented = pair.represented.map(|(p, _, _)| p);
@@ -384,7 +392,7 @@ impl Statement for RetireVote {
 }
 
 /// The voted decision and the quorum signatures, retained through the journal commit.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Appointment {
     pub statement: SuccessionStatement,
     pub votes: Vec<SuccessionVote>,

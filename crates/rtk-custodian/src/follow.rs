@@ -4,10 +4,8 @@
 //! never from whoever brings the votes. From then on the former server is refused.
 
 use crate::{Custodian, Error, Result, protocol::GateAnswer};
+use rtk_broker::succession::{Appointment, Installed, Proposal};
 use rtk_crypto::VerifyingKey;
-use rtk_delivery::{
-    SuccessionPolicy, SuccessionQuorum, SuccessionSigner, SuccessionVote, verify_succession,
-};
 use rtk_proto::{BrokerId, Signed, custody::UseGrants, endpoint_feeds::FeedSnapshot};
 use rtk_types::{Generation, Outcome, Seq, SpaceId};
 use serde::{Deserialize, Serialize};
@@ -21,8 +19,10 @@ pub struct Moved {
     pub page: Vec<u8>,
     /// What the grants named in it stand for.
     pub grants: UseGrants,
-    pub successor: VerifyingKey,
-    pub votes: Vec<SuccessionVote>,
+    pub proposal: Proposal,
+    pub policy: rtk_broker::SpacePolicy,
+    pub decision: Appointment,
+    pub installed: Signed<Installed>,
 }
 
 /// The server a space moved to, and those before it.
@@ -39,15 +39,11 @@ impl Followed {
     /// Where `step` leads from here. One that was already taken leads nowhere.
     fn step(self, space: SpaceId, step: &Moved) -> Result<Self> {
         let refused = |reason| Error::new(Outcome::SignatureInvalid, reason);
-        let statement = &step
-            .votes
-            .first()
-            .ok_or_else(|| refused("a successor without votes"))?
-            .statement
-            .decision;
+        let statement = &step.decision.statement;
+        let successor = step.proposal.successor;
         if statement.generation <= self.generation {
             // Two successors of one server, or one that was already left.
-            return if statement.generation < self.generation || step.successor == self.key {
+            return if statement.generation < self.generation || successor == self.key {
                 Ok(self)
             } else {
                 Err(Outcome::Fenced.into())
@@ -76,49 +72,45 @@ impl Followed {
         {
             return Err(refused("grants opening"));
         }
-        let rule = step
-            .grants
+        let plan = step
+            .policy
             .succession
             .as_ref()
             .ok_or_else(|| Error::policy("the space names no successor"))?;
-        if BrokerId::from_key(&step.successor) != statement.new_broker
-            || step.successor == self.key
-            || self.former.iter().any(|(_, key)| *key == step.successor)
+        if step.grants.succession
+            != Some(
+                plan.custody_commitment(&step.policy.lock)
+                    .map_err(|_| refused("succession rule"))?,
+            )
+            || step.proposal.space != space
+            || step.proposal.previous != BrokerId::from_key(&self.key)
         {
+            return Err(refused("the proposal does not continue this space"));
+        }
+        if successor == self.key || self.former.iter().any(|(_, key)| *key == successor) {
             return Err(Outcome::Fenced.into());
         }
-        let signer = |principal, key| SuccessionSigner {
-            principal,
-            key,
-            verified_anchor: statement.anchor,
-        };
-        let mut devices: BTreeMap<_, _> = head
+        let installed = step
+            .installed
+            .verify(&successor)
+            .map_err(|_| refused("installation signature"))?;
+        if &installed.0 != statement || installed.2 != successor {
+            return Err(refused("the successor installed another appointment"));
+        }
+        let devices = head
             .members
             .iter()
-            .map(|(device, member)| (*device, signer(member.principal, member.key)))
+            .map(|(&device, member)| (device, (member.principal, member.key)))
             .collect();
-        if let Some((principal, device, key)) = rule.represented {
-            devices.insert(device, signer(principal, key));
-        }
-        verify_succession(
-            statement,
-            &step.votes,
-            &SuccessionPolicy {
-                space,
-                generation: Generation(statement.generation.0.saturating_sub(1)),
-                eligible_brokers: rule.brokers.clone(),
-                quorum: SuccessionQuorum::Admins {
-                    principals: rule.voters.clone(),
-                    k: rule.needed,
-                },
-                devices,
-            },
-        )
-        .map_err(|_| refused("the votes for the successor"))?;
+        // Use the member verifier, including the exact electorate, vote count, history
+        // commitment, retirement evidence and (for a bridged pair) the bridge's continuity.
+        plan.check_administrators(&step.policy, &devices, installed.1)
+            .and_then(|()| step.proposal.verify(&step.policy, &devices, &step.decision))
+            .map_err(|_| refused("the votes for the successor"))?;
         let mut former = self.former;
         former.push((statement.anchor.seq, self.key));
         Ok(Self {
-            key: step.successor,
+            key: successor,
             generation: statement.generation,
             former,
         })

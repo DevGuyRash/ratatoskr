@@ -2045,12 +2045,34 @@ async fn a_secret_follows_its_space_to_the_server_its_members_appointed() {
     let (former, successor, stranger) = (server(), server(), server());
     custodian.pin_feed(former.verifying_key()).unwrap();
     let mut signed = SignedSpace::default();
-    signed.grants.succession = Some(rtk_proto::custody::Successors {
+    use rtk_broker::succession::{Appointment, Installed, Plan, Proposal};
+    let first =
+        rtk_crypto::SigningKey::generate(&mut rtk_crypto::OsRng, rtk_crypto::KeyClass::Device);
+    signed
+        .members
+        .retain(|id, _| *id == device_of(1) || *id == device_of(2));
+    signed.members.get_mut(&device_of(1)).unwrap().key = first.verifying_key();
+    signed.anchored_by = device_of(2);
+    signed.grants.devices = signed.members.keys().copied().collect();
+    let devices = signed
+        .members
+        .iter()
+        .map(|(&id, member)| (id, (member.principal, member.key)))
+        .collect();
+    let mut policy = rtk_broker::SpacePolicy::new_private(principal(1));
+    policy.lock = rtk_identity::MembershipLock::Pair {
+        first: principal(1),
+        second: principal(2),
+    };
+    let plan = Plan {
+        origin: former.verifying_key(),
         brokers: [BrokerId::from_key(&successor.verifying_key())].into(),
-        voters: [principal(1), principal(2)].into(),
-        needed: 2,
-        represented: None,
-    });
+        group: None,
+        pair: None,
+    };
+    signed.grants.succession = Some(plan.custody_commitment(&policy.lock).unwrap());
+    policy.succession = Some(plan);
+    policy.custody = Some(signed.head(space(), None).anchor);
     let handle = p.handle;
     let read = async |custodian: &Custodian, server: &rtk_crypto::SigningKey| {
         let GateAnswer::Feed(query) = answer_gate(custodian, GateCall::Feed { handle }).await
@@ -2071,16 +2093,22 @@ async fn a_secret_follows_its_space_to_the_server_its_members_appointed() {
     let refused = GateAnswer::Refused(Outcome::SignatureInvalid);
     assert_eq!(read(&custodian, &successor).await.0, refused);
     let moved = |page: &rtk_crypto::SigningKey, to: &rtk_crypto::SigningKey, voters: &[u8]| {
-        let decision = rtk_delivery::SuccessionStatement {
-            selection: None,
-            space: space(),
-            new_broker: BrokerId::from_key(&to.verifying_key()),
-            generation: rtk_types::Generation(2),
-            anchor: rtk_delivery::Anchor {
-                seq: rtk_types::Seq(9),
-                hash: [9; 32],
+        let mut head = rtk_proto::JournalHead::genesis(rtk_proto::Scope::Space(space()));
+        head.generation = rtk_types::Generation(1);
+        let mut proposal = Proposal {
+            selection: rtk_delivery::VoterSelection {
+                voters: [principal(1), principal(2)].into(),
+                attempt: 1,
             },
+            space: space(),
+            previous: BrokerId::from_key(&former.verifying_key()),
+            successor: successor.verifying_key(),
+            authority: head,
+            evidence: head,
+            history: vec![[9; 32]; 9],
         };
+        let decision = proposal.statement(&policy, &devices).unwrap();
+        proposal.successor = to.verifying_key();
         let vote = |voter: &u8| {
             rtk_proto::Signed::sign(
                 rtk_delivery::BindingVote {
@@ -2088,7 +2116,7 @@ async fn a_secret_follows_its_space_to_the_server_its_members_appointed() {
                     decision: decision.clone(),
                     retirement: None,
                 },
-                &DEVICE,
+                if *voter == 1 { &first } else { &DEVICE },
             )
             .unwrap()
         };
@@ -2097,12 +2125,31 @@ async fn a_secret_follows_its_space_to_the_server_its_members_appointed() {
             moves: vec![Moved {
                 page: signed.snapshot(query.clone(), page, env.now()),
                 grants: signed.grants.clone(),
-                successor: to.verifying_key(),
-                votes: voters.iter().map(vote).collect(),
+                proposal,
+                policy: policy.clone(),
+                installed: Signed::sign(
+                    Installed(decision.clone(), env.now(), to.verifying_key()),
+                    to,
+                )
+                .unwrap(),
+                decision: Appointment {
+                    votes: voters.iter().map(vote).collect(),
+                    statement: decision,
+                    continuity: None,
+                },
             }],
         }
     };
     for (what, call) in [
+        ("a surplus vote", moved(&former, &successor, &[1, 2, 2])),
+        ("another installation", {
+            let mut call = moved(&former, &successor, &[1, 2]);
+            let GateCall::Follow { moves, .. } = &mut call else {
+                unreachable!()
+            };
+            moves[0].installed.statement.1 = rtk_types::Timestamp::from_millis(1);
+            call
+        }),
         ("one vote of two", moved(&former, &successor, &[1])),
         ("one voter twice", moved(&former, &successor, &[1, 1])),
         (
