@@ -71,6 +71,13 @@ pub(crate) use retention::{retention_envelope, start as start_retention};
 
 type Reader = (crate::DeviceAddress, rtk_crypto::VerifyingKey);
 
+/// Only a commit that passed local checks needs a trip to a foreign home.
+/// No reservation survives that trip. The actor judges the whole commit again.
+pub(crate) enum CommitReply {
+    Accepted(Box<SendAccepted>),
+    AskHomes(Box<MembershipCommit>, Envelope),
+}
+
 /// What a space actor is asked to do.
 pub(crate) enum Command {
     RetentionTick,
@@ -173,8 +180,8 @@ pub(crate) enum Command {
         caller: Caller,
         commit: Box<MembershipCommit>,
         envelope: Envelope,
-        vouched: Vouched,
-        reply: oneshot::Sender<BrokerResult<SendAccepted>>,
+        vouched: Option<Vouched>,
+        reply: oneshot::Sender<BrokerResult<CommitReply>>,
     },
     IdentityMembership {
         caller: Caller,
@@ -5434,10 +5441,10 @@ where
     async fn admission_validations(
         &self,
         commit: &MembershipCommit,
-        mut vouched: Vouched,
-    ) -> BrokerResult<Vec<Signed<crate::identity_admission::ValidatedAdmission>>> {
+        vouched: Option<Vouched>,
+    ) -> BrokerResult<Option<Vec<Signed<crate::identity_admission::ValidatedAdmission>>>> {
         if commit.permissions.is_empty() {
-            return Ok(Vec::new());
+            return Ok(Some(Vec::new()));
         }
         if commit.permissions.len() != commit.adds.len()
             || commit.consents.len() != commit.adds.len()
@@ -5445,6 +5452,9 @@ where
             return Err(BrokerError::refused(Outcome::Malformed));
         }
         crate::kt::refresh(&self.shared).await?;
+        let first = vouched.is_none();
+        let mut vouched = vouched.unwrap_or_default();
+        let mut needs_home = false;
         let mut validations = Vec::new();
         for ((certificate, permission), consent) in commit
             .adds
@@ -5467,13 +5477,12 @@ where
             // A remote home authenticates its device before admission. A local home with
             // no KT entry may keep ordinary membership from endpoints' verified evidence,
             // but grants no journal read: the new leaf requires proof and must upgrade.
-            if self
-                .shared
-                .federation
-                .as_ref()
-                .is_some_and(|federation| federation.home_of(org).is_some())
-                || self.shared.kt.entry(value.principal)?.is_some()
-            {
+            let remote = Vouched::abroad(&self.shared, org);
+            if first && remote {
+                needs_home = true;
+                continue;
+            }
+            if remote || self.shared.kt.entry(value.principal)?.is_some() {
                 validations.push(
                     self.validate_identity_permission(
                         org,
@@ -5485,7 +5494,7 @@ where
                 );
             }
         }
-        Ok(validations)
+        Ok((!needs_home).then_some(validations))
     }
 
     async fn upgrade_identity_membership(
@@ -5580,8 +5589,8 @@ where
         mut caller: Caller,
         commit: MembershipCommit,
         envelope: Envelope,
-        vouched: Vouched,
-    ) -> BrokerResult<SendAccepted> {
+        vouched: Option<Vouched>,
+    ) -> BrokerResult<CommitReply> {
         self.shared.journals.require_not_fail_closed()?;
         if !self.exists() {
             return Err(BrokerError::not_found());
@@ -5635,7 +5644,11 @@ where
                 self.member(&caller)?;
                 return Err(BrokerError::refused(Outcome::HeaderMismatch));
             }
-            return self.accepted(prior.seq, true).await;
+            return self
+                .accepted(prior.seq, true)
+                .await
+                .map(Box::new)
+                .map(CommitReply::Accepted);
         }
         if !commit.adds.is_empty() {
             self.require_open_at(&mut txn).await?;
@@ -5857,7 +5870,16 @@ where
             return Err(BrokerError::not_found());
         }
         // After what the commit itself shows, so that one that ran out does not wait for a home for ever.
-        let validations = self.admission_validations(&commit, vouched).await?;
+        let Some(validations) = self.admission_validations(&commit, vouched).await? else {
+            drop(txn);
+            rtk_env::log::note!(
+                Debug,
+                rtk_env::log::Step::Broker,
+                "membership requires current confirmation from a partner",
+                space = self.space
+            );
+            return Ok(CommitReply::AskHomes(Box::new(commit), envelope));
+        };
         let request = SendRequest {
             sender_device: caller.device,
             space: self.space,
@@ -5879,7 +5901,11 @@ where
             }
             SequencerDecision::Deduplicated(prior) => {
                 drop(txn);
-                return self.accepted(prior.seq, true).await;
+                return self
+                    .accepted(prior.seq, true)
+                    .await
+                    .map(Box::new)
+                    .map(CommitReply::Accepted);
             }
             SequencerDecision::Overloaded { retry_after, .. } => {
                 return Err(BrokerError::Overloaded { retry_after });
@@ -6071,7 +6097,7 @@ where
         for device in removed {
             let _ = self.fanout.send(Fanout::Remove(device)).await;
         }
-        reply
+        reply.map(Box::new).map(CommitReply::Accepted)
     }
 
     /// Commit a membership commit that was decided at `state`, and say whether it may have happened

@@ -55,8 +55,8 @@ pub(crate) const QUESTIONS: usize = 8;
 /// How long a home's answer holds.
 const ANSWER_HOLDS: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// What the homes of devices answered about them, asked before a space's actor has the request that is
-/// judged by it.
+/// What the homes of devices answered about them, asked outside the space actor after
+/// its local admission checks (§18.1).
 pub(crate) struct Vouched {
     answers: BrokerResult<Vec<Signed<ValidatedAdmission>>>,
     at: tokio::time::Instant,

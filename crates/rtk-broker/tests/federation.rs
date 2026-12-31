@@ -1266,6 +1266,21 @@ async fn judged_after_the_answer(env: Env) {
     fake.send(&vouched(&key, question)).await;
     let first = alice.response(sent[0]).await.unwrap();
     let first = open_or_refusal::<SendAccepted>(&first).unwrap();
+    // A connected but silent home must not delay the durable acknowledgement or
+    // a definitive local refusal. Keep it connected without answering anything.
+    let again = tokio::time::timeout(PROMPT, alice.call(&adding))
+        .await
+        .unwrap();
+    assert_eq!(
+        open_or_refusal::<SendAccepted>(&again).unwrap().annotation,
+        first.annotation
+    );
+    let mut stale = commit(&alice_id, space, 0, Generation(1), &[&eve], &[]);
+    permit(&mut stale, &[&eve], space, site.id());
+    let refused_here = tokio::time::timeout(PROMPT, alice.call(&stale))
+        .await
+        .unwrap();
+    assert_eq!(refused(&refused_here), Outcome::EpochStale);
     let from = fake.id;
     drop(fake);
     let deadline = tokio::time::Instant::now() + WAIT;
@@ -3283,7 +3298,7 @@ async fn ended_in_the_middle(env: Env) {
 }
 
 /// A partner that is slow to vouch for devices is asked about few at a time, so somebody else's request
-/// reaches it. The commits here are refused in the end, which nobody knows before the partner answered.
+/// reaches it. Each commit must be locally admissible to reach the partner.
 async fn room_beside_additions(env: Env) {
     let f_org = Org::new(false);
     let (site, a, mut fake) = with_fake_peer(&env, &f_org, None).await;
@@ -3295,7 +3310,7 @@ async fn room_beside_additions(env: Env) {
     let mut commits = Vec::new();
     for _ in 0..14 {
         let space = create_space(&mut alice).await;
-        let mut adding = commit(&alice_id, space, 5, Generation(1), &added, &[]);
+        let mut adding = commit(&alice_id, space, 0, Generation(1), &added, &[]);
         permit(&mut adding, &added, space, site.id());
         commits.push(alice.corr_frame(Frame::wrap(0, &adding).unwrap()));
     }

@@ -3537,34 +3537,40 @@ where
             let envelope = prepare(shared, &caller, &commit.header, &commit.mls).await?;
             check_consents(shared, &commit).await?;
             crate::endpoint_state::observe(shared, &caller, commit.device_generation).await?;
-            // The homes answer before the space's actor has the commit, which judges it in one go and
-            // waits for nobody. A stranger's commit asks nobody: the actor refuses it.
+            use crate::space::CommitReply;
             let id = commit.header.statement.space;
-            let from = (caller.principal, caller.device);
-            let mut permissions = commit.permissions.iter();
-            let abroad =
-                permissions.any(|permission| Vouched::abroad(shared, permission.statement.org));
-            let vouched =
-                if abroad && matches!(crate::space::listed(shared, from, id).await, Ok(Some(_))) {
-                    let adds = commit.adds.iter().zip(&commit.permissions);
-                    let adds = adds.map(|(added, permission)| {
-                        (permission.statement.org, added.clone(), permission.clone())
-                    });
-                    let _place = session.peer_slots.reserve(&shared.limits)?;
-                    Vouched::by_homes(shared, session, adds.collect()).await
-                } else {
-                    Vouched::default()
+            let submit = |commit, envelope, vouched| {
+                sequence(session, retry, handle(shared, id), |reply| {
+                    Command::Commit {
+                        caller: caller.clone(),
+                        commit,
+                        envelope,
+                        vouched,
+                        reply,
+                    }
+                })
+            };
+            let accepted =
+                match submit(Box::new(commit), envelope, None).await? {
+                    CommitReply::Accepted(accepted) => *accepted,
+                    CommitReply::AskHomes(commit, envelope) => {
+                        let adds = commit.adds.iter().zip(&commit.permissions).map(
+                            |(added, permission)| {
+                                (permission.statement.org, added.clone(), permission.clone())
+                            },
+                        );
+                        let vouched = {
+                            let _place = session.peer_slots.reserve(&shared.limits)?;
+                            Vouched::by_homes(shared, session, adds.collect()).await
+                        };
+                        match submit(commit, envelope, Some(vouched)).await? {
+                            CommitReply::Accepted(accepted) => *accepted,
+                            CommitReply::AskHomes(..) => {
+                                return Err(BrokerError::refused(Outcome::TargetUnavailable));
+                            }
+                        }
+                    }
                 };
-            let accepted = sequence(session, retry, handle(shared, id), |reply| {
-                Command::Commit {
-                    caller,
-                    commit: Box::new(commit),
-                    envelope,
-                    vouched,
-                    reply,
-                }
-            })
-            .await?;
             Ok(vec![Frame::wrap(0, &accepted)?])
         }
         (caps::SIGNATURE_BINDING, wire::ops::SPACE_CREATE) => {
