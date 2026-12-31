@@ -442,6 +442,18 @@ pub(crate) fn apply_claim(
                     crate::QuorumTarget::Request(header.request_id),
                     principal,
                 )?;
+                if let Some(parent) = held
+                    .annotation
+                    .statement
+                    .local_parent(&held.header.statement)
+                {
+                    crate::quorum::observe(
+                        ctx,
+                        header.space,
+                        crate::QuorumTarget::Children(parent),
+                        principal,
+                    )?;
+                }
             }
         }
         StateChange::Renew | StateChange::RenewFor(_) => {

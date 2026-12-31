@@ -120,6 +120,10 @@ impl Pair {
 
     /// Alice asks Bob to do something, with a wake.
     async fn asks(&self) -> (RequestId, MessageRef) {
+        self.asks_under(None).await
+    }
+
+    async fn asks_under(&self, parent: Option<RequestId>) -> (RequestId, MessageRef) {
         let alice = &self.alice.endpoint;
         let capability = alice
             .grant_capability(
@@ -138,7 +142,7 @@ impl Pair {
                 args: Vec::new(),
                 capability,
                 deadline: self.pki.now().saturating_add(DurationMs::from_hours(2)),
-                parent: None,
+                parent,
                 audience: Audience::ThreadSubscribers,
                 wake: WakeLevel::Normal,
                 wake_targets: [self.bob.principal].into(),
@@ -1346,6 +1350,11 @@ async fn private_request_watch_counts_a_sequenced_claim() {
         wake: WakeLevel::Normal,
         text: "claimed".into(),
     };
+    let children = rtk_sdk::QuorumWakeSpec {
+        id: RequestId::from_bytes([9; 16]),
+        target: rtk_sdk::QuorumTarget::Children(request),
+        ..watch.clone()
+    };
     let pending = t
         .alice
         .endpoint
@@ -1364,6 +1373,30 @@ async fn private_request_watch_counts_a_sequenced_claim() {
         let records = t.alice.endpoint.quorums(Some(t.space)).await.unwrap();
         records[0].arrived == [t.bob.principal].into()
             && matches!(records[0].progress, rtk_sdk::QuorumProgress::Fired(_))
+    })
+    .await;
+    let pending = t
+        .alice
+        .endpoint
+        .arrange_private_quorum(children)
+        .await
+        .unwrap();
+    assert_eq!(pending.progress, rtk_sdk::QuorumProgress::Pending);
+    let (child, message) = t.asks_under(Some(request)).await;
+    t.held(message).await;
+    let id = t
+        .bob
+        .endpoint
+        .claim(t.space, t.thread, child, rtk_types::Generation(1))
+        .await
+        .unwrap();
+    t.b.wait_accepted(id, WAIT).await.unwrap();
+    eventually(&t.alice.endpoint, || async {
+        let records = t.alice.endpoint.quorums(Some(t.space)).await.unwrap();
+        records.len() == 2
+            && records
+                .iter()
+                .all(|r| matches!(r.progress, rtk_sdk::QuorumProgress::Fired(_)))
     })
     .await;
     t.close().await;

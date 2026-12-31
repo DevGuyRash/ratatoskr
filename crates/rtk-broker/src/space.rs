@@ -828,6 +828,8 @@ fn refuse(command: Command, error: BrokerError) {
 struct RequestRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     submitted_epoch: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    local_parent: Option<RequestId>,
     digest: AncestryDigest,
     hop_count: u32,
     effect_class: Option<EffectClass>,
@@ -4316,6 +4318,7 @@ where
         }
         let record = RequestRecord {
             submitted_epoch: Some(self.state.epoch),
+            local_parent: header.parent_request.filter(|_| proven_parent.is_none()),
             sibling,
             first_child: None,
             digest: header.ancestry_digest,
@@ -4657,6 +4660,16 @@ where
                 }
                 let target = crate::quorum::QuorumTarget::Request(request);
                 self.arrive(txn, &target, caller.principal, now).await?;
+                if let Some(parent) = request_record.local_parent {
+                    let group = crate::quorum::QuorumTarget::Children(parent);
+                    self.arrive(txn, &group, caller.principal, now).await?;
+                    rtk_env::log::note!(
+                        Info,
+                        rtk_env::log::Step::Policy,
+                        "accepted child lease counts toward claim quorums",
+                        space = self.space
+                    );
+                }
             }
             StateChange::Renew | StateChange::RenewFor(_) => {
                 coordinator.renew(caller.device, header.claim_generation, now, lease)?;
@@ -6194,7 +6207,7 @@ where
                 return Err(BrokerError::refused(Outcome::PolicyDenied));
             }
             let known = match &asked.target {
-                QuorumTarget::Request(request) => txn
+                QuorumTarget::Request(request) | QuorumTarget::Children(request) => txn
                     .get(StateTable::Registers, request_key(*request))
                     .await?
                     .is_some(),

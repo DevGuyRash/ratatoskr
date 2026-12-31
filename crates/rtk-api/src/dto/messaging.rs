@@ -603,6 +603,8 @@ pub enum QuorumTarget {
     Message(#[schemars(with = "Via<MessageRef>")] MessageRef),
     /// Claim this request.
     Request(#[schemars(with = "Via<RequestId>")] RequestId),
+    /// Claim a direct child of this request in the same space.
+    Children(#[schemars(with = "Via<RequestId>")] RequestId),
 }
 
 /// Send a message that wakes its targets once enough members have acted.
