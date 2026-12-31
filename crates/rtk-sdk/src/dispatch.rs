@@ -311,7 +311,7 @@ fn notification_consent(
 /// - `mentioned`: a mention of this principal, decided by `rtk-wake`'s mention resolution with
 ///   this principal's mention consent and thread subscription: consent-blocked or flood-limited
 ///   mentions stay plain text, a mention into a thread this principal does not follow is valid
-///   but not delivered. Either way the mentioner is told, with one uniform result.
+///   but not delivered. Only directly named recipients report back to the mentioner.
 /// - `replied_to`: a reply whose verified target is this principal's own message, under its
 ///   reply-notification consent; the author's message itself carries the flag (§6.7).
 /// - A per-principal (view-once, after-n-reads) message held by more than one device of this
@@ -464,7 +464,7 @@ fn other_own_devices(ctx: &mut Ctx<'_>, space: SpaceId, me: PrincipalId) -> Resu
 }
 
 /// The `mentioned` flag for this principal and, for a mention of it that is not delivered, the
-/// uniform result sent back to the mentioner (§6.8, Appendix C).
+/// private result for a direct mention (§6.8, Appendix C).
 fn mention_flag(
     ctx: &mut Ctx<'_>,
     record: &SpaceRecord,
@@ -608,9 +608,9 @@ fn mention_flag(
             &local,
         )?;
         rtk_env::log::note!(
-            Change,
+            Debug,
             rtk_env::log::Step::Delivery,
-            "kept recipient mention decisions for local rendering",
+            "saved local mention decisions for rendering",
             message
         );
     }

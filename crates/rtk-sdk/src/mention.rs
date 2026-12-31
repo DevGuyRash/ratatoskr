@@ -493,17 +493,17 @@ pub(crate) fn record_report(
     reporter: PrincipalId,
     body: &[u8],
 ) -> Result<()> {
-    let (message, result, sealed) = match rtk_codec::from_slice::<(MessageRef, MentionResult)>(body)
-    {
-        // Reasons never travel in clear, including in a transparent space.
-        Ok((_, MentionResult::Revealed { .. })) => return Err(Outcome::Malformed.into()),
-        Ok((message, result)) => (message, result, None),
-        Err(_) => {
-            let (message, sealed): (MessageRef, rtk_crypto::HpkeEnvelope) =
-                rtk_codec::from_slice(body)?;
-            (message, MentionResult::Unresolved, Some(sealed))
-        }
-    };
+    let (message, mut result, sealed) =
+        match rtk_codec::from_slice::<(MessageRef, MentionResult)>(body) {
+            // Reasons never travel in clear, including in a transparent space.
+            Ok((_, MentionResult::Revealed { .. })) => return Err(Outcome::Malformed.into()),
+            Ok((message, result)) => (message, result, None),
+            Err(_) => {
+                let (message, sealed): (MessageRef, rtk_crypto::HpkeEnvelope) =
+                    rtk_codec::from_slice(body)?;
+                (message, MentionResult::Unresolved, Some(sealed))
+            }
+        };
     let me = ctx.principal()?;
     let mine = message.space == space
         && crate::receive::message(ctx.tx, message.space, message.seq)?
@@ -514,7 +514,6 @@ pub(crate) fn record_report(
             .tx
             .exists(kind::MENTION_RESULT, &result_key(message, reporter))?
     {
-        let mut result = result;
         if let Some(sealed) = sealed
             && let Some(secret) = ctx
                 .inner
