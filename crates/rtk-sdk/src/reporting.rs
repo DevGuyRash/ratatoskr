@@ -620,16 +620,37 @@ fn authenticated(
     Ok((report, sender, digest))
 }
 
+/// The key of the server that stamped a delivery, and whether another server serves the space now.
+/// Only the server that made the MAC can check it. Once that one is gone, its signature over the
+/// same MAC, header and position remains, which [`authenticated`] checks (§9.4, §18.4).
+fn stamped(
+    ctx: &Ctx<'_>,
+    annotation: &rtk_proto::SignedAnnotation,
+) -> Result<(rtk_crypto::VerifyingKey, bool)> {
+    let item = &annotation.statement;
+    let maker = crate::sequencer::key_at(ctx, item.space, item.seq)?;
+    Ok((
+        maker,
+        maker != crate::succession::retention_key(ctx, item.space)?,
+    ))
+}
+
 /// Only show verified content with a signed check of this exact annotation, including its MAC.
 pub(crate) fn verify(ctx: &Ctx<'_>, packet: &EncryptedReport) -> Result<VerifiedMessage> {
     let (report, sender, digest) = authenticated(ctx, packet)?;
     let check = ctx
         .tx
-        .get::<Signed<rtk_broker::report_tag::Check>>(TAG_CHECK, &digest)?
-        .ok_or(Outcome::PolicyInputStale)?;
-    let checked = check.verify(&crate::sequencer::key(ctx, packet.source.space)?)?;
-    if checked.annotation_digest != digest || !checked.valid {
-        return Err(Outcome::SignatureInvalid.into());
+        .get::<Signed<rtk_broker::report_tag::Check>>(TAG_CHECK, &digest)?;
+    let (maker, gone) = stamped(ctx, report.annotation())?;
+    match check {
+        Some(check) => {
+            let checked = check.verify(&maker)?;
+            if checked.annotation_digest != digest || !checked.valid {
+                return Err(Outcome::SignatureInvalid.into());
+            }
+        }
+        None if gone => {}
+        None => return Err(Outcome::PolicyInputStale.into()),
     }
     let header = report.header();
     let device = header.statement.sender_device;
@@ -938,7 +959,14 @@ impl crate::BrokerClient {
                     else {
                         continue;
                     };
-                    if !ctx.tx.exists(TAG_CHECK, &digest)? {
+                    if stamped(ctx, opened.annotation())?.1 {
+                        rtk_env::log::note!(
+                            Info,
+                            rtk_env::log::Step::Client,
+                            "reported message was stamped by an earlier server; its signature stands in for the check",
+                            space = report.space
+                        );
+                    } else if !ctx.tx.exists(TAG_CHECK, &digest)? {
                         queries.push((
                             digest,
                             Query {

@@ -797,7 +797,44 @@ async fn group_journey(env: Env) {
         env.ca.cert_der().to_vec(),
         opened.fragment.origin().as_str(),
     );
-    done(&a, &["send", "--space", space, "--text", "before loss"]).await;
+    // The deputy receives reports. One is sent before the loss and read only after it.
+    let expires = rtk_env::Clock::now(&rtk_env::SystemClock)
+        .saturating_add(rtk_types::DurationMs::from_days(30));
+    let offer = json!({
+        "space":group, "retention":rtk_types::DurationMs::from_days(7), "expires":expires,
+        "onward_policy":"nobody else"
+    })
+    .to_string();
+    let (_, offered) = b.cli(&["report", "offer", "--args", &offer], None).await;
+    assert_eq!(offered["reply"]["outcome"], "durably-queued", "{offered}");
+    let declare = json!({"space":group,"moderator":deputy.principal}).to_string();
+    until("the deputy's offer arrives", async || {
+        let (_, reply) = a
+            .cli(&["report", "declare", "--args", &declare], None)
+            .await;
+        reply["reply"]["outcome"] == "durably-queued"
+    })
+    .await;
+    let asked = json!({"space":group}).to_string();
+    until("the member knows who receives reports", async || {
+        done(&d, &["report", "recipients", "--args", &asked]).await["moderator"]["principal"]
+            == json!(deputy.principal)
+    })
+    .await;
+    succession::send_once(&a, space, "a remark to report").await;
+    receives(&d, "a remark to report").await;
+    let remark = dropbox::search(&d, group, "a remark to report").await[0].message;
+    let report = json!({
+        "messages":[remark], "context":[], "moderator":deputy.principal, "reason":"see for yourself"
+    })
+    .to_string();
+    let reported = done(&d, &["report", "--args", &report]).await["message"].clone();
+    let listed = json!({"space":group,"limit":8}).to_string();
+    until("the deputy has the report", async || {
+        done(&b, &["report", "list", "--args", &listed]).await["items"][0]["report"] == reported
+    })
+    .await;
+    succession::send_once(&a, space, "before loss").await;
     for member in [&b, &c, &d] {
         receives(member, "before loss").await;
     }
@@ -1087,6 +1124,17 @@ async fn group_journey(env: Env) {
     receives(&a, "moved together").await;
     receives(&b, "moved together").await;
     assert!(!still_inside(&a).await && !still_inside(&b).await);
+    // The key behind the lost server's stamp is gone with it. Its signature still proves the
+    // report, and the deputy can read it.
+    let read = json!({"message":reported}).to_string();
+    let read = done(&b, &["report", "read", "--args", &read]).await;
+    assert_eq!(read["reason"], "see for yourself");
+    assert_eq!(read["messages"][0]["message"], json!(remark), "{read}");
+    assert_eq!(read["messages"][0]["verified"], true, "{read}");
+    assert_eq!(
+        read["messages"][0]["content"]["text"], "a remark to report",
+        "{read}"
+    );
     let (_, denied) = former
         .cli(&["send", "--space", space, "--text", "after leaving"], None)
         .await;
