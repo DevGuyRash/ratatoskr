@@ -14,7 +14,6 @@ reqwest = { workspace = true, features = ["blocking"] }
 # what Tokio's signal handling opens. Everything else belongs in the dev-dependencies.
 
 [dev-dependencies]
-rtk-adapters.workspace = true
 rtk-wasm.workspace = true
 wat.workspace = true
 tokio.workspace = true
