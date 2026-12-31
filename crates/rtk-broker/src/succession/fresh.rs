@@ -438,9 +438,40 @@ pub fn checkpoint_digest(at: &rtk_proto::Checkpoint) -> BrokerResult<[u8; 32]> {
 /// travel with this report. A message position cannot date an attempt.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Work {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<(u64, u64)>,
     pub appointment: [u8; 32],
     pub head: rtk_proto::JournalHead,
     pub attempts: Vec<OriginalAttempt>,
+}
+
+impl Work {
+    /// Keep all attempts of a normal request together. Bound each signed
+    /// handover even when there are more attempts than fit in a frame.
+    pub(crate) fn pages(self) -> Vec<Work> {
+        const LIMIT: usize = 128;
+        if self.attempts.len() <= LIMIT { return vec![self]; }
+        let mut by_request = BTreeMap::new();
+        for item in self.attempts {
+            by_request.entry(item.request).or_insert_with(Vec::new).push(item);
+        }
+        let mut pages = Vec::new();
+        let mut attempts = Vec::new();
+        for group in by_request.into_values() {
+            if !attempts.is_empty() && attempts.len() + group.len() > LIMIT {
+                pages.push(std::mem::take(&mut attempts));
+            }
+            for item in group {
+                if attempts.len() == LIMIT { pages.push(std::mem::take(&mut attempts)); }
+                attempts.push(item);
+            }
+        }
+        pages.push(attempts);
+        let count = pages.len() as u64;
+        pages.into_iter().enumerate().map(|(i, attempts)| Work {
+            page: Some((i as u64 + 1, count)), head: self.head, appointment: self.appointment, attempts,
+        }).collect()
+    }
 }
 
 impl Statement for Work {
@@ -559,13 +590,14 @@ pub(crate) async fn original_work(
         return Err(fenced());
     }
     Ok(Work {
+        page: None,
         appointment: plan.statement.anchor.hash,
         head,
         attempts,
     })
 }
 
-pub type Inspection = (Plan, Signed<Work>);
+pub type Inspection = (Plan, Vec<Signed<Work>>);
 
 /// One device speaks only for its own principal. This is also the
 /// existing member-recovery agreement, with a distinct plan digest.

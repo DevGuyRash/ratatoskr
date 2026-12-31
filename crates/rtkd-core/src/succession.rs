@@ -216,13 +216,12 @@ pub async fn appointment(
     } else {
         "The quorum appointed this destination. No conversation has started. Each member must agree separately. Keep the original stores and the certificate."
     };
-    let actions: Vec<_> = work
-        .statement
-        .attempts
-        .iter()
-        .map(|item| {
+    let pages = work.iter().map(|page| rtk_codec::to_vec(page).map(|bytes| BASE64.encode(bytes)).map_err(|_| invalid())).collect::<Result<Vec<_>>>()?;
+    let actions: Vec<_> = work.iter().enumerate()
+        .flat_map(|(page, batch)| batch.statement.attempts.iter().map(move |item| (page, item)))
+        .map(|(page, item)| {
             serde_json::json!({
-                "space":plan.statement.space, "request":item.request, "attempt":item.attempt,
+                "work_page":page + 1, "space":plan.statement.space, "request":item.request, "attempt":item.attempt,
                 "class":item.class, "recorded":item.recorded, "resolution":item.resolution,
                 "epoch":item.epoch, "claim_generation":item.claim_generation,
                 "review":if item.class == rtk_types::EffectClass::E3 ||
@@ -231,9 +230,9 @@ pub async fn appointment(
             })
         })
         .collect();
-    let encoded = BASE64.encode(&rtk_codec::to_vec(&work).map_err(|_| invalid())?);
+    let encoded = pages.first().ok_or_else(invalid)?;
     Ok(serde_json::json!({
-        "work":encoded, "actions":actions, "agreed_destination":agreements.then_some(plan.destination),
+        "work":encoded, "work_pages":pages, "actions":actions, "agreed_destination":agreements.then_some(plan.destination),
         "space":plan.statement.space, "destination":plan.destination, "members":plan.members, "left_out":plan.left_out,
         "through":plan.statement.anchor.seq, "end":plan.end, "fork":plan.fork,
         "generation":plan.statement.generation, "installed":false,

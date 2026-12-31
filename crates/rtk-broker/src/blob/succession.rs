@@ -92,6 +92,17 @@ pub struct Transfer {
     appointment: Appointment,
     recipient: SequencerKey,
     envelope: HpkeEnvelope,
+    /// Number and running digest of the remaining ciphertext pages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pages: Option<(u64, [u8; 32])>,
+}
+
+fn transfer_page(n: u64) -> rtk_proto::DedupKey {
+    state_key("file-transfer-page", &n.to_be_bytes())
+}
+
+fn extend(root: [u8; 32], page: &[u8]) -> BrokerResult<[u8; 32]> {
+    Ok(rtk_proto::tagged_digest("ratatoskr.file-transfer-page/1", &(root, rtk_crypto::sha256(page)))?)
 }
 
 impl Statement for Transfer {
@@ -239,18 +250,29 @@ async fn seal_state(
         .await?
         .into_iter()
         .collect();
-    let plain = zeroize::Zeroizing::new(encode(&files)?);
-    let envelope = rtk_crypto::hpke_seal(
-        &recipient.public,
-        DOMAIN,
-        &encode(&(appointment, recipient))?,
-        &plain,
-    )?;
+    // The first envelope retains the original format. Further envelopes
+    // live under the same fence and are committed by the signed root.
+    let mut chunks = files.chunks(32);
+    let plain = zeroize::Zeroizing::new(encode(&chunks.next().unwrap_or_default())?);
+    let envelope = rtk_crypto::hpke_seal(&recipient.public, DOMAIN,
+        &encode(&(appointment, recipient))?, &plain)?;
+    let mut pages = None;
+    let mut root = [0; 32];
+    for (i, chunk) in chunks.enumerate() {
+        let n = i as u64 + 1;
+        let plain = zeroize::Zeroizing::new(encode(&chunk)?);
+        let page = encode(&rtk_crypto::hpke_seal(&recipient.public, DOMAIN,
+            &encode(&(appointment, recipient, n))?, &plain)?)?;
+        root = extend(root, &page)?;
+        tx.put(TABLE, transfer_page(n), page).await?;
+        pages = Some((n, root));
+    }
     Ok(Signed::sign(
         Transfer {
             appointment,
             recipient,
             envelope,
+            pages,
         },
         keys.signing(),
     )?)
@@ -282,7 +304,8 @@ async fn accepted(
 
 /// `None` once the submission key it was sealed to has retired. Nobody can
 /// read it any more, so its files are lost. Anything altered stays refused.
-fn open_state(
+async fn open_state(
+    tx: &mut impl SequencedTxn,
     store: &BlobStore,
     appointment: Appointment,
     former: &VerifyingKey,
@@ -320,6 +343,20 @@ fn open_state(
             return Err(fenced());
         }
     }
+    if let Some((count, expected)) = transfer.pages {
+        let mut root = [0; 32];
+        for n in 1..=count {
+            let page = tx.get(TABLE, transfer_page(n)).await?.ok_or_else(fenced)?;
+            root = extend(root, &page)?;
+            let plain = zeroize::Zeroizing::new(rtk_crypto::hpke_open(
+                &secret, DOMAIN, &encode(&(appointment, key, n))?, &decode(&page)?,
+            )?);
+            for (blob, binding) in decode::<Vec<([u8; 32], Binding)>>(&plain)? {
+                if files.insert(blob, binding).is_some() { return Err(fenced()); }
+            }
+        }
+        if expected != root { return Err(fenced()); }
+    }
     Ok(Some(files))
 }
 
@@ -332,7 +369,7 @@ async fn install_state(
 ) -> BrokerResult<FileRecovery> {
     let files = match transfer {
         Some((former, signed)) => {
-            open_state(store, appointment, former, signed, now)?.unwrap_or_default()
+            open_state(tx, store, appointment, former, signed, now).await?.unwrap_or_default()
         }
         None => Sealed::new(),
     };
@@ -445,6 +482,11 @@ async fn take_over(
     let lost = tx.get(TABLE, loss_key()).await?;
     tx.put(TABLE, loss_key(), encode(&report.after(stored(lost)?))?)
         .await?;
+    let mut n = 1;
+    while tx.get(TABLE, transfer_page(n)).await?.is_some() {
+        tx.delete(TABLE, transfer_page(n)).await?;
+        n = n.checked_add(1).ok_or_else(fenced)?;
+    }
     tx.delete(TABLE, transfer_key()).await?;
     tx.put(
         TABLE,

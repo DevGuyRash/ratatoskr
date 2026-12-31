@@ -6596,8 +6596,13 @@ async fn transfer<P, J>(
     // Cross a page boundary between the two anchored files. The
     // successor must find both, including the one with missing bytes.
     if intact {
-        for _ in 0..64 {
-            upload_file(&mut a, space).await;
+        for n in 0..64 {
+            let file = upload_file(&mut a, space).await;
+            if n < 33 {
+                let mut entry = message(&owner, space, 0, &Spec::text(), b"another live file");
+                attach(&mut a, &mut entry, &[(file, None)], clock.now()).await;
+                open_or_refusal::<SendAccepted>(&a.call(&entry).await).unwrap();
+            }
         }
     }
     let draft = upload_file(&mut a, space).await;

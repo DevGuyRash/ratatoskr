@@ -2214,6 +2214,11 @@ async fn fresh_journey(env: Env, loss: Loss) {
             .await;
         assert_eq!(verified["destination"], next, "{verified}");
         assert_eq!(verified["through"], last.0);
+        assert_eq!(verified["work_pages"][0], verified["work"]);
+        for action in verified["actions"].as_array().unwrap() {
+            let index = action["work_page"].as_u64().unwrap() as usize;
+            assert!(verified["work_pages"][index - 1].is_string());
+        }
         assert_eq!(verified["end"], end);
         assert_eq!(verified["installed"], false);
         assert_eq!(

@@ -1219,7 +1219,7 @@ where
                 let signed = journals
                     .compute()
                     .submit(move || -> BrokerResult<_> {
-                        let signed = rtk_proto::Signed::sign(work, keys.signing())?;
+                        let signed = work.pages().into_iter().map(|page| rtk_proto::Signed::sign(page, keys.signing())).collect::<Result<Vec<_>, _>>()?;
                         if let Some(record) = accepted {
                             let receipt = rtk_proto::Signed::sign(record, keys.signing())?;
                             crate::witnessing::persist(&path, &crate::wire::encode(&receipt)?)?;
