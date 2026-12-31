@@ -212,6 +212,24 @@ async fn inherited_restrictions_cannot_be_dropped_by_existing_or_new_children() 
             .as_set()
             .contains(&constraint)
     );
+    let other = member
+        .endpoint
+        .create_space(
+            pki.template(rtk_policy::SpaceTemplate::Team),
+            SpaceKind::Group,
+        )
+        .await
+        .unwrap();
+    let across = submit(&member, &client, other, Some(child)).await;
+    assert!(
+        member
+            .endpoint
+            .inherited_constraints(other, across)
+            .await
+            .unwrap()
+            .as_set()
+            .contains(&constraint)
+    );
     let second = submit(&member, &client, space, Some(child)).await;
     assert!(
         member

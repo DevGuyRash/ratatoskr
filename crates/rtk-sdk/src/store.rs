@@ -40,6 +40,7 @@ CREATE TABLE IF NOT EXISTS sdk_records(
     secret BLOB,
     PRIMARY KEY(kind, key)
 ) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS request_origins ON sdk_records(substr(key,17)) WHERE kind='request';
 ";
 
 /// Decoding limits for the endpoint's own records: large, but bounded.

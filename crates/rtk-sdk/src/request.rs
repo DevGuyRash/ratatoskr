@@ -207,6 +207,24 @@ pub(crate) fn key(space: SpaceId, request: RequestId) -> Vec<u8> {
     key
 }
 
+/// Locate just this ID, including requests recorded before the index was added.
+/// The key is the 16-byte space followed by the request. The index confers no access.
+pub(crate) fn origins(tx: &Tx<'_>, request: RequestId) -> Result<Vec<SpaceId>> {
+    let mut query = tx.raw().prepare(
+        "SELECT substr(key,1,16) FROM sdk_records WHERE kind='request' AND substr(key,17)=?1",
+    )?;
+    let rows = query.query_map([request.as_bytes().as_slice()], |row| {
+        row.get::<_, Vec<u8>>(0)
+    })?;
+    rows.map(|row| {
+        Ok(SpaceId::from_bytes(crate::store::exact(
+            &row?,
+            "request space",
+        )?))
+    })
+    .collect()
+}
+
 pub(crate) fn load(
     tx: &Tx<'_>,
     space: SpaceId,

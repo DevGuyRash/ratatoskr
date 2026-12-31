@@ -4261,38 +4261,47 @@ pub(crate) fn queued_request(
 
 pub(crate) const FOREIGN_PARENT: &str = "outbox-parent-space";
 
-/// Same-space parents take precedence. A scoped delegate may not search other spaces.
-/// Resolve a remote request only from readable, authenticated history (§6.4).
+/// The target broker resolves a local parent first. Else require one
+/// authenticated, readable origin. A delegate never borrows the host's read
+/// authority, and an inaccessible origin looks just like an absent one.
 pub(crate) fn parent_record(
     ctx: &Ctx<'_>,
     space: SpaceId,
     parent: RequestId,
 ) -> Result<crate::request::RequestRecord> {
-    if let Some(record) = crate::request::load(ctx.tx, space, parent)? {
-        crate::safety::require_current(ctx, &record)?;
-        return Ok(record);
-    }
-    let mut found = None;
-    if ctx.delegate.is_none() {
+    let held = if let Some(local) = crate::request::load(ctx.tx, space, parent)? {
+        local
+    } else {
         let me = ctx.principal()?;
-        for origin in crate::space::all(ctx.tx)? {
-            if origin.space == space
-                || !origin.policy.holds_at(me, "read", ctx.now)
-                || !origin.is_operational()
-                || crate::sequencer::id(ctx, origin.space)? == crate::sequencer::id(ctx, space)?
-            {
+        let mut found = None;
+        for origin in crate::request::origins(ctx.tx, parent)? {
+            let Some(record) = crate::space::find(ctx.tx, origin)? else {
+                continue;
+            };
+            if !record.policy.holds_at(me, "read", ctx.now) || !record.is_operational() {
                 continue;
             }
-            if let Some(held) = crate::request::load(ctx.tx, origin.space, parent)?
-                && !held.history_only
-                && found.replace(held).is_some()
-            {
+            let held = crate::request::require(ctx.tx, origin, parent)?;
+            if held.history_only || crate::request::refused(ctx.tx, &held)? {
+                continue;
+            }
+            if ctx.delegate.is_some() {
+                let read = rtk_policy::OperationRequest {
+                    space: Some(origin),
+                    thread: Some(held.header.statement.thread),
+                    ..rtk_policy::OperationRequest::new(crate::GATEWAY_READ, Vec::new())
+                };
+                if crate::receive::verdict(crate::delegate::require(ctx, &read))?.is_err() {
+                    continue;
+                }
+            }
+            crate::sequencer::verify_item(ctx, &held.annotation)?;
+            if found.replace(held).is_some() {
                 return Err(Outcome::TargetMismatch.into());
             }
         }
-    }
-    let held = found.ok_or(Outcome::DependencyMissing)?;
-    crate::sequencer::verify_item(ctx, &held.annotation)?;
+        found.ok_or(Outcome::DependencyMissing)?
+    };
     crate::safety::require_current(ctx, &held)?;
     Ok(held)
 }
