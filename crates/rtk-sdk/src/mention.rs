@@ -820,9 +820,8 @@ pub(crate) fn scoped(
         .iter()
         .any(|m| m.principal == target);
     rtk_wake::resolve_scoped_mention(member, readable_threads, |thread| {
-        Ok(ctx
-            .tx
-            .exists(APPEARED, &rtk_codec::to_vec(&(space, thread, target))?)?)
+        ctx.tx
+            .exists(APPEARED, &rtk_codec::to_vec(&(space, thread, target))?)
     })
 }
 
