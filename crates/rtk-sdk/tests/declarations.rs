@@ -8,7 +8,9 @@ use rtk_labels::inventory::{
 use rtk_policy::SpaceTemplate;
 use rtk_proto::{ControlPayload, Payload, PrincipalKind, TextPayload};
 use rtk_sdk::{AuthorityRules, BrokerClient, Compose, Endpoint, SpaceKind, StatedModel};
-use rtk_types::{DurationMs, Generation, HasOutcome, Outcome, RegistrationId, Seq, SpaceId, ThreadId};
+use rtk_types::{
+    DurationMs, Generation, HasOutcome, Outcome, RegistrationId, Seq, SpaceId, ThreadId,
+};
 use std::sync::Arc;
 
 fn text(space: SpaceId, thread: ThreadId, text: &str) -> Compose {
