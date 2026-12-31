@@ -287,7 +287,25 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         entries: &[JournaledIdentity],
     ) -> Result<Option<JournalStanding>> {
         self.follow_journal_with(principal, entries, |entries, context, now| {
-            rtk_identity::replay_identity(entries, context, now).map_err(Into::into)
+            let state = rtk_identity::replay_identity(entries, context, now)?;
+            let mut bindings = Vec::new();
+            for grant in &state.statements {
+                if !matches!(grant.state,rtk_identity::StatementState::Applied{..}) ||
+                   !matches!(&grant.statement.statement.body,rtk_proto::ControllerStatementBody::RoleBinding(role) if role.role == rtk_proto::BindingRole::RecoverySigner) {
+                    continue;
+                }
+                let Some(set) = state.history.iter().rev().find(|version| version.point.position < grant.position) else { continue };
+                for entry in entries.iter().take_while(|entry| entry.position < grant.position) {
+                    if let IdentityEvent::Record(IdentityRecord::BindingEvidence {principal: owner,statement,evidence}) = &entry.event
+                        && *owner == principal && *statement == grant.digest
+                        && let Ok(binding) = rtk_identity::RecoveryRoleUse::grant(&grant.statement,evidence,&set.set) {
+                        bindings.push(binding.effective_from(rtk_identity::JournalPoint { position: grant.position, at: grant.sequenced_at }));
+                        break;
+                    }
+                }
+            }
+            if bindings.is_empty() { return Ok(state); }
+            Ok(rtk_identity::replay_identity(entries, &IdentityContext{bindings:&bindings,..*context}, now)?)
         })
         .await
     }
@@ -402,10 +420,16 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         let settled = state.as_ref().map_or_else(Vec::new, |state| {
             rtk_identity::SettledReveal::among(&state.statements, now)
         });
-        let controllers = state.and_then(|state| state.controller_set);
+        let controllers = state
+            .as_ref()
+            .and_then(|state| state.controller_set.clone());
 
         let current = self.kt_entry(&held).await?;
         let mut entry = current.clone();
+        if let Some(state) = state {
+            self.follow_grants(&mut tx, &mut record, &mut entry, &state.bindings)
+                .await?;
+        }
         entry.devices = record
             .devices
             .iter()

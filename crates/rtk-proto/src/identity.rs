@@ -355,6 +355,10 @@ pub struct PrincipalCredential {
     /// Kind only, never the credential ID of the first-device authenticator (§4.11).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enrollment_passkey: Option<PasskeyKind>,
+    /// Digests of completed recovery mandates (§4.6). A receipt survives renewal and
+    /// certifies only that action, never a continuing role.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recovery_receipts: Vec<[u8; 32]>,
     /// Public attributes as issued. Status sources and private proofs stay with the monitor.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub external_roles: Vec<CredentialRole>,

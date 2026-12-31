@@ -898,6 +898,15 @@ async fn polling_a_forged_or_foreign_revocation_revokes_nothing_and_refreshes_no
 /// cannot let a new device in at the expiry boundary.
 #[tokio::test]
 async fn detached_openpgp_recovery_uses_the_enrolled_role_at_the_authority() {
+    detached_recovery(false).await;
+}
+
+#[tokio::test]
+async fn journal_grants_register_recovery_without_an_operator() {
+    detached_recovery(true).await;
+}
+
+async fn detached_recovery(journal: bool) {
     use rtk_identity::{
         RecoveryAction, RecoveryAdmission, RecoveryAnnouncement, RecoveryCode, RecoveryKeyRotation,
         RecoveryMandate, RecoveryRoleUse,
@@ -935,28 +944,31 @@ async fn detached_openpgp_recovery_uses_the_enrolled_role_at_the_authority() {
         &keys.iter().collect::<Vec<_>>(),
     )
     .unwrap();
-    let registration = MonitorRegistration::new(
-        principal,
-        key.material.clone(),
-        vec![StatusSource::OpenPgp { url }],
-    );
-    let command = world.f.command(registration);
-    world
-        .a
-        .register_monitor(
-            command,
-            ExternalBindingEvidence {
-                controller_signature: BindingSignature::Ed25519(controller_signature),
-                external_signature: BindingSignature::OpenPgp {
-                    signer: fingerprint.clone(),
-                    armored: key.external_signature.clone(),
+    let id = key.material.id().unwrap();
+    if !journal {
+        let registration = MonitorRegistration::new(
+            principal,
+            key.material.clone(),
+            vec![StatusSource::OpenPgp { url }],
+        );
+        let command = world.f.command(registration);
+        world
+            .a
+            .register_monitor(
+                command,
+                ExternalBindingEvidence {
+                    controller_signature: BindingSignature::Ed25519(controller_signature),
+                    external_signature: BindingSignature::OpenPgp {
+                        signer: fingerprint.clone(),
+                        armored: key.external_signature.clone(),
+                    },
+                    authorization: BindingAuthorization::Controllers(authorization.clone()),
+                    openpgp_certificate: Some(key.certificate.clone()),
                 },
-                authorization: BindingAuthorization::Controllers(authorization.clone()),
-                openpgp_certificate: Some(key.certificate.clone()),
-            },
-        )
-        .await
-        .unwrap();
+            )
+            .await
+            .unwrap();
+    }
     let evidence = rtk_identity::BindingEvidence {
         controller_signature: rtk_identity::AttestationSignature::Ed25519(controller_signature),
         external_signature: rtk_identity::AttestationSignature::OpenPgp {
@@ -966,6 +978,46 @@ async fn detached_openpgp_recovery_uses_the_enrolled_role_at_the_authority() {
         openpgp_certificate: Some(key.certificate),
         external_key_expiry: None,
     };
+    if journal {
+        use rtk_identity::{IdentityEvent, IdentityRecord, JournaledIdentity};
+        let grant = |evidence| {
+            [
+                JournaledIdentity {
+                    position: 1,
+                    sequenced_at: now,
+                    event: IdentityEvent::Record(IdentityRecord::BindingEvidence {
+                        principal,
+                        statement: authorization.digest().unwrap(),
+                        evidence,
+                    }),
+                },
+                JournaledIdentity {
+                    position: 2,
+                    sequenced_at: now,
+                    event: IdentityEvent::Statement(authorization.clone()),
+                },
+            ]
+        };
+        let mut forged = evidence.clone();
+        forged.openpgp_certificate = None;
+        world
+            .a
+            .follow_journal(principal, &grant(forged))
+            .await
+            .unwrap();
+        assert!(world.a.key_bindings(principal).await.unwrap().is_empty());
+        for _ in 0..2 {
+            world
+                .a
+                .follow_journal(principal, &grant(evidence.clone()))
+                .await
+                .unwrap();
+            assert_eq!(
+                world.a.monitor_page(0, 8).await.unwrap().due,
+                vec![(principal, id)]
+            );
+        }
+    }
     let delegate = RecoveryCode::generate(&mut world.f.rng);
     let next = RecoveryCode::generate(&mut world.f.rng);
     let device = SigningKey::generate(&mut world.f.rng, KeyClass::Device);
@@ -1041,4 +1093,32 @@ async fn detached_openpgp_recovery_uses_the_enrolled_role_at_the_authority() {
         recovered.devices.last().unwrap().statement.device_key,
         device.verifying_key()
     );
+    let notice = recovered.recoveries.last().unwrap().notice().unwrap();
+    world.revoke_by_controllers(id).await.unwrap();
+    let refreshed = world.a.principal(principal).await.unwrap();
+    assert!(
+        refreshed
+            .enrollment
+            .credential
+            .statement
+            .external_roles
+            .is_empty()
+    );
+    let entries = [rtk_identity::JournaledIdentity {
+        position: 1,
+        sequenced_at: now,
+        event: rtk_identity::IdentityEvent::Record(notice),
+    }];
+    let standing = world
+        .a
+        .follow_journal(principal, &entries)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        standing
+            .active
+            .contains(&recovered.devices.last().unwrap().statement.device)
+    );
+    assert!(world.state(id).await.0);
 }

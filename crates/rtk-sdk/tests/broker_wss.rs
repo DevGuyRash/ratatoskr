@@ -249,6 +249,7 @@ async fn authenticated_control_requests_correlate_concurrent_replies_and_preserv
         .unwrap();
     let credential = Signed::sign(
         PrincipalCredential {
+            recovery_receipts: Vec::new(),
             external_roles: Vec::new(),
             enrollment_passkey: None,
             reissued: false,

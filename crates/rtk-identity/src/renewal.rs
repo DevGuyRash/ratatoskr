@@ -83,6 +83,7 @@ fn says_the_same(held: &PrincipalCredential, next: &PrincipalCredential) -> bool
             expiry: next.expiry,
             handle: next.handle.clone(),
             // External roles like handles are refreshed by the signing authority.
+            recovery_receipts: next.recovery_receipts.clone(),
             external_roles: next.external_roles.clone(),
             ..held.clone()
         }

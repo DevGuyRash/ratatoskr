@@ -316,6 +316,7 @@ pub struct DeviceSet {
     keys: HashMap<VerifyingKey, DeviceId>,
     pub(crate) codes: crate::history::CodeHistory,
     pub(crate) enrolled_controllers: Option<rtk_proto::ControllerSet>,
+    pub(crate) recovery_receipts: Vec<[u8; 32]>,
     pub(crate) certified_roles: Vec<rtk_proto::CredentialRole>,
     pub(crate) role_vetoes: BTreeMap<u64, [u8; 64]>,
     /// The removals of devices that are not there yet, each with the device that signed it.
@@ -455,6 +456,7 @@ impl DeviceSet {
             keys: HashMap::new(),
             codes: crate::history::CodeHistory::new(recovery_key),
             enrolled_controllers: None,
+            recovery_receipts: Vec::new(),
             certified_roles: Vec::new(),
             role_vetoes: BTreeMap::new(),
             ahead: BTreeMap::new(),
@@ -1094,6 +1096,8 @@ impl DeviceSet {
         if credential.principal_id != self.principal || self.entries.len() != 1 {
             return Err(IdentityError::NotAdmitted);
         }
+        self.recovery_receipts
+            .clone_from(&credential.recovery_receipts);
         self.certified_roles.clone_from(&credential.external_roles);
         self.enrolled_controllers
             .clone_from(&credential.controller_set);

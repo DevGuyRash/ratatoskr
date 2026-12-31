@@ -1256,6 +1256,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             .await?;
         let credential = self
             .sign(PrincipalCredential {
+                recovery_receipts: Vec::new(),
                 external_roles: Vec::new(),
                 enrollment_passkey,
                 reissued: reissue.is_some(),
@@ -1566,6 +1567,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         if record.revoked
             || renewal.authority.key != self.config.authority.key
             || next.handle != held.handle
+            || next.recovery_receipts != held.recovery_receipts
             || next.external_roles != held.external_roles
         {
             return Err(denied());

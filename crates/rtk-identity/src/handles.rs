@@ -1152,6 +1152,11 @@ impl ExternalRoleBinding {
         .map_err(|_| IdentityError::Invalid("binding id"))
     }
 
+    /// Certificate checked during this grant, for the authority's revocation monitor.
+    pub fn monitored_certificate(&self) -> Option<&str> {
+        self.openpgp_certificate.as_deref()
+    }
+
     pub fn status_sources(&self) -> &[String] {
         &self.status_sources
     }

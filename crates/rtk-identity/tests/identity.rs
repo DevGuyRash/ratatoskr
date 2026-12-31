@@ -1524,6 +1524,7 @@ fn org_enrollment_is_pinned_and_refused_for_human_principals() {
         IdentityError::NotAdmitted
     );
     let credential = PrincipalCredential {
+        recovery_receipts: Vec::new(),
         external_roles: Vec::new(),
         enrollment_passkey: None,
         reissued: false,

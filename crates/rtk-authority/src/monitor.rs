@@ -249,41 +249,9 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             }
         }
         let id = registration.key.id()?;
-        if let Some(armored) = certificate {
-            tx.changes.push(
-                self.db
-                    .change(
-                        key("monitor-certificate", &(binding.principal(), id))?,
-                        &armored,
-                    )
-                    .await?,
-            );
-        }
-        let index_key = key("monitor-index-position", &(binding.principal(), id))?;
-        if self.db.raw(index_key).await?.is_none() {
-            let count_key = key("monitor-index-count", &())?;
-            let count: u64 = self.db.read(count_key).await?.unwrap_or(0);
-            tx.changes.push(
-                self.db
-                    .change(key("monitor-index", &count)?, &(binding.principal(), id))
-                    .await?,
-            );
-            tx.changes.push(self.db.change(index_key, &count).await?);
-            tx.changes.push(
-                self.db
-                    .change(count_key, &count.checked_add(1).ok_or_else(denied)?)
-                    .await?,
-            );
-        }
-        let watch = Watch {
-            passkey: binding.attestation().passkey_kind(),
-            registration,
-            binding: binding.binding_id()?,
-            validity_start: binding.validity_start(),
-            expiry: binding.expiry(),
-            high_water: None,
-            next_attempt: self.clock.now(),
-        };
+        let watch = self
+            .stage_watch(&mut tx, registration, &binding, certificate)
+            .await?;
         let mut record: PrincipalRecord = self
             .db
             .read(key("principal", &binding.principal())?)
@@ -361,28 +329,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             }
         }
         if record.revoked || entry.attributes.iter().any(|a|matches!(a,rtk_kt::KtAttribute::ExternalKeyRole(b) if b.key_fingerprint==id.0 && b.revoked_at.is_some())) { return Err(denied()); }
-        entry.attributes.retain(|a| match a {
-            rtk_kt::KtAttribute::ExternalKeyRole(b) => b.key_fingerprint != id.0,
-            rtk_kt::KtAttribute::AttestedKey { key, .. } => key != binding.key(),
-            _ => true,
-        });
-        entry.attributes.extend(rtk_kt::KtAttribute::attested_key(
-            binding.key(),
-            binding.role(),
-            true,
-        ));
-        let position: u64 = self.db.read(key("kt-count", &())?).await?.unwrap_or(0);
-        entry.attributes.push(rtk_kt::KtAttribute::ExternalKeyRole(
-            rtk_kt::ExternalKeyRoleBinding {
-                key_fingerprint: id.0.to_vec(),
-                role: binding.role().kt_name().into(),
-                kt_position: position.checked_add(1).ok_or_else(denied)?,
-                valid_from: binding.validity_start(),
-                expires_at: Some(binding.expiry()),
-                revoked_at: None,
-                compromised_since: None,
-            },
-        ));
+        self.publish_binding(&mut entry, &binding).await?;
         self.refresh_roles(&mut record, &mut entry).await?;
         tx.changes.push(
             self.db
@@ -404,6 +351,184 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         .await?;
         self.commit_kt(tx).await
     }
+    async fn stage_watch(
+        &self,
+        tx: &mut crate::persistence::Transaction,
+        registration: MonitorRegistration,
+        binding: &rtk_identity::ExternalRoleBinding,
+        certificate: Option<String>,
+    ) -> Result<Watch> {
+        let id = registration.key.id()?;
+        if let Some(armored) = certificate {
+            tx.changes.push(
+                self.db
+                    .change(
+                        key("monitor-certificate", &(binding.principal(), id))?,
+                        &armored,
+                    )
+                    .await?,
+            );
+        }
+        let index_key = key("monitor-index-position", &(binding.principal(), id))?;
+        if self.db.raw(index_key).await?.is_none() {
+            let count_key = key("monitor-index-count", &())?;
+            let count: u64 = match tx.changes.iter().find(|c| c.key == count_key) {
+                Some(change) => rtk_codec::from_slice(change.after.as_deref().ok_or_else(denied)?)?,
+                None => self.db.read(count_key).await?.unwrap_or(0),
+            };
+            tx.changes.retain(|c| c.key != count_key);
+            tx.changes.push(
+                self.db
+                    .change(key("monitor-index", &count)?, &(binding.principal(), id))
+                    .await?,
+            );
+            tx.changes.push(self.db.change(index_key, &count).await?);
+            tx.changes.push(
+                self.db
+                    .change(count_key, &count.checked_add(1).ok_or_else(denied)?)
+                    .await?,
+            );
+        }
+        Ok(Watch {
+            passkey: binding.attestation().passkey_kind(),
+            registration,
+            binding: binding.binding_id()?,
+            validity_start: binding.validity_start(),
+            expiry: binding.expiry(),
+            high_water: None,
+            next_attempt: self.clock.now(),
+        })
+    }
+
+    async fn publish_binding(
+        &self,
+        entry: &mut rtk_kt::KtEntry,
+        binding: &rtk_identity::ExternalRoleBinding,
+    ) -> Result<()> {
+        let id = binding.key().id()?;
+        entry.attributes.retain(|a| match a {
+            rtk_kt::KtAttribute::ExternalKeyRole(b) => b.key_fingerprint != id.0,
+            rtk_kt::KtAttribute::AttestedKey { key, .. } => key != binding.key(),
+            _ => true,
+        });
+        entry.attributes.extend(rtk_kt::KtAttribute::attested_key(
+            binding.key(),
+            binding.role(),
+            !binding.status_sources().is_empty(),
+        ));
+        let count: u64 = self.db.read(key("kt-count", &())?).await?.unwrap_or(0);
+        let position = count.checked_add(1).ok_or_else(denied)?;
+        entry.attributes.push(rtk_kt::KtAttribute::ExternalKeyRole(
+            rtk_kt::ExternalKeyRoleBinding {
+                key_fingerprint: id.0.to_vec(),
+                role: binding.role().kt_name().into(),
+                kt_position: position,
+                valid_from: binding.validity_start(),
+                expires_at: Some(binding.expiry()),
+                revoked_at: binding.revoked_at().map(|_| position),
+                compromised_since: match binding.compromised_since() {
+                    Some(at) => Some(self.kt_position_after(at).await?),
+                    None => None,
+                },
+            },
+        ));
+        Ok(())
+    }
+
+    /// A journal grant already carries both signatures and its status sources. Keep
+    /// the watch, its index, KT and the credential in the same authority commit.
+    pub(crate) async fn follow_grants(
+        &self,
+        tx: &mut crate::persistence::Transaction,
+        record: &mut PrincipalRecord,
+        entry: &mut rtk_kt::KtEntry,
+        bindings: &[rtk_identity::ExternalRoleBinding],
+    ) -> Result<()> {
+        use rtk_kt::KtAttribute;
+        let principal = entry.principal;
+        let mut latest = std::collections::BTreeMap::new();
+        for binding in bindings {
+            if binding.principal() == principal
+                && binding.role() == rtk_proto::BindingRole::RecoverySigner
+            {
+                let id = binding.key().id()?;
+                let slot = latest.entry(id).or_insert(binding);
+                if (binding.validity_start(), binding.expiry())
+                    > (slot.validity_start(), slot.expiry())
+                {
+                    *slot = binding;
+                }
+            }
+        }
+        let mut changed = false;
+        for (id, binding) in latest {
+            let previous = entry.attributes.iter().find_map(|attr| match attr {
+                KtAttribute::ExternalKeyRole(b) if b.key_fingerprint == id.0 => Some(b),
+                _ => None,
+            });
+            if let Some(old) = previous {
+                if old.revoked_at.is_some()
+                    || old.role != binding.role().kt_name()
+                    || old.valid_from > binding.validity_start()
+                    || (old.valid_from == binding.validity_start()
+                        && old.expires_at >= Some(binding.expiry())
+                        && binding.revoked_at().is_none())
+                {
+                    continue;
+                }
+            } else if binding.expiry() <= self.clock.now() {
+                continue;
+            }
+            let sources: Vec<_> = binding
+                .status_sources()
+                .iter()
+                .cloned()
+                .map(|url| {
+                    if matches!(binding.key(), KeyMaterial::OpenPgp { .. }) {
+                        StatusSource::OpenPgp { url }
+                    } else {
+                        StatusSource::PublishedDocument { url }
+                    }
+                })
+                .collect();
+            if sources.len() > 8 || sources.iter().any(|s| s.destination().is_err()) {
+                rtk_env::log::note!(
+                    Warn,
+                    rtk_env::log::Step::Admission,
+                    "invalid recovery status sources",
+                    principal
+                );
+                continue;
+            }
+            let registration = MonitorRegistration::new(principal, binding.key().clone(), sources);
+            let watch = self
+                .stage_watch(
+                    tx,
+                    registration,
+                    binding,
+                    binding.monitored_certificate().map(str::to_owned),
+                )
+                .await?;
+            tx.changes.push(
+                self.db
+                    .change(key("monitor", &(principal, id))?, &watch)
+                    .await?,
+            );
+            self.publish_binding(entry, binding).await?;
+            changed = true;
+            rtk_env::log::note!(
+                Info,
+                rtk_env::log::Step::Admission,
+                "staged journaled recovery role and status watch",
+                principal
+            );
+        }
+        if changed {
+            self.refresh_roles(record, entry).await?;
+        }
+        Ok(())
+    }
+
     /// Sign the public roles this transaction publishes without including monitor URLs.
     pub(crate) async fn refresh_roles(
         &self,
@@ -413,6 +538,14 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         let mut next = record.enrollment.credential.statement.clone();
         if record.authority_certificate.key != self.config.authority.key {
             return Err(denied());
+        }
+        for recovery in &record.recoveries {
+            if let Some(role) = &recovery.rotation.statement.role {
+                let receipt = role.receipt()?;
+                if !next.recovery_receipts.contains(&receipt) {
+                    next.recovery_receipts.push(receipt);
+                }
+            }
         }
         next.external_roles.clear();
         for attribute in &entry.attributes {
@@ -520,7 +653,10 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
                 }
                 Err(error) => return Err(error),
             };
-            if now < watch.validity_start || now >= watch.expiry {
+            if watch.registration.sources.is_empty()
+                || now < watch.validity_start
+                || now >= watch.expiry
+            {
                 continue;
             }
             match poll_schedule(

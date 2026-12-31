@@ -918,6 +918,7 @@ impl Endpoint {
             PrincipalCredential::check_home(principal, ticket.org, Some(nonce))?;
             let credential = Signed::sign(
                 PrincipalCredential {
+                    recovery_receipts: Vec::new(),
                     external_roles: Vec::new(),
                     enrollment_passkey: presentation
                         .authentication

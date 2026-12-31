@@ -1030,6 +1030,8 @@ pub struct BindingRevocationRecord {
 /// The principal's identity state at one instant, derived from its journal.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IdentityState {
+    /// Verified bindings used by this replay, including their revocations.
+    pub bindings: Vec<ExternalRoleBinding>,
     /// The controller set in force; `None` for a principal whose credential carries none (§4.1
     /// attaches one for agents and services), whose journal only recovery events, their vetoes
     /// and device-set changes affect.
@@ -2495,6 +2497,7 @@ fn replay(
     }
     replay.mature(now)?;
     let state = IdentityState {
+        bindings: replay.bindings,
         controller_set: Some(replay.set),
         history: replay.history,
         statements: replay.statements,

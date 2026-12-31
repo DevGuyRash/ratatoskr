@@ -76,6 +76,41 @@ impl RecoveryRoleUse {
             return Err(IdentityError::PolicyDenied);
         }
         let evidence = &m.evidence;
+        let binding = Self::grant(signed, evidence, set)?;
+        if !crate::controller::verify_material_signature(
+            key,
+            &self.signature,
+            RECOVERY_MANDATE,
+            m,
+            evidence.openpgp_certificate.as_deref(),
+            None,
+        )? {
+            return Err(IdentityError::SignatureInvalid);
+        }
+        Ok(binding)
+    }
+
+    /// Only the exact signed use that the issuer accepted survives loss of a live grant.
+    pub fn receipt(&self) -> Result<[u8; 32], IdentityError> {
+        rtk_proto::tagged_digest("ratatoskr.identity.completed-recovery", self)
+            .map_err(|_| IdentityError::SignatureInvalid)
+    }
+
+    /// Verify the two directions independently of any later use of this role.
+    pub fn grant(
+        signed: &SignedControllerStatement,
+        evidence: &BindingEvidence,
+        set: &ControllerSet,
+    ) -> Result<ExternalRoleBinding, IdentityError> {
+        let principal = signed.statement.principal;
+        let ControllerStatementBody::RoleBinding(role) = &signed.statement.body else {
+            return Err(IdentityError::PolicyDenied);
+        };
+        if role.role != BindingRole::RecoverySigner {
+            return Err(IdentityError::PolicyDenied);
+        }
+        let key = &role.key;
+
         let attestation = IdentityAttestation::from_signatures(
             principal,
             key.clone(),
@@ -146,16 +181,6 @@ impl RecoveryRoleUse {
             }
             _ => return Err(IdentityError::ExternalKeyUnavailable),
         };
-        if !crate::controller::verify_material_signature(
-            key,
-            &self.signature,
-            RECOVERY_MANDATE,
-            m,
-            evidence.openpgp_certificate.as_deref(),
-            None,
-        )? {
-            return Err(IdentityError::SignatureInvalid);
-        }
         Ok(binding)
     }
 
@@ -283,6 +308,9 @@ impl RecoveryRoleUse {
             }
         }
         certified
+            || self
+                .receipt()
+                .is_ok_and(|digest| set.recovery_receipts.contains(&digest))
             || grant_position.is_some_and(|position| {
                 let cx = crate::IdentityContext::for_history(set, initial, None, at);
                 crate::journal::grant_applied(&prefix, &cx, at, position)
