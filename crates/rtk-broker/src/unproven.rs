@@ -150,12 +150,7 @@ where
         Foreign::Applied | Foreign::Ignored => return Ok(true),
         Foreign::Proven => {}
     }
-    let applied = crate::authority::apply_foreign(
-        shared,
-        &federation.sessions,
-        entry,
-    )
-    .await;
+    let applied = crate::authority::apply_foreign(shared, &federation.sessions, entry).await;
     if !matches!(applied, Ok(true)) {
         // Also after a failure: when it is tried again, the key that proved it may be gone.
         while !enqueue(&shared.journals.primary, peer, entry).await? {
@@ -389,9 +384,7 @@ where
             continue;
         };
         let entry: ForeignRevocation = decode(&bytes)?;
-        match crate::authority::apply_foreign(shared, sessions, &entry)
-            .await
-        {
+        match crate::authority::apply_foreign(shared, sessions, &entry).await {
             Ok(true) => settled.push(key),
             Ok(false) => {}
             Err(error) => {

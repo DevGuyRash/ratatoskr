@@ -254,7 +254,13 @@ pub(crate) fn inventory_key() -> rtk_proto::DedupKey {
 }
 async fn listed(tx: &mut impl ApplyTxn, blob: &BlobName) -> BrokerResult<bool> {
     let id = binding_key(blob).0;
-    Ok(inventory::read(async |key| tx.get_sequenced(StateTable::Registers, key).await, Some(id)).await?.files.contains(&id))
+    Ok(inventory::read(
+        async |key| tx.get_sequenced(StateTable::Registers, key).await,
+        Some(id),
+    )
+    .await?
+    .files
+    .contains(&id))
 }
 
 impl BlobStore {
@@ -692,8 +698,13 @@ impl BlobStore {
                     existing
                 }
                 None => {
-                    if !inventory::read(async |k| tx.get(StateTable::Registers, k).await, Some(key.0)).await?.files
-                        .contains(&key.0)
+                    if !inventory::read(
+                        async |k| tx.get(StateTable::Registers, k).await,
+                        Some(key.0),
+                    )
+                    .await?
+                    .files
+                    .contains(&key.0)
                         || self.owner(space, blob).await? != Some(header.sender_device)
                         || !upload_open(&dir, sent).await?
                         || upload_lifetime(uploaded(&dir).await?, &changes, original, false)?.0
@@ -1274,7 +1285,11 @@ impl BlobStore {
                 .ok_or(BrokerError::Failed("restore epoch overflow"))?;
             tx.put_sequenced(StateTable::Registers, key, encode(&epoch)?)
                 .await?;
-            let expected = inventory::read(async |k| tx.get_sequenced(StateTable::Registers, k).await, None).await?;
+            let expected = inventory::read(
+                async |k| tx.get_sequenced(StateTable::Registers, k).await,
+                None,
+            )
+            .await?;
             let surviving = self.surviving(space, &expected.files).await?;
             for page in expected.pages {
                 tx.delete_sequenced(StateTable::Registers, page).await?;

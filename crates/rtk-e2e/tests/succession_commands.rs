@@ -2801,19 +2801,32 @@ async fn fresh_journey(env: Env, loss: Loss) {
         assert!(rights.iter().any(|r| r.as_str() == "space:admin"));
         // Appoint a third server for the fresh group. It must also
         // carry the first archive, including the obligation to erase.
-        fs::write(&alternate, fs::read_to_string(config).unwrap()
-            .replace("successor = 2", "successor = 3")).unwrap();
+        fs::write(
+            &alternate,
+            fs::read_to_string(config)
+                .unwrap()
+                .replace("successor = 2", "successor = 3"),
+        )
+        .unwrap();
         let third = alternate.to_str().unwrap();
-        let (_, candidate) = a.cli(&["operator", "succession", "--config", third], None).await;
+        let (_, candidate) = a
+            .cli(&["operator", "succession", "--config", third], None)
+            .await;
         serving_id = candidate["broker"].as_str().unwrap().to_owned();
         done(&a, &["space", "successors", dest, "--name", &serving_id]).await;
         until("the second voter sees the next server", async || {
             let (_, answer) = b.cli(&["space", "successors", dest], None).await;
             answer["reply"]["result"]["successors"][0]["broker"] == serving_id.as_str()
-        }).await;
+        })
+        .await;
         succession::wait_for_audit(&state, dest.parse().unwrap()).await;
         drop(_serving);
-        let (_, offer) = a.cli(&["operator", "succession", "--config", third, "--space", dest], None).await;
+        let (_, offer) = a
+            .cli(
+                &["operator", "succession", "--config", third, "--space", dest],
+                None,
+            )
+            .await;
         assert_eq!(offer["broker"], serving_id, "{offer}");
         let path = env.path("next-offer.json");
         fs::write(&path, serde_json::to_vec(&offer).unwrap()).unwrap();
@@ -2824,24 +2837,45 @@ async fn fresh_journey(env: Env, loss: Loss) {
         let second = env.path("next-right.json");
         fs::write(&first, serde_json::to_vec(&left).unwrap()).unwrap();
         fs::write(&second, serde_json::to_vec(&right).unwrap()).unwrap();
-        let (_, result) = a.cli(&["operator", "succession", "--config", third,
-            "--vote", first.to_str().unwrap(), "--vote", second.to_str().unwrap()], None).await;
+        let (_, result) = a
+            .cli(
+                &[
+                    "operator",
+                    "succession",
+                    "--config",
+                    third,
+                    "--vote",
+                    first.to_str().unwrap(),
+                    "--vote",
+                    second.to_str().unwrap(),
+                ],
+                None,
+            )
+            .await;
         assert_eq!(result["installed"], true, "{result}");
         (_serving, _, _) = Process::broker(&alternate, &env.path("captures"), None, false).await;
         until("both members accept the second appointment", async || {
             for person in [&a, &b] {
                 let (_, view) = person.cli(&["space", "successors", dest], None).await;
-                if view["reply"]["result"]["current"] != serving_id.as_str() { return false; }
+                if view["reply"]["result"]["current"] != serving_id.as_str() {
+                    return false;
+                }
             }
             true
-        }).await;
+        })
+        .await;
         succession::send_once(&a, dest, "after two appointments").await;
         receives(&b, "after two appointments").await;
-        done(&a, &["burn", "--args", &json!({"message":agreed}).to_string()]).await;
+        done(
+            &a,
+            &["burn", "--args", &json!({"message":agreed}).to_string()],
+        )
+        .await;
         let search = json!({"space":space,"query":"agreed stretch","page":{"limit":8}}).to_string();
         until("an archive deletion follows the new holder", async || {
             done(&b, &["message", "search", "--args", &search]).await["items"] == json!([])
-        }).await;
+        })
+        .await;
     }
     // The protocol client continues the daemon's sender chain in this group.
     let checkpoint = if different {

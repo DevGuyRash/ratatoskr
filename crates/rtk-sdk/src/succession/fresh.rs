@@ -618,7 +618,12 @@ fn participant(
     decided_at: Option<rtk_types::Timestamp>,
 ) -> Result<Plan> {
     let plan = checked(ctx, certificate, decided_at)?;
-    participant_history(ctx, &plan, &certificate.offer.statement.proposal, certificate.ballots.iter().map(|b| &b.report))?;
+    participant_history(
+        ctx,
+        &plan,
+        &certificate.offer.statement.proposal,
+        certificate.ballots.iter().map(|b| &b.report),
+    )?;
     Ok(plan)
 }
 
@@ -666,13 +671,21 @@ fn participant_history<'a>(
     // compared to this member's own record in verify_admissions.
     let first = common.keys().next().ok_or(Outcome::Fenced)?;
     let mut page = rtk_broker::succession::PageCheck::default();
-    let last_page = proposal.pages.last_key_value().map_or(Seq(0), |(end, _)| *end);
+    let last_page = proposal
+        .pages
+        .last_key_value()
+        .map_or(Seq(0), |(end, _)| *end);
     for n in held.joined_at.0.max(first.0)..=at.0 {
         let own = receive::shown(ctx.tx, source, Seq(n))?
             .ok_or(HistoryGap::Unverified { position: n })?;
         if Seq(n) <= last_page {
             let seen = sequencer::verify_item(ctx, &own)?;
-            if seen.seq != Seq(n) || matches!(page.observe(proposal, seen).map_err(refused)?, Some((_, false))) {
+            if seen.seq != Seq(n)
+                || matches!(
+                    page.observe(proposal, seen).map_err(refused)?,
+                    Some((_, false))
+                )
+            {
                 return Err(HistoryGap::Different { position: n }.into());
             }
             continue;
@@ -772,7 +785,12 @@ impl From<Certificate> for FreshDraft {
 
 fn proposed_membership(ctx: &mut Ctx<'_>, draft: &FreshDraft) -> Result<Plan> {
     let (plan, _) = examine(ctx, draft)?;
-    participant_history(ctx, &plan, &draft.offer.statement.proposal, draft.reports.iter())?;
+    participant_history(
+        ctx,
+        &plan,
+        &draft.offer.statement.proposal,
+        draft.reports.iter(),
+    )?;
     Ok(plan)
 }
 

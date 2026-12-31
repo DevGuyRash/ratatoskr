@@ -2530,7 +2530,13 @@ where
             return Ok(Foreign::Ignored);
         }
     }
-    crate::authority::prove_foreign(shared, &entry.credential, &entry.event, entry.issuer.as_deref()).await
+    crate::authority::prove_foreign(
+        shared,
+        &entry.credential,
+        &entry.event,
+        entry.issuer.as_deref(),
+    )
+    .await
 }
 
 /// Serve an authenticated link until it ends: the authority first, then secret ends and ordinary
@@ -3387,7 +3393,11 @@ where
             }
             return authority
                 .enqueue(
-                    ForeignEvent::Change(ForeignRevocation { credential, event, issuer }),
+                    ForeignEvent::Change(ForeignRevocation {
+                        credential,
+                        event,
+                        issuer,
+                    }),
                     size,
                 )
                 .await;

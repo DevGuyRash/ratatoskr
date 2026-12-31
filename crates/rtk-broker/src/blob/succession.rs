@@ -725,7 +725,9 @@ impl<'a> Files<'a> {
         tx.get_sequenced(TABLE, inventory_key())
             .await?
             .ok_or(BrokerError::Failed("missing attachment inventory"))?;
-        let listed = inventory::read(async |k| tx.get_sequenced(TABLE, k).await, None).await?.files;
+        let listed = inventory::read(async |k| tx.get_sequenced(TABLE, k).await, None)
+            .await?
+            .files;
         let mut report = FileRecovery::default();
         for (id, blob) in store.surviving(space, &listed).await? {
             let key = rtk_proto::DedupKey(id);

@@ -28,7 +28,9 @@ fn broken() -> BrokerError {
 }
 
 fn children(bytes: &[u8], depth: usize) -> BrokerResult<Option<Children>> {
-    let Some(body) = bytes.strip_prefix(BRANCH) else { return Ok(None) };
+    let Some(body) = bytes.strip_prefix(BRANCH) else {
+        return Ok(None);
+    };
     let map: Children = decode(body)?;
     if depth >= 32 || map.is_empty() {
         return Err(broken());
@@ -37,7 +39,9 @@ fn children(bytes: &[u8], depth: usize) -> BrokerResult<Option<Children>> {
 }
 
 fn page(bytes: Option<Vec<u8>>, digest: [u8; 32]) -> BrokerResult<Vec<u8>> {
-    bytes.filter(|data| rtk_crypto::sha256(data) == digest).ok_or_else(broken)
+    bytes
+        .filter(|data| rtk_crypto::sha256(data) == digest)
+        .ok_or_else(broken)
 }
 
 fn leaf(bytes: &[u8], prefix: &[u8]) -> BrokerResult<Inventory> {
@@ -58,7 +62,9 @@ pub(super) async fn read(
     mut get: impl AsyncFnMut(DedupKey) -> StoreResult<Option<Vec<u8>>>,
     only: Option<[u8; 32]>,
 ) -> BrokerResult<Index> {
-    let Some(root) = get(inventory_key()).await? else { return Ok(Index::default()) };
+    let Some(root) = get(inventory_key()).await? else {
+        return Ok(Index::default());
+    };
     let mut stack = vec![(Vec::new(), root)];
     let mut index = Index::default();
     while let Some((prefix, bytes)) = stack.pop() {
@@ -67,7 +73,9 @@ pub(super) async fn read(
             continue;
         };
         for (digit, hash) in map {
-            if only.is_some_and(|id| id[prefix.len()] != digit) { continue; }
+            if only.is_some_and(|id| id[prefix.len()] != digit) {
+                continue;
+            }
             let mut child = prefix.clone();
             child.push(digit);
             let at = key(&child);
@@ -86,10 +94,15 @@ fn branch(map: &Children) -> BrokerResult<Vec<u8>> {
 
 // Repartition only a full leaf. The prefix grows by one byte per level.
 fn split(prefix: &mut Vec<u8>, ids: Inventory, writes: &mut Writes) -> BrokerResult<Vec<u8>> {
-    if ids.len() <= LEAF { return encode(&ids); }
+    if ids.len() <= LEAF {
+        return encode(&ids);
+    }
     let mut groups = BTreeMap::<u8, Inventory>::new();
     for id in ids {
-        groups.entry(*id.get(prefix.len()).ok_or_else(broken)?).or_default().insert(id);
+        groups
+            .entry(*id.get(prefix.len()).ok_or_else(broken)?)
+            .or_default()
+            .insert(id);
     }
     let mut map = Children::new();
     for (digit, group) in groups {
@@ -117,7 +130,9 @@ pub(super) async fn change(tx: &mut impl ApplyTxn, id: [u8; 32], add: bool) -> B
     let mut prefix = vec![];
     let mut path = vec![];
     while let Some(ref data) = bytes {
-        let Some(map) = children(data, prefix.len())? else { break };
+        let Some(map) = children(data, prefix.len())? else {
+            break;
+        };
         let digit = id[prefix.len()];
         prefix.push(digit);
         bytes = match map.get(&digit) {
@@ -126,13 +141,21 @@ pub(super) async fn change(tx: &mut impl ApplyTxn, id: [u8; 32], add: bool) -> B
         };
         path.push(map);
     }
-    let mut ids = bytes.as_deref().map(|b| leaf(b, &prefix)).transpose()?.unwrap_or_default();
+    let mut ids = bytes
+        .as_deref()
+        .map(|b| leaf(b, &prefix))
+        .transpose()?
+        .unwrap_or_default();
     let changed = if add { ids.insert(id) } else { ids.remove(&id) };
     if !changed {
         return Ok(false);
     }
     let mut writes = vec![];
-    let mut body = if ids.is_empty() { None } else { Some(split(&mut prefix, ids, &mut writes)?) };
+    let mut body = if ids.is_empty() {
+        None
+    } else {
+        Some(split(&mut prefix, ids, &mut writes)?)
+    };
     while let Some(mut parent) = path.pop() {
         let here = key(&prefix);
         let digit = prefix.pop().ok_or_else(broken)?;
@@ -143,14 +166,23 @@ pub(super) async fn change(tx: &mut impl ApplyTxn, id: [u8; 32], add: bool) -> B
             parent.remove(&digit);
             tx.delete_sequenced(table, here).await?;
         }
-        body = if parent.is_empty() { None } else { Some(branch(&parent)?) };
+        body = if parent.is_empty() {
+            None
+        } else {
+            Some(branch(&parent)?)
+        };
     }
     for (key, bytes) in writes {
         tx.put_sequenced(table, key, bytes).await?;
     }
-    tx.put_sequenced(table, inventory_key(), match body {
-        Some(bytes) => bytes,
-        None => encode(&Inventory::new())?,
-    }).await?;
+    tx.put_sequenced(
+        table,
+        inventory_key(),
+        match body {
+            Some(bytes) => bytes,
+            None => encode(&Inventory::new())?,
+        },
+    )
+    .await?;
     Ok(true)
 }

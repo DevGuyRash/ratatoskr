@@ -109,9 +109,7 @@ impl rtk_types::HasOutcome for HistoryGap {
     fn outcome(&self) -> Outcome {
         match self {
             Self::PartnerReturn => Outcome::JournalUnavailable,
-            Self::Guest | Self::RevokedMember | Self::Auditor => {
-                Outcome::PolicyDenied
-            }
+            Self::Guest | Self::RevokedMember | Self::Auditor => Outcome::PolicyDenied,
             Self::Prepared => Outcome::CapabilityAbsent,
             Self::LeftOut => Outcome::NotAdmitted,
             Self::Different { .. } => Outcome::HeaderMismatch,
@@ -443,21 +441,39 @@ pub struct PageCheck {
 
 impl PageCheck {
     /// None while a page is incomplete, otherwise its first position and verdict.
-    pub fn observe(&mut self, proposal: &Proposal, at: &DeliveryAnnotation) -> BrokerResult<Option<(Seq, bool)>> {
+    pub fn observe(
+        &mut self,
+        proposal: &Proposal,
+        at: &DeliveryAnnotation,
+    ) -> BrokerResult<Option<(Seq, bool)>> {
         let seq = at.seq;
         if at.space != proposal.space || seq.0 == 0 {
             return Err(fenced());
         }
-        let hash = item(at.space, seq, at.generation, at.header_digest, at.delivered_at, at.epoch)?;
+        let hash = item(
+            at.space,
+            seq,
+            at.generation,
+            at.header_digest,
+            at.delivered_at,
+            at.epoch,
+        )?;
         let last = proposal.paged_through();
         if seq > last {
             let index = usize::try_from(seq.0 - last.0 - 1).map_err(|_| fenced())?;
             return Ok(Some((seq, proposal.history.get(index) == Some(&hash))));
         }
         self.items.push(hash);
-        if self.items.len() > PAGE { return Err(fenced()); }
-        let Some(digest) = proposal.pages.get(&seq) else { return Ok(None) };
-        let start = Seq(seq.0.checked_sub(self.items.len() as u64 - 1).ok_or_else(fenced)?);
+        if self.items.len() > PAGE {
+            return Err(fenced());
+        }
+        let Some(digest) = proposal.pages.get(&seq) else {
+            return Ok(None);
+        };
+        let start = Seq(seq
+            .0
+            .checked_sub(self.items.len() as u64 - 1)
+            .ok_or_else(fenced)?);
         let matches = page_digest(&self.items)? == *digest;
         self.items.clear();
         Ok(Some((start, matches)))
@@ -470,7 +486,10 @@ impl Proposal {
     }
 
     pub fn tip(&self) -> Seq {
-        Seq(self.paged_through().0.saturating_add(self.history.len() as u64))
+        Seq(self
+            .paged_through()
+            .0
+            .saturating_add(self.history.len() as u64))
     }
 
     /// Supply the actual policy and devices held locally. The broker uses its fenced
@@ -900,13 +919,20 @@ async fn checkpoint<P: JournalApplier, J: JournalStore>(
         Some(std::sync::Arc::new(devices))
     };
     let mut pages = BTreeMap::new();
-    let joins = source.roster.members.values().map(|entry| entry.joined_at.0.max(1)).collect::<BTreeSet<_>>();
+    let joins = source
+        .roster
+        .members
+        .values()
+        .map(|entry| entry.joined_at.0.max(1))
+        .collect::<BTreeSet<_>>();
     let mut history = Vec::with_capacity(PAGE);
     let mut append = |n: u64, hash| -> BrokerResult<()> {
         history.push(hash);
         // Leave a tail of individual hashes for the most recent checkpoint.
         // An admission is always a page of its own, even after a burn.
-        if n <= count.saturating_sub(RECENT as u64) && (history.len() == PAGE || joins.contains(&n) || joins.contains(&(n+1))) {
+        if n <= count.saturating_sub(RECENT as u64)
+            && (history.len() == PAGE || joins.contains(&n) || joins.contains(&(n + 1)))
+        {
             pages.insert(Seq(n), page_digest(&history)?);
             history.clear();
         }
@@ -926,7 +952,8 @@ async fn checkpoint<P: JournalApplier, J: JournalStore>(
                     erased.insert(burns::load(primary, authority, compute, auth, &source).await?)
                 }
             };
-            append(n,
+            append(
+                n,
                 burns
                     .remove(&seq)
                     .ok_or(HistoryGap::Unverified { position: n })?,
@@ -937,7 +964,8 @@ async fn checkpoint<P: JournalApplier, J: JournalStore>(
             return Err(HistoryGap::Unverified { position: n }.into());
         }
         let voters = voters.clone();
-        append(n,
+        append(
+            n,
             compute
                 .submit(move || -> BrokerResult<_> {
                     let record = LogRecord::decode(&row.ciphertext)?;
@@ -1068,7 +1096,10 @@ async fn check_companions<
         .transpose()?
         .and_then(|policy| policy.succession)
         .is_some_and(|plan| plan.pair.is_some());
-    let mut origin = journals.primary.read_register(target, switch::origin_key()).await?;
+    let mut origin = journals
+        .primary
+        .read_register(target, switch::origin_key())
+        .await?;
     for scope in journals.authority.scopes().await? {
         if let Scope::Space(id) = scope
             && id != target
@@ -1077,7 +1108,9 @@ async fn check_companions<
             if let Some(cut) = switch::held(&journals.primary, id).await?
                 && cut.plan.destination == target
             {
-                if origin.take().is_none() || cut.plan.statement.space != id { return Err(fenced()); }
+                if origin.take().is_none() || cut.plan.statement.space != id {
+                    return Err(fenced());
+                }
                 cut.verify_origin(&journals.primary, target).await?;
                 continue;
             }
@@ -1092,7 +1125,9 @@ async fn check_companions<
             }
         }
     }
-    if origin.is_some() { return Err(fenced()); }
+    if origin.is_some() {
+        return Err(fenced());
+    }
     Ok(())
 }
 
@@ -1163,7 +1198,11 @@ pub(crate) async fn inspect<
         previous: past
             .past
             .iter()
-            .filter(|tenure| tenure.authority.is_none_or(|head| head.scope == Scope::Space(space)))
+            .filter(|tenure| {
+                tenure
+                    .authority
+                    .is_none_or(|head| head.scope == Scope::Space(space))
+            })
             .map(|tenure| (tenure.through, tenure.key))
             .collect(),
     };

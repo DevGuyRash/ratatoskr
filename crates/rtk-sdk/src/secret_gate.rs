@@ -469,7 +469,13 @@ pub(crate) async fn ask_feeds(
             };
             let frame = crate::client::domain_frame(ctx, cap, op.into(), query.clone())?;
             let readmissions = crate::rejoin::readmissions(ctx.tx, at.as_ref())?;
-            Ok((AskedFeeds { query, readmissions }, frame))
+            Ok((
+                AskedFeeds {
+                    query,
+                    readmissions,
+                },
+                frame,
+            ))
         })
         .await
 }
@@ -488,7 +494,11 @@ pub(crate) async fn take_feeds(
     endpoint
         .run(move |ctx| {
             if crate::rejoin::readmissions(ctx.tx, at.as_ref())? != asked.readmissions {
-                rtk_env::log::note!(Debug, rtk_env::log::Step::Admission, "a leaf was readmitted after the feed request, asking again");
+                rtk_env::log::note!(
+                    Debug,
+                    rtk_env::log::Step::Admission,
+                    "a leaf was readmitted after the feed request, asking again"
+                );
                 return Ok((FeedRound::Raced, false));
             }
             let query = asked.query;

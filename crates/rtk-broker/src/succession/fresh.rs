@@ -193,7 +193,9 @@ impl Proposal {
             }
             let mut page = PageCheck::default();
             if let Some(end) = history.verified_through
-                && (end <= expected || !self.pages.contains_key(&end) || !self.pages.contains_key(&expected))
+                && (end <= expected
+                    || !self.pages.contains_key(&end)
+                    || !self.pages.contains_key(&expected))
             {
                 return Err(fenced());
             }
@@ -208,10 +210,14 @@ impl Proposal {
                     return Err(fenced());
                 }
                 expected = Seq(at.seq.0 + 1);
-                if at.seq == first.seq && let Some(end) = history.verified_through {
+                if at.seq == first.seq
+                    && let Some(end) = history.verified_through
+                {
                     expected = Seq(end.0 + 1);
                 }
-                if at.seq <= inspected.anchor.seq && let Some((start, false)) = page.observe(self, at)? {
+                if at.seq <= inspected.anchor.seq
+                    && let Some((start, false)) = page.observe(self, at)?
+                {
                     earlier(&mut different, start);
                 }
                 if let Some(old) = records.insert(at.seq, at.clone())
@@ -253,7 +259,11 @@ impl Proposal {
         // A partial page is not a checkpoint. Never silently certify
         // its unchecked positions, including after a signed fork.
         if through < self.paged_through() {
-            through = self.pages.range(..=through).next_back().map_or(Seq(0), |(end, _)| *end);
+            through = self
+                .pages
+                .range(..=through)
+                .next_back()
+                .map_or(Seq(0), |(end, _)| *end);
         }
         // The first voter present vouches for the earlier stretch by
         // its verified Welcome. Later Welcome states are compared by

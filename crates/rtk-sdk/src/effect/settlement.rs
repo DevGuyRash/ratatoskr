@@ -1529,7 +1529,10 @@ impl EffectRunner {
             )
             .await?;
         let receipt: Signed<rtk_proto::ReconciliationCommit> = rtk_codec::from_slice(&reply.body)?;
-        let signer = self.endpoint.run(move |ctx| crate::succession::retention_key(ctx, space)).await?;
+        let signer = self
+            .endpoint
+            .run(move |ctx| crate::succession::retention_key(ctx, space))
+            .await?;
         let proof = receipt.verify(&signer)?;
         if proof.space != space || proof.event != event {
             return Err(Outcome::Fenced.into());

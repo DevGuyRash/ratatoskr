@@ -4381,7 +4381,12 @@ async fn priority_lane_full(env: Env) {
     let mut replayed = BTreeSet::new();
     while replayed.len() < REVOKED {
         match fake.recv(WAIT).await {
-            Some(PeerMessage::Authority { event, issuer, credential, .. }) => {
+            Some(PeerMessage::Authority {
+                event,
+                issuer,
+                credential,
+                ..
+            }) => {
                 let issuer = issuer.expect("replay carries the root-certified issuer");
                 credential.verify(&issuer.key).unwrap();
                 if let AuthorityEvent::Revocation {

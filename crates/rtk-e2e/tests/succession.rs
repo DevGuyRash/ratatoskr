@@ -1751,7 +1751,8 @@ async fn long_tail(controls: bool) {
     if controls {
         sdk::eventually(&b.member.endpoint, || async {
             b.member.endpoint.space_info(space).await.unwrap().cursor >= agreed
-        }).await;
+        })
+        .await;
     } else {
         b.sees(space, agreed, &["last common message"]).await;
     }
@@ -1795,7 +1796,14 @@ async fn long_tail(controls: bool) {
         assert!(proposal.pages.len() > 2);
         let mut changed = proposal.clone();
         changed.pages.values_mut().nth(1).unwrap()[0] ^= 1;
-        assert!(owner.approve_succession(changed, None).await.unwrap_err().explanation().is_some());
+        assert!(
+            owner
+                .approve_succession(changed, None)
+                .await
+                .unwrap_err()
+                .explanation()
+                .is_some()
+        );
         let offer = rtk_proto::Signed::sign(
             rtk_broker::succession::Offer {
                 files: None,
@@ -1815,8 +1823,12 @@ async fn long_tail(controls: bool) {
                 .await
                 .unwrap(),
         ];
-        assert!(reports.iter().all(|report| report.statement.verified_through.is_some()
-            && report.statement.records.len() < 512));
+        assert!(
+            reports
+                .iter()
+                .all(|report| report.statement.verified_through.is_some()
+                    && report.statement.records.len() < 512)
+        );
         let draft = rtk_sdk::FreshDraft {
             offer,
             reports,

@@ -354,7 +354,9 @@ async fn carried_issuer(env: Env) {
     let [_, mut wrong] = partner.unproven();
     let other = SigningKey::generate(&mut OsRng, KeyClass::OrgRoot);
     for (entry, root) in [(&mut valid, &partner.org.root), (&mut wrong, &other)] {
-        let PeerMessage::Authority { issuer, .. } = &mut entry.message else { unreachable!() };
+        let PeerMessage::Authority { issuer, .. } = &mut entry.message else {
+            unreachable!()
+        };
         *issuer = Some(Box::new(partner.certified(root)));
     }
     let (accepted, refused) = (valid.principal, wrong.principal);

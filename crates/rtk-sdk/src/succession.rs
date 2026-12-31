@@ -650,7 +650,11 @@ pub(crate) fn archive(
     if active.plan.statement.space != source || active.plan.destination != dest {
         return Err(Outcome::Fenced.into());
     }
-    Ok(Some((dest, active.plan.statement.anchor.seq, current(tx, dest)?.ok_or(Outcome::Fenced)?)))
+    Ok(Some((
+        dest,
+        active.plan.statement.anchor.seq,
+        current(tx, dest)?.ok_or(Outcome::Fenced)?,
+    )))
 }
 
 pub(crate) fn retention_key(ctx: &Ctx<'_>, space: SpaceId) -> Result<VerifyingKey> {

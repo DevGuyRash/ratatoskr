@@ -509,12 +509,18 @@ where
     let trust = crate::org_root::trust(shared, credential.statement.org).await?;
     let credential = credential.clone();
     crate::space::run_compute(shared, move || {
-        Ok(trust.authorities().iter().find(|cert| {
-            cert.issued_at <= credential.statement.issued_at
-                && credential.statement.issued_at < cert.expiry
-                && credential.verify(&cert.key).is_ok()
-        }).cloned().map(Box::new))
-    }).await
+        Ok(trust
+            .authorities()
+            .iter()
+            .find(|cert| {
+                cert.issued_at <= credential.statement.issued_at
+                    && credential.statement.issued_at < cert.expiry
+                    && credential.verify(&cert.key).is_ok()
+            })
+            .cloned()
+            .map(Box::new))
+    })
+    .await
 }
 
 /// Commit and enforce a revocation, for a caller that holds the lock of its scope.
@@ -670,12 +676,22 @@ where
                     let proven = crate::space::run_compute(shared, move || {
                         Ok(trust.current().is_ok_and(|(root, _)| {
                             rtk_identity::verify_principal_credential(
-                                &signed, &issuer, root, signed.statement.issued_at,
-                            ).is_ok_and(|verified| verified.principal_id == principal)
+                                &signed,
+                                &issuer,
+                                root,
+                                signed.statement.issued_at,
+                            )
+                            .is_ok_and(|verified| verified.principal_id == principal)
                         }))
-                    }).await?;
+                    })
+                    .await?;
                     if proven {
-                        rtk_env::log::note!(Info, rtk_env::log::Step::Admission, "the pinned root confirms the issuer of a partner revocation", principal);
+                        rtk_env::log::note!(
+                            Info,
+                            rtk_env::log::Step::Admission,
+                            "the pinned root confirms the issuer of a partner revocation",
+                            principal
+                        );
                         return Ok(Foreign::Proven);
                     }
                 }

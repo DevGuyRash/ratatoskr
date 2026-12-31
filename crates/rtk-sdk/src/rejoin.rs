@@ -79,7 +79,9 @@ pub(crate) fn readmitted(tx: &Tx<'_>, space: SpaceId) -> Result<()> {
     tx.delete(FLOW, space.as_bytes())?;
     tx.delete(READMITTERS, space.as_bytes())?;
     let partner = crate::sequencer::partner(tx, space)?;
-    let next = readmissions(tx, partner.as_ref())?.checked_add(1).ok_or(Outcome::PolicyInputStale)?;
+    let next = readmissions(tx, partner.as_ref())?
+        .checked_add(1)
+        .ok_or(Outcome::PolicyInputStale)?;
     tx.put(READMISSIONS, feed_key(partner.as_ref()), &next)?;
     if partner.is_some() {
         if tx.exists(PARTNER_HELD, space.as_bytes())? {
