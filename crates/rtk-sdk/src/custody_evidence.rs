@@ -614,7 +614,7 @@ pub(crate) fn server_page(tx: &crate::store::Tx<'_>, space: SpaceId) -> Result<O
     tx.get(PAGE, space.as_bytes())
 }
 
-/// Whether the page kept for a move of `space` is from before its present grants or members.
+/// Whether the page kept for a move predates the current server key, grants or members.
 fn page_due(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<bool> {
     let Some(record) = crate::space::find(ctx.tx, space)? else {
         return Ok(false);
@@ -630,13 +630,18 @@ fn page_due(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<bool> {
         return Ok(true);
     };
     let page: Signed<rtk_proto::endpoint_feeds::FeedSnapshot> = rtk_codec::from_slice(&held.page)?;
+    // A server can rotate its key without a change to the space. The custodian will
+    // check the appointment against a page signed by the new key.
+    let Ok(page) = page.verify(&crate::sequencer::key(ctx, space)?) else {
+        return Ok(true);
+    };
     let members: BTreeSet<_> = crate::space::roster(ctx, space)?
         .into_iter()
         .map(|member| member.device)
         .collect();
     Ok(page
-        .statement
         .custody
+        .as_ref()
         .is_none_or(|head| head.anchor != signed || !head.members.keys().eq(members.iter())))
 }
 
