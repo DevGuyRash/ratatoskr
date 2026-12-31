@@ -2306,7 +2306,8 @@ async fn a_role_lets_a_member_create_links() {
             .unwrap();
         world.client.wait_accepted(id, WAIT).await.unwrap()
     };
-    write(0, &[bob.principal], rtk_sdk::RoleMutation::Create).await;
+    let given = write(0, &[bob.principal], rtk_sdk::RoleMutation::Create).await;
+    align(&world, space, given).await;
     let boxed = made_drop_by(&world, (&bob, &bob_client), input.clone(), None).await;
     assert!(world.fetch(&boxed.url, false).await.is_ok());
     let taken_back = write(1, &[], rtk_sdk::RoleMutation::Edit).await;

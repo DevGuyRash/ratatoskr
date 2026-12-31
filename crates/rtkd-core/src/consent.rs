@@ -807,6 +807,11 @@ fn render(
                 .map(ToString::to_string)
                 .collect(),
         );
+        list(
+            &mut text,
+            "woken at most at",
+            policy.wake_ceiling.iter().map(ToString::to_string).collect(),
+        );
     }
     match &shown.review {
         Some(review) if remote => {

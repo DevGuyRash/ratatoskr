@@ -117,6 +117,8 @@ Agents start from the reference consent of [PRD decision F3](context/PRD.md). Ag
 operations = ["send"]
 # Who of your own organization may start a conversation with them.
 contact = ["human", "agent"]
+# The highest level at which anybody may wake them: none, normal, urgent or interrupt.
+wake_ceiling = "urgent"
 ```
 
 `rtk consent review` shows what is in force for an agent and until when. If this installation founded its organization, it approved that version itself, and `rtk up` says so: the key is on this machine, so this holds against others and not against your own agents. If you joined an organization somebody else runs, nothing is approved yet, and introductions wait in `rtk airlock list`. After 30 days without a first review the agent declines them. Where the controller keys are local, sign with `rtk consent review --code CODE`. Otherwise follow the separate-device instructions. Review authorizes automatic 30-day renewals for 90 days. The last allowance can run up to 30 days longer. Bridge opt-ins do not renew. Add `--agent NAME` for another agent of this installation; only you can approve, not the agent.

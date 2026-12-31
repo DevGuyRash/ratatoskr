@@ -825,6 +825,7 @@ fn f3_defaults_enforce_admission_secret_dispatch_and_posture_inputs() {
         contained_secret_principals: BTreeSet::new(),
         operation_allow_list: ["send".to_owned()].into_iter().collect(),
         approved_destinations: ["approved.example".to_owned()].into_iter().collect(),
+        wake_ceiling: None,
     };
     let mut world = ConsentWorld {
         sender: Some(sender),

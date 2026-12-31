@@ -165,6 +165,9 @@ pub struct AgentConsentPolicy {
     pub operation_allow_list: BTreeSet<String>,
     /// Approved egress destinations for space posture.
     pub approved_destinations: BTreeSet<String>,
+    /// The highest level at which anybody may wake the agent, whatever its controller allows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake_ceiling: Option<WakeLevel>,
 }
 
 const KINDS: [PrincipalKind; 4] = [
@@ -606,10 +609,21 @@ pub fn evaluate_consent(
             revealed_rule: None,
         };
     }
-    published
+    let accepted = published
         .0
         .and_then(|manifest| ruled_consent(now, manifest, action, world, principal_kind, policy))
-        .unwrap_or_else(|| default_consent(action, principal_kind, world, policy))
+        .unwrap_or_else(|| default_consent(action, principal_kind, world, policy));
+    // An organization's ceiling on the agents it operates only lowers what they accept (§12.9).
+    match (accepted, policy.and_then(|policy| policy.wake_ceiling)) {
+        (ConsentResult::Allow { ceiling }, Some(most))
+            if matches!(action, ConsentAction::Wake | ConsentAction::Mention) =>
+        {
+            ConsentResult::Allow {
+                ceiling: Some(ceiling.map_or(most, |ceiling| ceiling.min(most))),
+            }
+        }
+        (accepted, _) => accepted,
+    }
 }
 
 /// What the rules of `manifest` say. `None` when none of them decides this and the default does.

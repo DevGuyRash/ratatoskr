@@ -102,6 +102,15 @@ pub mod rights {
         ROLE_EDIT,
         REPORT,
     ];
+    /// Create a link of a level, and revoke one that somebody else made (§13.8). The broker checks
+    /// it when a link is made or revoked. Whether a request to make one is answered at all is the
+    /// endpoint's to judge from the sealed grants, so [`enforces`](super::enforces) leaves it out.
+    pub const LINKS: [&str; 4] = [
+        "link:create:L0",
+        "link:create:L1",
+        "link:create:L2",
+        "link:create:L3",
+    ];
     /// Rights the broker is told of and does not enforce.
     pub const TOLD: [&str; 2] = [ROLE_CREATE, GRANT_ISSUE];
 }
@@ -236,6 +245,8 @@ impl SpacePolicy {
             rights::RECONCILE,
         ]
         .into_iter()
+        // A web link's plaintext is readable at a gateway, so L3 is granted on its own.
+        .chain(rights::LINKS.into_iter().filter(|right| !right.ends_with("L3")))
         .filter_map(|right| Right::new(right).ok())
         .collect();
         let member: BTreeSet<Right> = [

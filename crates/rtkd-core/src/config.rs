@@ -190,6 +190,9 @@ pub struct ConsentConfig {
     pub approved_destinations: BTreeSet<String>,
     /// Principals whose contained secrets these agents accept.
     pub contained_secrets_from: BTreeSet<rtk_types::PrincipalId>,
+    /// The highest level at which anybody may wake these agents.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wake_ceiling: Option<rtk_types::WakeLevel>,
 }
 /// A principal's role in its org: the kind its credential certifies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -208,6 +211,7 @@ impl Default for ConsentConfig {
             operations: BTreeSet::new(),
             approved_destinations: BTreeSet::new(),
             contained_secrets_from: BTreeSet::new(),
+            wake_ceiling: None,
         }
     }
 }
@@ -259,6 +263,7 @@ impl ConsentConfig {
             contained_secret_principals: self.contained_secrets_from.clone(),
             operation_allow_list: self.operations.clone(),
             approved_destinations: self.approved_destinations.clone(),
+            wake_ceiling: self.wake_ceiling,
         }
     }
 }

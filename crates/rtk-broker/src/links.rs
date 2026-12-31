@@ -306,10 +306,7 @@ where
                     return Err(BrokerError::not_found());
                 }
                 let space = declaration.space;
-                let rights = crate::session::member_of(&shared, caller, space).await?;
-                if !crate::policy::holds(&rights, "read") {
-                    return Err(BrokerError::not_found());
-                }
+                check_creation(&shared, caller, space, level).await?;
                 if !shared.limiter.allow_identity(
                     "links.create",
                     caller,
@@ -353,10 +350,7 @@ where
                     return Err(BrokerError::not_found());
                 }
                 let space = declaration.space;
-                let rights = crate::session::member_of(&shared, caller, space).await?;
-                if !crate::policy::holds(&rights, "read") {
-                    return Err(BrokerError::not_found());
-                }
+                check_creation(&shared, caller, space, level).await?;
                 if !shared.limiter.allow_identity(
                     "links.create",
                     caller,
@@ -753,6 +747,28 @@ where
     let rights = crate::session::member_of(shared, caller, space).await?;
     if !crate::policy::holds(&rights, "read") {
         return Err(BrokerError::not_found());
+    }
+    Ok(())
+}
+
+/// Whether `caller` may make a link of `level` in `space` (§13.8). Its own endpoint judged the
+/// request by the sealed grants. This refuses whoever sends a link without such an endpoint.
+pub(crate) async fn check_creation<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    caller: &Caller,
+    space: SpaceId,
+    level: LinkLevel,
+) -> BrokerResult<()>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let rights = crate::session::member_of(shared, caller, space).await?;
+    if !crate::policy::holds(&rights, "read") {
+        return Err(BrokerError::not_found());
+    }
+    if !crate::policy::holds(&rights, &format!("link:create:{level:?}")) {
+        return Err(BrokerError::refused(Outcome::PolicyDenied));
     }
     Ok(())
 }
