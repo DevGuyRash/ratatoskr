@@ -102,7 +102,7 @@ Nothing but its next update, whichever channel file it has:
 |---|---|
 | Packages, and a user install (`rtk install`) | `rtkd release-update`, as in [Update](#update). The command says that the log changed |
 | Gateway under a daemon | `rtk gateway install` |
-| System install (`rtk install --system`) | the next `rtk install --system --executable RTKD --release release.rce`. `--release-trust` can be left out, or name the new one. The installer says that the log changed. The services keep their keys and secrets |
+| System install (`rtk install --system`) | run the installed administrator-owned `rtkd install --system --executable RTKD --release release.rce`. `--release-trust` can be left out, or name the new one. The installer says that the log changed. The services keep their keys and secrets |
 
 A new channel file or `--release-trust` alone moves no installation to another trust. If the signers' change is missing, the update is refused.
 

@@ -1,5 +1,9 @@
 # Release notes
 
+## Changes since the 26 December build
+
+Ordinary builds include [partner spaces](operations.md#share-spaces-with-another-organizations-server) and [quorum appointments](notes/succession.md). A move still requires the original fenced storage and verifiable journals. On Linux a qualifying [user installation](operations.md#secrets-on-one-computer-with-your-agents) can receive secrets while all its agents are confined. These changes supersede the limitations recorded for the older build below. The joined journeys have yet to run.
+
 ## Calls and conversations
 
 Visible calls use a separate epoch-encrypted VP8 track through `call.video_write` and `call.video_read`. Supply 640 × 360 I420 in padded base64. Endpoints require separately installed FFmpeg with libvpx. Upgrade the forwarder too and replace old grants with freshly signed metadata statements. Hidden calls still refuse pictures. For hosted speech, declare the provider with `egress.publish` before draining audio for it through `call.speech_read`. See [the component guide](../crates/rtk-calls/README.md).

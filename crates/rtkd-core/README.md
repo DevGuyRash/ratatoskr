@@ -32,7 +32,7 @@ Discovery is the `lan` feature, which is on by default. An announcement carries 
 
 ## Linux system install
 
-`rtk install --system` (or `rtkd install --system`) run as root installs the PRD §17.5 system construction, whose custodian earns SC-2. Nothing elevates: another user is refused before anything changes. A first installation names the existing account that operates the services, the executable with its release record, and the release trust to pin:
+`rtk install --system` (or `rtkd install --system`) run as root installs the PRD §17.5 system construction, whose custodian can earn SC-2 under the conditions below. Nothing elevates: another user is refused before anything changes. A first installation names the existing account that operates the services, the executable with its release record, and the release trust to pin:
 
 ```sh
 rtk install --system --operator alice --release-trust release-trust.rce --executable ./rtkd --release release.rce --conformance conformance.rce [--cell-init rtk-cell-init] [--bridge slack=bridge.toml] [--network SERVICE=FILE] [--broker SERVICE=connection.toml]
@@ -345,7 +345,7 @@ Each signer sees the new root, the next signers, and every online authority key 
 4. Send every member the new `trust` line by any channel. Give them the `fingerprint` in person or by phone.
 5. Each member stops their daemon (`rtk daemon stop`), runs `rtkd org-root repin --state-dir DIR --fingerprint FINGERPRINT` with the line on its input, and starts it again. Until then they hold the org's admissions `stale`.
 
-A service installed with `rtk install --system` takes its pin from its administrator's file at every start, so `repin --state-dir` refuses it. As root, copy `/etc/ratatoskr/broker-SERVICE.rce`, run `rtkd org-root repin --provision COPY --fingerprint FINGERPRINT`, and run `rtk install --system --broker SERVICE=COPY`.
+A service installed with `rtk install --system` takes its pin from its administrator's file at every start, so `repin --state-dir` refuses it. As root, copy `/etc/ratatoskr/broker-SERVICE.rce`, run `rtkd org-root repin --provision COPY --fingerprint FINGERPRINT`, and run the installed `rtkd install --system --broker SERVICE=COPY`.
 
 ### When the keys of a team founded with `rtk up` were stolen
 
@@ -556,7 +556,7 @@ The same holds on a machine that is still yours: every program of the daemon's a
 
 ## Secrets through the local API
 
-`secret.use` performs one use of a secret for the caller: `{space, request, handle, use_name, args, deadline}` (`secret_use`, PRD §7.11). It needs an activated secret and SC-2 or SC-1 custody, which the [Linux system install](#linux-system-install) or a [custodian on another machine](#custodian-on-another-machine) can have. An operation with an external effect is journaled under `request` before the custodian is asked, so a retry reads the journal first. Internal operations use no external journal. Direct uses get separate execution cells, including when one agent starts two uses together.
+`secret.use` performs one use of a secret for the caller: `{space, request, handle, use_name, args, deadline}` (`secret_use`, PRD §7.11). It needs an activated secret and SC-2 or SC-1 custody, which a [confined Linux installation](../../docs/operations.md#secrets-on-one-computer-with-your-agents), a [system install](#linux-system-install) or a [custodian on another machine](#custodian-on-another-machine) can provide. An operation with an external effect is journaled under `request` before the custodian is asked, so a retry reads the journal first. Internal operations use no external journal. Direct uses get separate execution cells, including when one agent starts two uses together.
 
 The external operation is E3 at most once. None of these destinations guarantees both durable idempotency and outcome lookup for the retry horizon. Where the space requires E3 approval, the endpoint asks the named approvers before reserving money or starting a call. Repeat a refused direct use with the same request and arguments after approval. A confined tool waits up to 30 seconds for approval. If the wait ends, approve the pending question and repeat the same command, mount and request with the same caller. The daemon can reuse that question for 15 minutes, subject to the earlier expiry of the secret or delegate. No claim, paid reservation or external call is made while approval is pending.
 

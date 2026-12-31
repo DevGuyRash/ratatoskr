@@ -2,6 +2,8 @@
 
 `rtk-ffi` implements PRD §17.5's C library surface over `rtk-sdk`. Build `cargo build -p rtk-ffi`; link `librtk_ffi.so`/`.dylib`/`.dll` or `librtk_ffi.a` and include `include/rtk.h`. The checked C11/C++11 header is handwritten to avoid adding a build-time parser dependency. It exposes every operation of the registry, as the CLI, the local API and MCP do, and a small grammar of its own for embedded frontends. The Rust SDK remains the domain implementation.
 
+The `ratatoskr-library` package places the dynamic library in `lib`, the header in `include`, and the generated language bindings in `share/ratatoskr/bindings`. On Windows the import library sits beside the DLL. See the [release procedure](../../docs/RELEASING.md).
+
 ## Provisioning and ownership
 
 `rtk_endpoint_open(path, length)` is the standalone C bootstrap. It accepts only a UTF-8 state-directory path, creates or opens the endpoint with `rtkd-core`'s platform keystore and trust assembly, and returns a configuration handle for `rtk_client_create`; no key, credential, recovery code or secret value crosses the ABI. The endpoint assembly also creates the initial local identity, so a C caller can use `device`, `identity`, `spaces` and the other operations without a Rust provisioning fixture. On a target without the daemon's platform keystore construction it returns `capability-absent`.

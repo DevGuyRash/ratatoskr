@@ -411,7 +411,7 @@ Use `rtk computer add` on the first computer and `rtk computer join` on the new 
 
 ### Secrets on a machine of their own
 
-On an ordinary installation every program of your account can read what the agents there use. On Linux a [system install](../crates/rtkd-core/README.md#linux-system-install) keeps such secrets away from them, and so does a custodian in [a container of its own](../crates/rtkd-core/README.md#containers) or on another machine: [set one up and put a secret into it](../crates/rtkd-core/README.md#custodian-on-another-machine).
+On an ordinary installation, an unconfined program running under your account can read the state directory. On Linux a [system install](../crates/rtkd-core/README.md#linux-system-install) keeps such secrets away from them, and so does a custodian in [a container of its own](../crates/rtkd-core/README.md#containers) or on another machine: [set one up and put a secret into it](../crates/rtkd-core/README.md#custodian-on-another-machine).
 
 If your organization marks destinations as production or able to mint authority, [install its policy on the custodian](#custody-policy-for-destinations-and-issuers) before creating a secret.
 
@@ -588,6 +588,12 @@ After compromise, run `rtkd org-root replace --state-dir STATE --new-key-dir NEX
 
 **Keep the server's clock right,** and check it before `rtkd server init`. If somebody changes their devices or keys while it is more than an hour off, and changes them again after it was set right, their identity can stop working, and nothing repairs it ([details](FOLLOWUPS.md#clocks-and-long-absence)).
 
+### Deletion records and recovery
+
+A space can choose `compact_tombstones` in its retention settings. The daemon compares sender chains and asks each eligible device to sign the range it has checked. Until the last required device agrees, the server keeps the full proofs. After agreement the server keeps sequence numbers, chain links, signed heads and the journal commitments. It can drop the separate proofs and the published receipt records they cover. Older journal entries with embedded proofs keep them.
+
+Keep both journals and the primary together for [succession](notes/succession.md). Recovery accounts for positions once occupied by deleted messages and their published receipts. A device restoring a copy needs a verified signer it trusts before it deletes that copy on the strength of a reduced proof. Compaction cannot erase independent backups.
+
 ### File storage and recovery
 
 The sequencing broker learns the ordered references, reuse and deadlines even on submissions it opens and refuses. Members can read the sealed names, content keys and media types. A relay or bundle courier sees file presence. Anyone handling transfers sees references, times and sizes and can draw inferences from them. Name every storage, transfer, backup and recovery operator in the deployment disclosure. Include proxy log lifetimes and the encryption actually used. The broker writes no separate transfer log. Do not log request bodies at a proxy.
@@ -738,7 +744,7 @@ What to do:
 
 ### Get both journals back from a partner
 
-**Do not count on partner copies in this version.** It cannot [set up the partnerships](#share-spaces-with-another-organizations-server) the steps below require.
+Recovery requires a [partnership](#share-spaces-with-another-organizations-server) established before the loss. Check that the partner received both journals through the required witnessed heads.
 
 Before taking over, stop the old server permanently. If only the bucket was lost, preserve the intact server and take a regular backup of it while stopped. Restore that backup as a copy in a fresh directory. Keep the original offline. If a previous resume already filled the stores and took a generation, retry plain `resume --original-is-gone` without a partner option.
 
@@ -1010,9 +1016,9 @@ A server that passes requests on between two others checks each sender itself, s
 
 Each server checks up to 128 candidates per journal with up to four concurrent checks, pausing a second between pages. After four seconds a live check rolls back and starts over on a later pass. If a scope repeatedly takes longer, the next append in that scope or a restart can finish the replay without this deadline. The PostgreSQL test allows 18 seconds after a writer stops for partner notification and idle session closure. These test limits assume responsive stores and a short queue. There is no finite worst-case delay. A partition, missing proof, lack of a required majority or a store too slow to complete a check can prevent progress. The next dial after a failed connection can take another 30 seconds to start.
 
-Your server believes a partner's word that somebody lost their standing only if the partner's identity authority proves it. If the log says `a peer's revocation is not in force`, your server does not hold the key that signed that person's credential. It names the person, keeps the revocation, takes in whatever follows, and tries again when it starts and when the partner's keys change. Get the partner's present files and repeat steps 3 to 6. Until then, remove the person from your spaces with `rtk space remove` if you must be sure.
+Your server requires proof from the partner's identity authority before it enforces a revocation. A revocation can carry the original issuer’s certificate under the pinned organization root even after an online key change. This proof grants no new signing authority. If the log says `a peer's revocation is not in force`, your server does not hold the key that signed that person's credential. It names the person, keeps the revocation, takes in whatever follows, and tries again when it starts and when the partner's keys change. Get the partner's present files and repeat steps 3 to 6. Until then, remove the person from your spaces with `rtk space remove` if you must be sure.
 
-**A space holds people of at most two organizations.** Whoever runs a space's server sees who is in it, who writes and when, as in a space of your own organization. Before you accept, `rtk` tells you when a partner runs the space and what the servers see.
+**Before inviting a third organization**, have every participating operator publish a current signed list. Each pair must list each other with matching organization root, broker and transparency keys. Missing or stale evidence delays admission. See [how members check the lists](notes/federated-spaces.md). Whoever runs a space's server sees who is in it, who writes and when, as in a space of your own organization. Before you accept, `rtk` tells you when a partner runs the space and what the servers see.
 
 ## When the organization's root key was stolen
 
