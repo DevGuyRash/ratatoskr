@@ -985,7 +985,32 @@ pub fn authority_events(keys: &Keys) -> Vec<(&'static str, AuthorityEvent)> {
                 }),
             },
         ),
+        ("tombstones-compacted", tombstones_compacted(keys)),
     ]
+}
+
+/// A device that joined at position 40 agreed to reduce one deletion before that and one after.
+pub fn tombstones_compacted(keys: &Keys) -> AuthorityEvent {
+    let certificate = device_certificate(keys, Admitter::RecoverySigner(principal()));
+    let compaction = Compaction {
+        space: space(),
+        through: Seq(43),
+        chain_heads: checkpoint().chain_heads,
+        records: [(39, 45), (42, 46)]
+            .map(|(seq, link)| CompactTombstone {
+                seq: Seq(seq),
+                link: ChainLink([link; 32]),
+            })
+            .into(),
+    };
+    let agreed = compaction.statement(Seq(40), device()).unwrap();
+    AuthorityEvent::TombstonesCompacted {
+        compaction: Box::new(compaction),
+        signers: vec![CompactSigner {
+            certificate: Signed::sign(certificate, &keys.recovery).unwrap(),
+            statement: Signed::sign(agreed, &keys.device).unwrap(),
+        }],
+    }
 }
 
 pub fn device_certificate(keys: &Keys, admitted_by: Admitter) -> DeviceCertificate {
