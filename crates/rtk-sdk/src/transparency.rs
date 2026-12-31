@@ -674,7 +674,15 @@ impl Endpoint {
         broker: &str,
     ) -> Result<()> {
         let bytes = fetch(network, &format!("{broker}/v1/journals"), Vec::new()).await?;
-        let signed: rtk_proto::Signed<rtk_broker::JournalReport> = rtk_codec::from_slice(&bytes)?;
+        self.record_journal_report(rtk_codec::from_slice(&bytes)?)
+            .await
+    }
+
+    /// Keep a journal report of this endpoint's broker, unless a newer one is held.
+    pub async fn record_journal_report(
+        &self,
+        signed: rtk_proto::Signed<rtk_broker::JournalReport>,
+    ) -> Result<()> {
         self.run(move |ctx| {
             let key = ctx.inner.trust.broker;
             signed.verify(&key)?;
