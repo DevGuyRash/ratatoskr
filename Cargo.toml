@@ -104,7 +104,7 @@ biscuit-auth = { version = "7.0.0", default-features = false }
 age = { version = "0.11", default-features = false }
 bech32 = { version = "0.9", default-features = false }
 pgp = { version = "0.23.1", default-features = false }
-ssh-key = { version = "0.6", default-features = false, features = ["alloc", "ecdsa", "ed25519"] }
+ssh-key = { version = "0.6", default-features = false, features = ["alloc", "ecdsa", "ed25519", "encryption"] }
 opaque-ke = { version = "3", default-features = false, features = ["ristretto255-voprf"] }
 rsa = { version = "0.10.0", default-features = false }
 # Async, HTTP, WebSocket, TLS.

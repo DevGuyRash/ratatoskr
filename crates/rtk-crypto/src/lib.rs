@@ -114,7 +114,7 @@ pub use smime::{SmimeSigner, verify_smime_detached, verify_smime_statement};
 #[cfg(feature = "smime")]
 pub use smime_encrypt::SmimeRecipient;
 #[cfg(feature = "sshsig")]
-pub use sshsig::{SSHSIG_CONTROLLER_NAMESPACE, SshPublicKey, verify_sshsig};
+pub use sshsig::{SSHSIG_CONTROLLER_NAMESPACE, SshPublicKey, unwrap_ssh_key, verify_sshsig};
 pub use stream::{
     AttachmentKey, AttachmentOpener, AttachmentSealer, CHUNK_SIZE, SEALED_CHUNK_SIZE,
     SealedAttachment, open_attachment, open_attachment_chunk, seal_attachment,

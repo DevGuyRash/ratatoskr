@@ -42,8 +42,8 @@ fn approvals_satisfied(right: &str) -> bool {
     CORE.descriptors().all(|operation| {
         !operation.required_rights.contains(&right)
             || !operation.approval_required
-            || operation.operation_id == crate::bridge_approval::RELAY_OP
-            || operation.operation_id == crate::bridge_approval::TOP_UP_OP
+            || operation.op_name == crate::bridge_approval::RELAY_OP
+            || operation.op_name == crate::bridge_approval::TOP_UP_OP
     })
 }
 

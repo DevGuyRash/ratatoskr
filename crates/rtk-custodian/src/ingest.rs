@@ -120,12 +120,29 @@ impl Custodian {
             .await
     }
 
+    /// §7.11 "Custodian-side unwrap": the first line is the passphrase of the OpenSSH key after it.
+    /// Only the key is kept, as a secret of its own. `None` for any other value.
+    async fn unwrapped(&self, value: &Zeroizing<Vec<u8>>) -> Result<Option<Zeroizing<Vec<u8>>>> {
+        const HEADER: &[u8] = b"-----BEGIN OPENSSH PRIVATE KEY-----";
+        let Some(end) = value.iter().position(|byte| *byte == b'\n') else {
+            return Ok(None);
+        };
+        if value.starts_with(HEADER) || !value[end + 1..].starts_with(HEADER) {
+            return Ok(None);
+        }
+        let given = value.clone();
+        let seed = self
+            .compute(move || rtk_crypto::unwrap_ssh_key(&given[..end], &given[end + 1..]))
+            .await??;
+        Ok(Some(Zeroizing::new(seed.to_vec())))
+    }
+
     pub(crate) async fn put_with_exposure(
         &self,
         creator: &CreatorContext,
-        request: IngestRequest,
-        value: Zeroizing<Vec<u8>>,
-        exposure: Vec<String>,
+        mut request: IngestRequest,
+        mut value: Zeroizing<Vec<u8>>,
+        mut exposure: Vec<String>,
     ) -> IngestAnswer {
         if value.len() as u64 != request.value_len {
             return IngestAnswer::Refused(Outcome::Malformed);
@@ -135,6 +152,25 @@ impl Custodian {
             IngestOrigin::Import | IngestOrigin::ImportFromDevice
         ) {
             return IngestAnswer::Refused(Outcome::PolicyDenied);
+        }
+        let unwraps = matches!(
+            request.kind,
+            rtk_types::SecretKind::SshKey | rtk_types::SecretKind::SigningKey
+        );
+        let unwrapped = match unwraps {
+            true => match self.unwrapped(&value).await {
+                Ok(unwrapped) => unwrapped,
+                Err(error) => return IngestAnswer::Refused(error.outcome),
+            },
+            false => None,
+        };
+        if let Some(key) = unwrapped {
+            value = key;
+            request.value_len = value.len() as u64;
+            exposure.push(
+                "the passphrase opened the key once, inside the custodian, which does not keep it"
+                    .to_owned(),
+            );
         }
         let estimated = match crate::envelope::PolicyBundle::decode(&request.policy) {
             Ok(bundle) => crate::entropy::estimate_for_policy(&value, request.kind, &bundle.policy),

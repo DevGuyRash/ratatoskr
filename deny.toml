@@ -110,6 +110,8 @@ skip = [
     { crate = "pbkdf2@0.12.2", reason = "age 0.11 scrypt requires pbkdf2 0.12; custodian SCRAM and ssh-key 0.7 require pbkdf2 0.13" },
     { crate = "pem-rfc7468@0.7.0", reason = "der 0.7 and ssh-key 0.6 require pem-rfc7468 0.7; ssh-key 0.7 requires 1.0" },
     { crate = "ssh-cipher@0.2.0", reason = "rtk-crypto ssh-key 0.6 requires ssh-cipher 0.2; russh ssh-key 0.7 requires 0.4-rc" },
+    { crate = "blowfish@0.9.1", reason = "bcrypt-pbkdf 0.10 under ssh-key 0.6 requires blowfish 0.9; pgp requires 0.10" },
+    { crate = "cbc@0.1.2", reason = "ssh-cipher 0.2 under ssh-key 0.6 requires cbc 0.1; the newer cipher generation requires 0.2" },
     { crate = "ssh-encoding@0.2.0", reason = "rtk-crypto ssh-key 0.6 requires ssh-encoding 0.2; russh 0.66 and ssh-key 0.7 require 0.4-rc" },
     { crate = "ssh-key@0.6.7", reason = "rtk-crypto controller signature verification requires ssh-key 0.6; russh 0.66 requires 0.7.0-rc.13" },
     # str0m 0.24's dimpl 0.7 and sctp-proto 0.10 fix rand 0.9; the MLS provider

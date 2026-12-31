@@ -1139,6 +1139,10 @@ pub struct SecretPutArgs {
     pub metadata: Option<String>,
     #[arg(long = "value-file")]
     pub value_file: Option<PathBuf>,
+    /// The value file is an OpenSSH private key under a passphrase. Reads the passphrase from the
+    /// terminal with echo off, or as a line of standard input. Only the custodian opens the key.
+    #[arg(long, requires = "value_file", conflicts_with = "entry")]
+    pub passphrase: bool,
     /// Make a Standard Webhooks secret here, put it in custody, and show it once for the other
     /// side (PRD §17.3 `compat-hmac`). The metadata declares an imported mac-key of length 0.
     #[arg(long = "webhook-secret", conflicts_with = "value_file")]
@@ -3898,7 +3902,25 @@ fn secret_put_invocation(args: &SecretPutArgs) -> Result<Invocation, SurfaceErro
     };
     let expected_len =
         usize::try_from(request.metadata.value_len).map_err(|_| SurfaceError::Malformed)?;
-    let value = read_secret_value_with_capacity(args.value_file.as_deref(), Some(expected_len))?;
+    let mut value =
+        read_secret_value_with_capacity(args.value_file.as_deref(), Some(expected_len))?;
+    if args.passphrase {
+        if request.metadata.value_len != value.len() as u64 {
+            return Err(SurfaceError::Malformed);
+        }
+        if io::stdin().is_terminal() {
+            eprintln!("Enter the passphrase of the key with echo off.");
+        }
+        let passphrase = crate::read_stdin_line(1024)?;
+        // Sized once, so that no copy stays behind in memory that was given back.
+        let mut wrapped =
+            zeroize::Zeroizing::new(Vec::with_capacity(passphrase.len() + 1 + value.len()));
+        wrapped.extend_from_slice(&passphrase);
+        wrapped.push(b'\n');
+        wrapped.extend_from_slice(&value);
+        value = wrapped;
+        request.metadata.value_len = value.len() as u64;
+    }
     if request.metadata.value_len != value.len() as u64 {
         return Err(SurfaceError::Malformed);
     }
@@ -5606,6 +5628,7 @@ where
             Command::Secret {
                 command: SecretCommand::Put(SecretPutArgs {
                     value_file: None,
+                    passphrase: false,
                     at_custodian: false,
                     webhook_secret: false,
                     ..

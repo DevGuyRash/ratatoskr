@@ -2139,6 +2139,73 @@ async fn an_agent_runs_a_command_of_its_choice_over_ssh_without_the_key() {
         "{other}"
     );
     assert_eq!(host.ran(), [command], "another account reaches no host");
+
+    // §7.11 "Custodian-side unwrap": the same key out of a file under a passphrase. A wrong one
+    // opens nothing. With the right one the key works like the first, and the policy that asks for
+    // a strong key accepts it although a person chose the passphrase.
+    let wrapped = {
+        let pair = ssh_key::private::Ed25519Keypair::from_seed(&seed);
+        ssh_key::PrivateKey::from(pair)
+            .encrypt(&mut rand_core::OsRng, "horse")
+            .unwrap()
+            .to_openssh(ssh_key::LineEnding::LF)
+            .unwrap()
+    };
+    let directory = tempfile::tempdir().unwrap();
+    let key_file = directory.path().join("id_ed25519");
+    std::fs::write(&key_file, wrapped.as_bytes()).unwrap();
+    let metadata = fixture.metadata(wrapped.len(), |metadata| shell(metadata, Some(host.pin())));
+    let put = async |passphrase: &str| {
+        let arguments = [
+            "secret",
+            "put",
+            "--metadata",
+            &metadata.to_string(),
+            "--value-file",
+            key_file.to_str().unwrap(),
+            "--passphrase",
+        ];
+        fixture
+            .daemon
+            .cli(&arguments, Some(format!("{passphrase}\n").as_bytes()))
+            .await
+            .1
+    };
+    let refused = put("donkey").await;
+    assert_eq!(refused["reply"]["outcome"], "decrypt-failed", "{refused}");
+    let imported = put("horse").await;
+    assert_eq!(
+        imported["reply"]["outcome"], "imported, pending-activation",
+        "{imported}"
+    );
+    let (handle, proposal) = fixture.proposal(&imported).await;
+    let confirmation = fixture.confirm(&proposal).await;
+    completed(fixture.daemon.call::<ops::Confirm>(&confirmation).await);
+    let body = serde_json::json!({
+        "use": "bound:ssh:host_exec",
+        "parameters": {"username": "deploy", "command": command},
+    })
+    .to_string();
+    let response = fixture
+        .daemon
+        .cli(
+            &[
+                "run",
+                "--secret",
+                &format!("HOST={handle}@ssh"),
+                "--",
+                "/usr/bin/sh",
+                "-c",
+                "curl --fail --silent --show-error --data \"$1\" \"$HOST\"",
+                "tool",
+                &body,
+            ],
+            None,
+        )
+        .await
+        .1;
+    assert_eq!(response["reply"]["result"]["exit"], 0, "{response}");
+    assert_eq!(host.ran(), [command, command]);
     assert!(scanner.scan(result.output.as_bytes()).is_empty());
     secret::scan_endpoint(
         &scanner,
