@@ -125,13 +125,7 @@ impl Answer {
     }
     /// The code the person carries by eye: 80 bits of the digest, in groups of four.
     pub fn code(&self) -> Result<String> {
-        let code = crate::ceremony::code(&self.digest()?[..10]);
-        Ok(code
-            .as_bytes()
-            .chunks(4)
-            .map(String::from_utf8_lossy)
-            .collect::<Vec<_>>()
-            .join("-"))
+        Ok(crate::ceremony::comparison(&self.digest()?))
     }
     /// Refuse an answer that is not, in each of its parts, one to an invitation of the device with
     /// `key`, from a device that serves no agent and holds every key it asks to make a controller.

@@ -944,6 +944,14 @@ struct Replacement {
     log: rtk_sdk::KtTrust,
 }
 
+impl Replacement {
+    fn comparison(&self) -> Result<String> {
+        let digest =
+            rtk_proto::tagged_digest("ratatoskr.daemon.replacement", self).map_err(domain)?;
+        Ok(crate::ceremony::comparison(&digest))
+    }
+}
+
 /// What comes back once that device is admitted: its identity, and the principal's identity journal,
 /// from which it knows whether anybody objected and which controllers are in force.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -953,7 +961,7 @@ struct Recovered {
 }
 
 /// On the daemon: the text to carry to the device that takes the place of the person's lost one.
-pub(crate) async fn invite(runtime: &EndpointRuntime) -> Result<String> {
+pub(crate) async fn invite(runtime: &EndpointRuntime) -> Result<(String, String)> {
     offered()?;
     if runtime.endpoint().controller_set().await.is_err() {
         return Err(Error::refused(
@@ -961,11 +969,12 @@ pub(crate) async fn invite(runtime: &EndpointRuntime) -> Result<String> {
             "this principal has no controllers a device could take over",
         ));
     }
-    text(&Replacement {
+    let request = Replacement {
         principal: runtime.principal(),
         broker: runtime.broker_provision().await?,
         log: runtime.endpoint().kt_trust().clone(),
-    })
+    };
+    Ok((text(&request)?, request.comparison()?))
 }
 
 /// On the daemon: what to carry back to the device of `approval`, and until when others can object.
@@ -1012,9 +1021,29 @@ pub(crate) async fn admitted(
 /// because the code signs no second one after it was used.
 pub async fn replace(state: &Path, sealed: Option<&Sealed>, provider: Option<&Path>) -> Result<()> {
     offered()?;
-    let held = Held::of(sealed, provider)?;
     let mut input = DeviceInput::stdin();
     let shown: Replacement = carried(&mut input, "handover", "replacement request").await?;
+    // Confirm before opening a hardware signer or writing either trust anchor.
+    let comparison = shown.comparison()?;
+    let principal = shown.principal;
+    let rendered = format!(
+        "Compare {comparison} with the code displayed by `rtk enroll --recover-device` on your daemon for principal {principal}. It covers the organization, broker and key log. Only if they match, type the separate confirmation code below."
+    );
+    if let Err(error) = crate::org_root::confirmed(&mut input, rendered).await {
+        rtk_env::log::note!(
+            Refused,
+            rtk_env::log::Step::Enrollment,
+            "replacement settings were not confirmed"
+        );
+        return Err(error);
+    }
+    rtk_env::log::note!(
+        Change,
+        rtk_env::log::Step::Enrollment,
+        "person confirmed the comparison of replacement settings",
+        principal
+    );
+    let held = Held::of(sealed, provider)?;
     let runtime = second_device::begin(state, &shown.broker, &shown.log).await?;
     let saved = state.join(ADMISSION);
     if saved.try_exists()? {

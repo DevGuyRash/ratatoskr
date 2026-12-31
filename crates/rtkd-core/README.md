@@ -209,8 +209,8 @@ An OpenPGP card keeps the code in the way you use it already: encrypt the text w
 
 Only your [second device](#second-device) confirms what a person has to decide. If it is lost, the recovery code puts another in its place (PRD §4.6, §12.9):
 
-1. On the daemon's machine, run `rtk enroll --recover-device`. It prints a `handover`.
-2. On the new device, run `rtkd recovery use --state-dir DIR` with that text on its input, and type the code. It makes its own keys, shows the code that replaces the one you typed, and prints a `handover` after you confirmed. Keep both codes until step 3 says that the recovery is announced: until then the old one counts, and from then on the new one.
+1. On the daemon's machine, run `rtk enroll --recover-device`. It prints a `handover` and a comparison `code`.
+2. On the new device, run `rtkd recovery use --state-dir DIR` with that text on its input. Compare the displayed groups with the code on the daemon. Stop if they differ. If they match, type the separate confirmation code shown on the new device, then your recovery code when prompted. It makes its own keys, shows the code that replaces the one you typed, and prints a `handover` after you confirmed. Keep both codes until step 3 says that the recovery is announced: until then the old one counts, and from then on the new one.
 3. On the daemon's machine, run `rtk enroll --admit-recovery <handover>`. If somebody else's daemon enrolled you, this prints an `admission`: that person runs the same command with it, and only that announces the recovery. What comes out goes to the new device.
 4. On the new device, run `rtkd recovery finish --state-dir DIR` with that text on its input. It says until when others can object.
 

@@ -2352,13 +2352,15 @@ pub(crate) async fn enroll_link(
                 },
             )
         }
-        EnrollLink::ReplaceDevice => completed(
-            operation,
-            EnrollmentResult {
-                handover: Some(crate::recovery::invite(runtime).await?),
+        EnrollLink::ReplaceDevice => {
+            let (handover, code) = crate::recovery::invite(runtime).await?;
+            completed(operation, EnrollmentResult {
+                handover: Some(handover),
+                code: Some(code),
+                note: Some("Compare this code with the one on your replacement device before entering your recovery code. Stop if they differ.".into()),
                 ..result(runtime)
-            },
-        ),
+            })
+        }
         EnrollLink::AdmitDevice { answer, code } => {
             let admitted = crate::second_device::admit(runtime, &answer, &code)
                 .await
