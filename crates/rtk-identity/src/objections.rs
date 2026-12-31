@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use rtk_crypto::{Signature, VerifyingKey};
 use rtk_proto::Admitter;
-use rtk_types::{DeviceId, DurationMs, PrincipalId};
+use rtk_types::{DeviceId, PrincipalId};
 
 use crate::controller::{OBJECTION_CHECKS, objects_with};
 use crate::core::{DeviceSet, DeviceSetEntryKind, JournalPoint, KeySince};
@@ -323,7 +323,7 @@ struct Late {
 pub struct Objections<'a> {
     index: &'a JournalIndex<'a>,
     owner: PrincipalId,
-    window: DurationMs,
+    windows: rtk_proto::ObjectionWindows,
     /// How many entries were read.
     read: usize,
     /// How many entries of the chain were looked up in the journal, and those that it has further on
@@ -343,11 +343,15 @@ pub struct Objections<'a> {
 
 impl<'a> Objections<'a> {
     /// Those of `owner` in the journal of `index`, of which nothing was read yet.
-    pub fn of(index: &'a JournalIndex<'a>, owner: PrincipalId, window: DurationMs) -> Self {
+    pub fn of(
+        index: &'a JournalIndex<'a>,
+        owner: PrincipalId,
+        windows: rtk_proto::ObjectionWindows,
+    ) -> Self {
         Self {
             index,
             owner,
-            window,
+            windows,
             read: 0,
             placed: 0,
             ahead: BTreeMap::new(),
@@ -488,7 +492,7 @@ impl<'a> Objections<'a> {
             }
             while let Some(entry) = held.entries.get(held.refused) {
                 self.index.step();
-                let event = recovery_by_code(entry, set, self.window);
+                let event = recovery_by_code(entry, set, self.windows.at(entry.sequenced_at));
                 match event.and_then(|event| Some((event.digest().ok()?, event))) {
                     Some((digest, event)) => {
                         self.recoveries.insert(

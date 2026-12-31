@@ -403,6 +403,7 @@ async fn members_pin_a_replaced_root_after_credentials_under_it_ran_out() {
         &short.statement,
         pki.authority_cert.renewed(&pki.root, pki.now()).unwrap(),
         &pki.authority,
+        rtk_types::defaults::CONTROLLER_OBJECTION_WINDOW,
         pki.now(),
     )
     .unwrap();

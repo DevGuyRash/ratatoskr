@@ -51,6 +51,14 @@ pub fn run_scenarios(seed: u64) -> Result<Vec<ScenarioResult>, Error> {
         .map_err(|_| Error::Worker)?
 }
 
+/// The catalogue for each of `seeds`, side by side (PRD §15.1), with the results in the order of
+/// `seeds`. Each runs whole services, so at most eight run at once.
+pub fn run_catalogues(seeds: &[u64]) -> Result<Vec<Vec<ScenarioResult>>, Error> {
+    crate::scenario::in_parallel(seeds, crate::scenario::cpus().min(8), run_scenarios)?
+        .into_iter()
+        .collect()
+}
+
 fn catalogue(seed: u64) -> Result<Vec<ScenarioResult>, Error> {
     let mut results = crate::suite::run(seed)?;
     use CommitFault::{AfterAppend, AfterApply, BeforeAppend, DuringApply};

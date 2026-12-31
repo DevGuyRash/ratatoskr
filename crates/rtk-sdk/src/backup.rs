@@ -527,6 +527,7 @@ impl Endpoint {
     ) -> Result<BackupEnvelope> {
         let principal = self.identity().await?.credential.statement.principal_id;
         let now = self.now();
+        let cost = rtk_crypto::Argon2Params::chosen(&self.security_bounds().await?);
         self.pool
             .submit(move || {
                 if phrase.is_some() != envelope.passphrase_wrap.is_some()
@@ -566,6 +567,7 @@ impl Endpoint {
                     &mut rtk_crypto::OsRng,
                     envelope.plan,
                     new_phrase.or(phrase).as_ref(),
+                    cost,
                     new_prf.or(prf).as_ref(),
                     &bytes,
                 )
@@ -1139,7 +1141,8 @@ fn build(
     if output.len() > MAX_PLAINTEXT {
         return Err(Outcome::Overloaded.into());
     }
-    let envelope = seal_backup(ctx.rng, plan, passphrase, prf, &output)?;
+    let cost = rtk_crypto::Argon2Params::chosen(&ctx.bounds()?);
+    let envelope = seal_backup(ctx.rng, plan, passphrase, cost, prf, &output)?;
     Ok((envelope, metadata.contents))
 }
 
@@ -1147,6 +1150,7 @@ fn seal_backup(
     rng: &mut dyn rtk_crypto::Rng,
     plan: BackupPlan,
     passphrase: Option<&Passphrase>,
+    cost: rtk_crypto::Argon2Params,
     prf: Option<&AeadKey>,
     output: &[u8],
 ) -> Result<BackupEnvelope> {
@@ -1165,15 +1169,7 @@ fn seal_backup(
         })
         .transpose()?;
     let passphrase_wrap = passphrase
-        .map(|p| {
-            rtk_crypto::wrap_with_passphrase(
-                rng,
-                p,
-                rtk_crypto::Argon2Params::DEFAULT,
-                &aad,
-                key.expose_secret(),
-            )
-        })
+        .map(|p| rtk_crypto::wrap_with_passphrase(rng, p, cost, &aad, key.expose_secret()))
         .transpose()?;
     let prf_wrap = prf
         .map(|p| {

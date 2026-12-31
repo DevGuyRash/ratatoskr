@@ -482,13 +482,43 @@ async fn release_signer_promotes_only_the_exact_daemon_run() {
         .unwrap();
     assert!(key.status.success(), "{key:?}");
     let key: rtk_crypto::VerifyingKey = serde_json::from_slice(&key.stdout).unwrap();
+    let named = rtk_crypto::SigningKey::generate(
+        &mut rtk_crypto::OsRng,
+        rtk_crypto::KeyClass::ReleaseSigner,
+    );
     let state = tempfile::tempdir().unwrap();
     let config = rtkd_core::config::DaemonConfig::from_json(
-        &serde_json::to_vec(&serde_json::json!({"trust":{"release_signers":[key]}})).unwrap(),
+        &serde_json::to_vec(
+            &serde_json::json!({"trust":{"release_signers":[key, named.verifying_key()]}}),
+        )
+        .unwrap(),
     )
     .unwrap();
     std::fs::write(state.path().join("daemon.toml"), config.to_toml().unwrap()).unwrap();
     let daemon = Daemon::resume_binary(state, binary.clone()).await;
+    // §23.4: the same setting names who withdraws a mechanism.
+    let withdraw = async |by: &rtk_crypto::SigningKey| {
+        let statement = rtk_proto::Signed::sign(
+            rtk_policy::CapabilityWithdrawal {
+                capability: "locator".parse().unwrap(),
+                withdrawn_at: rtk_env::Clock::now(&rtk_env::SystemClock),
+                reason: "found broken".into(),
+            },
+            by,
+        )
+        .unwrap();
+        let request = CapabilityWithdrawRequest {
+            statement: Rce::new(&statement).unwrap(),
+        };
+        daemon.call::<ops::CapabilityWithdraw>(&request).await
+    };
+    let stranger = rtk_crypto::SigningKey::generate(
+        &mut rtk_crypto::OsRng,
+        rtk_crypto::KeyClass::ReleaseSigner,
+    );
+    let refused = withdraw(&stranger).await;
+    assert_eq!(refused.reply.outcome(), Some(&Outcome::SignatureInvalid));
+    assert!(completed(withdraw(&named).await).newly_withdrawn);
     let before = completed(daemon.call::<ops::Evidence>(&Empty {}).await).manifest;
     let runs = tempfile::tempdir().unwrap();
     let id: rtk_types::CapabilityId = "core.typed-outcomes".parse().unwrap();

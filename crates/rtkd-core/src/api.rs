@@ -718,6 +718,11 @@ impl AgentDirectory {
                 .configure_security_bounds(bounds)
                 .await
                 .map_err(crate::ops::domain)?;
+            // The founder's own credential states the objection window; without the root it does so
+            // when it is renewed next.
+            if let Err(error) = crate::renewal::renew_own(&endpoint).await {
+                rtk_env::log::failure(rtk_env::log::Step::Enrollment, &error.outcome());
+            }
         }
         Ok(())
     }
@@ -1955,7 +1960,12 @@ async fn connection<
     } else {
         client_routes(router)
     };
+    let guard = state.guard.clone();
     let router = router.with_state(state);
+    let router = match guard {
+        Some(guard) => router.layer(axum::middleware::from_fn_with_state(guard, allow_origin)),
+        None => router,
+    };
     let mut builder = hyper::server::conn::http1::Builder::new();
     builder
         .timer(TokioTimer::new())
@@ -1973,6 +1983,46 @@ async fn connection<
             let _ = tokio::time::timeout(Duration::from_secs(2), &mut served).await;
         }
     }
+}
+
+/// A browser shows a page of another origin an answer, and sends it a token at all, only where the
+/// server says that it may (PRD §17.5: the Origin allowlist is for frontends). Every other origin
+/// and Host goes on to the refusal of [`authorize`], without such a word.
+async fn allow_origin(
+    State(guard): State<Arc<LoopbackHttpGuard>>,
+    request: Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let headers = request.headers();
+    let origin = match (one_header(headers, "host"), one_header(headers, "origin")) {
+        (Ok(host), Ok(Some(origin))) if guard.check_source(host, Some(origin)).is_ok() => {
+            headers.get(header::ORIGIN).cloned()
+        }
+        _ => None,
+    };
+    let Some(origin) = origin else {
+        return next.run(request).await;
+    };
+    let asks = request.method() == http::Method::OPTIONS
+        && request
+            .headers()
+            .contains_key(header::ACCESS_CONTROL_REQUEST_METHOD);
+    let mut response = if asks {
+        let allowed = [
+            (header::ACCESS_CONTROL_ALLOW_METHODS, "GET, POST"),
+            (
+                header::ACCESS_CONTROL_ALLOW_HEADERS,
+                "authorization, content-type, accept",
+            ),
+        ];
+        (StatusCode::NO_CONTENT, allowed).into_response()
+    } else {
+        next.run(request).await
+    };
+    let headers = response.headers_mut();
+    headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
+    headers.append(header::VARY, http::HeaderValue::from_static("origin"));
+    response
 }
 
 /// What only the daemon's clients reach.

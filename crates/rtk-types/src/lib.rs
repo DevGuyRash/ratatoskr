@@ -45,7 +45,7 @@ pub mod defaults;
 pub mod operational;
 pub use operational::{ClosingWindows, OperationalDefaults, RateLimit};
 pub mod security_bounds;
-pub use security_bounds::SecurityBounds;
+pub use security_bounds::{CUSTODIAN_BOUNDS, SecurityBounds};
 mod error;
 mod ids;
 mod model;

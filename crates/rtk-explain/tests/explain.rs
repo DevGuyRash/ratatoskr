@@ -710,6 +710,7 @@ fn key_reports_derive_status_freshness_from_verified_identity_bindings() {
                 kind: PrincipalKind::Human,
                 handle: None,
                 controller_set: Some(set.clone()),
+                objection_windows: Default::default(),
                 issued_at: now(),
                 expiry,
             },

@@ -263,19 +263,28 @@ pub fn check_case_trace(case: &CaseReport) -> Result<crate::TraceCheck, Error> {
 /// `canonical_scenario` separately runs the exhaustive boundary matrix.
 pub fn run_seeds(seeds: impl IntoIterator<Item = u64>) -> Result<Vec<Report>, Error> {
     let seeds: Vec<_> = seeds.into_iter().collect();
-    if seeds.is_empty() {
-        return Ok(Vec::new());
-    }
-    let workers = std::thread::available_parallelism()
-        .map_or(1, usize::from)
-        .min(32)
-        .min(seeds.len());
+    in_parallel(&seeds, cpus().min(32), |seed| {
+        report(seed, [FaultSchedule::for_seed(seed)], canonical::sqlite)
+    })
+}
+
+pub(crate) fn cpus() -> usize {
+    std::thread::available_parallelism().map_or(1, usize::from)
+}
+
+/// `run` once for each seed on at most `workers` threads, with the results in the order of `seeds`
+/// (PRD §15.1: many seeds run in parallel, and each is deterministic).
+pub(crate) fn in_parallel<T: Send>(
+    seeds: &[u64],
+    workers: usize,
+    run: impl Fn(u64) -> T + Sync,
+) -> Result<Vec<T>, Error> {
     let next = AtomicUsize::new(0);
     std::thread::scope(|scope| {
         let mut handles = Vec::new();
         let mut failed = false;
-        for _ in 0..workers {
-            let (seeds, next) = (&seeds, &next);
+        for _ in 0..workers.min(seeds.len()) {
+            let (next, run) = (&next, &run);
             match std::thread::Builder::new()
                 .name("rtk-rehearse".into())
                 .spawn_scoped(scope, move || {
@@ -285,10 +294,7 @@ pub fn run_seeds(seeds: impl IntoIterator<Item = u64>) -> Result<Vec<Report>, Er
                         let Some(seed) = seeds.get(index).copied() else {
                             break;
                         };
-                        completed.push((
-                            index,
-                            report(seed, [FaultSchedule::for_seed(seed)], canonical::sqlite),
-                        ));
+                        completed.push((index, run(seed)));
                     }
                     completed
                 }) {
@@ -312,4 +318,25 @@ pub fn run_seeds(seeds: impl IntoIterator<Item = u64>) -> Result<Vec<Report>, Er
         completed.sort_by_key(|(index, _)| *index);
         Ok(completed.into_iter().map(|(_, report)| report).collect())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{sync::mpsc, time::Duration};
+
+    /// The first seed ends only once the second has begun, so one after the other never ends well.
+    #[test]
+    fn seeds_run_beside_each_other_and_answer_in_their_order() {
+        let (begun, others) = mpsc::channel();
+        let others = std::sync::Mutex::new(others);
+        let met = super::in_parallel(&[7, 3], 2, |seed| {
+            if seed == 3 {
+                begun.send(()).unwrap();
+                return (seed, true);
+            }
+            let waiting = others.lock().unwrap();
+            (seed, waiting.recv_timeout(Duration::from_secs(30)).is_ok())
+        });
+        assert_eq!(met.unwrap(), [(7, true), (3, true)]);
+    }
 }

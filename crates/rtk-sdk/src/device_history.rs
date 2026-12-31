@@ -206,7 +206,14 @@ pub(crate) fn derive(
     };
     let index = JournalIndex::of(&journal);
     let first_device = start.chain.first().ok_or(Outcome::NotAdmitted)?.clone();
-    let start_history = History::new(set, first_device, ctx.now, first.contradicted, &index);
+    let start_history = History::new(
+        set,
+        first_device,
+        held.credential.statement.objection_windows.clone(),
+        ctx.now,
+        first.contradicted,
+        &index,
+    );
 
     let read = journal.partition_point(|entry| entry.position <= through);
     let mut contested = ContestedDevices::default();

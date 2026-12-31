@@ -338,7 +338,7 @@ async fn seed(
         },
         cells: CellBackend::Unavailable,
         rng: Box::new(OsRng),
-        gate_minted_lifetime: CustodianConfig::DEFAULT_GATE_MINTED_LIFETIME,
+        bounds: Default::default(),
         designations: Default::default(),
         reviewed_adapters: Default::default(),
     })
@@ -1661,6 +1661,7 @@ async fn shared_shlink_pins_the_exact_server_in_the_activation_policy() {
             spki: [0xcd; 32],
         }],
         postgres: None,
+        bounds: Default::default(),
     };
     std::fs::write(
         state.path().join("custodian-network.rce"),
@@ -2091,7 +2092,7 @@ async fn a_configured_remote_custodian_serves_the_daemon_over_its_use_api() {
         },
         cells: CellBackend::Unavailable,
         rng: Box::new(OsRng),
-        gate_minted_lifetime: CustodianConfig::DEFAULT_GATE_MINTED_LIFETIME,
+        bounds: Default::default(),
         designations: Default::default(),
         reviewed_adapters: Default::default(),
     })

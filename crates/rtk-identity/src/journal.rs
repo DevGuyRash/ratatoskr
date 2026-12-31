@@ -857,8 +857,8 @@ pub struct IdentityContext<'a> {
     pub kt_head_at: Timestamp,
     /// The freshness bound for that head.
     pub kt_max_staleness: DurationMs,
-    /// The objection window (bound-checked by the evaluators).
-    pub window: DurationMs,
+    /// The objection windows (bound-checked by the evaluators).
+    pub windows: &'a rtk_proto::ObjectionWindows,
     /// Controller keys with a declared `compromised-since` time (§4.11).
     pub suspect: &'a [(ControllerKeyId, Timestamp)],
     /// The journal positions of the binding revocations recorded here: each was decided against
@@ -1164,7 +1164,7 @@ fn evaluate(
                 cx.owner,
                 now,
                 sequenced,
-                cx.window,
+                cx.windows.at(sequenced.at),
                 &vetoes.controller,
                 authority,
                 &vetoes.device,
@@ -1188,7 +1188,7 @@ fn evaluate(
                 cx.owner,
                 now,
                 sequenced,
-                cx.window,
+                cx.windows.at(sequenced.at),
                 &vetoes.controller,
                 authority,
                 &vetoes.device,
@@ -1557,7 +1557,7 @@ impl Replay<'_, '_> {
         let snapshot = self.open_at(sequenced_at)?;
         let immediate =
             effective_without_window(&self.set, &statement.statement.body, signers.len());
-        let ends = match objection_window_end(sequenced_at, self.cx.window) {
+        let ends = match objection_window_end(sequenced_at, self.cx.windows.at(sequenced_at)) {
             Ok(ends) => ends,
             Err(error) => {
                 self.statements[index].state = StatementState::Refused(error);
@@ -1847,7 +1847,7 @@ impl Replay<'_, '_> {
 struct RecoveryInputs<'a> {
     device_set: &'a DeviceSet,
     root: Option<&'a OrgRoot>,
-    window: DurationMs,
+    windows: &'a rtk_proto::ObjectionWindows,
     now: Timestamp,
 }
 
@@ -2022,7 +2022,7 @@ fn recovery_record(
         shown,
         point,
         inputs.device_set,
-        inputs.window,
+        inputs.windows.at(point.at),
     );
     let objected = |event: &RecoveryEvent| {
         objection_to(
@@ -2163,10 +2163,10 @@ pub fn replay_custody(
     owner: PrincipalId,
     device_set: &DeviceSet,
     root: Option<&OrgRoot>,
-    window: DurationMs,
+    windows: impl Into<rtk_proto::ObjectionWindows>,
     now: Timestamp,
 ) -> Result<CustodyRecords, IdentityError> {
-    let recoveries = replay_recoveries(entries, owner, device_set, root, window, now)?;
+    let recoveries = replay_recoveries(entries, owner, device_set, root, windows, now)?;
     // What an objection met says nothing about where the person's keys are, and names no custodian
     // to seal their secrets to.
     let objected = |device: DeviceId| {
@@ -2240,7 +2240,7 @@ pub fn replay_recoveries(
     owner: PrincipalId,
     device_set: &DeviceSet,
     root: Option<&OrgRoot>,
-    window: DurationMs,
+    windows: impl Into<rtk_proto::ObjectionWindows>,
     now: Timestamp,
 ) -> Result<Vec<RecoveryRecord>, IdentityError> {
     if device_set.principal() != owner {
@@ -2251,7 +2251,7 @@ pub fn replay_recoveries(
     let inputs = RecoveryInputs {
         device_set: &index.sequenced(device_set, &index.counted(device_set)),
         root,
-        window,
+        windows: &windows.into(),
         now,
     };
     Ok(recoveries_in(&ordered, &inputs))
@@ -2373,7 +2373,7 @@ fn replay(
     let inputs = RecoveryInputs {
         device_set: &device_set,
         root: cx.root,
-        window: cx.window,
+        windows: cx.windows,
         now,
     };
     let recoveries = recoveries_in(ordered, &inputs).into_iter();

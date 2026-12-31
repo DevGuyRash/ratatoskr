@@ -243,7 +243,11 @@ async fn signed_ingest_is_durable_before_ack_and_replays_deduplicate() {
             .is_some()
     );
     tx.commit().await.unwrap();
-    assert_eq!(reg.retention(), DurationMs::from_days(30));
+    // The deployment's hour is less than a source that sends again for 8 days needs (§3.9).
+    assert_eq!(
+        reg.retention(),
+        DurationMs::from_days(8).saturating_add(DurationMs::from_mins(5))
+    );
     assert_eq!(reg.provenance(), Provenance::MemberVerified);
     assert_eq!(reg.forgeability(), Forgeability::SourceKeyHolder);
 }

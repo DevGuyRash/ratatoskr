@@ -37,6 +37,9 @@ where
         if shared.archive_for(space).is_some() {
             continue;
         }
+        if let Err(error) = crate::partner_hook::recover(shared, space).await {
+            tracing::warn!(%space,%error,"owners of webhooks at a partner deferred");
+        }
         if let Err(error) = crate::member_hook::recover(shared, space).await {
             tracing::warn!(%space,%error,"member transport recovery deferred");
         }

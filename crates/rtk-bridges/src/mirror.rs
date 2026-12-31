@@ -103,7 +103,7 @@ impl BoundaryChecks for MirrorBoundary {
         }
         let config = registration.config();
         self.endpoint
-            .require_fresh_authority()
+            .require_fresh_authority_in(config.space)
             .await
             .map_err(mapped)?;
         if self
@@ -527,7 +527,7 @@ impl<T: PlatformTransport> Bridge<T> {
                 .map_err(|error| error.outcome()),
             authority: match self
                 .endpoint
-                .require_fresh_authority()
+                .require_fresh_authority_in(config.space)
                 .await
                 .map_err(mapped)
             {

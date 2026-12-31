@@ -100,6 +100,7 @@ impl Org {
             postgres: None,
             restored: false,
             last_verified_journal_head: None,
+            bounds: Default::default(),
         };
         let org = Self {
             state,
@@ -741,7 +742,8 @@ impl Drop for StatusSource {
     }
 }
 
-/// A PostgreSQL server with TLS 1.3 and two databases, as the role is configured to reach them.
+/// A PostgreSQL server that lets in over TLS 1.3 only whoever shows its certificate, and two
+/// databases, as the role is configured to reach them.
 pub struct Postgres {
     cluster: rtk_testkit::PgCluster,
     journal_database: String,
@@ -753,8 +755,7 @@ impl Postgres {
     pub async fn start(directory: &Path) -> Option<Self> {
         use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
-        let ca = rtk_testkit::TestCa::new();
-        let certificate = ca.issue_localhost();
+        let (ca, clients) = (rtk_testkit::TestCa::new(), rtk_testkit::TestCa::new());
         let mut cluster = match rtk_testkit::PgCluster::start().await {
             Ok(cluster) => cluster,
             Err(skip) => {
@@ -762,30 +763,30 @@ impl Postgres {
                 return None;
             }
         };
-        let data = cluster.primary().data_dir().to_owned();
-        cluster.stop("primary").await;
-        std::fs::write(data.join("server.crt"), certificate.cert_pem()).unwrap();
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(data.join("server.key"))
-            .unwrap()
-            .write_all(certificate.key_pem().as_bytes())
-            .unwrap();
-        std::fs::OpenOptions::new()
-            .append(true)
-            .open(data.join("postgresql.conf"))
-            .unwrap()
-            .write_all(b"\nssl=on\nssl_min_protocol_version='TLSv1.3'\n")
-            .unwrap();
-        cluster.restart("primary").await;
+        cluster
+            .require_certificates(&ca.issue_localhost(), &clients)
+            .await;
         let authority = directory.join("postgres-ca.pem");
         std::fs::write(&authority, ca.cert_pem()).unwrap();
+        let shown = clients.issue_client("postgres");
+        let client = rtk_broker::config::ClientCertificate {
+            tls_cert: directory.join("postgres-client.pem"),
+            tls_key: directory.join("postgres-client-key.pem"),
+        };
+        std::fs::write(&client.tls_cert, shown.cert_pem()).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&client.tls_key)
+            .unwrap()
+            .write_all(shown.key_pem().as_bytes())
+            .unwrap();
         let database = || {
             let name = cluster.create_database();
             let port = cluster.primary().port();
-            let authority = authority.clone();
+            let (authority, client) = (authority.clone(), client.clone());
             async move {
                 rtkd_core::roles::AuthorityDatabase {
                     connection: format!(
@@ -793,7 +794,7 @@ impl Postgres {
                         name.await
                     ),
                     ca: authority,
-                    client: None,
+                    client: Some(client),
                 }
             }
         };

@@ -62,10 +62,14 @@ pub struct AuthorityRoleConfiguration {
     pub restored: bool,
     /// The last head an independent witness or mirror authenticated, never one a request names.
     pub last_verified_journal_head: Option<JournalHead>,
+    /// The deployment's own security bounds (§3.9), durations in milliseconds. Of these the
+    /// authority follows `controller-objection-window`, which it writes into credentials.
+    #[serde(default)]
+    pub bounds: rtk_types::SecurityBounds,
 }
 
-/// Public routing data. The password is the PostgreSQL client's own private credential, never
-/// part of this file.
+/// Public routing data. The key the authority shows PostgreSQL stays in its own file, never in
+/// this one.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AuthorityPostgres {
@@ -413,6 +417,10 @@ async fn serve<P: JournalApplier + 'static, J: JournalStore + 'static>(
     pool: Arc<rtk_crypto::ComputePool>,
 ) -> Result<()> {
     let org = configuration.organization.statement.org;
+    let bounds = configuration
+        .bounds
+        .for_these(&[rtk_types::Param::ControllerObjectionWindow])
+        .map_err(domain)?;
     let mut root = rtk_identity::OrgRoot::new(org, configuration.root);
     for certificate in configuration.recertified {
         root.recertify(certificate).map_err(domain)?;
@@ -433,7 +441,8 @@ async fn serve<P: JournalApplier + 'static, J: JournalStore + 'static>(
         configuration.last_verified_journal_head,
     )
     .await
-    .map_err(domain)?;
+    .map_err(domain)?
+    .held_to(bounds);
     let service = if separate_approval {
         tracing::warn!("separate approval service uses software keys without HSM protection");
         service.with_separate_approval_service()

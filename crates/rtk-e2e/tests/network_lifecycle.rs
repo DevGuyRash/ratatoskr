@@ -668,6 +668,49 @@ behind_proxy: false,
         .unwrap();
     assert_eq!(notices, 1);
     assert_eq!(result.protection, rtk_net::fetch::FetchProtection::UserSet);
+    // §25 A4: each card says how the directory was read, also where the relay was entered by hand.
+    for arguments in [
+        vec![
+            "enroll",
+            "--args",
+            r#"{"new_device":false,"principal":null,"display_name":"Relay reader","org":null}"#,
+        ],
+        vec![
+            "directory",
+            "list",
+            "--args",
+            r#"{"card":{"name":"Relay reader","description":"relay-listing"}}"#,
+        ],
+    ] {
+        let (status, reply) = daemon.cli(&arguments, None).await;
+        assert!(status.success(), "{arguments:?}: {reply}");
+    }
+    let mut listed = search.clone();
+    listed.query = "relay-listing".into();
+    let found = support::completed(daemon.call::<rtk_api::ops::DirectorySearch>(&listed).await);
+    assert_eq!(found.items.len(), 1);
+    assert_eq!(
+        found.items[0].fetch_protection,
+        "enforced-conditional on the relay and the broker not colluding"
+    );
+    std::fs::write(
+        daemon.state.path().join("public-fetch.rce"),
+        rtk_codec::to_vec(&settings).unwrap(),
+    )
+    .unwrap();
+    let response = daemon.call::<rtk_api::ops::DirectorySearch>(&listed).await;
+    assert!(matches!(
+        response.reply,
+        rtk_api::dto::Reply::Reported {
+            outcome: Outcome::PolicyDenied,
+            reason: Some(reason),
+            ..
+        } if reason == rtk_net::fetch::USER_SET_DISCLOSURE
+    ));
+    listed.direct_fetch_disclosed = true;
+    let found = support::completed(daemon.call::<rtk_api::ops::DirectorySearch>(&listed).await);
+    assert_eq!(found.items.len(), 1);
+    assert_eq!(found.items[0].fetch_protection, "user-set");
     for body in captured.lock().unwrap().iter() {
         for private in [
             b"private-query-marker".as_slice(),

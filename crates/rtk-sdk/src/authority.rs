@@ -997,6 +997,16 @@ impl Endpoint {
         })
         .await
     }
+
+    /// [`Self::require_fresh_authority`] for something that starts in `space`, whose own server's
+    /// word has to be current too where a partner sequences it (§5.1, §18.1).
+    pub async fn require_fresh_authority_in(&self, space: SpaceId) -> Result<()> {
+        self.run(move |ctx| {
+            crate::recovery_evidence::require_ready(ctx)?;
+            crate::facts::require_fresh_in(ctx, space)
+        })
+        .await
+    }
 }
 
 /// Sign and queue one complete authority revision as the space's policy issuer.

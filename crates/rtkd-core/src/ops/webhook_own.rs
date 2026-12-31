@@ -110,7 +110,10 @@ pub(super) async fn fill(
         }
         Some(Hook::Ingest(ingest)) => {
             let now = runtime.endpoint().now();
-            entry.view.callback_url = Some(ingest.callback(now)?);
+            entry.view.callback_url = Some(ingest.callback(
+                &runtime.endpoint().security_bounds().await.map_err(domain)?,
+                now,
+            )?);
             entry.view.generation = ingest.generation;
             entry.view.signing_keys = ingest
                 .keys
@@ -866,7 +869,10 @@ async fn register_ingest(
         told: Default::default(),
         dropped: Vec::new(),
     };
-    ingest.registration(now)?;
+    ingest.registration(
+        &runtime.endpoint().security_bounds().await.map_err(domain)?,
+        now,
+    )?;
     let client = runtime.sequencer_for(input.space).await?;
     route_ingest(runtime, input.space, id, provider, false).await?;
     declare(&client, input.space, id, true).await?;
@@ -1024,7 +1030,10 @@ async fn announce_ingest(
     let endpoint = runtime.endpoint();
     let now = endpoint.now();
     let id = ingest.id;
-    let verifier = ingest.registration(now)?;
+    let verifier = ingest.registration(
+        &runtime.endpoint().security_bounds().await.map_err(domain)?,
+        now,
+    )?;
     let mut declared = config(runtime, input, id, Kind::Ingest, verifier.url(), now)?;
     declared.scope = EffectScope::Notify;
     declared.stance = Stance::AtMostOnce;

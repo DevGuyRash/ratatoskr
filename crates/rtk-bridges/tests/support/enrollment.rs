@@ -93,6 +93,7 @@ pub async fn enroll_with(
             org: pki.org,
             handle: None,
             controller_set: Some(sdk::controllers(principal)),
+            objection_windows: Default::default(),
             issued_at: Timestamp::from_millis(now.as_millis() - 1_000),
             expiry: now.saturating_add(DurationMs::from_days(30)),
         },

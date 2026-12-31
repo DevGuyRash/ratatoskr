@@ -353,6 +353,7 @@ pub struct Authority<P, J, K> {
     pub(crate) root: OrgRoot,
     pub(crate) keys: Arc<K>,
     pub(crate) authority_key: String,
+    pub(crate) objection_window: DurationMs,
     pub(crate) clock: Arc<dyn rtk_env::Clock>,
     pub(crate) compute: Arc<ComputePool>,
     pub(crate) pending_devices:
@@ -503,6 +504,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             verifier_keys: None,
             keys,
             authority_key,
+            objection_window: rtk_types::defaults::CONTROLLER_OBJECTION_WINDOW,
             clock,
             compute,
             kt_seeds,
@@ -522,6 +524,12 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             authority.finish_retirement().await?;
         }
         Ok(authority)
+    }
+    /// Hold the authority to the deployment's security bounds: the objection window of the
+    /// credentials it issues and renews from now on (§3.9).
+    pub fn held_to(mut self, bounds: rtk_types::SecurityBounds) -> Self {
+        self.objection_window = bounds.controller_objection_window();
+        self
     }
     pub fn configuration(&self) -> &OrgConfiguration {
         &self.config
@@ -1265,6 +1273,10 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
                 org: self.config.org,
                 handle: None,
                 controller_set: Some(controllers.clone()),
+                objection_windows: rtk_proto::ObjectionWindows::issued(
+                    self.objection_window,
+                    self.clock.now(),
+                ),
                 issued_at: self.clock.now(),
                 expiry: plan.credential_expiry,
             })
@@ -1540,13 +1552,16 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         // its clock ran ahead is recognized by the day it says it did.
         let renewed: Option<Timestamp> = self.db.read(key(RENEWED_AT, &principal)?).await?;
         if !rtk_identity::renewal_due(held.expiry, now)
+            && !rtk_identity::window_differs(held, self.objection_window, now)
             && held.issued_at <= now
             && renewed.is_none_or(|at| at <= now)
         {
             return Ok(record);
         }
         let authority = &self.config.authority;
-        let Some(next) = rtk_identity::CredentialRenewal::next(held, authority, now) else {
+        let Some(next) =
+            rtk_identity::CredentialRenewal::next(held, authority, self.objection_window, now)
+        else {
             return Ok(record);
         };
         self.record_renewal(rtk_identity::CredentialRenewal {

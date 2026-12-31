@@ -56,6 +56,8 @@ sudo -u ratatoskr rtkd server init --dir /srv/ratatoskr/server --domain example.
 
 What encrypts the server’s metadata on disk? Choose `--encryption-layer` from `volume`, `storage-layer` and `none`. Give the actual method in `--at-rest-encryption` if applicable. How long can a deleted message survive in backups? Add `--backup-retention-days 14` for two weeks or use 0 for no backups. The maximum is 36,525 days. Omit either answer if unknown. Check the result with `rtkd server check`. Members see the signed declaration in `rtk security readers`, space inventories and message explanations. Without both an explicit layer and method and a retention bound, the server runs with §19 storage marked unqualified. This includes `none` and descriptions without a separate layer. A declaration reports operator practice. It cannot verify disk encryption, backup destruction or journal independence. To change it, edit `encryption_layer`, `at_rest_encryption` or `backup_retention_days` under `[operator]` in `broker/broker.toml` and restart.
 
+**Say how long the server keeps its records.** `init` writes “not declared by the operator” for each kind of record in `[operator]`, because the answer also depends on your proxy, your system’s journal and your backups. The program’s own part is this. It counts a connection’s network address against its limits in memory and writes it to no file. Its diagnostic files hold identifiers of devices, spaces and requests, and no addresses. They are deleted after seven days, or earlier at 64 files of 1 MiB. The signed audit, `audit.db` in the state directory or beside the retained heads that independent witnesses signed, holds who sent, received, admitted, revoked, linked and registered what, and when. Nothing deletes from it, so declare it as kept for as long as the server exists. Put your own answers in `broker.toml`, then run `rtkd server check`.
+
 The signed audit records a device’s first publication under the transparency log’s scope and a recovery by code under the principal’s scope when the identity service accepts the recovery record. A recovery can still be contested. A sender reports grant issuance and declassification on the authenticated submission of the signed grant control or the weaker destination copy. The broker records this report on acceptance with the message reference, device and time. It learns neither the granted rights nor the selected sources from that report. Members verify the sealed decision. A broker cannot independently verify the contents of a sealed message or detect a sender that omits a report.
 
 A replacement E2 executor refreshes execution evidence under its own claim before deciding whether to send. A successful lookup records that holder and generation against the original attempt. A second POST under the same key counts as a possible duplicate if the first could have reached the service. The result and request explanation report this count even if the service promised deduplication. A lookup on its own adds nothing.
@@ -791,6 +793,8 @@ client = { tls_cert = "journal-client.pem", tls_key = "journal-client.key" }
 
 **The broker shows each server a TLS client certificate** and never a password. Issue one per cluster from a CA of that cluster, so that neither opens the other, with the database user as its common name and an unencrypted PKCS#8 key that only the broker's account can read. On the server, name that CA in `ssl_ca_file` and let the user in with a line such as `hostssl ratatoskr broker 192.0.2.0/24 cert` in `pg_hba.conf`. The broker reads both files for each new connection, so you can replace them while it runs. A certificate that the server refuses stops the start and says why. The `[lease]` table for PostgreSQL and the authority service's database settings take the same `client`.
 
+The authority service uses absolute paths. Custodians sharing a PostgreSQL database name it in their network file with `"postgres": { "connection": "…", "client": { "tls_cert": "…", "tls_key": "…" } }`. The server’s certificate must chain to the `ca` of that file or a `ca` beside `connection`. Only a socket on the same machine is used without TLS.
+
 The broker compares the identities of the two clusters and reads whether commits wait for a quorum. If the journals are in the primary's own cluster, or commits there wait for nobody, it serves and warns at each start: after a restore of the database such journals prove nothing, and work with outside effects stays closed. It cannot see whether two clusters share a disk, a password or a backup repository. That is yours to keep apart.
 
 **Each of the two clusters** (PRD §25 C3): three PostgreSQL 17 or 18 nodes in three failure domains, one primary and two synchronous standbys, with data checksums.
@@ -798,9 +802,9 @@ The broker compares the identities of the two clusters and reads whether commits
 - *Patroni 4 or newer* over three etcd members: `synchronous_mode: quorum`, `synchronous_mode_strict: true` and `synchronous_node_count: 1` in the dynamic configuration, `synchronous_commit: on` among its PostgreSQL parameters, and `mode: required` in the `watchdog` section of each node. Patroni then keeps `synchronous_standby_names` at `ANY 1 (…)`. In strict mode writes wait while no standby is there. Without it Patroni would let them through unreplicated.
 - *CloudNativePG* on Kubernetes: `instances: 3`, and under `postgresql.synchronous` the values `method: any`, `number: 1` and `dataDurability: required`. The value `preferred` lets commits through without a standby and does not qualify.
 - *A managed service* qualifies only if it acknowledges a commit after a second failure domain has it on disk and never falls back to asynchronous replication. The broker reads `synchronous_standby_names`, so a service that replicates in another way is treated as not independent.
-- Set `transaction_timeout` on the broker's role, above the longest replay you expect at a start. Archive the WAL of each cluster to a repository of its own, for example with pgBackRest.
+- Set `transaction_timeout` on the broker's role, above the longest replay you expect at a start. If unset, the broker sets a ten-minute timeout. Archive the WAL of each cluster to a repository of its own, for example with pgBackRest. Declare how long it is kept as `backup_retention_days`.
 
-This layout was put together from the documentation ([sources](notes/transparency-retention-operations.md#postgresql-clusters-for-the-primary-and-the-journals)). No failover of a real deployment has been tried with it.
+This layout was put together from the documentation ([sources](notes/transparency-retention-operations.md#postgresql-clusters-for-the-primary-and-the-journals)). No failover of a real deployment has been tried with it. For the share of the writer that a busy space gets, see [hot spaces](../crates/rtk-broker/README.md#hot-spaces).
 
 **To move the journals of an existing server there,** write a second configuration that differs only in the journal tables. Stop every broker of the database, then run on one of them:
 
@@ -1159,6 +1163,27 @@ Keep the TLS public key when renewing a certificate. Wait for the new Shlink ver
 
 If the check fails at creation, share the original link or make a new one after the service recovers. Revoking a link stops serving at the broker even if its short URL remains. On the creating device, `rtk link get <link>` shows `short_url` and `short_url_cleanup` when removal is unconfirmed. Look for the last failure in `shortener_outcome`. The daemon retries after four seconds and doubles the wait up to one hour. A restart resets the wait. A withdrawn or expired key stops automatic cleanup. Check the mapping in Shlink before removing it by hand. Leave an alias that now points elsewhere alone.
 
+## Choose stricter security bounds
+
+Some guarantees rest on a limit. You may make each limit stricter, and never looser. State it in the `[bounds]` section of the configuration of the `rtkd` that it is for, and start that `rtkd` again:
+
+```toml
+[bounds]
+controller-objection-window = "96h"
+```
+
+A value outside the limit, or a bound that a deployment cannot set, stops the start with `bound-violated` and the name of the bound.
+
+- `controller-objection-window` is how long a person can object to a change of their controllers or to a recovery. It is 72 hours, and at least 24. The founder's `rtkd` writes it into the credentials that it issues, and members follow their credential. A principal gets the new value within a day where the founder's `rtkd` keeps the keys, and with the next renewal, after 20 days at the latest, where an authority service does. What was journaled before keeps the window it began with. For an authority service the value stands in its own configuration, in milliseconds: `"bounds": {"controller-objection-window": 345600000}`.
+- `dedup-retention` is how long an event of an incoming webhook is remembered, so that the source can send it again without a second message. It is 30 days, and at least 8 days and 5 minutes, for a source sends again for up to 8 days. A source that does not say for how long it sends again is remembered for at least 30 days.
+- `external-key-role-binding-lifetime` is the longest that a new role of an external key may last on this `rtkd`: a year where nothing is stated.
+- `argon2id-memory` and `argon2id-passes` are the cost of what this `rtkd` wraps under a passphrase, in backups and links: 256 MiB and 3 passes, from 64 MiB and 3 up to 1 GiB and 8, for nobody opens what costs more.
+- `passphrase-entropy` is the strength of the passphrases that `rtk` generates for links and pastes: 96 bits, written `96bits`, from 80 up to 256. A caller that may not read the configuration gets 256.
+
+A custodian is held to the bounds in its own network file, `custodian-network.rce`, in the field `bounds` with durations in milliseconds: `gate-minted-authority-lifetime`, `orp-monitor-cadence` (from 2 minutes up), `residual-security-margin` (`M`), `n-try`, `n-import` and `kt-max-staleness`, for the devices it takes an authority's word on. The margin stands from the first secret on: a custodian that holds any does not start under another one.
+
+The server has a `[bounds]` section of its own in `broker.toml`. It takes `kt-max-staleness`, for the logs of partners' organizations, and `dedup-retention`, for the webhooks it takes in for members.
+
 ## What is not there yet
 
 Plan around these. [The register](FOLLOWUPS.md#setting-up-a-server) has the rest, with what to do by hand.
@@ -1174,6 +1199,8 @@ To extend the join window beyond its 14-day default, set `airlock-window` in the
 ### Moderate directory cards
 
 To hide a listing on this broker, add a top-level `suppressed_cards = [{ principal = "PRINCIPAL_ID" }, { space = "SPACE_ID" }]` before the first table in the broker TOML. Substitute the IDs to suppress and omit any unwanted entries. Restart the broker. Suppression follows the subject through edits, relisting and journal replay. Remove the entry and restart to show the latest card if still listed. Owners still see their listing policy and signed card. Public join-card reads stop and transparent feeds omit the card title and description. Exact handles, membership, feed posts and previously obtained copies are unaffected.
+
+To have posts hidden in the transparent spaces this broker hosts, name who decides that with `moderators = ["PRINCIPAL_ID"]` under `[operator]` and restart the broker. Each of them hides a post with `rtk message moderate --args '{"message":MESSAGE,"hidden":true}'`, where MESSAGE is the message’s reference as `rtk message search` gives it, and shows it again with `false`. In a sealed space the broker can read nothing, so moderation there rests on what members report.
 
 ### Check a public verifier
 

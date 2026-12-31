@@ -258,7 +258,7 @@ async fn guards(
     let checks = RegistrationChecks {
         caller: me,
         authority: endpoint
-            .require_fresh_authority()
+            .require_fresh_authority_in(plan.space)
             .await
             .map_err(|error| rtk_types::HasOutcome::outcome(&error)),
         // `bridge:attach` does not exist in a direct, solo or bridged-pair space.

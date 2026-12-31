@@ -501,6 +501,69 @@ mod refusals {
     }
 }
 
+#[cfg(all(test, feature = "postgres"))]
+mod shared_database {
+    use super::*;
+
+    /// A database on another machine is reached over TLS 1.3 with the custodian's certificate, or
+    /// not at all.
+    #[tokio::test]
+    async fn a_remote_database_is_reached_with_the_custodians_certificate_alone() {
+        let mut cluster = match rtk_testkit::PgCluster::start().await {
+            Ok(cluster) => cluster,
+            Err(skip) => return skip.report(),
+        };
+        let (servers, clients) = (rtk_testkit::TestCa::new(), rtk_testkit::TestCa::new());
+        cluster
+            .require_certificates(&servers.issue_localhost(), &clients)
+            .await;
+        let database = cluster.create_database().await;
+        let dir = tempfile::tempdir().unwrap();
+        let shown = clients.issue_client("postgres");
+        let client = rtk_broker::config::ClientCertificate {
+            tls_cert: dir.path().join("client.pem"),
+            tls_key: dir.path().join("client-key.pem"),
+        };
+        std::fs::write(&client.tls_cert, shown.cert_pem()).unwrap();
+        use std::io::Write;
+        rtk_crypto::private_fs::create(&client.tls_key)
+            .unwrap()
+            .write_all(shown.key_pem().as_bytes())
+            .unwrap();
+        let session = async |client| {
+            let provision = NetworkProvision {
+                ca: servers.cert_der().to_vec(),
+                destinations: vec![],
+                postgres: Some(CustodianDatabase {
+                    connection: format!(
+                        "host=localhost hostaddr=127.0.0.1 port={} user=postgres dbname={database} connect_timeout=10",
+                        cluster.primary().port()
+                    ),
+                    ca: None,
+                    client,
+                }),
+                bounds: Default::default(),
+            };
+            let Some(StoreConfig::Postgres(pool)) = provision.store().unwrap() else {
+                panic!("the custodian keeps its state in PostgreSQL");
+            };
+            let row = pool
+                .get()
+                .await
+                .ok()?
+                .query_one(
+                    "SELECT version FROM pg_stat_ssl WHERE pid = pg_backend_pid()",
+                    &[],
+                )
+                .await
+                .unwrap();
+            row.get::<_, Option<String>>(0)
+        };
+        assert_eq!(session(Some(client)).await.as_deref(), Some("TLSv1.3"));
+        assert_eq!(session(None).await, None);
+    }
+}
+
 #[cfg(test)]
 mod restore_steps {
     use super::*;
@@ -577,7 +640,24 @@ mod restore_steps {
 pub struct NetworkProvision {
     pub ca: Vec<u8>,
     pub destinations: Vec<PinnedDestination>,
-    pub postgres: Option<String>,
+    pub postgres: Option<CustodianDatabase>,
+    /// The security bounds that this custodian is held to where they differ from the shipped ones
+    /// (§3.9): durations in milliseconds.
+    #[serde(default)]
+    pub bounds: rtk_types::SecurityBounds,
+}
+/// The custodians' shared PostgreSQL database. A server on another machine is reached over TLS 1.3
+/// alone.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CustodianDatabase {
+    pub connection: String,
+    /// The CA certificate the server's must chain to, where it isn't [`NetworkProvision::ca`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca: Option<Vec<u8>>,
+    /// The certificate and key the server knows the custodian by, with absolute paths.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client: Option<rtk_broker::config::ClientCertificate>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PinnedDestination {
@@ -614,12 +694,13 @@ impl NetworkProvision {
 
     /// Its PostgreSQL store, when it names one.
     pub(crate) fn store(&self) -> Result<Option<StoreConfig>> {
-        let Some(dsn) = &self.postgres else {
+        let Some(database) = &self.postgres else {
             return Ok(None);
         };
         #[cfg(feature = "postgres")]
         {
-            let config: tokio_postgres::Config = dsn
+            let config: tokio_postgres::Config = database
+                .connection
                 .parse()
                 .map_err(|_| Error::malformed("custodian PostgreSQL configuration"))?;
             if config.get_password().is_some() {
@@ -627,6 +708,22 @@ impl NetworkProvision {
                     "custodian configuration cannot hold a password",
                 ));
             }
+            let local = |host: &tokio_postgres::config::Host| match host {
+                tokio_postgres::config::Host::Tcp(_) => false,
+                #[cfg(unix)]
+                tokio_postgres::config::Host::Unix(_) => true,
+            };
+            if !config.get_hostaddrs().is_empty() || !config.get_hosts().iter().all(local) {
+                return rtk_broker::pg::pool_with_roots(
+                    &database.connection,
+                    vec![database.ca.as_ref().unwrap_or(&self.ca).clone().into()],
+                    database.client.as_ref(),
+                    8,
+                )
+                .map(|pool| Some(StoreConfig::Postgres(pool)))
+                .map_err(domain);
+            }
+            // A socket on this machine carries no TLS.
             let manager = deadpool_postgres::Manager::new(config, tokio_postgres::NoTls);
             deadpool_postgres::Pool::builder(manager)
                 .max_size(8)
@@ -636,7 +733,7 @@ impl NetworkProvision {
         }
         #[cfg(not(feature = "postgres"))]
         {
-            let _ = dsn;
+            let _ = database;
             Err(Error::absent("PostgreSQL custodian store is not built"))
         }
     }
@@ -2057,7 +2154,10 @@ async fn open_role(
             conformance,
             cells: installed.unwrap_or_else(|| cells(&directory)),
             rng: Box::new(rand_core::OsRng),
-            gate_minted_lifetime: CustodianConfig::DEFAULT_GATE_MINTED_LIFETIME,
+            bounds: provision
+                .as_ref()
+                .map(|provision| provision.bounds)
+                .unwrap_or_default(),
             designations: rtk_custodian::Designations::load(&directory).map_err(domain)?,
             reviewed_adapters: Default::default(),
         },

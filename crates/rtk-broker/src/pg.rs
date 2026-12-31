@@ -58,13 +58,14 @@ pub async fn open(
     Ok(pool)
 }
 
-/// A pool trusting exactly `roots`, for a server that asks for no certificate.
+/// A pool trusting exactly `roots`, with an optional client certificate.
 pub fn pool_with_roots(
     conninfo: &str,
     roots: Vec<CertificateDer<'static>>,
+    client: Option<&ClientCertificate>,
     size: usize,
 ) -> BrokerResult<Pool> {
-    build(conninfo, roots, None, size)
+    build(conninfo, roots, client.cloned(), size)
 }
 
 fn build(

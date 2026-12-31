@@ -59,6 +59,16 @@ impl Argon2Params {
     /// Sanity ceiling on lanes.
     pub const MAX_PARALLELISM: u32 = 16;
 
+    /// The cost that the deployment chose for what it wraps under a passphrase (§3.9).
+    pub fn chosen(bounds: &rtk_types::SecurityBounds) -> Self {
+        Self {
+            memory_kib: u32::try_from(bounds.argon2id_memory() / 1024)
+                .unwrap_or(Self::MAX_MEMORY_KIB),
+            passes: u32::try_from(bounds.argon2id_passes()).unwrap_or(Self::MAX_PASSES),
+            ..Self::DEFAULT
+        }
+    }
+
     /// Check the parameters against the §3.9 bound and the sanity ceilings.
     pub fn check(&self) -> Result<(), CryptoError> {
         if self.memory_kib < Self::MIN_MEMORY_KIB {

@@ -549,7 +549,7 @@ pub(crate) fn recovery_state(
         principal,
         &device_set,
         root.as_ref(),
-        rtk_types::defaults::CONTROLLER_OBJECTION_WINDOW,
+        &facts.credential.statement.objection_windows,
         present(&entries, now),
     )?
     .into_iter()
@@ -751,7 +751,7 @@ pub(crate) fn held_recoveries(
         principal,
         &device_set,
         root.as_ref(),
-        rtk_types::defaults::CONTROLLER_OBJECTION_WINDOW,
+        &facts.credential.statement.objection_windows,
         present(&held, now),
     )?)
 }
@@ -1258,7 +1258,7 @@ pub(crate) fn custody(
         principal,
         &device_set,
         root.as_ref(),
-        rtk_types::defaults::CONTROLLER_OBJECTION_WINDOW,
+        &facts.credential.statement.objection_windows,
         present(&entries, ctx.now),
     )?;
     Ok((records, device_set.active_devices().collect()))
@@ -1593,7 +1593,7 @@ fn replay(
             principal,
             device_set,
             root.as_ref(),
-            rtk_types::defaults::CONTROLLER_OBJECTION_WINDOW,
+            &facts.credential.statement.objection_windows,
             now,
         )
     };
@@ -1625,7 +1625,7 @@ fn replay(
         bindings: &bindings,
         kt_head_at,
         kt_max_staleness: ctx.bounds()?.kt_max_staleness(),
-        window: rtk_types::defaults::CONTROLLER_OBJECTION_WINDOW,
+        windows: &facts.credential.statement.objection_windows,
         suspect: &suspect,
         recorded: &recorded,
         verifier: ctx.inner.webauthn(),

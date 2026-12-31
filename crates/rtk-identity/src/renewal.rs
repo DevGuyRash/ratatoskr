@@ -7,7 +7,8 @@
 //! signed before the renewal is still checked at its own time. Whoever reads a renewal holds the
 //! earlier one and checks exactly that, so a renewal cannot widen anything. A handle may differ:
 //! the authority changes it on its own (§13.9), and it names the principal without giving it
-//! anything.
+//! anything. The authority may also add the objection window its deployment chose since (§3.9), which
+//! stands for later entries of the journal only.
 //!
 //! A clock that runs ahead certifies for too long, and from a day that has not come. Nobody with a
 //! right clock takes such a renewal on ([`overlong`]), and nobody accepts a certificate before it
@@ -51,6 +52,12 @@ pub fn to_renew(issued_at: Timestamp, expiry: Timestamp, now: Timestamp) -> bool
     renewal_due(expiry, now) || overlong(expiry, now) || issued_at > now
 }
 
+/// Whether the deployment chose another objection window than `held` states, so that `held` is made
+/// again before it is due.
+pub fn window_differs(held: &PrincipalCredential, window: DurationMs, now: Timestamp) -> bool {
+    held.objection_windows.changed_to(window, now).is_some()
+}
+
 /// A renewed principal credential, as the identity authority journals it for the principal: every
 /// device of the principal and every member of its spaces reads it there.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -77,15 +84,16 @@ pub fn replaces(held: &PrincipalCredential, next: &PrincipalCredential, now: Tim
 }
 
 fn says_the_same(held: &PrincipalCredential, next: &PrincipalCredential) -> bool {
-    *next
-        == PrincipalCredential {
-            issued_at: next.issued_at,
-            expiry: next.expiry,
-            handle: next.handle.clone(),
-            // External roles like handles are refreshed by the signing authority.
-            external_roles: next.external_roles.clone(),
-            ..held.clone()
-        }
+    next.objection_windows.extends(&held.objection_windows)
+        && *next
+            == PrincipalCredential {
+                issued_at: next.issued_at,
+                expiry: next.expiry,
+                handle: next.handle.clone(),
+                external_roles: next.external_roles.clone(),
+                objection_windows: next.objection_windows.clone(),
+                ..held.clone()
+            }
 }
 
 impl IdentityAuthorityKeyCertificate {
@@ -112,17 +120,21 @@ impl IdentityAuthorityKeyCertificate {
 
 impl CredentialRenewal {
     /// What the authority `authority` certifies makes of `held` at `now`: it never lasts beyond the
-    /// certificate. Nothing where that would not last longer.
+    /// certificate. `window` is the objection window that the authority's deployment has now. Nothing
+    /// where that would not last longer.
     pub fn next(
         held: &PrincipalCredential,
         authority: &IdentityAuthorityKeyCertificate,
+        window: DurationMs,
         now: Timestamp,
     ) -> Option<PrincipalCredential> {
+        let windows = held.objection_windows.changed_to(window, now);
         let next = PrincipalCredential {
             issued_at: held.issued_at.min(now),
             expiry: now
                 .saturating_add(CREDENTIAL_LIFETIME)
                 .min(authority.expiry),
+            objection_windows: windows.unwrap_or_else(|| held.objection_windows.clone()),
             ..held.clone()
         };
         replaces(held, &next, now).then_some(next)
@@ -133,9 +145,10 @@ impl CredentialRenewal {
         held: &PrincipalCredential,
         authority: IdentityAuthorityKeyCertificate,
         key: &SigningKey,
+        window: DurationMs,
         now: Timestamp,
     ) -> Result<Self, IdentityError> {
-        let next = Self::next(held, &authority, now)
+        let next = Self::next(held, &authority, window, now)
             .filter(|_| key.verifying_key() == authority.key)
             .ok_or(IdentityError::PolicyDenied)?;
         Ok(Self {

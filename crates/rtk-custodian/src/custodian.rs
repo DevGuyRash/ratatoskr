@@ -18,7 +18,7 @@ use crate::store::{Store, StoreConfig};
 use rtk_crypto::{ComputePool, KeyStore, Rng};
 use rtk_env::Clock;
 use rtk_secrets::custody::Custody;
-use rtk_types::{DurationMs, Outcome, Timestamp, defaults};
+use rtk_types::{Outcome, Timestamp};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 /// What the custodian needs from its process (`rtkd custodian` assembles it).
@@ -48,19 +48,15 @@ pub struct CustodianConfig {
     pub cells: CellBackend,
     /// Randomness for keys, nonces, IDs and the twin request order.
     pub rng: Box<dyn Rng + Send>,
-    /// Lifetime of gate-minted expiring credentials (§3.9: 24 h default, at most 7 days).
-    pub gate_minted_lifetime: DurationMs,
+    /// The deployment's security bounds (§3.9). A custodian follows the lifetime of gate-minted
+    /// credentials, the cadence of the authority monitor, the margin, `N_try` and `N_import`.
+    pub bounds: rtk_types::SecurityBounds,
     /// Operator-installed origin and issuer scope classifications (§25 F2).
     pub designations: crate::Designations,
     /// Exact `adapter::review_identity` keys with a recorded independent review (§22.3, §22.4). Empty in this build: every
     /// adapter is `unreviewed`, so its uses are admitted only as signed MRA-4 and never labeled
     /// opaque.
     pub reviewed_adapters: std::collections::BTreeSet<String>,
-}
-
-impl CustodianConfig {
-    /// The §3.9 default gate-minted lifetime.
-    pub const DEFAULT_GATE_MINTED_LIFETIME: DurationMs = defaults::GATE_MINTED_AUTHORITY_LIFETIME;
 }
 
 pub(crate) struct Inner {
@@ -97,7 +93,7 @@ pub(crate) struct Inner {
     pub cells: CellBackend,
     pub designations: crate::Designations,
     pub adapters: Registry,
-    pub gate_minted_lifetime: DurationMs,
+    pub bounds: rtk_types::SecurityBounds,
     // Runtime-owned, bounded uses finish durable writes even when their caller disconnects.
     pub generations: crate::model::Generations,
     pub webhooks: crate::net::Waiting,
@@ -164,12 +160,12 @@ impl Custodian {
             conformance,
             cells,
             mut rng,
-            gate_minted_lifetime,
+            bounds,
             designations,
             reviewed_adapters,
         } = config;
-        rtk_types::Param::GateMintedAuthorityLifetime
-            .check(defaults::Value::Duration(gate_minted_lifetime))?;
+        let bounds = bounds.for_these(rtk_types::CUSTODIAN_BOUNDS)?;
+        crate::authority::check_cadence(bounds.orp_monitor_cadence())?;
         let store = Store::open(store).await?;
         let counter_store = deployment_keys.clone().unwrap_or_else(|| key_store.clone());
         // A concurrent writer may advance the counter after our read snapshot starts.
@@ -216,12 +212,13 @@ impl Custodian {
                     keys
                 };
                 let counter = counter_store.state_counter() + 1;
-                let (durable, head) =
+                let (mut durable, head) =
                     Durable::genesis(&keys, counter, verifier.as_ref().map(|v| v.set.clone()))?;
                 durable
                     .init(&store, head, rtk_codec::to_vec(&wrapped)?)
                     .await?;
                 advance_counter(counter_store.as_ref(), counter)?;
+                durable.state.hold_to(&bounds)?;
                 let inner = Arc::new(Inner {
                     #[cfg(feature = "adapter-platform")]
                     platform_sessions: Default::default(),
@@ -250,7 +247,7 @@ impl Custodian {
                     cells,
                     designations,
                     adapters: Registry::with_reviews(reviewed_adapters),
-                    gate_minted_lifetime,
+                    bounds,
                     generations: Default::default(),
                     webhooks: Default::default(),
                     use_tasks: Mutex::new(tokio::task::JoinSet::new()),
@@ -278,6 +275,7 @@ impl Custodian {
                 .verifier
                 .ok_or_else(|| Error::malformed("missing V state"))?,
         )?;
+        durable.state.hold_to(&bounds)?;
         let expected_set = match &verifier {
             Some(v) => v.set.id,
             None => crate::commit::verifier_set(&keys)?.id,
@@ -321,7 +319,7 @@ impl Custodian {
             cells,
             designations,
             adapters: Registry::with_reviews(reviewed_adapters),
-            gate_minted_lifetime,
+            bounds,
             generations: Default::default(),
             webhooks: Default::default(),
             use_tasks: Mutex::new(tokio::task::JoinSet::new()),
@@ -769,6 +767,7 @@ impl Custodian {
                 "records do not match the anchored head",
             ));
         }
+        fresh.state.hold_to(&self.inner.bounds)?;
         let counter = self.next_counter(&durable).max(fresh.counter + 1);
         let prepared = {
             let mut rng = self.rng();
@@ -1118,7 +1117,7 @@ impl Custodian {
         {
             return Err(Error::policy("deployment register rollback"));
         }
-        let fresh = Durable::load(
+        let mut fresh = Durable::load(
             self.keys(),
             head,
             loaded.records,
@@ -1129,6 +1128,7 @@ impl Custodian {
         if let Some(outcome) = fresh.halted.clone() {
             return Err(outcome.into());
         }
+        fresh.state.hold_to(&self.inner.bounds)?;
         if fresh.verifier.epoch() != fresh.anchor.head().epoch
             || fresh.verifier.epoch().config != durable.verifier.epoch().config
         {

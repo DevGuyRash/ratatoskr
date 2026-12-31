@@ -502,6 +502,7 @@ pub(crate) async fn outside_broker(
 /// platform sends under `profile` with `key`.
 pub(crate) fn registration(
     runtime: &crate::endpoint::EndpointRuntime,
+    bounds: &rtk_types::SecurityBounds,
     role: &Role,
     inbound: &InboundConfig,
     profile: rtk_webhooks::Result<VerifiedProfile>,
@@ -530,7 +531,7 @@ pub(crate) fn registration(
         },
         false,
         Ok(()),
-        rtk_types::defaults::DEDUP_RETENTION,
+        bounds.dedup_retention(),
         vec![key],
     )
     .map_err(refused)
@@ -571,8 +572,13 @@ async fn receiver<G: Gate + 'static>(
         .map_err(refused)?,
     );
     let source = format!("{}/{}", platform.name(), role.config.workspace);
+    let bounds = runtime
+        .endpoint()
+        .security_bounds()
+        .await
+        .map_err(crate::ops::domain)?;
     let registration = |profile: rtk_webhooks::Result<VerifiedProfile>, key: TrustedKey| {
-        registration(runtime, role, inbound, profile, key).map(Box::new)
+        registration(runtime, &bounds, role, inbound, profile, key).map(Box::new)
     };
     let mut mac = Secrets::None(rtk_webhooks::signing::NoMac);
     let check = match platform {

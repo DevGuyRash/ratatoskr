@@ -1193,7 +1193,7 @@ pub(crate) async fn authorized(
         return Err(Outcome::PolicyDenied);
     }
     endpoint
-        .require_fresh_authority()
+        .require_fresh_authority_in(space)
         .await
         .map_err(|error| error.outcome())
 }
@@ -1382,7 +1382,7 @@ impl Round<'_> {
         };
         let authority = authority.and(
             endpoint
-                .require_fresh_authority()
+                .require_fresh_authority_in(config.space)
                 .await
                 .map_err(|e| e.outcome()),
         );

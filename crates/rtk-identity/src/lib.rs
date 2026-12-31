@@ -91,9 +91,10 @@ pub use error::{AdmissionCheck, IdentityError};
 pub use external::*;
 pub use fido_recovery::*;
 pub use handles::{
-    AttestationSignature, BindingState, DEVICE_ROLE_BINDING_AUTHORIZATION, ExternalRoleBinding,
-    Handle, HandleForward, HandleNamespace, HandleResolution, HandleStatus, IdentityAttestation,
-    RECOVERY_ROLE_BINDING_AUTHORIZATION, RenameEvent, RenameInitiator, normalize_handle,
+    AttestationSignature, Authorized, BindingState, DEVICE_ROLE_BINDING_AUTHORIZATION,
+    ExternalRoleBinding, Handle, HandleForward, HandleNamespace, HandleResolution, HandleStatus,
+    IdentityAttestation, RECOVERY_ROLE_BINDING_AUTHORIZATION, RenameEvent, RenameInitiator,
+    normalize_handle,
 };
 pub use join::{JoinState, VerifiedJoinConsent, WelcomeAuthorization, sign_join_consent};
 pub use journal::{
@@ -124,7 +125,7 @@ pub use recovery::{
 };
 pub use renewal::{
     CREDENTIAL_LIFETIME, CredentialRenewal, RENEWAL_LEAD, overlong, renewal_due, renews, replaces,
-    to_renew,
+    to_renew, window_differs,
 };
 pub use rotation::{
     DEVICE_KEY_ROTATION, DeviceKeyRotation, KeyRole, MaterialKind, RevocationEffects,

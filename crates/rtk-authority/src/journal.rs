@@ -184,7 +184,20 @@ fn walk(
         certificate: first.clone(),
     };
     let mut contested = rtk_identity::ContestedDevices::default();
-    let mut history = History::new(initial, base, now, false, &index).follow(
+    let mut history = History::new(
+        initial,
+        base,
+        record
+            .enrollment
+            .credential
+            .statement
+            .objection_windows
+            .clone(),
+        now,
+        false,
+        &index,
+    )
+    .follow(
         &journal,
         &mut contested,
         record
@@ -328,7 +341,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         let now = entries.last().map_or(self.clock.now(), |last| {
             last.sequenced_at.max(self.clock.now())
         });
-        let window = rtk_types::defaults::CONTROLLER_OBJECTION_WINDOW;
+        let windows = &held.enrollment.credential.statement.objection_windows;
         let others = self.devices_of_others(principal, entries).await?;
         let walked = walk(initial, &held, entries, &others, &self.root, now)?;
         let mut custody = rtk_identity::replay_custody(
@@ -336,7 +349,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             principal,
             &walked.set,
             Some(&self.root),
-            window,
+            windows,
             now,
         )?;
         let managed: Option<ControllerSet> =
@@ -353,7 +366,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
                     bindings: &[],
                     kt_head_at: now,
                     kt_max_staleness: rtk_types::defaults::KT_MAX_STALENESS,
-                    window,
+                    windows,
                     suspect: &[],
                     recorded: &[],
                     verifier: None,

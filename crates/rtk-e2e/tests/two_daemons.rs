@@ -816,7 +816,7 @@ async fn custodian_ledger(
         },
         cells: rtk_custodian::CellBackend::Unavailable,
         rng: Box::new(rand_core::OsRng),
-        gate_minted_lifetime: rtk_custodian::CustodianConfig::DEFAULT_GATE_MINTED_LIFETIME,
+        bounds: Default::default(),
         designations: Default::default(),
         reviewed_adapters: Default::default(),
     })

@@ -4585,20 +4585,20 @@ fn rehearse(args: &RehearseArgs, json_mode: bool) -> i32 {
     }
     let mut scenarios = Vec::new();
     let mut failures = Vec::new();
-    let seeds = args.seed.map_or_else(
+    let seeds: Vec<u64> = args.seed.map_or_else(
         || (0..args.seeds).map(u64::from).collect(),
         |seed| vec![seed],
     );
+    let catalogues = match rtk_harness::run_catalogues(&seeds) {
+        Ok(catalogues) => catalogues,
+        Err(error) => {
+            let value = reported(OperationId::Rehearse, error.outcome(), Some("harness"));
+            emit_line(render(&value, json_mode));
+            return response_exit_code(&value);
+        }
+    };
     let mut evidence = None;
-    for seed in seeds {
-        let reports = match rtk_harness::run_scenarios(seed) {
-            Ok(reports) => reports,
-            Err(error) => {
-                let value = reported(OperationId::Rehearse, error.outcome(), Some("harness"));
-                emit_line(render(&value, json_mode));
-                return response_exit_code(&value);
-            }
-        };
+    for (seed, reports) in seeds.into_iter().zip(catalogues) {
         for mut report in reports {
             if report.id == "H-RCH-4" {
                 rehearse_platform_classes(&mut report);
@@ -6116,6 +6116,14 @@ where
         .and_then(crate::invite_link::Told::warning)
     {
         eprintln!("{warning}");
+    }
+    if let Err(error) = crate::link::strengthen(&client, &mut invocation, call_timeout).await {
+        let value = reported(operation, error.outcome(), Some("generated passphrase"));
+        emit_line(render(&value, cli.json));
+        if let Some(lease) = lease {
+            lease.shutdown().await;
+        }
+        return response_exit_code(&value);
     }
     // A passphrase or pasted content reaches the daemon as a private transfer, never as a
     // command-line or JSON value, and is removed again once the call has been answered.

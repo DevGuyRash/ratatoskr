@@ -7,8 +7,7 @@ use crate::{
 };
 use rtk_env::log::{Step, note};
 use rtk_types::{
-    DurationMs, Param, PrincipalId, SecretHandleId, WakeLevel, WakeTier,
-    defaults::{Unit, Value},
+    DurationMs, Param, PrincipalId, SecretHandleId, WakeLevel, WakeTier, defaults::Value,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -700,7 +699,10 @@ impl DaemonConfig {
             if *parameter == Param::BackupRetention {
                 continue;
             }
-            if !rtk_types::SecurityBounds::is_setting(*parameter) {
+            // The age of a log's head counts here as well as in the custodian.
+            let elsewhere = *parameter != Param::KtMaxStaleness
+                && rtk_types::CUSTODIAN_BOUNDS.contains(parameter);
+            if elsewhere || !rtk_types::SecurityBounds::is_setting(*parameter) {
                 note!(
                     Refused,
                     Step::Policy,
@@ -711,7 +713,11 @@ impl DaemonConfig {
                     rtk_types::Outcome::BoundViolated {
                         parameter: *parameter,
                     },
-                    "nothing here follows a setting of this bound, so the shipped one stays in force: remove it from [bounds]",
+                    if elsewhere {
+                        "the custodian follows this bound, from its own network file: remove it from [bounds]"
+                    } else {
+                        "nothing here follows a setting of this bound, so the shipped one stays in force: remove it from [bounds]"
+                    },
                 ));
             }
             // P17: a looser value makes what rests on it unavailable. The guarantee is named, and
@@ -913,65 +919,12 @@ fn secret_shaped(s: &str) -> bool {
     })
 }
 fn bound_value(param: Param, text: &str) -> Result<Value> {
-    let invalid = || Error::malformed("bound value or unit");
-    if text.len() > 80 || text.trim() != text {
-        return Err(invalid());
-    }
-    match param.spec().unit {
-        Unit::Count => Ok(Value::Count(text.parse().map_err(|_| invalid())?)),
-        Unit::Bits => Ok(Value::Bits(
-            text.strip_suffix("bits")
-                .ok_or_else(invalid)?
-                .parse()
-                .map_err(|_| invalid())?,
-        )),
-        Unit::Bytes => Ok(Value::Bytes(quantity(
-            text,
-            &[
-                ("GiB", 1 << 30),
-                ("MiB", 1 << 20),
-                ("KiB", 1 << 10),
-                ("B", 1),
-            ],
-        )?)),
-        Unit::Duration => Ok(Value::Duration(duration(text)?)),
-        Unit::Coverage => Ok(Value::Coverage(text.parse().map_err(|_| invalid())?)),
-        Unit::Rate => {
-            let (n, per) = text.split_once('/').ok_or_else(invalid)?;
-            Ok(Value::Rate {
-                count: n.parse().map_err(|_| invalid())?,
-                per: duration(per)?,
-            })
-        }
-    }
+    param
+        .read(text)
+        .ok_or_else(|| Error::malformed("bound value or unit"))
 }
 fn duration(text: &str) -> Result<DurationMs> {
-    quantity(
-        text,
-        &[
-            ("ms", 1),
-            ("s", 1000),
-            ("m", 60000),
-            ("h", 3600000),
-            ("d", 86400000),
-        ],
-    )
-    .map(DurationMs::from_millis)
-}
-fn quantity(text: &str, units: &[(&str, u64)]) -> Result<u64> {
-    for (unit, multiplier) in units {
-        if let Some(n) = text.strip_suffix(unit) {
-            if n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()) {
-                break;
-            }
-            return n
-                .parse::<u64>()
-                .ok()
-                .and_then(|n| n.checked_mul(*multiplier))
-                .ok_or_else(|| Error::malformed("bound overflow"));
-        }
-    }
-    Err(Error::malformed("bound unit"))
+    rtk_types::defaults::duration(text).ok_or_else(|| Error::malformed("bound unit"))
 }
 
 /// Persistent configuration shared by file and API callers (§17.5). Replacement is atomic and

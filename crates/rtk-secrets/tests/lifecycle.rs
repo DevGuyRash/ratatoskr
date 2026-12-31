@@ -260,6 +260,67 @@ fn anchored_registration_independent_replacement_and_death_evidence() {
     let restored: LineageRegistry = rtk_codec::from_slice(&bytes).unwrap();
     assert_eq!(restored.ledgers()[&first].spent_bits(), 48.0);
 }
+/// PRD §3.9: a deployment may be stricter with the imports of an epoch, the candidate comparisons and
+/// the margin, and never looser than the bounds. The margin stands once a value was compared by it.
+#[test]
+fn a_register_follows_the_deployments_own_bounds() {
+    use rtk_types::defaults::Value;
+    let chosen = |values: &[(Param, Value)]| {
+        let mut bounds = rtk_types::SecurityBounds::default();
+        for (parameter, value) in values {
+            bounds.set(*parameter, *value).unwrap();
+        }
+        bounds
+    };
+    for (parameter, value) in [
+        (Param::NImport, Value::Count(101)),
+        (Param::NTry, Value::Count(11)),
+        (Param::ResidualSecurityMargin, Value::Bits(63)),
+    ] {
+        assert_eq!(
+            rtk_types::SecurityBounds::default().set(parameter, value),
+            Err(Outcome::BoundViolated { parameter })
+        );
+    }
+    let mut r = LineageRegistry::default();
+    let mut v = VerifierState::new(set()).unwrap();
+    let strict = [
+        (Param::NImport, Value::Count(2)),
+        (Param::NTry, Value::Count(3)),
+        (Param::ResidualSecurityMargin, Value::Bits(96)),
+    ];
+    r.hold_to(&chosen(&strict)).unwrap();
+    let mut import = |r: &mut LineageRegistry, n| {
+        let mut entry = registration(n);
+        entry.origin = rtk_proto::IngestOrigin::Import;
+        entry.independent = false;
+        register(r, &mut v, entry, n)
+    };
+    import(&mut r, 1).unwrap();
+    import(&mut r, 2).unwrap();
+    assert_eq!(
+        import(&mut r, 3).unwrap_err().outcome(),
+        Outcome::BoundViolated {
+            parameter: Param::NImport
+        }
+    );
+    let ledger = r.ledger(LineageId::from_bytes([9; 16]), 128, None).unwrap();
+    assert_eq!((ledger.margin(), ledger.candidate_limit()), (96, 3));
+    // More imports are allowed at once; another margin would compare what is held by another rule.
+    r.hold_to(&chosen(&[
+        (Param::NImport, Value::Count(3)),
+        (Param::ResidualSecurityMargin, Value::Bits(96)),
+    ]))
+    .unwrap();
+    import(&mut r, 3).unwrap();
+    assert_eq!(
+        r.hold_to(&chosen(&[])).unwrap_err().outcome(),
+        Outcome::BoundViolated {
+            parameter: Param::ResidualSecurityMargin
+        }
+    );
+}
+
 #[test]
 fn imports_are_uniform_bounded_isolated_and_need_second_ceremony() {
     let mut r = LineageRegistry::default();

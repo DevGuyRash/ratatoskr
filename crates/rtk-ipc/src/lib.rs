@@ -1257,6 +1257,17 @@ impl LoopbackHttpGuard {
         host: Option<&str>,
         origin: Option<&str>,
     ) -> Result<(), IpcError> {
+        self.check_source(host, origin)?;
+        let authorization = authorization.ok_or(IpcError::AuthorizationRejected)?;
+        self.tokens
+            .verify_authorization(authorization)
+            .map(|_| ())
+            .map_err(|_| IpcError::AuthorizationRejected)
+    }
+
+    /// The part of [`Self::check`] that needs no token: whether a page of `origin` may call here at
+    /// all. A browser asks this before it sends the token.
+    pub fn check_source(&self, host: Option<&str>, origin: Option<&str>) -> Result<(), IpcError> {
         let host = host
             .map(normalize_host)
             .transpose()?
@@ -1269,11 +1280,7 @@ impl LoopbackHttpGuard {
         {
             return Err(IpcError::OriginRejected);
         }
-        let authorization = authorization.ok_or(IpcError::AuthorizationRejected)?;
-        self.tokens
-            .verify_authorization(authorization)
-            .map(|_| ())
-            .map_err(|_| IpcError::AuthorizationRejected)
+        Ok(())
     }
 
     /// The configured loopback Host authority.

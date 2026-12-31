@@ -240,7 +240,11 @@ impl Fixture {
             std::fs::write(state.path().join("kt-trust.rce"), &log).unwrap();
             let postgres = if let Some(pg) = &env.pg {
                 let db = pg.cluster.create_database().await;
-                Some(pg.conninfo(&db))
+                Some(rtkd_core::custody::CustodianDatabase {
+                    connection: pg.conninfo(&db),
+                    ca: Some(pg.root.clone()),
+                    client: None,
+                })
             } else {
                 None
             };
@@ -252,6 +256,7 @@ impl Fixture {
                     spki: api.spki(),
                 }],
                 postgres,
+                bounds: Default::default(),
             };
             std::fs::write(
                 state.path().join("custodian-network.rce"),

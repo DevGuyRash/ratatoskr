@@ -299,7 +299,8 @@ async fn open_local(runtime: &EndpointRuntime, state_dir: &Path) -> Result<Local
         None,
     )
     .await
-    .map_err(domain)?;
+    .map_err(domain)?
+    .held_to(runtime.endpoint().security_bounds().await.map_err(domain)?);
     let needs_adoption = match authority.principal(runtime.principal()).await {
         Ok(record) => {
             let held = &record.enrollment.credential.statement;

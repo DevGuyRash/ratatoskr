@@ -1309,7 +1309,7 @@ impl Custodian {
                 cap,
                 None,
                 bound,
-                rtk_types::defaults::RESIDUAL_SECURITY_MARGIN_BITS,
+                self.inner.bounds.residual_security_margin(),
             ) {
                 return Ok(IngestAnswer::Refused(outcome));
             }

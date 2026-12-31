@@ -420,6 +420,7 @@ pub async fn journey(user: &str, other: &str, #[cfg(windows)] proof: Proof) {
                     spki: api.spki(),
                 }],
                 postgres: None,
+                bounds: Default::default(),
             })
             .unwrap(),
         );

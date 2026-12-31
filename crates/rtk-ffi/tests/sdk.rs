@@ -584,6 +584,7 @@ fn fresh_device_enrolls_through_handles_and_reopens_its_real_sqlite_store() {
                 org: pki.org,
                 handle: None,
                 controller_set: Some(common::controllers(principal)),
+                objection_windows: Default::default(),
                 issued_at: pki.now(),
                 expiry: pki.now().saturating_add(DurationMs::from_days(1)),
             },

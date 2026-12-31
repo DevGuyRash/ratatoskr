@@ -828,6 +828,7 @@ impl PrincipalFacts {
             removals: self.removals.clone(),
             recovery_changes: self.recovery_changes.clone(),
             rotations: self.rotations.clone(),
+            objection_windows: self.credential.statement.objection_windows.clone(),
         }
     }
 

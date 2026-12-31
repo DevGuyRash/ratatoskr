@@ -58,9 +58,39 @@ security_bounds! {
     consent_freshness: Duration(DurationMs) = defaults::CONSENT_FRESHNESS, ConsentFreshness;
     burn_sync_max_staleness: Duration(DurationMs) = defaults::BURN_SYNC_MAX_STALENESS, BurnSyncMaxStaleness;
     external_key_status_polling: Duration(DurationMs) = defaults::EXTERNAL_KEY_STATUS_POLLING, ExternalKeyStatusPolling;
+    controller_objection_window: Duration(DurationMs) = defaults::CONTROLLER_OBJECTION_WINDOW, ControllerObjectionWindow;
+    dedup_retention: Duration(DurationMs) = defaults::DEDUP_RETENTION, DedupRetention;
+    gate_minted_authority_lifetime: Duration(DurationMs) = defaults::GATE_MINTED_AUTHORITY_LIFETIME, GateMintedAuthorityLifetime;
+    orp_monitor_cadence: Duration(DurationMs) = defaults::ORP_MONITOR_CADENCE, OrpMonitorCadence;
+    residual_security_margin: Bits(u32) = defaults::RESIDUAL_SECURITY_MARGIN_BITS, ResidualSecurityMargin;
+    n_try: Count(u64) = defaults::N_TRY, NTry;
+    n_import: Count(u64) = defaults::N_IMPORT, NImport;
+    external_key_role_binding_lifetime: Duration(DurationMs) = defaults::EXTERNAL_KEY_ROLE_BINDING_LIFETIME, ExternalKeyRoleBindingLifetime;
+    argon2id_memory: Bytes(u64) = defaults::ARGON2ID_MEMORY_BYTES, Argon2idMemory;
+    argon2id_passes: Count(u64) = defaults::ARGON2ID_PASSES, Argon2idPasses;
+    passphrase_entropy: Bits(u32) = defaults::PASSPHRASE_ENTROPY_BITS, PassphraseEntropy;
 }
 
+/// The bounds that a custodian follows, from its own configuration.
+pub const CUSTODIAN_BOUNDS: &[Param] = &[
+    Param::GateMintedAuthorityLifetime,
+    Param::OrpMonitorCadence,
+    Param::ResidualSecurityMargin,
+    Param::NTry,
+    Param::NImport,
+    Param::KtMaxStaleness,
+];
+
 impl SecurityBounds {
+    /// These settings, checked, for something that follows `followed` alone: any other one would be
+    /// without effect there, so it is refused.
+    pub fn for_these(self, followed: &[Param]) -> Result<Self, Outcome> {
+        match self.stated().find(|(stated, _)| !followed.contains(stated)) {
+            Some((parameter, _)) => Err(Outcome::BoundViolated { parameter }),
+            None => self.checked(),
+        }
+    }
+
     /// Takes a deployment's own value.
     pub fn set(&mut self, parameter: Param, value: Value) -> Result<(), Outcome> {
         let violated = Outcome::BoundViolated { parameter };
@@ -68,7 +98,32 @@ impl SecurityBounds {
         if value == Value::Duration(DurationMs::ZERO) {
             return Err(violated);
         }
-        parameter.check(value)?;
+        match (parameter, value) {
+            // The rule of this row needs the longest time that anything here is sent again for.
+            (Param::DedupRetention, Value::Duration(retention)) => defaults::check_dedup_retention(
+                retention,
+                defaults::RETRY_HORIZON.saturating_add(defaults::REDRIVE_WINDOW),
+                defaults::SIGNATURE_FRESHNESS,
+            )?,
+            // Nobody could open again what costs more than a reader spends.
+            (Param::Argon2idMemory, Value::Bytes(bytes))
+                if bytes > defaults::ARGON2ID_MEMORY_CEILING =>
+            {
+                return Err(violated);
+            }
+            // More than the key it wraps has adds nothing.
+            (Param::PassphraseEntropy, Value::Bits(bits))
+                if bits > defaults::PASSPHRASE_ENTROPY_CEILING =>
+            {
+                return Err(violated);
+            }
+            (Param::Argon2idPasses, Value::Count(passes))
+                if passes > defaults::ARGON2ID_PASSES_CEILING =>
+            {
+                return Err(violated);
+            }
+            _ => parameter.check(value)?,
+        }
         if self.store(parameter, value) {
             Ok(())
         } else {
@@ -105,6 +160,13 @@ impl SecurityBounds {
             stated
         };
         bound.min(stated)
+    }
+
+    /// The longest that a role binding of an external key made here may last: the registry's year, or
+    /// less where the deployment stated less.
+    pub fn longest_role_binding(&self) -> DurationMs {
+        self.external_key_role_binding_lifetime
+            .unwrap_or(DurationMs::from_days(365))
     }
 
     /// How old the transparency log's head may be in a space whose policy allows `space`.

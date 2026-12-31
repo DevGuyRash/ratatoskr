@@ -2472,3 +2472,30 @@ async fn ambiguous_key_armor_is_only_creator_declared() {
         );
     }
 }
+
+/// PRD §3.9: the custodian opens with the deployment's own bounds, and refuses a cadence that its
+/// monitor cannot keep.
+#[tokio::test]
+async fn a_custodian_refuses_a_monitor_cadence_it_cannot_keep() {
+    use rtk_types::defaults::{Param, Value};
+    let env = Env::new();
+    let open = async |cadence| {
+        let mut config = env.config();
+        config
+            .bounds
+            .set(Param::OrpMonitorCadence, Value::Duration(cadence))
+            .unwrap();
+        Custodian::open(config).await
+    };
+    let refused = open(rtk_types::DurationMs::from_mins(1))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(
+        refused.outcome,
+        Outcome::BoundViolated {
+            parameter: Param::OrpMonitorCadence
+        }
+    );
+    open(rtk_types::DurationMs::from_mins(3)).await.unwrap();
+}

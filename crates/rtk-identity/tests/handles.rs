@@ -83,6 +83,7 @@ fn identity(seed: u8, domain: &str) -> (Principal, SigningKey, OrgRoot) {
         kind: PrincipalKind::Human,
         handle: Some(format!("alice@{domain}")),
         controller_set: Some(set),
+        objection_windows: Default::default(),
         issued_at: at(1),
         expiry: at(10_000_000_000),
     };

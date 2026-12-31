@@ -991,7 +991,7 @@ impl Custodian {
         let default_custody = self.custody();
         let withheld = self.conformance_withheld();
         let veiled_available = self.inner.cells.veiled_available();
-        let gate_minted = self.inner.gate_minted_lifetime;
+        let gate_minted = self.inner.bounds.gate_minted_authority_lifetime();
         let keys = &self.inner.keys;
         let passport_key = passport_id(request)?;
         let passport_digest = reserve_passport_digest(&call.passport)?;

@@ -324,7 +324,8 @@ impl Endpoint {
             let mut lifetime = rtk_types::defaults::TICKET_LIFETIME;
             if applied != Some(true) {
                 lifetime = DurationMs::from_millis(
-                    rtk_types::defaults::CONTROLLER_OBJECTION_WINDOW
+                    ctx.bounds()?
+                        .controller_objection_window()
                         .as_millis()
                         .saturating_add(lifetime.as_millis()),
                 );
@@ -935,6 +936,10 @@ impl Endpoint {
                     org: identity.credential.statement.org,
                     handle: None,
                     controller_set: Some(presentation.controllers.clone()),
+                    objection_windows: rtk_proto::ObjectionWindows::issued(
+                        ctx.bounds()?.controller_objection_window(),
+                        ctx.now,
+                    ),
                     issued_at: ctx.now,
                     expiry: ctx
                         .now

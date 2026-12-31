@@ -311,6 +311,15 @@ impl BrokerKeys {
         )?))
     }
 
+    /// Where this broker keeps the webhooks of its members in `space`, which a partner sequences. No
+    /// space can be made under this name, because nobody else can tell it.
+    pub(crate) fn hook_scope(&self, space: rtk_types::SpaceId) -> BrokerResult<rtk_types::SpaceId> {
+        let key = derive(&self.member_journal, b"hook-scope")?;
+        let mut id = [0; 16];
+        id.copy_from_slice(&hmac_sha256(key.as_slice(), space.as_bytes())[..16]);
+        Ok(rtk_types::SpaceId::from_bytes(id))
+    }
+
     /// The broker's own side of the secrets it shares for `registration`.
     pub(crate) fn webhook_macs(&self, registration: rtk_types::RegistrationId) -> WebhookMacs<'_> {
         WebhookMacs {

@@ -270,6 +270,7 @@ impl Org {
                 org: self.id,
                 handle: None,
                 controller_set: None,
+                objection_windows: Default::default(),
                 issued_at: Timestamp::UNIX_EPOCH,
                 expiry: FAR,
             },
@@ -296,6 +297,7 @@ impl Org {
                 org: self.id,
                 handle: None,
                 controller_set: None,
+                objection_windows: Default::default(),
                 issued_at,
                 expiry,
             },
@@ -403,6 +405,7 @@ impl PgEnv {
         rtk_broker::pg::pool_with_roots(
             &self.conninfo(db),
             vec![rustls::pki_types::CertificateDer::from(self.root.clone())],
+            None,
             size,
         )
         .unwrap()

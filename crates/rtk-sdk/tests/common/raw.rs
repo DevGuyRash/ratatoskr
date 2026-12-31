@@ -62,6 +62,7 @@ impl RawDevice {
                 org: pki.org,
                 handle: None,
                 controller_set: None,
+                objection_windows: Default::default(),
                 issued_at: Timestamp::from_millis(now.as_millis() - 1_000),
                 expiry: now.saturating_add(DurationMs::from_days(30)),
             },
