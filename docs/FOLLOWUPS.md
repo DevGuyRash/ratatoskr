@@ -629,7 +629,6 @@ These can fail on a busy computer without a fault in the program. Look at them b
 | `rtk-broker` | `federation` | The guard of five minutes needs storage that makes progress |
 | `rtkd-core` | `ops_agents` | The normal and urgent wakes must reach the agent within 60 seconds of each other. The test starts the shipped daemon in a separate process with its own system clock. |
 
-- Make replacement of an installed peer atomic across its connection files. After an interrupted replacement, repeat `server peer add` before restarting.
 
 ### Browser display contract (§3.4)
 

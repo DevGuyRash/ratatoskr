@@ -2461,6 +2461,21 @@ fn peer_operators(here: &Server, there: &Server) -> [Service; 2] {
         let files = ["--connection", &connection, "--peering", &peering];
         let told = ["--fingerprint", &partner.fingerprint];
         let next = step(&server.machine, &[&add[..], &files, &told].concat());
+        // Stop a replacement after staging. Only a successful switch may
+        // change the paths the next broker start will follow.
+        let config = server.directory.join("broker/broker.toml");
+        let pins = std::fs::read(&config).unwrap();
+        let interrupted = server
+            .machine
+            .command(rtkd())
+            .args([&add[..], &files, &told].concat())
+            .env("RTK_FAILPOINTS", "server.peer.staged=error")
+            .output()
+            .unwrap();
+        assert!(!interrupted.status.success());
+        assert_eq!(std::fs::read(&config).unwrap(), pins);
+        step(&server.machine, &[&add[..], &files, &told].concat());
+        assert_ne!(std::fs::read(&config).unwrap(), pins);
         let (before_restart, _) = next.split_once("rtkd server run").unwrap();
         assert!(
             before_restart.contains("With journal witnessing enabled"),
