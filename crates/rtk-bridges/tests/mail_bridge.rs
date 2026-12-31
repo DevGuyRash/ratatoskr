@@ -553,6 +553,54 @@ async fn scenario() {
     .await;
 }
 
+/// The title and reply have different authors. Only the reply has fresh consent (§3.9, §12.9).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mail_leaves_out_a_thread_title_when_its_authors_consent_is_too_old() {
+    use mailparse::MailHeaderMap;
+    use rtk_types::{DurationMs, Param, SecurityBounds, defaults::Value};
+
+    let _serial = SERIAL.lock().await;
+    let clock = world::OffsetClock::default();
+    let s = Scenario::on(Arc::new(clock.clone()), Platform::Email).await;
+    let registration = s.adopted().await;
+    let mut bounds = SecurityBounds::default();
+    bounds
+        .set(
+            Param::ConsentFreshness,
+            Value::Duration(DurationMs::from_mins(1)),
+        )
+        .unwrap();
+    s.member
+        .endpoint
+        .configure_security_bounds(bounds)
+        .await
+        .unwrap();
+    s.opts_in(&s.alice, &s.a).await;
+    let thread = s
+        .alice
+        .endpoint
+        .create_thread(s.space, "Private title".into())
+        .await
+        .unwrap();
+    for endpoint in [&s.bob.endpoint, &s.member.endpoint] {
+        sdk::eventually(endpoint, || async {
+            endpoint.thread_announcement(s.space, thread).await.is_ok()
+        })
+        .await;
+    }
+    s.pass_time(&clock, DurationMs::from_mins(2)).await;
+    s.bob_opts_in().await;
+    s.says_in(thread, &s.bob, &s.b, "public reply").await;
+    let report = s.bridge.mirror_pass(&registration).await.unwrap();
+    assert_eq!(report.posted, 1, "{report:?}");
+    let sent = s.raw_mails();
+    let mail = mailparse::parse_mail(&sent[0]).unwrap();
+    assert_eq!(
+        mail.headers.get_first_value("Subject").as_deref(),
+        Some("Ratatoskr message")
+    );
+}
+
 /// Relay-sealed mail (PRD §17.6, §4.11): the attacher's certificate reaches the bridge in the
 /// sealed announcement, the bridge encrypts each mirrored message to the key Alice's live
 /// mail-encryption binding names in it, which she alone can read, and once that binding is

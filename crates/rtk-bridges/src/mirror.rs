@@ -336,6 +336,12 @@ impl<T: PlatformTransport> Bridge<T> {
             bridge_platforms: [config.platform.name().to_owned()].into(),
             ..Default::default()
         };
+        let freshness = self
+            .endpoint
+            .security_bounds()
+            .await
+            .map_err(mapped)?
+            .consent_freshness();
         let may = |author: &PrincipalId| {
             evaluate_derivative_export_kind(
                 self.endpoint.now(),
@@ -348,7 +354,7 @@ impl<T: PlatformTransport> Bridge<T> {
                     thread,
                 },
                 Some(config.id),
-                rtk_types::defaults::CONSENT_FRESHNESS,
+                freshness,
             ) == Ok(DerivativeExportDecision::Allowed)
         };
         Ok(authors.into_iter().filter(may).collect())
