@@ -3962,6 +3962,9 @@ pub(crate) fn burn_sources(ctx: &Ctx<'_>, source: MessageRef) -> Result<()> {
                 after = Some(key);
             }
         }
+        crate::lineage::end_with(ctx, original, |made| {
+            ctx.tx.put(WORK, &seq_key(made.space, made.seq), &made)
+        })?;
         for kind in [SOURCE, TEXT_SOURCE] {
             if kind == TEXT_SOURCE && !everywhere {
                 continue;

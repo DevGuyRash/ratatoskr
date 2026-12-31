@@ -176,26 +176,62 @@ impl Drop for StandingNotice {
     }
 }
 
-fn plain_notice(header: &rtk_proto::PublicHeader, body: &SealedBody) -> bool {
+/// Whether a notice can be handed to somebody who comes later. What it names beside its text goes
+/// along: other messages by their references, which open nothing, and files by their keys, whose bytes
+/// the server gives only to whoever was there. A quote would show what was said before, and the key of
+/// a file with an end of its own would outlast that end (§7.9).
+fn can_be_handed(header: &rtk_proto::PublicHeader, body: &SealedBody) -> bool {
     header.kind == Kind::Notice
-        && header.audience == rtk_proto::Audience::ThreadSubscribers
         && matches!(body.payload, Payload::Notice(_))
-        && body.mentions.is_empty()
-        && body.attachments.is_empty()
         && body.quote.is_none()
         && body.effect_key.is_none()
-        && body.refs.is_empty()
-        && body.reply_to.is_none()
-        && body.lineage.derived_from.is_empty()
+        && !body.has_timed_attachments()
 }
 
-pub(crate) fn standing_notices(ctx: &Ctx<'_>, space: SpaceId) -> Result<Vec<StandingNotice>> {
+fn is_addressed(header: &rtk_proto::PublicHeader, to: PrincipalId) -> bool {
+    match &header.audience {
+        rtk_proto::Audience::ThreadSubscribers => true,
+        rtk_proto::Audience::Principals(named) => named.contains(&to),
+    }
+}
+
+/// How many notices that are in force a newcomer was not given, and until when the last one is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct LeftOut {
+    count: u32,
+    until: Timestamp,
+}
+
+/// [`LeftOut`] of this device, by space.
+const LEFT_OUT: &str = "standing-notices-left-out";
+
+/// The notices in force that `to` is addressed by, and what of them cannot be handed over.
+pub(crate) fn standing_notices(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    to: PrincipalId,
+) -> Result<(Vec<StandingNotice>, Option<LeftOut>)> {
     let mut notices = Vec::new();
+    let mut left_out: Option<LeftOut> = None;
     for notice in active_notices(ctx, space)? {
         let held = receive::held(ctx.tx, notice.message)?;
         let plaintext = receive::held_plaintext(ctx.tx, &held)?;
         let body = crate::store::stored_body(&plaintext)?;
-        if plain_notice(&held.header.statement, &body) {
+        if !is_addressed(&held.header.statement, to) {
+            continue;
+        }
+        if crate::burn::redacted(ctx.tx, notice.message)?
+            || !can_be_handed(&held.header.statement, &body)
+        {
+            let before = left_out.unwrap_or(LeftOut {
+                count: 0,
+                until: notice.expiry,
+            });
+            left_out = Some(LeftOut {
+                count: before.count.saturating_add(1),
+                until: before.until.max(notice.expiry),
+            });
+        } else {
             notices.push(StandingNotice {
                 author: held.sender,
                 header: held.header,
@@ -204,7 +240,28 @@ pub(crate) fn standing_notices(ctx: &Ctx<'_>, space: SpaceId) -> Result<Vec<Stan
             });
         }
     }
-    Ok(notices)
+    Ok((notices, left_out))
+}
+
+/// Keep how many notices this device was not given, to say so (§14.7).
+pub(crate) fn keep_left_out(
+    tx: &Tx<'_>,
+    space: SpaceId,
+    left_out: Option<LeftOut>,
+) -> Result<()> {
+    match left_out {
+        Some(left_out) => {
+            rtk_env::log::note!(
+                Info,
+                rtk_env::log::Step::Admission,
+                "some standing notices were not handed to this device",
+                space,
+                count = u64::from(left_out.count)
+            );
+            tx.put(LEFT_OUT, space.as_bytes(), &left_out)
+        }
+        None => tx.delete(LEFT_OUT, space.as_bytes()),
+    }
 }
 
 pub(crate) fn install_notices(
@@ -213,6 +270,7 @@ pub(crate) fn install_notices(
     commit: Seq,
     notices: &[StandingNotice],
 ) -> Result<()> {
+    let me = ctx.principal()?;
     let mut active = BTreeSet::new();
     for notice in notices {
         let at = crate::sequencer::verify_item(ctx, &notice.annotation)?;
@@ -224,7 +282,8 @@ pub(crate) fn install_notices(
             || at.seq >= commit
             || !active.insert(message)
             || notice.header.digest()? != at.header_digest
-            || !plain_notice(header, &body)
+            || !can_be_handed(header, &body)
+            || !is_addressed(header, me)
             || !crate::facts::load(ctx.tx, notice.author)?.is_some_and(|facts| {
                 facts
                     .keys_of(header.sender_device)
@@ -838,6 +897,7 @@ pub(crate) fn apply_sequenced(
     }
     crate::mention::track(ctx.tx, record.space, header.statement.thread, sender)?;
     crate::derivation::record(ctx, message, sender, body)?;
+    crate::lineage::record(ctx, message, at, &header.statement, body)?;
     if own && !history_only {
         // The copy is sequenced whatever becomes of the note about it, and has to be known here
         // for as long as it is held anywhere.
@@ -3548,6 +3608,18 @@ impl Endpoint {
     }
 
     /// The notices in force in a space: not expired, not cancelled, not burned.
+    /// How many notices in force in `space` this device was not given when it came, because they quote
+    /// what was said before or have a file that ends by itself. Whoever posted one can post it again.
+    pub async fn notices_left_out(&self, space: SpaceId) -> Result<u32> {
+        self.run(move |ctx| {
+            let left_out = ctx.tx.get::<LeftOut>(LEFT_OUT, space.as_bytes())?;
+            Ok(left_out
+                .filter(|left_out| left_out.until > ctx.now)
+                .map_or(0, |left_out| left_out.count))
+        })
+        .await
+    }
+
     pub async fn notices(&self, space: SpaceId) -> Result<Vec<NoticeView>> {
         self.run_changed(move |ctx| active_notices(ctx, space))
             .await

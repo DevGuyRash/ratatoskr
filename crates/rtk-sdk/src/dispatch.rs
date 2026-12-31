@@ -1070,6 +1070,15 @@ pub(crate) fn retire_local(ctx: &Ctx<'_>, message: MessageRef, cause: LocalBurn)
     Ok(())
 }
 
+/// Let the next upkeep decide about `message`, even if nobody opens it.
+pub(crate) fn retire_later(tx: &Tx<'_>, message: MessageRef) -> Result<()> {
+    tx.put(
+        PENDING_LOCAL,
+        &seq_key(message.space, message.seq),
+        &message,
+    )
+}
+
 /// Recheck affected copies through the normal burn gate, including when
 /// disconnected. A hold can move the deletion time while the copy waits.
 pub(crate) fn schedule_tightening(
@@ -1187,6 +1196,19 @@ fn check_retention(
     }
     if crate::burn_sync::hidden(ctx, message.space, message.seq)? {
         return Ok(Err(Outcome::NotVisible));
+    }
+    if held.has_content() && crate::lineage::outlived(ctx, message)? {
+        if ctx.preview.is_some() {
+            return Ok(Err(Outcome::TargetBurned));
+        }
+        retire_local(ctx, message, LocalBurn::Source)?;
+        // A floor or a hold can keep the bytes a while longer.
+        let kept = receive::held(ctx.tx, message)?.has_content();
+        return Ok(Err(if kept {
+            Outcome::NotVisible
+        } else {
+            Outcome::TargetBurned
+        }));
     }
     let Some(record) = space::find(ctx.tx, message.space)? else {
         return Ok(Err(Outcome::NotVisible));

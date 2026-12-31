@@ -2177,6 +2177,32 @@ fn defer_held_prepared(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
     Ok(())
 }
 
+/// The key update after a burn does not wait for what [`source_hidden`] holds back, up to a day: a text
+/// that was sealed and is not at the broker is sealed again behind the update (§8.1).
+fn defer_hidden(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
+    if let Some(entry) = first_hidden(ctx, space)?
+        && matches!(entry.state, EntryState::Prepared { .. })
+        && crate::transmission::can_recall(ctx, &entry)?
+        && !crate::transparent::went_public(ctx, space)?
+    {
+        queue_again(ctx, entry)?;
+    }
+    Ok(())
+}
+
+/// The first open message of `space`, if it waits for a burn that is ahead of the log.
+fn first_hidden(ctx: &Ctx<'_>, space: SpaceId) -> Result<Option<OutboxEntry>> {
+    if !crate::burn_sync::any_waiting(ctx.tx)? {
+        return Ok(None);
+    }
+    Ok(match first_open(ctx, space)? {
+        Some(entry) if matches!(entry.kind, EntryKind::Message) && source_hidden(ctx, &entry)? => {
+            Some(entry)
+        }
+        _ => None,
+    })
+}
+
 pub(crate) fn prepare_entry(
     ctx: &mut Ctx<'_>,
     record: &mut SpaceRecord,
@@ -2897,17 +2923,25 @@ fn erase(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
         return Ok(());
     }
     defer_held_prepared(ctx, space)?;
+    defer_hidden(ctx, space)?;
     // Drain earlier sends through the bounded send window before linking the update. Bulk
     // preparation here would encrypt the whole offline backlog inside one send transaction.
     if let Some(entry) = first_open(ctx, space)?
         && (!matches!(entry.state, EntryState::Queued)
-            || !matches!(
-                entry_gate(ctx, &entry)?,
-                SendGate::Paused(_) | SendGate::Waiting(_)
-            ))
+            || !(source_hidden(ctx, &entry)?
+                || matches!(
+                    entry_gate(ctx, &entry)?,
+                    SendGate::Paused(_) | SendGate::Waiting(_)
+                )))
     {
         return Ok(());
     }
+    rtk_env::log::note!(
+        Info,
+        rtk_env::log::Step::Client,
+        "the keys that sealed a burned message are renewed",
+        space
+    );
     let mut record = space::load(ctx.tx, space)?;
     record.erasure_pending = false;
     let header = commit_header(ctx, &mut record)?;
@@ -3095,6 +3129,15 @@ fn sendable<T>(
         }
         if closed(ctx)? {
             continue;
+        }
+        // What waits for a burn is not tried again, so only this read shows that its last try did not
+        // arrive, and that others may go ahead of it.
+        if before_read.is_some()
+            && let Some(entry) = first_hidden(ctx, space.space)?
+            && !session.is_some_and(|reading| reading.reserved.contains(&entry.id))
+            && !crate::transmission::settling(ctx.tx, entry.id)?
+        {
+            crate::transmission::absent(ctx, &entry, before_read)?;
         }
         hold_unsent(ctx, space.space)?;
         // A device-key rotation goes first; a space whose leaf already took the new key waits

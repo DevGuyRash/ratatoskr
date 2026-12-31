@@ -1148,6 +1148,15 @@ impl Endpoint {
         .await
     }
 
+    /// The spaces whose content may go into a briefing.
+    pub async fn briefed_spaces(&self) -> Result<Vec<SpaceId>> {
+        self.run(|ctx| {
+            let spaces = briefed_spaces(ctx)?;
+            Ok(spaces.into_iter().map(|record| record.space).collect())
+        })
+        .await
+    }
+
     /// The notices in force in the spaces whose content may go into a briefing (§14.7).
     pub async fn briefing_notices(&self) -> Result<Vec<(SpaceId, crate::NoticeView)>> {
         self.run_changed(|ctx| {

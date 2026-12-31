@@ -2182,6 +2182,11 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
             {
                 crate::space_close::apply(ctx, &annotation, &header, sender)?;
                 crate::request_close::record(ctx, &annotation, &header, sender)?;
+                crate::space_management::floor_claimed(
+                    ctx.tx,
+                    message,
+                    header.statement.claimed_state_change,
+                )?;
             }
         }
         Sequenced::Accepted { id, annotation } => {
@@ -2189,6 +2194,11 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
                 if entry.meta.kind == rtk_types::Kind::External {
                     crate::bridge_approval::note_external(ctx.tx, message)?;
                 }
+                crate::space_management::floor_claimed(
+                    ctx.tx,
+                    message,
+                    entry.meta.claimed_state_change,
+                )?;
                 settle_own(ctx, entry, annotation)?;
             }
         }

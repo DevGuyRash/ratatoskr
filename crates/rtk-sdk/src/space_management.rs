@@ -3,6 +3,7 @@ use crate::endpoint::{Ctx, with_mls};
 use crate::space::{self, SpaceRecord};
 use crate::state_control::Author;
 use crate::{Compose, Endpoint, OutboxId, Result, SdkError, SpaceKind, SpacePolicy};
+use rtk_env::log::{Step, note};
 use rtk_mls::{Group, GroupPolicy};
 use rtk_policy::{TemplateDocument, TemplatePolicy};
 use rtk_proto::{ControlPayload, HeaderBurnClass, Payload, Signed};
@@ -22,6 +23,9 @@ const NATIVE_COMMIT: &str = "native-space-commit";
 /// The signed statement travels with the space, even after restore or handover.
 /// Broker generations also count unrelated changes, so cannot serve as this receipt.
 const SETTLED: &str = "settled-space-policy";
+/// Where a header last claimed a higher retention floor, by space, until this device compared the
+/// broker's envelope with the one that holds here.
+const FLOOR_CLAIMED: &str = "claimed-retention-floor";
 /// How long one round takes at most over the commits that were cut off.
 const FINISHING: std::time::Duration = std::time::Duration::from_secs(30);
 /// Pending commits the daemon retries concurrently per pass.
@@ -1069,6 +1073,9 @@ impl Endpoint {
         space: SpaceId,
         budget: std::time::Duration,
     ) -> Result<()> {
+        let claim = self
+            .run(move |ctx| floor_to_compare(ctx, &space::load(ctx.tx, space)?))
+            .await?;
         let snapshot: rtk_broker::retention_policy::Current = client
             .request(&rtk_broker::retention_policy::Read { space }, budget)
             .await?;
@@ -1112,6 +1119,7 @@ impl Endpoint {
                 crate::join::apply_listing(ctx, &record, Some(&stored), &mut policy)?;
                 if snapshot.retention == Some(retention) && stored == policy {
                     ctx.tx.put(SETTLED, space.as_bytes(), &revision)?;
+                    floor_compared(ctx.tx, space, claim)?;
                     return Ok(None);
                 }
                 // The broker fences on its own generation, which a listing or floor change
@@ -1138,7 +1146,7 @@ impl Endpoint {
             )
             .await?;
         let _: rtk_broker::wire::AuthorityAck = frame.open()?;
-        self.settle_publication(space, change).await?;
+        self.settle_publication(space, change, claim).await?;
         self.await_policy_notice(space, generation).await
     }
 
@@ -1173,10 +1181,13 @@ impl Endpoint {
                 for record in space::all(ctx.tx)? {
                     let space = record.space;
                     let revision = record.policy_statement.statement.generation;
+                    let claim = floor_to_compare(ctx, &record)?;
                     // Creation publishes the initial policy separately.
                     if !record.is_operational()
-                        || revision == Generation(1)
-                        || ctx.tx.get::<Generation>(SETTLED, space.as_bytes())? == Some(revision)
+                        || claim.is_none()
+                            && (revision == Generation(1)
+                                || ctx.tx.get::<Generation>(SETTLED, space.as_bytes())?
+                                    == Some(revision))
                     {
                         continue;
                     }
@@ -1185,15 +1196,15 @@ impl Endpoint {
                     {
                         continue;
                     }
-                    changes.push((space, revision));
+                    changes.push((space, revision, claim));
                 }
                 Ok(changes)
             })
             .await?;
         let made = changes.len();
-        changes.retain(|(space, _)| self.inner.read_to_end.contains(space, None));
+        changes.retain(|(space, ..)| self.inner.read_to_end.contains(space, None));
         let mut left = made - changes.len();
-        for (space, change) in changes {
+        for (space, change, claim) in changes {
             let Err(error) = self.publish_managed_policy(client, space).await else {
                 continue;
             };
@@ -1201,15 +1212,21 @@ impl Endpoint {
             let refused = publication_refused(&outcome);
             tracing::warn!(target: "rtk_service", %space, %outcome, refused, "the broker was not given a changed space policy");
             match refused {
-                true => self.settle_publication(space, change).await?,
+                true => self.settle_publication(space, change, claim).await?,
                 false => left += 1,
             }
         }
         Ok(left)
     }
     /// An answer for an older snapshot cannot settle a newer revision.
-    async fn settle_publication(&self, space: SpaceId, change: Generation) -> Result<()> {
+    async fn settle_publication(
+        &self,
+        space: SpaceId,
+        change: Generation,
+        claim: Option<Seq>,
+    ) -> Result<()> {
         self.run(move |ctx| {
+            floor_compared(ctx.tx, space, claim)?;
             if let Some(record) = space::find(ctx.tx, space)?
                 && record.policy_statement.statement.generation == change
             {
@@ -1448,6 +1465,45 @@ fn raised_floor(
     let floor = next.envelope()?.retention.floor();
     Ok((floor > current.envelope()?.retention.floor())
         .then_some(rtk_proto::StateChange::RaiseRetentionFloor(floor)))
+}
+
+/// The broker cannot read a policy change, so it keeps whatever floor a header claims until an
+/// administrator publishes an envelope that was chosen after it (§8.3). A change that is void here
+/// brings no revision to publish, such as the later of two that were made at once. So a claim itself
+/// has every administrator's device compare, and the broker drops what no member shows.
+pub(crate) fn floor_claimed(
+    tx: &crate::store::Tx<'_>,
+    message: rtk_types::MessageRef,
+    claim: Option<rtk_proto::StateChange>,
+) -> Result<()> {
+    if matches!(claim, Some(rtk_proto::StateChange::RaiseRetentionFloor(_))) {
+        tx.put(FLOOR_CLAIMED, message.space.as_bytes(), &message.seq)?;
+    }
+    Ok(())
+}
+
+/// The claim that this device can compare now. While it may have missed a change, it cannot say that
+/// the claimed floor is void.
+fn floor_to_compare(ctx: &Ctx<'_>, record: &SpaceRecord) -> Result<Option<Seq>> {
+    if !administers(&record.policy, ctx.principal()?, ctx.now)
+        || crate::missed::any(ctx.tx, record.space)?
+    {
+        return Ok(None);
+    }
+    ctx.tx.get(FLOOR_CLAIMED, record.space.as_bytes())
+}
+
+fn floor_compared(tx: &crate::store::Tx<'_>, space: SpaceId, claim: Option<Seq>) -> Result<()> {
+    if claim.is_some() && tx.get(FLOOR_CLAIMED, space.as_bytes())? == claim {
+        note!(
+            Info,
+            Step::Broker,
+            "the broker's retention envelope was compared after a claimed floor",
+            space
+        );
+        tx.delete(FLOOR_CLAIMED, space.as_bytes())?;
+    }
+    Ok(())
 }
 
 pub(crate) fn apply(
@@ -2063,64 +2119,15 @@ impl Endpoint {
                 let crate::outbox::EntryKind::Commit(purpose) = entry.kind else {
                     return Err(crate::store::corrupt("native commit entry"));
                 };
-                let mut rotation = None;
-                let mut consents = Vec::new();
-                let mut permissions = Vec::new();
-                let (adds, removes, welcome) = match *purpose {
-                    space::CommitPurpose::Remove { device } => (vec![], vec![device], vec![]),
-                    space::CommitPurpose::Update => (vec![], vec![], vec![]),
-                    space::CommitPurpose::Rotate(ref rotated) => {
-                        rotation = Some(rotated.clone());
-                        (vec![], vec![], vec![])
-                    }
-                    space::CommitPurpose::Add {
-                        ref consent,
-                        ref welcome,
-                        candidate,
-                        replaces,
-                        ..
-                    } => {
-                        let facts = crate::facts::load(ctx.tx, candidate)?
-                            .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
-                        let certificate = facts
-                            .chain
-                            .iter()
-                            .find(|entry| {
-                                consent
-                                    .verify(&entry.certificate.statement.device_key)
-                                    .is_ok()
-                            })
-                            .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?
-                            .certificate
-                            .clone();
-                        // The device's consent goes with it: the evidence of its admission the
-                        // space's sequencer gives the broker homing its principal (§4.6).
-                        if let Some(permission) = ctx.tx.get(
-                            "identity-join-permission",
-                            &crate::native_broker::permission_key(consent)?,
-                        )? {
-                            permissions.push(permission);
-                        }
-                        consents.push((**consent).clone());
-                        (
-                            vec![certificate],
-                            replaces.into_iter().collect(),
-                            welcome.clone(),
-                        )
-                    }
-                };
-                Ok(Ok(rtk_broker::wire::MembershipCommit {
-                    device_generation: generation,
+                let sealed = rtk_proto::SendMessage {
+                    file_instruction: None,
+                    audit: None,
                     header,
                     mls,
-                    adds,
-                    removes,
-                    welcome,
-                    rotation,
-                    consents,
-                    permissions,
-                    rests_on: crate::outbox::commit_basis(ctx.tx, id)?,
-                }))
+                    device_generation: generation,
+                    parent_proof: None,
+                };
+                crate::native_broker::membership_commit(ctx, id, *purpose, sealed).map(Ok)
             })
             .await?;
         let commit = match commit {

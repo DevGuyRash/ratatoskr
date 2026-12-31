@@ -172,6 +172,18 @@ pub(crate) async fn assemble(
             .fact(&notice.expiry.saturating_since(now));
         active_notices.push(Item::new(own).quote(format!("{}: {}", notice.scope, notice.text)));
     }
+    for space in endpoint.briefed_spaces().await.map_err(domain)? {
+        let left_out = endpoint.notices_left_out(space).await.map_err(domain)?;
+        if left_out > 0 {
+            let own = Own::new("in ").fact(&space);
+            let own = transparent
+                .name(space, own)
+                .await?
+                .say(", notices in force from before this device came that it was not given: ")
+                .fact(&u64::from(left_out));
+            active_notices.push(Item::new(own));
+        }
+    }
     let mut followed_registers = Vec::new();
     let (registers, more_registers) = endpoint
         .followed_register_page(MAX_ITEMS)

@@ -223,6 +223,9 @@ struct Handoff {
     hole: Option<Seq>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     restrictions: Option<missed::Page>,
+    /// How many notices in force could not be handed over with it (§14.7).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    notices_left_out: Option<crate::ops::LeftOut>,
 }
 impl rtk_proto::Statement for Handoff {
     fn statement_class(&self) -> StatementClass {
@@ -656,7 +659,11 @@ fn mandatory(
     state: State,
     roster: &[DeviceCertificate],
 ) -> Result<(Handoff, Vec<crate::ops::StandingNotice>)> {
-    let notices = crate::ops::standing_notices(ctx, space)?;
+    let to = (roster.iter())
+        .find(|member| member.device == newcomer)
+        .ok_or(Outcome::NotAdmitted)?
+        .principal;
+    let (notices, notices_left_out) = crate::ops::standing_notices(ctx, space, to)?;
     let present: BTreeSet<PrincipalId> = roster.iter().map(|member| member.principal).collect();
     let mut departed = Vec::new();
     let mut authors = signers(ctx, &state)?;
@@ -683,6 +690,7 @@ fn mandatory(
             departed,
             labels,
             roots,
+            notices_left_out,
             restrictions: None,
             missed: missed::stated(ctx.tx, space, u64::MAX)?,
             hole: missed::hole(ctx.tx, space)?,
@@ -907,6 +915,7 @@ pub(crate) fn accept(
     crate::request_close::install(ctx.tx, space, &state.requests)?;
     install(ctx, space, &state)?;
     crate::ops::install_notices(ctx, space, commit, &notices)?;
+    crate::ops::keep_left_out(ctx.tx, space, handoff.notices_left_out)?;
     crate::capability::handed(ctx.tx, &space::load(ctx.tx, space)?, commit)?;
     crate::bridge_approval::replace(ctx.tx, space, commit, &state.bridges)?;
     for (&device, &binding) in &state.bridge_admissions {
