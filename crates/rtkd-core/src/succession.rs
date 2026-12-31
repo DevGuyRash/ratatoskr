@@ -37,7 +37,7 @@ fn refusal(error: BrokerError) -> Error {
                 "Resolve the outstanding evidence gaps on the original server before transferring this space. Do not repeat the outside actions."
             }
             Outcome::CapabilityAbsent => {
-                "The operator must provide live E1 durability, one conversation or group plus any private notebooks, the original local or PostgreSQL journals, single coordination and at most 4096 positions. Remove bootstrap_kt for the new server. Object journals, federation, external witnesses and operator inclusion proofs cannot move with this command."
+                "The operator must provide live E1 durability, one conversation or group plus any private notebooks, the original local or PostgreSQL journals, and single coordination. Remove bootstrap_kt for the new server. Object journals, federation, external witnesses and operator inclusion proofs cannot move with this command."
             }
             Outcome::Fenced | Outcome::JournalUnavailable => {
                 "The storage operator must supply the live primary, both complete journals, the original place and the current generation. A backup, a missing position or a conflicting history cannot be used."
@@ -104,7 +104,7 @@ pub async fn operator(
                 rtk_broker::selected_succession(&config, space, selection)
                     .await
                     .map_err(refusal)?;
-            let through = offer.statement.proposal.history.len();
+            let through = offer.statement.proposal.tip().0;
             let files = offer.statement.files.map(
                 |files| serde_json::json!({"withheld":files.withheld,"missing":files.missing}),
             );

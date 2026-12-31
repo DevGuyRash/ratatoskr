@@ -199,6 +199,16 @@ fn check_history(
     }
     let (mut policy, devices, mut statement) =
         membership(ctx, proposal, &record, decided_at, inspection)?;
+    let mut page = rtk_broker::succession::PageCheck::default();
+    let mut compare = |n, seen: &rtk_proto::DeliveryAnnotation| -> Result<()> {
+        if seen.seq != Seq(n) {
+            return Err(HistoryGap::Different { position: n }.into());
+        }
+        if let Some((first, false)) = page.observe(proposal, seen).map_err(refused)? {
+            return Err(HistoryGap::Different { position: first.0 }.into());
+        }
+        Ok(())
+    };
     // Check the entire overlap first. A difference early in it must not
     // be hidden by a matching last item or by unequal advertised lengths.
     // A joiner can vouch only for its own stay, starting at its Welcome.
@@ -206,9 +216,7 @@ fn check_history(
         let annotation =
             receive::shown(ctx.tx, space, Seq(n))?.ok_or(HistoryGap::Unverified { position: n })?;
         let seen = sequencer::verify_item(ctx, &annotation)?;
-        if seen.seq != Seq(n) || !proposal.contains(seen).map_err(refused)? {
-            return Err(HistoryGap::Different { position: n }.into());
-        }
+        compare(n, seen)?;
     }
     let tip = statement.anchor.seq;
     if allow_carried
@@ -226,9 +234,7 @@ fn check_history(
                 },
             )?;
             let seen = sequencer::verify_item(ctx, &annotation)?;
-            if seen.seq != Seq(n) || !proposal.contains(seen).map_err(refused)? {
-                return Err(HistoryGap::Different { position: n }.into());
-            }
+            compare(n, seen)?;
         }
         if !ctx
             .tx

@@ -1740,8 +1740,21 @@ async fn long_tail(controls: bool) {
     owner.publish_space(&a.client, space).await.unwrap();
     joins(&a, &b, space).await;
     name_successor(&a, space).await;
+    if controls {
+        // More than the former 4096-position maximum, through the actual
+        // sequencer. Keep the first and last authenticated pages in scope.
+        for _ in 0..4096 {
+            a.say(space, "before the checkpoint").await;
+        }
+    }
     let agreed = a.say(space, "last common message").await;
-    b.sees(space, agreed, &["last common message"]).await;
+    if controls {
+        sdk::eventually(&b.member.endpoint, || async {
+            b.member.endpoint.space_info(space).await.unwrap().cursor >= agreed
+        }).await;
+    } else {
+        b.sees(space, agreed, &["last common message"]).await;
+    }
     b.client.stop().await.unwrap();
     if controls {
         let before = owner.space_info(space).await.unwrap();
@@ -1778,6 +1791,11 @@ async fn long_tail(controls: bool) {
         })
         .await;
         let proposal = world.propose(space, SECOND).await.unwrap();
+        assert!(proposal.tip().0 > 4096);
+        assert!(proposal.pages.len() > 2);
+        let mut changed = proposal.clone();
+        changed.pages.values_mut().nth(1).unwrap()[0] ^= 1;
+        assert!(owner.approve_succession(changed, None).await.unwrap_err().explanation().is_some());
         let offer = rtk_proto::Signed::sign(
             rtk_broker::succession::Offer {
                 files: None,
@@ -1797,6 +1815,8 @@ async fn long_tail(controls: bool) {
                 .await
                 .unwrap(),
         ];
+        assert!(reports.iter().all(|report| report.statement.verified_through.is_some()
+            && report.statement.records.len() < 512));
         let draft = rtk_sdk::FreshDraft {
             offer,
             reports,

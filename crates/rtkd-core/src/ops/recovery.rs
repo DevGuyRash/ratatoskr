@@ -1253,9 +1253,9 @@ async fn succession(
         .as_ref()
         .map(|p| {
             format!(
-                "{} This build can transfer at most {} message and notice positions.",
+                "{} Voters check message and notice positions in pages of up to {}.",
                 p.rule(),
-                rtk_broker::succession::MAX_ITEMS
+                rtk_broker::succession::PAGE
             )
         })
         .unwrap_or_default();

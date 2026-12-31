@@ -751,7 +751,7 @@ async fn group_journey(env: Env) {
         plan["guidance"].as_str().unwrap().contains("2 of the 3"),
         "{plan}"
     );
-    assert!(plan["guidance"].as_str().unwrap().contains("4096"));
+    assert!(plan["guidance"].as_str().unwrap().contains("pages"));
     // A departure after publication changes the MLS epoch, not the electorate.
     // Both voters must know the removal before they lose the old server.
     let still_inside = async |member: &Daemon| {

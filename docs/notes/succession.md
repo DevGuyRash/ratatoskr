@@ -16,7 +16,7 @@ Use a standalone server, single coordinator, original SQLite or PostgreSQL store
 
 1. The operator prepares a replacement configuration using the same state directory and stores. Under `[state]` add `successor = 2` and omit `bootstrap_kt`. Use a different positive number for each candidate. Run `rtk operator succession --config replacement.toml` to prepare its key in `sequencer-2` and give the printed broker ID to the creator through a trusted channel. Keep that key available independently of the old signing key.
 2. The creator of a direct conversation or a group administrator runs `rtk space successors SPACE --name BROKER_ID` while the original service is available. Repeat the flag for up to eight candidates. This replaces the whole list. Use `--clear` to withdraw it. The creator has no extra administration rights. Members check `rtk space successors SPACE` after publication.
-3. Keep one original unrotated device in the space per voter and a separated confirmation channel ready. All voters need every position since admission. The proposal covers at most 4,096 positions. Every erased position needs its verified burn record. A missing or conflicting end requires the fresh appointment procedure below.
+3. Keep one original unrotated device in the space per voter and a separated confirmation channel ready. All voters need every position since admission. The signed proposal binds pages of up to 128 positions and keeps recent positions individually. A member checks every position since admission against those digests. History reports retain the signed admission, the end of the verified pages and the remaining signed records. A disagreement inside an older page requires a checkpoint before that page. Every erased position needs its verified burn record. A missing or conflicting end requires the fresh appointment procedure below.
 
 The files of earlier messages move with them (PRD §18.4). Only the old server can read which message uses which file, so its key seals that state to the new server while the space is transferred. Keep the old `broker.seed` in the state directory until the replacement serves. If it moved, for example with a separate home service, name its directory as `former_seed` under `[state]` in the replacement configuration. If the key is lost, the takeover goes on and every file of an earlier message is withheld. If one file is missing or damaged, that file alone is withheld. Neither holds up the messages or the other files, and the replacement checks its inventory again at every start. Files that had already ended are not counted as lost.
 
@@ -35,7 +35,7 @@ addresses = ["10.0.0.7"]
 
 This also needs the old `broker.seed` at the takeover, whose key vouches for the replacement. See [derived copies](derived-copies.md).
 
-The file inventory comes into being with a new space. An older space without one cannot prove that nothing is missing and cannot move. There is no automatic backfill. Use a new conversation.
+The file inventory comes into being with a new space. The register commits to bounded pages by content hash. Losing a referenced page stops the move. An older flat inventory splits on its next change. An older space without one cannot prove that nothing is missing and cannot move. There is no automatic backfill. Use a new conversation.
 
 ## Groups
 

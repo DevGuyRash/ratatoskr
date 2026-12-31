@@ -2,7 +2,7 @@
 //! A history is evidence, never a vote. The serving policy and devices
 //! must come from the original stores or the member's own MLS state.
 
-use super::{Appointment, Devices, MAX_ITEMS, Proposal, denied, fenced};
+use super::{Appointment, Devices, PageCheck, Proposal, denied, fenced};
 use crate::{BrokerResult, SpacePolicy};
 use rtk_crypto::{KeyClass, StatementClass, VerifyingKey};
 use rtk_delivery::{SuccessionStatement, SuccessionVote};
@@ -40,6 +40,10 @@ pub struct History {
     pub device: DeviceId,
     pub inspection: [u8; 32],
     pub settings: [u8; 32],
+    /// After the signed admission, the signer independently verified every
+    /// complete page through this boundary in the named inspection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_through: Option<Seq>,
     pub records: Vec<SignedAnnotation>,
     pub admission: Option<Admission>,
     pub conflict: Option<(SignedAnnotation, SignedAnnotation)>,
@@ -133,7 +137,7 @@ impl Proposal {
         let mut records = BTreeMap::new();
         let mut admissions = BTreeMap::new();
         let mut settings = None;
-        let mut through = Seq(MAX_ITEMS as u64);
+        let mut through = Seq(u64::MAX);
         let mut end = inspected.anchor.seq;
         let mut start = signers.previous.last().map_or(Seq(1), |(end, _)| *end);
         let mut fork = None;
@@ -187,19 +191,28 @@ impl Proposal {
                     return Err(invalid());
                 }
             }
+            let mut page = PageCheck::default();
+            if let Some(end) = history.verified_through
+                && (end <= expected || !self.pages.contains_key(&end) || !self.pages.contains_key(&expected))
+            {
+                return Err(fenced());
+            }
             for annotation in &history.records {
                 let at = annotation.verify(&signers.key(annotation.statement.seq))?;
                 if at.space != self.space
                     || at.seq != expected
                     || at.seq.0 == 0
-                    || at.seq.0 > MAX_ITEMS as u64
+                    || at.seq.0 == u64::MAX
                     || at.generation > self.authority.generation
                 {
                     return Err(fenced());
                 }
                 expected = Seq(at.seq.0 + 1);
-                if at.seq <= inspected.anchor.seq && !self.contains(at)? {
-                    earlier(&mut different, at.seq);
+                if at.seq == first.seq && let Some(end) = history.verified_through {
+                    expected = Seq(end.0 + 1);
+                }
+                if at.seq <= inspected.anchor.seq && let Some((start, false)) = page.observe(self, at)? {
+                    earlier(&mut different, start);
                 }
                 if let Some(old) = records.insert(at.seq, at.clone())
                     && !old.same_item(at)
@@ -217,7 +230,7 @@ impl Proposal {
                     || b.space != self.space
                     || a.seq.0 == 0
                     || a.seq > b.seq
-                    || b.seq.0 > MAX_ITEMS as u64
+                    || b.seq.0 == u64::MAX
                     || a.generation > self.authority.generation
                     || b.generation > self.authority.generation
                 {
@@ -236,6 +249,11 @@ impl Proposal {
         }
         if let Some(position) = fork {
             through = through.min(Seq(position.0 - 1));
+        }
+        // A partial page is not a checkpoint. Never silently certify
+        // its unchecked positions, including after a signed fork.
+        if through < self.paged_through() {
+            through = self.pages.range(..=through).next_back().map_or(Seq(0), |(end, _)| *end);
         }
         // The first voter present vouches for the earlier stretch by
         // its verified Welcome. Later Welcome states are compared by
@@ -482,9 +500,6 @@ pub(crate) async fn original_work(
                         .is_some()
                     {
                         return Err(fenced());
-                    }
-                    if attempts.len() >= MAX_ITEMS {
-                        return Err(crate::BrokerError::refused(Outcome::Overloaded));
                     }
                     attempts.push(OriginalAttempt {
                         request: r.request_id,

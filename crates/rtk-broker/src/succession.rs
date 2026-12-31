@@ -354,7 +354,10 @@ impl Plan {
 
 /// Only metadata digests travel to voters. Every position must be
 /// accounted for, including messages erased under a verified burn.
-pub const MAX_ITEMS: usize = 4096;
+pub const PAGE: usize = 128;
+// Retain exact position comparisons for recent disagreements, including
+// an incomplete final page and the last two completed pages.
+const RECENT: usize = 2 * PAGE;
 /// Keep the signed proof inside the bounded command and session frames.
 pub const MAX_VOTES: usize = 128;
 
@@ -367,6 +370,10 @@ pub struct Proposal {
     pub successor: VerifyingKey,
     pub authority: JournalHead,
     pub evidence: JournalHead,
+    /// The end of each complete page and the digest of all its positions.
+    /// Both the pages and the individual tail are in the signed anchor.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pages: BTreeMap<Seq, [u8; 32]>,
     pub history: Vec<[u8; 32]>,
 }
 
@@ -427,28 +434,47 @@ fn item(
     )?)
 }
 
+fn page_digest(items: &[[u8; 32]]) -> BrokerResult<[u8; 32]> {
+    Ok(tagged_digest("ratatoskr.succession.page/1", items)?)
+}
+
+/// One sequential comparison. No item from an incomplete page can certify
+/// the page. A voter starts at its own admission, always a page boundary.
+#[derive(Default)]
+pub struct PageCheck {
+    items: Vec<[u8; 32]>,
+}
+
+impl PageCheck {
+    /// None while a page is incomplete, otherwise its first position and verdict.
+    pub fn observe(&mut self, proposal: &Proposal, at: &DeliveryAnnotation) -> BrokerResult<Option<(Seq, bool)>> {
+        let seq = at.seq;
+        if at.space != proposal.space || seq.0 == 0 {
+            return Err(fenced());
+        }
+        let hash = item(at.space, seq, at.generation, at.header_digest, at.delivered_at, at.epoch)?;
+        let last = proposal.paged_through();
+        if seq > last {
+            let index = usize::try_from(seq.0 - last.0 - 1).map_err(|_| fenced())?;
+            return Ok(Some((seq, proposal.history.get(index) == Some(&hash))));
+        }
+        self.items.push(hash);
+        if self.items.len() > PAGE { return Err(fenced()); }
+        let Some(digest) = proposal.pages.get(&seq) else { return Ok(None) };
+        let start = Seq(seq.0.checked_sub(self.items.len() as u64 - 1).ok_or_else(fenced)?);
+        let matches = page_digest(&self.items)? == *digest;
+        self.items.clear();
+        Ok(Some((start, matches)))
+    }
+}
+
 impl Proposal {
-    /// Check the common parts of the signed annotation. Wake grants and franking tags
-    /// can differ between recipients.
-    pub fn contains(&self, annotation: &DeliveryAnnotation) -> BrokerResult<bool> {
-        let Some(index) = annotation
-            .seq
-            .0
-            .checked_sub(1)
-            .and_then(|i| usize::try_from(i).ok())
-        else {
-            return Ok(false);
-        };
-        Ok(annotation.space == self.space
-            && self.history.get(index)
-                == Some(&item(
-                    self.space,
-                    annotation.seq,
-                    annotation.generation,
-                    annotation.header_digest,
-                    annotation.delivered_at,
-                    annotation.epoch,
-                )?))
+    fn paged_through(&self) -> Seq {
+        self.pages.last_key_value().map_or(Seq(0), |(end, _)| *end)
+    }
+
+    pub fn tip(&self) -> Seq {
+        Seq(self.paged_through().0.saturating_add(self.history.len() as u64))
     }
 
     /// Supply the actual policy and devices held locally. The broker uses its fenced
@@ -469,10 +495,18 @@ impl Proposal {
             || self.evidence.scope != scope
             || generation == Generation(0)
             || self.evidence.generation != generation
-            || self.history.is_empty()
-            || self.history.len() > MAX_ITEMS
+            || self.tip().0 == 0
+            || self.tip().0 == u64::MAX
+            || self.history.len() >= RECENT + PAGE
         {
             return Err(denied());
+        }
+        let mut previous = 0;
+        for end in self.pages.keys() {
+            if end.0 == 0 || end.0 - previous > PAGE as u64 {
+                return Err(denied());
+            }
+            previous = end.0;
         }
         let (electorate, required) = plan.quorum(&policy.lock)?.required()?;
         if self.selection.voters.len() != required || !self.selection.voters.is_subset(&electorate)
@@ -530,7 +564,7 @@ impl Proposal {
             new_broker: successor,
             generation: generation.next().ok_or_else(fenced)?,
             anchor: Anchor {
-                seq: Seq(self.history.len() as u64),
+                seq: self.tip(),
                 hash: tagged_digest("ratatoskr.succession.direct", &(self, policy, devices))?,
             },
         })
@@ -839,9 +873,6 @@ async fn checkpoint<P: JournalApplier, J: JournalStore>(
         // The primary rechecks the unchanged tip again under the transfer lock.
         require_intact_tip(Seq(count), decision.statement.anchor.seq)?;
     }
-    if count > MAX_ITEMS as u64 {
-        return Err(BrokerError::refused(Outcome::CapabilityAbsent));
-    }
     // Departures are read limits, not admissions. A group may lose ordinary
     // members, but a voter must not have had another device that could have
     // voted separately. The roster caches only recent departures. Check
@@ -872,7 +903,19 @@ async fn checkpoint<P: JournalApplier, J: JournalStore>(
             .collect::<BTreeMap<_, _>>();
         Some(std::sync::Arc::new(devices))
     };
-    let mut history = Vec::with_capacity(count as usize);
+    let mut pages = BTreeMap::new();
+    let joins = source.roster.members.values().map(|entry| entry.joined_at.0.max(1)).collect::<BTreeSet<_>>();
+    let mut history = Vec::with_capacity(PAGE);
+    let mut append = |n: u64, hash| -> BrokerResult<()> {
+        history.push(hash);
+        // Leave a tail of individual hashes for the most recent checkpoint.
+        // An admission is always a page of its own, even after a burn.
+        if n <= count.saturating_sub(RECENT as u64) && (history.len() == PAGE || joins.contains(&n) || joins.contains(&(n+1))) {
+            pages.insert(Seq(n), page_digest(&history)?);
+            history.clear();
+        }
+        Ok(())
+    };
     let mut erased = None;
     for n in 1..=count {
         let seq = Seq(n);
@@ -887,18 +930,18 @@ async fn checkpoint<P: JournalApplier, J: JournalStore>(
                     erased.insert(burns::load(primary, authority, compute, auth, &source).await?)
                 }
             };
-            history.push(
+            append(n,
                 burns
                     .remove(&seq)
                     .ok_or(HistoryGap::Unverified { position: n })?,
-            );
+            )?;
             continue;
         };
         if row.generation > auth.generation {
             return Err(HistoryGap::Unverified { position: n }.into());
         }
         let voters = voters.clone();
-        history.push(
+        append(n,
             compute
                 .submit(move || -> BrokerResult<_> {
                     let record = LogRecord::decode(&row.ciphertext)?;
@@ -929,7 +972,7 @@ async fn checkpoint<P: JournalApplier, J: JournalStore>(
                     )
                 })?
                 .await??,
-        );
+        )?;
     }
     if erased.is_some_and(|others| !others.is_empty()) {
         return Err(fenced());
@@ -1004,6 +1047,7 @@ async fn checkpoint<P: JournalApplier, J: JournalStore>(
         successor,
         authority: auth,
         evidence: proof,
+        pages,
         history,
     };
     proposal.statement(&source.policy, &source.devices)?;
