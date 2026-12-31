@@ -527,21 +527,22 @@ impl crate::BrokerClient {
         &self,
         query: rtk_proto::endpoint_feeds::FeedQuery,
     ) -> Result<CustodianPage> {
-        // Where this device publishes the space's policy, its grants are signed before they are
-        // asked for. Without them the custodian refuses, which is the answer to a failure here.
-        if let [space] = query.spaces.as_slice()
-            && let Err(error) = self.endpoint.align_broker_rights(self, *space).await
-        {
-            tracing::debug!(target: "rtk_sdk", outcome = %rtk_types::HasOutcome::outcome(&error), "grants not published anew");
-        }
         // A publisher that has yet to sign what just changed does so within moments, and what it
         // signed may still be on its way here. Ask the same question again until then.
         let until = tokio::time::Instant::now() + GRANTS_WAIT;
         let mut changes = self.endpoint.changes();
         loop {
             changes.borrow_and_update();
+            // Where this device publishes the space's policy, its grants are signed before they
+            // are asked for. Without them the custodian refuses, which answers a failure here.
+            if let [space] = query.spaces.as_slice()
+                && let Err(error) = self.endpoint.align_broker_rights(self, *space).await
+            {
+                tracing::debug!(target: "rtk_sdk", outcome = %rtk_types::HasOutcome::outcome(&error), "grants not published anew");
+            }
             let (page, known) = self.custodian_page(query.clone()).await?;
-            if known || tokio::time::Instant::now() >= until {
+            // A reader that did not ask for the grants needs none.
+            if known || query.control_after.is_none() || tokio::time::Instant::now() >= until {
                 return Ok(page);
             }
             tokio::select! {

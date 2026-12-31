@@ -1625,3 +1625,85 @@ async fn a_service_holds_a_credential_of_its_own_and_is_given_none() {
         supervisor.shutdown().await.unwrap();
     }
 }
+
+/// §7.11 step 3. A member's custodian learns who may use secrets in a space, and what is stopped
+/// there, from what the space's owner signed and the broker sequenced. The member's own endpoint
+/// only carries it. The owner's program keeps it current by itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_members_custodian_gets_the_spaces_own_word_on_rights_and_stops() {
+    use rtk_proto::custody::{AndonScope, UseGrants};
+    use rtk_proto::endpoint_feeds::{FeedQuery, FeedSnapshot, verified};
+    use rtk_types::Seq;
+
+    let world = deployment::Deployment::start().await;
+    let held = || KeyCustody::PrincipalHeld;
+    let human = world.member(9601, PrincipalKind::Human, held()).await;
+    let agent = world.member(9602, PrincipalKind::Agent, held()).await;
+    let a = Party::start(&world, human, None).await;
+    let b = Party::start(&world, agent, None).await;
+    sdk::introduce(&a.member, &b.member).await;
+    let space = team(&world, &a, &[&b]).await;
+    let sequencer = b.endpoint().sequencer_key(space).await.unwrap();
+    // What a custodian of `party` would be given, checked the way it checks it.
+    let read = async |party: &Party| -> Option<UseGrants> {
+        let query = FeedQuery {
+            control_after: Some(Seq(0)),
+            nonce: rtk_crypto::sha256(&[party.member.device.as_bytes()[0]]),
+            device: party.member.device,
+            spaces: vec![space],
+            cursors: vec![],
+        };
+        let page = party.client.custodian_feed(query.clone()).await.unwrap();
+        let signed: rtk_proto::Signed<FeedSnapshot> =
+            rtk_codec::from_slice(&page.snapshot).unwrap();
+        let head = verified(&signed, &query, &sequencer)
+            .unwrap()
+            .custody
+            .as_ref()?;
+        let anchor = &head.anchor.statement;
+        head.anchor.verify(&head.members[&anchor.issuer].1).unwrap();
+        assert_eq!(anchor.issuer, a.member.device, "only the owner publishes");
+        let shown = page.openings?;
+        assert_eq!(shown.grants.digest().unwrap(), anchor.grants);
+        for mark in &head.controls {
+            mark.open(&shown.controls[&mark.seq]).unwrap();
+        }
+        Some(shown.grants)
+    };
+    let me = b.member.principal;
+
+    // The owner's own custodian asks first. From then on the owner's program keeps the grants.
+    assert!(read(&a).await.is_some());
+    eventually("grants without the agent", || async {
+        read(&b)
+            .await
+            .is_some_and(|grants| !grants.users.contains_key(&me))
+    })
+    .await;
+    confer(&a, &b, space, &["secret:use"]).await;
+    eventually("grants that name the agent", || async {
+        read(&b)
+            .await
+            .is_some_and(|grants| grants.users.contains_key(&me) && grants.stops.is_empty())
+    })
+    .await;
+    let stop = rtk_proto::AndonControl::StopExecution;
+    let scope = AndonScope::Principal(me);
+    for raised in [true, false] {
+        a.endpoint()
+            .andon(space, scope, stop, raised)
+            .await
+            .unwrap();
+        a.client.flush();
+        eventually("the stop as the owner signed it", || async {
+            read(&b).await.is_some_and(|grants| {
+                let stopped = grants.stops.get(&scope);
+                stopped.is_some_and(|stop| stop.stop_execution) == raised
+            })
+        })
+        .await;
+    }
+    for party in [a, b] {
+        party.stop().await;
+    }
+}
