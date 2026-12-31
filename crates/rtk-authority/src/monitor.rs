@@ -449,7 +449,10 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         let mut latest = std::collections::BTreeMap::new();
         for binding in bindings {
             if binding.principal() == principal
-                && binding.role() == rtk_proto::BindingRole::RecoverySigner
+                && matches!(
+                    binding.role(),
+                    rtk_proto::BindingRole::RecoverySigner | rtk_proto::BindingRole::Controller
+                )
             {
                 let id = binding.key().id()?;
                 let slot = latest.entry(id).or_insert(binding);
@@ -495,7 +498,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
                 rtk_env::log::note!(
                     Warn,
                     rtk_env::log::Step::Admission,
-                    "invalid recovery status sources",
+                    "invalid external key status sources",
                     principal
                 );
                 continue;
@@ -519,7 +522,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             rtk_env::log::note!(
                 Info,
                 rtk_env::log::Step::Admission,
-                "staged journaled recovery role and status watch",
+                "staged journaled external role and status watch",
                 principal
             );
         }

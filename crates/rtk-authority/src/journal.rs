@@ -268,6 +268,77 @@ fn walk(
     })
 }
 
+/// A service without an endpoint verifier still authenticates detached
+/// two-way grants before it starts monitoring their keys (§4.11).
+fn replay_grants(
+    entries: &[JournaledIdentity],
+    context: &IdentityContext<'_>,
+    now: rtk_types::Timestamp,
+) -> Result<rtk_identity::IdentityState> {
+    use rtk_identity::{JournalPoint, StatementState};
+    use rtk_proto::{BindingRole, ControllerStatementBody};
+    let state = rtk_identity::replay_identity(entries, context, now)?;
+    let mut bindings = Vec::new();
+    for grant in &state.statements {
+        let ControllerStatementBody::RoleBinding(role) = &grant.statement.statement.body else {
+            continue;
+        };
+        if !matches!(grant.state, StatementState::Applied { .. })
+            || !matches!(
+                role.role,
+                BindingRole::Controller | BindingRole::RecoverySigner
+            )
+        {
+            continue;
+        }
+        let point = JournalPoint {
+            position: grant.position,
+            at: grant.sequenced_at,
+        };
+        let Some(set) = state
+            .history
+            .iter()
+            .rev()
+            .find(|version| version.point < point)
+        else {
+            continue;
+        };
+        for entry in entries
+            .iter()
+            .take_while(|entry| entry.position < grant.position)
+        {
+            if let IdentityEvent::Record(IdentityRecord::BindingEvidence {
+                principal,
+                statement,
+                evidence,
+            }) = &entry.event
+                && *principal == context.owner
+                && *statement == grant.digest
+                && let Ok(binding) = rtk_identity::RecoveryRoleUse::verified_grant(
+                    &grant.statement,
+                    evidence,
+                    &set.set,
+                    role.role,
+                )
+            {
+                bindings.push(binding.effective_from(point));
+                break;
+            }
+        }
+    }
+    if bindings.is_empty() {
+        return Ok(state);
+    }
+    Ok(rtk_identity::replay_identity(
+        entries,
+        &IdentityContext {
+            bindings: &bindings,
+            ..*context
+        },
+        now,
+    )?)
+}
+
 impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, K> {
     /// What this authority learned from `principal`'s journal about its device set.
     pub async fn device_history(&self, principal: PrincipalId) -> Result<DeviceHistory> {
@@ -286,28 +357,8 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         principal: PrincipalId,
         entries: &[JournaledIdentity],
     ) -> Result<Option<JournalStanding>> {
-        self.follow_journal_with(principal, entries, |entries, context, now| {
-            let state = rtk_identity::replay_identity(entries, context, now)?;
-            let mut bindings = Vec::new();
-            for grant in &state.statements {
-                if !matches!(grant.state,rtk_identity::StatementState::Applied{..}) ||
-                   !matches!(&grant.statement.statement.body,rtk_proto::ControllerStatementBody::RoleBinding(role) if role.role == rtk_proto::BindingRole::RecoverySigner) {
-                    continue;
-                }
-                let Some(set) = state.history.iter().rev().find(|version| version.point.position < grant.position) else { continue };
-                for entry in entries.iter().take_while(|entry| entry.position < grant.position) {
-                    if let IdentityEvent::Record(IdentityRecord::BindingEvidence {principal: owner,statement,evidence}) = &entry.event
-                        && *owner == principal && *statement == grant.digest
-                        && let Ok(binding) = rtk_identity::RecoveryRoleUse::grant(&grant.statement,evidence,&set.set) {
-                        bindings.push(binding.effective_from(rtk_identity::JournalPoint { position: grant.position, at: grant.sequenced_at }));
-                        break;
-                    }
-                }
-            }
-            if bindings.is_empty() { return Ok(state); }
-            Ok(rtk_identity::replay_identity(entries, &IdentityContext{bindings:&bindings,..*context}, now)?)
-        })
-        .await
+        self.follow_journal_with(principal, entries, replay_grants)
+            .await
     }
 
     /// The deployment supplies the evidence and authenticator checks it shares with

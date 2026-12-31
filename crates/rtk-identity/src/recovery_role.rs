@@ -105,7 +105,8 @@ impl RecoveryRoleUse {
         Self::verified_grant(signed, evidence, set, BindingRole::RecoverySigner)
     }
 
-    pub(crate) fn verified_grant(
+    /// A detached controller or recovery grant, checked against its authorizing set.
+    pub fn verified_grant(
         signed: &SignedControllerStatement,
         evidence: &BindingEvidence,
         set: &ControllerSet,
@@ -115,7 +116,12 @@ impl RecoveryRoleUse {
         let ControllerStatementBody::RoleBinding(role) = &signed.statement.body else {
             return Err(IdentityError::PolicyDenied);
         };
-        if role.role != expected {
+        if role.role != expected
+            || !matches!(
+                expected,
+                BindingRole::Controller | BindingRole::RecoverySigner
+            )
+        {
             return Err(IdentityError::PolicyDenied);
         }
         let key = &role.key;
