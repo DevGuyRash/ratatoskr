@@ -153,6 +153,25 @@ pub(crate) fn start(ctx: &mut Ctx<'_>, device: DeviceId) -> Result<()> {
     Ok(())
 }
 
+/// Only this endpoint knows which side of a staged key switch signs
+/// local confirmations. Never accept an arbitrary historical key.
+pub(crate) fn confirming_key(ctx: &Ctx<'_>, current: VerifyingKey) -> Result<VerifyingKey> {
+    let installed = ctx.inner.keys().verifying_key();
+    if installed != current
+        && load(ctx.tx)?.is_some_and(|pending| {
+            pending.rotation.old_key == installed && pending.rotation.new_key == current
+        })
+    {
+        rtk_env::log::note!(
+            Debug,
+            rtk_env::log::Step::Enrollment,
+            "checking local confirmation with the installed key while rotation awaits activation"
+        );
+        return Ok(installed);
+    }
+    Ok(current)
+}
+
 /// Whether nothing may be sealed or sent in `space` now: its leaf holds the new key of a
 /// rotation this endpoint has not taken into use yet.
 pub(crate) fn holds(tx: &Tx<'_>, space: SpaceId) -> Result<bool> {

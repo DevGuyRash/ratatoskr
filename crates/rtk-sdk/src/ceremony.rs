@@ -944,12 +944,29 @@ pub fn complete(
     separation: Separation,
     now: Timestamp,
 ) -> Result<CeremonyLabel> {
+    complete_with(proposal, confirmation, devices, separation, now, None)
+}
+
+fn complete_with(
+    proposal: &Proposal,
+    confirmation: &Signed<CeremonyConfirmation>,
+    devices: &DeviceSet,
+    separation: Separation,
+    now: Timestamp,
+    local: Option<&Ctx<'_>>,
+) -> Result<CeremonyLabel> {
     let confirmed = &confirmation.statement;
     let device = devices
         .device(confirmed.device)
         .filter(|device| device.is_active())
         .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
-    confirmation.verify(&device.current_key())?;
+    let key = match local {
+        Some(ctx) if confirmed.device == ctx.inner.device => {
+            crate::device_rotation::confirming_key(ctx, device.current_key())?
+        }
+        _ => device.current_key(),
+    };
+    confirmation.verify(&key)?;
     if devices.principal() != proposal.principal {
         return Err(SdkError::Outcome(Outcome::PolicyDenied));
     }
@@ -1019,7 +1036,14 @@ pub(crate) fn complete_own(
     let devices = crate::facts::load(ctx.tx, principal)?
         .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?
         .device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
-    let label = complete(proposal, confirmation, &devices, separation, ctx.now)?;
+    let label = complete_with(
+        proposal,
+        confirmation,
+        &devices,
+        separation,
+        ctx.now,
+        Some(ctx),
+    )?;
     if label == CeremonyLabel::Separated {
         separated_device(ctx, principal, confirmation.statement.device)?;
     }

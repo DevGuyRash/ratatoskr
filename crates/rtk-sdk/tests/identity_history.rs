@@ -1812,6 +1812,34 @@ async fn a_key_change_that_was_never_journaled_does_not_hide_the_code() {
     assert!(devices(&held).contains(&new.id));
 }
 
+/// A pending rotation is already in the journal. The device still uses
+/// its installed key until a session opens with the next one (§4.5).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_local_ceremony_uses_the_installed_key_until_the_switch() {
+    let met = Met::new([9_654]).await;
+    let alice = &met.alice;
+    let endpoint = &alice.endpoint;
+    let setup = endpoint.prepare_recovery_handoff().await.unwrap().unwrap();
+    assert!(endpoint.journal_first_code(&met.a).await.unwrap());
+    let rotate = rtk_sdk::identity_ops::IdentityDecision::RotateDevice {
+        device: alice.device,
+    };
+    let proposal = endpoint.prepare_identity_decision(rotate).await.unwrap();
+    let confirmation = common::confirmed(alice, proposal).await;
+    endpoint
+        .confirm_identity(&met.a, proposal, confirmation)
+        .await
+        .unwrap();
+    let changes = endpoint.device_rotations(alice.principal).await.unwrap();
+    assert_eq!(changes[0].old_key, endpoint.device_key());
+    let confirmation = common::confirmed(alice, setup).await;
+    let code = endpoint.take_recovery_handoff(confirmation).await.unwrap();
+    assert_eq!(
+        RecoveryCode::from_bytes(&code).unwrap().verifying_key(),
+        endpoint.recovery_signer().await.unwrap().unwrap()
+    );
+}
+
 /// §4.6: a server that takes the first code and does not show it in the journal has not recorded it.
 /// Nobody would ever accept that code, so no further device is let in on it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
