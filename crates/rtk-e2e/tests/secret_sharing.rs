@@ -329,6 +329,7 @@ async fn withdrawn_meanwhile() {
     let reply = person
         .daemon
         .call::<ops::SecretPut>(&SecretPutRequest {
+            mint: None,
             source: Default::default(),
             metadata: serde_json::from_value(metadata).unwrap(),
             generate: None,
@@ -603,6 +604,7 @@ async fn giving_and_ending() {
     // authored this message. None of its requests can end the gift.
     let message = message_of(&person, space, handle).await;
     let rotation = SecretPutRequest {
+        mint: None,
         source: Default::default(),
         metadata: serde_json::from_value(credential(
             space,
@@ -1074,6 +1076,7 @@ async fn giving_and_ending() {
         .daemon
         .call::<ops::Preflight>(&PreflightRequest {
             action: PreflightAction::Secret(SecretPutRequest {
+                mint: None,
                 source: Default::default(),
                 metadata: serde_json::from_value(proposal.clone()).unwrap(),
                 generate: None,

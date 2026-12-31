@@ -22,7 +22,7 @@ pub(crate) mod recipients;
 pub(crate) mod relay;
 pub(crate) use creation::finish_exchange;
 pub(crate) use creation::origin as creation_origin;
-pub use creation::{CreationDecision, activation_decision};
+pub use creation::{Creation, CreationDecision, activation_decision};
 
 pub(crate) fn require_native(endpoint: &crate::endpoint::EndpointRuntime) -> Result<()> {
     if matches!(endpoint.enrolls_as(), crate::endpoint::EnrollAs::Bridge(_)) {
@@ -716,9 +716,14 @@ async fn prepare_put(
         .copied()
         .filter(|recipient| !local || *recipient != principal)
         .collect();
-    let created = match (metadata.origin, input.generate, &input.exchange) {
-        (IngestOrigin::Import | IngestOrigin::ImportFromDevice, None, None) => None,
-        (IngestOrigin::Generate, Some(spec), None) if metadata.value_len == 0 => {
+    let created = match (
+        metadata.origin,
+        input.generate,
+        &input.exchange,
+        &input.mint,
+    ) {
+        (IngestOrigin::Import | IngestOrigin::ImportFromDevice, None, None, None) => None,
+        (IngestOrigin::Generate, Some(spec), None, None) if metadata.value_len == 0 => {
             let spec = creation::generate_spec(spec);
             if !spec.creates(metadata.kind) {
                 return Err(Error::refused(
@@ -728,9 +733,16 @@ async fn prepare_put(
             }
             Some(creation::Creation::Generate(spec))
         }
-        (IngestOrigin::Exchange, None, Some(exchange)) if metadata.value_len > 0 => Some(
+        (IngestOrigin::Exchange, None, Some(exchange), None) if metadata.value_len > 0 => Some(
             creation::Creation::Exchange(creation::exchange_target(exchange)?),
         ),
+        (IngestOrigin::Exchange, None, None, Some(mint))
+            if metadata.value_len == 0 && !remote_entry =>
+        {
+            Some(creation::Creation::Mint(Box::new(
+                creation::mint_target(mint, &metadata, &context).await?,
+            )))
+        }
         _ => {
             return Err(Error::refused(
                 Outcome::PolicyDenied,
@@ -738,7 +750,11 @@ async fn prepare_put(
             ));
         }
     };
-    if others.is_empty() && created.is_none() && !remote_entry {
+    // These rest on what the custodian itself checks of the person's decision.
+    if others.is_empty()
+        && matches!(created, None | Some(creation::Creation::Mint(_)))
+        && !remote_entry
+    {
         let custodian = peer(&context)?;
         if custodian.needs_import_evidence(principal)? {
             recipients::check_import_device(&endpoint, custodian).await?;
@@ -1004,6 +1020,19 @@ async fn prepare_put(
         );
     }
     drop(_write);
+    if let Some(creation::Creation::Mint(target)) = &created {
+        // Nothing is uploaded here either, and nothing was asked of the issuer yet.
+        return crate::api::reported(
+            OperationId::SecretPut,
+            Outcome::CeremonyRequired,
+            Some(proposal.id),
+            Some(&format!(
+                "No token exists yet. Confirm this proposal on your separate device to have one issued with the key {:?}. It is usable here until {}.",
+                target.key_name,
+                policy.expires.rfc3339()
+            )),
+        );
+    }
     let connection = custodian.http_creator(principal).await?;
     let import = crate::ingest_http::HttpImport { creator, request };
     let plan = prepare_import(&connection, &import).await?;
@@ -1980,6 +2009,21 @@ fn bound_clause(
     }) {
         return Err(outside());
     }
+    // A person decides about each token a cloud provider issues with this key, and what they read
+    // names the account and the scope: the policy leaves no choice between two of either. The
+    // custodian answers with nothing but how the issuance went, which it charges.
+    let issues = manifest.id == "assertion-exchange";
+    let charged = charged || issues;
+    if issues
+        && input.parameters.values().any(|rule| {
+            !matches!(rule, rtk_api::dto::SecretParameterRule::Enumeration { values } if values.len() == 1)
+        })
+    {
+        return Err(Error::refused(
+            Outcome::PolicyDenied,
+            "a key that issues tokens names one account and one scope: put the key once for each",
+        ));
+    }
     let mut parameters = BTreeMap::new();
     for spec in operation.params {
         let given = input.parameters.get(spec.name);
@@ -2051,8 +2095,9 @@ fn bound_clause(
             kind,
         ) if matches!(kind, AdapterKind::Http | AdapterKind::Protocol)
             // A MAC goes nowhere but the sink its gate sends to, or the verdict it gives (§7.11
-            // "Where the output goes").
-            || operation.output == Some(rtk_secrets::custody::CryptoOutput::Mac) =>
+            // "Where the output goes"), and a signed assertion nowhere but the issuer.
+            || operation.output == Some(rtk_secrets::custody::CryptoOutput::Mac)
+            || issues =>
         {
             let normalized = rtk_net::Origin::parse(origin).map_err(domain)?;
             if !origin.starts_with("https://") || normalized.as_str() != origin {
@@ -2743,6 +2788,24 @@ async fn ceremony_inner(
         && confirmed.rendered == digest;
     let controllers = endpoint.endpoint().controller_set().await.map_err(domain)?;
     let grantees = pass_through_grantees(&record.policy);
+    let created = creation::activation_decision(&record.proposal.decision)?.1;
+    // The key a token is to be issued with, as it stands now.
+    let issuing = match created.as_ref().map(|created| &created.creation) {
+        Some(creation::Creation::Mint(target)) => {
+            let key = crate::bound_use::usable(&context, target.key).await?;
+            if key.policy.generation != target.generation
+                || key.policy.clause(&target.clause.name).map_err(domain)? != &target.clause
+            {
+                return Err(Error::refused(
+                    Outcome::PolicyDenied,
+                    "the issuing key was replaced after this was proposed: put the secret again",
+                ));
+            }
+            Some((key, target))
+        }
+        _ => None,
+    };
+    let mut issuers = std::collections::BTreeSet::new();
     let mut bound: BTreeMap<
         (String, rtk_types::PrincipalId),
         (
@@ -2773,6 +2836,26 @@ async fn ceremony_inner(
             now,
         )
         .map_err(|error| Error::refused(error.outcome(), "creator controller grant evidence"))?;
+        if let Some((held, target)) = &issuing
+            && grant.statement.handle == target.key
+        {
+            if grant.statement.expires != record.proposal.expiry
+                || !verified.permits(
+                    rtk_secrets::policy::ControllerGrantKind::Issue,
+                    &held.policy,
+                    endpoint.principal(),
+                    &target.clause,
+                    now,
+                )
+            {
+                return Err(Error::refused(
+                    Outcome::PolicyDenied,
+                    "controller grant to issue a token",
+                ));
+            }
+            issuers.insert(rtk_proto::KeyMaterial::Ed25519(key).id().map_err(domain)?);
+            continue;
+        }
         let clause = record
             .policy
             .clause(&grant.statement.use_name)
@@ -2816,7 +2899,9 @@ async fn ceremony_inner(
     let grants_by_use = bound;
     if grants_by_use
         .values()
-        .any(|(_, keys)| keys.len() < usize::from(controllers.use_threshold()))
+        .map(|(_, keys)| keys)
+        .chain(issuing.is_some().then_some(&issuers))
+        .any(|keys| keys.len() < usize::from(controllers.use_threshold()))
     {
         return Err(Error::refused(
             Outcome::CeremonyRequired,
@@ -2854,7 +2939,7 @@ async fn ceremony_inner(
             .map(|(grant, _)| grant)
             .collect(),
     };
-    let answer = match creation::activation_decision(&record.proposal.decision)?.1 {
+    let answer = match created {
         // An import becomes usable only through the custodian's own check of this ceremony.
         None => {
             let custodian = peer(&context)?;

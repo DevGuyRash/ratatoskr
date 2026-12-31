@@ -41,7 +41,8 @@ notify = [
 ]
 egress-proxy = ["rtk-custodian/egress-proxy"]
 adapter-aws = ["rtk-custodian/adapter-aws"]
-adapter-cloud = ["rtk-custodian/adapter-cloud"]
+# A token is issued by a use of a held key, which the daemon makes as `notify` does (§7.11).
+adapter-cloud = ["rtk-custodian/adapter-cloud", "notify"]
 adapter-crypto = ["rtk-custodian/adapter-crypto"]
 adapter-decrypt = ["rtk-custodian/adapter-decrypt"]
 adapter-git = ["rtk-custodian/adapter-git"]

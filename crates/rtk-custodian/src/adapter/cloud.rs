@@ -22,7 +22,8 @@ use rtk_secrets::issuance::{
 };
 use rtk_secrets::machine::AdmittedUse;
 use rtk_secrets::policy::{
-    ControllerEvidence, ControllerGrantKind, Destination, UseClause, VerifiedControllerGrant,
+    ControllerEvidence, ControllerGrantKind, Destination, ParameterRule, UseClause,
+    VerifiedControllerGrant,
 };
 use rtk_types::{DurationMs, Outcome, PrincipalId, Timestamp};
 use serde::{Deserialize, Serialize};
@@ -33,9 +34,6 @@ use zeroize::Zeroizing;
 /// extends it, 28 with Microsoft's continuous access evaluation
 /// (`docs/notes/cloud-token-issuers.md`).
 const LONGEST_TOKEN: DurationMs = DurationMs::from_mins(28 * 60);
-/// A new token's policy ends within this. Either provider's token lives an hour at least by default,
-/// often stated as a second less, and the policy must not outlast it.
-pub const SHORTEST_TOKEN: DurationMs = DurationMs::from_mins(59);
 /// Both providers take an assertion for an hour at most.
 const ASSERTION: DurationMs = DurationMs::from_mins(60);
 
@@ -228,6 +226,16 @@ impl Custodian {
         if caller != policy.creator || creator.principal != caller {
             return Err(Error::policy("only the key's creator issues with it"));
         }
+        // The grant below names the key's generation, and that names one account and one scope: the
+        // person who read the grant knows which.
+        if clause.parameters.iter().any(|(name, rule)| {
+            name != "content_sha256"
+                && !matches!(rule, ParameterRule::Enumeration(values) if values.len() == 1)
+        }) {
+            return Err(Error::policy(
+                "an issuing key names one account and one scope",
+            ));
+        }
         self.check_request(creator, &plan.exchange.child, &child)?;
         let approval = plan
             .exchange
@@ -241,12 +249,22 @@ impl Custodian {
                 .named
                 .iter()
                 .find(|evidence| evidence.named.statement.device == confirmed.device);
+            if confirmed.proposal != crate::ingest::proposal_id(&child.policy)? {
+                return Err(Outcome::CeremonyRequired.into());
+            }
+            let admitted = self
+                .inner
+                .import_device
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+                .filter(|pin| pin.principal == caller);
             self.deciding_device(
                 caller,
                 confirmed.device,
                 &approval.device_key,
                 evidence,
-                None,
+                admitted.as_ref(),
             )
             .await?
             .controllers

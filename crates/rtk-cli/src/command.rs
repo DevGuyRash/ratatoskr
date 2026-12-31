@@ -3799,6 +3799,7 @@ fn webhook_secret_invocation(mut request: SecretPutRequest) -> Result<Invocation
         || request.metadata.value_len != 0
         || request.generate.is_some()
         || request.exchange.is_some()
+        || request.mint.is_some()
     {
         return Err(SurfaceError::Malformed);
     }
@@ -3842,8 +3843,9 @@ fn secret_put_invocation(args: &SecretPutArgs) -> Result<Invocation, SurfaceErro
     if args.webhook_secret {
         return webhook_secret_invocation(request);
     }
-    // A generated value is created inside the custodian (§7.11 "generate"): nothing is read.
-    if request.generate.is_some() {
+    // A generated value is created inside the custodian (§7.11 "generate"), and a cloud provider's
+    // token arrives there: nothing is read.
+    if request.generate.is_some() || request.mint.is_some() {
         if request.metadata.value_len != 0 || args.value_file.is_some() {
             return Err(SurfaceError::Malformed);
         }

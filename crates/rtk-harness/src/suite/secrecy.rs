@@ -97,6 +97,7 @@ pub(super) fn projections(
         output.matches(&text).count() == 4 && canary.scan(output.as_bytes()).is_ok(),
     ));
     let meta = SecretPutRequest {
+        mint: None,
         source: Default::default(),
         metadata: SecretMetadataInput {
             recipient_devices: Default::default(),

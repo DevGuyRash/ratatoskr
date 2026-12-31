@@ -316,7 +316,7 @@ pub(super) async fn activation_evidence(
             || !matches!(
                 creation_origin(record)?,
                 IngestOrigin::Import | IngestOrigin::ImportFromDevice
-            )
+            ) && !super::creation::mints(record)?
         {
             return Ok((delivery, None));
         }

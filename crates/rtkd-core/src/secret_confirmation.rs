@@ -340,7 +340,7 @@ pub async fn confirm_device(state: &Path, reveal: bool) -> Result<()> {
         let confirmation = device.confirm(&mut input, &proposal).await?;
         return print_confirmation(&proposal, &confirmation, &[]);
     }
-    let (policy, _) = crate::ops::secret::activation_decision(&proposal.decision)?;
+    let (policy, created) = crate::ops::secret::activation_decision(&proposal.decision)?;
     // The grants are rendered and covered by the confirmed digest; they leave this device
     // only together with the human's confirmation of exactly this rendering.
     let mut grants = Vec::new();
@@ -375,6 +375,16 @@ pub async fn confirm_device(state: &Path, reveal: bool) -> Result<()> {
                     .map_err(super::custody::domain)?,
                 );
             }
+        }
+    }
+    if let Some(crate::ops::secret::Creation::Mint(target)) =
+        created.as_ref().map(|created| &created.creation)
+    {
+        for controller in &controller_keys(endpoint, keys.as_ref()).await? {
+            grants.push(
+                Signed::sign(target.grant(policy.creator, proposal.expiry), controller)
+                    .map_err(super::custody::domain)?,
+            );
         }
     }
     let (mut text, digest) = crate::ops::secret::render_activation(&proposal, &grants)?;

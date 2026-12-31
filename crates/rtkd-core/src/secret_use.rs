@@ -34,7 +34,7 @@ use rtk_sdk::{
 use rtk_secrets::policy::{ContainedForm, Destination, Parameter, UseClause, UseForm};
 use rtk_types::{
     AttemptId, CustodianClass, EffectClass, EnforcementClass, Generation, HasOutcome, MraClass,
-    Outcome, SecretUseDeniedReason, UseClass,
+    Outcome, SecretUseDeniedReason, Timestamp, UseClass,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -260,6 +260,15 @@ impl Asked {
             context.endpoint()?.enrolls_as(),
             matches!(clause.form, UseForm::Bound { .. }),
         )?;
+        if clause.name == rtk_custodian::settle::ISSUE {
+            return Err(Error::Explained {
+                outcome: Outcome::CeremonyRequired,
+                reason: format!(
+                    "a person decides about each token this key has issued: put the new secret with `origin: exchange` and `mint: {{\"key\": \"{}\"}}`, then confirm it on a separate device",
+                    input.handle
+                ),
+            });
+        }
         let built = match &clause.form {
             UseForm::Bound {
                 adapter, operation, ..

@@ -83,6 +83,9 @@ pub(crate) struct Inner {
     conformance_withheld: std::sync::atomic::AtomicBool,
     /// It is installed apart from its endpoint ([`Custodian::stand_apart`]).
     pub(crate) apart: std::sync::atomic::AtomicBool,
+    /// The device the service administrator admitted for its own decisions, where one is.
+    #[cfg(feature = "adapter-cloud")]
+    pub(crate) import_device: std::sync::RwLock<Option<crate::ingest::ImportDevice>>,
     /// Installed by the process owner before serving the daemon.
     pub feed_key: std::sync::OnceLock<rtk_crypto::VerifyingKey>,
     pub partners: std::sync::OnceLock<crate::feed::Partners>,
@@ -239,6 +242,8 @@ impl Custodian {
                     conformance,
                     conformance_withheld: Default::default(),
                     apart: Default::default(),
+                    #[cfg(feature = "adapter-cloud")]
+                    import_device: Default::default(),
                     bridge: Default::default(),
                     #[cfg(feature = "remote-custodian")]
                     remote_backup: Default::default(),
@@ -310,6 +315,8 @@ impl Custodian {
             conformance,
             conformance_withheld: Default::default(),
             apart: Default::default(),
+            #[cfg(feature = "adapter-cloud")]
+            import_device: Default::default(),
             bridge: Default::default(),
             #[cfg(feature = "remote-custodian")]
             remote_backup: Default::default(),
@@ -550,6 +557,17 @@ impl Custodian {
         self.inner
             .apart
             .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// The device the service administrator admitted ([`Custodian::activate_delivery`]), for the
+    /// decisions this custodian checks inside a use. Only the installed service may supply it.
+    #[cfg(feature = "adapter-cloud")]
+    pub fn admit_import_device(&self, device: Option<crate::ingest::ImportDevice>) {
+        *self
+            .inner
+            .import_device
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = device;
     }
 
     /// Take the keys this custodian's endpoint names for theirs, as a test's fixtures stand for

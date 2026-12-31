@@ -30,7 +30,7 @@ use zeroize::Zeroizing;
 
 /// The public keys the service administrator admitted for its own imports (§17.5).
 /// Read from the installation, never from the endpoint's delivery evidence.
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct ImportDevice {
     pub principal: rtk_types::PrincipalId,
     pub device: rtk_types::DeviceId,

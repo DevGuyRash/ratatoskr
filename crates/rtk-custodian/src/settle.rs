@@ -15,7 +15,10 @@ use zeroize::Zeroizing;
 /// The use name an `exchange` is bound under.
 pub(crate) const EXCHANGE: &str = "exchange";
 /// The use that has a cloud provider issue a token (`adapter/cloud.rs`).
-const ISSUE: &str = "bound:assertion-exchange:exchange";
+pub const ISSUE: &str = "bound:assertion-exchange:exchange";
+/// A new token's policy ends within this. Either provider's token lives an hour at least by default,
+/// often stated as a second less, and the policy must not outlast it.
+pub const SHORTEST_TOKEN: rtk_types::DurationMs = rtk_types::DurationMs::from_mins(59);
 
 /// What a completed [`ISSUE`] says where no sealed answer waits. The use shows only a phase.
 fn issued(output: &[u8]) -> AttemptReport {

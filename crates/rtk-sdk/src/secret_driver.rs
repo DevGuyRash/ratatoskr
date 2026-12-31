@@ -267,7 +267,9 @@ async fn confirmed(
         let mut signers = std::collections::BTreeSet::new();
         let mut first = None;
         for grant in bundle.grants.iter().filter(|grant| {
-            grant.statement.recipient == me && grant.statement.use_name == clause.name
+            grant.statement.kind == rtk_secrets::policy::ControllerGrantKind::PassThrough
+                && grant.statement.recipient == me
+                && grant.statement.use_name == clause.name
         }) {
             let Some(key) = controllers
                 .keys()

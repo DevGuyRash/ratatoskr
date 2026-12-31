@@ -575,6 +575,7 @@ pub async fn replace(
     match person
         .daemon
         .call::<ops::SecretPut>(&SecretPutRequest {
+            mint: None,
             source: Default::default(),
             metadata: serde_json::from_value(metadata).unwrap(),
             generate: None,

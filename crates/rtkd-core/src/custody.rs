@@ -2151,6 +2151,16 @@ impl Calls {
             .clone()
     }
 
+    /// The device the administrator of an installed service admitted, for the person's decisions
+    /// this custodian checks itself (§17.5).
+    fn admitted(&self) -> Result<Option<rtk_custodian::ingest::ImportDevice>> {
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        if let Some(installed) = &self.installed {
+            return crate::service::import_device(installed.service);
+        }
+        Ok(None)
+    }
+
     async fn answer(&self, bytes: &[u8]) -> Result<Answer> {
         use rtk_env::log::{self, Context, Step};
         let command = decode::<Command>(bytes);
@@ -2221,9 +2231,17 @@ impl Calls {
                     Answer::Refused(error.outcome)
                 }
             },
-            Ok(Command::Gate(call)) => Answer::Gate(Box::new(
-                rtk_custodian::serve::answer_gate(&self.custodian, *call).await,
-            )),
+            Ok(Command::Gate(call)) => {
+                #[cfg(feature = "adapter-cloud")]
+                if matches!(&*call, rtk_custodian::protocol::GateCall::Use(asked)
+                    if asked.passport.statement.use_name == rtk_custodian::settle::ISSUE)
+                {
+                    self.custodian.admit_import_device(self.admitted()?);
+                }
+                Answer::Gate(Box::new(
+                    rtk_custodian::serve::answer_gate(&self.custodian, *call).await,
+                ))
+            }
             Ok(Command::Activate {
                 creator,
                 handle,
@@ -2232,15 +2250,7 @@ impl Calls {
                 grants,
                 evidence,
             }) => {
-                #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-                let admitted = self
-                    .installed
-                    .as_ref()
-                    .map(|installed| crate::service::import_device(installed.service))
-                    .transpose()?
-                    .flatten();
-                #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-                let admitted = None;
+                let admitted = self.admitted()?;
                 Answer::Ingest(Box::new(
                     self.custodian
                         .activate_delivery(

@@ -1065,6 +1065,7 @@ async fn unusable_secret_forms_and_operations_are_absent_capabilities() {
         .call::<ops::Preflight>(
             &PreflightRequest {
                 action: PreflightAction::Secret(SecretPutRequest {
+                    mint: None,
                     source: Default::default(),
                     metadata: bound.clone(),
                     generate: None,
@@ -1111,6 +1112,7 @@ async fn unusable_secret_forms_and_operations_are_absent_capabilities() {
         .call::<ops::Preflight>(
             &PreflightRequest {
                 action: PreflightAction::Secret(SecretPutRequest {
+                    mint: None,
                     source: Default::default(),
                     metadata: veiled.clone(),
                     generate: None,
@@ -1146,6 +1148,7 @@ async fn unusable_secret_forms_and_operations_are_absent_capabilities() {
             .client
             .call::<ops::SecretPut>(
                 &SecretPutRequest {
+                    mint: None,
                     source: Default::default(),
                     metadata,
                     generate: None,
@@ -1312,6 +1315,7 @@ async fn a_bridge_uses_a_secret_through_a_bound_adapter_alone() {
     }
     for metadata in [contained, veiled, mixed] {
         let put = SecretPutRequest {
+            mint: None,
             source: Default::default(),
             metadata,
             generate: None,
@@ -1674,6 +1678,7 @@ async fn shared_shlink_pins_the_exact_server_in_the_activation_policy() {
                 .client
                 .call::<ops::SecretPut>(
                     &SecretPutRequest {
+                        mint: None,
                         source: Default::default(),
                         metadata,
                         generate: None,
@@ -1699,6 +1704,7 @@ async fn a_policy_that_charges_every_answer_declares_each_whole_alphabet() {
     metadata.policy.require_charged = true;
     let put = async |metadata: &SecretMetadataInput| {
         let request = SecretPutRequest {
+            mint: None,
             source: Default::default(),
             metadata: metadata.clone(),
             generate: None,
@@ -1747,6 +1753,7 @@ async fn uploaded_policy(daemon: &Daemon, metadata: SecretMetadataInput) -> UseP
         .client
         .call::<ops::SecretPut>(
             &SecretPutRequest {
+                mint: None,
                 source: Default::default(),
                 metadata,
                 generate: None,
@@ -1879,6 +1886,7 @@ async fn import_plan_uploads_directly_and_does_not_skip_activation() {
         .client
         .call::<ops::SecretPut>(
             &SecretPutRequest {
+                mint: None,
                 source: Default::default(),
                 metadata,
                 generate: None,
@@ -1950,6 +1958,7 @@ async fn a_stray_file_beside_the_policy_records_leaves_proposals_readable() {
         .client
         .call::<ops::SecretPut>(
             &SecretPutRequest {
+                mint: None,
                 source: Default::default(),
                 metadata: import_metadata(&up),
                 generate: None,
@@ -2015,6 +2024,7 @@ async fn import_preparation_rejects_an_excessive_ceiling_and_no_recipient() {
         .client
         .call::<ops::SecretPut>(
             &SecretPutRequest {
+                mint: None,
                 source: Default::default(),
                 metadata: input,
                 generate: None,
@@ -2037,6 +2047,7 @@ async fn import_preparation_rejects_an_excessive_ceiling_and_no_recipient() {
         .client
         .call::<ops::SecretPut>(
             &SecretPutRequest {
+                mint: None,
                 source: Default::default(),
                 metadata: input,
                 generate: None,
@@ -2327,6 +2338,7 @@ async fn a_configured_remote_custodian_serves_the_daemon_over_its_use_api() {
         .client
         .call::<ops::SecretPut>(
             &SecretPutRequest {
+                mint: None,
                 source: Default::default(),
                 metadata: import_metadata(&up),
                 generate: None,
@@ -2618,6 +2630,7 @@ async fn a_twin_without_signed_release_acceptance_is_absent() {
                 .client
                 .call::<ops::SecretPut>(
                     &SecretPutRequest {
+                        mint: None,
                         source: Default::default(),
                         metadata,
                         generate: None,

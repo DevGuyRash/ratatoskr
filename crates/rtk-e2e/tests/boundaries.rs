@@ -2027,6 +2027,7 @@ async fn generated_key(backend: common::Backend) {
     let refused = fixture
         .daemon
         .call::<ops::SecretPut>(&SecretPutRequest {
+            mint: None,
             source: Default::default(),
             metadata: serde_json::from_value(metadata).unwrap(),
             generate: Some(SecretGenerateInput::Token { bytes: 32 }),
@@ -2242,6 +2243,7 @@ async fn rotated_key(backend: common::Backend, interrupt: bool) {
     let early = fixture
         .daemon
         .call::<ops::SecretPut>(&SecretPutRequest {
+            mint: None,
             source: Default::default(),
             metadata: serde_json::from_value(metadata).unwrap(),
             generate: Some(SecretGenerateInput::Ed25519SigningKey {}),
@@ -2292,6 +2294,7 @@ async fn rotated_key(backend: common::Backend, interrupt: bool) {
     let second_rotation = fixture
         .daemon
         .call::<ops::SecretPut>(&SecretPutRequest {
+            mint: None,
             source: Default::default(),
             metadata: serde_json::from_value(second).unwrap(),
             generate: Some(SecretGenerateInput::Ed25519SigningKey {}),
@@ -3973,6 +3976,7 @@ async fn veiled_run(backend: common::Backend) {
             .daemon
             .call::<ops::Preflight>(&PreflightRequest {
                 action: PreflightAction::Secret(SecretPutRequest {
+                    mint: None,
                     source: Default::default(),
                     metadata: serde_json::from_value(
                         fixture.metadata(canary.value().len(), veiled),
@@ -4657,6 +4661,7 @@ async fn restore_takes_no_secret_before_it_replaces_the_store(backend: common::B
         fixture
             .daemon
             .call::<ops::SecretPut>(&SecretPutRequest {
+                mint: None,
                 source: Default::default(),
                 metadata: serde_json::from_value(fixture.metadata(canary.value().len(), |_| {}))
                     .unwrap(),
