@@ -338,6 +338,7 @@ async fn a_contested_recovery_links_nothing() {
     )
     .unwrap();
     let objection = rtk_identity::DeviceControllerVeto {
+        signer: person.key.verifying_key(),
         principal: person.principal,
         change: seen[0].event.as_ref().unwrap().digest().unwrap(),
     };
@@ -436,6 +437,7 @@ async fn only_a_reveal_nobody_objected_to_is_named() {
         person.write(&f, IdentityEvent::Statement(signed));
     }
     let veto = rtk_identity::DeviceControllerVeto {
+        signer: person.key.verifying_key(),
         principal: person.principal,
         change: digests[1],
     };

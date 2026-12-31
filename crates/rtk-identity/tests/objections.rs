@@ -212,6 +212,7 @@ fn all_multi_key_vetoers_are_checked_at_their_sequencing_position() {
         .unwrap();
         let device = Signed::sign(
             DeviceControllerVeto {
+                signer: f.device.verifying_key(),
                 principal: f.principal,
                 change: digest,
             },

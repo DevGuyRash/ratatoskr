@@ -62,6 +62,8 @@ impl Statement for IdentityAuthorityVeto {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceControllerVeto {
+    /// The exact device key to check, including on a historical appeal.
+    pub signer: VerifyingKey,
     /// Principal whose pending change is vetoed.
     pub principal: PrincipalId,
     /// Digest of the change.
@@ -701,20 +703,15 @@ pub(crate) fn first_device_veto(
             && signed.statement.principal == principal
             && signed.statement.change == change_digest
             && {
-                let keys: Vec<_> = device_set.active_device_keys_at(*veto_at).collect();
-                crate::known::verify_any(signed, &keys)
+                let key = &signed.statement.signer;
+                device_set
+                    .active_device_keys_at(*veto_at)
+                    .any(|k| k == *key)
+                    && crate::known::verify(signed, key).is_ok()
             }
     });
     first.map(|(_, veto_at)| *veto_at)
 }
-
-/// How many signatures are checked to find out whether anybody objected to a recovery. An objection does
-/// not say whose it is, so each is checked with every key that could have signed it. Whoever may write to
-/// the journal could keep everybody busy with objections that nobody signed. After so many checks the
-/// recovery counts as objected to since the first of them: to ignore the rest would let whoever holds a
-/// stolen code drown the one objection that counts. Somebody with ten devices is that far after 800
-/// objections that none of them signed.
-pub(crate) const OBJECTION_CHECKS: usize = 8_192;
 
 /// Where the first of `vetoes` is, which are in journal order, that objects to the recovery `digest`. The
 /// journal holds that first at `announced`, and it brought the device `recovered` (§4.6). Whoever was in
@@ -739,24 +736,30 @@ pub(crate) fn first_objection(
             && signed.statement.change == digest
     });
     let mut named = named.peekable();
-    let first = named.peek()?.1;
+    named.peek()?;
     let devices = device_set.members_before(announced);
     let keys: Vec<_> = devices
         .flat_map(|device| objects_with(device_set, device, announced, recovered))
         .collect();
-    let mut checks = 0;
     for (signed, veto_at) in named {
-        let keys = keys.iter().filter(|key| device_set.held_by(key, *veto_at));
-        let keys: Vec<_> = keys.map(|key| key.key).collect();
-        if crate::known::verify_any(signed, &keys) {
+        if eligible_objection(device_set, signed, *veto_at, &keys) {
             return Some(*veto_at);
-        }
-        checks += keys.len();
-        if checks > OBJECTION_CHECKS {
-            return Some(first);
         }
     }
     None
+}
+
+/// A claimed key costs at most one signature check in either replay.
+pub(crate) fn eligible_objection(
+    set: &DeviceSet,
+    veto: &Signed<DeviceControllerVeto>,
+    at: JournalPoint,
+    keys: &[KeySince],
+) -> bool {
+    let signer = &veto.statement.signer;
+    keys.iter()
+        .any(|key| key.key == *signer && set.held_by(key, at))
+        && crate::known::verify(veto, signer).is_ok()
 }
 
 /// The keys `device` can object with to the recovery that brought `recovered`, which the journal holds at

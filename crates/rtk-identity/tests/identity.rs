@@ -869,6 +869,7 @@ fn one_key_controller_changes_use_sequencing_time_and_never_trust_signed_time() 
     let stranger = SigningKey::generate(&mut rng, KeyClass::Device);
     let stranger_veto = Signed::sign(
         DeviceControllerVeto {
+            signer: stranger.verifying_key(),
             principal,
             change: statement.digest().unwrap(),
         },
@@ -2424,6 +2425,7 @@ fn recovery_veto_survives_replay_after_the_window() {
     .unwrap();
     let veto = Signed::sign(
         DeviceControllerVeto {
+            signer: device_key.verifying_key(),
             principal,
             change: event.digest().unwrap(),
         },

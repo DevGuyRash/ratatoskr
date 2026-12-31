@@ -1738,7 +1738,11 @@ async fn appealed(env: Env) {
     )
     .unwrap();
     let object = |device: &Identity, change| {
-        let veto = DeviceControllerVeto { principal, change };
+        let veto = DeviceControllerVeto {
+            signer: device.key.verifying_key(),
+            principal,
+            change,
+        };
         RecoveryAppeal::Object(Signed::sign(veto, &device.key).unwrap())
     };
     let remove = |device: &Identity, removed: &Identity| {
@@ -1755,6 +1759,7 @@ async fn appealed(env: Env) {
     let digest = event.digest().unwrap();
     // What the recovered device itself journals against its recovery is no objection.
     let own = DeviceControllerVeto {
+        signer: thief.key.verifying_key(),
         principal,
         change: digest,
     };
@@ -1907,6 +1912,7 @@ async fn objects(
     )
     .unwrap();
     let veto = rtk_identity::DeviceControllerVeto {
+        signer: by.key.verifying_key(),
         principal: by.principal,
         change: event.digest().unwrap(),
     };
@@ -2301,6 +2307,7 @@ async fn unreadable(env: Env) {
     let stranger = env.org.identity();
     let mut session = Client::connect(broker.addr, &env.ca, &founder).await;
     let veto = rtk_identity::DeviceControllerVeto {
+        signer: founder.key.verifying_key(),
         principal: stranger.principal,
         change: [7; 32],
     };
@@ -2318,9 +2325,21 @@ async fn unreadable(env: Env) {
         assert_eq!(refused(&reply), Outcome::Malformed);
     }
     let own = rtk_identity::DeviceControllerVeto {
+        signer: founder.key.verifying_key(),
         principal: founder.principal,
         change: [7; 32],
     };
+    let invalid = rtk_proto::Signed::sign(own.clone(), &stranger.key).unwrap();
+    assert_eq!(
+        offered(
+            &env,
+            &mut session,
+            rtk_identity::IdentityRecord::DeviceVeto(invalid),
+            false
+        )
+        .await,
+        Err(Outcome::SignatureInvalid)
+    );
     let own = rtk_proto::Signed::sign(own, &founder.key).unwrap();
     let own = rtk_identity::IdentityRecord::DeviceVeto(own);
     offered(&env, &mut session, own, false).await.unwrap();
@@ -2416,6 +2435,7 @@ async fn recovered_twice(env: Env) {
     )
     .unwrap();
     let veto = DeviceControllerVeto {
+        signer: first.key.verifying_key(),
         principal,
         change: event.digest().unwrap(),
     };

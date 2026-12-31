@@ -2152,6 +2152,7 @@ impl Endpoint {
             let target = target_of(&settle(ctx)?, proposal)?;
             Ok(Signed::sign(
                 DeviceControllerVeto {
+                    signer: ctx.inner.keys().verifying_key(),
                     principal: ctx.principal()?,
                     change: target,
                 },

@@ -4146,12 +4146,11 @@ async fn only_so_many_recoveries_count() {
     assert_eq!(gone(&read), [journal.phone.id]);
 }
 
-/// §4.6: a recovery to which somebody journals thousands of objections that no device signed counts as
-/// objected to, because nobody goes on checking them for ever: what its device links behind them counts
-/// for nothing. A few of them change nothing.
+/// §4.6: neither an invalid objection nor thousands of them count. A real
+/// objection behind them still prevents the recovered device from linking.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_flood_of_objections_ends_what_a_recovery_may_do() {
-    for (seed, objections, links) in [(20_080, 5, true), (20_090, 2_800, false)] {
+async fn only_signed_objections_end_what_a_recovery_may_do() {
+    for (seed, links) in [(20_080, true), (20_090, false)] {
         let journal = Journal::new(seed, |_| Vec::new()).await;
         let pki = &journal.met.pki;
         let recovered = Device::new(104);
@@ -4160,10 +4159,13 @@ async fn a_flood_of_objections_ends_what_a_recovery_may_do() {
             recovered.recovered(journal.met.alice.principal, &journal.code, journal.at(20));
         let mut entries = journal.listed(vec![recovered.announcement(&certificate, &journal.code)]);
         let at = entries.last().unwrap().receipt.statement.sequenced_at;
-        let nobody =
-            (0..objections).map(|number| objection(&certificate, at, &one_of_many(number)));
+        let nobody = (0..2_800).map(|number| objection(&certificate, at, &one_of_many(number)));
+        let valid = (!links).then(|| objection(&certificate, at, &journal.key));
         let linked = journal.linked(&desk, (recovered.id, &recovered.key), 30);
-        for record in nobody.chain([IdentityRecord::DeviceSet(admitted(linked))]) {
+        for record in nobody
+            .chain(valid)
+            .chain([IdentityRecord::DeviceSet(admitted(linked))])
+        {
             entries.push(journaled(pki, entries.len() as u64 + 1, pki.now(), record));
         }
         journal.met.broker.keep_journal(entries);

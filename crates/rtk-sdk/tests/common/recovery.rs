@@ -163,6 +163,7 @@ pub fn objection(
     )
     .unwrap();
     let veto = DeviceControllerVeto {
+        signer: signer.verifying_key(),
         principal: recovered.principal,
         change: event.digest().unwrap(),
     };

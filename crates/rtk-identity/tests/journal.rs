@@ -457,6 +457,7 @@ fn only_the_identity_authority_vetoes_a_one_key_sets_change() {
     let device_veto = IdentityEvent::Record(IdentityRecord::DeviceVeto(
         Signed::sign(
             DeviceControllerVeto {
+                signer: p.device.verifying_key(),
                 principal: p.id,
                 change: change.digest().unwrap(),
             },
@@ -735,6 +736,7 @@ fn a_device_or_the_recovery_signer_vetoes_within_the_window_only() {
     let forged = IdentityEvent::Record(IdentityRecord::DeviceVeto(
         Signed::sign(
             DeviceControllerVeto {
+                signer: stranger.verifying_key(),
                 principal: p.id,
                 change: change.digest().unwrap(),
             },
@@ -991,6 +993,7 @@ fn a_replacement_applies_after_an_unvetoed_window_and_never_after_a_veto() {
     let veto = IdentityEvent::Record(IdentityRecord::DeviceVeto(
         Signed::sign(
             DeviceControllerVeto {
+                signer: p.device.verifying_key(),
                 principal: p.id,
                 change: digest,
             },
@@ -1138,6 +1141,7 @@ fn journal_position_decides_lifecycle_changes_sequenced_in_the_same_instant() {
     let device_veto = IdentityEvent::Record(IdentityRecord::DeviceVeto(
         Signed::sign(
             DeviceControllerVeto {
+                signer: second_key.verifying_key(),
                 principal: p.id,
                 change: digest,
             },
@@ -1292,6 +1296,7 @@ fn a_veto_stands_after_its_device_is_removed_or_the_recovery_signer_rotates() {
     let device_veto = IdentityEvent::Record(IdentityRecord::DeviceVeto(
         Signed::sign(
             DeviceControllerVeto {
+                signer: second_key.verifying_key(),
                 principal: p.id,
                 change: digest,
             },
@@ -1373,6 +1378,7 @@ fn a_veto_stands_after_its_device_is_removed_or_the_recovery_signer_rotates() {
             IdentityEvent::Record(IdentityRecord::DeviceVeto(
                 Signed::sign(
                     DeviceControllerVeto {
+                        signer: second_key.verifying_key(),
                         principal: p.id,
                         change: digest,
                     },
@@ -2537,6 +2543,7 @@ fn a_recovery_brings_the_controllers_of_the_new_device_after_its_window() {
 /// `signer` objects to the recovery `digest`.
 fn object(p: &Principal, digest: [u8; 32], signer: &SigningKey) -> IdentityEvent {
     let objection = DeviceControllerVeto {
+        signer: signer.verifying_key(),
         principal: p.id,
         change: digest,
     };
@@ -2835,6 +2842,7 @@ fn a_recovery_brings_no_controllers_without_every_condition() {
         11 * HOUR,
     );
     let veto = DeviceControllerVeto {
+        signer: p.device.verifying_key(),
         principal: p.id,
         change: open.recoveries[0].event.as_ref().unwrap().digest().unwrap(),
     };
@@ -2925,6 +2933,7 @@ fn a_recovered_device_decides_once_its_controllers_are_in_force() {
     let entries = [(10 * HOUR, announced.event.clone())];
     let open = p.replay_with(&new.devices, &set, &entries, &[], 11 * HOUR);
     let veto = DeviceControllerVeto {
+        signer: p.device.verifying_key(),
         principal: p.id,
         change: open.recoveries[0].event.as_ref().unwrap().digest().unwrap(),
     };

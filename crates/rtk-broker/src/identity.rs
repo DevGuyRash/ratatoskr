@@ -655,6 +655,18 @@ impl Recoveries {
         keys
     }
 
+    fn signed_objection(
+        &self,
+        announced: &Announced,
+        veto: &Signed<rtk_identity::DeviceControllerVeto>,
+    ) -> bool {
+        let key = veto.statement.signer;
+        announced.present.iter().any(|held| {
+            self.keys_since(held.device, held.device_key, announced.position)
+                .contains(&key)
+        }) && veto.verify(&key).is_ok()
+    }
+
     /// The device that was there before `announced`, and the key of it that signed `signed`: the one
     /// it had then or one it rotated to since, by the rule its readers have (`rtk-identity`
     /// `controller.rs`, `has_objection`).
@@ -1039,7 +1051,7 @@ where
                         .digest()
                         .is_ok_and(|digest| digest == target)
                     && match &record {
-                        IdentityRecord::DeviceVeto(veto) => found.signer(announced, veto).is_some(),
+                        IdentityRecord::DeviceVeto(veto) => found.signed_objection(announced, veto),
                         IdentityRecord::RecoveryVeto(veto) => found
                             .codes
                             .current()
@@ -1210,7 +1222,7 @@ where
                 .announced
                 .iter()
                 .find(of)
-                .filter(|announced| recoveries.signer(announced, &veto).is_some())
+                .filter(|announced| recoveries.signed_objection(announced, &veto))
                 .ok_or_else(refused)?;
             if now >= announced.event.window_ends() {
                 return Err(expired());
@@ -1377,6 +1389,40 @@ where
         record,
         Some(rtk_identity::IdentityRecord::Recertified { .. })
     );
+    // Unauthenticated objections must never be amplified into work for every
+    // reader. Removed devices use the separate historical appeal.
+    let candidate = match &record {
+        Some(IdentityRecord::DeviceVeto(veto)) if principal == caller.principal => {
+            let veto = veto.clone();
+            let key = caller.key;
+            Some(
+                crate::space::run_compute(shared, move || {
+                    Ok(veto.statement.signer == key && veto.verify(&key).is_ok())
+                })
+                .await?,
+            )
+        }
+        Some(IdentityRecord::RecoveryVeto(veto)) if principal == caller.principal => {
+            let key = recoveries(shared, principal).await?.codes.current();
+            let veto = veto.clone();
+            Some(
+                crate::space::run_compute(shared, move || {
+                    Ok(key.is_some_and(|key| veto.verify(&key).is_ok()))
+                })
+                .await?,
+            )
+        }
+        _ => None,
+    };
+    if candidate == Some(false) {
+        rtk_env::log::note!(
+            Refused,
+            rtk_env::log::Step::Journal,
+            "objection signature does not match the submitting device or current recovery signer",
+            principal
+        );
+        return Err(BrokerError::refused(Outcome::SignatureInvalid));
+    }
     let by_code = record.is_some_and(|record| record.is_recovery_by_code());
     let own = principal == caller.principal;
     if by_code
