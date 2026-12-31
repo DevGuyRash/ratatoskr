@@ -1001,6 +1001,10 @@ async fn wakes(env: Env) {
         let spec = Spec::text().wake(WakeLevel::Urgent, [reader_id.principal]);
         let accepted: SendAccepted =
             open_or_refusal(&send(&mut owner, space, &spec, &[i]).await).unwrap();
+        assert_eq!(
+            accepted.annotation.statement.wake_granted,
+            WakeLevel::Urgent
+        );
         outcomes.push(accepted.wake.clone());
         last = accepted.annotation.statement.seq.0;
     }

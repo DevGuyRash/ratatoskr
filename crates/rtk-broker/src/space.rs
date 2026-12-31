@@ -4103,7 +4103,13 @@ where
                     .statement
                     .wake_targets
                     .iter()
-                    .map(|target| m.grants.get(target).copied().unwrap_or(WakeLevel::None))
+                    .map(|target| {
+                        m.grants
+                            .get(target)
+                            .or_else(|| m.joins.get(target))
+                            .copied()
+                            .unwrap_or(WakeLevel::None)
+                    })
                     .min()
                     .unwrap_or(WakeLevel::None),
             ),
@@ -4961,7 +4967,7 @@ where
                 let _ = pending.cycles.record_edge(now, caller.principal, *target);
             }
             if let Some(reduced) = grant.outcome() {
-                reduce(grant.granted, reduced);
+                reduce(grant.coalesced_level.unwrap_or(grant.granted), reduced);
             }
         }
         Ok((
