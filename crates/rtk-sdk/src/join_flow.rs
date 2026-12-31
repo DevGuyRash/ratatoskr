@@ -753,11 +753,15 @@ impl Endpoint {
                 request.request.as_bytes(),
                 &(request.sealed.key.space, request.sealed.requester),
             )?;
+            let expires = ctx.now.saturating_add(ctx.operational()?.airlock_window);
+            if let Some((_, package)) = crate::join::requested_package(ctx, request.request)? {
+                crate::join_packages::answered_by(ctx, package, expires)?;
+            }
             let flow = Flow {
                 progress: JoinProgress {
                     space: request.sealed.key.space,
                     request: request.request,
-                    expires: ctx.now.saturating_add(ctx.operational()?.airlock_window),
+                    expires,
                     status: JoinStatus::Pending,
                     waiting: None,
                 },

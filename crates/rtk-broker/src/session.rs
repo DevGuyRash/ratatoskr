@@ -3944,7 +3944,7 @@ where
                     caller.device,
                     &put,
                     shared.now(),
-                    shared.limits.max_blob_chunks,
+                    &shared.limits,
                 )
                 .await?;
             Ok(vec![Frame::wrap(

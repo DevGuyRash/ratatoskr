@@ -398,6 +398,7 @@ impl Endpoint {
                     )?;
                     Ok((key_package.encode()?, key_package.reference()))
                 })?;
+                crate::join_packages::answered_by(ctx, key_package, expires)?;
                 ctx.tx.put(
                     REQUESTED_PACKAGE,
                     request.as_bytes(),

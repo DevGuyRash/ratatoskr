@@ -43,10 +43,6 @@ pub(crate) const TREE: usize = 1024;
 const MAX_STORED: u64 = 64 * 1024 * 1024;
 /// The most cards an invitation brings: one for each signer [`for_invitation`] names.
 const MAX_INVITATION: usize = 3;
-/// How long an exchange can take (§12.9), so how long a Welcome may wait for its reader.
-const EXCHANGE: DurationMs = DurationMs::from_days(14);
-/// How long cards stay at the broker: a Welcome of the first half of that time can name them.
-const KEPT: DurationMs = DurationMs::from_days(28);
 const WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 /// The cards left at the broker for the newcomers of a space.
 const SNAPSHOT: &str = "introduction-card-snapshot";
@@ -399,7 +395,10 @@ fn prepared(ctx: &mut Ctx<'_>, space: SpaceId, newcomer: PrincipalId) -> Result<
         .ok_or(Outcome::CasConflict)?;
     if stored.newcomer != newcomer
         || stored.devices != invitees(ctx, newcomer)?
-        || stored.until < ctx.now.saturating_add(EXCHANGE)
+        || stored.until
+            < ctx.now.saturating_add(rtk_broker::blob::card_window(
+                ctx.operational()?.airlock_window,
+            ))
         || !ctx.tx.exists(SNAPSHOT, &stored.place.hash)?
     {
         return Err(Outcome::CasConflict.into());
@@ -773,7 +772,21 @@ impl Endpoint {
         };
         // Count from before the upload so the reusable interval never
         // includes time spent transferring or confirming the snapshot.
-        let until = self.now().saturating_add(KEPT);
+        // Allow a day for upload and reuse. The broker allows a further
+        // day of clock difference, without extending this stored deadline.
+        let window =
+            rtk_broker::blob::card_window(self.operational_defaults().await?.airlock_window);
+        let until = self
+            .now()
+            .saturating_add(window)
+            .saturating_add(DurationMs::from_days(1));
+        rtk_env::log::note!(
+            Info,
+            rtk_env::log::Step::Introductions,
+            "keeping member cards through the exchange and Welcome delivery window",
+            space,
+            until
+        );
         let blob = self
             .prepare_upload(
                 space,
