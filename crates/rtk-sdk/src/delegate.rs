@@ -558,7 +558,11 @@ fn claim_key(space: SpaceId, request: RequestId, generation: Generation) -> Resu
 }
 /// The broker sequenced a claim: keep who took it, as its author attributed it.
 pub(crate) fn claimed(tx: &crate::store::Tx<'_>, header: &rtk_proto::PublicHeader) -> Result<()> {
-    let key = claim_key(header.space, header.request_id, header.claim_generation)?;
+    let key = claim_key(
+        header.space,
+        header.subject_request(),
+        header.claim_generation,
+    )?;
     let attribution: Option<Signed<DelegateAttribution>> = tx.get(
         ATTRIBUTION,
         &attribution_key(header.space, header.sender_device, header.idempotency_key)?,

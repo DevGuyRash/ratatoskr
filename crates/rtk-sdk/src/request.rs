@@ -152,6 +152,20 @@ pub(crate) fn published_rule(
 }
 
 impl RequestRecord {
+    pub(crate) fn owned_generation(&self, ctx: &Ctx<'_>) -> Result<Option<Generation>> {
+        match self.claim {
+            None => Ok(None),
+            Some(claim)
+                if claim.device == ctx.inner.device
+                    && claim.principal == ctx.principal()?
+                    && claim.expires() > ctx.now =>
+            {
+                Ok(Some(claim.generation))
+            }
+            Some(_) => Err(Outcome::Fenced.into()),
+        }
+    }
+
     pub(crate) fn last_generation(&self, tx: &Tx<'_>) -> Result<Generation> {
         match self.claim {
             Some(claim) => Ok(claim.generation),
@@ -417,7 +431,7 @@ pub(crate) fn apply_claim(
     let Some(change) = header.claimed_state_change else {
         return Ok(());
     };
-    let Some(mut held) = load(tx, header.space, header.request_id)? else {
+    let Some(mut held) = load(tx, header.space, header.subject_request())? else {
         return Ok(());
     };
     let expires = || {
@@ -439,7 +453,7 @@ pub(crate) fn apply_claim(
                 crate::quorum::observe(
                     ctx,
                     header.space,
-                    crate::QuorumTarget::Request(header.request_id),
+                    crate::QuorumTarget::Request(header.subject_request()),
                     principal,
                 )?;
                 if let Some(parent) = held
@@ -471,7 +485,7 @@ pub(crate) fn apply_claim(
             }) {
                 tx.put(
                     "released-generation",
-                    &key(header.space, header.request_id),
+                    &key(header.space, header.subject_request()),
                     &header.claim_generation,
                 )?;
                 held.claim = None;
@@ -480,7 +494,7 @@ pub(crate) fn apply_claim(
         _ => return Ok(()),
     }
     // Keep the existing request encoding. The deadline is written atomically with the claim.
-    let key = key(header.space, header.request_id);
+    let key = key(header.space, header.subject_request());
     if let Some(deadline) = held.claim.and_then(|claim| claim.expires_at) {
         tx.put("claim-deadline", &key, &deadline)?;
     } else {

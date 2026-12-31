@@ -368,6 +368,11 @@ impl StateChange {
     pub fn is_renewal(self) -> bool {
         matches!(self, Self::Renew | Self::RenewFor(_))
     }
+
+    /// The transitions carried by a progress report (§6.9, §14.2).
+    pub fn is_progress(self) -> bool {
+        self.is_claim() || self.is_renewal() || self == Self::Decline
+    }
 }
 
 /// The `size_bucket` field: the padded length, in bytes, of the sealed body plaintext.

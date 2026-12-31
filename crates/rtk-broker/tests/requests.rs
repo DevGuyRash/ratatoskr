@@ -853,6 +853,28 @@ async fn claims(env: Env) {
     };
     let holder_id = holder.id.clone();
     let other_id = other.id.clone();
+    // A report can leave the lease unchanged. It still needs the live holder
+    // and generation, including after another worker has taken over.
+    let report = |id: &Identity, generation| {
+        let spec = Spec {
+            request: request.request,
+            kind: Kind::Progress,
+            ..Spec::text()
+        };
+        let header = altered_header(id, space, &spec, b"partial", |h| {
+            h.claim_generation = Generation(generation)
+        });
+        message_with(header, space, 1, b"partial")
+    };
+    assert_eq!(
+        refused(&other.call(&report(&other_id, 1)).await),
+        Outcome::Fenced
+    );
+    assert_eq!(
+        refused(&holder.call(&report(&holder_id, 2)).await),
+        Outcome::Fenced
+    );
+    open_or_refusal::<SendAccepted>(&holder.call(&report(&holder_id, 1)).await).unwrap();
     let reply = holder
         .call(&attempt(
             &holder_id,
@@ -869,6 +891,10 @@ async fn claims(env: Env) {
     ));
     let reply = send(other, space, &claim(2), b"lease lapsed").await;
     open_or_refusal::<SendAccepted>(&reply).expect("taken at the next generation");
+    assert_eq!(
+        refused(&holder.call(&report(&holder_id, 1)).await),
+        Outcome::Fenced
+    );
     let renew = Spec::claim(request.request, StateChange::Renew, Generation(1));
     assert_eq!(
         refused(&send(holder, space, &renew, b"renew").await),

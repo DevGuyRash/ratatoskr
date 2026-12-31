@@ -250,6 +250,43 @@ where
     );
     assert!(bob.endpoint.inbox_entry(malformed).await.unwrap().is_none());
 
+    // A sealed note cannot displace the latest report for a different request.
+    let header = PublicHeader {
+        kind: Kind::Progress,
+        claim_generation: Generation(1),
+        idempotency_key: IdempotencyKey([113; 16]),
+        ..header_template.clone()
+    };
+    let body = SealedBody::new(
+        Payload::Progress(rtk_proto::ProgressPayload {
+            request,
+            note: "other work".into(),
+        }),
+        raw.franking(),
+    );
+    let send = raw.seal(&pki, space, header, &body);
+    let accepted: rtk_proto::SendAccepted =
+        broker.sequence_raw(raw.device, send).await.open().unwrap();
+    let misplaced = accepted.annotation.statement.message_ref();
+    eventually(&bob.endpoint, || async {
+        bob.endpoint
+            .history_entry(misplaced)
+            .await
+            .unwrap()
+            .is_some()
+    })
+    .await;
+    assert_eq!(
+        bob.endpoint
+            .history_entry(misplaced)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        HistoryStatus::Denied(Outcome::HeaderMismatch)
+    );
+    assert!(bob.endpoint.inbox_entry(misplaced).await.unwrap().is_none());
+
     // T-HON-1: a request whose registry `op_class` is `act` under a header saying `inform`.
     let request = RequestId::from_bytes([4; 16]);
     let header = PublicHeader {

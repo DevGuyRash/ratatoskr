@@ -3825,6 +3825,35 @@ where
             self.check_request(&mut txn, &caller, &header, &role_rights, now, proven_parent)
                 .await?;
         }
+        if header.kind == Kind::Progress {
+            if let Some(change) = header.claimed_state_change {
+                if !change.is_progress() {
+                    return Err(BrokerError::refused(Outcome::HeaderMismatch));
+                }
+                // apply_claim below fences the transition itself.
+            } else {
+                let slot = self.roster.slot(caller.principal, caller.device);
+                let key = claim_key(header.subject_request());
+                let live = txn
+                    .get(StateTable::Registers, key)
+                    .await?
+                    .map(|bytes| decode::<ClaimRecord>(&bytes))
+                    .transpose()?
+                    .filter(|record| record.closed_at.is_none())
+                    .and_then(|record| record.claim)
+                    .is_some_and(|claim| claim.accepts(slot, header.claim_generation, now));
+                if !live {
+                    rtk_env::log::note!(
+                        Refused,
+                        rtk_env::log::Step::Delivery,
+                        "progress without renewal requires the current claim",
+                        space = self.space,
+                        outcome = Outcome::Fenced
+                    );
+                    return Err(BrokerError::refused(Outcome::Fenced));
+                }
+            }
+        }
         let ClaimChange {
             closed,
             exhaustion,

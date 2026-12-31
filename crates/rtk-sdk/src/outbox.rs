@@ -1605,7 +1605,23 @@ pub(crate) fn queue_checked(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<O
             )
         }
     };
+    let subject = parent_request.unwrap_or(request_id);
+    if let Payload::Progress(report) = &body.payload
+        && (report.request != subject
+            || compose
+                .state_change
+                .is_some_and(|(change, _)| !change.is_progress()))
+    {
+        return Err(Outcome::HeaderMismatch.into());
+    }
     let (claimed_state_change, claim_generation) = match compose.state_change {
+        None if kind == Kind::Progress => {
+            let held = crate::request::require(ctx.tx, compose.space, subject)?;
+            let generation = held
+                .owned_generation(ctx)?
+                .ok_or(SdkError::Outcome(Outcome::Fenced))?;
+            (None, generation)
+        }
         Some((StateChange::FollowBurn { grant }, generation)) => {
             let grant = rtk_proto::ProjectionEnd::for_copy(
                 grant,
