@@ -267,6 +267,7 @@ pub(crate) enum Command {
         reply: oneshot::Sender<BrokerResult<Accepted>>,
     },
     /// A redeemed join ticket opens the exchange its redeemer and its creator use (§13.8).
+    #[cfg(feature = "gateway-links")]
     OpenJoinExchange {
         request: RequestId,
         requester: (PrincipalId, DeviceId),
@@ -879,6 +880,7 @@ fn refuse(command: Command, error: BrokerError) {
         Command::JoinRequest { reply, .. } => drop(reply.send(Err(error))),
         Command::Readmitters { reply, .. } => drop(reply.send(Err(error))),
         Command::Leave { reply, .. } => drop(reply.send(Err(error))),
+        #[cfg(feature = "gateway-links")]
         Command::OpenJoinExchange { reply, .. } => drop(reply.send(Err(error))),
         Command::JoinCard { reply } => drop(reply.send(Err(error))),
         Command::BridgeHandoff { reply, .. } => drop(reply.send(Err(error))),
@@ -2499,6 +2501,7 @@ where
                 let result = self.leave(&caller, read, refused).await;
                 let _ = reply.send(self.fenced(result).await);
             }
+            #[cfg(feature = "gateway-links")]
             Command::OpenJoinExchange {
                 request,
                 requester,
@@ -7639,6 +7642,7 @@ where
     /// Open the exchange of a redeemed join ticket, once: what a join request's submission opens,
     /// between the device that redeemed the link and the one that created it, and in a Private
     /// space too. The room hears nothing until the creator admits.
+    #[cfg(feature = "gateway-links")]
     async fn open_join_exchange(
         &mut self,
         request: RequestId,
