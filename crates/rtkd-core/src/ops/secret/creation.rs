@@ -1127,6 +1127,13 @@ impl ExternalSystem for Issuer<'_> {
     fn target(&self) -> &str {
         &self.target
     }
+    #[cfg(feature = "adapter-cloud")]
+    async fn uses(&self, _: Option<rtk_proto::LedgerId>, _: &str, _: &[u8]) -> Option<[u8; 32]> {
+        match &self.asked {
+            Asked::Key { handle, wanted, .. } => wanted.digest(*handle),
+            Asked::Code { .. } => None,
+        }
+    }
     async fn call(&self, permit: &EffectPermit, _: &str, _: &[u8]) -> CallResult {
         let response = |answer: &IngestAnswer| ExternalResponse {
             status: None,
