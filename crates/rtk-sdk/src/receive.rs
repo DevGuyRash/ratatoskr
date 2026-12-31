@@ -2870,7 +2870,7 @@ fn applies_in_order(payload: &Payload) -> bool {
         return true;
     }
     match payload {
-        Payload::Control(rtk_proto::ControlPayload::Attempt(_)) => true,
+        Payload::State(_) | Payload::Control(rtk_proto::ControlPayload::Attempt(_)) => true,
         Payload::Control(rtk_proto::ControlPayload::Domain { name, .. }) => [
             crate::acceptance::CONTROL,
             crate::admission_key::KEY_CONTROL,

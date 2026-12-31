@@ -205,7 +205,7 @@ async fn newcomer_checks_conditional_register_writes_without_reading_the_old_val
         a.wait_accepted(id, WAIT).await.unwrap()
     };
     let old = write("old", None).await;
-    let base = write("private", Some(old)).await;
+    let intermediate = write("private", Some(old)).await;
     let declaration = alice
         .endpoint
         .coordinate(
@@ -220,6 +220,7 @@ async fn newcomer_checks_conditional_register_writes_without_reading_the_old_val
         .await
         .unwrap();
     a.wait_accepted(declaration, WAIT).await.unwrap();
+    let base = write("also private", Some(intermediate)).await;
     common::join(&pki, &alice, &a, &bob, space).await;
     assert!(
         bob.endpoint
@@ -276,16 +277,17 @@ async fn newcomer_checks_conditional_register_writes_without_reading_the_old_val
             .is_none()
     );
     // The earlier write predates the declaration and remains Alice's fallback.
-    assert_eq!(
-        alice
-            .endpoint
+    // Only Alice has its payload. Bob must still agree about the CAS base.
+    // Alice makes the comparison without first refreshing her projection.
+    let next = write("after expiry", Some(old)).await;
+    eventually(&bob.endpoint, || async {
+        bob.endpoint
             .register(space, "plan".into())
             .await
             .unwrap()
-            .unwrap()
-            .seq,
-        old
-    );
+            .is_some_and(|value| value.seq == next)
+    })
+    .await;
     a.close().await;
     b.close().await;
 }
