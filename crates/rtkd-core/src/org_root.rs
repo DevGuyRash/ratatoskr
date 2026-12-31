@@ -532,7 +532,11 @@ pub(crate) fn next_signers(
     let threshold = threshold
         .or(present.map(|present| present.threshold))
         .ok_or_else(|| Error::malformed("the next root's signer threshold"))?;
-    OrgSigners::new(keys, threshold).map_err(domain)
+    let set = OrgSigners::new(keys, threshold).map_err(domain)?;
+    match present {
+        Some(previous) => set.after(previous).map_err(domain),
+        None => Ok(set),
+    }
 }
 
 /// Rotate the root in `directory` to one made in `next`: sign the change with the old root. The

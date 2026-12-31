@@ -290,9 +290,9 @@ async fn restored_before_rotation(env: Env) {
     broker.stop().await;
 }
 
-/// Each invented rotation starts at a root of its inventor's own, which can have a past again. All
-/// of it together stays within what a member reads: four rotations for each generation.
+/// A retired root and an unrelated quorum cannot displace a genuine transition.
 async fn invented_past(mut env: Env) {
+    let stranger = signers();
     let signers = signers();
     let (second, third_root) = rotation(&env, &env.org.root, 2, &signers);
     let (third, fourth_root) = rotation(&env, &third_root, 3, &signers);
@@ -306,24 +306,20 @@ async fn invented_past(mut env: Env) {
     let mut client = Client::connect(broker.addr, &env.ca, &alice).await;
     submit(&mut client, said(&third)).await.unwrap();
 
-    // Four ways into the third root, and four into each root that these start from.
-    let mut roots = Vec::new();
-    for _ in 0..4 {
+    // The retired key holder cannot appoint a quorum, even when naming
+    // the genuine successor quorum and signing with both root keys.
+    for _ in 0..8 {
         let own = SigningKey::generate(&mut OsRng, KeyClass::OrgRoot);
-        let invented = rotation_to(&env, &own, &third_root, 2, &signers);
-        submit(&mut client, said(&invented)).await.unwrap();
-        roots.push(own);
+        let mut words = rotation_to(&env, &own, &third_root, 2, &stranger).rotation;
+        words.signers = signers.1.clone().after(&stranger.1).unwrap();
+        let mut invented = SignedOrgRootRotation::sign(words, &own, &third_root).unwrap();
+        for key in &stranger.0[..2] {
+            invented.add_signer(key).unwrap();
+        }
+        submit(&mut client, said(&invented)).await.unwrap_err();
     }
-    let mut taken = 0;
-    for root in roots.iter().flat_map(|root| [root; 4]) {
-        let own = SigningKey::generate(&mut OsRng, KeyClass::OrgRoot);
-        let invented = rotation_to(&env, &own, root, 1, &signers);
-        taken += usize::from(submit(&mut client, said(&invented)).await.is_ok());
-    }
-    assert_eq!(taken, 4);
-    assert_eq!(kept(&mut client, &env).await.len(), 1 + 4 + 4);
-    // The genuine one came too late, as the follow-ups say.
-    submit(&mut client, said(&second)).await.unwrap_err();
+    submit(&mut client, said(&second)).await.unwrap();
+    assert_eq!(kept(&mut client, &env).await, [said(&second), said(&third)]);
     drop(client);
     broker.stop().await;
 }

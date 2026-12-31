@@ -1354,6 +1354,30 @@ fn a_root_rotates_with_the_old_root_and_the_threshold_of_pinned_signers() {
     };
     set(&org.pinned()).unwrap();
     set(&root).unwrap();
+    // A declaration that reached a returning member before the rotation.
+    for since in [10, 11] {
+        let mut returning = org.pinned();
+        returning
+            .apply_compromise(
+                &Signed::sign(
+                    RootCompromiseStatement {
+                        org: org.id,
+                        root: org.root.verifying_key(),
+                        compromised_since: Timestamp::from_millis(since),
+                    },
+                    &org.root,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        assert_eq!(
+            returning
+                .apply(&statement, Timestamp::from_millis(12))
+                .is_ok(),
+            since > 10
+        );
+        assert_eq!(returning.is_compromised(), since <= 10);
+    }
     // Relayed again it changes nothing.
     assert!(!root.apply(&statement, Timestamp::from_millis(12)).unwrap());
     // A client that was offline until the new certificate lapsed still follows the root.

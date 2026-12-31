@@ -22,6 +22,7 @@ use crate::authority::{ack, scope_lease};
 use crate::context::Shared;
 use crate::error::{BrokerError, BrokerResult};
 use crate::wire::{AuthorityAck, OrgRootSubmit, OrgRoots, TrustAnchor, decode};
+use rtk_env::log::{Step, note};
 use rtk_identity::{IdentityAuthorityKeyCertificate, OrgRoot, OrgRootStatement};
 use rtk_proto::{AuthorityEvent, DedupKey, Scope};
 use rtk_store::{ApplyTxn, JournalApplier, JournalStore, PrimaryStore, StoreError};
@@ -134,14 +135,17 @@ impl OrgTrust {
                 }
                 Ok(news)
             }
-            OrgRootStatement::Rotation { .. } => {
-                if self.compromised.is_some() || !root.apply(statement, now).map_err(refused)? {
-                    return if self.compromised.is_some() {
-                        Err(BrokerError::refused(Outcome::PolicyInputStale))
-                    } else {
-                        Ok(false)
-                    };
+            OrgRootStatement::Rotation { rotation } => {
+                if self
+                    .compromised
+                    .is_some_and(|since| rotation.rotation.issued_at >= since)
+                {
+                    return Err(BrokerError::refused(Outcome::PolicyInputStale));
                 }
+                if !root.apply(statement, now).map_err(refused)? {
+                    return Ok(false);
+                }
+                self.compromised = None;
                 self.authorities = root.authorities().cloned().collect();
                 self.root = root;
                 Ok(true)
@@ -191,13 +195,8 @@ impl OrgTrust {
     }
 }
 
-/// How many rotations to one generation are kept for members who pin an earlier root. The org makes
-/// one. Whoever holds a retired root's key can invent others that end in it, each from a root of
-/// their own that takes inventions again, so the limit is for the generation and not for each root:
-/// what every member reads stays small. That leaves one way to keep the genuine one out: a broker
-/// pinned past that root before it saw how it began, given this many inventions first. Nothing it
-/// holds tells them from the genuine one. No root in force changes by it; members who pin a root
-/// before that one then repin by hand (`docs/FOLLOWUPS.md`).
+/// Keep a bounded number of alternatives authorized by the pinned quorum.
+/// The predecessor quorum is authenticated even when the signer set changed.
 const ALTERNATIVES: usize = 4;
 
 /// The generation `statement` leads to, if it is a rotation.
@@ -331,6 +330,13 @@ where
         Ok(known || live.clone().apply(&statement, now)?)
     };
     if !crate::space::run_compute(shared, changes).await? {
+        note!(
+            Warn,
+            Step::Broker,
+            "root statement does not extend the authenticated succession",
+            org,
+            outcome = Outcome::CasConflict
+        );
         // The root is past it already.
         return Err(BrokerError::refused(Outcome::CasConflict));
     }
@@ -363,6 +369,12 @@ where
     if let Some(federation) = &shared.federation {
         federation.judge_unproven();
     }
+    note!(
+        Info,
+        Step::Broker,
+        "committed verified organization root statement",
+        org
+    );
     Ok(ack(&outcome))
 }
 
