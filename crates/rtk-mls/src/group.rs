@@ -62,19 +62,7 @@ impl CommitSummary {
     }
 }
 
-/// A device's signed, public GroupInfo, kept separately from all MLS secrets (§4.6).
-#[derive(Clone, Serialize, Deserialize)]
-pub struct RejoinPoint {
-    space: SpaceId,
-    certificate: DeviceCertificate,
-    epoch: u64,
-    info: Vec<u8>,
-}
-impl rtk_proto::Statement for RejoinPoint {
-    fn statement_class(&self) -> rtk_crypto::StatementClass {
-        rtk_crypto::StatementClass::new("ratatoskr.mls.rejoin-point", rtk_crypto::KeyClass::Device)
-    }
-}
+pub use rtk_proto::RejoinPoint;
 
 /// Cannot be serialized, cloned or moved beyond the provider borrow. Only merge consumes it.
 pub struct StagedCommit<'tx> {
@@ -687,6 +675,7 @@ impl Group {
             space: self.space,
             certificate,
             epoch: group.epoch().as_u64(),
+            members: self.info(p, v)?.members,
             info,
         })
     }
@@ -702,17 +691,49 @@ impl Group {
         expected: &GroupPolicy,
         v: &Validation<'_>,
     ) -> Result<Vec<u8>, Error> {
-        let point = point
+        let local = point
             .verify(&signer.verifying_key()?)
             .map_err(|_| Error::Credential)?;
+        self.external_rejoin_from(p, signer, &local.certificate, point, header, expected, v)
+    }
+
+    /// The caller supplies a known member from its own authenticated roster.
+    /// The device signing this replacement must also appear in the signed roster.
+    #[allow(clippy::too_many_arguments)]
+    pub fn external_rejoin_from<K: MlsKv>(
+        &self,
+        p: &Provider<'_, K>,
+        signer: &DeviceSigner,
+        witness: &DeviceCertificate,
+        current: &rtk_proto::Signed<RejoinPoint>,
+        header: &SignedHeader,
+        expected: &GroupPolicy,
+        v: &Validation<'_>,
+    ) -> Result<Vec<u8>, Error> {
+        let own = signer.verifying_key()?;
+        if witness != &current.statement.certificate {
+            return Err(Error::Credential);
+        }
+        let point = current
+            .verify(&witness.device_key)
+            .map_err(|_| Error::Credential)?;
+        let cert = point
+            .members
+            .iter()
+            .find(|m| m.device == header.statement.sender_device && m.device_key == own)
+            .ok_or(Error::Credential)?;
+        if !point.members.contains(witness) {
+            return Err(Error::ExternalCommit);
+        }
+        for member in &point.members {
+            Self::check_creation(member, expected, v)?;
+        }
         if !expected.external_rejoin
             || point.space != self.space
             || MlsGroup::load(p.storage(), &self.id())?.is_some()
         {
             return Err(Error::ExternalCommit);
         }
-        let cert = &point.certificate;
-        Self::check_creation(cert, expected, v)?;
         let MlsMessageBodyIn::GroupInfo(info) = decode_message(&point.info)?.extract() else {
             return Err(Error::Malformed);
         };
@@ -739,7 +760,18 @@ impl Group {
             .map_err(|_| Error::ExternalCommit)?
             .finalize(p)
             .map_err(|_| Error::ExternalCommit)?;
-        if group.group_id() != &self.id()
+        let mut members = group
+            .members()
+            .map(|m| v.recorded_credential(&m.credential, &m.signature_key))
+            .collect::<Result<Vec<_>, _>>()?;
+        members.sort_by_key(|m| m.device);
+        let mut claimed = point.members.clone();
+        claimed.sort_by_key(|m| m.device);
+        if members != claimed
+            || members
+                .windows(2)
+                .any(|pair| pair[0].device == pair[1].device)
+            || group.group_id() != &self.id()
             || point.epoch.checked_add(1) != Some(group.epoch().as_u64())
             || self.validate_policy(&group, v)? != *expected
             || self.own(&group, signer, v)? != *cert

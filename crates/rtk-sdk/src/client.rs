@@ -1978,6 +1978,7 @@ struct Inflight {
     sends: BTreeMap<u64, Admission>,
     file_keys: Window<SpaceId>,
     merged: Window<u64>,
+    rejoin_points: Window<(SpaceId, u64)>,
     sent_through: Option<SpaceId>,
     ids: BTreeSet<OutboxId>,
     evidence: BTreeMap<u64, oneshot::Sender<Result<AttemptAck>>>,
@@ -2999,9 +3000,11 @@ async fn flush_reports<T: FrameTransport>(
     const PAGE: usize = 64;
     let busy = inflight.unreported();
     let route = inflight.route.clone();
+    inflight.rejoin_points.expired(endpoint.now());
+    let publish = register && inflight.rejoin_points.values().next().is_none();
     inflight.merged.expired(endpoint.now());
     let register = register && inflight.merged.values().next().is_none();
-    let ((receipts, denials), pending) = endpoint
+    let ((receipts, denials), pending, point) = endpoint
         .run(move |ctx| {
             let reports = crate::dispatch::pending_reports(ctx.tx, PAGE, |space| {
                 !busy.contains(&space) && space.map_or(route.space.is_none(), |id| route.serves(id))
@@ -3014,10 +3017,15 @@ async fn flush_reports<T: FrameTransport>(
                 let op = registration_op(&route);
                 pending = Some((state.generation, domain_frame(ctx, cap, op.into(), state)?));
             }
-            Ok((reports, pending))
+            let point = if publish {
+                crate::rejoin::publication(ctx, &route)?
+            } else {
+                None
+            };
+            Ok((reports, pending, point))
         })
         .await?;
-    if receipts.is_empty() && denials.is_empty() && pending.is_none() {
+    if receipts.is_empty() && denials.is_empty() && pending.is_none() && point.is_none() {
         return Ok(false);
     }
     let more = receipts.len() == PAGE || denials.len() == PAGE;
@@ -3029,6 +3037,13 @@ async fn flush_reports<T: FrameTransport>(
         receipts.push(receipt);
     }
     let mut frames = Vec::new();
+    if let Some((space, epoch, mut frame)) = point {
+        frame.corr = session.corr();
+        inflight
+            .rejoin_points
+            .insert(frame.corr, (space, epoch), endpoint.now());
+        frames.push(frame);
+    }
     if let Some((generation, mut frame)) = pending {
         frame.corr = session.corr();
         inflight
@@ -3097,6 +3112,27 @@ async fn handle_frame(
     frame: Frame,
     opening: Option<crate::opening::Opening>,
 ) -> Result<Option<SessionEnd>> {
+    if let Some((space, epoch)) = inflight.rejoin_points.remove(&frame.corr) {
+        if frame.op == rtk_broker::endpoint_state::REJOIN_POINT
+            && rtk_codec::from_slice::<()>(&frame.body).is_ok()
+        {
+            endpoint
+                .run(move |ctx| crate::rejoin::published(ctx.tx, space, epoch))
+                .await?;
+        } else {
+            rtk_env::log::note!(
+                Warn,
+                rtk_env::log::Step::Reception,
+                "public rejoin checkpoint was not acknowledged",
+                space,
+                epoch
+            );
+            inflight
+                .rejoin_points
+                .insert(frame.corr, (space, epoch), endpoint.now());
+        }
+        return Ok(None);
+    }
     if let Some(generation) = inflight.merged.remove(&frame.corr) {
         let route = inflight.route.clone();
         let op = registration_op(&route);

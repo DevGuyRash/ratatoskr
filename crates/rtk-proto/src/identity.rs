@@ -471,3 +471,19 @@ impl Statement for JoinConsent {
         classes::JOIN_CONSENT
     }
 }
+
+/// A device's signed, public GroupInfo, kept separately from all MLS secrets (§4.6).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RejoinPoint {
+    pub space: SpaceId,
+    pub certificate: DeviceCertificate,
+    pub epoch: u64,
+    pub members: Vec<DeviceCertificate>,
+    #[serde(with = "serde_bytes")]
+    pub info: Vec<u8>,
+}
+impl Statement for RejoinPoint {
+    fn statement_class(&self) -> rtk_crypto::StatementClass {
+        rtk_crypto::StatementClass::new("ratatoskr.mls.rejoin-point", rtk_crypto::KeyClass::Device)
+    }
+}

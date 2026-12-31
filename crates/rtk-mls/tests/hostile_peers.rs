@@ -376,6 +376,21 @@ fn external_return_requires_the_same_device_key_and_space_and_refreshes_the_leaf
             .rejoin_point(&p, &bob.signer, &w.validation())
             .unwrap()
     };
+    // Only the other member sees this epoch. Nothing from the old MLS store
+    // is available on return, including the pending handshake.
+    let update = alice.header(space());
+    let current = {
+        let p = Provider::new(&w.crypto, &mut alice.rng, &alice.store);
+        group
+            .self_update(&p, &alice.signer, &update, &w.validation())
+            .unwrap();
+        group
+            .merge_pending(&p, &alice.signer, &[], &w.validation(), |_| Ok(()))
+            .unwrap();
+        group
+            .rejoin_point(&p, &alice.signer, &w.validation())
+            .unwrap()
+    };
     bob.store = MemoryKv::default();
     let header = bob.header(space());
     let p = Provider::new(&w.crypto, &mut bob.rng, &bob.store);
@@ -401,8 +416,31 @@ fn external_return_requires_the_same_device_key_and_space_and_refreshes_the_leaf
             )
             .is_err()
     );
+    let mut forged = current.clone();
+    forged.statement.epoch += 1;
+    assert!(
+        group
+            .external_rejoin_from(
+                &p,
+                &bob.signer,
+                &alice.certificate,
+                &forged,
+                &header,
+                &policy,
+                &w.validation()
+            )
+            .is_err()
+    );
     let wire = group
-        .external_rejoin(&p, &bob.signer, &point, &header, &policy, &w.validation())
+        .external_rejoin_from(
+            &p,
+            &bob.signer,
+            &alice.certificate,
+            &current,
+            &header,
+            &policy,
+            &w.validation(),
+        )
         .unwrap();
     assert!(Envelope::decode(&wire).unwrap().external);
     let changed = alice.process_commit(&w, group, &wire, &header, &[]);

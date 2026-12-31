@@ -1229,6 +1229,16 @@ async fn an_opted_in_space_replaces_the_known_leaf_without_an_online_inviter() {
         .unwrap();
     common::join(&pki, &alice, &a, &bob, space).await;
     let thread = bob.endpoint.space_info(space).await.unwrap().main_thread;
+    let epoch = alice.endpoint.space_info(space).await.unwrap().epoch;
+    broker.answer(
+        rtk_broker::endpoint_state::REJOIN_POINT,
+        Box::new(move |_, _, _| {
+            Ok(
+                rtk_codec::to_vec(&(epoch, None::<rtk_proto::Signed<rtk_proto::RejoinPoint>>))
+                    .unwrap(),
+            )
+        }),
+    );
     a.close().await;
     b.close().await;
     let snapshot = bob.snapshot();
