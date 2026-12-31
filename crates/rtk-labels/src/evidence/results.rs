@@ -170,6 +170,45 @@ fn valid_reference(value: &str) -> bool {
     !value.trim().is_empty() && value.len() <= 1024 && !value.chars().any(char::is_control)
 }
 
+/// NG-21 is a matrix, unlike the single-scenario groups. An incomplete
+/// export must not give credit for the cells the collector never saw.
+pub fn platform_cases() -> BTreeSet<String> {
+    let mut cells = BTreeSet::new();
+    for row in crate::platform::PLATFORM_TABLE
+        .iter()
+        .filter(|row| row.tier_one)
+    {
+        for arch in ["x86-64", "AArch64"] {
+            for sc in 1..=3 {
+                for x in 0..=2 {
+                    for cc in 1..=3 {
+                        let case = format!(
+                            "{:?}/{arch}/{:?}/SC-{sc}/X{x}/CC-{cc}",
+                            row.platform, row.install
+                        );
+                        cells.insert(case);
+                    }
+                }
+            }
+        }
+    }
+    cells
+}
+
+fn platform_matrix_complete(results: &[ResultRecord]) -> bool {
+    let mut missing = platform_cases();
+    for record in results {
+        let run = record.run();
+        if matches!(&run.target, ResultTarget::Group(id) if id == "NG-21")
+            && run.kind == EvidenceKind::Rehearsal
+            && let Some((_, cell)) = run.case.split_once("/simulated/")
+        {
+            missing.remove(cell);
+        }
+    }
+    missing.is_empty()
+}
+
 impl EvidenceManifest {
     /// Generate the complete obligation set, retaining all uncovered pairs/groups and every
     /// failed/skipped result. Failure or skip of any case in an evidence category prevents that
@@ -319,7 +358,8 @@ impl EvidenceManifest {
             group.covered = coverage
                 .get(&ResultTarget::Group(group.id.clone()))
                 .copied()
-                .unwrap_or(false);
+                .unwrap_or(false)
+                && (group.id != "NG-21" || platform_matrix_complete(&results));
         }
         manifest.results = results;
         Ok(manifest)
