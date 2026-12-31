@@ -385,10 +385,16 @@ pub const EXTERNAL_KEY_ROLE_BINDING_LIFETIME: DurationMs = DurationMs::from_days
 pub const EXTERNAL_KEY_STATUS_POLLING: DurationMs = DurationMs::from_hours(24);
 /// Generated passphrase entropy, bits (§3.9).
 pub const PASSPHRASE_ENTROPY_BITS: u32 = 96;
+/// The most a generated passphrase holds: the strength of the key that it wraps.
+pub const PASSPHRASE_ENTROPY_CEILING: u32 = 256;
 /// Argon2id memory cost for passphrase wraps, bytes (§3.9).
 pub const ARGON2ID_MEMORY_BYTES: u64 = 256 * MIB;
 /// Argon2id passes for passphrase wraps (§3.9).
 pub const ARGON2ID_PASSES: u64 = 3;
+/// The most Argon2id memory that a reader spends on a wrap: 1 GiB.
+pub const ARGON2ID_MEMORY_CEILING: u64 = 1024 * MIB;
+/// The most Argon2id passes that a reader spends on a wrap.
+pub const ARGON2ID_PASSES_CEILING: u64 = 8;
 /// Airlock window (§3.9, §25 C1).
 pub const AIRLOCK_WINDOW: DurationMs = DurationMs::from_days(14);
 /// `twin-gate-reissue` (§3.9).

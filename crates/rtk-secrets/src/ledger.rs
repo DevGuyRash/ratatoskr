@@ -443,6 +443,16 @@ impl LeakageLedger {
         }
         Ok(())
     }
+    /// How many candidate comparisons N_try allows this lineage.
+    pub fn candidate_limit(&self) -> u64 {
+        self.n_try
+    }
+    /// A new ledger under the deployment's own N_try.
+    pub(crate) fn with_candidate_limit(mut self, n: u64) -> Result<Self> {
+        Param::NTry.check(defaults::Value::Count(n))?;
+        self.n_try = n;
+        Ok(self)
+    }
     pub fn set_candidate_limit(&mut self, n: u64) -> Result<()> {
         Param::NTry.check(defaults::Value::Count(n))?;
         if n > self.n_try {

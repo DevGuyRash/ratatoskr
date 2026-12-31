@@ -1694,9 +1694,8 @@ impl CreationSystem<'_> {
                     .map_err(mapped)?;
                 let declaration = active.declaration().clone();
                 let pass = passphrase(private_get(ctx, PASSPHRASE, link)?)?;
-                let options = pass
-                    .as_ref()
-                    .map(|pass| (pass, rtk_crypto::Argon2Params::DEFAULT));
+                let cost = rtk_crypto::Argon2Params::chosen(&ctx.bounds()?);
+                let options = pass.as_ref().map(|pass| (pass, cost));
                 let fragment =
                     rtk_links::urls::Fragment::generate(rtk_net::Origin::parse(&state.origin)?);
                 // An L3 link's factor is a generated credential the gateway checks; no box is

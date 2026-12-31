@@ -623,6 +623,16 @@ pub(crate) struct State {
 }
 
 impl State {
+    /// Hold what is decided from this state to the deployment's security bounds (§3.9).
+    pub(crate) fn hold_to(&mut self, bounds: &rtk_types::SecurityBounds) -> crate::Result<()> {
+        self.registry.hold_to(bounds)?;
+        for watch in self.authority.values_mut() {
+            for monitor in watch.targets.values_mut() {
+                monitor.hold_to(bounds.orp_monitor_cadence())?;
+            }
+        }
+        Ok(())
+    }
     pub(crate) fn new(custodian: X25519Public) -> Self {
         Self {
             meta: Meta {

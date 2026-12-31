@@ -173,6 +173,15 @@ fn real_toml_files_use_canonical_handles_bounds_and_closed_fields() {
             parameter: Param::SecretUseRate
         }
     );
+    // One that the custodian follows is stated to the custodian.
+    assert_eq!(
+        DaemonConfig::from_toml("[bounds]\nN_import=\"10\"\n")
+            .unwrap_err()
+            .outcome(),
+        Outcome::BoundViolated {
+            parameter: Param::NImport
+        }
+    );
     // A literal credential cannot bypass a typed handle slot, even if it has no recognizable prefix.
     assert!(
         DaemonConfig::from_toml("[credentials]\nprovider=\"unstructured-private-value\"").is_err()

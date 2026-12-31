@@ -256,6 +256,7 @@ impl Fixture {
                     spki: api.spki(),
                 }],
                 postgres,
+                bounds: Default::default(),
             };
             std::fs::write(
                 state.path().join("custodian-network.rce"),

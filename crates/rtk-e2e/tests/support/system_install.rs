@@ -1181,6 +1181,7 @@ impl World {
                     spki: api.spki(),
                 }],
                 postgres: None,
+                bounds: Default::default(),
             })
             .unwrap(),
         )

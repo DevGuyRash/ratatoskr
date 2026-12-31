@@ -239,7 +239,11 @@ impl PeerKt {
     /// The head this broker starts from. One that counts no longer is no reason not to start where
     /// the log can be read: the peer carries nothing until it was. A head that another key signed is
     /// refused all the same.
-    pub(crate) fn starting(&self, now: Timestamp, max_staleness: rtk_types::DurationMs) -> BrokerResult<Option<rtk_kt::FreshHead>> {
+    pub(crate) fn starting(
+        &self,
+        now: Timestamp,
+        max_staleness: rtk_types::DurationMs,
+    ) -> BrokerResult<Option<rtk_kt::FreshHead>> {
         match self.verify(None, &[], now, max_staleness) {
             Ok(head) => Ok(Some(head)),
             Err(error)

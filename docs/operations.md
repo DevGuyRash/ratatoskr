@@ -968,6 +968,11 @@ A value outside the limit, or a bound that a deployment cannot set, stops the st
 - `dedup-retention` is how long an event of an incoming webhook is remembered, so that the source can send it again without a second message. It is 30 days, and at least 8 days and 5 minutes, for a source sends again for up to 8 days. A source that does not say for how long it sends again is remembered for at least 30 days.
 
 The server has a `[bounds]` section of its own in `broker.toml`. It takes `kt-max-staleness`, for the logs of partners' organizations, and `dedup-retention`, for the webhooks it takes in for members.
+- `external-key-role-binding-lifetime` is the longest that a new role of an external key may last on this `rtkd`: a year where nothing is stated.
+- `argon2id-memory` and `argon2id-passes` are the cost of what this `rtkd` wraps under a passphrase, in backups and links: 256 MiB and 3 passes, from 64 MiB and 3 up to 1 GiB and 8, for nobody opens what costs more.
+- `passphrase-entropy` is the strength of the passphrases that `rtk` generates for links and pastes: 96 bits, written `96bits`, from 80 up to 256. A caller that may not read the configuration gets 256.
+
+A custodian is held to the bounds in its own network file, `custodian-network.rce`, in the field `bounds` with durations in milliseconds: `gate-minted-authority-lifetime`, `orp-monitor-cadence` (from 2 minutes up), `residual-security-margin` (`M`), `n-try`, `n-import` and `kt-max-staleness`, for the devices it takes an authority's word on. The margin stands from the first secret on: a custodian that holds any does not start under another one.
 
 ## What is not there yet
 

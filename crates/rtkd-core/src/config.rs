@@ -7,8 +7,7 @@ use crate::{
 };
 use rtk_env::log::{Step, note};
 use rtk_types::{
-    DurationMs, Param, PrincipalId, SecretHandleId, WakeLevel, WakeTier,
-    defaults::{Value},
+    DurationMs, Param, PrincipalId, SecretHandleId, WakeLevel, WakeTier, defaults::Value,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -688,7 +687,10 @@ impl DaemonConfig {
             if *parameter == Param::BackupRetention {
                 continue;
             }
-            if !rtk_types::SecurityBounds::is_setting(*parameter) {
+            // The age of a log's head counts here as well as in the custodian.
+            let elsewhere = *parameter != Param::KtMaxStaleness
+                && rtk_types::CUSTODIAN_BOUNDS.contains(parameter);
+            if elsewhere || !rtk_types::SecurityBounds::is_setting(*parameter) {
                 note!(
                     Refused,
                     Step::Policy,
@@ -699,7 +701,11 @@ impl DaemonConfig {
                     rtk_types::Outcome::BoundViolated {
                         parameter: *parameter,
                     },
-                    "nothing here follows a setting of this bound, so the shipped one stays in force: remove it from [bounds]",
+                    if elsewhere {
+                        "the custodian follows this bound, from its own network file: remove it from [bounds]"
+                    } else {
+                        "nothing here follows a setting of this bound, so the shipped one stays in force: remove it from [bounds]"
+                    },
                 ));
             }
             // P17: a looser value makes what rests on it unavailable. The guarantee is named, and

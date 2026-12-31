@@ -91,7 +91,11 @@ pub(crate) enum ProviderKeyKind {
 
 impl Ingest {
     /// Where the provider posts. The registrant alone is shown it.
-    pub(crate) fn callback(&self, bounds: &rtk_types::SecurityBounds, now: Timestamp) -> Result<String> {
+    pub(crate) fn callback(
+        &self,
+        bounds: &rtk_types::SecurityBounds,
+        now: Timestamp,
+    ) -> Result<String> {
         let url = self.registration(bounds, now)?.url();
         Ok(match &self.address {
             Some(address) => format!("{url}/{address}"),
@@ -369,7 +373,13 @@ async fn accept<G: Gate + 'static>(
     rtk_webhooks::ingest::receive(
         &ingest
             .registration(
-                &context.endpoint().map_err(failed)?.endpoint().security_bounds().await.map_err(|e| failed(domain(e)))?,
+                &context
+                    .endpoint()
+                    .map_err(failed)?
+                    .endpoint()
+                    .security_bounds()
+                    .await
+                    .map_err(|e| failed(domain(e)))?,
                 now,
             )
             .map_err(failed)?,
@@ -619,7 +629,10 @@ pub(super) async fn collect(
         };
         let key = event.key;
         let asserted = ingest
-            .registration(&runtime.endpoint().security_bounds().await.map_err(domain)?, now)?
+            .registration(
+                &runtime.endpoint().security_bounds().await.map_err(domain)?,
+                now,
+            )?
             .host_asserted(
                 event.event_id,
                 zeroize::Zeroizing::new(event.body),

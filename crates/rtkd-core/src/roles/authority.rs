@@ -412,7 +412,10 @@ async fn serve<P: JournalApplier + 'static, J: JournalStore + 'static>(
     pool: Arc<rtk_crypto::ComputePool>,
 ) -> Result<()> {
     let org = configuration.organization.statement.org;
-    let bounds = configuration.bounds.checked().map_err(domain)?;
+    let bounds = configuration
+        .bounds
+        .for_these(&[rtk_types::Param::ControllerObjectionWindow])
+        .map_err(domain)?;
     let mut root = rtk_identity::OrgRoot::new(org, configuration.root);
     for certificate in configuration.recertified {
         root.recertify(certificate).map_err(domain)?;

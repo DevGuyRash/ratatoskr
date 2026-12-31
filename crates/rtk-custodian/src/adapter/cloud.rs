@@ -195,7 +195,8 @@ impl Custodian {
         }
         let lifetime = self
             .inner
-            .gate_minted_lifetime
+            .bounds
+            .gate_minted_authority_lifetime()
             .min(DurationMs::from_secs(3600))
             .min(record.bundle.policy.expires.saturating_since(now));
         if lifetime == DurationMs::ZERO {

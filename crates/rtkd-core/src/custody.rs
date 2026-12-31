@@ -513,6 +513,7 @@ mod shared_database {
                     ca: None,
                     client,
                 }),
+                bounds: Default::default(),
             };
             let Some(StoreConfig::Postgres(pool)) = provision.store().unwrap() else {
                 panic!("the custodian keeps its state in PostgreSQL");
@@ -611,6 +612,10 @@ pub struct NetworkProvision {
     pub ca: Vec<u8>,
     pub destinations: Vec<PinnedDestination>,
     pub postgres: Option<CustodianDatabase>,
+    /// The security bounds that this custodian is held to where they differ from the shipped ones
+    /// (§3.9): durations in milliseconds.
+    #[serde(default)]
+    pub bounds: rtk_types::SecurityBounds,
 }
 /// The custodians' shared PostgreSQL database. A server on another machine is reached over TLS 1.3
 /// alone.
@@ -1985,7 +1990,10 @@ async fn open_role(
             conformance,
             cells: installed.unwrap_or_else(|| cells(&directory)),
             rng: Box::new(rand_core::OsRng),
-            gate_minted_lifetime: CustodianConfig::DEFAULT_GATE_MINTED_LIFETIME,
+            bounds: provision
+                .as_ref()
+                .map(|provision| provision.bounds)
+                .unwrap_or_default(),
             reviewed_adapters: Default::default(),
         },
         &directory,

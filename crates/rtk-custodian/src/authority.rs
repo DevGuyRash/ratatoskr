@@ -30,7 +30,7 @@ use crate::value::SecretValue;
 use rtk_secrets::issuance::{AuthorityMonitor, Intent};
 use rtk_secrets::policy::{Destination, UseForm, UsePolicy};
 use rtk_secrets::{AuthorityHandleId, IssuanceId};
-use rtk_types::{DurationMs, Outcome, SecretHandleId, Timestamp, defaults};
+use rtk_types::{DurationMs, Outcome, SecretHandleId, Timestamp};
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::sync::Arc;
@@ -58,6 +58,19 @@ const PASS: u64 = (MAX_TARGETS / CONCURRENT_LISTINGS) as u64 * LISTING_DEADLINE.
 /// scheduling. Even then it is listed within the cadence.
 const MARGIN: DurationMs =
     DurationMs::from_secs(TICK.as_secs() + 2 * PASS + LISTING_DEADLINE.as_secs());
+
+/// Refuses a cadence that the monitor cannot keep.
+pub(crate) fn check_cadence(cadence: DurationMs) -> Result<()> {
+    if cadence <= MARGIN {
+        return Err(Error::new(
+            Outcome::BoundViolated {
+                parameter: rtk_types::Param::OrpMonitorCadence,
+            },
+            "the authority monitor cannot list every target this often",
+        ));
+    }
+    Ok(())
+}
 
 /// One watched destination of a credential: an adapter that lists its issuer's authority, at a
 /// pinned origin the credential's policy names.
@@ -159,6 +172,7 @@ impl Custodian {
         others: usize,
         targets: &[Target],
         inventory: BTreeMap<(String, String), Option<BTreeSet<AuthorityHandleId>>>,
+        cadence: DurationMs,
         now: Timestamp,
     ) -> Result<Option<AuthorityWatch>> {
         let mut watch = held.cloned().unwrap_or_default();
@@ -168,7 +182,7 @@ impl Custodian {
             if watch.targets.contains_key(&key) || !keys.contains(&key) {
                 continue;
             }
-            let mut monitor = AuthorityMonitor::new(defaults::ORP_MONITOR_CADENCE, now)?;
+            let mut monitor = AuthorityMonitor::new(cadence, now)?;
             for id in listed.into_iter().flatten() {
                 monitor.gate_created(id);
             }
@@ -324,6 +338,7 @@ impl Custodian {
         let keys = &self.inner.keys;
         let now = self.now();
         let key = target.key();
+        let cadence = self.inner.bounds.orp_monitor_cadence();
         self.transact(|txn, _| {
             let Some(record) = txn.handle(&handle).cloned() else {
                 return Ok(());
@@ -335,7 +350,7 @@ impl Custodian {
             let monitor = match watch.targets.entry(key.clone()) {
                 std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
                 std::collections::btree_map::Entry::Vacant(entry) => {
-                    entry.insert(AuthorityMonitor::new(defaults::ORP_MONITOR_CADENCE, now)?)
+                    entry.insert(AuthorityMonitor::new(cadence, now)?)
                 }
             };
             let unexpected = monitor.diff(&listed, true, now)?;

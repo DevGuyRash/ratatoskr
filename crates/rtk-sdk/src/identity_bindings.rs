@@ -1519,6 +1519,15 @@ impl Endpoint {
                 {
                     return Err(Outcome::PolicyDenied.into());
                 }
+                // §3.9: the longer it lasts, the longer a revocation nobody saw keeps authority.
+                if binding.expiry.saturating_since(binding.validity_start)
+                    > ctx.bounds()?.longest_role_binding()
+                {
+                    return Err(Outcome::BoundViolated {
+                        parameter: rtk_types::Param::ExternalKeyRoleBindingLifetime,
+                    }
+                    .into());
+                }
                 // Both directions and the controller set's signatures must verify now: a
                 // binding signed in one direction is never journaled, so never shown as bound.
                 // The journal then puts it in force, at once under the set's change threshold or

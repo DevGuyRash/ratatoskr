@@ -351,7 +351,7 @@ impl Env {
             conformance: conformance(),
             cells: CellBackend::Unavailable,
             rng: Box::new(OsRng),
-            gate_minted_lifetime: CustodianConfig::DEFAULT_GATE_MINTED_LIFETIME,
+            bounds: Default::default(),
             reviewed_adapters: BTreeSet::new(),
         }
     }
@@ -1070,7 +1070,7 @@ pub fn child_config(dir: &std::path::Path, clock: Arc<ManualClock>) -> Custodian
         conformance: conformance(),
         cells: CellBackend::Unavailable,
         rng: Box::new(OsRng),
-        gate_minted_lifetime: CustodianConfig::DEFAULT_GATE_MINTED_LIFETIME,
+        bounds: Default::default(),
         reviewed_adapters: BTreeSet::from([reviewed("acme-http"), reviewed("assertion-exchange")]),
     }
 }

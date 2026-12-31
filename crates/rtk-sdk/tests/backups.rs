@@ -109,6 +109,25 @@ async fn backups<P, J>(
         rtk_types::Outcome::PolicyDenied
     );
     let passphrase_copy = Passphrase::new(passphrase.expose_secret().to_owned());
+    // PRD §3.9: the deployment's own cost for what a passphrase wraps.
+    let mut costly = rtk_types::SecurityBounds::default();
+    for (parameter, value) in [
+        (
+            rtk_types::Param::Argon2idMemory,
+            rtk_types::defaults::Value::Bytes(64 << 20),
+        ),
+        (
+            rtk_types::Param::Argon2idPasses,
+            rtk_types::defaults::Value::Count(4),
+        ),
+    ] {
+        costly.set(parameter, value).unwrap();
+    }
+    alice
+        .endpoint
+        .configure_security_bounds(costly)
+        .await
+        .unwrap();
     let system = alice
         .endpoint
         .backup_system(plan.clone())
@@ -237,6 +256,8 @@ async fn backups<P, J>(
         restored.metadata.identity.credential.statement.principal_id,
         alice.principal
     );
+    let wrap = envelope.passphrase_wrap.as_ref().unwrap();
+    assert_eq!((wrap.params.memory_kib, wrap.params.passes), (64 * 1024, 4));
     let by_passphrase = alice
         .endpoint
         .open_backup_with_passphrase(envelope.clone(), passphrase_copy)

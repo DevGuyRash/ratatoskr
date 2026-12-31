@@ -491,6 +491,7 @@ pub async fn journey(report: &mut Report, across: bool) {
             })
             .into(),
             postgres: None,
+            bounds: Default::default(),
         })
         .unwrap(),
     )

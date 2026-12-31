@@ -389,6 +389,35 @@ async fn rtk_paste_prints_a_url_that_opens_once_and_a_passphrase_makes_it_l2() {
             .unwrap(),
         b"second paste"
     );
+    // PRD §3.9: a deployment can ask for a stronger one. Each symbol of it holds five bits.
+    let bits = |passphrase: &str| passphrase.chars().filter(|c| *c != '-').count() * 5;
+    assert!((96..101).contains(&bits(passphrase)));
+    let (_, current) = daemon.cli(&["config", "get"], None).await;
+    let current = current["reply"]["result"]["toml"].as_str().unwrap();
+    let mut settings: toml::Table = current.parse().unwrap();
+    settings.insert(
+        "bounds".into(),
+        toml::toml! { passphrase-entropy = "160bits" }.into(),
+    );
+    let arguments = serde_json::json!({ "toml": settings.to_string() }).to_string();
+    let (status, set) = daemon
+        .cli(&["config", "set", "--args", &arguments], None)
+        .await;
+    assert!(status.success(), "{set}");
+    let (status, stronger) = daemon
+        .cli(&["paste", "--passphrase"], Some(b"third paste"))
+        .await;
+    assert!(status.success(), "{stronger}");
+    let url = stronger["reply"]["result"]["share_url"].as_str().unwrap();
+    let longer = stronger["reply"]["result"]["passphrase"].as_str().unwrap();
+    assert_eq!(bits(longer), 160);
+    assert_eq!(
+        open(&mut agent, &certificate, url, false, Some(longer))
+            .await
+            .unwrap(),
+        b"third paste"
+    );
+    let url = secured["reply"]["result"]["share_url"].as_str().unwrap();
     // At the local file boundary keep the real inner box and salt. Even without
     // a passphrase the reader must distinguish excessive work from a missing factor.
     let parsed = OpenUrl::parse(url).unwrap();

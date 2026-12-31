@@ -353,6 +353,14 @@ async fn a_reveal_goes_only_to_the_device_its_person_decides_with() {
     let env = Env::new();
     let mut config = env.config();
     config.conformance.constructions = vec![rtk_custodian::REMOTE.into()];
+    // Half of what `kt-max-staleness` allows where the deployment states nothing.
+    config
+        .bounds
+        .set(
+            rtk_types::Param::KtMaxStaleness,
+            rtk_types::defaults::Value::Duration(DurationMs::from_mins(30)),
+        )
+        .unwrap();
     let custodian = Custodian::open(config).await.unwrap();
     let creator = Creator::new(1);
     let me = creator.principal;
@@ -550,10 +558,10 @@ async fn a_reveal_goes_only_to_the_device_its_person_decides_with() {
         Outcome::PolicyInputStale
     );
 
-    // A log head nobody dated for longer than `kt-max-staleness`.
+    // A log head nobody dated for longer than this custodian's `kt-max-staleness`.
     let newer = org.names(me, &phone, &[&replaced], now);
     let on_phone = |evidence| reveals.on(phone.id, &phone.key, &replaced, evidence);
-    env.clock.advance(DurationMs::from_mins(61));
+    env.clock.advance(DurationMs::from_mins(31));
     assert_eq!(
         refused(&custodian, on_phone(Some(newer))).await,
         Outcome::PolicyInputStale

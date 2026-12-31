@@ -634,6 +634,11 @@ impl AuthorityMonitor {
             created: BTreeSet::new(),
         })
     }
+    /// List this target at least every `cadence` from now on.
+    pub fn hold_to(&mut self, cadence: DurationMs) -> Result<()> {
+        self.cadence = Self::new(cadence, self.last)?.cadence;
+        Ok(())
+    }
     pub fn gate_created(&mut self, handle: AuthorityHandleId) {
         self.created.insert(handle);
     }

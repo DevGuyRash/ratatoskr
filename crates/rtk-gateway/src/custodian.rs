@@ -533,7 +533,7 @@ pub async fn run_custodian(state: PathBuf, principal: PrincipalId) -> Result<()>
         conformance,
         cells: custodian::CellBackend::Unavailable,
         rng: Box::new(crypto::OsRng),
-        gate_minted_lifetime: custodian::CustodianConfig::DEFAULT_GATE_MINTED_LIFETIME,
+        bounds: Default::default(),
         reviewed_adapters: Default::default(),
     })
     .await

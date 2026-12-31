@@ -5713,6 +5713,14 @@ where
     {
         eprintln!("{warning}");
     }
+    if let Err(error) = crate::link::strengthen(&client, &mut invocation, call_timeout).await {
+        let value = reported(operation, error.outcome(), Some("generated passphrase"));
+        emit_line(render(&value, cli.json));
+        if let Some(lease) = lease {
+            lease.shutdown().await;
+        }
+        return response_exit_code(&value);
+    }
     // A passphrase or pasted content reaches the daemon as a private transfer, never as a
     // command-line or JSON value, and is removed again once the call has been answered.
     for (index, upload) in invocation.uploads.iter().enumerate() {

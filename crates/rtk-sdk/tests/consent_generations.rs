@@ -1593,6 +1593,32 @@ async fn external_controller(
             status_sources: vec![],
         }),
     );
+    // PRD §3.9: a deployment that allows such a binding half a day refuses one for a day.
+    let parameter = rtk_types::Param::ExternalKeyRoleBindingLifetime;
+    let mut strict = rtk_types::SecurityBounds::default();
+    strict
+        .set(
+            parameter,
+            rtk_types::defaults::Value::Duration(rtk_types::DurationMs::from_hours(12)),
+        )
+        .unwrap();
+    let hold_to = async |bounds| {
+        author
+            .endpoint
+            .configure_security_bounds(bounds)
+            .await
+            .unwrap();
+    };
+    hold_to(strict).await;
+    let refused = author
+        .endpoint
+        .bind_external_key(client, grant.clone(), evidence.clone())
+        .await;
+    assert_eq!(
+        rtk_types::HasOutcome::outcome(&refused.unwrap_err()),
+        rtk_types::Outcome::BoundViolated { parameter }
+    );
+    hold_to(rtk_types::SecurityBounds::default()).await;
     let bound = author.endpoint.bind_external_key(client, grant, evidence);
     assert_eq!(bound.await.unwrap(), rtk_sdk::ControllerWrite::Applied);
     let change = Body::ControllerChange {
