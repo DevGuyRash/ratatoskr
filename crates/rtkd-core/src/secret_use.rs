@@ -619,11 +619,7 @@ pub(crate) async fn use_secret(
     }
 
     // Decide on current authority: a restarted endpoint refreshes it before its first use.
-    let client = endpoint.sequencer().await?;
-    client
-        .refresh_secret_authority(record.space)
-        .await
-        .map_err(crate::secret_reception::feed_error)?;
+    let client = current(&endpoint, &record, &clause).await?;
     endpoint
         .endpoint()
         .secret_gate_state(record.space, "secret:use".into())
@@ -643,7 +639,7 @@ pub(crate) async fn use_secret(
         None => None,
     };
 
-    let Some(call) = journaled else {
+    let (Some(call), Some(client)) = (journaled, client) else {
         return match custody.perform_once(handle, wanted, None).await.used {
             Used::Done(output) => answer(output, None),
             Used::Refused(outcome) => Err(refusal(outcome)),
@@ -725,6 +721,25 @@ pub(crate) async fn use_secret(
     answer(output, attempt)
 }
 
+/// The server of the secret's space, once this device read there what ended. `None` where the use
+/// goes on without it.
+async fn current(
+    runtime: &crate::endpoint::EndpointRuntime,
+    record: &crate::secret_state::Usable,
+    clause: &UseClause,
+) -> Result<Option<Arc<rtk_sdk::BrokerClient>>> {
+    let read = async {
+        let client = runtime.sequencer().await?;
+        client
+            .refresh_secret_authority(record.space)
+            .await
+            .map_err(crate::secret_reception::feed_error)?;
+        Ok(client)
+    };
+    crate::secret_reception::read_for_use(runtime, record.policy.budget.mode, clause.effect, read)
+        .await
+}
+
 /// Authority to read the private result, on the first answer and every replay.
 async fn may_release(
     context: &DispatchContext,
@@ -736,13 +751,7 @@ async fn may_release(
         return false;
     };
     let endpoint = runtime.endpoint();
-    let Ok(client) = runtime.sequencer().await else {
-        return false;
-    };
-    if client
-        .refresh_secret_authority(original.space)
-        .await
-        .is_err()
+    if current(&runtime, original, clause).await.is_err()
         || !separate(context).await
         || crate::bound_use::require_path(
             endpoint,

@@ -4817,6 +4817,57 @@ async fn an_unreachable_sequencer_stops_sequenced_uses_postgres() {
     sequenced_unreachable(common::Backend::Postgres).await;
 }
 
+/// §7.11 "Budgets": without the server, a slice of a count can still be spent while what was read
+/// of ended secrets is recent. A count that is kept in the space can't, and says so.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slice_is_spent_without_the_server_and_a_shared_count_is_not_sqlite() {
+    let canary = Canary::generate(&mut rand_core::OsRng);
+    let mut fixture =
+        secret::Fixture::with_features(common::Backend::Sqlite, &canary, TYPED_FEATURES).await;
+    let mut keys = Vec::new();
+    for budget in [
+        serde_json::json!({"mode": "partitioned", "uses": 2, "slices": [{"recipient": fixture.up.principal, "size": 2}]}),
+        serde_json::json!({"mode": "sequenced", "uses": 2}),
+    ] {
+        let (handle, proposal) = fixture
+            .generate(
+                serde_json::json!({"kind": "ed25519-signing-key"}),
+                None,
+                |metadata| {
+                    jwt_signing(metadata);
+                    metadata["policy"]["budget"] = budget;
+                },
+            )
+            .await;
+        let confirmation = fixture.confirm(&proposal.unwrap_err()).await;
+        completed(fixture.daemon.call::<ops::Confirm>(&confirmation).await);
+        keys.push(handle);
+    }
+    // With the server there, both sign.
+    for handle in &keys {
+        sign_jwt(&fixture, *handle).await;
+    }
+    drop(fixture.broker.take());
+    sign_jwt(&fixture, keys[0]).await;
+    let mount = format!("JWT_GATE={}@jwt", keys[1]);
+    let arguments = ["run", "--secret", &mount, "--", "/usr/bin/true"];
+    let (_, response) = fixture.daemon.cli(&arguments, None).await;
+    assert_eq!(
+        response["reply"]["outcome"], "secret-budget-unreachable",
+        "{response}"
+    );
+    // The slice is spent all the same.
+    let view = completed(
+        fixture
+            .daemon
+            .call::<ops::SecretGet>(&SecretRequest { handle: keys[0] })
+            .await,
+    );
+    assert_eq!(view.handle.decode().unwrap().budget_remaining(), Some(0));
+    fixture.stop().await;
+}
+
 /// §7.11 `sequenced`, spec 07 §3.5: two uses race for the last slot. Each holds its signed
 /// reservation a moment before publishing it, so both reserve against the same register state;
 /// the space's order makes one the winner, and the other, learning that only from its

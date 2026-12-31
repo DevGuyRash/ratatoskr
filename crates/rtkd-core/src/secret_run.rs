@@ -463,14 +463,9 @@ pub(crate) mod implementation {
             .await
             .map(Some)
         }
-        async fn ledger(
-            &self,
-            ledger: Signed<rtk_custodian::UseLedgerEntry>,
-            client: &rtk_sdk::BrokerClient,
-        ) -> Result<()> {
-            crate::ops::secret::post_ledger(&self.endpoint, client, self.record.space, &ledger)
-                .await
-                .map(|_| ())
+        async fn ledger(&self, ledger: Signed<rtk_custodian::UseLedgerEntry>) -> Result<()> {
+            let runtime = self.context.endpoint()?;
+            crate::secret_reception::tell_use(&runtime, self.record.space, &ledger).await
         }
         /// §7.11 `sequenced`: before a use, win the next slot of the creating space's spend
         /// register (§6.13). The custodian runs the use's every check, signs its reservation and
@@ -732,7 +727,7 @@ pub(crate) mod implementation {
                 kept.push(entry);
                 return Ok(());
             }
-            self.binding.ledger(entry, self.client).await
+            self.binding.ledger(entry).await
         }
         /// The gate refuses a use it never sent; the run reports this typed outcome.
         async fn not_sent(&self, error: Error) -> CallResult {
@@ -842,9 +837,18 @@ pub(crate) mod implementation {
     ) -> Result<()> {
         let decided = AtomicBool::new(false);
         let result = async {
-            client.refresh_use_authority().await.map_err(|error| {
-                crate::endpoint::assembly(error, "secret use authority refresh")
-            })?;
+            let read = async {
+                client.refresh_use_authority().await.map_err(|error| {
+                    crate::endpoint::assembly(error, "secret use authority refresh")
+                })
+            };
+            crate::secret_reception::read_for_use(
+                &binding.context.endpoint()?,
+                binding.record.policy.budget.mode,
+                rtk_types::EffectClass::E1,
+                read,
+            )
+            .await?;
             let call = binding
                 .call(
                     random_id(),
@@ -894,7 +898,7 @@ pub(crate) mod implementation {
                 }
             };
             if let Some(ledger) = answer.ledger.clone() {
-                binding.ledger(ledger, client).await?;
+                binding.ledger(ledger).await?;
             }
             match answer.result {
                 UseResult::Done { .. } => Ok(()),
@@ -1273,10 +1277,21 @@ pub(crate) mod implementation {
             .clone();
         // Decide on current authority: a restarted endpoint refreshes it before its first use.
         let client = endpoint.sequencer().await?;
-        client
-            .refresh_secret_authority(record.space)
-            .await
-            .map_err(crate::secret_reception::feed_error)?;
+        let read = async {
+            client
+                .refresh_secret_authority(record.space)
+                .await
+                .map_err(crate::secret_reception::feed_error)
+        };
+        // Each use decides again. A run starts without the server where one of them can go on.
+        let least = clauses.iter().map(|clause| clause.effect).min();
+        crate::secret_reception::read_for_use(
+            &endpoint,
+            record.policy.budget.mode,
+            least.unwrap_or(rtk_types::EffectClass::E3),
+            read,
+        )
+        .await?;
         endpoint
             .endpoint()
             .secret_gate_state(record.space, "secret:use".into())
@@ -1397,7 +1412,7 @@ pub(crate) mod implementation {
                         }
                         ProxyEvent::Output(scrubbed) => {
                             let scrubbed = (*scrubbed).map_err(|outcome| binding.withheld(outcome))?;
-                            for ledger in scrubbed.echoes { binding.ledger(ledger, &client).await?; }
+                            for ledger in scrubbed.echoes { binding.ledger(ledger).await?; }
                             // The custodian refused, before this gate saw it, the tool's last
                             // request or all of them.
                             if let Some(outcome) = scrubbed.refused {

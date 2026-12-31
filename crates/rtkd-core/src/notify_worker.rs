@@ -607,10 +607,7 @@ impl<G: Gate> SecretUse<G> {
                 .await
                 .map(drop);
         }
-        let client = runtime.sequencer().await?;
-        crate::ops::secret::post_ledger(runtime.endpoint(), &client, space, ledger)
-            .await
-            .map(|_| ())
+        crate::secret_reception::tell_use(&runtime, space, ledger).await
     }
 }
 /// One use as the secret's policy names it (PRD §7.11): a bound one with its adapter's parameters, a
