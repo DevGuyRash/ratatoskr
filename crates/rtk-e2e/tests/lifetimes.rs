@@ -876,10 +876,6 @@ impl Person {
         let ask = self.home.done(None, &["enroll", "--change-code"]);
         let mut client = Client::start(self.phone.command(&self.rtkd, &["recovery", "change"]));
         client.say(text(&ask, "handover"));
-        let comparison = client.next();
-        assert!(text(&comparison, "rendered").contains(text(&ask, "code")));
-        assert!(!device.state.join("remote-broker.rce").exists());
-        client.say(text(&comparison, "code"));
         let rendered = client.next();
         assert!(
             text(&rendered, "rendered").contains(&self.principal),
@@ -935,6 +931,10 @@ impl Person {
             device.command(&self.rtkd, &["recovery", "use", "--state-dir", state]),
         ));
         client.say(text(&ask, "handover"));
+        let comparison = client.next();
+        assert!(text(&comparison, "rendered").contains(text(&ask, "code")));
+        assert!(!device.state.join("remote-broker.rce").exists());
+        client.say(text(&comparison, "code"));
         let rendered = client.next();
         assert!(
             text(&rendered, "rendered").contains(&self.principal),
