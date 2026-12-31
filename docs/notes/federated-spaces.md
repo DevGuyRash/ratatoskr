@@ -1,6 +1,6 @@
 # Spaces with members at two brokers (PRD §18.1)
 
-**Switched off in this version** ([why](../FOLLOWUPS.md#spaces-and-members)). PRD §18.1 says that a space can include members homed on different brokers. This note says how that works here, who is trusted for what, and what is left. The code is in `rtk-sdk/src/partner.rs`, `sequencer.rs` and `contact.rs`, and in `rtk-broker/src/federation.rs`, `peer_trust.rs` and `introduction.rs`.
+PRD §18.1 says that a space can include members homed on different brokers. This note says how that works here, who is trusted for what, and what is left. The code is in `rtk-sdk/src/partner.rs`, `sequencer.rs` and `contact.rs`, and in `rtk-broker/src/federation.rs`, `peer_trust.rs` and `introduction.rs`.
 
 ## How it works
 
@@ -52,3 +52,7 @@ The partner list confirmation, invitation from a foreign sequencer and space lab
 - **The list counts from the start of a session.** A partner taken off it while a session runs is followed until the next one.
 - **A space has people of two orgs at most.** A member can check the people of a third org only if its own administrator lists that org too, and whoever invites them cannot know. The invitation is refused with `capability-absent`.
 - **Offline bundles between members of two orgs** carry the head of the sender's own log, which the receiver compares with that of its own. Nobody has tried what comes of it.
+
+## Device removals during a partition
+
+The daemon checks member journals every minute, skipping overlapping rounds. Each pass reads up to 64 pages and reserves capacity for a home read while partners are silent. New journal information triggers a check of the affected spaces. After each timed removal pass the daemon looks again for the next turn within that interval. A silent sequencer, a missing journal prefix or the absence of an authorized remover can still delay removal. Pending work follows the normal outbox retry and reconciliation rules.

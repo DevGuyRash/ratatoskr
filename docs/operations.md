@@ -895,8 +895,6 @@ If the identity authority runs as a separate service, put the members’ public 
 
 ## Share spaces with another organization's server
 
-**This version does not offer it:** the commands below answer `capability-absent`, because the test across two servers has not passed ([what is open](FOLLOWUPS.md#spaces-and-members)). The steps are for a version that does.
-
 People of two organizations can share spaces once their servers peer and each organization lists the other as a partner (PRD §18.1). Both operators do the same steps. Each server needs [independent witnesses](#add-independent-witnesses) first: servers peer only over a log that somebody else watches too.
 
 **What you disclose to each partner.** With journal witnessing enabled, each partner gets a sealed copy of both complete journals, including scopes outside your shared spaces. The partner learns the broker, the journal kind, space, principal and organization IDs or deployment scope, positions and counts, generations, chain hashes, encrypted lengths, log origins and changes, checkpoint proofs and witness details. It sees when checkpoints arrive (normally checked every minute), how much changed, outages, retries and recovery requests. These reveal patterns of activity. Entries carry no readable body or deduplication key. Anyone who also has the original broker seed can open them. Protect the seed separately.

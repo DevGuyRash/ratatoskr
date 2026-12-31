@@ -67,7 +67,6 @@ impl Drop for Service {
 }
 
 struct Machine {
-    partners: bool,
     disk: tempfile::TempDir,
     state: PathBuf,
     /// A file with this machine's ID, where the test needs one that differs.
@@ -81,7 +80,6 @@ impl Machine {
             disk,
             state,
             id: None,
-            partners: false,
         }
     }
     /// A machine that another ID tells apart from every other one.
@@ -93,24 +91,7 @@ impl Machine {
         machine.id = Some(file);
         machine
     }
-    fn for_partners(mut self) -> Self {
-        self.partners = true;
-        self
-    }
     fn command(&self, program: PathBuf) -> Command {
-        let mut daemon = rtkd();
-        let mut program = program;
-        if self.partners {
-            let features = &["rtkd-core/test-support"];
-            let is_daemon = program == daemon;
-            daemon = rtk_testkit::bin_path_with_features("rtkd", "rtkd", features);
-            program = if is_daemon {
-                daemon.clone()
-            } else {
-                assert_eq!(program, rtk());
-                rtk_testkit::bin_path_with_features("rtk-cli", "rtk", features)
-            };
-        }
         let mut command = match &self.id {
             None => Command::new(program),
             Some(id) => {
@@ -124,11 +105,8 @@ impl Machine {
         command
             .current_dir(self.disk.path())
             .env_clear()
-            .env("RTKD_BIN", daemon)
+            .env("RTKD_BIN", rtkd())
             .env("RUST_LOG", "warn");
-        if self.partners {
-            command.env("RTK_E2E_PARTNERS", "1");
-        }
         command
     }
     /// Run `rtk` on this machine and return its whole JSON answer.
@@ -359,10 +337,7 @@ impl Server {
     }
     /// A new machine whose user compared the connection file with what the operator told them.
     fn join(&self) -> Machine {
-        let machine = Machine {
-            partners: self.machine.partners,
-            ..Machine::new()
-        };
+        let machine = Machine::new();
         let file = machine.receive(&self.directory.join("connection.toml"), "connection.toml");
         let shown = machine.rtk(&["connect", &file]);
         assert_eq!(shown["installed"], false);
@@ -778,8 +753,7 @@ fn an_introduction_that_waited_opens_once_its_controller_approved() {
 
 #[cfg(target_os = "linux")]
 fn move_server(old: Server) -> Server {
-    let mut machine = Machine::with_id("b");
-    machine.partners = old.machine.partners;
+    let machine = Machine::with_id("b");
     let carried = machine.disk.path().join("carried");
     let directory = machine.disk.path().join("server");
     let keep = |machine: &Machine, step: &str, paths: [(&str, &Path); 2], last: &[&str]| {
@@ -2523,12 +2497,8 @@ fn partner_member(server: &Server) -> (Machine, Service, String) {
 #[test]
 fn successor_statements_need_both_organizations_members_and_transfer_no_membership() {
     use rtk_env::Clock;
-    let mut here = Server::set_up_on(Machine::new().for_partners(), rtk_testkit::free_port());
-    let mut there = Server::set_up_for(
-        Machine::new().for_partners(),
-        rtk_testkit::free_port(),
-        "example.net",
-    );
+    let mut here = Server::set_up_on(Machine::new(), rtk_testkit::free_port());
+    let mut there = Server::set_up_for(Machine::new(), rtk_testkit::free_port(), "example.net");
     let _watching = [watched(&mut here), watched(&mut there)];
     let running = peer_operators(&here, &there);
     let (old, left, old_id) = partner_member(&here);
@@ -2605,8 +2575,8 @@ fn successor_statements_need_both_organizations_members_and_transfer_no_membersh
 /// other by their name there.
 #[test]
 fn people_of_two_servers_talk_once_their_operators_peered() {
-    let mut here = Server::set_up_on(Machine::new().for_partners(), rtk_testkit::free_port());
-    let there = Machine::new().for_partners();
+    let mut here = Server::set_up_on(Machine::new(), rtk_testkit::free_port());
+    let there = Machine::new();
     let mut there = Server::set_up_for(there, rtk_testkit::free_port(), "example.net");
     let _watching = [watched(&mut here), watched(&mut there)];
     let running = peer_operators(&here, &there);
@@ -2802,8 +2772,8 @@ fn people_of_two_servers_talk_once_their_operators_peered() {
 /// as a partner, or `rtk dm` to a name of ours could lead to its people (§13.9, §18.1).
 #[test]
 fn a_partner_that_claims_our_domain_is_refused() {
-    let ours = Server::set_up_on(Machine::new().for_partners(), rtk_testkit::free_port());
-    let theirs = Server::set_up_on(Machine::new().for_partners(), rtk_testkit::free_port());
+    let ours = Server::set_up_on(Machine::new(), rtk_testkit::free_port());
+    let theirs = Server::set_up_on(Machine::new(), rtk_testkit::free_port());
     let place = format!("127.0.0.1:{}", rtk_testkit::free_port());
     for server in [&ours, &theirs] {
         let dir = server.directory.to_str().unwrap();
