@@ -418,7 +418,7 @@ pub struct CustodyRecords {
     /// The standings of each device, oldest first.
     pub standings: BTreeMap<DeviceId, Vec<DeviceStanding>>,
     /// The devices that served no agent when they said so, on a machine where none was known.
-    apart: BTreeSet<DeviceId>,
+    apart: BTreeMap<DeviceId, HostMark>,
     /// The org's latest statement.
     pub org: Option<OrgControllerCustody>,
     /// The custodian each device stated last.
@@ -437,7 +437,7 @@ impl CustodyRecords {
                 .filter(|earlier| earlier.serves_agents)
                 .all(|agents| standing.host.same_machine(&agents.host) != Some(true));
         if apart {
-            self.apart.insert(standing.device);
+            self.apart.insert(standing.device, standing.host);
         }
         self.standings
             .entry(standing.device)
@@ -478,10 +478,10 @@ impl CustodyRecords {
     }
 
     /// Whether `device` is the one its person was given the controllers on: apart from the agents
-    /// when it said so, never one that served them, and holding a key of `set`. Unlike
-    /// [`Self::decides`] this does not end when another device claims the same machine.
+    /// when it said so, never one that served them, and holding a key of `set`.
+    /// Removal still needs confirmation even when the key is no longer separate.
     pub fn holds_controllers(&self, device: DeviceId, set: &ControllerSet) -> bool {
-        self.apart.contains(&device)
+        self.apart.contains_key(&device)
             && self
                 .standings
                 .get(&device)
@@ -644,6 +644,16 @@ fn basis(
         {
             return CustodyBasis::AgentMachine { device: *holder };
         }
+    }
+    // A published host mark can be copied. A later daemon repeating it
+    // cannot withdraw this device's own standing. Its own move to a known
+    // agent machine, or proof that an agent held the key, still counts.
+    if own.holds(key)
+        && records.apart.get(&device).is_some_and(|host| {
+            *host == own.host || host.machine.is_some() && host.machine == own.host.machine
+        })
+    {
+        return CustodyBasis::OwnDevice;
     }
     let holders: Vec<&DeviceStanding> = active
         .iter()

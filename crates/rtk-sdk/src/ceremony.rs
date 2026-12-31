@@ -1340,6 +1340,13 @@ pub(crate) fn check_separation(ctx: &Ctx<'_>, posture: &crate::MemberPosture) ->
         let set = crate::declaration::set_of(ctx.tx, &facts, posture)?.ok_or_else(refused)?;
         let (records, active) = crate::identity_journal::custody(ctx, principal)?;
         if !records.decides(device, &set, &active) {
+            rtk_env::log::note!(
+                Refused,
+                rtk_env::log::Step::Enrollment,
+                "confirming device lacks an active separate controller key",
+                principal,
+                device
+            );
             return Err(refused());
         }
     }

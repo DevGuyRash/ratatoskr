@@ -195,10 +195,25 @@ fn no_statement_makes_a_further_daemon_the_persons_device() {
     ] {
         assert_eq!(decide([joined(), lie].concat()), persons_alone);
     }
-    // It claims to be the person's own machine. Then that is no safe place to decide, and still no
-    // other device decides, nor is there no separate device any more.
+    // Copying the person's published machine marks proves no access to their keys.
     let claimed = [joined(), vec![standing(further, phone, true, &[])]].concat();
-    assert_eq!(decide(claimed.clone()), [false; 3]);
+    assert_eq!(decide(claimed.clone()), persons_alone);
+    // The agent proving possession of both keys does change the decision.
+    assert_eq!(
+        decide([joined(), vec![standing(further, phone, true, &[&a, &b])]].concat()),
+        [false; 3]
+    );
+    // The phone itself declaring a move to an agent machine counts too.
+    assert_eq!(
+        decide(
+            [
+                joined(),
+                vec![standing(PHONE, host("server", "boot-1"), false, &[&a, &b])]
+            ]
+            .concat()
+        ),
+        [false; 3]
+    );
     // It is still the one the controllers were given to, and removed as that.
     let claimed = records(claimed);
     assert!(claimed.holds_controllers(PHONE, &set));
