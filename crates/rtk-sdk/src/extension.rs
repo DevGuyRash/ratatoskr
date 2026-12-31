@@ -320,6 +320,45 @@ impl Endpoint {
 }
 
 impl Endpoint {
+    /// Operator action: whether somebody behind this endpoint carries out `operation` for others.
+    /// While somebody does, it is on the consent policy's list like those of
+    /// [`Self::allow_operations`]. Once nobody does, a request for it is answered
+    /// `capability-absent`: no choice about its sender refused it.
+    pub async fn offer_operation(&self, operation: String, offered: bool) -> Result<()> {
+        let name = operation.clone();
+        let settled = self
+            .run(move |ctx| {
+                let (_, policy) = crate::ops::consent_config(ctx.tx)?;
+                let listed =
+                    policy.is_some_and(|policy| policy.operation_allow_list.contains(&name));
+                Ok(listed == offered && withdrawn(ctx.tx, &name)? != offered)
+            })
+            .await?;
+        if settled {
+            return Ok(());
+        }
+        self.run_changed(move |ctx| {
+            crate::consent::changing(ctx)?;
+            let (_, policy) = crate::ops::consent_config(ctx.tx)?;
+            let mut policy = policy.unwrap_or_default();
+            let kind = crate::store::kind::SINGLETON;
+            let mut gone: std::collections::BTreeSet<String> = ctx
+                .tx
+                .get(kind, crate::ops::WITHDRAWN_OPERATIONS)?
+                .unwrap_or_default();
+            if offered {
+                gone.remove(&operation);
+                policy.operation_allow_list.insert(operation);
+            } else {
+                policy.operation_allow_list.remove(&operation);
+                gone.insert(operation);
+            }
+            ctx.tx.put(kind, crate::ops::WITHDRAWN_OPERATIONS, &gone)?;
+            ctx.tx.put(kind, crate::ops::AGENT_POLICY, &policy)
+        })
+        .await
+    }
+
     /// Operator action: let this endpoint's executor dispatch `operations`, keeping everything
     /// else in its consent policy. Provisioning an extension module is that decision for the
     /// module's operations and for the grants that confer its capabilities (PRD §12.9, §16.4).
@@ -340,4 +379,14 @@ impl Endpoint {
         })
         .await
     }
+}
+
+/// Whether the operator said that nobody here carries out `operation` any more.
+pub(crate) fn withdrawn(tx: &crate::store::Tx<'_>, operation: &str) -> Result<bool> {
+    Ok(tx
+        .get::<std::collections::BTreeSet<String>>(
+            crate::store::kind::SINGLETON,
+            crate::ops::WITHDRAWN_OPERATIONS,
+        )?
+        .is_some_and(|gone| gone.contains(operation)))
 }

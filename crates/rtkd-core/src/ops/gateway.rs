@@ -161,8 +161,19 @@ async fn exchange(
                 return unavailable(operation, "gateway provisioning is missing");
             }
             let executable = program(state);
+            // Windows lets a reader refuse writing, renaming and deleting while it holds the file.
+            #[cfg(windows)]
+            let _held = {
+                use std::os::windows::fs::OpenOptionsExt;
+                const FILE_SHARE_READ: u32 = 1;
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .share_mode(FILE_SHARE_READ)
+                    .open(&executable)
+                    .map_err(|_| Error::refused(Outcome::TargetUnavailable, "gateway executable"))?
+            };
             crate::release::installed(&directory(state), &executable).await?;
-            let mut child = Command::new(executable)
+            let mut child = Command::new(&executable)
                 .arg("managed")
                 .arg(state.join("gateway.json"))
                 .env_clear()
@@ -174,6 +185,9 @@ async fn exchange(
                 .kill_on_drop(true)
                 .spawn()
                 .map_err(|_| Error::refused(Outcome::TargetUnavailable, "gateway executable"))?;
+            // It waits for its first request, and gets none if it is another program. Dropping it
+            // ends it.
+            crate::release::started(&directory(state), &executable, child.id()).await?;
             Managed {
                 input: child
                     .stdin

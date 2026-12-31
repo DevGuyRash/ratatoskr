@@ -51,6 +51,15 @@ impl<T: Serialize + DeserializeOwned> Rce<T> {
         &self.bytes
     }
 }
+impl<T> Rce<T> {
+    /// Stands for an artifact that a request left out. It decodes to nothing.
+    pub(crate) fn absent() -> Self {
+        Self {
+            bytes: Vec::new(),
+            marker: PhantomData,
+        }
+    }
+}
 impl<T> Clone for Rce<T> {
     fn clone(&self) -> Self {
         Self {

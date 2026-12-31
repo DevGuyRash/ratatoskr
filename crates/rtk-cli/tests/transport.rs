@@ -456,3 +456,104 @@ async fn real_secret_put_preserves_refusal_and_rejects_untrusted_handoffs() {
         peer.await.unwrap();
     }
 }
+
+/// PRD §17.5: a command that takes one request as `--args` sends that request to its operation, and
+/// hands on the daemon's typed answer with the exit status the table gives it.
+#[tokio::test]
+async fn every_plain_command_sends_its_request_and_exits_by_the_table() {
+    fn plain(of: &clap::Command, path: &[String], found: &mut Vec<Vec<String>>) {
+        for command in of.get_subcommands() {
+            let path = [path, &[command.get_name().to_owned()]].concat();
+            if command.has_subcommands() {
+                plain(command, &path, found);
+            } else if command
+                .get_arguments()
+                .map(|arg| arg.get_id().as_str())
+                .eq(["args"])
+            {
+                found.push(path);
+            }
+        }
+    }
+    let mut commands = Vec::new();
+    let grammar = <rtk_cli::command::Cli as clap::CommandFactory>::command();
+    plain(&grammar, &[], &mut commands);
+    let requests: Value =
+        serde_json::from_str(include_str!("../../rtk-api/tests/golden/requests.json")).unwrap();
+    let codes: Vec<(String, i32)> =
+        serde_json::from_str(include_str!("../../rtk-api/tests/golden/exit-codes.json")).unwrap();
+    // Those with a parameter have their own spelling. A ceremony adds steps on this side, and an
+    // overloaded daemon is asked again.
+    let codes: Vec<_> = codes
+        .into_iter()
+        .filter(|(outcome, _)| {
+            !outcome.contains([':', ' ', ','])
+                && !["ceremony-required", "overloaded"].contains(&outcome.as_str())
+        })
+        .collect();
+
+    let dir = rtk_testkit::private_tempdir().unwrap();
+    let path = dir.path().join("api.sock");
+    let listener = rtk_ipc::PeerListener::bind(&path, rtk_ipc::current_user_id())
+        .await
+        .unwrap();
+    let mut tried = 0;
+    for command in commands {
+        let typed = command.join(" ");
+        let wrong = rtk(&path)
+            .arg("--json")
+            .args(&command)
+            .arg("--no-such-option")
+            .output()
+            .await
+            .unwrap();
+        let wrong: Value = serde_json::from_slice(&wrong.stdout).unwrap();
+        let name = wrong["operation"].as_str().unwrap();
+        let operation = rtk_api::operation(name).unwrap();
+        let request = &requests[name];
+        // Its status is what every command asks for first.
+        if request.is_null() || operation.id == rtk_api::OperationId::DaemonStatus {
+            continue;
+        }
+        let (outcome, code) = &codes[tried % codes.len()];
+        tried += 1;
+        let mut reply = rtk_cli::reported(operation.id, rtk_types::Outcome::Failed, None);
+        reply["reply"]["outcome"] = json!(outcome);
+        let child = rtk(&path)
+            .arg("--json")
+            .args(&command)
+            .args(["--args", &request.to_string()])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let served = async {
+            let (mut stream, bytes) = asked(&listener).await;
+            answer(&mut stream, &reply).await;
+            bytes
+        };
+        let (bytes, output) = tokio::time::timeout(WAIT, async {
+            tokio::join!(served, child.wait_with_output())
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{typed} did not ask its operation"));
+        let end = bytes.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        assert!(
+            String::from_utf8_lossy(&bytes[..end])
+                .starts_with(&format!("POST {} HTTP/1.1\r\n", operation.path())),
+            "{typed}"
+        );
+        let mut sent: Value = serde_json::from_slice(&bytes[end..]).unwrap();
+        // The key a repeat of the command uses is added where none was given.
+        if request.get("idempotency_key").is_none() {
+            sent.as_object_mut().unwrap().remove("idempotency_key");
+        }
+        assert_eq!(&sent, request, "{typed}");
+        let output = output.unwrap();
+        assert_eq!(output.status.code(), Some(*code), "{typed}: {outcome}");
+        let got: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(got["operation"], name, "{typed}");
+        assert_eq!(got["reply"]["outcome"], json!(outcome), "{typed}");
+    }
+    assert!(tried > 100, "{tried}");
+}

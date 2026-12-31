@@ -27,6 +27,43 @@ fn both_catalogues_expose_the_same_package() {
     assert_eq!(skill.lines().nth(1), Some("name: ratatoskr-inbox"));
 }
 
+/// What a host does with `marketplace add` on this checkout, up to starting the server: it reads the
+/// catalogue, finds the plugin that the README tells it to install, and the package in its place.
+#[test]
+fn the_documented_commands_name_the_package_of_the_catalogue() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let load = |path: std::path::PathBuf| -> Value {
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap()
+    };
+    let catalogue = load(root.join(".claude-plugin/marketplace.json"));
+    let [plugin] = catalogue["plugins"].as_array().unwrap().as_slice() else {
+        panic!("one plugin: {catalogue}");
+    };
+    let package = root.join(plugin["source"].as_str().unwrap());
+    for manifest in ["plugin.json", ".claude-plugin/plugin.json"] {
+        assert_eq!(load(package.join(manifest))["name"], plugin["name"]);
+    }
+    let server = load(package.join("mcp.json"));
+    let server = server["mcpServers"].as_object().unwrap().values().next();
+    assert_eq!(server.unwrap()["command"], "rtk-mcp");
+
+    let named = format!(
+        "{}@{}",
+        plugin["name"].as_str().unwrap(),
+        catalogue["name"].as_str().unwrap()
+    );
+    let readme = std::fs::read_to_string(root.join("README.md")).unwrap();
+    for host in ["codex", "claude"] {
+        assert!(readme.contains(&format!("{host} plugin marketplace add \"$PWD\"")));
+    }
+    for command in ["codex plugin add", "claude plugin install"] {
+        assert!(
+            readme.contains(&format!("{command} {named}\n")),
+            "{command} {named}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn local_plugin_reopens_the_cli_identity_and_reads_its_inbox() {
     let state = rtk_testkit::private_tempdir().unwrap();

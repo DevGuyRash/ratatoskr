@@ -216,10 +216,9 @@ pub(crate) fn print(value: &serde_json::Value) -> Result<()> {
 /// Show `rendered`, and go on once the person typed back the code under it.
 pub(crate) async fn confirmed(input: &mut DeviceInput, rendered: String) -> Result<()> {
     input
-        .confirmed_by_human(
-            tokio::time::Instant::now() + std::time::Duration::from_secs(15 * 60),
-            |code| print(&serde_json::json!({ "rendered": rendered, "code": code })),
-        )
+        .confirmed_by_human(None, |code| {
+            print(&serde_json::json!({ "rendered": rendered, "code": code }))
+        })
         .await
 }
 

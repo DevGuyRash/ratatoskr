@@ -408,7 +408,7 @@ async fn bearer_ceiling_unexamined_floor_and_observed_url_breach_are_durable() {
             .await
             .unwrap()
             .reach
-            .display(),
+            .display(member.endpoint.now()),
         "not yet examined"
     );
     auth.record_failed_examination(Assistant::Muse)
@@ -419,7 +419,7 @@ async fn bearer_ceiling_unexamined_floor_and_observed_url_breach_are_durable() {
             .await
             .unwrap()
             .reach
-            .display()
+            .display(member.endpoint.now())
             .starts_with("not shown (")
     );
     auth.reject_url_credentials(

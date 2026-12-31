@@ -71,6 +71,12 @@ impl Organization {
         organization
     }
 
+    /// The program its server and the operator's other devices run.
+    #[cfg(target_os = "linux")]
+    pub fn rtkd(&self) -> &Path {
+        &self.rtkd
+    }
+
     /// The public file a new machine is given.
     pub fn connection(&self) -> PathBuf {
         self.disk.path().join("server/connection.toml")

@@ -49,11 +49,12 @@ pub fn operation_context(
 mod documents;
 pub mod dto;
 mod error;
+mod help;
 mod numbers;
 pub mod outcomes;
 mod registry;
 mod schema;
-pub use documents::{McpAnnotations, McpTool, mcp_tools, openapi};
+pub use documents::{McpAnnotations, McpTool, mcp_tools, openapi, openapi_of};
 pub use error::{ApiError, ErrorKind};
 pub use numbers::exact_numbers;
 pub use registry::{

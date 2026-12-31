@@ -95,23 +95,21 @@ pub(crate) fn comparison(digest: &[u8; 32]) -> String {
         .join("-")
 }
 
-/// Sign what a person decided about `proposal` in a shell of this machine (§20.1). No program of
-/// the same account is kept from this path, so the confirmation says it was made in a shared
-/// shell, and whatever needs a separated channel refuses it. An agent has no decision to make
-/// here: its controller answers for it.
+/// What somebody reads before they answer in a shell of this machine: what such an answer is worth
+/// and how to get a separate one (§20.1). `rtk-e2e` finds [`SHARED_LABEL`] in it and in the receipt.
 #[cfg(any(unix, windows))]
-pub(crate) async fn confirm_in_shell(
+pub(crate) const SHARED_MEANS: &str = "An answer in this shell counts as made without a separated confirmation: any program of your account, an agent too, could give the same one. Whatever asks for a separate confirmation refuses it with `separation-required`. For a separate one, answer on a device of yours that no agent can reach. If you have none, run `rtk enroll --add-device` here and `rtkd device join` on another machine of yours.";
+
+/// Why the caller of this shell cannot decide here, whatever the decision. An agent has no decision
+/// to make: its controller answers for it.
+#[cfg(any(unix, windows))]
+async fn nobody_decides_here(
     runtime: &crate::endpoint::EndpointRuntime,
-    proposal: ProposalId,
-    code: &str,
-    decline: bool,
-) -> crate::Result<rtk_proto::Signed<rtk_proto::CeremonyConfirmation>> {
-    use rtk_crypto::KeyStore;
+) -> crate::Result<Option<&'static str>> {
     // Whoever calls an installed service has its operator's credential, which their agents hold
     // too (§17.5): this shell is nobody's own channel there.
     if runtime.is_installed() {
-        return Err(crate::Error::refused(
-            Outcome::SeparationRequired,
+        return Ok(Some(
             "on a system install the person decides on their own device: use `rtkd device confirm` there",
         ));
     }
@@ -120,20 +118,68 @@ pub(crate) async fn confirm_in_shell(
         .identity()
         .await
         .map_err(crate::ops::domain)?;
-    if identity.credential.statement.kind != rtk_proto::PrincipalKind::Human {
-        return Err(crate::Error::refused(
-            Outcome::SeparationRequired,
-            "an agent's controller decides this, not the agent",
-        ));
+    Ok(
+        (identity.credential.statement.kind != rtk_proto::PrincipalKind::Human)
+            .then_some("an agent's controller decides this, not the agent"),
+    )
+}
+
+/// Who decides instead, for a decision that no shell of this machine completes.
+#[cfg(any(unix, windows))]
+fn decided_elsewhere(decision: &rtk_sdk::TypedDecision) -> Option<&'static str> {
+    match decision {
+        rtk_sdk::TypedDecision::RecoverySetup(_) => Some(
+            "whoever holds the recovery code is this principal: save it from a device of your own that runs no agent",
+        ),
+        rtk_sdk::TypedDecision::ControllerStatement(_) => Some(CONTROLLERS_SIGN),
+        _ => None,
+    }
+}
+
+/// How the caller of this shell can answer `rendered`, to be read before they do.
+#[cfg(any(unix, windows))]
+pub(crate) async fn how_to_answer(
+    runtime: &crate::endpoint::EndpointRuntime,
+    decision: &rtk_sdk::TypedDecision,
+    code: &str,
+) -> crate::Result<String> {
+    if let Some(who) = nobody_decides_here(runtime)
+        .await?
+        .or_else(|| decided_elsewhere(decision))
+    {
+        return Ok(format!("It is not decided here: {who}."));
+    }
+    let approval = if matches!(decision, rtk_sdk::TypedDecision::HumanApproval(_)) {
+        format!("{APPROVES_ELSEWHERE}. Here you can only decline it.\n")
+    } else {
+        String::new()
+    };
+    Ok(format!("{SHARED_MEANS}\n{approval}\nCode: {code}"))
+}
+
+/// Sign what a person decided about `proposal` in a shell of this machine (§20.1). No program of
+/// the same account is kept from this path, so the confirmation says it was made in a shared
+/// shell, and whatever needs a separated channel refuses it.
+#[cfg(any(unix, windows))]
+pub(crate) async fn confirm_in_shell(
+    runtime: &crate::endpoint::EndpointRuntime,
+    proposal: ProposalId,
+    code: &str,
+    decline: bool,
+) -> crate::Result<rtk_proto::Signed<rtk_proto::CeremonyConfirmation>> {
+    use rtk_crypto::KeyStore;
+    let refused = |why| crate::Error::refused(Outcome::SeparationRequired, why);
+    if let Some(who) = nobody_decides_here(runtime).await? {
+        return Err(refused(who));
     }
     let (rendered, expected) = shown(runtime, proposal).await?;
-    if let rtk_sdk::TypedDecision::RecoverySetup(_) =
-        rtk_sdk::proposal_decision(&rendered.proposal).map_err(crate::ops::domain)?
-    {
-        return Err(crate::Error::refused(
-            Outcome::SeparationRequired,
-            "whoever holds the recovery code is this principal: save it from a device of your own that runs no agent",
-        ));
+    let decision = rtk_sdk::proposal_decision(&rendered.proposal).map_err(crate::ops::domain)?;
+    if let Some(who) = decided_elsewhere(&decision) {
+        return Err(refused(who));
+    }
+    // No space and no organization can let an approval that needs a person be given here (§25 F1).
+    if !decline && matches!(decision, rtk_sdk::TypedDecision::HumanApproval(_)) {
+        return Err(refused(APPROVES_ELSEWHERE));
     }
     if !code.trim().eq_ignore_ascii_case(&expected) {
         return Err(crate::Error::denied(
@@ -170,6 +216,12 @@ pub struct CeremonyStatus {
     pub label: &'static str,
     pub reason: &'static str,
 }
+/// Where a decision of the controllers is completed, for whoever tries to confirm it as a device.
+#[cfg(any(unix, windows))]
+pub(crate) const CONTROLLERS_SIGN: &str = "the controllers sign this decision: give the proposal to `rtkd device sign` on the device that holds their keys, and what it prints to the command that asked for it";
+/// Why an approval that needs a person is never given in a shell of this machine.
+#[cfg(any(unix, windows))]
+const APPROVES_ELSEWHERE: &str = "an approval that needs a person counts only from a device of theirs that no agent can reach: give the proposal to `rtkd device confirm` there";
 pub(crate) const SHARED_LABEL: &str = "without a separated confirmation";
 
 pub fn unavailable(

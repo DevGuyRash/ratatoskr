@@ -587,3 +587,87 @@ async fn release_signer_promotes_only_the_exact_daemon_run() {
         .verify(&key, &before.build_hash, &before.configuration)
         .unwrap();
 }
+
+fn refusal<T: std::fmt::Debug>(response: Response<T>) -> Outcome {
+    match response.reply {
+        Reply::Reported { outcome, .. } => outcome,
+        reply => panic!("expected a refusal, got {reply:?}"),
+    }
+}
+
+/// PRD §3.5, §7.5. What a member says of its own copies, and of a device it checked in person, goes
+/// through the daemon to the space it names, or is refused for what it leaves out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_renews_and_vouches_through_the_daemon() {
+    let daemon = Daemon::start().await;
+    let up = completed(
+        daemon
+            .call::<ops::Up>(&UpRequest {
+                broker: None,
+                display_name: None,
+            })
+            .await,
+    );
+    let space = up.solo.space;
+    let elsewhere = rtk_types::SpaceId::from_bytes([9; 16]);
+    let mut publish = EgressPublishRequest {
+        space,
+        declaration: Rce::new(&EgressDeclaration {
+            space,
+            member: up.principal,
+            device: up.device,
+            policy_generation: Generation(1),
+            issued_at: rtk_env::Clock::now(&rtk_env::SystemClock),
+            refresh_interval: DurationMs::from_days(1),
+            destinations: Vec::new(),
+            persists_plaintext_to_disk: true,
+            user_backup: false,
+            backup_includes_custodian_keys: false,
+            unmediated_paths: Vec::new(),
+            unknown_paths: Vec::new(),
+        })
+        .unwrap(),
+        org_attestation: None,
+    };
+    completed(daemon.call::<ops::EgressPrepareJoin>(&publish).await);
+    let published = completed(daemon.call::<ops::EgressPublish>(&publish).await);
+
+    let refreshed = completed(
+        daemon
+            .call::<ops::EgressRefresh>(&SpaceRequest { space })
+            .await,
+    );
+    assert!(refreshed.seq > published.seq);
+    let held = inventory(&daemon, space).await;
+    let latest = held.egress_declarations.last().unwrap();
+    assert_eq!(latest.sequence, refreshed.seq, "the renewal replaced it");
+    assert_eq!(
+        latest.declaration.decode().unwrap().statement.device,
+        up.device
+    );
+    // A declaration speaks for the space it was made for.
+    publish.space = elsewhere;
+    let other = daemon.call::<ops::EgressPrepareJoin>(&publish).await;
+    assert_eq!(refusal(other), Outcome::Malformed);
+
+    let mut vouch = AdmissionReattestRequest {
+        space,
+        device: up.device,
+        out_of_band_verified: false,
+    };
+    let unchecked = daemon.call::<ops::AdmissionReattest>(&vouch).await;
+    assert_eq!(refusal(unchecked), Outcome::PolicyDenied);
+    vouch.out_of_band_verified = true;
+    let vouched = completed(daemon.call::<ops::AdmissionReattest>(&vouch).await);
+    assert!(vouched.seq > refreshed.seq);
+    vouch.device = rtk_types::DeviceId::from_bytes([8; 16]);
+    let nobody = daemon.call::<ops::AdmissionReattest>(&vouch).await;
+    assert_eq!(refusal(nobody), Outcome::NotFound);
+
+    let entry = DisclosureDetailRequest {
+        space,
+        ledger: LedgerId([7; 16]),
+    };
+    let unknown = daemon.call::<ops::DisclosureDetail>(&entry).await;
+    assert_eq!(refusal(unknown), Outcome::NotFound);
+}

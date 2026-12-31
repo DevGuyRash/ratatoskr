@@ -511,7 +511,8 @@ async fn sign_shown(
             hints.push('\n');
         }
         if here {
-            hints.push_str("It is signed with keys on this machine, which every program of your account can use.");
+            hints.push_str("It is signed with keys on this machine. ");
+            hints.push_str(crate::ceremony::SHARED_MEANS);
         } else {
             let command = if reset { "replace" } else { "loosen" };
             let body = serde_json::to_string(&statement.body)

@@ -176,7 +176,7 @@ pub async fn seal(principal: PrincipalId, kept: &Sealed) -> Result<()> {
         unrecoverable: [UnrecoverableAsset::Identity].into_iter().collect(),
     };
     input
-        .confirmed_by_human(tokio::time::Instant::now() + recovery::PERSON, |confirm| {
+        .confirmed_by_human(None, |confirm| {
             recovery::print(&serde_json::json!({
                 "rendered": format!(
                     "{} It opens the code only together with the file {}. Confirm that you understood this.",

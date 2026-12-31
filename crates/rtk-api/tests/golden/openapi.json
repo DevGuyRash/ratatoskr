@@ -1068,6 +1068,25 @@
         ],
         "type": "object"
       },
+      "AskedStatement": {
+        "additionalProperties": false,
+        "properties": {
+          "body": {
+            "additionalProperties": true,
+            "description": "ControllerStatementBody: one object named after the kind of statement, for example `{\"bridge-opt-in\":{\"target\":…,\"space\":…,\"expiry\":…}}`.",
+            "type": "object"
+          },
+          "principal": {
+            "$ref": "#/components/schemas/PrincipalId",
+            "description": "Whose controllers sign it."
+          }
+        },
+        "required": [
+          "principal",
+          "body"
+        ],
+        "type": "object"
+      },
       "AttachmentChunk": {
         "description": "Decrypted attachment range; offset allows explicit caller-controlled continuation.",
         "properties": {
@@ -5832,13 +5851,25 @@
         ],
         "type": "string"
       },
+      "ControllerStatementInput": {
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/Rce",
+            "description": "Canonical RCE artifact: SignedControllerStatement, as `rtkd device sign` prints it. Signatures and authority are verified by the executor."
+          },
+          {
+            "$ref": "#/components/schemas/AskedStatement",
+            "description": "A statement without signatures, to ask the principal's controllers for it."
+          }
+        ],
+        "description": "What a controller signed, or what one is asked to sign."
+      },
       "ControllerStatementRequest": {
         "additionalProperties": false,
-        "description": "Canonical controller statement, whose signatures and threshold are verified downstream.",
+        "description": "Canonical controller statement, whose signatures and threshold are verified downstream. One that\nnobody signed asks for the decision: the answer is `ceremony-required` with a proposal ID.",
         "properties": {
           "statement": {
-            "$ref": "#/components/schemas/Rce",
-            "description": "Canonical RCE artifact: SignedControllerStatement. Signatures and authority are verified by the executor."
+            "$ref": "#/components/schemas/ControllerStatementInput"
           }
         },
         "required": [
@@ -6752,6 +6783,17 @@
           },
           "principal": {
             "$ref": "#/components/schemas/PrincipalId"
+          },
+          "proof": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/GatewayDelegateProof"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "For `GD`: what whoever acts as this delegate has to show, and what its tool was examined\nfor. The operator grants by it."
           },
           "rights": {
             "items": {
@@ -10256,6 +10298,35 @@
         ],
         "type": "object"
       },
+      "GatewayDelegateProof": {
+        "description": "What a gateway delegate proves about itself with each request.",
+        "properties": {
+          "examined": {
+            "description": "The reach that tool was shown to have and the day, or that nothing was shown, or that the\nexamination has lapsed.",
+            "type": "string"
+          },
+          "signs_requests": {
+            "description": "Whether it signs every request with its own key. If not, its credential is a bearer:\nwhoever holds a copy is this delegate.",
+            "type": "boolean"
+          },
+          "tool": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/HostedAssistant"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The hosted tool it was registered for. Null: no named tool, and nothing examined."
+          }
+        },
+        "required": [
+          "signs_requests",
+          "examined"
+        ],
+        "type": "object"
+      },
       "GatewayExaminationView": {
         "description": "What an assistant has been shown to do, never what it is assumed to do.",
         "properties": {
@@ -10378,6 +10449,13 @@
           "delegates": {
             "items": {
               "$ref": "#/components/schemas/PrincipalId"
+            },
+            "type": "array"
+          },
+          "details": {
+            "description": "Each of those delegates: its scope, how it proves itself and what its tool was examined for.",
+            "items": {
+              "$ref": "#/components/schemas/DelegateView"
             },
             "type": "array"
           },
@@ -10946,7 +11024,11 @@
         "enum": [
           "grokbot",
           "muse",
-          "dots"
+          "dots",
+          "claude-connector",
+          "chatgpt-connector",
+          "openapi-actions",
+          "n8n-http"
         ],
         "type": "string"
       },
@@ -11755,16 +11837,16 @@
         "properties": {
           "evidence": {
             "$ref": "#/components/schemas/Rce",
-            "description": "Canonical RCE artifact: BindingEvidence: the controller's and the external key's attestation signatures. Verified by the executor."
+            "default": "",
+            "description": "Canonical RCE artifact: BindingEvidence: the controller's and the external key's attestation signatures. Verified by the executor. Leave it out only where the statement is not signed yet."
           },
           "statement": {
-            "$ref": "#/components/schemas/Rce",
-            "description": "Canonical RCE artifact: SignedControllerStatement with a RoleBinding body. Signatures and threshold are verified by the executor."
+            "$ref": "#/components/schemas/ControllerStatementInput",
+            "description": "SignedControllerStatement with a RoleBinding body. Signatures and threshold are verified by the executor. One that nobody signed asks the controllers for it."
           }
         },
         "required": [
-          "statement",
-          "evidence"
+          "statement"
         ],
         "type": "object"
       },

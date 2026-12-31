@@ -22892,19 +22892,54 @@
     "description": "Apply a controller-signed consent loosening through ceremony.",
     "inputSchema": {
       "$defs": {
+        "AskedStatement": {
+          "additionalProperties": false,
+          "properties": {
+            "body": {
+              "additionalProperties": true,
+              "description": "ControllerStatementBody: one object named after the kind of statement, for example `{\"bridge-opt-in\":{\"target\":…,\"space\":…,\"expiry\":…}}`.",
+              "type": "object"
+            },
+            "principal": {
+              "$ref": "#/$defs/PrincipalId",
+              "description": "Whose controllers sign it."
+            }
+          },
+          "required": [
+            "principal",
+            "body"
+          ],
+          "type": "object"
+        },
+        "ControllerStatementInput": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Rce",
+              "description": "Canonical RCE artifact: SignedControllerStatement, as `rtkd device sign` prints it. Signatures and authority are verified by the executor."
+            },
+            {
+              "$ref": "#/$defs/AskedStatement",
+              "description": "A statement without signatures, to ask the principal's controllers for it."
+            }
+          ],
+          "description": "What a controller signed, or what one is asked to sign."
+        },
         "ControllerStatementRequest": {
           "additionalProperties": false,
-          "description": "Canonical controller statement, whose signatures and threshold are verified downstream.",
+          "description": "Canonical controller statement, whose signatures and threshold are verified downstream. One that\nnobody signed asks for the decision: the answer is `ceremony-required` with a proposal ID.",
           "properties": {
             "statement": {
-              "$ref": "#/$defs/Rce",
-              "description": "Canonical RCE artifact: SignedControllerStatement. Signatures and authority are verified by the executor."
+              "$ref": "#/$defs/ControllerStatementInput"
             }
           },
           "required": [
             "statement"
           ],
           "type": "object"
+        },
+        "PrincipalId": {
+          "pattern": "^principal:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
         },
         "Rce": {
           "contentEncoding": "base64",
@@ -22917,11 +22952,10 @@
       "$id": "urn:ratatoskr:cli.json.consent.loosen/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
-      "description": "Canonical controller statement, whose signatures and threshold are verified downstream.",
+      "description": "Canonical controller statement, whose signatures and threshold are verified downstream. One that\nnobody signed asks for the decision: the answer is `ceremony-required` with a proposal ID.",
       "properties": {
         "statement": {
-          "$ref": "#/$defs/Rce",
-          "description": "Canonical RCE artifact: SignedControllerStatement. Signatures and authority are verified by the executor."
+          "$ref": "#/$defs/ControllerStatementInput"
         }
       },
       "required": [
@@ -22938,19 +22972,54 @@
     "description": "Compare-and-set a controller consent manifest.",
     "inputSchema": {
       "$defs": {
+        "AskedStatement": {
+          "additionalProperties": false,
+          "properties": {
+            "body": {
+              "additionalProperties": true,
+              "description": "ControllerStatementBody: one object named after the kind of statement, for example `{\"bridge-opt-in\":{\"target\":…,\"space\":…,\"expiry\":…}}`.",
+              "type": "object"
+            },
+            "principal": {
+              "$ref": "#/$defs/PrincipalId",
+              "description": "Whose controllers sign it."
+            }
+          },
+          "required": [
+            "principal",
+            "body"
+          ],
+          "type": "object"
+        },
+        "ControllerStatementInput": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Rce",
+              "description": "Canonical RCE artifact: SignedControllerStatement, as `rtkd device sign` prints it. Signatures and authority are verified by the executor."
+            },
+            {
+              "$ref": "#/$defs/AskedStatement",
+              "description": "A statement without signatures, to ask the principal's controllers for it."
+            }
+          ],
+          "description": "What a controller signed, or what one is asked to sign."
+        },
         "ControllerStatementRequest": {
           "additionalProperties": false,
-          "description": "Canonical controller statement, whose signatures and threshold are verified downstream.",
+          "description": "Canonical controller statement, whose signatures and threshold are verified downstream. One that\nnobody signed asks for the decision: the answer is `ceremony-required` with a proposal ID.",
           "properties": {
             "statement": {
-              "$ref": "#/$defs/Rce",
-              "description": "Canonical RCE artifact: SignedControllerStatement. Signatures and authority are verified by the executor."
+              "$ref": "#/$defs/ControllerStatementInput"
             }
           },
           "required": [
             "statement"
           ],
           "type": "object"
+        },
+        "PrincipalId": {
+          "pattern": "^principal:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
         },
         "Rce": {
           "contentEncoding": "base64",
@@ -22963,11 +23032,10 @@
       "$id": "urn:ratatoskr:cli.json.consent.replace/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
-      "description": "Canonical controller statement, whose signatures and threshold are verified downstream.",
+      "description": "Canonical controller statement, whose signatures and threshold are verified downstream. One that\nnobody signed asks for the decision: the answer is `ceremony-required` with a proposal ID.",
       "properties": {
         "statement": {
-          "$ref": "#/$defs/Rce",
-          "description": "Canonical RCE artifact: SignedControllerStatement. Signatures and authority are verified by the executor."
+          "$ref": "#/$defs/ControllerStatementInput"
         }
       },
       "required": [
@@ -22984,19 +23052,54 @@
     "description": "Opt into a named bridge under controller threshold and expiry rules.",
     "inputSchema": {
       "$defs": {
+        "AskedStatement": {
+          "additionalProperties": false,
+          "properties": {
+            "body": {
+              "additionalProperties": true,
+              "description": "ControllerStatementBody: one object named after the kind of statement, for example `{\"bridge-opt-in\":{\"target\":…,\"space\":…,\"expiry\":…}}`.",
+              "type": "object"
+            },
+            "principal": {
+              "$ref": "#/$defs/PrincipalId",
+              "description": "Whose controllers sign it."
+            }
+          },
+          "required": [
+            "principal",
+            "body"
+          ],
+          "type": "object"
+        },
+        "ControllerStatementInput": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Rce",
+              "description": "Canonical RCE artifact: SignedControllerStatement, as `rtkd device sign` prints it. Signatures and authority are verified by the executor."
+            },
+            {
+              "$ref": "#/$defs/AskedStatement",
+              "description": "A statement without signatures, to ask the principal's controllers for it."
+            }
+          ],
+          "description": "What a controller signed, or what one is asked to sign."
+        },
         "ControllerStatementRequest": {
           "additionalProperties": false,
-          "description": "Canonical controller statement, whose signatures and threshold are verified downstream.",
+          "description": "Canonical controller statement, whose signatures and threshold are verified downstream. One that\nnobody signed asks for the decision: the answer is `ceremony-required` with a proposal ID.",
           "properties": {
             "statement": {
-              "$ref": "#/$defs/Rce",
-              "description": "Canonical RCE artifact: SignedControllerStatement. Signatures and authority are verified by the executor."
+              "$ref": "#/$defs/ControllerStatementInput"
             }
           },
           "required": [
             "statement"
           ],
           "type": "object"
+        },
+        "PrincipalId": {
+          "pattern": "^principal:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
         },
         "Rce": {
           "contentEncoding": "base64",
@@ -23009,11 +23112,10 @@
       "$id": "urn:ratatoskr:cli.json.consent.bridge-opt-in/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
-      "description": "Canonical controller statement, whose signatures and threshold are verified downstream.",
+      "description": "Canonical controller statement, whose signatures and threshold are verified downstream. One that\nnobody signed asks for the decision: the answer is `ceremony-required` with a proposal ID.",
       "properties": {
         "statement": {
-          "$ref": "#/$defs/Rce",
-          "description": "Canonical RCE artifact: SignedControllerStatement. Signatures and authority are verified by the executor."
+          "$ref": "#/$defs/ControllerStatementInput"
         }
       },
       "required": [
@@ -23642,19 +23744,54 @@
     "description": "Answer an airlock ask with the canonical controller statement.",
     "inputSchema": {
       "$defs": {
+        "AskedStatement": {
+          "additionalProperties": false,
+          "properties": {
+            "body": {
+              "additionalProperties": true,
+              "description": "ControllerStatementBody: one object named after the kind of statement, for example `{\"bridge-opt-in\":{\"target\":…,\"space\":…,\"expiry\":…}}`.",
+              "type": "object"
+            },
+            "principal": {
+              "$ref": "#/$defs/PrincipalId",
+              "description": "Whose controllers sign it."
+            }
+          },
+          "required": [
+            "principal",
+            "body"
+          ],
+          "type": "object"
+        },
+        "ControllerStatementInput": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Rce",
+              "description": "Canonical RCE artifact: SignedControllerStatement, as `rtkd device sign` prints it. Signatures and authority are verified by the executor."
+            },
+            {
+              "$ref": "#/$defs/AskedStatement",
+              "description": "A statement without signatures, to ask the principal's controllers for it."
+            }
+          ],
+          "description": "What a controller signed, or what one is asked to sign."
+        },
         "ControllerStatementRequest": {
           "additionalProperties": false,
-          "description": "Canonical controller statement, whose signatures and threshold are verified downstream.",
+          "description": "Canonical controller statement, whose signatures and threshold are verified downstream. One that\nnobody signed asks for the decision: the answer is `ceremony-required` with a proposal ID.",
           "properties": {
             "statement": {
-              "$ref": "#/$defs/Rce",
-              "description": "Canonical RCE artifact: SignedControllerStatement. Signatures and authority are verified by the executor."
+              "$ref": "#/$defs/ControllerStatementInput"
             }
           },
           "required": [
             "statement"
           ],
           "type": "object"
+        },
+        "PrincipalId": {
+          "pattern": "^principal:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
         },
         "Rce": {
           "contentEncoding": "base64",
@@ -23667,11 +23804,10 @@
       "$id": "urn:ratatoskr:cli.json.consent.answer/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
-      "description": "Canonical controller statement, whose signatures and threshold are verified downstream.",
+      "description": "Canonical controller statement, whose signatures and threshold are verified downstream. One that\nnobody signed asks for the decision: the answer is `ceremony-required` with a proposal ID.",
       "properties": {
         "statement": {
-          "$ref": "#/$defs/Rce",
-          "description": "Canonical RCE artifact: SignedControllerStatement. Signatures and authority are verified by the executor."
+          "$ref": "#/$defs/ControllerStatementInput"
         }
       },
       "required": [
@@ -23688,19 +23824,54 @@
     "description": "Authorize a relaxation for future derivatives only.",
     "inputSchema": {
       "$defs": {
+        "AskedStatement": {
+          "additionalProperties": false,
+          "properties": {
+            "body": {
+              "additionalProperties": true,
+              "description": "ControllerStatementBody: one object named after the kind of statement, for example `{\"bridge-opt-in\":{\"target\":…,\"space\":…,\"expiry\":…}}`.",
+              "type": "object"
+            },
+            "principal": {
+              "$ref": "#/$defs/PrincipalId",
+              "description": "Whose controllers sign it."
+            }
+          },
+          "required": [
+            "principal",
+            "body"
+          ],
+          "type": "object"
+        },
+        "ControllerStatementInput": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Rce",
+              "description": "Canonical RCE artifact: SignedControllerStatement, as `rtkd device sign` prints it. Signatures and authority are verified by the executor."
+            },
+            {
+              "$ref": "#/$defs/AskedStatement",
+              "description": "A statement without signatures, to ask the principal's controllers for it."
+            }
+          ],
+          "description": "What a controller signed, or what one is asked to sign."
+        },
         "ControllerStatementRequest": {
           "additionalProperties": false,
-          "description": "Canonical controller statement, whose signatures and threshold are verified downstream.",
+          "description": "Canonical controller statement, whose signatures and threshold are verified downstream. One that\nnobody signed asks for the decision: the answer is `ceremony-required` with a proposal ID.",
           "properties": {
             "statement": {
-              "$ref": "#/$defs/Rce",
-              "description": "Canonical RCE artifact: SignedControllerStatement. Signatures and authority are verified by the executor."
+              "$ref": "#/$defs/ControllerStatementInput"
             }
           },
           "required": [
             "statement"
           ],
           "type": "object"
+        },
+        "PrincipalId": {
+          "pattern": "^principal:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
         },
         "Rce": {
           "contentEncoding": "base64",
@@ -23713,11 +23884,10 @@
       "$id": "urn:ratatoskr:cli.json.consent.derivative-relax/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
-      "description": "Canonical controller statement, whose signatures and threshold are verified downstream.",
+      "description": "Canonical controller statement, whose signatures and threshold are verified downstream. One that\nnobody signed asks for the decision: the answer is `ceremony-required` with a proposal ID.",
       "properties": {
         "statement": {
-          "$ref": "#/$defs/Rce",
-          "description": "Canonical RCE artifact: SignedControllerStatement. Signatures and authority are verified by the executor."
+          "$ref": "#/$defs/ControllerStatementInput"
         }
       },
       "required": [
@@ -23773,19 +23943,54 @@
     "description": "Propose or commit a threshold-verified controller-set change.",
     "inputSchema": {
       "$defs": {
+        "AskedStatement": {
+          "additionalProperties": false,
+          "properties": {
+            "body": {
+              "additionalProperties": true,
+              "description": "ControllerStatementBody: one object named after the kind of statement, for example `{\"bridge-opt-in\":{\"target\":…,\"space\":…,\"expiry\":…}}`.",
+              "type": "object"
+            },
+            "principal": {
+              "$ref": "#/$defs/PrincipalId",
+              "description": "Whose controllers sign it."
+            }
+          },
+          "required": [
+            "principal",
+            "body"
+          ],
+          "type": "object"
+        },
+        "ControllerStatementInput": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Rce",
+              "description": "Canonical RCE artifact: SignedControllerStatement, as `rtkd device sign` prints it. Signatures and authority are verified by the executor."
+            },
+            {
+              "$ref": "#/$defs/AskedStatement",
+              "description": "A statement without signatures, to ask the principal's controllers for it."
+            }
+          ],
+          "description": "What a controller signed, or what one is asked to sign."
+        },
         "ControllerStatementRequest": {
           "additionalProperties": false,
-          "description": "Canonical controller statement, whose signatures and threshold are verified downstream.",
+          "description": "Canonical controller statement, whose signatures and threshold are verified downstream. One that\nnobody signed asks for the decision: the answer is `ceremony-required` with a proposal ID.",
           "properties": {
             "statement": {
-              "$ref": "#/$defs/Rce",
-              "description": "Canonical RCE artifact: SignedControllerStatement. Signatures and authority are verified by the executor."
+              "$ref": "#/$defs/ControllerStatementInput"
             }
           },
           "required": [
             "statement"
           ],
           "type": "object"
+        },
+        "PrincipalId": {
+          "pattern": "^principal:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
         },
         "Rce": {
           "contentEncoding": "base64",
@@ -23798,11 +24003,10 @@
       "$id": "urn:ratatoskr:cli.json.controller.change/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
-      "description": "Canonical controller statement, whose signatures and threshold are verified downstream.",
+      "description": "Canonical controller statement, whose signatures and threshold are verified downstream. One that\nnobody signed asks for the decision: the answer is `ceremony-required` with a proposal ID.",
       "properties": {
         "statement": {
-          "$ref": "#/$defs/Rce",
-          "description": "Canonical RCE artifact: SignedControllerStatement. Signatures and authority are verified by the executor."
+          "$ref": "#/$defs/ControllerStatementInput"
         }
       },
       "required": [
@@ -23819,19 +24023,54 @@
     "description": "Veto a pending controller change with the canonical statement.",
     "inputSchema": {
       "$defs": {
+        "AskedStatement": {
+          "additionalProperties": false,
+          "properties": {
+            "body": {
+              "additionalProperties": true,
+              "description": "ControllerStatementBody: one object named after the kind of statement, for example `{\"bridge-opt-in\":{\"target\":…,\"space\":…,\"expiry\":…}}`.",
+              "type": "object"
+            },
+            "principal": {
+              "$ref": "#/$defs/PrincipalId",
+              "description": "Whose controllers sign it."
+            }
+          },
+          "required": [
+            "principal",
+            "body"
+          ],
+          "type": "object"
+        },
+        "ControllerStatementInput": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Rce",
+              "description": "Canonical RCE artifact: SignedControllerStatement, as `rtkd device sign` prints it. Signatures and authority are verified by the executor."
+            },
+            {
+              "$ref": "#/$defs/AskedStatement",
+              "description": "A statement without signatures, to ask the principal's controllers for it."
+            }
+          ],
+          "description": "What a controller signed, or what one is asked to sign."
+        },
         "ControllerStatementRequest": {
           "additionalProperties": false,
-          "description": "Canonical controller statement, whose signatures and threshold are verified downstream.",
+          "description": "Canonical controller statement, whose signatures and threshold are verified downstream. One that\nnobody signed asks for the decision: the answer is `ceremony-required` with a proposal ID.",
           "properties": {
             "statement": {
-              "$ref": "#/$defs/Rce",
-              "description": "Canonical RCE artifact: SignedControllerStatement. Signatures and authority are verified by the executor."
+              "$ref": "#/$defs/ControllerStatementInput"
             }
           },
           "required": [
             "statement"
           ],
           "type": "object"
+        },
+        "PrincipalId": {
+          "pattern": "^principal:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
         },
         "Rce": {
           "contentEncoding": "base64",
@@ -23844,11 +24083,10 @@
       "$id": "urn:ratatoskr:cli.json.controller.veto/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
-      "description": "Canonical controller statement, whose signatures and threshold are verified downstream.",
+      "description": "Canonical controller statement, whose signatures and threshold are verified downstream. One that\nnobody signed asks for the decision: the answer is `ceremony-required` with a proposal ID.",
       "properties": {
         "statement": {
-          "$ref": "#/$defs/Rce",
-          "description": "Canonical RCE artifact: SignedControllerStatement. Signatures and authority are verified by the executor."
+          "$ref": "#/$defs/ControllerStatementInput"
         }
       },
       "required": [
@@ -23865,19 +24103,54 @@
     "description": "Revert a suspect controller range under recovery policy.",
     "inputSchema": {
       "$defs": {
+        "AskedStatement": {
+          "additionalProperties": false,
+          "properties": {
+            "body": {
+              "additionalProperties": true,
+              "description": "ControllerStatementBody: one object named after the kind of statement, for example `{\"bridge-opt-in\":{\"target\":…,\"space\":…,\"expiry\":…}}`.",
+              "type": "object"
+            },
+            "principal": {
+              "$ref": "#/$defs/PrincipalId",
+              "description": "Whose controllers sign it."
+            }
+          },
+          "required": [
+            "principal",
+            "body"
+          ],
+          "type": "object"
+        },
+        "ControllerStatementInput": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Rce",
+              "description": "Canonical RCE artifact: SignedControllerStatement, as `rtkd device sign` prints it. Signatures and authority are verified by the executor."
+            },
+            {
+              "$ref": "#/$defs/AskedStatement",
+              "description": "A statement without signatures, to ask the principal's controllers for it."
+            }
+          ],
+          "description": "What a controller signed, or what one is asked to sign."
+        },
         "ControllerStatementRequest": {
           "additionalProperties": false,
-          "description": "Canonical controller statement, whose signatures and threshold are verified downstream.",
+          "description": "Canonical controller statement, whose signatures and threshold are verified downstream. One that\nnobody signed asks for the decision: the answer is `ceremony-required` with a proposal ID.",
           "properties": {
             "statement": {
-              "$ref": "#/$defs/Rce",
-              "description": "Canonical RCE artifact: SignedControllerStatement. Signatures and authority are verified by the executor."
+              "$ref": "#/$defs/ControllerStatementInput"
             }
           },
           "required": [
             "statement"
           ],
           "type": "object"
+        },
+        "PrincipalId": {
+          "pattern": "^principal:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
         },
         "Rce": {
           "contentEncoding": "base64",
@@ -23890,11 +24163,10 @@
       "$id": "urn:ratatoskr:cli.json.controller.revert/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
-      "description": "Canonical controller statement, whose signatures and threshold are verified downstream.",
+      "description": "Canonical controller statement, whose signatures and threshold are verified downstream. One that\nnobody signed asks for the decision: the answer is `ceremony-required` with a proposal ID.",
       "properties": {
         "statement": {
-          "$ref": "#/$defs/Rce",
-          "description": "Canonical RCE artifact: SignedControllerStatement. Signatures and authority are verified by the executor."
+          "$ref": "#/$defs/ControllerStatementInput"
         }
       },
       "required": [
@@ -31345,7 +31617,11 @@
           "enum": [
             "grokbot",
             "muse",
-            "dots"
+            "dots",
+            "claude-connector",
+            "chatgpt-connector",
+            "openapi-actions",
+            "n8n-http"
           ],
           "type": "string"
         }
@@ -31645,7 +31921,11 @@
           "enum": [
             "grokbot",
             "muse",
-            "dots"
+            "dots",
+            "claude-connector",
+            "chatgpt-connector",
+            "openapi-actions",
+            "n8n-http"
           ],
           "type": "string"
         },
@@ -35308,24 +35588,60 @@
     "description": "Bind an external key to a role with its two-way attestation through the required ceremony.",
     "inputSchema": {
       "$defs": {
+        "AskedStatement": {
+          "additionalProperties": false,
+          "properties": {
+            "body": {
+              "additionalProperties": true,
+              "description": "ControllerStatementBody: one object named after the kind of statement, for example `{\"bridge-opt-in\":{\"target\":…,\"space\":…,\"expiry\":…}}`.",
+              "type": "object"
+            },
+            "principal": {
+              "$ref": "#/$defs/PrincipalId",
+              "description": "Whose controllers sign it."
+            }
+          },
+          "required": [
+            "principal",
+            "body"
+          ],
+          "type": "object"
+        },
+        "ControllerStatementInput": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Rce",
+              "description": "Canonical RCE artifact: SignedControllerStatement, as `rtkd device sign` prints it. Signatures and authority are verified by the executor."
+            },
+            {
+              "$ref": "#/$defs/AskedStatement",
+              "description": "A statement without signatures, to ask the principal's controllers for it."
+            }
+          ],
+          "description": "What a controller signed, or what one is asked to sign."
+        },
         "KeyBindRequest": {
           "additionalProperties": false,
           "description": "Bind an external key to a role (§4.11): the controller-signed `RoleBinding` statement and\nboth directions of the identity attestation.",
           "properties": {
             "evidence": {
               "$ref": "#/$defs/Rce",
-              "description": "Canonical RCE artifact: BindingEvidence: the controller's and the external key's attestation signatures. Verified by the executor."
+              "default": "",
+              "description": "Canonical RCE artifact: BindingEvidence: the controller's and the external key's attestation signatures. Verified by the executor. Leave it out only where the statement is not signed yet."
             },
             "statement": {
-              "$ref": "#/$defs/Rce",
-              "description": "Canonical RCE artifact: SignedControllerStatement with a RoleBinding body. Signatures and threshold are verified by the executor."
+              "$ref": "#/$defs/ControllerStatementInput",
+              "description": "SignedControllerStatement with a RoleBinding body. Signatures and threshold are verified by the executor. One that nobody signed asks the controllers for it."
             }
           },
           "required": [
-            "statement",
-            "evidence"
+            "statement"
           ],
           "type": "object"
+        },
+        "PrincipalId": {
+          "pattern": "^principal:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
         },
         "Rce": {
           "contentEncoding": "base64",
@@ -35342,16 +35658,16 @@
       "properties": {
         "evidence": {
           "$ref": "#/$defs/Rce",
-          "description": "Canonical RCE artifact: BindingEvidence: the controller's and the external key's attestation signatures. Verified by the executor."
+          "default": "",
+          "description": "Canonical RCE artifact: BindingEvidence: the controller's and the external key's attestation signatures. Verified by the executor. Leave it out only where the statement is not signed yet."
         },
         "statement": {
-          "$ref": "#/$defs/Rce",
-          "description": "Canonical RCE artifact: SignedControllerStatement with a RoleBinding body. Signatures and threshold are verified by the executor."
+          "$ref": "#/$defs/ControllerStatementInput",
+          "description": "SignedControllerStatement with a RoleBinding body. Signatures and threshold are verified by the executor. One that nobody signed asks the controllers for it."
         }
       },
       "required": [
-        "statement",
-        "evidence"
+        "statement"
       ],
       "type": "object"
     },

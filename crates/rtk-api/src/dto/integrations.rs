@@ -1055,6 +1055,9 @@ pub struct GatewayView {
     pub infrastructure: String,
     #[schemars(with = "Vec<Via<PrincipalId>>")]
     pub delegates: Vec<PrincipalId>,
+    /// Each of those delegates: its scope, how it proves itself and what its tool was examined for.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub details: Vec<DelegateView>,
     /// Whose messages the delegates cannot read, for each space where that is so (§12.9).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub closed: Vec<GatewayClosedAuthors>,
@@ -1086,11 +1089,28 @@ pub struct GatewayInstallView {
 
 /// The hosted assistants whose tools are classified by examination (§25 A1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "kebab-case")]
 pub enum HostedAssistant {
     Grokbot,
     Muse,
     Dots,
+    ClaudeConnector,
+    ChatgptConnector,
+    OpenapiActions,
+    N8nHttp,
+}
+
+/// What a gateway delegate proves about itself with each request.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct GatewayDelegateProof {
+    /// Whether it signs every request with its own key. If not, its credential is a bearer:
+    /// whoever holds a copy is this delegate.
+    pub signs_requests: bool,
+    /// The hosted tool it was registered for. Null: no named tool, and nothing examined.
+    pub tool: Option<HostedAssistant>,
+    /// The reach that tool was shown to have and the day, or that nothing was shown, or that the
+    /// examination has lapsed.
+    pub examined: String,
 }
 
 /// Record a dated examination of a hosted assistant at the running gateway.
@@ -1231,6 +1251,10 @@ pub struct DelegateView {
     pub isolation: String,
     /// Why the delegate is D2 although a program was given.
     pub isolation_unavailable: Option<String>,
+    /// For `GD`: what whoever acts as this delegate has to show, and what its tool was examined
+    /// for. The operator grants by it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proof: Option<GatewayDelegateProof>,
     /// How a program the daemon started ended, and the end of what it printed.
     pub exit: Option<i32>,
     pub output: Option<String>,

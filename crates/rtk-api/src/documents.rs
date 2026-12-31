@@ -40,12 +40,18 @@ pub fn mcp_tools() -> Vec<McpTool> {
 /// Generate a byte-stable document (serialize with serde_json). No clocks, filesystem,
 /// network, deployment addresses or HashMap iteration participate in generation.
 pub fn openapi() -> Value {
+    openapi_of(operations())
+}
+
+/// The same document for a surface that carries only some of the operations, with the schemas
+/// that these name and no others.
+pub fn openapi_of<'a>(offered: impl IntoIterator<Item = &'a crate::OperationSpec>) -> Value {
     let mut generator = SchemaSettings::draft2020_12()
         .with(|settings| settings.definitions_path = "#/components/schemas/".into())
         .with_transform(crate::schema::bound_integers)
         .into_generator();
     let mut paths = Map::new();
-    for spec in operations() {
+    for spec in offered {
         let request = spec.request_in(&mut generator);
         let response = spec.response_in(&mut generator);
         let content = if spec.streaming {

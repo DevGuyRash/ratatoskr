@@ -427,7 +427,6 @@ Open:
 
 The daemon creates, lists, revokes and explains handles (L0), snapshots and pastes (L1, L2), L3 links, drop boxes and shortened links. Its message readers open snapshots. Use [the native CLI](../crates/rtk-cli/README.md) to read a paste.
 
-- **An enrollment link for an agent the organization manages** has no short command (PRD §4.2, §13.5). *By hand:* `rtk link create --org-ticket-bearer-file FILE --args`.
 - **Approval of L3 links** (§6.9, §13.5, §13.8). Every gateway link needs a human ceremony over its fixed scope, gateway, operator, infrastructure and expiry. A human creator with `approval:sign` can decide on a separated device. A space requiring independent E3 approvals excludes the creator. The threshold counts distinct eligible people. Use `rtk approval list` to find the question, confirm on a separated channel and repeat the same creation to receive the credential.
 
 - **L0 records issuance, never a content export** (§13.4, §13.8). A handle exposes admission metadata only. Its signed declaration and the broker's journal record issuance. A content disclosure counts separately when one is made. A recipient can run `rtk join URL` to request admission. The device verifies the current signed card before sending a sealed request.
@@ -484,11 +483,9 @@ The daemon creates, lists, revokes and explains handles (L0), snapshots and past
 
 - **A header-only assistant may claim a request** (reading of PRD §13.5 against §17.4). §13.5 closes every right to act, and §17.4 has such an agent claim and return a result. A gateway's credential may carry `claim` and no other (`gateway_bearer_allowed` in `rtk-policy`).
 - **A gateway's credential lasts an hour at most** (PRD §3.9). The operator creates the next one. The PRD has no renewal.
-- **A gateway goes on taking in requests for work** after the last delegate that may claim them has ended. To do: a record of who may claim, so that it can stop.
-- **An assistant is examined only if it is named** (PRD §25 A1). Whoever leaves `assistant` out gets a credential for an agent that the gateway cannot tell from its own.
 - **A broker that lies can withhold a root rotation from a gateway that is in no space** (PRD §18.6). It keeps the old root and is told nothing. An honest server that was left on the old root refuses its members and says so in its log, and `rtk up` says that the server may be behind.
 - **After a stolen root the gateway has to be enrolled again.**
-- **The gateway's program is hashed and then started by its path** (`<state>/gateway`), so whoever may write there can exchange it in between. The same person can edit `release.db`. A package over 512 MiB is refused.
+- **Who writes in the state directory can choose the gateway's program** (`<state>/gateway`), because the same person can edit `release.db`. What was started is checked again before it gets its first request: on Linux the file the process runs, on Windows the file is held against writing and renaming from the check to the start, elsewhere the same place is read again. A package over 512 MiB is refused.
 - **No hosted model for a confined delegate** (PRD §12.5, §17.5). Its only network peer is the daemon. An agent that calls a model runs as D2.
 - **Confined delegates on Linux only.** Elsewhere every delegate is D2, and `delegate.create` says why.
 - **Who asked for a use of a secret is the word of the agent's own daemon** (PRD §12.5). The request in the space and the custodian's ledger entry name the delegate, because the daemon says so. A custodian on another machine that is older than this refuses such a use.

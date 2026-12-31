@@ -69,6 +69,9 @@ pub struct GatewayConfig {
     pub delegates: Vec<DelegateFile>,
     #[serde(default)]
     pub links: Vec<LinkFile>,
+    /// MCP clients that sign in with OAuth, and the delegate each of them is here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth: Option<OAuthConfig>,
     /// The pinned release authority whose records can classify an assistant (§25 A1).
     #[serde(default)]
     pub release_trust: Option<kt::ReleaseTrust>,
@@ -76,6 +79,23 @@ pub struct GatewayConfig {
     /// delegates that depend on them.
     #[serde(default)]
     pub examinations: Vec<PathBuf>,
+}
+
+/// The issuer whose access tokens `/mcp` takes, and whose they are here (§4.8, §17.2). The tokens
+/// name this gateway's `<origin>/mcp` as their audience and its tools as their scopes.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OAuthConfig {
+    /// Exactly as the issuer writes itself in `iss`.
+    pub issuer: String,
+    /// Its token introspection address (RFC 7662).
+    pub introspection: String,
+    /// A private file with the `Authorization` value that this gateway shows there.
+    pub credential: PathBuf,
+    /// DER roots for an issuer whose certificate no public authority signed.
+    #[serde(default)]
+    pub ca: Vec<PathBuf>,
+    pub clients: Vec<crate::OAuthClient>,
 }
 
 /// How often revocations and burns are read: far inside the bounds after which the SDK refuses
@@ -101,7 +121,7 @@ fn public_file<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
         )
     })
 }
-fn private_file(path: &Path) -> Result<Zeroizing<Vec<u8>>> {
+pub(crate) fn private_file(path: &Path) -> Result<Zeroizing<Vec<u8>>> {
     use std::io::Read;
     let denied = |error: std::io::Error| {
         Error::from(if error.kind() == std::io::ErrorKind::NotFound {
@@ -430,20 +450,24 @@ async fn serve(
     child: Option<&mut CustodianProcess>,
     mut parent: Option<&mut crate::management::Parent>,
 ) -> Result<()> {
-    let gateway = Arc::new(
-        Gateway::new(
-            service.installation.endpoint.clone(),
-            service.client.clone(),
-            service.auth,
-            service.declaration,
-            config.origin.clone(),
-            service.installation.clock.clone(),
-            service.custodian,
-            service.installation.pool.clone(),
-            service.observer,
-        )
-        .await?,
-    );
+    let mut gateway = Gateway::new(
+        service.installation.endpoint.clone(),
+        service.client.clone(),
+        service.auth,
+        service.declaration,
+        config.origin.clone(),
+        service.installation.clock.clone(),
+        service.custodian,
+        service.installation.pool.clone(),
+        service.observer,
+    )
+    .await?;
+    gateway.oauth = crate::oauth::open(
+        config.oauth.as_ref(),
+        &gateway.origin,
+        service.installation.clock.clone(),
+    )?;
+    let gateway = Arc::new(gateway);
     // The members are told of a configured delegate before it can read, like of any other.
     for delegate in &config.delegates {
         // One that expired or was revoked since is out of service; the others are not.
@@ -625,6 +649,10 @@ async fn upkeep(gateway: Arc<Gateway>, handoffs: PathBuf, stop: CancellationToke
                 );
                 gateway.broker.flush();
                 note("delegates were not reviewed", gateway.end_orphans().await);
+                if let Some(oauth) = &gateway.oauth {
+                    note("a client that signs in with OAuth has no delegate", oauth.renew(&gateway).await);
+                }
+                note("requests for work were not reviewed", gateway.auth.review_requests().await);
                 note("members were not told of a change", gateway.publish_inventory().await);
                 let directory = handoffs.clone();
                 let now = gateway.endpoint.now();

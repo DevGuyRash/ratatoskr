@@ -108,11 +108,20 @@ pub async fn enrolled(issuer: &Daemon) -> (Daemon, String, UpResult) {
 pub async fn phone_of(daemon: &Daemon, state: &Path) -> SecondDevice {
     let phone = SecondDevice::new(state, None);
     let rtkd = daemon.executable();
+    let begun = std::time::Instant::now();
     let invitation = done(daemon, &["enroll", "--add-device"]).await;
     let admit = phone.join(rtkd, &invitation);
     let admitted = done(daemon, &admit.each_ref().map(String::as_str)).await;
     phone.finish(rtkd, &admitted);
+    under_a_minute(begun);
     phone
+}
+
+/// Enrolling and linking a device take a person less than a minute (PRD §20.1). Nobody reads here,
+/// so this is the programs' share of it: what it takes, a person waits for.
+fn under_a_minute(begun: std::time::Instant) {
+    let took = begun.elapsed();
+    assert!(took < Duration::from_secs(60), "it took {took:?}");
 }
 
 /// Poll until `check` yields something, or say what the last answer was.

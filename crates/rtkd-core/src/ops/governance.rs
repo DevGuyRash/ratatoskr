@@ -44,6 +44,49 @@ fn statement_matches(operation: OperationId, body: &rtk_proto::ControllerStateme
     )
 }
 
+/// A statement nobody signed is a decision for the principal's controllers (§20.1): the caller hears
+/// under which ID it waits, and where it is signed.
+pub(super) async fn ask_controllers(
+    operation: OperationId,
+    endpoint: &crate::endpoint::EndpointRuntime,
+    statement: rtk_proto::ControllerStatement,
+) -> Result<Value> {
+    use rtk_proto::ControllerStatementBody as Body;
+    if statement.principal != endpoint.principal() {
+        return crate::api::reported(operation, Outcome::NotAdmitted, None, None);
+    }
+    let sdk = endpoint.endpoint();
+    let (proposal, how) = match statement.body.opened().clone() {
+        // These are about something that waits already, and that is what a person has to read.
+        Body::AskAnswer { proposal, .. } | Body::DispatchAllow { proposal } => {
+            sdk.proposal(proposal).await.map_err(domain)?;
+            (
+                proposal,
+                "Read it with `rtk proposal get`. On the deciding device, give `rtkd device sign` an object with that text as `proposal` and \"allow\" or \"deny\" as `answer`, and bring back what it prints.",
+            )
+        }
+        Body::Veto { change } => (
+            rtk_sdk::proposal_id(&change),
+            "Any device of the principal vetoes a change: run `rtk controller object` there with this proposal.",
+        ),
+        body => {
+            if let Some(elsewhere) = crate::second_device::decided_elsewhere(&body) {
+                return Err(Error::refused(Outcome::CapabilityAbsent, elsewhere));
+            }
+            (
+                sdk.ask_controllers(body).await.map_err(domain)?,
+                "The controllers sign this. Give `rtkd device sign` on the device that holds their keys the text that `rtk proposal get` prints as `proposal`, bring back what it prints, and run this command again with it.",
+            )
+        }
+    };
+    crate::api::reported(
+        operation,
+        Outcome::CeremonyRequired,
+        Some(proposal),
+        Some(how),
+    )
+}
+
 pub(super) async fn dispatch(
     operation: OperationId,
     request: Request,
@@ -227,6 +270,12 @@ pub(super) async fn dispatch(
                 .await
                 .map_err(domain)?;
             let decision = rtk_sdk::proposal_decision(&held.proposal).map_err(domain)?;
+            if let rtk_sdk::TypedDecision::ControllerStatement(_) = decision {
+                return Err(Error::refused(
+                    Outcome::CeremonyRequired,
+                    crate::ceremony::CONTROLLERS_SIGN,
+                ));
+            }
             if let rtk_sdk::TypedDecision::Identity(identity) = decision {
                 let answer =
                     crate::identity::confirm(&endpoint, input.proposal, &identity, confirmation)
@@ -693,8 +742,17 @@ pub(super) async fn dispatch(
             if !statement_matches(operation, &statement.statement.body) {
                 return crate::api::reported(operation, Outcome::Malformed, None, None);
             }
+            if statement.signatures.is_empty() {
+                return ask_controllers(operation, &endpoint, statement.statement).await;
+            }
             if crate::consent::decided_here(&statement.statement.body) {
+                let body = statement.statement.body.clone();
                 let said = crate::consent::loosen(&endpoint, statement).await?;
+                endpoint
+                    .endpoint()
+                    .controllers_answered(&body)
+                    .await
+                    .map_err(domain)?;
                 return crate::api::reported(operation, Outcome::DurablyQueued, None, Some(said));
             }
             let sdk = endpoint.endpoint();
@@ -726,6 +784,9 @@ pub(super) async fn dispatch(
                     domain(error)
                 }
             })?;
+            sdk.controllers_answered(&submitted.statement.body)
+                .await
+                .map_err(domain)?;
             context
                 .changes
                 .send_modify(|value| *value = value.wrapping_add(1));

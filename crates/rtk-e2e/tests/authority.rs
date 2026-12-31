@@ -4072,24 +4072,24 @@ async fn an_enrollment_link_hands_an_orgs_ticket_to_the_machine_its_creator_comp
     let secret = creator.path().join("bearer");
     std::fs::write(&secret, bearer.as_bytes()).unwrap();
     std::fs::set_permissions(&secret, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
-    let args = json!({
-        "space": space["result"]["space"], "level": "L1", "verb": "enroll", "mode": "once",
-        "messages": [], "rights": [], "gateway": null, "approval": null, "shortener": null,
-        "expiry": SystemClock.now().saturating_add(DurationMs::from_mins(30)),
-        "enroll": {
-            "principal": "agent", "approve_on_redeem": true,
-            "org_ticket": {"ticket": rtk_api::dto::Rce::new(&ticket).unwrap()},
-        },
-    });
+    let held = creator.path().join("ticket");
+    let text = serde_json::to_string(&rtk_api::dto::Rce::new(&ticket).unwrap()).unwrap();
+    std::fs::write(&held, text).unwrap();
     let created = at(&[
-        "link",
-        "create",
+        "invite",
+        space["result"]["space"].as_str().unwrap(),
+        "--link",
+        "--enroll",
+        "agent",
+        "--org-ticket",
+        held.to_str().unwrap(),
         "--org-ticket-bearer-file",
         secret.to_str().unwrap(),
-        "--args",
-        &args.to_string(),
     ]);
     assert_eq!(created["status"], "completed", "{created}");
+    // The ticket ends in an hour, and no link outlives what it hands over.
+    let ends = serde_json::from_value(created["result"]["expiry"].clone()).unwrap();
+    assert!(ticket.expiry >= ends, "{created}");
 
     let url = agents.path().join("url");
     std::fs::write(&url, created["result"]["share_url"].as_str().unwrap()).unwrap();

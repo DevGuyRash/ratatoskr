@@ -92,6 +92,97 @@ fn clap_failures_name_the_requested_catalogue_operation() {
     }
 }
 
+/// Every command without subcommands, as the words somebody types.
+fn commands(of: &clap::Command, path: &[String], found: &mut Vec<Vec<String>>) {
+    for command in of.get_subcommands() {
+        let path = [path, &[command.get_name().to_owned()]].concat();
+        if command.has_subcommands() {
+            commands(command, &path, found);
+        } else {
+            found.push(path);
+        }
+    }
+}
+
+/// PRD §17.5: every command tells an agent, as data, what it takes, and says what was wrong with a
+/// call and how it is typed. The few that ask no daemon for anything are named here.
+#[test]
+fn every_command_gives_its_schema_and_explains_a_wrong_call() {
+    const LOCAL: [&str; 5] = [
+        "completion",
+        "connect",
+        "daemon run",
+        "ext provision",
+        "operator ",
+    ];
+    let mut found = Vec::new();
+    let grammar = <rtk_cli::command::Cli as clap::CommandFactory>::command();
+    commands(&grammar, &[], &mut found);
+    assert!(found.len() > 200, "{}", found.len());
+    let rtk = |options: &[&str], words: &[String], rest: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_rtk"))
+            .env_clear()
+            .args(options)
+            .args(words)
+            .args(rest)
+            .output()
+            .unwrap()
+    };
+    for words in found {
+        let typed = words.join(" ");
+        let wrong = rtk(&["--json"], &words, &["--no-such-option"]);
+        assert_eq!(wrong.status.code(), Some(2), "{typed}");
+        let wrong: serde_json::Value = serde_json::from_slice(&wrong.stdout).unwrap();
+        assert_eq!(wrong["reply"]["outcome"], "malformed", "{typed}");
+        let reason = wrong["reply"]["reason"].as_str().unwrap();
+        assert!(reason.contains("--no-such-option"), "{typed}: {reason}");
+        assert!(
+            reason.contains("Usage: ") || reason.contains("--schema"),
+            "{typed}: {reason}"
+        );
+
+        let schema = rtk(&["--schema"], &words, &[]);
+        if LOCAL
+            .iter()
+            .any(|local| typed == *local || (local.ends_with(' ') && typed.starts_with(local)))
+        {
+            assert_eq!(schema.status.code(), Some(2), "{typed}");
+            assert!(schema.stdout.is_empty(), "{typed}");
+            assert!(!schema.stderr.is_empty(), "{typed}");
+            continue;
+        }
+        assert_eq!(schema.status.code(), Some(0), "{typed}");
+        let schema: serde_json::Value = serde_json::from_slice(&schema.stdout).unwrap();
+        let operation = rtk_api::operation(wrong["operation"].as_str().unwrap()).unwrap();
+        assert_eq!(schema, operation.request_schema(), "{typed}");
+    }
+}
+
+/// PRD §21.5: what a command would do is asked with that command's own words.
+#[test]
+fn preflight_takes_the_words_of_the_command_it_tries() {
+    let rtk = |words: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_rtk"))
+            .env_clear()
+            .args(["--json", "preflight"])
+            .args(words)
+            .output()
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        (output.status.code(), value)
+    };
+    let space = "space:aaaaaaaaaaaaaaaaaaaaaaaaaa";
+    // It got as far as asking a daemon, which this process has no access to.
+    let (code, asked) = rtk(&["send", "--space", space, "--text", "hello"]);
+    assert_eq!((code, &asked["operation"]), (Some(3), &"preflight".into()));
+    assert_eq!(asked["reply"]["outcome"], "policy-denied");
+    // Arguments that cannot be the action's are refused with what the action takes.
+    let (code, wrong) = rtk(&["budget", "--args", r#"{"nonsense":1}"#]);
+    assert_eq!((code, &wrong["operation"]), (Some(2), &"preflight".into()));
+    let reason = wrong["reply"]["reason"].as_str().unwrap();
+    assert!(reason.contains("budget.apply"), "{reason}");
+}
+
 #[test]
 fn completion_uses_clap_commands_and_accepts_powershell_spelling() {
     let binary = rtk_testkit::bin_path("rtk-cli", "rtk");

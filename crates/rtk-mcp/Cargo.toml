@@ -16,7 +16,7 @@ path = "src/bin/rtk-mcp.rs"
 rtk-api.workspace = true
 rtk-crypto.workspace = true
 rtk-env.workspace = true
-rtk-net.workspace = true
+rtk-net = { workspace = true, features = ["oauth"] }
 data-encoding.workspace = true
 futures = { workspace = true, features = ["std", "async-await"] }
 tokio-rustls.workspace = true
@@ -38,7 +38,6 @@ zeroize.workspace = true
 workspace = true
 
 [dev-dependencies]
-proptest.workspace = true
 hyper = { workspace = true, features = ["client", "http1"] }
 rand_core.workspace = true
 rtk-ipc.workspace = true

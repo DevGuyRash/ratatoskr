@@ -42,6 +42,8 @@ mod error;
 pub mod fetch;
 mod http2;
 mod http_client;
+#[cfg(feature = "oauth")]
+pub mod introspection;
 #[cfg(feature = "ohttp")]
 pub mod oblivious;
 #[cfg(feature = "acme")]

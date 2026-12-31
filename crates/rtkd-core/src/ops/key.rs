@@ -27,6 +27,14 @@ pub(super) async fn dispatch(
                     "choose OpenPGP or a hardware signing key for the recovery role",
                 ));
             }
+            if statement.signatures.is_empty() {
+                return super::governance::ask_controllers(
+                    operation,
+                    &runtime,
+                    statement.statement,
+                )
+                .await;
+            }
             let evidence = input
                 .evidence
                 .decode()

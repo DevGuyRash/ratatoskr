@@ -5,9 +5,12 @@
 use crate::{Invocation, SurfaceError};
 use rtk_api::{
     OperationId,
-    dto::{LinkCreateRequest, LinkEnrollInput, LinkJoinInput, TicketPrincipal},
+    dto::{
+        LinkCreateRequest, LinkEnrollInput, LinkJoinInput, OrgTicketInput, Rce, TicketPrincipal,
+    },
 };
 use rtk_types::{LinkId, LinkLevel, SpaceId, ThreadId, Timestamp};
+use std::path::{Path, PathBuf};
 
 #[derive(clap::Args, Debug)]
 pub struct Terms {
@@ -30,6 +33,14 @@ pub struct Terms {
     /// redeems the link gets an identity, and joins no space by it. You compare a code with it first.
     #[arg(long, value_name = "KIND", requires = "link", conflicts_with_all = ["uses", "threads"])]
     pub enroll: Option<Newcomer>,
+    /// With `--enroll agent`: for an agent your organization manages, the file with the ticket its
+    /// enrollment service issued to you. The link hands it over once you compared the code, and
+    /// lasts no longer than the ticket.
+    #[arg(long, value_name = "FILE", requires_all = ["enroll", "org_ticket_bearer_file"])]
+    pub org_ticket: Option<PathBuf>,
+    /// The file with the secret that opens that ticket.
+    #[arg(long, value_name = "FILE", requires = "org_ticket")]
+    pub org_ticket_bearer_file: Option<PathBuf>,
 }
 
 /// Whom an enrollment link makes.
@@ -56,7 +67,11 @@ pub fn invitation(space: SpaceId, terms: &Terms) -> Result<Invocation, SurfaceEr
         Param,
         defaults::{TICKET_LIFETIME, Value},
     };
-    let (lifetime, length) = match &terms.expires {
+    if terms.org_ticket.is_some() && terms.enroll != Some(Newcomer::Agent) {
+        return Err(SurfaceError::Malformed);
+    }
+    let ticket = terms.org_ticket.as_deref().map(org_ticket).transpose()?;
+    let (mut lifetime, mut length) = match &terms.expires {
         Some(text) => (
             text.clone(),
             crate::link::parse_expiry(text).ok_or(SurfaceError::Malformed)?,
@@ -74,6 +89,25 @@ pub fn invitation(space: SpaceId, terms: &Terms) -> Result<Invocation, SurfaceEr
         .ok()
         .and_then(|since| u64::try_from(since.as_millis()).ok())
         .ok_or(SurfaceError::Malformed)?;
+    if let Some((_, end)) = &ticket {
+        let left = end.saturating_since(Timestamp::from_millis(now));
+        if left < length {
+            length = left;
+            lifetime = format!("{} minutes", left.as_millis() / 60_000);
+        }
+    }
+    let mut uploads = Vec::new();
+    let org_ticket = match (ticket, &terms.org_ticket_bearer_file) {
+        (Some((ticket, _)), Some(bearer)) => {
+            let (id, upload) = crate::command::org_ticket_bearer(bearer)?;
+            uploads.push(upload);
+            Some(OrgTicketInput {
+                ticket,
+                bearer_transfer: id,
+            })
+        }
+        _ => None,
+    };
     let uses = terms.uses.unwrap_or(1);
     let request = LinkCreateRequest {
         receive_for: None,
@@ -110,13 +144,14 @@ pub fn invitation(space: SpaceId, terms: &Terms) -> Result<Invocation, SurfaceEr
                 Newcomer::Person => TicketPrincipal::Human,
             },
             approve_on_redeem: true,
-            org_ticket: None,
+            org_ticket,
         }),
     };
     let mut invocation = Invocation::new(
         OperationId::LinkCreate,
         serde_json::to_vec(&request).map_err(|_| SurfaceError::Malformed)?,
     );
+    invocation.uploads = uploads;
     invocation.invited = Some(Told {
         lifetime,
         uses,
@@ -125,6 +160,18 @@ pub fn invitation(space: SpaceId, terms: &Terms) -> Result<Invocation, SurfaceEr
         enroll: terms.enroll,
     });
     Ok(invocation)
+}
+
+/// The organization's ticket in `file`, as its service issued it, and when it ends.
+fn org_ticket(
+    file: &Path,
+) -> Result<(Rce<rtk_identity::EnrollmentTicket>, Timestamp), SurfaceError> {
+    let text = std::fs::read_to_string(file).map_err(|_| SurfaceError::Malformed)?;
+    let ticket: Rce<rtk_identity::EnrollmentTicket> = serde_json::from_str(&text)
+        .or_else(|_| serde_json::from_value(text.trim().into()))
+        .map_err(|_| SurfaceError::Malformed)?;
+    let expiry = ticket.decode().map_err(|_| SurfaceError::Malformed)?.expiry;
+    Ok((ticket, expiry))
 }
 
 impl Told {

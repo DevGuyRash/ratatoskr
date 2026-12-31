@@ -311,7 +311,8 @@ impl McpServer {
             return Err((-32003, "insufficient scope".into()));
         }
         if let Err(error) = spec.decode_request(&bytes) {
-            let value = reported(spec.id, error.outcome(), Some("tool arguments"));
+            let help = spec.argument_help(&bytes);
+            let value = reported(spec.id, error.outcome(), Some(&help));
             return Ok(tool_result(value));
         }
         let value = if let Some(outcome) = spec.build_refusal() {
@@ -387,7 +388,9 @@ impl McpServer {
                 None => reported(
                     spec.id,
                     Outcome::PolicyDenied,
-                    Some("local API token is not configured"),
+                    Some(
+                        "no daemon to ask: start this server with --start-daemon to use the installation of this account, or set RTK_API_SOCKET and RTK_API_TOKEN",
+                    ),
                 ),
             }
         };

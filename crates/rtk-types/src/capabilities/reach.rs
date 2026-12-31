@@ -1,4 +1,6 @@
-//! Reach classes for agents that can only use URLs (§17.4, §25 B2).
+//! Reach classes for agents that can only use URLs (§17.4, §25 B2). R3 is an installed endpoint
+//! with a device of its own. Its evidence is that of the endpoint and its adapter tier, and it has
+//! no entry here: a record for these three says nothing about it.
 
 use super::CapabilityDef;
 use super::CapabilityKind::Optional;

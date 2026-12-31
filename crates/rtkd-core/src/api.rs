@@ -1508,7 +1508,8 @@ impl crate::ops::DispatchContext {
             if !who.is_empty() {
                 who.push_str("\nDecision covered by the code:\n");
             }
-            let text = format!("{who}{}Code: {code}", rendered.text);
+            let answer = crate::ceremony::how_to_answer(&runtime, &decision, &code).await?;
+            let text = format!("{who}{}\n{answer}", rendered.text);
             return reported(
                 operation,
                 Outcome::CeremonyRequired,
@@ -2700,7 +2701,14 @@ async fn serve_operation<E: ApiExecutor>(
                 Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
             };
         }
-        Err(_) => return StatusCode::BAD_REQUEST.into_response(),
+        // Refused before anything was submitted, as the status says. The body says what to send.
+        Err(error) => {
+            let help = spec.argument_help(&bytes);
+            return match reported(spec.id, error.outcome(), None, Some(&help)) {
+                Ok(value) => (StatusCode::BAD_REQUEST, json_response(value)).into_response(),
+                Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+            };
+        }
     };
     // An outside MCP client holds a scope for this tool, which does not say that it starts
     // programs here. Like a page in a browser, it may not.

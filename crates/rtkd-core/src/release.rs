@@ -254,6 +254,26 @@ pub(crate) fn open(
 /// Check that `destination` still holds the release its channel accepted (PRD §25 B2): the
 /// program was verified before it was written, and nothing replaced it since.
 pub async fn installed(state: &Path, destination: &Path) -> Result<rtk_kt::ReleaseArtifact> {
+    let image = destination.to_owned();
+    holds(state, destination, image).await
+}
+
+/// Check that the program now running as `process`, started from `destination`, is that release.
+/// The file was checked by its path, and something may have taken its place before it started.
+pub async fn started(state: &Path, destination: &Path, process: Option<u32>) -> Result<()> {
+    // Linux names the very file a process runs. Elsewhere its place is read again.
+    let image = match process {
+        Some(process) if cfg!(target_os = "linux") => format!("/proc/{process}/exe").into(),
+        _ => destination.to_owned(),
+    };
+    holds(state, destination, image).await.map(|_| ())
+}
+
+async fn holds(
+    state: &Path,
+    destination: &Path,
+    image: PathBuf,
+) -> Result<rtk_kt::ReleaseArtifact> {
     let database = state.join("release.db");
     let destination = destination.to_owned();
     crate::custody::pool()?
@@ -272,7 +292,7 @@ pub async fn installed(state: &Path, destination: &Path) -> Result<rtk_kt::Relea
                         "no verified release is installed",
                     )
                 })?;
-            if rtk_crypto::sha256(&std::fs::read(&destination)?) != accepted.digest {
+            if rtk_crypto::sha256(&std::fs::read(&image)?) != accepted.digest {
                 return Err(Error::refused(
                     Outcome::PolicyDenied,
                     "the installed program is not the release that was verified",

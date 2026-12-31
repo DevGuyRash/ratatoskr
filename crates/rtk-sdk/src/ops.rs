@@ -35,6 +35,8 @@ use crate::store::{Tx, kind, seq_key};
 
 const CONSENT: &[u8] = b"consent-manifest";
 pub(crate) const AGENT_POLICY: &[u8] = b"agent-consent-policy";
+/// The operations that nobody here carries out any more ([`Endpoint::offer_operation`]).
+pub(crate) const WITHDRAWN_OPERATIONS: &[u8] = b"withdrawn-operations";
 
 /// The operation of the error-watcher template (PRD §11.8): it reports one [`ObservedError`].
 pub const WATCH_OPERATION: &str = "ratatoskr.error-watcher.watch";

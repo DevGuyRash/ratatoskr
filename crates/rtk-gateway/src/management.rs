@@ -291,7 +291,7 @@ async fn revoke(gateway: &Gateway, principal: PrincipalId) -> Result<serde_json:
     // The members are told at once, and the operator does not have to wait for the broker.
     gateway.changed.notify_one();
     let delegate = ended.ok_or(Outcome::NotFound)?;
-    delegate_view(&delegate, dto::DelegateState::Revoked, None)
+    delegate_view(gateway, &delegate, dto::DelegateState::Revoked, None).await
 }
 
 pub(crate) async fn view(gateway: &Gateway) -> Result<serde_json::Value> {
@@ -300,6 +300,10 @@ pub(crate) async fn view(gateway: &Gateway) -> Result<serde_json::Value> {
     let registrations = gateway.auth.registrations().await?;
     let delegates: BTreeSet<_> = registrations.iter().map(|entry| entry.principal).collect();
     let spaces: BTreeSet<_> = registrations.iter().map(|entry| entry.space).collect();
+    let mut details = Vec::new();
+    for registration in &registrations {
+        details.push(described(gateway, registration, dto::DelegateState::Active, None).await?);
+    }
     let mut closed = Vec::new();
     for space in spaces {
         closed.extend(closed_authors(gateway, space).await?);
@@ -309,6 +313,7 @@ pub(crate) async fn view(gateway: &Gateway) -> Result<serde_json::Value> {
         operator: gateway.declaration.operator.to_string(),
         infrastructure: gateway.declaration.infrastructure.to_string(),
         delegates: delegates.into_iter().collect(),
+        details,
         closed,
     })
     .map_err(|_| Error::from(Outcome::Malformed))
@@ -366,6 +371,22 @@ fn named(assistant: dto::HostedAssistant) -> Assistant {
         dto::HostedAssistant::Grokbot => Assistant::Grokbot,
         dto::HostedAssistant::Muse => Assistant::Muse,
         dto::HostedAssistant::Dots => Assistant::Dots,
+        dto::HostedAssistant::ClaudeConnector => Assistant::ClaudeConnector,
+        dto::HostedAssistant::ChatgptConnector => Assistant::ChatgptConnector,
+        dto::HostedAssistant::OpenapiActions => Assistant::OpenapiActions,
+        dto::HostedAssistant::N8nHttp => Assistant::N8nHttp,
+    }
+}
+
+fn hosted(assistant: &Assistant) -> dto::HostedAssistant {
+    match assistant {
+        Assistant::Grokbot => dto::HostedAssistant::Grokbot,
+        Assistant::Muse => dto::HostedAssistant::Muse,
+        Assistant::Dots => dto::HostedAssistant::Dots,
+        Assistant::ClaudeConnector => dto::HostedAssistant::ClaudeConnector,
+        Assistant::ChatgptConnector => dto::HostedAssistant::ChatgptConnector,
+        Assistant::OpenapiActions => dto::HostedAssistant::OpenapiActions,
+        Assistant::N8nHttp => dto::HostedAssistant::N8nHttp,
     }
 }
 
@@ -397,12 +418,13 @@ async fn examine(
         }
     }
     let record = gateway.auth.classification(assistant).await?;
+    let now = gateway.endpoint.now();
     serde_json::to_value(dto::GatewayExaminationView {
         assistant: input.assistant,
-        reach: record.reach.display(),
-        enforcement: record.enforcement.display(),
-        wake: record.wake.display(),
-        delegates_permitted: record.permits_delegate(gateway.endpoint.now()),
+        reach: record.reach.display(now),
+        enforcement: record.enforcement.display(now),
+        wake: record.wake.display(now),
+        delegates_permitted: record.permits_delegate(now),
         demoted_at: record.demoted_at,
     })
     .map_err(|_| Error::from(Outcome::Malformed))
@@ -413,6 +435,30 @@ async fn create(
     state: &Path,
     input: dto::DelegateCreateRequest,
 ) -> Result<serde_json::Value> {
+    let expiry = input.expiry;
+    let (registration, bearer) = provision(gateway, input).await?;
+    let mut id = [0; 16];
+    crypto::OsRng.fill_bytes(&mut id);
+    let proposal = ProposalId::from_bytes(id);
+    let directory = state.join("delegate-handoffs");
+    gateway
+        .pool
+        .submit(move || hand_off(&directory, proposal, expiry, &bearer))?
+        .await??;
+    delegate_view(
+        gateway,
+        &registration,
+        dto::DelegateState::Active,
+        Some(proposal),
+    )
+    .await
+}
+
+/// Let a delegate in with a capability this gateway makes for it, and return that credential.
+pub(crate) async fn provision(
+    gateway: &Gateway,
+    input: dto::DelegateCreateRequest,
+) -> Result<(DelegateRegistration, zeroize::Zeroizing<String>)> {
     let (Some(DelegateClass::Gd), Some(principal), None) =
         (input.class, input.principal, &input.program)
     else {
@@ -486,16 +532,7 @@ async fn create(
     // Members learn of the delegate before it can read anything (§7.10). AuthStore then holds it
     // to the bearer ceiling and to the gateway's current authority.
     gateway.admit_delegate(registration.clone(), token).await?;
-    let mut id = [0; 16];
-    crypto::OsRng.fill_bytes(&mut id);
-    let proposal = ProposalId::from_bytes(id);
-    let directory = state.join("delegate-handoffs");
-    let expiry = input.expiry;
-    gateway
-        .pool
-        .submit(move || hand_off(&directory, proposal, expiry, &bearer))?
-        .await??;
-    delegate_view(&registration, dto::DelegateState::Active, Some(proposal))
+    Ok((registration, bearer))
 }
 
 /// Leave the credential in a private file for whoever hands it to the agent.
@@ -518,12 +555,36 @@ fn hand_off(directory: &Path, proposal: ProposalId, expiry: Timestamp, bearer: &
     crypto::private_fs::sync_directory(directory).map_err(failed)
 }
 
-fn delegate_view(
+async fn delegate_view(
+    gateway: &Gateway,
     delegate: &DelegateRegistration,
     state: dto::DelegateState,
     credential_proposal: Option<ProposalId>,
 ) -> Result<serde_json::Value> {
-    serde_json::to_value(dto::DelegateView {
+    serde_json::to_value(described(gateway, delegate, state, credential_proposal).await?)
+        .map_err(|_| Error::from(Outcome::Malformed))
+}
+
+async fn described(
+    gateway: &Gateway,
+    delegate: &DelegateRegistration,
+    state: dto::DelegateState,
+    credential_proposal: Option<ProposalId>,
+) -> Result<dto::DelegateView> {
+    let examined = match &delegate.assistant {
+        Some(assistant) => gateway
+            .auth
+            .classification(assistant.clone())
+            .await?
+            .status(gateway.endpoint.now()),
+        None => "no named tool, so nothing about it was examined".into(),
+    };
+    Ok(dto::DelegateView {
+        proof: Some(dto::GatewayDelegateProof {
+            signs_requests: delegate.signature_key.is_some(),
+            tool: delegate.assistant.as_ref().map(hosted),
+            examined,
+        }),
         principal: delegate.principal,
         class: DelegateClass::Gd,
         space: delegate.space,
@@ -540,7 +601,6 @@ fn delegate_view(
         exit: None,
         output: None,
     })
-    .map_err(|_| Error::from(Outcome::Malformed))
 }
 
 pub(crate) fn sweep_handoffs(directory: &Path, now: Timestamp) -> Result<()> {
