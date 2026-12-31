@@ -199,6 +199,12 @@ pub enum AuthorityEvent {
         #[serde(with = "serde_bytes")]
         record: Vec<u8>,
     },
+    /// Every device of the space signed that it needs the full tombstones of these messages no more:
+    /// they are reduced to their number and link (§8.6).
+    TombstonesCompacted {
+        compaction: Box<crate::Compaction>,
+        signers: Vec<crate::CompactSigner>,
+    },
     /// A member-visible change of authority (§12.2, §19). Only the sealed control
     /// and the data needed to replay its acceptance are visible to the host.
     SealedAuthority {
@@ -341,6 +347,7 @@ impl AuthorityEvent {
             AuthorityEvent::Burn(_)
             | AuthorityEvent::DeletionClaim { .. }
             | AuthorityEvent::ViewConsumed { .. }
+            | AuthorityEvent::TombstonesCompacted { .. }
             | AuthorityEvent::SpaceClosed { .. } => AuthorityCategory::Burn,
             AuthorityEvent::DeviceRemoval { .. }
             | AuthorityEvent::CustodianKeyRevocation { .. } => AuthorityCategory::DeviceRemoval,
@@ -363,6 +370,9 @@ impl AuthorityEvent {
     /// The journal scope whose sequencer owns the event.
     pub fn scope(&self) -> Scope {
         match self {
+            AuthorityEvent::TombstonesCompacted { compaction, .. } => {
+                Scope::Space(compaction.space)
+            }
             AuthorityEvent::DeletionClaim { space, .. }
             | AuthorityEvent::ViewConsumed { space, .. }
             | AuthorityEvent::SealedAuthority { space, .. }

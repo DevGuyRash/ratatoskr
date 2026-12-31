@@ -4027,8 +4027,18 @@ where
                     }
                     head = entry.head();
                     let keys = shared.keys.clone();
-                    let bytes =
-                        mirror_work(&shared, move || mirror::seal(&keys, evidence, &entry)).await?;
+                    let proof = match crate::compact::name_of(&entry).filter(|_| !evidence) {
+                        Some(name) => match journal.beside(head.scope, vec![name]).await {
+                            Ok(found) => found.into_iter().next().flatten(),
+                            // A copy without it would pass for one whose members agreed.
+                            Err(_) => break,
+                        },
+                        None => None,
+                    };
+                    let bytes = mirror_work(&shared, move || {
+                        mirror::seal(&keys, evidence, &entry, proof)
+                    })
+                    .await?;
                     if sealed.len() + bytes.len() + 10 > mirror::MAX_SEALED {
                         break;
                     }

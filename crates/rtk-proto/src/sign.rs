@@ -104,6 +104,9 @@ pub mod classes {
     /// Sequencer signature on a tombstone.
     pub const TOMBSTONE: StatementClass =
         StatementClass::new("ratatoskr.tombstone", KeyClass::Broker);
+    /// A device's agreement to reduce tombstones (§8.6).
+    pub const COMPACTION: StatementClass =
+        StatementClass::new("ratatoskr.compaction", KeyClass::Device);
     /// Checkpoints (§9.1).
     pub const CHECKPOINT: StatementClass =
         StatementClass::new("ratatoskr.checkpoint", KeyClass::Device);
@@ -249,6 +252,7 @@ pub mod classes {
         TOMBSTONE,
         PROJECTION_END,
         SEQUENCER_HANDOVER,
+        COMPACTION,
         CHECKPOINT,
         DEVICE_CERTIFICATE,
         DEVICE_CERTIFICATE_RECOVERY,

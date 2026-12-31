@@ -849,6 +849,11 @@ pub(crate) fn tighten(
     })
 }
 
+/// Whether an archived copy of `source` may be held here.
+pub(crate) fn holds(tx: &Tx<'_>, source: MessageRef) -> Result<bool> {
+    tx.any_with_prefix(SOURCE, &seq_key(source.space, source.seq))
+}
+
 pub(crate) fn burn(tx: &Tx<'_>, source: MessageRef) -> Result<()> {
     let prefix = seq_key(source.space, source.seq);
     let mut after = None;

@@ -654,10 +654,9 @@ where
                 });
                 let outcome = shared
                     .journals
-                    .commit_authority_data(
+                    .commit_burn(
                         lease,
                         &event,
-                        event.dedup_key()?,
                         crate::journal::AuthorityData {
                             delivery: Some(history),
                             burn_proof: Some(Box::new((tombstone, annotation))),
@@ -665,6 +664,7 @@ where
                             acknowledgments,
                             ..Default::default()
                         },
+                        message.link,
                         move |tx| inputs.validate(tx),
                     )
                     .await?;

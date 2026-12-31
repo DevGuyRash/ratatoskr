@@ -384,6 +384,8 @@ async fn maintain_session(
             outcome = error.outcome()
         );
     }
+    // The sequencer keeps the proofs until every device said that it needs them no more (§8.6).
+    let _ = client.agree_to_compact().await;
     // Quiet hours chosen while the broker was away (§11.2).
     let _ = endpoint.publish_quiet_hours(client).await;
     // And what members were shown of them, where that could not change yet (§13.1).

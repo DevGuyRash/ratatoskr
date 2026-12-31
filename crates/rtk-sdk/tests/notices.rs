@@ -1853,6 +1853,7 @@ fn feed_page(
             prev_hash: entry.prev_hash(),
             notice: Some(notice),
             proof,
+            compacted: None,
         })],
     }
 }

@@ -39,6 +39,8 @@ const RECOVERY: &str = "recovery/head";
 const RECOVERY_SERIES: &str = "recovery/revision";
 const SCOPES: &str = "scopes";
 const SCOPES_SERIES: &str = "scopes-revision";
+/// Holds what lies beside the entries of a scope.
+const BESIDE: &str = "/beside/";
 const MAC_BYTES: usize = 32;
 const REQUESTED_RETENTION: &str = "x-amz-meta-rtk-retain-until";
 /// The secret a journal's objects are authenticated with. The authority and the evidence journal
@@ -285,10 +287,29 @@ where
     fn object(&self, scope: Scope, suffix: &str) -> StoreResult<String> {
         Ok(format!("{}/{}", hex(&encode_scope(scope)?), suffix))
     }
+    fn beside_key(&self, scope: Scope, name: crate::Beside) -> StoreResult<String> {
+        Ok(format!(
+            "{}{BESIDE}{}-{}",
+            hex(&encode_scope(scope)?),
+            hex(&name.entry.0),
+            hex(&name.digest)
+        ))
+    }
     async fn request(
         &self,
         method: Method,
         key: &str,
+        body: Option<Vec<u8>>,
+        condition: Option<(&str, String)>,
+    ) -> StoreResult<Object> {
+        self.request_version(method, key, None, body, condition)
+            .await
+    }
+    async fn request_version(
+        &self,
+        method: Method,
+        key: &str,
+        version: Option<&str>,
         body: Option<Vec<u8>>,
         condition: Option<(&str, String)>,
     ) -> StoreResult<Object> {
@@ -302,7 +323,8 @@ where
                 "object body exceeds journal limit".into(),
             ));
         }
-        let retain_until = if method == Method::PUT {
+        // What lies beside an entry has to be able to go, so it takes no lock.
+        let retain_until = if method == Method::PUT && !key.contains(BESIDE) {
             self.retention_days
                 .map(|days| {
                     time::OffsetDateTime::from_unix_timestamp_nanos(
@@ -320,7 +342,10 @@ where
         };
         let mut builder = Request::builder()
             .method(method.clone())
-            .uri(format!("{}/{key}", self.endpoint));
+            .uri(match version {
+                Some(version) => format!("{}/{key}?versionId={}", self.endpoint, escaped(version)),
+                None => format!("{}/{key}", self.endpoint),
+            });
         let body = body.unwrap_or_default();
         if let Some(until) = retain_until {
             let until = until
@@ -382,7 +407,7 @@ where
                 .get("x-amz-delete-marker")
                 .is_some_and(|value| value.as_bytes() == b"true")
             {
-                // The journal deletes nothing.
+                // Nothing is ever deleted this way: what lies beside an entry goes by its version.
                 return Err(StoreError::Forged(key.to_owned()));
             }
         }
@@ -1094,6 +1119,66 @@ where
             Err(error) => Err(error),
         }
     }
+    async fn put_beside(
+        &self,
+        scope: Scope,
+        name: crate::Beside,
+        bytes: Vec<u8>,
+    ) -> StoreResult<()> {
+        let key = self.beside_key(scope, name)?;
+        let written = self
+            .request(
+                Method::PUT,
+                &key,
+                Some(bytes),
+                Some(("if-none-match", "*".into())),
+            )
+            .await?;
+        // The name holds the digest, so what is there already is the same.
+        if written.status.is_success() || written.status == StatusCode::PRECONDITION_FAILED {
+            Ok(())
+        } else {
+            Err(StoreError::Unavailable)
+        }
+    }
+    async fn beside(
+        &self,
+        scope: Scope,
+        names: Vec<crate::Beside>,
+    ) -> StoreResult<Vec<Option<Vec<u8>>>> {
+        let mut found = Vec::with_capacity(names.len());
+        for name in names {
+            let object = self
+                .request(Method::GET, &self.beside_key(scope, name)?, None, None)
+                .await?;
+            found.push(match object.status {
+                StatusCode::NOT_FOUND => None,
+                status if status.is_success() => Some(object.body),
+                _ => return Err(StoreError::Unavailable),
+            });
+        }
+        Ok(found)
+    }
+    /// A bucket whose default retention locks every object refuses this until the lock lapses.
+    async fn forget_beside(&self, scope: Scope, names: Vec<crate::Beside>) -> StoreResult<()> {
+        for name in names {
+            let key = self.beside_key(scope, name)?;
+            // One version is all that was ever written. A deletion without its number would only
+            // hide it.
+            let object = self.request(Method::GET, &key, None, None).await?;
+            if object.status == StatusCode::NOT_FOUND {
+                continue;
+            }
+            let version = object.version_id.as_deref();
+            let gone = self
+                .request_version(Method::DELETE, &key, version, None, None)
+                .await?;
+            if !object.status.is_success() || !gone.status.is_success() {
+                return Err(StoreError::Unavailable);
+            }
+        }
+        Ok(())
+    }
     fn qualification(&self) -> Qualification {
         if self.retention_days.is_some() {
             Qualification::Independent {
@@ -1121,6 +1206,17 @@ fn probe_name(kind: &str) -> StoreResult<String> {
     rng.try_fill_bytes(&mut bytes)
         .map_err(|_| StoreError::Unavailable)?;
     Ok(format!("{PROBE}{kind}_probe-{}", hex(&bytes)))
+}
+
+/// A version's name as a query value.
+fn escaped(version: &str) -> String {
+    version
+        .bytes()
+        .map(|b| match b {
+            b if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) => char::from(b).to_string(),
+            b => format!("%{b:02X}"),
+        })
+        .collect()
 }
 
 fn hex(bytes: &[u8]) -> String {

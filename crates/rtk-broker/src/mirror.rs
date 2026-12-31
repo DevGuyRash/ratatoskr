@@ -30,6 +30,27 @@ impl Statement for Sealed {
         StatementClass::new("ratatoskr.broker.journal-mirror/1", KeyClass::Broker)
     }
 }
+/// One record as it is sent and kept: the signed entry, and what lies beside it at its owner. The
+/// signature leaves that out, so that the partner can drop it when the owner does (§8.6). The entry
+/// holds its digest.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Kept {
+    entry: Signed<Sealed>,
+    proof: Option<SealedProof>,
+    /// The earlier entries of this stream beside which nothing lies any more.
+    forget: Vec<u64>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SealedProof {
+    nonce: [u8; 12],
+    #[serde(with = "serde_bytes")]
+    ciphertext: Vec<u8>,
+}
+fn proof_context(head: JournalHead) -> BrokerResult<Vec<u8>> {
+    encode(&("ratatoskr.broker.mirrored-proof/1", head))
+}
 fn invalid() -> BrokerError {
     BrokerError::refused(Outcome::JournalUnavailable)
 }
@@ -41,6 +62,7 @@ pub(crate) fn seal(
     keys: &BrokerKeys,
     evidence: bool,
     entry: &JournalEntry,
+    proof: Option<Vec<u8>>,
 ) -> BrokerResult<Vec<u8>> {
     let head = entry.head();
     let previous = entry.prev_hash();
@@ -49,16 +71,35 @@ pub(crate) fn seal(
     let ciphertext = keys
         .mirror
         .seal(&nonce, &encode(&(evidence, head, previous))?, &plain)?;
-    encode(&Signed::sign(
-        Sealed {
-            evidence,
-            head,
-            previous,
-            nonce: nonce.0,
-            ciphertext,
-        },
-        keys.signing(),
-    )?)
+    let proof = proof
+        .map(|proof| -> BrokerResult<_> {
+            let nonce = AeadNonce::random(&mut OsRng);
+            Ok(SealedProof {
+                nonce: nonce.0,
+                ciphertext: keys.mirror.seal(
+                    &nonce,
+                    &proof_context(head)?,
+                    &Zeroizing::new(proof),
+                )?,
+            })
+        })
+        .transpose()?;
+    let forget = match evidence {
+        true => Vec::new(),
+        false => crate::compact::reduced_by(entry),
+    };
+    let sealed = Sealed {
+        evidence,
+        head,
+        previous,
+        nonce: nonce.0,
+        ciphertext,
+    };
+    encode(&Kept {
+        entry: Signed::sign(sealed, keys.signing())?,
+        proof,
+        forget,
+    })
 }
 
 pub(crate) fn streams(heads: &WitnessedHeads) -> impl Iterator<Item = (bool, JournalHead)> + '_ {
@@ -73,7 +114,7 @@ fn follows(
     end: JournalHead,
     bytes: &[u8],
 ) -> BrokerResult<Sealed> {
-    let signed: Signed<Sealed> = decode(bytes)?;
+    let signed = decode::<Kept>(bytes)?.entry;
     let item = signed.verify(key)?;
     let next = item.head;
     if item.evidence != evidence
@@ -421,7 +462,7 @@ impl Replica {
                 .optional()
                 .map_err(storage)?;
             let before = if let Some(bytes) = last {
-                let item: Signed<Sealed> = decode(&bytes)?;
+                let item = decode::<Kept>(&bytes)?.entry;
                 let item = item.verify(&self.key)?;
                 if item.evidence != kind
                     || item.head.scope != end.scope
@@ -513,6 +554,21 @@ impl Replica {
                 let existing = lookup(&tx, kind, next.scope, next.position)?;
                 if follows(&self.key, kind, prior, end, &existing)?.head != next {
                     return Err(invalid());
+                }
+            }
+            // The owner's members need these proofs no more, so nobody keeps them (§8.6).
+            for position in decode::<Kept>(bytes)?.forget {
+                let mut old: Kept = decode(&lookup(&tx, kind, next.scope, position)?)?;
+                if old.proof.take().is_some() {
+                    tx.execute(
+                        "UPDATE entries SET sealed=? WHERE stream=? AND pos=?",
+                        params![
+                            encode(&old)?,
+                            encode(&(kind, next.scope))?,
+                            column(position)?
+                        ],
+                    )
+                    .map_err(storage)?;
                 }
             }
             count += 1;
@@ -643,7 +699,7 @@ fn opened(
     before: JournalHead,
     end: JournalHead,
     bytes: &[u8],
-) -> BrokerResult<JournalEntry> {
+) -> BrokerResult<(JournalEntry, Option<Vec<u8>>)> {
     let item = follows(&keys.verifying_key(), kind, before, end, bytes)?;
     let plain = keys.mirror.open(
         &AeadNonce(item.nonce),
@@ -655,7 +711,16 @@ fn opened(
     if entry.head() != item.head || entry.prev_hash() != item.previous {
         return Err(invalid());
     }
-    Ok(entry)
+    let proof = decode::<Kept>(bytes)?
+        .proof
+        .map(|proof| -> BrokerResult<_> {
+            let context = proof_context(entry.head())?;
+            let nonce = AeadNonce(proof.nonce);
+            let plain = keys.mirror.open(&nonce, &context, &proof.ciphertext)?;
+            Ok(plain.to_vec())
+        })
+        .transpose()?;
+    Ok((entry, proof))
 }
 
 /// Where a stopped copy obtains its sealed journals.
@@ -938,6 +1003,7 @@ pub async fn recover(config: &crate::BrokerConfig, source: Source<'_>) -> Broker
                 };
                 before = opened(&keys, kind, before, end, &bytes)
                     .map_err(|_| gap())?
+                    .0
                     .head();
                 staging
                     .execute(
@@ -967,7 +1033,7 @@ pub async fn recover(config: &crate::BrokerConfig, source: Source<'_>) -> Broker
             if position == 0 {
                 return Ok(JournalHead::genesis(scope));
             }
-            let item: Signed<Sealed> = decode(&lookup(&staging, kind, scope, position)?)?;
+            let item = decode::<Kept>(&lookup(&staging, kind, scope, position)?)?.entry;
             Ok(item.verify(&keys.verifying_key())?.head)
         };
         let actual = at(position)?;
@@ -1100,8 +1166,7 @@ async fn restore<J: rtk_store::JournalStore>(
                 return Err(advanced());
             }
             if current.position > 0 {
-                let item: Signed<Sealed> =
-                    decode(&source.read(kind, end.scope, current.position)?)?;
+                let item = decode::<Kept>(&source.read(kind, end.scope, current.position)?)?.entry;
                 let expected = item.verify(&keys.verifying_key())?.head;
                 if current.hash != expected.hash || current.generation < expected.generation {
                     return Err(advanced());
@@ -1114,8 +1179,8 @@ async fn restore<J: rtk_store::JournalStore>(
                 return Err(invalid());
             }
             if current.position < end.position {
-                let next: Signed<Sealed> =
-                    decode(&source.read(kind, end.scope, current.position + 1)?)?;
+                let next =
+                    decode::<Kept>(&source.read(kind, end.scope, current.position + 1)?)?.entry;
                 let generation = next.verify(&keys.verifying_key())?.head.generation;
                 if current.generation > generation {
                     return Err(advanced());
@@ -1199,7 +1264,7 @@ async fn fill<J: rtk_store::JournalStore>(
     let mut current = db.head(end.scope).await?;
     while current.position < end.position {
         let next = current.position + 1;
-        let entry = opened(
+        let (entry, proof) = opened(
             keys,
             kind,
             current,
@@ -1211,6 +1276,14 @@ async fn fill<J: rtk_store::JournalStore>(
             db.advance_generation(end.scope, lease.generation, holder)
                 .await?;
             boundary("generation")?;
+        }
+        if let Some(proof) = proof
+            && let Some(name) = crate::compact::name_of(&entry)
+        {
+            if name.digest != rtk_crypto::sha256(&proof) {
+                return Err(invalid());
+            }
+            db.put_beside(end.scope, name, proof).await?;
         }
         let result = db
             .append_cas(
@@ -1327,7 +1400,7 @@ mod tests {
             body.to_vec(),
         )
         .unwrap();
-        let bytes = seal(&owner, true, &entry).unwrap();
+        let bytes = seal(&owner, true, &entry, None).unwrap();
         assert!(!bytes.windows(body.len()).any(|w| w == body));
         let link = follows(&owner.verifying_key(), true, start, entry.head(), &bytes).unwrap();
         let aad = encode(&(true, link.head, link.previous)).unwrap();
@@ -1340,7 +1413,7 @@ mod tests {
         assert!(follows(&owner.verifying_key(), false, start, entry.head(), &bytes).is_err());
         assert_eq!(
             opened(&owner, true, start, entry.head(), &bytes).unwrap(),
-            entry
+            (entry, None)
         );
     }
 

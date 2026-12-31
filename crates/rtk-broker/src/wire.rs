@@ -2329,6 +2329,9 @@ pub struct MessageRecord {
     pub wake: Option<Outcome>,
     /// Always absent. It stays so that stored records keep their encoding.
     pub post: Option<()>,
+    /// The link of its sender's chain after it, which outlives its header (§8.6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<rtk_proto::ChainLink>,
 }
 
 /// A sequenced MLS commit.

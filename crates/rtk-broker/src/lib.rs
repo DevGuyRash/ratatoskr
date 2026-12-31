@@ -56,6 +56,7 @@ pub mod blob;
 mod broker;
 pub mod budget;
 mod closure;
+pub mod compact;
 pub mod config;
 mod context;
 mod delivery_outcome;

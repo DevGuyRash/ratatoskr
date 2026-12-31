@@ -591,6 +591,7 @@ async fn native_burn_sync_continues_after_a_space_error_and_advances_past_proofl
                         prev_hash: entry.prev_hash(),
                         notice: Some(notice),
                         proof: None,
+                        compacted: None,
                     },
                     &pki.broker,
                 )
@@ -736,6 +737,7 @@ async fn native_burn_head_forks_stop_only_the_affected_space_and_survive_restart
                             prev_hash: EntryHash::GENESIS,
                             notice: None,
                             proof: None,
+                            compacted: None,
                         },
                         &pki.broker,
                     )
@@ -1325,6 +1327,7 @@ async fn verified_burn_after_authority_change(retire_sender: bool, pre_upgrade: 
                     prev_hash: entry.prev_hash(),
                     notice: Some(tombstone.statement.notice().unwrap()),
                     proof: Some((tombstone, delivered.annotation.clone())),
+                    compacted: None,
                 },
                 &pki.broker,
             )
@@ -1422,6 +1425,7 @@ async fn verified_burn_after_authority_change(retire_sender: bool, pre_upgrade: 
                     prev_hash: next.prev_hash(),
                     notice: Some(tombstone.statement.notice().unwrap()),
                     proof: Some((tombstone, delivered.annotation.clone())),
+                    compacted: None,
                 },
                 &pki.broker,
             )

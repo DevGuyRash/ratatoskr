@@ -2,24 +2,35 @@
 //! that chose `compact-tombstones` (PRD §8.6). It takes a checkpoint of every member that covers the
 //! message, each checked against the chains of this device when it came. From then on those
 //! checkpoints prove the range, and its headers and burn authorizations are gone here.
+//!
+//! The sequencer reduces what it holds when every device of the space signed that it needs no proof
+//! of the range any more. It proposes the range, and a device answers for what came after it joined:
+//! a checkpoint does not say which messages were deleted, and another device of the same person may
+//! not have seen them yet.
 use std::collections::BTreeMap;
 
+use rtk_broker::compact::{COMPACT, Open, Submit};
 use rtk_env::log::{Step, note};
 use rtk_proto::{
-    Checkpoint, CompactTombstone, DeviceCertificate, Signed, SignedAnnotation, Tombstone,
+    BurnNotice, Checkpoint, CompactSigner, CompactTombstone, Compaction, DeviceCertificate, Signed,
+    SignedAnnotation, Tombstone,
 };
-use rtk_types::{HasOutcome, PrincipalId, Seq, SpaceId};
+use rtk_types::{HasOutcome, MessageRef, Outcome, PrincipalId, Seq, SpaceId};
 use serde::{Deserialize, Serialize};
 
 use crate::endpoint::Ctx;
 use crate::space::SpaceRecord;
 use crate::store::{kind, seq_key};
-use crate::{Endpoint, Result};
+use crate::{BrokerClient, Endpoint, Result};
 
 /// The latest checkpoint of each member that agrees with this device, by space and principal.
 const SIGNED: &str = "covering-checkpoint";
 /// What proves the compacted range of a space.
 const COVERAGE: &str = "compact-coverage";
+/// Deletions told without a proof of which a copy was restored here, until somebody vouches for them.
+const UNPROVEN: &str = "burn-unproven";
+/// The link of a message whose tombstone was reduced here.
+const REDUCED: &str = "compact-tombstone";
 
 /// A checkpoint with the certificate and the key that signed it, which its device may have changed
 /// since (§4.5).
@@ -114,6 +125,179 @@ fn reduced(ctx: &Ctx<'_>, tombstone: &Signed<Tombstone>) -> Result<Option<Compac
     })
 }
 
+/// Keep only `left` of the message at `key`.
+fn reduce(ctx: &Ctx<'_>, key: &[u8], left: &CompactTombstone) -> Result<()> {
+    ctx.tx.put(REDUCED, key, left)?;
+    ctx.tx.delete("burn-tombstone", key)?;
+    ctx.tx.delete("burn-annotation", key)?;
+    ctx.tx.delete("native-burn-notice", key)?;
+    crate::request_close::compact(ctx.tx, key)?;
+    ctx.tx.delete(kind::MESSAGE, key)
+}
+
+/// What is left here of the burned message at `seq`, once its proof was checked and all of it is gone.
+fn settled_link(ctx: &Ctx<'_>, space: SpaceId, seq: Seq) -> Result<Option<rtk_proto::ChainLink>> {
+    let key = seq_key(space, seq);
+    if let Some(left) = ctx.tx.get::<CompactTombstone>(REDUCED, &key)? {
+        return Ok(Some(left.link));
+    }
+    let tombstone: Option<Signed<Tombstone>> = ctx.tx.get("burn-tombstone", &key)?;
+    Ok(match tombstone {
+        Some(tombstone) => reduced(ctx, &tombstone)?.map(|left| left.link),
+        None => None,
+    })
+}
+
+/// This device's agreement to `proposed`, if it holds the same and needs no proof of it any more.
+fn agree(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    proposed: &Compaction,
+) -> Result<std::result::Result<CompactSigner, Outcome>> {
+    let record = crate::space::load(ctx.tx, space)?;
+    if proposed.space != space || !proposed.is_ordered() || !chosen(&record) {
+        return Ok(Err(Outcome::PolicyDenied));
+    }
+    let Some(heads) = crate::chain::heads_at(ctx.tx, space, proposed.through)? else {
+        return Ok(Err(Outcome::PolicyInputStale));
+    };
+    if !proposed.chain_heads.iter().all(|head| heads.contains(head)) {
+        return Ok(Err(Outcome::TargetMismatch));
+    }
+    let from = crate::chain::began_at(ctx.tx, space)?;
+    for record in proposed.records.iter().filter(|record| record.seq > from) {
+        match settled_link(ctx, space, record.seq)? {
+            Some(link) if link == record.link => {}
+            Some(_) => return Ok(Err(Outcome::HeaderMismatch)),
+            None => return Ok(Err(Outcome::PolicyInputStale)),
+        }
+    }
+    let statement = proposed.statement(from, ctx.inner.device)?;
+    Ok(Ok(CompactSigner {
+        certificate: ctx.identity()?.certificate,
+        statement: Signed::sign(statement, ctx.inner.keys().signing())?,
+    }))
+}
+
+/// A deletion was told without its proof. A copy that a backup or an archive brought back is not
+/// given up on the sequencer's word alone: it waits for [`settle`]. True: it waits.
+pub(crate) fn wait_for_word(ctx: &Ctx<'_>, notice: &BurnNotice) -> Result<bool> {
+    let target = MessageRef {
+        space: notice.space,
+        seq: notice.seq,
+        header_digest: notice.header_digest,
+    };
+    let restored = crate::backup::holds(ctx.tx, target)? || crate::archive::holds(ctx.tx, target)?;
+    if restored {
+        ctx.tx
+            .put(UNPROVEN, &seq_key(notice.space, notice.seq), notice)?;
+    }
+    Ok(restored)
+}
+
+/// Whether this device can go by the word of `signers` that the message at `seq` was deleted by
+/// right: another device of the same person checked it, or somebody who is in the space today.
+fn vouched(
+    ctx: &mut Ctx<'_>,
+    compaction: &Compaction,
+    signers: &[CompactSigner],
+    seq: Seq,
+) -> Result<bool> {
+    let me = ctx.principal()?;
+    let present: std::collections::BTreeSet<_> = crate::space::shown_roster(ctx, compaction.space)?
+        .into_iter()
+        .map(|member| member.principal)
+        .collect();
+    let mut found = false;
+    for signer in signers {
+        let named = &signer.certificate.statement;
+        let said = &signer.statement.statement;
+        if said.from >= seq
+            || *said != compaction.statement(said.from, named.device)?
+            || named.principal != me && !present.contains(&named.principal)
+        {
+            continue;
+        }
+        let keys = crate::facts::device_keys_at(
+            ctx.tx,
+            ctx.now,
+            &ctx.inner.trust,
+            named.principal,
+            named.device,
+        );
+        let keys = crate::receive::verdict(keys)?.unwrap_or_default();
+        let right = keys.iter().any(|key| signer.statement.verify(key).is_ok());
+        if !right {
+            continue;
+        }
+        if named.principal == me {
+            return Ok(true);
+        }
+        found = true;
+    }
+    Ok(found)
+}
+
+/// The sequencer reduced the tombstones of a range on the word of `signers`. Reduce the same here,
+/// and give up restored copies of what they say was deleted.
+pub(crate) fn settle(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    compaction: &Compaction,
+    signers: &[CompactSigner],
+) -> Result<std::result::Result<(), Outcome>> {
+    if compaction.space != space || !compaction.is_ordered() {
+        return Err(Outcome::Malformed.into());
+    }
+    let device = ctx.inner.device;
+    let from = crate::chain::began_at(ctx.tx, space)?;
+    let asked = signers
+        .iter()
+        .any(|signer| signer.certificate.statement.device == device);
+    let mut count = 0;
+    for record in &compaction.records {
+        let key = seq_key(space, record.seq);
+        if let Some(notice) = ctx.tx.get::<BurnNotice>(UNPROVEN, &key)? {
+            if vouched(ctx, compaction, signers, record.seq)? {
+                ctx.tx.delete(UNPROVEN, &key)?;
+                crate::receive::apply_burn_notice(ctx, &notice)?;
+            } else {
+                note!(
+                    Warn,
+                    Step::Message,
+                    "a restored copy stays: nobody known here vouches for its deletion",
+                    space,
+                    seq = record.seq
+                );
+            }
+        }
+        if record.seq <= from {
+            continue;
+        }
+        let link = settled_link(ctx, space, record.seq)?;
+        if link.is_none() && !asked && !ctx.tx.exists("burn-tombstone", &key)? {
+            // It was in the space, was not asked, and cannot check the deletion any more (§8.6).
+            crate::space::contradict_with(ctx, space, "burn-proof-withheld")?;
+            return Ok(Err(Outcome::PolicyDenied));
+        }
+        if link == Some(record.link) && !ctx.tx.exists(REDUCED, &key)? {
+            reduce(ctx, &key, record)?;
+            count += 1;
+        }
+    }
+    if count > 0 {
+        note!(
+            Info,
+            Step::Message,
+            "headers of burned messages were reduced with the sequencer's",
+            space,
+            seq = compaction.through,
+            count
+        );
+    }
+    Ok(Ok(()))
+}
+
 /// Compact what every member of the space covers. One that has not signed holds up the space, and a
 /// message that is not done with here holds up only itself.
 fn compact(ctx: &mut Ctx<'_>, record: &SpaceRecord) -> Result<usize> {
@@ -154,12 +338,7 @@ fn compact(ctx: &mut Ctx<'_>, record: &SpaceRecord) -> Result<usize> {
         let Some(left) = reduced(ctx, &tombstone)? else {
             continue;
         };
-        ctx.tx.put("compact-tombstone", &key, &left)?;
-        ctx.tx.delete("burn-tombstone", &key)?;
-        ctx.tx.delete("burn-annotation", &key)?;
-        ctx.tx.delete("native-burn-notice", &key)?;
-        crate::request_close::compact(ctx.tx, &key)?;
-        ctx.tx.delete(kind::MESSAGE, &key)?;
+        reduce(ctx, &key, &left)?;
         count += 1;
     }
     if count > 0 {
@@ -204,5 +383,94 @@ impl Endpoint {
             Ok(count)
         })
         .await
+    }
+}
+
+impl BrokerClient {
+    /// Answer what the sequencers of the spaces that chose it propose to reduce. A driver calls this
+    /// periodically, after [`Endpoint::compact_tombstones`].
+    pub async fn agree_to_compact(&self) -> Result<()> {
+        let spaces = self
+            .endpoint
+            .run(|ctx| {
+                Ok(crate::space::all(ctx.tx)?
+                    .into_iter()
+                    .filter(|record| chosen(record) && record.is_followed())
+                    .map(|record| record.space)
+                    .collect::<Vec<_>>())
+            })
+            .await?;
+        for space in spaces {
+            if let Err(error) = self.agree_in(space).await {
+                note!(
+                    Warn,
+                    Step::Message,
+                    "the sequencer could not be answered about reducing tombstones",
+                    space,
+                    outcome = error.outcome()
+                );
+            }
+        }
+        Ok(())
+    }
+
+    async fn agree_in(&self, space: SpaceId) -> Result<()> {
+        let open = self.ask_compaction(space, None).await?;
+        let Some(proposed) = open.proposal.filter(|_| !open.answered) else {
+            return Ok(());
+        };
+        let through = proposed.through;
+        let answer = self
+            .endpoint
+            .run(move |ctx| agree(ctx, space, &proposed))
+            .await?;
+        match answer {
+            Ok(signed) => {
+                let open = self.ask_compaction(space, Some(signed)).await?;
+                note!(
+                    Info,
+                    Step::Message,
+                    "agreed to reduce the tombstones of a range",
+                    space,
+                    seq = through,
+                    missing = open.missing
+                );
+            }
+            // It asks again with the next round.
+            Err(Outcome::PolicyInputStale) => note!(
+                Info,
+                Step::Message,
+                "the tombstones of a range are still needed here",
+                space,
+                seq = through
+            ),
+            Err(outcome) => note!(
+                Warn,
+                Step::Message,
+                "the sequencer proposes to reduce something else than this device holds",
+                space,
+                seq = through,
+                outcome
+            ),
+        }
+        Ok(())
+    }
+
+    async fn ask_compaction(&self, space: SpaceId, signed: Option<CompactSigner>) -> Result<Open> {
+        let frame = self
+            .domain_request(
+                rtk_proto::caps::SIGNATURE_BINDING
+                    .parse()
+                    .map_err(|_| crate::SdkError::Invalid("capability"))?,
+                COMPACT.into(),
+                Submit { space, signed },
+            )
+            .await?;
+        let limits = rtk_codec::Limits {
+            max_size: rtk_proto::MAX_FRAME_LEN,
+            max_depth: 48,
+            max_seq_len: 65536,
+        };
+        Ok(rtk_codec::from_slice_with_limits(&frame.body, limits)?)
     }
 }

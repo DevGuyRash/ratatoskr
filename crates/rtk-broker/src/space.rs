@@ -62,6 +62,8 @@ use crate::wire::{
     NoticeRecord, PolicyChange, Recipient, Report, Roster, RosterEntry, SpaceCreate, SpaceCreated,
     classes, decode, encode, frame, notice_dedup_key, send_dedup_key, state_key,
 };
+#[path = "compact/agree.rs"]
+mod agree;
 #[path = "retention.rs"]
 mod retention;
 pub(crate) use retention::{retention_envelope, start as start_retention};
@@ -249,6 +251,12 @@ pub(crate) enum Command {
         response: Option<Vec<u8>>,
         recipient: Option<PrincipalId>,
         reply: oneshot::Sender<BrokerResult<Accepted>>,
+    },
+    /// Take part in reducing the tombstones of the space (§8.6).
+    Compact {
+        caller: Caller,
+        submit: Box<crate::compact::Submit>,
+        reply: oneshot::Sender<BrokerResult<crate::compact::Open>>,
     },
     Readmitters {
         caller: Caller,
@@ -812,6 +820,7 @@ fn refuse(command: Command, error: BrokerError) {
         | Command::Authority { reply, .. } => drop(reply.send(Err(error))),
         Command::SecretRevocation { reply, .. } => drop(reply.send(Err(error))),
         Command::JoinRequest { reply, .. } => drop(reply.send(Err(error))),
+        Command::Compact { reply, .. } => drop(reply.send(Err(error))),
         Command::Readmitters { reply, .. } => drop(reply.send(Err(error))),
         Command::Leave { reply, .. } => drop(reply.send(Err(error))),
         Command::OpenJoinExchange { reply, .. } => drop(reply.send(Err(error))),
@@ -906,6 +915,15 @@ pub(crate) async fn replay_notice(
         Vec::new(),
     )
     .await?;
+    if let LogRecord::Notice(NoticeRecord {
+        notice: Notice::Burn(burn),
+        ..
+    }) = &record
+    {
+        let at = crate::compact::notice_key(burn.seq);
+        tx.put_sequenced(StateTable::Registers, at, store_encode(&seq)?)
+            .await?;
+    }
     tx.put_sequenced(StateTable::Registers, grant_head_key(), store_encode(&seq)?)
         .await
 }
@@ -1082,7 +1100,7 @@ async fn advance_sender(
     tx: &mut impl SequencedTxn,
     next: Seq,
     header: &rtk_proto::SignedHeader,
-) -> BrokerResult<()> {
+) -> BrokerResult<rtk_proto::ChainLink> {
     let key = state_key("sender-head", header.statement.sender_device.as_bytes());
     let mut stored = tx.get(StateTable::Registers, key).await?;
     if stored.is_none() {
@@ -1093,9 +1111,10 @@ async fn advance_sender(
             stored = tx.get(StateTable::Registers, key).await?;
         }
     }
-    tx.put(StateTable::Registers, key, next_sender(stored, header)?)
-        .await?;
-    Ok(())
+    let next = next_sender(stored, header)?;
+    let (_, link) = decode::<(u64, rtk_proto::ChainLink)>(&next)?;
+    tx.put(StateTable::Registers, key, next).await?;
+    Ok(link)
 }
 
 pub(crate) fn next_sender(
@@ -1890,6 +1909,7 @@ where
             | Command::Burn { caller, .. }
             | Command::ModeratePost { caller, .. }
             | Command::JoinRequest { caller, .. }
+            | Command::Compact { caller, .. }
             | Command::Readmitters { caller, .. }
             | Command::Leave { caller, .. }
             | Command::BridgeHandoff { caller, .. }
@@ -2320,6 +2340,14 @@ where
                         let _ = reply.send(result);
                     }
                 }
+            }
+            Command::Compact {
+                caller,
+                submit,
+                reply,
+            } => {
+                let result = self.compact(&caller, *submit).await;
+                let _ = reply.send(self.fenced(result).await);
             }
             Command::Readmitters { caller, reply } => {
                 let _ = reply.send(self.readmitters(&caller));
@@ -3555,7 +3583,7 @@ where
                 return Err(BrokerError::Overloaded { retry_after });
             }
         };
-        advance_sender(&mut txn, state.next_seq, &message.header).await?;
+        let link = advance_sender(&mut txn, state.next_seq, &message.header).await?;
         let mut next = state;
         next.retention_changed()?;
         if let Some(applied) = applied {
@@ -3636,6 +3664,7 @@ where
             joins,
             wake,
             post: None,
+            link: Some(link),
         });
         let item = txn.append_ciphertext(dedup, record.encode()?).await?;
         if item.seq != acceptance.seq {
@@ -6930,6 +6959,10 @@ where
         let wake_denied = found
             .as_ref()
             .is_some_and(|(_, record)| record.wake_denied());
+        let link = match &found {
+            Some((_, LogRecord::Message(message))) => message.link,
+            _ => None,
+        };
         let (notice, burn_proof) = match found {
             Some((generation, record)) if record.digest()? == target.header_digest => {
                 let header = match &record {
@@ -7046,16 +7079,16 @@ where
             .map_err(|_| BrokerError::refused(Outcome::PolicyDenied))?;
         let outcome = shared
             .journals
-            .commit_authority_data(
+            .commit_burn(
                 lease,
                 &event,
-                event.dedup_key()?,
                 crate::journal::AuthorityData {
                     delivery: Some(history),
                     burn_proof,
                     notice: slot,
                     ..Default::default()
                 },
+                link,
                 move |tx| inputs.validate(tx),
             )
             .await?;
@@ -8272,9 +8305,17 @@ where
             }
             let mut notices = Vec::new();
             let mut last = from;
-            for entry in entries.iter().take_while(|e| e.position() <= applied) {
+            let entries: Vec<_> = entries
+                .iter()
+                .take_while(|e| e.position() <= applied)
+                .collect();
+            let mut said = entries
+                .iter()
+                .map(|entry| crate::journal::authority_record(entry.body()))
+                .collect::<BrokerResult<Vec<_>>>()?;
+            shared.journals.prove(scope, &mut said).await?;
+            for (entry, (event, mut data)) in entries.into_iter().zip(said) {
                 last = entry.position();
-                let (event, mut data) = crate::journal::authority_record(entry.body())?;
                 if let rtk_proto::AuthorityEvent::Burn(notice) = &event {
                     // A burn applied by a replay is decided too.
                     rtk_env::failpoint!("broker.before_burn_notice")
@@ -8361,6 +8402,15 @@ where
                     txn.put(StateTable::Registers, wake_history_key(), encode(&history)?)
                         .await?;
                     state.wake_seq = Some(item.seq);
+                }
+                if let LogRecord::Notice(NoticeRecord {
+                    notice: Notice::Burn(burn),
+                    ..
+                }) = &record
+                {
+                    let at = crate::compact::notice_key(burn.seq);
+                    txn.put(StateTable::Registers, at, encode(&item.seq)?)
+                        .await?;
                 }
                 state.next_seq = Seq(item.seq.0 + 1);
                 self.queue_pointers(&mut txn, &record, item.seq, DeviceId::from_bytes([0; 16]))

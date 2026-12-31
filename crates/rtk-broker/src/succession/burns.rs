@@ -29,14 +29,7 @@ fn checked(
     {
         return Err(fenced());
     }
-    item(
-        notice.space,
-        original.seq,
-        original.generation,
-        original.header_digest,
-        original.delivered_at,
-        original.epoch,
-    )
+    commitment(original)
 }
 
 /// Inspect only on encountering a gap. Recover no message, just its
@@ -90,14 +83,21 @@ pub(super) async fn load(
             {
                 return Err(fenced());
             }
-            let proof = data
-                .burn_proof
-                .ok_or(HistoryGap::Unverified { position: seq.0 })?;
-            let event = entry.head();
-            let signer = prior(&keys.past, event).unwrap_or(current);
-            let digest = compute
-                .submit(move || checked(&signer, event, &notice, &proof))?
-                .await??;
+            // The entry was made under the same signature and holds the commitment itself, also once
+            // its proof is gone (§8.6).
+            let digest = match (data.burned, data.burn_proof) {
+                (Some(burned), _) => burned.item,
+                (None, Some(proof)) => {
+                    let event = entry.head();
+                    let signer = prior(&keys.past, event).unwrap_or(current);
+                    compute
+                        .submit(move || checked(&signer, event, &notice, &proof))?
+                        .await??
+                }
+                (None, None) => {
+                    return Err(HistoryGap::Unverified { position: seq.0 }.into());
+                }
+            };
             if erased.insert(seq, digest).is_some() {
                 return Err(fenced());
             }

@@ -413,6 +413,18 @@ impl Statement for Installed {
     }
 }
 
+/// What a change of server commits to of a message, from the annotation it was delivered with.
+pub(crate) fn commitment(annotation: &DeliveryAnnotation) -> BrokerResult<[u8; 32]> {
+    item(
+        annotation.space,
+        annotation.seq,
+        annotation.generation,
+        annotation.header_digest,
+        annotation.delivered_at,
+        annotation.epoch,
+    )
+}
+
 fn item(
     space: SpaceId,
     seq: Seq,

@@ -71,6 +71,7 @@ pub(crate) fn is_core(cap: &str, op: &str) -> bool {
                 | crate::endpoint_feeds::SPACE_FEEDS
                 | "burn.sync"
                 | crate::burn_feed::CLOSED
+                | crate::compact::COMPACT
                 | crate::read_claim::READ_CLAIM
                 | crate::read_claim::CLAIM_WITH_EVIDENCE
                 | "space.forwarders.read"
@@ -3873,6 +3874,22 @@ where
             .await?;
             Ok(vec![Frame::wrap(0, &handoffs)?])
         }
+        (caps::SIGNATURE_BINDING, crate::compact::COMPACT) => {
+            let signed: rtk_proto::Signed<crate::compact::Submit> = wire::decode(&frame.body)?;
+            let submit = signed.verify(&caller.key)?.clone();
+            let open = ask_session(session, retry, handle(shared, submit.space), |reply| {
+                Command::Compact {
+                    caller,
+                    submit: Box::new(submit),
+                    reply,
+                }
+            })
+            .await?;
+            Ok(vec![Frame {
+                body: wire::encode(&open)?,
+                ..frame.clone()
+            }])
+        }
         (caps::SIGNATURE_BINDING, wire::ops::READMITTERS_READ) => {
             let request: wire::ReadmittersRead = frame.open()?;
             let named = ask_session(session, retry, handle(shared, request.space), |reply| {
@@ -5497,6 +5514,11 @@ pub fn spaces_of(frame: &Frame) -> Option<Vec<SpaceId>> {
         }
         (caps::SIGNATURE_BINDING, wire::ops::JOIN_CARD) => {
             frame.open::<wire::JoinCardRead>().ok()?.space
+        }
+        (caps::SIGNATURE_BINDING, crate::compact::COMPACT) => {
+            let signed: rtk_proto::Signed<crate::compact::Submit> =
+                wire::decode(&frame.body).ok()?;
+            signed.statement.space
         }
         (caps::SIGNATURE_BINDING, wire::ops::READMITTERS_READ) => {
             frame.open::<wire::ReadmittersRead>().ok()?.space

@@ -560,6 +560,7 @@ fn offer_head(
                 prev_hash: EntryHash::GENESIS,
                 notice: None,
                 proof: None,
+                compacted: None,
             }));
             2
         }
