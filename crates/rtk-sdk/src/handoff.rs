@@ -444,7 +444,12 @@ impl Endpoint {
     pub async fn require_secret_enforcement(&self, space: rtk_types::SpaceId) -> Result<()> {
         self.run(move |ctx| {
             let record = crate::space::load(ctx.tx, space)?;
-            check_minimum(ctx, record.policy.policy.min_s2_enforcement)
+            check_minimum(
+                ctx,
+                record.policy.policy.min_s2_enforcement,
+                ctx.principal()?,
+                ctx.inner.device,
+            )
         })
         .await
     }
@@ -486,19 +491,29 @@ pub(crate) fn check_secret_constraints(
     uses: &[(String, rtk_types::UseClass)],
 ) -> Result<()> {
     let limits = constraints(ctx, record)?;
-    check_minimum(ctx, limits.minimum_enforcement)?;
+    check_minimum(
+        ctx,
+        limits.minimum_enforcement,
+        ctx.principal()?,
+        ctx.inner.device,
+    )?;
     if uses.iter().any(|(name, class)| !limits.names(name, *class)) {
         return Err(Outcome::PolicyDenied.into());
     }
     Ok(())
 }
-/// Whether this member may hold S2 secrets where the space asks for `minimum`: the class its device
-/// declares counts (§12.6), whatever single uses of it would reach.
-fn check_minimum(ctx: &Ctx<'_>, minimum: Option<rtk_types::EnforcementClass>) -> Result<()> {
+/// Whether `principal` may hold S2 secrets on `device` where the space asks for `minimum`: the class
+/// the device declares now counts (§12.6), whatever single uses of it would reach.
+pub(crate) fn check_minimum(
+    ctx: &Ctx<'_>,
+    minimum: Option<rtk_types::EnforcementClass>,
+    principal: rtk_types::PrincipalId,
+    device: rtk_types::DeviceId,
+) -> Result<()> {
     let Some(minimum) = minimum else {
         return Ok(());
     };
-    let posture = crate::posture::current(ctx.tx, &ctx.inner.trust, ctx.inner.device, ctx.now)?
+    let posture = crate::posture::enforced(ctx, principal, device)?
         .ok_or(SdkError::Outcome(Outcome::UnsupportedForRecipient))?;
     if posture.declaration.enforcement < minimum
         || posture.declaration.custodian == rtk_types::CustodianClass::Sc3
