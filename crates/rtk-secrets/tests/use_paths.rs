@@ -102,6 +102,7 @@ fn run(
             },
             attempt_id: AttemptId::from_bytes([n; 16]),
             ext_key: ExtKey([n; 32]),
+            claim_generation: None,
         };
     }
     let req = Signed::sign(req, &key).unwrap();
