@@ -1705,6 +1705,78 @@ impl Endpoint {
         .await
     }
 
+    /// A live two-way controller grant to carry with a code replacement (§4.11).
+    pub async fn handover_grant(
+        &self,
+        key: ControllerKeyId,
+        source: Option<&crate::KtSource>,
+    ) -> Result<rtk_identity::ControllerGrant> {
+        let principal = self.identity().await?.credential.statement.principal_id;
+        let entry = self.proven_kt_entry(principal, source).await?;
+        self.run(move |ctx| {
+            let (_, mut record, binding) =
+                find(ctx, principal, key)?.ok_or(Outcome::NotAdmitted)?;
+            let (authorization, evidence, set) = if let Some(latest) = record.renewals.pop() {
+                (latest.authorization, latest.evidence, latest.set)
+            } else {
+                (record.authorization, record.evidence, record.set)
+            };
+            let initial = ctx
+                .identity()?
+                .credential
+                .statement
+                .controller_set
+                .ok_or(Outcome::NotAdmitted)?;
+            let status = if set == initial {
+                None
+            } else {
+                let root = crate::trust::root(ctx, ctx.identity()?.credential.statement.org)?;
+                let entries = crate::identity_journal::journal_entries(ctx.tx, principal, true)?;
+                let status = entries.into_iter().rev().find_map(|item| {
+                    let rtk_identity::IdentityEvent::Record(
+                        rtk_identity::IdentityRecord::Posture {
+                            status: Some(status),
+                            ..
+                        },
+                    ) = item.event
+                    else {
+                        return None;
+                    };
+                    (status.statement.set == set
+                        && rtk_identity::ControllerStatus::verify(
+                            &status,
+                            principal,
+                            &root,
+                            item.sequenced_at,
+                        )
+                        .is_ok())
+                    .then_some(status)
+                });
+                Some(status.ok_or(Outcome::PolicyInputStale)?)
+            };
+            let grant = rtk_identity::ControllerGrant {
+                authorization,
+                evidence,
+                status,
+            };
+            if !entry.holds_role(&grant.role()?)
+                || binding.revoked_at().is_some()
+                || ctx.now < binding.validity_start()
+                || ctx.now >= binding.expiry()
+            {
+                rtk_env::log::note!(
+                    Refused,
+                    rtk_env::log::Step::Admission,
+                    "controller grant is not current in the home log",
+                    principal
+                );
+                return Err(Outcome::PolicyDenied.into());
+            }
+            Ok(grant)
+        })
+        .await
+    }
+
     /// This principal's installed external-key role bindings, rebuilt from their evidence.
     pub async fn external_bindings(&self) -> Result<Vec<ExternalRoleBinding>> {
         self.run(|ctx| live(ctx, ctx.principal()?)).await

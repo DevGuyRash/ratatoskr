@@ -185,6 +185,7 @@ pub(crate) fn epoch_started(
     epoch: u64,
     members: &[DeviceCertificate],
 ) -> Result<()> {
+    crate::rejoin::checkpoint(ctx, space)?;
     crate::security_answers::note_readers(ctx, space, epoch, members)?;
     let authenticator = crate::chain::authenticator(ctx, space)?;
     ctx.tx

@@ -37,12 +37,12 @@ struct NativeCommit {
 }
 
 /// What became of revoked devices in the spaces they were in ([`Endpoint::take_out_revoked`]).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TakenOut {
     /// The last commit that removed one.
     pub at: Option<Seq>,
-    /// How many spaces still have one of them as a member.
-    pub left: usize,
+    /// Spaces where at least one removal is still unconfirmed.
+    pub left: BTreeSet<SpaceId>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -367,6 +367,7 @@ fn plan_named(
     if let Some(default) = options.default_burn {
         planned.policy.default_burn = default;
     }
+    planned.group.external_rejoin = options.group.external_rejoin;
     planned.group.profile = options.group.profile;
     planned.group.history = options.group.history;
     planned.group.required.extend(options.group.required);
@@ -2000,8 +2001,15 @@ impl Endpoint {
                     Ok(members.iter().any(|member| member.device == device))
                 });
                 if inside.await.unwrap_or(true) {
-                    tracing::warn!(target: "rtk_service", %space, %device, %outcome, "a revoked device is still in a space");
-                    taken.left = 1;
+                    rtk_env::log::note!(
+                        Warn,
+                        rtk_env::log::Step::Admission,
+                        "revoked device still awaits space removal",
+                        space,
+                        device,
+                        outcome
+                    );
+                    taken.left.insert(space);
                 }
             }
             taken
@@ -2009,7 +2017,7 @@ impl Endpoint {
         let spaces = futures::future::join_all(spaces).await;
         TakenOut {
             at: spaces.iter().filter_map(|taken| taken.at).next_back(),
-            left: spaces.iter().map(|taken| taken.left).sum(),
+            left: spaces.into_iter().flat_map(|taken| taken.left).collect(),
         }
     }
     async fn send_native_change(

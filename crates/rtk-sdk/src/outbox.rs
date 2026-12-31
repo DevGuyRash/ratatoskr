@@ -2102,6 +2102,11 @@ fn lift_urgent(ctx: &mut Ctx<'_>, first: &OutboxEntry) -> Result<bool> {
 /// device's own signed side of the conflict (§7.7), after whatever was sealed before the conflict
 /// was found, which the evidence follows in the sender chain.
 fn next_open(ctx: &Ctx<'_>, record: &SpaceRecord) -> Result<Option<OutboxEntry>> {
+    if crate::rejoin::external_pending(record)
+        && let Some(id) = record.pending_commit
+    {
+        return load(ctx.tx, id);
+    }
     if record.is_followed() || record.state == space::SpaceState::Leaving {
         return first_open(ctx, record.space);
     }

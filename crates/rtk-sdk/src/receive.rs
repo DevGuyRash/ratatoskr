@@ -2487,7 +2487,11 @@ fn own_delivery(
     let entry = outbox::load(ctx.tx, id)?;
     let known = entry.is_some();
     match entry {
-        Some(entry) if record.state != SpaceState::Rejoining => {
+        Some(entry)
+            if record.state != SpaceState::Rejoining
+                || (crate::rejoin::external_pending(record)
+                    && record.pending_commit == Some(id)) =>
+        {
             let entry = outbox::restore_sequenced(ctx, entry, header, mls)?;
             settle_own(ctx, entry, annotation.clone())?;
         }
@@ -3049,6 +3053,7 @@ fn foreign_delivery(
         Ok(Decrypted::Application(parts)) => *parts,
         Ok(Decrypted::Readmitted) => return Ok(Processed::Readmitted),
         Ok(Decrypted::Commit(summary, joined)) => {
+            crate::recovery_evidence::merged(ctx, space_id, summary.to_epoch)?;
             space::record_commit(
                 ctx,
                 space_id,

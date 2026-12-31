@@ -79,6 +79,7 @@ async fn only_the_current_committing_device_can_authenticate_a_claim() {
         .unwrap();
     let removal = Signed::sign(
         rtk_identity::DeviceSetRemoval {
+            ground: None,
             principal: alice.principal,
             device: alice.device,
             removed_at: pki.now(),

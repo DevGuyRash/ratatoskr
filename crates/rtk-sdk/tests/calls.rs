@@ -1705,6 +1705,7 @@ async fn a_recording_confirmed_on_a_device_not_everybody_knows_is_shown_to_every
         .await
         .unwrap();
     let removal = rtk_identity::DeviceSetRemoval {
+        ground: None,
         principal: t.a.principal,
         device: tablet.device,
         removed_at: t.pki.now(),

@@ -82,7 +82,7 @@ impl IdentityDecision {
         }
     }
 
-    pub(crate) fn render(&self, owner: PrincipalId) -> Result<String> {
+    pub(crate) fn render(&self, owner: PrincipalId, expiry: Timestamp) -> Result<String> {
         Ok(match self {
             Self::LinkDevice { invitation, offer } => format!(
                 "Admit device {} ({}) to principal {owner}, approved by device {}. The new device shows the code {}; confirm only if it is exactly the code shown here. The device is announced in every space the principal belongs to, with the device that approved it, and recorded in key transparency.\n",
@@ -99,7 +99,9 @@ impl IdentityDecision {
             Self::RotateDevice { device } => format!(
                 "Rotate the key of device {device} of principal {owner}. Its current key signs the new one, which replaces it in every space the device belongs to and in key transparency. Members see the rotation: the old key's signature proves the same holder, not that the rotation is legitimate.\n"
             ),
-            Self::RemoveDevice { device } => rtk_identity::render_device_removal(owner, *device),
+            Self::RemoveDevice { device } => {
+                rtk_identity::render_device_removal(owner, *device, expiry)
+            }
             Self::Expel { member } => format!(
                 "Expel {member} from the organization that {owner} runs. The server takes nothing from it and gives it nothing any more, and it leaves every space. This cannot be taken back: to return, it enrolls with a new invitation, as somebody new.\n"
             ),
@@ -253,11 +255,14 @@ impl Endpoint {
     /// waits for nothing any more, so one that was cut off is finished by asking again.
     pub async fn removal_needs_decision(&self, device: DeviceId) -> Result<bool> {
         self.run(move |ctx| {
-            if ctx
-                .tx
-                .exists(crate::identity_confirm::REMOVAL_DECIDED, device.as_bytes())?
-            {
-                return Ok(false);
+            let key = device.as_bytes();
+            let store = crate::identity_confirm::REMOVAL_DECIDED;
+            if let Some(ground) = ctx.tx.get::<rtk_broker::wire::RemovalGround>(store, key)? {
+                if !matches!(ground, rtk_broker::wire::RemovalGround::Confirmed { expiry, .. } if ctx.now >= expiry) {
+                    return Ok(false);
+                }
+                rtk_env::log::note!(Refused, rtk_env::log::Step::Deadline, "device removal needs a new confirmation after expiry", device);
+                ctx.tx.delete(store, key)?;
             }
             let principal = ctx.principal()?;
             let Some(set) = crate::identity_journal::state_of(ctx, principal)?.controller_set
@@ -345,6 +350,10 @@ impl Endpoint {
     ) -> Result<Signed<rtk_identity::DeviceSetRemoval>> {
         self.run(move |ctx| {
             let principal = ctx.principal()?;
+            let ground = ctx.tx.get::<rtk_identity::RemovalGround>(
+                crate::identity_confirm::REMOVAL_DECIDED,
+                device.as_bytes(),
+            )?;
             let mut begun = false;
             if let Some(removal) = ctx
                 .tx
@@ -365,7 +374,8 @@ impl Endpoint {
                 let done = ctx.tx.exists(REMOVED, device.as_bytes())?
                     && !does_not_count(ctx, &facts, &removal);
                 if done
-                    || (ctx.now.saturating_since(at) < REMOVAL_TAKEN
+                    || (removal.statement.ground == ground
+                        && ctx.now.saturating_since(at) < REMOVAL_TAKEN
                         && removal.verify(&ctx.inner.keys().verifying_key()).is_ok()
                         && (applied || at >= facts.next_change_at(Timestamp::from_millis(0))))
                 {
@@ -389,6 +399,7 @@ impl Endpoint {
             }
             let removal = Signed::sign(
                 rtk_identity::DeviceSetRemoval {
+                    ground,
                     principal,
                     device,
                     removed_at: facts.next_change_at(ctx.now),

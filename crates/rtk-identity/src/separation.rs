@@ -412,13 +412,55 @@ impl NamedDevice {
     }
 }
 
+/// §4.5–4.6. A portable statement of the settled set and, only where
+/// applicable, the device whose removal requires a separate decision.
+/// No machine marks, agent paths, custodian or reveal history travel with it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControllerStatus {
+    pub principal: PrincipalId,
+    pub set: ControllerSet,
+    pub deciding: Option<DeviceId>,
+    pub authority: IdentityAuthorityKeyCertificate,
+    pub at: Timestamp,
+}
+
+impl Statement for ControllerStatus {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new(
+            "ratatoskr.identity.controller-status",
+            KeyClass::IdentityAuthority,
+        )
+    }
+}
+
+impl ControllerStatus {
+    pub fn verify<'a>(
+        signed: &'a Signed<Self>,
+        owner: PrincipalId,
+        root: &crate::OrgRoot,
+        at: Timestamp,
+    ) -> Result<&'a Self, IdentityError> {
+        let status = &signed.statement;
+        if status.principal != owner
+            || status.authority.org != root.org()
+            || status.at.is_ahead_of(at)
+        {
+            return Err(IdentityError::PolicyDenied);
+        }
+        root.vouched(&status.authority, at)?;
+        signed
+            .verify(&status.authority.key)
+            .map_err(|_| IdentityError::SignatureInvalid)
+    }
+}
+
 /// Everything a principal's journal says about where its controller keys are, verified.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CustodyRecords {
     /// The standings of each device, oldest first.
     pub standings: BTreeMap<DeviceId, Vec<DeviceStanding>>,
     /// The devices that served no agent when they said so, on a machine where none was known.
-    apart: BTreeSet<DeviceId>,
+    apart: BTreeMap<DeviceId, HostMark>,
     /// The org's latest statement.
     pub org: Option<OrgControllerCustody>,
     /// The custodian each device stated last.
@@ -437,7 +479,7 @@ impl CustodyRecords {
                 .filter(|earlier| earlier.serves_agents)
                 .all(|agents| standing.host.same_machine(&agents.host) != Some(true));
         if apart {
-            self.apart.insert(standing.device);
+            self.apart.insert(standing.device, standing.host);
         }
         self.standings
             .entry(standing.device)
@@ -478,10 +520,10 @@ impl CustodyRecords {
     }
 
     /// Whether `device` is the one its person was given the controllers on: apart from the agents
-    /// when it said so, never one that served them, and holding a key of `set`. Unlike
-    /// [`Self::decides`] this does not end when another device claims the same machine.
+    /// when it said so, never one that served them, and holding a key of `set`.
+    /// Removal still needs confirmation even when the key is no longer separate.
     pub fn holds_controllers(&self, device: DeviceId, set: &ControllerSet) -> bool {
-        self.apart.contains(&device)
+        self.apart.contains_key(&device)
             && self
                 .standings
                 .get(&device)
@@ -502,9 +544,10 @@ const LINKED_BY: &str = "This is that installation's own word: a daemon that run
 
 /// What a person reads before they remove `device` of their principal `owner` (§4.6). The broker
 /// that records the removal knows by these words that exactly this was confirmed.
-pub fn render_device_removal(owner: PrincipalId, device: DeviceId) -> String {
+pub fn render_device_removal(owner: PrincipalId, device: DeviceId, expiry: Timestamp) -> String {
     format!(
-        "Remove device {device} of principal {owner}. It leaves every space the principal belongs to and cannot come back; only a new link admits it again. If it is the device you decide on, nothing can be decided for this principal afterwards except through its recovery code.\n"
+        "Remove device {device} of principal {owner}. It leaves every space the principal belongs to and cannot come back; only a new link admits it again. If it is the device you decide on, nothing can be decided for this principal afterwards except through its recovery code. This confirmation expires at {}.\n",
+        expiry.rfc3339()
     )
 }
 
@@ -643,6 +686,16 @@ fn basis(
         {
             return CustodyBasis::AgentMachine { device: *holder };
         }
+    }
+    // A published host mark can be copied. A later daemon repeating it
+    // cannot withdraw this device's own standing. Its own move to a known
+    // agent machine, or proof that an agent held the key, still counts.
+    if own.holds(key)
+        && records.apart.get(&device).is_some_and(|host| {
+            *host == own.host || host.machine.is_some() && host.machine == own.host.machine
+        })
+    {
+        return CustodyBasis::OwnDevice;
     }
     let holders: Vec<&DeviceStanding> = active
         .iter()

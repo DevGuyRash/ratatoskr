@@ -13,7 +13,7 @@ use rtk_crypto::{Signature, VerifyingKey};
 use rtk_proto::Admitter;
 use rtk_types::{DeviceId, PrincipalId};
 
-use crate::controller::{OBJECTION_CHECKS, objects_with};
+use crate::controller::{eligible_objection, objects_with};
 use crate::core::{DeviceSet, DeviceSetEntryKind, JournalPoint, KeySince};
 use crate::journal::{
     DeviceSetChange, IdentityEvent, IdentityRecord, JournaledIdentity, earliest_objection,
@@ -180,6 +180,19 @@ impl<'a> JournalIndex<'a> {
         device_set: &DeviceSet,
         counted: &BTreeMap<u64, Counted>,
     ) -> DeviceSet {
+        let mut held = self.sequenced_devices(device_set, counted);
+        held.role_vetoes.clear();
+        for (index, entry) in self.entries.iter().enumerate() {
+            self.role_objection(index, entry, &mut held);
+        }
+        held
+    }
+
+    pub(crate) fn sequenced_devices(
+        &self,
+        device_set: &DeviceSet,
+        counted: &BTreeMap<u64, Counted>,
+    ) -> DeviceSet {
         let entries = device_set.entries().iter();
         let sequenced = entries.filter_map(|entry| {
             let place = match counted.get(&entry.position) {
@@ -189,6 +202,22 @@ impl<'a> JournalIndex<'a> {
             Some((entry.position, place))
         });
         device_set.sequenced_by(sequenced.collect())
+    }
+
+    fn role_objection(&self, index: usize, entry: &JournaledIdentity, set: &mut DeviceSet) {
+        if let IdentityEvent::Record(IdentityRecord::RecoveryVeto(veto)) = &entry.event
+            && let Some(role) = &veto.statement.role
+            && role.mandate.action == crate::RecoveryAction::Object(veto.statement.change)
+            && role.recorded(
+                set,
+                self.entries[..index].iter().copied(),
+                entry.sequenced_at,
+            )
+            && crate::known::verify(veto, &role.mandate.delegate).is_ok()
+        {
+            set.role_vetoes
+                .insert(entry.position, veto.signature.to_bytes());
+        }
     }
 }
 
@@ -234,11 +263,19 @@ fn journals(entry: &JournaledIdentity, kind: &DeviceSetEntryKind) -> bool {
             certificate: Some(certificate),
             code: Some(code),
             ..
-        }) if announcement.statement.proposed_at <= entry.sequenced_at => match kind {
-            DeviceSetEntryKind::Certificate(held) => held == certificate,
-            DeviceSetEntryKind::RecoveryKeyRotation { recovery, .. } => *recovery == code.rotation,
-            _ => false,
-        },
+        }) if !announcement
+            .statement
+            .proposed_at
+            .is_ahead_of(entry.sequenced_at) =>
+        {
+            match kind {
+                DeviceSetEntryKind::Certificate(held) => held == certificate,
+                DeviceSetEntryKind::RecoveryKeyRotation { recovery, .. } => {
+                    *recovery == code.rotation
+                }
+                _ => false,
+            }
+        }
         _ => false,
     }
 }
@@ -301,9 +338,8 @@ struct Recovery {
     /// chain says more since.
     keys: Vec<KeySince>,
     stale: BTreeSet<DeviceId>,
-    /// How many of the objections that name it were checked, and how many signatures that took.
+    /// How many of the objections that name it were checked.
     checked: usize,
-    checks: usize,
     /// The first one that counts, by its place among them, and its position.
     met: Option<(usize, JournalPoint)>,
 }
@@ -375,6 +411,10 @@ impl<'a> Objections<'a> {
         set: &mut DeviceSet,
         contested: &mut ContestedDevices,
     ) -> Option<u64> {
+        for offset in self.read..=index {
+            self.index
+                .role_objection(offset, self.index.entries[offset], set);
+        }
         for entry in &self.index.entries[self.read.min(index + 1)..=index] {
             self.note(entry);
         }
@@ -504,7 +544,6 @@ impl<'a> Objections<'a> {
                                 keys: Vec::new(),
                                 stale: set.ever().collect(),
                                 checked: 0,
-                                checks: 0,
                                 met: None,
                             },
                         );
@@ -571,10 +610,7 @@ impl Recovery {
             let counts = match &entry.event {
                 IdentityEvent::Record(IdentityRecord::DeviceVeto(veto)) => {
                     let keys = if new { &self.keys } else { &fresh };
-                    let keys = keys.iter().filter(|key| set.held_by(key, entry.point()));
-                    let keys: Vec<_> = keys.map(|key| key.key).collect();
-                    self.checks += keys.len();
-                    crate::known::verify_any(veto, &keys)
+                    eligible_objection(set, veto, entry.point(), keys)
                 }
                 IdentityEvent::Record(IdentityRecord::RecoveryVeto(veto)) => {
                     let code = if new {
@@ -582,20 +618,14 @@ impl Recovery {
                     } else {
                         let mut codes = late.codes.iter().rev();
                         let code = codes.find(|(since, _)| *since < entry.position);
-                        self.checks += usize::from(code.is_some());
                         code.map(|(_, code)| *code)
                     };
-                    code.is_some_and(|code| crate::known::verify(veto, &code).is_ok())
+                    crate::controller::recovery_objection(set, veto, entry.point(), code)
                 }
                 _ => false,
             };
             if counts {
                 self.met = Some((index, entry.point()));
-                break;
-            }
-            if self.checks > OBJECTION_CHECKS {
-                let first = named.iter().enumerate().find(|(_, entry)| in_time(entry));
-                self.met = first.map(|(index, entry)| (index, entry.point()));
                 break;
             }
         }

@@ -86,6 +86,67 @@ pub(crate) fn require_ready(ctx: &Ctx<'_>) -> Result<()> {
     Ok(())
 }
 
+/// Commit receipts are separate from message cursors. A later merge
+/// subsumes earlier generations on the same route, including after restart.
+const MERGED: &str = "received-commit-generation";
+
+pub(crate) fn merged(ctx: &Ctx<'_>, space: SpaceId, epoch: u64) -> Result<()> {
+    let generation = ctx.next_generation()?;
+    ctx.tx
+        .put(MERGED, space.as_bytes(), &(space, generation, epoch))?;
+    rtk_env::log::note!(
+        Info,
+        rtk_env::log::Step::Reception,
+        "queued generation of a received MLS commit",
+        space,
+        generation,
+        epoch
+    );
+    Ok(())
+}
+
+pub(crate) fn pending(
+    ctx: &Ctx<'_>,
+    route: &crate::succession::Route,
+) -> Result<Option<DeviceState>> {
+    let latest = ctx
+        .tx
+        .scan::<(SpaceId, u64, u64)>(MERGED, &[])?
+        .into_iter()
+        .map(|(_, state)| state)
+        .filter(|(space, ..)| route.serves(*space))
+        .max_by_key(|(_, generation, _)| *generation);
+    Ok(latest.map(|(space, generation, epoch)| DeviceState {
+        device: ctx.inner.device,
+        generation,
+        // A home registration covers the whole device, including partner
+        // deliveries. Never disclose a partner space in this report.
+        epochs: route.space.map(|_| (space, epoch)).into_iter().collect(),
+    }))
+}
+
+pub(crate) fn registered(
+    ctx: &Ctx<'_>,
+    route: &crate::succession::Route,
+    generation: u64,
+) -> Result<()> {
+    if route.space.is_none() {
+        confirmed(ctx.tx, generation)?;
+    }
+    for (key, (space, merged, _)) in ctx.tx.scan::<(SpaceId, u64, u64)>(MERGED, &[])? {
+        if merged <= generation && route.serves(space) {
+            ctx.tx.delete(MERGED, &key)?;
+        }
+    }
+    rtk_env::log::note!(
+        Debug,
+        rtk_env::log::Step::Reception,
+        "broker recorded the received commit generation",
+        generation
+    );
+    Ok(())
+}
+
 /// The highest state generation of this device the broker has confirmed.
 const CONFIRMED: &[u8] = b"broker-confirmed-generation";
 pub(crate) fn confirmed_generation(tx: &crate::store::Tx<'_>) -> Result<Option<u64>> {

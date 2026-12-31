@@ -81,6 +81,7 @@ pub(super) async fn dispatch(
                     recovery_code: None,
                     admission: None,
                     handover: None,
+                    handover_next: None,
                     note,
                 },
             )
@@ -119,9 +120,7 @@ pub(super) async fn dispatch(
             let (committed, spaces) =
                 crate::identity_authority::revoke(&runtime, &context.state_dir, input.device)
                     .await?;
-            let follows = (spaces > 0).then(|| {
-                format!("The device is removed from your identity and can no longer connect. It is still listed in {spaces} of your spaces, and this daemon goes on taking it out there by itself. Until then `rtk space get` names it under `leaving`.")
-            });
+            let follows = crate::identity_authority::still_leaving(&spaces);
             let left: Vec<_> = follows.into_iter().chain(left).collect();
             match left.as_slice() {
                 [] => crate::api::completed(operation, committed),

@@ -233,7 +233,35 @@ pub(crate) fn device_events(
         if !matches!(notice.event, AuthorityEvent::IdentityRecord { .. }) {
             continue;
         }
-        let IdentityEvent::Record(IdentityRecord::DeviceSet(change)) = verify(ctx, &notice)? else {
+        let event = verify(ctx, &notice)?;
+        if let IdentityEvent::Record(IdentityRecord::Posture {
+            status: Some(status),
+            ..
+        }) = &event
+        {
+            let facts = crate::facts::load(ctx.tx, principal)?.ok_or(Outcome::NotAdmitted)?;
+            let root = crate::trust::root(ctx, facts.credential.statement.org)?;
+            if rtk_identity::ControllerStatus::verify(
+                status,
+                principal,
+                &root,
+                notice.receipt.statement.sequenced_at,
+            )
+            .is_ok_and(|status| status.deciding == Some(device))
+                && !events
+                    .iter()
+                    .any(|event: &rtk_explain::explain::DeviceEvent| {
+                        event.category == "deciding-device"
+                    })
+            {
+                events.push(rtk_explain::explain::DeviceEvent {
+                    position: notice.receipt.statement.position,
+                    at: notice.receipt.statement.sequenced_at,
+                    category: "deciding-device",
+                });
+            }
+        }
+        let IdentityEvent::Record(IdentityRecord::DeviceSet(change)) = event else {
             continue;
         };
         if change.principal() != principal {
@@ -246,6 +274,12 @@ pub(crate) fn device_events(
                 "device-admitted"
             }
             DeviceSetChange::Removed { removal, .. } if removal.statement.device == device => {
+                let facts = crate::facts::load(ctx.tx, principal)?.ok_or(Outcome::NotAdmitted)?;
+                if !facts.removals.iter().any(|held| held.removal == removal)
+                    || !crate::departure::decision_read(ctx, &facts, &removal)?
+                {
+                    continue;
+                }
                 "device-removal"
             }
             DeviceSetChange::KeyRotated { rotation, .. } if rotation.device == device => {
@@ -601,9 +635,6 @@ pub(crate) fn entries(
     Ok(entries)
 }
 
-/// How far the clock of the broker that dates a journal may be ahead of this device's.
-const JOURNAL_LEAD: rtk_types::DurationMs = rtk_types::DurationMs::from_mins(1);
-
 /// The time to judge `entries` at: `now`, or a little later where the journal already came further.
 /// The broker dates each entry after the one before it and by its own clock. What this device just
 /// journaled there would otherwise not have happened yet.
@@ -611,7 +642,7 @@ fn present(entries: &[JournaledIdentity], now: Timestamp) -> Timestamp {
     entries
         .iter()
         .map(|entry| entry.sequenced_at)
-        .filter(|at| *at <= now.saturating_add(JOURNAL_LEAD))
+        .filter(|at| !at.is_ahead_of(now))
         .fold(now, Timestamp::max)
 }
 
@@ -1571,9 +1602,17 @@ fn replay(
     let mut entries = entries(ctx.tx, principal, own)?;
     if let Some(event) = extra {
         let last = entries.last();
+        if last.is_some_and(|entry| entry.sequenced_at.is_ahead_of(ctx.now)) {
+            rtk_env::log::note!(
+                Debug,
+                rtk_env::log::Step::Journal,
+                "trial follows the last journal position without adopting its future date",
+                principal
+            );
+        }
         entries.push(JournaledIdentity {
             position: last.map_or(1, |entry| entry.position.saturating_add(1)),
-            sequenced_at: last.map_or(ctx.now, |entry| entry.sequenced_at.max(ctx.now)),
+            sequenced_at: present(&entries, ctx.now),
             event: event.clone(),
         });
     }
@@ -1581,7 +1620,7 @@ fn replay(
     // quiet journal. Give it the same bounded lead as a signed receipt.
     let now = present(&entries, ctx.now);
     let now = completed_at(ctx, principal)?
-        .filter(|at| *at <= ctx.now.saturating_add(JOURNAL_LEAD))
+        .filter(|at| !at.is_ahead_of(ctx.now))
         .map_or(now, |read| now.max(read));
     let through = read_through(ctx, principal)?;
     let trust = &ctx.inner.trust;
@@ -1602,6 +1641,8 @@ fn replay(
     // its device-set changes are what its journal decides, by the recovery evaluator alone.
     let Some(initial) = facts.credential.statement.controller_set.as_ref() else {
         return Ok(IdentityState {
+            controller_status: None,
+            bindings: Vec::new(),
             controller_set: None,
             history: Vec::new(),
             statements: Vec::new(),
@@ -2152,6 +2193,7 @@ impl Endpoint {
             let target = target_of(&settle(ctx)?, proposal)?;
             Ok(Signed::sign(
                 DeviceControllerVeto {
+                    signer: ctx.inner.keys().verifying_key(),
                     principal: ctx.principal()?,
                     change: target,
                 },

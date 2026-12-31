@@ -962,6 +962,9 @@ pub struct SpaceRemoveArgs {
 #[derive(Args, Debug)]
 #[command(group = clap::ArgGroup::new("what").required(true).args(["name", "args"]))]
 pub struct SpaceCreateArgs {
+    /// Allow the same verified device to replace its own MLS leaf after a restore.
+    #[arg(long, requires = "name", conflicts_with = "args")]
+    pub external_rejoin: bool,
     /// Select pinned witnesses as JSON or @FILE with witnesses (hex keys) and threshold.
     #[arg(long, requires = "name", conflicts_with = "args")]
     pub witnesses: Option<String>,
@@ -2575,6 +2578,7 @@ fn space_create_invocation(args: &SpaceCreateArgs) -> Result<Invocation, Surface
     policy.single_thread = args.single_thread;
     let policy = (args.without_separation || args.single_thread).then_some(policy);
     let request = SpaceCreateRequest {
+        external_rejoin: args.external_rejoin,
         name,
         template: template.id().parse().map_err(|_| SurfaceError::Malformed)?,
         confidentiality,
@@ -6172,7 +6176,16 @@ where
                 )
                 .await;
             }
-            let call = client.call(operation.spec(), &invocation.arguments, call_timeout);
+            let call = async {
+                let body = client
+                    .call(operation.spec(), &invocation.arguments, call_timeout)
+                    .await?;
+                if operation == OperationId::Enroll {
+                    complete_handover(&client, body, call_timeout).await
+                } else {
+                    Ok(body)
+                }
+            };
             match operation {
                 OperationId::Up => crate::patiently("The installation is being set up", call).await,
                 OperationId::Enroll if links_device => {
@@ -6621,6 +6634,40 @@ where
 
 /// Allow the daemon to return its own timeout before the transport gives up.
 const ENROLL_PATIENCE: u64 = rtkd_core::api::ENROLL_DEADLINE.as_secs() + 5;
+
+async fn complete_handover(
+    client: &SurfaceClient,
+    body: Vec<u8>,
+    timeout: Duration,
+) -> Result<Vec<u8>, SurfaceError> {
+    let invalid = || SurfaceError::OutcomeUnknown;
+    let mut response: Response<EnrollmentResult> =
+        serde_json::from_slice(&body).map_err(|_| invalid())?;
+    let Reply::Completed { result } = &mut response.reply else {
+        return Ok(body);
+    };
+    if result.handover_next.is_none() {
+        return Ok(body);
+    }
+    result
+        .collect_handover(
+            async |page| {
+                let request = serde_json::to_vec(&page).map_err(|_| invalid())?;
+                let body = client
+                    .call(OperationId::Enroll.spec(), &request, timeout)
+                    .await?;
+                let next: Response<EnrollmentResult> =
+                    serde_json::from_slice(&body).map_err(|_| invalid())?;
+                match next.reply {
+                    Reply::Completed { result } => Ok(result),
+                    _ => Err(invalid()),
+                }
+            },
+            invalid,
+        )
+        .await?;
+    serde_json::to_vec(&response).map_err(|_| invalid())
+}
 
 /// Send a ticket's claim to the organization's identity authority through the broker this machine
 /// is connected to, so that nobody has to carry it. Where that is not possible now, the answer

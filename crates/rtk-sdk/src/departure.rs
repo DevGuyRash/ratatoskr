@@ -212,17 +212,40 @@ fn removal_of(
     let named = facts
         .removals
         .iter()
-        .map(|removal| &removal.removal.statement)
-        .find(|removal| removal.device == device);
+        .find(|held| held.removal.statement.device == device);
     // Rebuilding the set checks every signature in it, so only where it can matter.
     let Some(removal) = named else {
         return Ok(None);
     };
-    let removed = facts
-        .device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?
-        .device(device)
-        .is_some_and(|device| !device.is_active());
-    Ok(removed.then_some(removal.removed_at))
+    let set = facts.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
+    let removed = set.device(device).is_some_and(|device| !device.is_active());
+    // A recovered signer or its descendant may already have lost its
+    // authority. This also guards evidence supplied outside the turn loop.
+    if removed
+        && facts.chain.iter().any(|entry| {
+            let id = entry.certificate.statement.device;
+            set.had(id, &removal.signer) && set.recovered_through(id).is_some()
+        })
+        && !read_removal(ctx, &removal.removal)?
+    {
+        rtk_env::log::note!(
+            Debug,
+            rtk_env::log::Step::Journal,
+            "waiting for the journal through a recovered device's removal",
+            device
+        );
+        return Ok(None);
+    }
+    if removed && !decision_read(ctx, facts, &removal.removal)? {
+        rtk_env::log::note!(
+            Refused,
+            rtk_env::log::Step::Admission,
+            "deciding device removal lacks journaled authorization",
+            device
+        );
+        return Ok(None);
+    }
+    Ok(removed.then_some(removal.removal.statement.removed_at))
 }
 
 /// When what descends from `device` of `principal` ended with it (§4.7): where the identity journal
@@ -478,12 +501,82 @@ fn covered(ctx: &Ctx<'_>, departure: &Departure) -> Result<bool> {
     if word.is_some() {
         return Ok(true);
     }
-    let through = crate::identity_journal::read_through(ctx, principal)?;
-    let journal =
-        crate::identity_journal::journal_entries(ctx.tx, principal, principal == ctx.principal()?)?;
     let Some(facts) = crate::facts::load(ctx.tx, principal)? else {
         return Ok(false);
     };
+    let Some(held) = facts
+        .removals
+        .iter()
+        .find(|held| held.removal.statement.device == departure.device)
+    else {
+        return Ok(false);
+    };
+    read_removal(ctx, &held.removal)
+}
+
+/// A history carried as evidence can contain a device signature which the journal rejected.
+/// Require the precise decision in the replayed prefix whenever the target has claimed custody.
+pub(crate) fn decision_read(
+    ctx: &Ctx<'_>,
+    facts: &crate::PrincipalFacts,
+    removal: &Signed<rtk_identity::DeviceSetRemoval>,
+) -> Result<bool> {
+    let Some(initial) = facts.credential.statement.controller_set.as_ref() else {
+        return Ok(true);
+    };
+    let principal = removal.statement.principal;
+    let device = removal.statement.device;
+    let mut entries =
+        crate::identity_journal::journal_entries(ctx.tx, principal, principal == ctx.principal()?)?;
+    if removal.statement.ground.is_none()
+        && !entries.iter().any(|entry| match &entry.event {
+            IdentityEvent::Record(IdentityRecord::Posture {
+                status: Some(status),
+                ..
+            }) => status.statement.deciding == Some(device),
+            IdentityEvent::Record(IdentityRecord::DeviceStanding(s)) => {
+                s.statement.device == device && !s.statement.controllers.is_empty()
+            }
+            IdentityEvent::Record(IdentityRecord::Recovery {
+                controllers: Some(c),
+                ..
+            }) => c.standing.statement.device == device,
+            _ => false,
+        })
+    {
+        return Ok(true);
+    }
+    let through = crate::identity_journal::read_through(ctx, principal)?;
+    entries.retain(|entry| entry.position <= through);
+    let first = facts.chain.first().ok_or(rtk_types::Outcome::NotAdmitted)?;
+    let root = crate::trust::root(ctx, facts.credential.statement.org)?;
+    let index = rtk_identity::JournalIndex::of(&entries);
+    let history = rtk_identity::history::History::listed(
+        &first.certificate,
+        facts.recovery_key,
+        facts.credential.statement.objection_windows.clone(),
+        ctx.now,
+        &index,
+    )?
+    .with_credential(&facts.credential.statement)?
+    .follow(
+        &entries,
+        &mut rtk_identity::ContestedDevices::default(),
+        Some(initial),
+        Some(&root),
+    )?;
+    Ok(history
+        .facts
+        .removals
+        .iter()
+        .any(|held| &held.removal == removal))
+}
+
+fn read_removal(ctx: &Ctx<'_>, expected: &Signed<rtk_identity::DeviceSetRemoval>) -> Result<bool> {
+    let principal = expected.statement.principal;
+    let through = crate::identity_journal::read_through(ctx, principal)?;
+    let journal =
+        crate::identity_journal::journal_entries(ctx.tx, principal, principal == ctx.principal()?)?;
     for entry in journal {
         if entry.position > through {
             break;
@@ -495,9 +588,7 @@ fn covered(ctx: &Ctx<'_>, departure: &Departure) -> Result<bool> {
             IdentityEvent::Record(IdentityRecord::Settlement(settlement)) => settlement.removal,
             _ => continue,
         };
-        if removal.statement.device == departure.device
-            && facts.removals.iter().any(|held| held.removal == removal)
-        {
+        if &removal == expected {
             return Ok(true);
         }
     }

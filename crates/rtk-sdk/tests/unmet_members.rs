@@ -105,6 +105,53 @@ async fn members_and_a_newcomer_that_never_met_authenticate_each_other() {
     }
 }
 
+/// A snapshot predating a received commit is old even if the device
+/// never sent a message under the new epoch (§4.6).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_received_commit_is_registered_without_a_later_send() {
+    let world = world().await;
+    let space = bare_space(&world).await;
+    let (bob, b) = second_member(&world, space, 9_706).await;
+    b.register_endpoint_state().await.unwrap();
+    let before = bob.endpoint.startup_challenge().await.unwrap();
+    let generation = before.local.statement.generation;
+    let (carol, c) = second_member(&world, space, 9_707).await;
+    eventually(&bob.endpoint, || async {
+        bob.endpoint
+            .space_info(space)
+            .await
+            .unwrap()
+            .devices
+            .contains(&carol.device)
+    })
+    .await;
+    assert!(
+        bob.endpoint
+            .device_state()
+            .await
+            .unwrap()
+            .statement
+            .generation
+            > generation
+    );
+    eventually(&bob.endpoint, || async {
+        let cap = rtk_proto::caps::SIGNATURE_BINDING.parse().unwrap();
+        let reply = b
+            .domain_request(cap, "endpoint.startup".into(), before.clone())
+            .await
+            .unwrap();
+        let evidence: rtk_proto::Signed<rtk_sdk::StartupEvidence> =
+            rtk_codec::from_slice(&reply.body).unwrap();
+        let seen = evidence.verify(&world.pki.broker.verifying_key()).unwrap();
+        assert_eq!(seen.nonce, before.nonce);
+        seen.generation > generation
+    })
+    .await;
+    b.close().await;
+    c.close().await;
+    shutdown(world).await;
+}
+
 async fn large_space(world: &World) -> (SpaceId, Vec<Member>, Vec<BrokerClient>) {
     let space = bare_space_of(world, SpaceTemplate::Community).await;
     let mut members = Vec::new();
@@ -552,6 +599,7 @@ async fn no_member_closes_a_space_to_people_who_never_met_it() {
         after_certificates: 3,
         removal: rtk_proto::Signed::sign(
             rtk_identity::DeviceSetRemoval {
+                ground: None,
                 principal: frank.principal,
                 device: removed,
                 removed_at: pki.now(),
@@ -1278,4 +1326,105 @@ async fn an_invitation_and_its_answer_introduce_the_two_who_made_them() {
         .await
         .unwrap();
     alice.endpoint.admit(offer).await.unwrap();
+}
+
+/// A returning endpoint missed two complete epochs. The native sequencer
+/// supplies the remaining member's public tree, even after its session ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restore_uses_a_member_signed_checkpoint_from_the_sequencer() {
+    use rtk_broker::endpoint_state::{REJOIN_POINT, RejoinQuery};
+    use rtk_proto::{RejoinPoint, Signed};
+    let world = world().await;
+    let alice = &world.alice;
+    let pki = &world.pki;
+    let options = rtk_sdk::space_management::CreationOptions {
+        name: "return".into(),
+        policy: None,
+        confidentiality: rtk_types::Confidentiality::Sealed,
+        discoverability: rtk_types::Discoverability::Private,
+        default_burn: None,
+        retention: None,
+        group: rtk_mls::GroupPolicy {
+            external_rejoin: true,
+            ..Default::default()
+        },
+        witness_k: None,
+        kt_max_staleness: None,
+        verified_within: None,
+    };
+    let space = alice
+        .endpoint
+        .create_named_space(
+            pki.template(rtk_policy::SpaceTemplate::Team),
+            SpaceKind::Group,
+            options,
+        )
+        .await
+        .unwrap();
+
+    alice
+        .endpoint
+        .publish_space(&world.client, space)
+        .await
+        .unwrap();
+    world.client.register_endpoint_state().await.unwrap();
+    world.client.flush();
+    let (mut bob, b) = second_member(&world, space, 9812).await;
+    let snapshot = bob.snapshot();
+    let (other, c) = second_member(&world, space, 9813).await;
+    eventually(&bob.endpoint, || async {
+        bob.endpoint
+            .space_info(space)
+            .await
+            .unwrap()
+            .devices
+            .contains(&other.device)
+    })
+    .await;
+    let remove = alice
+        .endpoint
+        .remove_device(space, other.device)
+        .await
+        .unwrap();
+    world.client.wait_accepted(remove, WAIT).await.unwrap();
+    let current = alice.endpoint.space_info(space).await.unwrap().epoch;
+    c.close().await;
+    b.close().await;
+    bob.restore(pki, &snapshot).await;
+    assert_eq!(
+        bob.endpoint.startup_state(),
+        rtk_sdk::StartupState::Restored
+    );
+    let b = connect(&world, &bob);
+    b.connected(WAIT).await.unwrap();
+    let query = |point| {
+        b.domain_request(
+            rtk_proto::caps::SIGNATURE_BINDING.parse().unwrap(),
+            REJOIN_POINT.into(),
+            RejoinQuery { space, point },
+        )
+    };
+    eventually(&bob.endpoint, || async {
+        let reply = query(None).await.unwrap();
+        let (epoch, point): (u64, Option<Signed<RejoinPoint>>) =
+            rtk_codec::from_slice(&reply.body).unwrap();
+        epoch == current && point.is_some()
+    })
+    .await;
+    let reply = query(None).await.unwrap();
+    let (_, point): (u64, Option<Signed<RejoinPoint>>) =
+        rtk_codec::from_slice(&reply.body).unwrap();
+    let mut forged = point.unwrap();
+    forged.statement.epoch += 1;
+    assert!(query(Some(forged)).await.is_err());
+    world.client.stop().await.unwrap();
+    bob.endpoint.drive_rejoin(&b).await.unwrap();
+    b.flush();
+    eventually(&bob.endpoint, || async {
+        let info = bob.endpoint.space_info(space).await.unwrap();
+        info.state == rtk_sdk::SpaceState::Active && info.epoch == current + 1
+    })
+    .await;
+    b.close().await;
+    world.broker.shutdown().await;
 }

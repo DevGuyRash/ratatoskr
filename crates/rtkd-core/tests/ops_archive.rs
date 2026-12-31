@@ -93,6 +93,7 @@ async fn a_later_member_reads_what_the_custodian_archived_until_it_burns() {
 
     // Bob is the declared custodian of what Alice's space keeps for a week.
     let request = SpaceCreateRequest {
+        external_rejoin: false,
         name: "archived".into(),
         template: "template.team".parse().unwrap(),
         confidentiality: rtk_types::Confidentiality::Sealed,

@@ -125,13 +125,7 @@ impl Answer {
     }
     /// The code the person carries by eye: 80 bits of the digest, in groups of four.
     pub fn code(&self) -> Result<String> {
-        let code = crate::ceremony::code(&self.digest()?[..10]);
-        Ok(code
-            .as_bytes()
-            .chunks(4)
-            .map(String::from_utf8_lossy)
-            .collect::<Vec<_>>()
-            .join("-"))
+        Ok(crate::ceremony::comparison(&self.digest()?))
     }
     /// Refuse an answer that is not, in each of its parts, one to an invitation of the device with
     /// `key`, from a device that serves no agent and holds every key it asks to make a controller.
@@ -629,7 +623,13 @@ pub async fn admit_as_root(service: crate::service::Service, code: String) -> Re
     eprintln!(
         "rtkd: the server has to record this identity's recovery code before another device is let in; this waits for it"
     );
-    let result = asked_as_root::<rtk_api::ops::Enroll>(service, &request).await?;
+    let mut result = asked_as_root::<rtk_api::ops::Enroll>(service, &request).await?;
+    result
+        .collect_handover(
+            async |page| asked_as_root::<rtk_api::ops::Enroll>(service, &page).await,
+            || Error::malformed("device handover"),
+        )
+        .await?;
     let admitted = checked_handover(
         &compared,
         result
@@ -1024,7 +1024,7 @@ fn strangers(set: &ControllerSet, known: &[KeyMaterial]) -> Result<Vec<String>> 
 /// of its keys are controllers in force, and which others are.
 pub async fn finish(state: &Path) -> Result<()> {
     let mut input = DeviceInput::stdin();
-    let text = carried(&mut input, crate::device_handover::MAX_REPLY).await?;
+    let text = carried(&mut input, crate::device_handover::MAX_TEXT).await?;
     let runtime = second_device(state).await?;
     let unconfirmed = take_on(&runtime, &text).await?;
     let endpoint = runtime.endpoint();

@@ -412,10 +412,15 @@ impl CodeHistory {
     }
 
     pub fn may_follow(&self, rotation: &crate::RecoveryKeyRotation) -> bool {
+        // Current handovers bind their predecessor in both signatures. Only legacy
+        // handovers depend on the clock for an ordering check.
         !self.had(&rotation.new_key)
-            && self
-                .changed_at
-                .is_none_or(|last| last < rotation.rotated_at)
+            && match rotation.old_key {
+                Some(old) => self.current == Some(old),
+                None => self
+                    .changed_at
+                    .is_none_or(|last| last < rotation.rotated_at),
+            }
     }
 
     /// Record a verified handover at its index in the caller's history.
@@ -554,7 +559,8 @@ pub struct History<'a> {
     /// waited until now.
     position: u64,
     /// Since where the recovery code is void: it settles nothing behind that and brings no device.
-    void_since: Option<u64>,
+    voids: std::collections::BTreeSet<u64>,
+    restored: u64,
     /// The last position where the recovery code settled something or brought a device.
     used_code: Option<u64>,
     /// The removals of devices that are not there yet, with their decision positions.
@@ -569,6 +575,8 @@ pub struct History<'a> {
     /// Whether the journal names another first recovery code than this endpoint was told. Then neither
     /// lets anybody in.
     contradicted: bool,
+    initial: Option<rtk_proto::ControllerSet>,
+    root: Option<crate::OrgRoot>,
     index: &'a JournalIndex<'a>,
     objections: Objections<'a>,
     /// The key that decided each change that was taken on, and the position of that.
@@ -583,6 +591,7 @@ pub fn listed_changes(
     principal: rtk_types::PrincipalId,
     listed: &[DeviceCertificate],
     code: Option<VerifyingKey>,
+    windows: &rtk_proto::ObjectionWindows,
     entries: &[JournaledIdentity],
     now: Timestamp,
 ) -> Result<Vec<(u64, DeviceSetChange)>> {
@@ -593,7 +602,16 @@ pub fn listed_changes(
         set.listed(cert.clone())?;
     }
     let index = JournalIndex::of(entries);
-    let history = History::start(set, DeviceLists::default(), now, false, &index);
+    let history = History::start(
+        set,
+        DeviceLists {
+            objection_windows: windows.clone(),
+            ..Default::default()
+        },
+        now,
+        false,
+        &index,
+    );
     let read = history.follow(entries, &mut ContestedDevices::default(), None, None)?;
     Ok(read.applied)
 }
@@ -623,6 +641,12 @@ impl<'a> History<'a> {
         ))
     }
 
+    /// Include the authority's authenticated external roles when replay starts from KT.
+    pub fn with_credential(mut self, credential: &rtk_proto::PrincipalCredential) -> Result<Self> {
+        self.set = self.set.with_enrolled_controllers(credential)?;
+        Ok(self)
+    }
+
     /// Begin from the enrolled device. The caller checks the original enrollment and first code.
     pub fn new(
         set: DeviceSet,
@@ -641,13 +665,14 @@ impl<'a> History<'a> {
     }
 
     fn start(
-        set: DeviceSet,
+        mut set: DeviceSet,
         facts: DeviceLists,
         now: Timestamp,
         contradicted: bool,
         index: &'a JournalIndex<'a>,
     ) -> Self {
         let principal = set.principal();
+        set.objection_windows.clone_from(&facts.objection_windows);
         Self {
             listed: set.ever().count().saturating_sub(facts.chain.len()),
             known: Known::of(&facts),
@@ -657,12 +682,15 @@ impl<'a> History<'a> {
             of_removed: KeysOfRemoved::new(),
             now,
             contradicted,
+            initial: None,
+            root: None,
             index,
             counted: Vec::new(),
             came: Vec::new(),
             applied: Vec::new(),
             position: 0,
-            void_since: None,
+            voids: Default::default(),
+            restored: 0,
             used_code: None,
             ahead: HashMap::new(),
         }
@@ -677,6 +705,10 @@ impl<'a> History<'a> {
         root: Option<&crate::OrgRoot>,
     ) -> Result<Self> {
         let mut start = self.clone();
+        start.initial = initial.cloned();
+        start.set.enrolled_controllers = initial.cloned();
+        start.root = root.cloned();
+        start.set.history_root = root.cloned();
         // An objection can turn out to count only later, as where the entry that let its signer in
         // stands behind it. What was taken on without it in between counts for nothing then, so all of
         // it is taken again with the objection known.
@@ -693,29 +725,17 @@ impl<'a> History<'a> {
             let Some(initial_set) = initial.filter(|_| !contested.is_empty()) else {
                 return Ok(history);
             };
-            let cx = crate::IdentityContext {
-                owner: history.set.principal(),
-                device_set: &history.set,
-                initial_set,
-                root,
-                bindings: &[],
-                kt_head_at: self.now,
-                kt_max_staleness: rtk_types::defaults::KT_MAX_STALENESS,
-                windows: &history.facts.objection_windows,
-                suspect: &[],
-                recorded: &[],
-                verifier: None,
-            };
-            let void_since = crate::journal::code_void_since(read, &cx)?;
-            // Nothing up to there depends on it, so one more pass finds the same place.
-            let earlier = void_since.filter(|at| start.void_since.is_none_or(|known| *at < known));
-            if let Some(since) = earlier {
-                start.void_since = Some(since);
+            let cx = crate::IdentityContext::for_history(&history.set, initial_set, root, self.now);
+            // Learn one cutoff at a time. Excluding a void code may also invalidate
+            // a later contest. An independent replacement only restores future use.
+            let voids = crate::journal::code_voids(read, &cx)?;
+            if let Some(since) = voids.into_iter().find(|at| !start.voids.contains(at)) {
+                start.voids.insert(since);
                 if history.used_code.is_some_and(|last| last > since) {
                     *contested = ContestedDevices::default();
                     continue 'again;
                 }
-                history.void_since = Some(since);
+                history.voids.insert(since);
             }
             return Ok(history);
         }
@@ -762,6 +782,24 @@ impl<'a> History<'a> {
         waiting: &mut Waiting,
         contested: &ContestedDevices,
     ) -> bool {
+        let entry = &journal[index];
+        let role = match record_in(entry) {
+            Some(IdentityRecord::Recovery {
+                code: Some(code), ..
+            }) => code.rotation.statement.role.as_deref(),
+            Some(IdentityRecord::Settlement(held)) => held.rotation.statement.role.as_deref(),
+            _ => None,
+        };
+        if role.is_some_and(|role| {
+            !role.recorded(&self.set, journal[..index].iter(), entry.sequenced_at)
+        }) {
+            return false;
+        }
+        if let Some(IdentityRecord::DeviceSet(change)) = record_in(&journal[index])
+            && !self.authorized_change(change, &journal[..index], Some(journal[index].sequenced_at))
+        {
+            return false;
+        }
         let before = self.applied.len();
         if let Tried::Awaits(awaits) = self.take(&journal[index], contested)
             && came != Some(awaits)
@@ -808,7 +846,7 @@ impl<'a> History<'a> {
             history.came.clear();
             let mut left = told.clone();
             let mut waiting = Waiting::default();
-            history.take_told(&mut left, contested);
+            history.take_told(&mut left, contested, &journal[..from]);
             for (index, entry) in (from..).zip(ahead) {
                 let took =
                     !waits(entry) && history.try_and_drain(index, journal, &mut waiting, contested);
@@ -817,7 +855,7 @@ impl<'a> History<'a> {
                 }
             }
             loop {
-                let mut changed = history.take_told(&mut left, contested);
+                let mut changed = history.take_told(&mut left, contested, &journal[..from]);
                 waiting.wake(history.came.drain(..));
                 while let Some((next, came)) = waiting.pop() {
                     if history.tries((next, Some(came)), journal, &mut waiting, contested) {
@@ -845,7 +883,12 @@ impl<'a> History<'a> {
     ///
     /// What a device signed comes before its next key and before its removal, because it could not
     /// count after them. Where two of them wait for each other, the first one that checks goes first.
-    fn take_told(&mut self, left: &mut Left, contested: &ContestedDevices) -> bool {
+    fn take_told(
+        &mut self,
+        left: &mut Left,
+        contested: &ContestedDevices,
+        prefix: &[JournaledIdentity],
+    ) -> bool {
         self.position = u64::MAX;
         let mut any = false;
         let mut waiting = true;
@@ -860,6 +903,7 @@ impl<'a> History<'a> {
                     left.remove(index);
                 } else if !(waiting && left.keeps_out(&next.change, &self.set))
                     && !contested.void(&next.change, u64::MAX, &self.set)
+                    && self.authorized_change(&next.change, prefix, None)
                     && matches!(
                         self.change(&next.change, next.follows.as_ref()),
                         Tried::Counts
@@ -879,6 +923,126 @@ impl<'a> History<'a> {
                 return any;
             }
             waiting = took;
+        }
+    }
+
+    fn authorized_change(
+        &self,
+        change: &DeviceSetChange,
+        prefix: &[JournaledIdentity],
+        receipt: Option<Timestamp>,
+    ) -> bool {
+        if matches!(change,DeviceSetChange::RecoveryRotated {rotation,..} if rotation.statement.role.is_some())
+        {
+            // The mandate may accompany only its atomic admission or settlement.
+            return false;
+        }
+        if let DeviceSetChange::RecoveryRotated { rotation, .. } = change
+            && let Some(proof) = &rotation.statement.controllers
+        {
+            let (Some(initial_set), Some(now)) = (&self.initial, receipt) else {
+                return false;
+            };
+            let cx = crate::IdentityContext::for_history(
+                &self.set,
+                initial_set,
+                self.root.as_ref(),
+                now,
+            );
+            let Ok(bindings) =
+                proof.bindings(self.set.principal(), initial_set, self.root.as_ref())
+            else {
+                return false;
+            };
+            let cx = crate::IdentityContext {
+                bindings: &bindings,
+                ..cx
+            };
+            return crate::replay_identity(prefix, &cx, now)
+                .is_ok_and(|state| proof.effective(&rotation.statement, &state, now));
+        }
+        let DeviceSetChange::Removed { removal, signer } = change else {
+            return true;
+        };
+        let Some(initial_set) = &self.initial else {
+            return true;
+        };
+        let device = removal.statement.device;
+        // A public decision survives an omitted standing. A claimed approval
+        // must also verify when neither declaration has reached this reader.
+        let claimed = removal.statement.ground.is_some();
+        if !claimed
+            && !prefix
+                .iter()
+                .filter_map(record_in)
+                .any(|record| match record {
+                    IdentityRecord::Posture {
+                        status: Some(status),
+                        ..
+                    } => status.statement.deciding == Some(device),
+                    IdentityRecord::DeviceStanding(s) => s.statement.device == device,
+                    IdentityRecord::Recovery {
+                        controllers: Some(c),
+                        ..
+                    } => c.standing.statement.device == device,
+                    _ => false,
+                })
+        {
+            return true;
+        }
+        let owner = self.set.principal();
+        let now = receipt.unwrap_or(self.now);
+        let windows = &self.set.objection_windows;
+        let root = self.root.as_ref();
+        let Ok(custody) = crate::replay_custody(prefix, owner, &self.set, root, windows, now)
+        else {
+            return false;
+        };
+        let cx = crate::IdentityContext::for_history(&self.set, initial_set, root, now);
+        let Ok(state) = crate::replay_identity(prefix, &cx, now) else {
+            return false;
+        };
+        if !claimed
+            && !state.controller_set.as_ref().is_some_and(|set| {
+                custody.holds_controllers(device, set)
+                    || prefix.iter().any(|entry| {
+                        let Some(IdentityRecord::Posture {
+                            status: Some(status),
+                            ..
+                        }) = record_in(entry)
+                        else {
+                            return false;
+                        };
+                        status.statement.deciding == Some(device)
+                            && &status.statement.set == set
+                            && root.is_some_and(|root| {
+                                crate::ControllerStatus::verify(
+                                    status,
+                                    owner,
+                                    root,
+                                    entry.sequenced_at,
+                                )
+                                .is_ok()
+                            })
+                    })
+            })
+        {
+            return true;
+        }
+        // A broadcast has no authoritative sequencing time. Recovery consent is checked only
+        // on the joint Settlement entry, never on a separate removal bearing its label.
+        let Some(at) = receipt else { return false };
+        match &removal.statement.ground {
+            Some(crate::RemovalGround::Administrator) => {
+                self.facts.chain.first().is_some_and(|first| {
+                    self.set.active_with(signer) == Some(first.certificate.statement.device)
+                })
+            }
+            Some(ground) => self
+                .set
+                .device(device)
+                .is_some_and(|d| ground.confirms(owner, device, &d.current_key(), at)),
+            None => false,
         }
     }
 
@@ -928,7 +1092,10 @@ impl<'a> History<'a> {
             }
             Some(IdentityRecord::Settlement(settlement)) => self.settle(settlement),
             Some(record @ IdentityRecord::Recovery { announcement, .. })
-                if announcement.statement.proposed_at <= entry.sequenced_at =>
+                if !announcement
+                    .statement
+                    .proposed_at
+                    .is_ahead_of(entry.sequenced_at) =>
             {
                 self.recover(record)
             }
@@ -938,7 +1105,10 @@ impl<'a> History<'a> {
 
     /// Whether the recovery code is void here.
     fn void(&self) -> bool {
-        self.void_since.is_some_and(|since| since < self.position)
+        self.voids
+            .range(..self.position)
+            .next_back()
+            .is_some_and(|since| *since > self.restored)
     }
 
     fn code_awaited(&self, rotation: &crate::RecoveryKeyRotation) -> Option<Tried> {
@@ -949,13 +1119,13 @@ impl<'a> History<'a> {
         }
     }
 
-    /// Take on what a device and the recovery code decided together. The removal stands also where the
-    /// code cannot change any more. The code never changes where that device was removed before.
+    /// The code and a surviving device agreed to a single decision (§4.6).
+    /// Neither half counts if the code cannot rotate or the removal fails.
     fn settle(&mut self, settlement: &RecoverySettlement) -> Tried {
         let target = settlement.removed();
         let gone = (self.set.device(target))
             .map_or(self.set.removed_ahead(target), |device| !device.is_active());
-        if gone || self.void() {
+        if gone || (self.void() && settlement.rotation.statement.role.is_none()) {
             return Tried::Never;
         }
         if let Some(why) = self.code_awaited(&settlement.rotation.statement) {
@@ -970,10 +1140,15 @@ impl<'a> History<'a> {
         if code.is_none_or(|code| settlement.check(&self.set, &code).is_err()) {
             return Tried::Never;
         }
+        let before = self.clone();
+        for change in &settlement.changes() {
+            if !matches!(self.checked(change, None), Tried::Counts) {
+                *self = before;
+                return Tried::Never;
+            }
+        }
         self.used_code = Some(self.position);
-        let [rotation, removal] = settlement.changes();
-        self.change(&rotation, None);
-        self.change(&removal, None)
+        Tried::Counts
     }
 
     /// Let in the device that the recovery `record` brings, and put the next code in force with it.
@@ -1016,13 +1191,19 @@ impl<'a> History<'a> {
         {
             return Err(never("the identity has used that device key already"));
         }
-        let signer = self.set.recovery_key().ok_or(None)?;
+        let code_key = self.set.recovery_key().ok_or(None)?;
+        let signer = code
+            .rotation
+            .statement
+            .role
+            .as_ref()
+            .map_or(code_key, |role| role.mandate.delegate);
         if self.contradicted {
             return Err(never(
                 "its journal names another first recovery code than this device was told",
             ));
         }
-        if self.void() {
+        if self.void() && code.rotation.statement.role.is_none() {
             return Err(never("the device that decides ended the recovery code"));
         }
         if code.signer != signer || !self.set.code_may_follow(&code.rotation.statement) {
@@ -1034,7 +1215,7 @@ impl<'a> History<'a> {
             return Err(never("no recovery announcement"));
         };
         let admitted = DeviceSetChange::Admitted {
-            proof: crate::DeviceProof::Recovery(Box::new(announcement.clone())),
+            proof: crate::DeviceProof::recovery(announcement, &code.rotation.statement),
             certificate: certificate.clone(),
             signer,
         };
@@ -1209,6 +1390,9 @@ impl<'a> History<'a> {
                     (self.set).rotate_recovery_key(rotation.clone(), *device_signature, signer);
                 if changed.is_err() {
                     return Tried::Never;
+                }
+                if rotation.statement.controllers.is_some() || rotation.statement.role.is_some() {
+                    self.restored = self.position;
                 }
                 self.facts.recovery_changes.push(RecoveryChange {
                     after_certificates,

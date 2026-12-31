@@ -1219,6 +1219,8 @@ fn spent(
         rtk_crypto::KeyClass::RecoverySigner,
     );
     let rotation = rtk_identity::RecoveryKeyRotation {
+        role: None,
+        controllers: None,
         backup_key: None,
         principal: device.principal,
         new_key: next.verifying_key(),
@@ -1399,16 +1401,16 @@ async fn decided_removal(env: Env) {
         compromised_since: None,
         requested_at: now(),
     };
-    let confirmed = |signer: &Identity, removed: &Identity, decision, channel| {
+    let signed_until = |signer: &Identity, removed: &Identity, decision, channel, expiry| {
         let proposal = Proposal {
             id: rtk_types::ProposalId::from_bytes(random16()),
             class: CeremonyClass::DeviceLinking,
             principal,
             decision: Vec::new(),
             created_at: now(),
-            expiry: now(),
+            expiry,
         };
-        let shown = render_device_removal(principal, removed.device);
+        let shown = render_device_removal(principal, removed.device, expiry);
         let confirmation = CeremonyConfirmation {
             proposal: proposal.id,
             class: proposal.class,
@@ -1417,9 +1419,23 @@ async fn decided_removal(env: Env) {
             channel,
             // Whoever signs says that it is the device to be removed.
             device: phone.device,
-            confirmed_at: now(),
+            confirmed_at: now()
+                .checked_sub(rtk_types::DurationMs::from_mins(1))
+                .unwrap(),
         };
-        RemovalGround::Confirmed(Box::new(Signed::sign(confirmation, &signer.key).unwrap()))
+        RemovalGround::Confirmed {
+            confirmation: Box::new(Signed::sign(confirmation, &signer.key).unwrap()),
+            expiry,
+        }
+    };
+    let confirmed = |signer: &Identity, removed: &Identity, decision, channel| {
+        signed_until(
+            signer,
+            removed,
+            decision,
+            channel,
+            now().saturating_add(rtk_types::DurationMs::from_mins(5)),
+        )
     };
     let (yes, apart) = (CeremonyDecision::Confirm, CeremonyChannel::SeparateDevice);
     let mut stolen = Client::connect(broker.addr, &env.ca, &further).await;
@@ -1427,6 +1443,7 @@ async fn decided_removal(env: Env) {
     assert_eq!(refused(&reply), Outcome::SeparationRequired);
     // Nor by journaling the removal itself, which revokes the device as well.
     let removal = rtk_identity::DeviceSetRemoval {
+        ground: None,
         principal,
         device: phone.device,
         removed_at: now(),
@@ -1442,7 +1459,14 @@ async fn decided_removal(env: Env) {
         })
         .await;
     assert_eq!(refused(&reply), Outcome::SeparationRequired);
+    let expired = signed_until(&phone, &phone, yes, apart, now());
+    let mut extended = expired.clone();
+    if let RemovalGround::Confirmed { expiry, .. } = &mut extended {
+        *expiry = now().saturating_add(rtk_types::DurationMs::from_mins(5));
+    }
     for ground in [
+        expired,
+        extended,
         // The principal did not begin on it, so no administrator speaks through it.
         RemovalGround::Administrator,
         // Its own key under the phone's name, and the phone's word about something else.
@@ -1653,6 +1677,7 @@ async fn appealed(env: Env) {
     // The broker journals what the remover signed with the revocation, and takes it from nobody else.
     let decided = |signer: &rtk_crypto::SigningKey| {
         let removal = DeviceSetRemoval {
+            ground: None,
             principal,
             device: founder.device,
             removed_at: now(),
@@ -1719,11 +1744,16 @@ async fn appealed(env: Env) {
     )
     .unwrap();
     let object = |device: &Identity, change| {
-        let veto = DeviceControllerVeto { principal, change };
+        let veto = DeviceControllerVeto {
+            signer: device.key.verifying_key(),
+            principal,
+            change,
+        };
         RecoveryAppeal::Object(Signed::sign(veto, &device.key).unwrap())
     };
     let remove = |device: &Identity, removed: &Identity| {
         let removal = DeviceSetRemoval {
+            ground: None,
             principal,
             device: removed.device,
             removed_at: now(),
@@ -1736,6 +1766,7 @@ async fn appealed(env: Env) {
     let digest = event.digest().unwrap();
     // What the recovered device itself journals against its recovery is no objection.
     let own = DeviceControllerVeto {
+        signer: thief.key.verifying_key(),
         principal,
         change: digest,
     };
@@ -1888,6 +1919,7 @@ async fn objects(
     )
     .unwrap();
     let veto = rtk_identity::DeviceControllerVeto {
+        signer: by.key.verifying_key(),
         principal: by.principal,
         change: event.digest().unwrap(),
     };
@@ -2131,6 +2163,8 @@ async fn recovery_codes(env: Env) {
     let fresh = || env.org.device_of(other.principal);
     let (code, next) = (recovery_code(), recovery_code());
     let rotation = rtk_identity::RecoveryKeyRotation {
+        role: None,
+        controllers: None,
         backup_key: None,
         principal: other.principal,
         new_key: next.verifying_key(),
@@ -2191,16 +2225,20 @@ async fn recovery_settled(env: Env) {
     let settled = recovery_code();
     let (principal, device) = (founder.principal, first.device);
     let consent = DeviceSetRecoveryRemoval {
+        role: None,
         principal,
         device,
         removed_at: now(),
     };
     let removal = DeviceSetRemoval {
+        ground: None,
         principal,
         device,
         removed_at: now(),
     };
     let rotation = RecoveryKeyRotation {
+        role: None,
+        controllers: None,
         backup_key: None,
         principal,
         new_key: settled.verifying_key(),
@@ -2282,6 +2320,7 @@ async fn unreadable(env: Env) {
     let stranger = env.org.identity();
     let mut session = Client::connect(broker.addr, &env.ca, &founder).await;
     let veto = rtk_identity::DeviceControllerVeto {
+        signer: founder.key.verifying_key(),
         principal: stranger.principal,
         change: [7; 32],
     };
@@ -2299,9 +2338,21 @@ async fn unreadable(env: Env) {
         assert_eq!(refused(&reply), Outcome::Malformed);
     }
     let own = rtk_identity::DeviceControllerVeto {
+        signer: founder.key.verifying_key(),
         principal: founder.principal,
         change: [7; 32],
     };
+    let invalid = rtk_proto::Signed::sign(own.clone(), &stranger.key).unwrap();
+    assert_eq!(
+        offered(
+            &env,
+            &mut session,
+            rtk_identity::IdentityRecord::DeviceVeto(invalid),
+            false
+        )
+        .await,
+        Err(Outcome::SignatureInvalid)
+    );
     let own = rtk_proto::Signed::sign(own, &founder.key).unwrap();
     let own = rtk_identity::IdentityRecord::DeviceVeto(own);
     offered(&env, &mut session, own, false).await.unwrap();
@@ -2397,6 +2448,7 @@ async fn recovered_twice(env: Env) {
     )
     .unwrap();
     let veto = DeviceControllerVeto {
+        signer: first.key.verifying_key(),
         principal,
         change: event.digest().unwrap(),
     };
@@ -3644,6 +3696,8 @@ async fn reversed_changes(env: Env) {
     journaled(&env, &mut session, record).await;
     let change = |from: &rtk_crypto::SigningKey, to: &rtk_crypto::SigningKey| {
         let rotation = rtk_identity::RecoveryKeyRotation {
+            role: None,
+            controllers: None,
             backup_key: None,
             principal: founder.principal,
             old_key: Some(from.verifying_key()),
@@ -3887,6 +3941,8 @@ async fn recorded_codes(env: Env) {
         .unwrap();
     // This correctly signed rotation predates the change that brought its signer.
     let rotation = rtk_identity::RecoveryKeyRotation {
+        role: None,
+        controllers: None,
         backup_key: None,
         principal,
         old_key: Some(next.verifying_key()),

@@ -53,6 +53,73 @@ fn with_roles(
     Ok(next)
 }
 
+/// Use a fresh witnessed lookup to renew a contact already known to this
+/// device. A signature alone cannot replace the trusted history or the pinned root.
+pub(crate) fn from_lookup(ctx: &Ctx<'_>, facts: &mut crate::PrincipalFacts) -> Result<()> {
+    use rtk_kt::KtAttribute;
+    let principal = facts.principal();
+    if !ctx.tx.exists(kind::SINGLETON, IDENTITY)? || principal == ctx.principal()? {
+        return Ok(());
+    }
+    let Some(proof) = facts.newest_lookup() else {
+        return Ok(());
+    };
+    let entry = &proof.lookup.entry;
+    let [next] = entry.credentials.as_slice() else {
+        return Ok(());
+    };
+    if !replaces(&facts.credential.statement, next, ctx.now) {
+        return Ok(());
+    }
+    let Some(held) = crate::facts::load(ctx.tx, principal)? else {
+        return Ok(());
+    };
+    let log = crate::partner::log_of(ctx.tx, &ctx.inner.trust, held.credential.statement.org)?;
+    let Ok(entry) = crate::receive::verdict(log.principal_entry(ctx, principal, proof))? else {
+        return Ok(());
+    };
+    let mut signature = None;
+    let mut authority = None;
+    for attribute in &entry.attributes {
+        match attribute {
+            KtAttribute::CredentialSignature(sig) if signature.is_none() => signature = Some(*sig),
+            KtAttribute::CredentialIssuer(bytes) if authority.is_none() => {
+                let Ok(issuer) = rtk_codec::from_slice(bytes) else {
+                    return Ok(());
+                };
+                authority = Some(issuer);
+            }
+            KtAttribute::CredentialSignature(_) | KtAttribute::CredentialIssuer(_) => return Ok(()),
+            _ => {}
+        }
+    }
+    let (Some(signature), Some(authority)) = (signature, authority) else {
+        return Ok(());
+    };
+    let renewal = CredentialRenewal {
+        credential: rtk_proto::Signed {
+            statement: next.clone(),
+            signature,
+        },
+        authority,
+    };
+    let root = crate::trust::root(ctx, held.credential.statement.org)?;
+    if renewal
+        .verify(&held.credential.statement, &root, ctx.now)
+        .is_ok()
+    {
+        rtk_env::log::note!(
+            Info,
+            rtk_env::log::Step::Admission,
+            "verified a contact renewal from a witnessed lookup and the pinned organization root",
+            principal
+        );
+        facts.credential = renewal.credential;
+        facts.authority = renewal.authority;
+    }
+    Ok(())
+}
+
 /// Take on `renewal` where it renews the credential held for its principal; `false` where it
 /// changes nothing or does not check.
 fn adopt(ctx: &Ctx<'_>, renewal: &CredentialRenewal) -> Result<bool> {

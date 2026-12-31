@@ -714,7 +714,7 @@ async fn long_journal(state: &std::path::Path) {
     let client = rtk_sdk::BrokerClient::start_bootstrap(endpoint.clone(), connector);
     client.connected(WAIT).await.unwrap();
     let host = rtkd_core::second_device::host_mark(runtime.principal());
-    for n in 0..14 {
+    for n in 0..196 {
         let mut classes = rtkd_core::platform::device_classes(runtime.device());
         classes.unmediated_paths = [format!("path-{n}-{}", "x".repeat(32 * 1024))].into();
         endpoint
@@ -723,7 +723,7 @@ async fn long_journal(state: &std::path::Path) {
             .unwrap();
     }
     let notices = endpoint.identity_notices().await.unwrap();
-    assert!(rtk_codec::to_vec(&notices).unwrap().len() > 384 * 1024);
+    assert!(rtk_codec::to_vec(&notices).unwrap().len() > 6 * 1024 * 1024);
     client.close().await;
     broker.shutdown().await;
 }
@@ -788,7 +788,8 @@ impl Person {
         });
         let handover = text(&admitted, "handover");
         if matches!(case, Link::LongJournal) {
-            assert!(handover.len() > 512 * 1024);
+            assert!(handover.len() > 8 * 1024 * 1024);
+            assert!(admitted.get("handover_next").is_none());
             let state = phone.state.to_str().unwrap();
             let mut interrupted =
                 Client::start(phone.command(&rtkd, &["device", "finish", "--state-dir", state]));
@@ -930,6 +931,10 @@ impl Person {
             device.command(&self.rtkd, &["recovery", "use", "--state-dir", state]),
         ));
         client.say(text(&ask, "handover"));
+        let comparison = client.next();
+        assert!(text(&comparison, "rendered").contains(text(&ask, "code")));
+        assert!(!device.state.join("remote-broker.rce").exists());
+        client.say(text(&comparison, "code"));
         let rendered = client.next();
         assert!(
             text(&rendered, "rendered").contains(&self.principal),
@@ -1190,7 +1195,8 @@ fn a_long_journal_reaches_both_a_linked_and_a_replacing_device() {
     let next = person.recover("next", &person.written);
     person.home.clock.pass(73 * HOUR);
     let (admitted, finished) = person.ask(&next);
-    assert!(text(&admitted, "handover").len() > 512 * 1024);
+    assert!(text(&admitted, "handover").len() > 8 * 1024 * 1024);
+    assert!(admitted.get("handover_next").is_none());
     assert_eq!(finished["controllers"].as_array().unwrap().len(), 2);
     person.decides(&next.device);
     person.home.stop();
@@ -1316,6 +1322,43 @@ fn a_person_who_lost_the_device_that_decides_gets_another_with_their_code() {
             .any(|device| device == text(&current, "device"))
     );
     person.decides(&last.device);
+    person.home.stop();
+}
+
+/// §4.6. With the original sheet lost, the phone's controllers and the
+/// daemon jointly replace it. A restart must preserve which sheet counts.
+#[test]
+fn controllers_replace_a_lost_code_on_a_separate_device() {
+    let mut person = Person::new();
+    person.decides(&person.phone);
+    let ask = person.home.done(None, &["enroll", "--change-code"]);
+    let mut client = Client::start(person.phone.command(
+        &person.rtkd,
+        &[
+            "recovery",
+            "change-by-controllers",
+            "--state-dir",
+            person.phone.state.to_str().unwrap(),
+        ],
+    ));
+    client.say(text(&ask, "handover"));
+    let confirm = client.next();
+    assert!(text(&confirm, "rendered").contains(&person.principal));
+    client.say(text(&confirm, "code"));
+    let (sheet, proof) = client.writes_down();
+    let changed = person.home.done(
+        None,
+        &["enroll", "--changed-code", text(&proof, "handover")],
+    );
+    assert!(text(&changed, "note").contains("counts from now on"));
+    person.home.stop();
+    person.home.start();
+    let stolen = person.takes("stolen", &person.written);
+    let admit = ["enroll", "--admit-recovery", stolen.admission.as_str()];
+    assert_ne!(person.home.rtk(None, &admit).0["status"], "completed");
+    let next = person.recover("next", text(&sheet, "code"));
+    person.home.clock.pass(73 * HOUR);
+    person.decides(&next.device);
     person.home.stop();
 }
 

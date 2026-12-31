@@ -911,6 +911,7 @@ impl Member {
         };
         let credential = Signed::sign(
             PrincipalCredential {
+                recovery_receipts: Vec::new(),
                 external_roles: Vec::new(),
                 enrollment_passkey: None,
                 reissued: matches!(origin, EnrollmentOrigin::Reissued),
@@ -1345,6 +1346,7 @@ pub async fn sponsor(pki: &Pki, human: &Member, agent: &mut Member, seed: u64) -
         after_certificates: 2,
         removal: Signed::sign(
             rtk_identity::DeviceSetRemoval {
+                ground: None,
                 principal: agent.principal,
                 device: agent.device,
                 removed_at: pki.now(),

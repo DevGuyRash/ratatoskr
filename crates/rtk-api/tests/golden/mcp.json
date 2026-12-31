@@ -3262,6 +3262,7 @@
         "SuccessorAction": {
           "description": "§25 F4. Sign at either endpoint, verify the two signatures, or publish at the old issuer.",
           "enum": [
+            "prepare",
             "sign",
             "verify",
             "publish"
@@ -4363,6 +4364,9 @@
             "discoverability": {
               "$ref": "#/$defs/Discoverability"
             },
+            "external_rejoin": {
+              "type": "boolean"
+            },
             "history_policy": {
               "$ref": "#/$defs/HistoryPolicy",
               "default": "none"
@@ -4742,6 +4746,9 @@
         },
         "discoverability": {
           "$ref": "#/$defs/Discoverability"
+        },
+        "external_rejoin": {
+          "type": "boolean"
         },
         "history_policy": {
           "$ref": "#/$defs/HistoryPolicy",
@@ -6294,6 +6301,9 @@
             "discoverability": {
               "$ref": "#/$defs/Discoverability"
             },
+            "external_rejoin": {
+              "type": "boolean"
+            },
             "history_policy": {
               "$ref": "#/$defs/HistoryPolicy",
               "default": "none"
@@ -7558,6 +7568,9 @@
             },
             "discoverability": {
               "$ref": "#/$defs/Discoverability"
+            },
+            "external_rejoin": {
+              "type": "boolean"
             },
             "history_policy": {
               "$ref": "#/$defs/HistoryPolicy",
@@ -19152,6 +19165,9 @@
             },
             "discoverability": {
               "$ref": "#/$defs/Discoverability"
+            },
+            "external_rejoin": {
+              "type": "boolean"
             },
             "history_policy": {
               "$ref": "#/$defs/HistoryPolicy",
@@ -34035,6 +34051,24 @@
               },
               "required": [
                 "step"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "Fetch the next page of the same handover using its opaque cursor.",
+              "properties": {
+                "cursor": {
+                  "type": "string"
+                },
+                "step": {
+                  "const": "handover-page",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "step",
+                "cursor"
               ],
               "type": "object"
             },

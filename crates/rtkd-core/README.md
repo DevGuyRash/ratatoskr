@@ -192,7 +192,9 @@ Do this when somebody may have seen the code, while you still have it and your d
 3. On the daemon's machine, run `rtk enroll --changed-code <handover>` with what it printed. If it was cut off, the same command goes on. If another change has since replaced that code, the reply warns you to keep your codes and backups.
 4. Once that says that the new code counts, make a new backup with it, and only then destroy the old code and the old backups. The old code still opens the backups made with it, and the new one does not.
 
-It takes effect at once and nobody has to wait, because it needs the old code and a device of yours together. If a recovery with the old code was announced before, that one counts and this is refused: object to it.
+If you lost the code, in step 2 run `rtkd recovery change-by-controllers --state-dir PATH` on the device holding your controller keys. The current set must meet its change threshold and be uncontested. The device from step 1 still has to agree in step 3.
+
+The change takes effect when recorded. If a recovery with the old code was announced first, object to that recovery.
 
 ## Keeping your recovery code under a security key
 
@@ -203,14 +205,14 @@ A FIDO2 security key can keep the code beside the paper (PRD §4.6, §4.11). It 
 
 The file holds the code you typed, so after every new code seal that one. If the key is lost or stolen, change the code: what the file holds counts no more. If the key was your only copy and you lose it together with your devices, your identity cannot be recovered; the command says so before it writes the file.
 
-An OpenPGP card keeps the code in the way you use it already: encrypt the text with `gpg --encrypt` to the card's key on such a device, and type into `rtkd recovery` what `gpg --decrypt` shows. A key in an HSM or a cloud KMS cannot recover you (`docs/FOLLOWUPS.md`).
+An OpenPGP key or a hardware signing key can also authorize recovery independently until its role expires. See [Independent recovery signer](../../docs/operations.md#independent-recovery-signer-46-411) for enrollment and the `--signer` option. Keep the original code for old backups.
 
 ## Replacing the device that decides for you
 
 Only your [second device](#second-device) confirms what a person has to decide. If it is lost, the recovery code puts another in its place (PRD §4.6, §12.9):
 
-1. On the daemon's machine, run `rtk enroll --recover-device`. It prints a `handover`.
-2. On the new device, run `rtkd recovery use --state-dir DIR` with that text on its input, and type the code. It makes its own keys, shows the code that replaces the one you typed, and prints a `handover` after you confirmed. Keep both codes until step 3 says that the recovery is announced: until then the old one counts, and from then on the new one.
+1. On the daemon's machine, run `rtk enroll --recover-device`. It prints a `handover` and a comparison `code`.
+2. On the new device, run `rtkd recovery use --state-dir DIR` with that text on its input. Compare the displayed groups with the code on the daemon. Stop if they differ. If they match, type the separate confirmation code shown on the new device, then your recovery code when prompted. It makes its own keys, shows the code that replaces the one you typed, and prints a `handover` after you confirmed. Keep both codes until step 3 says that the recovery is announced: until then the old one counts, and from then on the new one.
 3. On the daemon's machine, run `rtk enroll --admit-recovery <handover>`. If somebody else's daemon enrolled you, this prints an `admission`: that person runs the same command with it, and only that announces the recovery. What comes out goes to the new device.
 4. On the new device, run `rtkd recovery finish --state-dir DIR` with that text on its input. It says until when others can object.
 

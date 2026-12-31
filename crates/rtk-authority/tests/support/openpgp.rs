@@ -355,3 +355,16 @@ fn sign_binary<S: PgpSigner>(rng: &mut SeededRng, signer: &S, bytes: &[u8]) -> S
     .unwrap()
     .signature
 }
+
+/// Sign with the primary generated at the start of this same seeded fixture.
+#[allow(dead_code)]
+pub fn recovery_signature(
+    seed: u64,
+    mandate: &rtk_identity::RecoveryMandate,
+) -> rtk_proto::ControllerSignature {
+    let mut rng = SeededRng::from_u64(seed);
+    let (_, secret) = primary_key(&mut rng);
+    let bytes = signed_bytes(rtk_identity::RECOVERY_MANDATE, mandate).unwrap();
+    let signature = armored(sign_binary(&mut rng, &secret, &bytes));
+    rtk_proto::ControllerSignature::OpenPgp(signature.into_bytes())
+}

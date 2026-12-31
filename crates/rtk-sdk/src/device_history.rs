@@ -182,7 +182,18 @@ pub(crate) fn derive(
     let mut visits = journal.len();
     let first = crate::first_code::in_force(ctx, &held, &journal)?;
     // What an objection leads to also depends on who held the controllers.
-    if !journal.iter().filter_map(record_in).any(objects) {
+    if !journal.iter().filter_map(record_in).any(|r| {
+        matches!(r, IdentityRecord::DeviceSet(DeviceSetChange::RecoveryRotated{rotation,..}) if rotation.statement.controllers.is_some()) ||
+        matches!(r, IdentityRecord::BindingEvidence{..} | IdentityRecord::BindingRevocation{..}) || objects(r)
+            || matches!(
+                r,
+                IdentityRecord::Posture {status:Some(_),..} | IdentityRecord::DeviceStanding(_)
+                    | IdentityRecord::Recovery {
+                        controllers: Some(_),
+                        ..
+                    }
+            )
+    }) {
         journal.retain(|entry| decides(&entry.event));
     }
     let start = PrincipalFacts {

@@ -567,7 +567,7 @@ impl Endpoint {
                 let Some(grant) = issuance.grants.first() else {
                     continue;
                 };
-                if grant.grantee != me || grant.issued_at > at || grant.expiry <= at {
+                if grant.grantee != me || grant.issued_at.is_ahead_of(at) || grant.expiry <= at {
                     continue;
                 }
                 if let Some(device) = device {

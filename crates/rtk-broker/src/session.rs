@@ -65,6 +65,7 @@ pub(crate) fn is_core(cap: &str, op: &str) -> bool {
                 | crate::succession::INSTALLED
                 | crate::succession::FILES
                 | crate::succession::fresh::SETTLE
+                | crate::endpoint_state::REJOIN_POINT
                 | "endpoint.checkpoint"
                 | "endpoint.feeds"
                 | crate::report_tag::CHECK
@@ -3438,6 +3439,7 @@ where
             caps::SIGNATURE_BINDING,
             "endpoint.register"
             | "endpoint.startup"
+            | crate::endpoint_state::REJOIN_POINT
             | "endpoint.checkpoint"
             | crate::endpoint_state::OBSERVE_SPACE,
         ) => Ok(vec![
@@ -5377,6 +5379,11 @@ pub fn spaces_of(frame: &Frame) -> Option<Vec<SpaceId>> {
             };
             *space
         }
+        (caps::SIGNATURE_BINDING, crate::endpoint_state::REJOIN_POINT) => {
+            let query: Signed<crate::endpoint_state::RejoinQuery> =
+                wire::decode(&frame.body).ok()?;
+            query.statement.space
+        }
         (caps::SIGNATURE_BINDING, "endpoint.checkpoint") => {
             let query: Signed<rtk_proto::GenerationExchange> = wire::decode(&frame.body).ok()?;
             query.statement.current.statement.space
@@ -5780,7 +5787,8 @@ pub(crate) fn envelope_of(
     let envelope = crate::mls::read_envelope(mls)?;
     if envelope.space != header.statement.space
         || envelope.authenticated_data != header.aad()?
-        || envelope.sender == Some(crate::mls::SenderType::NewMemberCommit)
+        || (envelope.sender == Some(crate::mls::SenderType::NewMemberCommit)
+            && envelope.content_type != crate::mls::ContentType::Commit)
     {
         return Err(BrokerError::refused(Outcome::SignatureInvalid));
     }

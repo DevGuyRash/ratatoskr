@@ -423,7 +423,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             || c.class != proposal.class
             || c.decision != CeremonyDecision::Confirm
             || c.confirmed_at < proposal.created_at
-            || c.confirmed_at > now
+            || c.confirmed_at.is_ahead_of(now)
             || now >= proposal.expiry
             || c.rendered != rtk_proto::rendered_digest(proposal, rendered)?
         {

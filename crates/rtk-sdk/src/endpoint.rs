@@ -521,6 +521,7 @@ pub(crate) fn install(
         Some(_) if !sponsored => {}
         _ => facts::record(ctx.tx, &ctx.inner.trust, ctx.now, facts)?,
     }
+    crate::blocks::installed(ctx, credential.principal_id)?;
     ctx.tx.put(kind::SINGLETON, IDENTITY, identity)
 }
 
@@ -1143,9 +1144,10 @@ impl Endpoint {
     /// chain from KT, with KT inclusion evidence for its devices). What they say beyond what is
     /// recorded counts behind the principal's identity journal, as far as it checks there. Facts that
     /// say only less are refused, and those with another first device or first recovery code.
-    pub async fn record_principal(&self, facts: PrincipalFacts) -> Result<()> {
+    pub async fn record_principal(&self, mut facts: PrincipalFacts) -> Result<()> {
         let org = facts.credential.statement.org;
         self.run_changed(move |ctx| {
+            crate::credential_renewal::from_lookup(ctx, &mut facts)?;
             match crate::device_history::take_card(ctx, facts, |facts| {
                 facts::record(ctx.tx, &ctx.inner.trust, ctx.now, facts)
             }) {

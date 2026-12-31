@@ -53,6 +53,7 @@ pub struct EndpointRuntime {
     /// What this device asks to be when it enrolls.
     enrolls_as: EnrollAs,
     // The live adapter view also supplies the signed member declaration (§17.1).
+    pub(crate) handover: Arc<std::sync::Mutex<Option<crate::device_handover::Pages>>>,
     pub(crate) adapters: Arc<std::sync::Mutex<Option<Arc<crate::agent::Adapters>>>>,
     device: DeviceId,
     release: SigningKey,
@@ -899,6 +900,7 @@ impl EndpointRuntime {
                 .collect::<Result<Vec<_>>>()?;
             let credential = Signed::sign(
                 PrincipalCredential {
+                    recovery_receipts: Vec::new(),
                     external_roles: Vec::new(),
                     enrollment_passkey: None,
                     reissued: false,
@@ -1045,6 +1047,7 @@ impl EndpointRuntime {
             enrollment: None,
             enrolls_as: EnrollAs::Agent,
             adapters: Default::default(),
+            handover: Default::default(),
             device: endpoint.device(),
             endpoint,
             release,
@@ -1334,6 +1337,50 @@ impl EndpointRuntime {
 
     pub(crate) fn provisioned_operations(&self) -> BTreeSet<String> {
         self.provisioned_operations.clone()
+    }
+
+    /// Contribute each local controller in the current set to the same successor statement.
+    pub(crate) fn sign_successor(
+        &self,
+        set: &rtk_proto::ControllerSet,
+        proof: &mut rtk_identity::SignedSuccessorAttestation,
+    ) -> Result<()> {
+        let keys = self
+            .keystore
+            .as_ref()
+            .ok_or_else(|| Error::denied("controller required"))?;
+        let principal = self.principal();
+        let class = if principal == proof.statement.from_principal {
+            rtk_identity::SUCCESSOR_FROM
+        } else {
+            rtk_identity::SUCCESSOR_TO
+        };
+        let mut signed = false;
+        for name in crate::second_device::CONTROLLER_KEYS {
+            let Some(key) = keys.signing_key(name).map_err(domain)? else {
+                continue;
+            };
+            let material = rtk_proto::KeyMaterial::Ed25519(key.verifying_key());
+            if set.keys().contains(&material) {
+                let signature = key.sign(class, &proof.statement).map_err(domain)?;
+                proof
+                    .contribute(
+                        principal,
+                        &material,
+                        rtk_proto::ControllerSignature::Ed25519(signature),
+                        None,
+                    )
+                    .map_err(domain)?;
+                signed = true;
+                if set.use_threshold() == 1 {
+                    break;
+                }
+            }
+        }
+        if !signed {
+            return Err(Error::denied("use prepare for an external controller"));
+        }
+        Ok(())
     }
 
     /// The controller key this installation holds in `set`, when one key may use it.

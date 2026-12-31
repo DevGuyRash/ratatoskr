@@ -90,6 +90,7 @@ fn says_the_same(held: &PrincipalCredential, next: &PrincipalCredential) -> bool
                 issued_at: next.issued_at,
                 expiry: next.expiry,
                 handle: next.handle.clone(),
+                recovery_receipts: next.recovery_receipts.clone(),
                 external_roles: next.external_roles.clone(),
                 objection_windows: next.objection_windows.clone(),
                 ..held.clone()

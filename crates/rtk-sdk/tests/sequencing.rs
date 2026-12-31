@@ -905,6 +905,7 @@ async fn what_an_item_teaches_is_taken_up_after_it_and_never_applies_it_again() 
         .posture(&alice.endpoint, 2, rtk_types::EnforcementClass::X0)
         .await;
     let event = rtk_identity::IdentityEvent::Record(rtk_identity::IdentityRecord::Posture {
+        status: None,
         principal: alice.principal,
         declaration: rtk_codec::to_vec(&declared).unwrap(),
     })

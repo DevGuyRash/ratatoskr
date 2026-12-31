@@ -50,7 +50,7 @@ pub enum SenderType {
     External,
     /// A new member's proposal.
     NewMemberProposal,
-    /// A new member's external commit (never accepted: external joins are refused).
+    /// An external commit. Only a member replacing its own leaf may submit one (§4.6).
     NewMemberCommit,
 }
 

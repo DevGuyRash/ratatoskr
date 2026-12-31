@@ -252,7 +252,7 @@ impl Endpoint {
     pub async fn unsaved_recovery_code(&self) -> Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
         self.run(|ctx| {
             let principal = ctx.principal()?;
-            if !unreleased(ctx, principal)? {
+            if !unreleased(ctx, principal)? || crate::first_code::foreign(ctx)?.is_some() {
                 return Ok(None);
             }
             let key = ctx
@@ -302,14 +302,14 @@ impl Endpoint {
                     ctx.tx.delete("recovery-code", principal.as_bytes())?;
                     return Ok(false);
                 }
-                let facts = crate::facts::load(ctx.tx, principal)?
-                    .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
                 let rotation = rtk_identity::RecoveryKeyRotation {
+                    role: None,
+                    controllers: None,
                     principal,
                     new_key: next,
                     backup_key: backup_key.map(Box::new),
                     old_key: Some(key),
-                    rotated_at: facts.next_change_at(ctx.now),
+                    rotated_at: ctx.now,
                 };
                 let keys = ctx.inner.keys();
                 let device_signature = keys
@@ -354,12 +354,15 @@ impl Endpoint {
                 .tx
                 .get::<VerifyingKey>(kind::SINGLETON, &marker(principal))?
                 .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+            if crate::first_code::foreign(ctx)?.is_some() || in_force(ctx, principal)? != Some(key)
+            {
+                return Err(Outcome::NotFound.into());
+            }
             // The proposal ID binds both the signer and the exact recipient. Even
             // after expiry, a fresh confirmation can retrieve that same envelope.
             let id = setup(ctx, principal, key, Some(recipient))?.id;
             if !unreleased(ctx, principal)?
-                && (!ctx.tx.exists(kind::RECOVERY_HANDOFF, id.as_bytes())?
-                    || in_force(ctx, principal)? != Some(key))
+                && !ctx.tx.exists(kind::RECOVERY_HANDOFF, id.as_bytes())?
             {
                 return Err(Outcome::NotFound.into());
             }
@@ -479,6 +482,7 @@ impl Endpoint {
                 &confirmation,
                 crate::ceremony::Separation::Required,
             )?;
+            require_current(ctx, principal, key)?;
             take(ctx, principal, key)
         })
         .await
@@ -541,6 +545,7 @@ fn seal(
     key: VerifyingKey,
     recipient: &X25519Public,
 ) -> Result<HpkeEnvelope> {
+    require_current(ctx, principal, key)?;
     if let Some(sealed) = ctx
         .tx
         .get::<HpkeEnvelope>(kind::RECOVERY_HANDOFF, proposal.as_bytes())?
@@ -553,6 +558,20 @@ fn seal(
     ctx.tx
         .put(kind::RECOVERY_HANDOFF, proposal.as_bytes(), &sealed)?;
     Ok(sealed)
+}
+
+fn require_current(ctx: &Ctx<'_>, principal: PrincipalId, key: VerifyingKey) -> Result<()> {
+    // The journal can change between proposal, confirmation and retry.
+    if crate::first_code::foreign(ctx)?.is_some() || in_force(ctx, principal)? != Some(key) {
+        rtk_env::log::note!(
+            Refused,
+            rtk_env::log::Step::Enrollment,
+            "recovery handoff no longer names the confirmed signer",
+            principal
+        );
+        return Err(Outcome::NotAdmitted.into());
+    }
+    Ok(())
 }
 
 /// The recovery signer in force for `principal`, as this endpoint knows it.

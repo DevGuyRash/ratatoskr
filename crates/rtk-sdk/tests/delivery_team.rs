@@ -921,7 +921,7 @@ async fn acceptance_controls_share_evidence_and_dispute_state() {
                         generation: Generation(1),
                         authority: team.bob.principal,
                         evidence: evidence.clone(),
-                        at: team.pki.now(),
+                        at: team.pki.now().saturating_add(DurationMs::from_millis(500)),
                     },
                     &key,
                 )
@@ -1402,7 +1402,7 @@ async fn legacy_acceptance_retains_its_sequenced_time_limit() {
             generation: Generation(1),
             authority: team.carol.principal,
             evidence: vec![AcceptanceEvidence::ArtifactHash([95; 32])],
-            at: team.pki.now().saturating_add(DurationMs::from_millis(500)),
+            at: team.pki.now().saturating_add(DurationMs::from_mins(2)),
         },
         &key,
     )
@@ -3725,6 +3725,7 @@ async fn delayed_acceptance_uses_the_device_set_at_its_sequenced_time() {
         after_certificates: facts.chain.len(),
         removal: rtk_proto::Signed::sign(
             rtk_identity::DeviceSetRemoval {
+                ground: None,
                 principal: team.alice.principal,
                 device: team.alice.device,
                 removed_at: team.pki.now(),
@@ -4155,6 +4156,7 @@ async fn what_a_former_member_did_counts_for_who_reads_it_late() {
         after_certificates: facts.chain.len(),
         removal: rtk_proto::Signed::sign(
             rtk_identity::DeviceSetRemoval {
+                ground: None,
                 principal: team.bob.principal,
                 device: team.bob.device,
                 removed_at: team.pki.now(),

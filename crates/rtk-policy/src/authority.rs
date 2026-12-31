@@ -439,7 +439,7 @@ impl ScopedGrant {
     ) -> bool {
         self.validate_lifetime(registry).is_ok()
             && self.grantee == principal
-            && now >= self.issued_at
+            && !self.issued_at.is_ahead_of(now)
             && now <= self.expiry
     }
 }

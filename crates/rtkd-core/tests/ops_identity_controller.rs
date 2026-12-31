@@ -7469,6 +7469,7 @@ async fn maintenance_upgrades_a_legacy_membership_before_device_loss() {
     let a = api::Api::start(daemon.dir.path(), daemon.runtime.clone()).await;
     let view = api::completed(
         a.call::<ops::SpaceCreate>(&SpaceCreateRequest {
+            external_rejoin: false,
             name: "legacy-membership".into(),
             template: "template.solo".parse().unwrap(),
             confidentiality: rtk_types::Confidentiality::Sealed,

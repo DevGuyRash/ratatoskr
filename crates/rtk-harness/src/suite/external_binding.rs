@@ -144,6 +144,7 @@ fn monitored_binding(rng: &mut SeededRng) -> Result<ExternalRoleBinding, Error> 
     let owner = Principal::from_verified(
         &Signed::sign(
             PrincipalCredential {
+                recovery_receipts: Vec::new(),
                 external_roles: Vec::new(),
                 enrollment_passkey: None,
                 reissued: false,

@@ -216,7 +216,10 @@ where
                 principal: removal.statement.principal,
                 device: removal.statement.device,
             };
-            if target != submit.target || removal.verify(&caller.key).is_err() {
+            if target != submit.target
+                || removal.statement.ground != ground
+                || removal.verify(&caller.key).is_err()
+            {
                 return Err(BrokerError::refused(Outcome::PolicyDenied));
             }
             rtk_identity::IdentityEvent::Record(rtk_identity::IdentityRecord::DeviceSet(
@@ -329,7 +332,11 @@ where
     else {
         return Ok(());
     };
+    let deciding = entry
+        .attributes
+        .contains(&rtk_kt::KtAttribute::DecidingDevice(device));
     let standings = crate::identity::standings(shared, principal).await?;
+    let clock = shared.clone();
     let devices: Vec<_> = entry.devices.iter().map(|held| held.device).collect();
     crate::space::run_compute(shared, move || {
         let mut records = rtk_identity::CustodyRecords::default();
@@ -340,7 +347,7 @@ where
                 records.state(standing.clone());
             }
         }
-        if !records.holds_controllers(device, &set) {
+        if !deciding && !records.holds_controllers(device, &set) {
             return Ok(());
         }
         let decided = match &ground {
@@ -354,29 +361,27 @@ where
             Some(RemovalGround::RecoveryCode) => {
                 recoveries.through(caller).is_none() && recoveries.settled.contains(&device)
             }
-            Some(RemovalGround::Confirmed(confirmation)) => {
-                let said = &confirmation.statement;
-                let shown = rtk_proto::rendered_digest(
-                    &rtk_proto::Proposal {
-                        id: said.proposal,
-                        class: said.class,
-                        principal,
-                        decision: Vec::new(),
-                        created_at: said.confirmed_at,
-                        expiry: said.confirmed_at,
-                    },
-                    &rtk_identity::render_device_removal(principal, device),
-                );
-                said.device == device
-                    && said.decision == rtk_proto::CeremonyDecision::Confirm
-                    && said.channel == rtk_proto::CeremonyChannel::SeparateDevice
-                    && shown.is_ok_and(|shown| shown == said.rendered)
-                    && confirmation.verify(&certificate.device_key).is_ok()
+            Some(ground @ RemovalGround::Confirmed { .. }) => {
+                ground.confirms(principal, device, &certificate.device_key, clock.now())
             }
         };
         if decided {
+            rtk_env::log::note!(
+                Debug,
+                rtk_env::log::Step::Admission,
+                "controller device removal authorized",
+                principal,
+                device
+            );
             Ok(())
         } else {
+            rtk_env::log::note!(
+                Refused,
+                rtk_env::log::Step::Admission,
+                "controller device removal lacks a live decision",
+                principal,
+                device
+            );
             Err(BrokerError::refused(Outcome::SeparationRequired))
         }
     })

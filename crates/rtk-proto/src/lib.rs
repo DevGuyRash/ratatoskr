@@ -210,7 +210,7 @@ pub use header::{
 pub use identity::{
     Admitter, ControllerSet, CredentialRole, CustodianKeyCertificate, DeviceCertificate,
     JoinConsent, KeyMaterial, KeyPackageRef, ObjectionWindows, PasskeyKind, PrincipalCredential,
-    PrincipalKind, SponsoredAdmission,
+    PrincipalKind, RejoinPoint, SponsoredAdmission,
 };
 pub use ids::{BrokerId, ControllerKeyId, LedgerId, RevocationId, SessionId};
 pub use journal::{DedupKey, EntryHash, JournalEntry, JournalHead, Scope, verify_chain};

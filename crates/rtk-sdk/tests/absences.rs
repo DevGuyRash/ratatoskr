@@ -24,6 +24,7 @@ enum Learned {
     Rotation,
     /// The committer's device was removed after the Add.
     CommitterRemoval,
+    RotationBesideRemoval,
 }
 
 /// Whose first certificate was dated 40 days late, by a clock that ran ahead.
@@ -41,6 +42,7 @@ fn removal(member: &Member, at: Timestamp) -> PrincipalFacts {
         after_certificates: facts.chain.len(),
         removal: Signed::sign(
             rtk_identity::DeviceSetRemoval {
+                ground: None,
                 principal: member.principal,
                 device: member.device,
                 removed_at: at,
@@ -72,6 +74,71 @@ fn learned(pki: &Pki, what: &Learned, alice: &Member, carol: &Member) -> Option<
         }
         Learned::Removal => Some(removal(carol, pki.now())),
         Learned::CommitterRemoval => Some(removal(alice, pki.now())),
+        Learned::RotationBesideRemoval => {
+            // A phone removed the committer after the Add, then linked a tablet.
+            // It dated its own rotation before the Add. Learning that rotation
+            // after the tablet tells Bob nothing about the time of the removal.
+            use rtk_crypto::{KeyClass, SeededRng, SigningKey};
+            use rtk_proto::{Admitter, DeviceCertificate};
+            let mut rng = SeededRng::from_u64(alice.seed + 100);
+            let phone = SigningKey::generate(&mut rng, KeyClass::Device);
+            let tablet = SigningKey::generate(&mut rng, KeyClass::Device);
+            let next = SigningKey::generate(&mut rng, KeyClass::Device);
+            let mut facts = alice.facts.clone();
+            let first = facts.chain[0].certificate.statement.clone();
+            let begin = first.issued_at;
+            let linked = |n, by, signer: &SigningKey, key: &SigningKey, issued_at| {
+                let certificate = Signed::sign(
+                    DeviceCertificate {
+                        device: rtk_types::DeviceId::from_bytes([n; 16]),
+                        device_key: key.verifying_key(),
+                        admitted_by: Admitter::Device(by),
+                        issued_at,
+                        ..first.clone()
+                    },
+                    signer,
+                )
+                .unwrap();
+                rtk_sdk::ChainEntry {
+                    proof: rtk_identity::DeviceProof::direct(&certificate, key).unwrap(),
+                    certificate,
+                    signer: signer.verifying_key(),
+                }
+            };
+            let second = linked(152, alice.device, &device_key(alice), &phone, begin);
+            let id = second.certificate.statement.device;
+            facts.chain.push(second);
+            facts.removals.push(rtk_sdk::DeviceRemoval {
+                after_certificates: 2,
+                signed_after: None,
+                signer: phone.verifying_key(),
+                removal: Signed::sign(
+                    rtk_identity::DeviceSetRemoval {
+                        ground: None,
+                        principal: alice.principal,
+                        device: alice.device,
+                        removed_at: pki.now(),
+                    },
+                    &phone,
+                )
+                .unwrap(),
+            });
+            facts
+                .chain
+                .push(linked(153, id, &phone, &tablet, pki.now()));
+            facts.rotations.push(rtk_sdk::KeyRotationRecord {
+                after_certificates: 3,
+                rotation: rtk_identity::DeviceKeyRotation::sign(
+                    alice.principal,
+                    id,
+                    &phone,
+                    &next,
+                    begin.saturating_add(DurationMs::from_millis(1)),
+                )
+                .unwrap(),
+            });
+            Some(facts)
+        }
         Learned::Rotation => {
             let next = rtk_crypto::SigningKey::generate(
                 &mut rtk_crypto::SeededRng::from_u64(alice.seed),
@@ -133,6 +200,9 @@ async fn away_with(seed: u64, away: DurationMs, what: Learned, ahead: Ahead) {
     // The committer sends a newcomer the space's locator key as a message, so Carol is there.
     let c = connect(&carol);
     c.connected(WAIT).await.unwrap();
+    if matches!(what, Learned::RotationBesideRemoval) {
+        clock.advance(DurationMs::from_millis(10));
+    }
     join(&pki, &alice, &a, &carol, space).await;
     c.close().await;
     common::confirm_growth(&alice, space).await;
@@ -171,7 +241,10 @@ async fn away_with(seed: u64, away: DurationMs, what: Learned, ahead: Ahead) {
     assert_eq!(info.state, SpaceState::Active);
     assert!(info.devices.contains(&carol.device));
     // A device that is removed by now says nothing any more, whenever it wrote.
-    if !matches!(what, Learned::CommitterRemoval) {
+    if !matches!(
+        what,
+        Learned::CommitterRemoval | Learned::RotationBesideRemoval
+    ) {
         eventually(&bob.endpoint, || async {
             !bob.endpoint.inbox().await.unwrap().is_empty()
         })
@@ -333,4 +406,14 @@ async fn a_partners_newcomer_after_twenty_eight_days() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_partners_newcomer_after_thirty_one_days() {
     partners_newcomer_after(12_221, DurationMs::from_days(31)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_phones_rotation_does_not_move_a_later_removal_before_the_add() {
+    away_for(
+        12_201,
+        DurationMs::from_hours(5),
+        Learned::RotationBesideRemoval,
+    )
+    .await;
 }

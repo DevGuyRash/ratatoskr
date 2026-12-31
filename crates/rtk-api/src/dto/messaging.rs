@@ -29,6 +29,8 @@ pub const KEEP_LITTLE_WARNING: &str = "Anyone away for more than a day misses th
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SpaceCreateRequest {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub external_rejoin: bool,
     pub name: String,
     #[schemars(with = "Via<CapabilityId>")]
     pub template: CapabilityId,

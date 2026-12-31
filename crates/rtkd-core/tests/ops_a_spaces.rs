@@ -303,6 +303,7 @@ async fn incident_evidence_cannot_start_with_a_zero_floor() {
     let daemon = Daemon::start().await;
     daemon.up().await;
     let mut incident = SpaceCreateRequest {
+        external_rejoin: false,
         template: "template.incident".parse().unwrap(),
         name: "incident evidence".into(),
         retention: rtk_types::RetentionClass::new(rtk_types::DurationMs::ZERO, None),

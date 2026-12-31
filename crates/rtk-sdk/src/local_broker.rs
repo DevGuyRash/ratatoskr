@@ -502,6 +502,7 @@ pub(crate) fn initial_policy(
         .extend(broker_rights(&crate::space::rights(
             &crate::space::LINK_RIGHTS,
         )));
+    policy.external_rejoin = record.group.external_rejoin;
     policy.lock = crate::space::admission_lock(&record.group);
     let mut policy = project_rights(ctx, record, &policy)?;
     // The initial notice precedes the first sealed admission-key distribution.

@@ -248,7 +248,10 @@ pub(crate) fn receive(
     let carrier = crate::receive::message(ctx.tx, carrier.space, carrier.seq)?
         .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
     if signed.statement.authority != sender
-        || signed.statement.at > carrier.annotation.statement.delivered_at
+        || signed
+            .statement
+            .at
+            .is_ahead_of(carrier.annotation.statement.delivered_at)
     {
         return Err(Outcome::PolicyDenied.into());
     }

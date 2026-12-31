@@ -83,6 +83,7 @@ fn device_set_requires_an_enrolled_admitter_and_records_the_signer() {
     );
 
     let removal = DeviceSetRemoval {
+        ground: None,
         principal,
         device: second_id,
         removed_at: Timestamp::from_millis(3),
@@ -129,6 +130,7 @@ fn recorded_device_certificate_remains_valid_after_its_admitter_is_removed() {
     )
     .unwrap();
     let removal = DeviceSetRemoval {
+        ground: None,
         principal,
         device: first_id,
         removed_at: Timestamp::from_millis(3),
@@ -869,6 +871,7 @@ fn one_key_controller_changes_use_sequencing_time_and_never_trust_signed_time() 
     let stranger = SigningKey::generate(&mut rng, KeyClass::Device);
     let stranger_veto = Signed::sign(
         DeviceControllerVeto {
+            signer: stranger.verifying_key(),
             principal,
             change: statement.digest().unwrap(),
         },
@@ -1521,6 +1524,7 @@ fn org_enrollment_is_pinned_and_refused_for_human_principals() {
         IdentityError::NotAdmitted
     );
     let credential = PrincipalCredential {
+        recovery_receipts: Vec::new(),
         external_roles: Vec::new(),
         enrollment_passkey: None,
         reissued: false,
@@ -1606,6 +1610,7 @@ fn recovery_code_signs_admission_and_removal_statements() {
     )
     .unwrap();
     let removal = DeviceSetRecoveryRemoval {
+        role: None,
         principal,
         device: recovered_device,
         removed_at: Timestamp::from_millis(11),
@@ -2425,6 +2430,7 @@ fn recovery_veto_survives_replay_after_the_window() {
     .unwrap();
     let veto = Signed::sign(
         DeviceControllerVeto {
+            signer: device_key.verifying_key(),
             principal,
             change: event.digest().unwrap(),
         },
@@ -2999,6 +3005,7 @@ fn a_removed_device_keeps_every_key_it_owned() {
         new.verifying_key()
     );
     let removal = DeviceSetRemoval {
+        ground: None,
         principal,
         device: second,
         removed_at: at(5),

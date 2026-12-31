@@ -4250,7 +4250,7 @@ pub(crate) fn consent_withdrawn(
     record: &SpaceRecord,
     readmitter: PrincipalId,
 ) -> Result<bool> {
-    let (manifest, _) = crate::ops::consent_config(ctx.tx)?;
+    let manifest = crate::consent::for_decision(ctx)?.manifest;
     let (action, world) = admission_world(
         ctx,
         record.space,
@@ -6367,11 +6367,21 @@ pub(crate) fn commit_accepted(
     };
     let held_growth = record.membership_generation > record.acknowledged_generation;
     let at = annotation.statement.delivered_at;
-    crate::endpoint::with_space_mls(ctx, space, |p, v| {
-        // The consent stood when the commit was sequenced, however late that is learned here.
-        let v = rtk_mls::Validation { now: at, ..*v };
-        Ok(Group::from_space(space).merge_pending(p, signer, &consents, &v, |_| Ok(()))?)
-    })?;
+    if crate::rejoin::external_pending(&record) {
+        if record.pending_commit != Some(entry.id) || !matches!(&**purpose, CommitPurpose::Update) {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        // OpenMLS already finalized the new group. Only its own sequenced commit opens it.
+        record.state = SpaceState::Active;
+        crate::rejoin::readmitted(ctx.tx, space)?;
+        crate::dispatch::returned(ctx, space)?;
+    } else {
+        crate::endpoint::with_space_mls(ctx, space, |p, v| {
+            // The consent stood when the commit was sequenced, however late that is learned here.
+            let v = rtk_mls::Validation { now: at, ..*v };
+            Ok(Group::from_space(space).merge_pending(p, signer, &consents, &v, |_| Ok(()))?)
+        })?;
+    }
     record.pending_commit = None;
     record.cursor = record.cursor.max(seq);
     // The committer acknowledges only its own change. Maintenance must not silently
@@ -6571,6 +6581,9 @@ pub(crate) fn commit_refused(ctx: &mut Ctx<'_>, entry: &outbox::OutboxEntry) -> 
     let mut record = load(ctx.tx, entry.space)?;
     let space = entry.space;
     crate::endpoint::with_space_mls(ctx, space, |p, _| {
+        if crate::rejoin::external_pending(&record) {
+            return Ok(Group::from_space(space).retire(p)?);
+        }
         Ok(Group::from_space(space).discard_pending(p)?)
     })?;
     crate::identity_card::take_held(ctx, entry.id)?;

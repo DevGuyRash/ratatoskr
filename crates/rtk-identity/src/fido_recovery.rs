@@ -102,7 +102,7 @@ pub fn validate_fido_recovery_enrollment(
         || confirmed.class != proposal.class
         || confirmed.decision != CeremonyDecision::Confirm
         || confirmed.confirmed_at < proposal.created_at
-        || confirmed.confirmed_at > now
+        || confirmed.confirmed_at.is_ahead_of(now)
         || now >= proposal.expiry
         || confirmed.rendered
             != rendered_digest(proposal, &enrollment.rendered())

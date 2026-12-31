@@ -212,6 +212,23 @@ enum RecoveryStep {
         #[arg(long)]
         next_signer: Option<PathBuf>,
     },
+    /// Sign an identity veto for the full hexadecimal digest of a pending decision.
+    Veto {
+        #[arg(long)]
+        signer: PathBuf,
+        #[arg(long)]
+        principal: rtk_types::PrincipalId,
+        #[arg(long)]
+        digest: String,
+    },
+    /// Replace a lost code on the separate device holding the controller threshold.
+    ChangeByControllers {
+        #[arg(long)]
+        state_dir: PathBuf,
+        /// Local SSH, OpenPGP or PKCS#11 agent selection, once per external controller.
+        #[arg(long)]
+        controller: Vec<PathBuf>,
+    },
     /// Agree with the code to the removal of a device: the text of `rtk enroll --remove-with-code`
     /// comes on the input, with the code typed after it. Shows the code that replaces it.
     Settle {
@@ -1457,6 +1474,8 @@ fn execute(cli: Cli) -> Result<()> {
                 RecoveryStep::Object { state_dir, remove } => {
                     rtkd_core::appeal::object_here(&state_dir, remove).await
                 }
+                RecoveryStep::Veto {signer,principal,digest} => rtkd_core::recovery::veto_with_signer(&signer,principal,&digest).await,
+                RecoveryStep::ChangeByControllers {state_dir,controller} => rtkd_core::recovery::change_by_controllers(&state_dir,&controller).await,
                 RecoveryStep::Change {
                     sealed,
                     next_signer,

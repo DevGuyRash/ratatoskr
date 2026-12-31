@@ -348,11 +348,21 @@ To authorize a forward, the member runs `rtk handle approve --args '{"principal"
 
 Read `handle_changes` in `rtk space get SPACE` or `rtk space list` for changes of a current member’s name since this device joined. Each event shows the principal, both full names, time and who initiated it. “Renamed by” names the organization. These events arrive when the endpoint learns the change from the witnessed home log. They require no list of shared spaces at the issuing server. For an installation without a domain, members receive a sealed notice from the principal about its own `@local.invalid` name instead.
 
+### Allowing a device to return by itself
+
+Use `rtk space create --name NAME --external-rejoin` to allow the same verified device to replace its leaf after a restore. The device stores a signed copy of the public group information at each epoch. The restored device discards its old MLS secrets and makes an external commit using a fresh leaf. After a missed epoch it asks the sequencer for the signed public tree a known member published. It checks the member, certificates, roster and group policy before replacing its own leaf. If no member has published the current tree yet, the device waits. With the default policy a member with invite rights has to readmit the device.
+
+### Replacing a lost written code
+
+Run `rtk enroll --change-code` on a remaining device. Take the request to the separate device that holds the controller keys and run `rtkd recovery change-by-controllers --state-dir DEVICE`. Check the principal and requesting device before approving. Write down the fresh code and return the handover to the requesting device as for an ordinary code change. This requires the controller change threshold. For each external controller, add `--controller SELECTION` with its local SSH, OpenPGP or PKCS#11 signing agent selection. The device checks the grant against the home log. After an objection window or re-identification, wait for the identity authority to publish its signed statement of the settled set. Keep any old code needed to open older backups until those backups have been replaced.
+
 ### Linking names across organizations
 
 Each organization issues its own principal and handle. On a member device that trusts both home logs, run `rtk handle successor --args @request.json`. Set `action` to `sign`, give the old and new names in `from` and `to`, their IDs in `from_principal` and `to_principal`, and an absolute `expiry` in Unix milliseconds. Omit `forward_until` to share only a statement. To allow a forward, set it to a time no later than expiry or 90 days from the first signature.
 
-Pass the returned `request` privately to the other controller. Check the two names, IDs and times before signing the same request on the other device. A reader can set `action` to `verify` on the returned request and check the statement with the same command. This grants no rights and transfers no memberships. To publish a live forward, the old domain operator sets `action` to `publish` on the two-signature request. This retires the old name permanently. Information published in log history can outlast the forwarding deadline.
+For an external controller, set `action` to `prepare` to obtain the unsigned proof. Decode `request.proof` as `Rce<SignedSuccessorAttestation>`. After checking the statement, sign `signing_bytes(principal)` with the controller key (the SHA-256 digest as the WebAuthn challenge, or the controller namespace for SSH). Call `contribute` with the principal, exact key material, controller signature and, for OpenPGP, the public armored certificate. Encode the updated proof back into the request. Each controller may contribute separately. The command checks the current home logs for both sets and live external roles.
+
+Pass the returned `request` privately to the other controller. Check the two names, IDs and times before signing the same request on the other device. A reader can set `action` to `verify` on the returned request and check the statement with the same command. This grants no rights and transfers no memberships. To publish a live forward, the old domain operator sets `action` to `publish` once both sets have met their use thresholds. This retires the old name permanently. Information published in log history can outlast the forwarding deadline.
 
 ### Check a key
 
@@ -1283,3 +1293,13 @@ Match `detail.authority_events` to `authority` in array order. Each entry gives 
 For `rtk explain device`, check `detail.device.events` for signed admission, key rotation and removal positions. The owner can also match the revocation position to a principal journal head. Other members see only the matching receipts they hold. Generation refers to the latest matching journal entry. A device can participate in many spaces, so check the message or request for the role version in that space. Key and controller explanations report the positions of matching external binding revocations.
 
 Add `--diagram` for Mermaid source. Render it locally. You can diagram your own device offline using its stored facts. A request explanation lists delegation ancestors oldest first and reports a known settlement separately from the amount reserved.
+
+### Carrying a large device approval
+
+For a linked or recovered deciding device, the CLI fetches the complete handover before printing it. Carry the whole line, including the dots, to the device. Native API clients send each returned `handover_next` as the `cursor` of the next `handover-page` enrollment step. Join the `handover` strings with dots in order. There can be up to 128 pages of 512 KiB each. The daemon holds the most recent paged approval in memory. If it restarted or another large approval replaced that one, repeat the original admission with the same answer and start again at the first page.
+
+### Independent recovery signer (§4.6, §4.11)
+
+Bind a recovery signer with the two-way attestation, expiry and signed controller statement supplied to `key bind`. Keep the public request JSON. Check that the role has reached the principal's key log. To use it with `rtkd recovery use` or `rtkd recovery settle`, pass `--signer` a JSON file containing `{"agent_file":"agent.json","binding_file":"binding.json"}`. The files name the external signing agent (OpenPGP or PKCS#11) and the original public key binding request. To object to a controller change, use `rtkd recovery veto --signer <file> --principal <id> --digest <hex>` and submit the result to `identity.veto`.
+
+The external key signs for one action and a temporary signing key. Recovery or settlement also binds the next written code. The old backups still need their original code or backup passphrase. A revoked or expired role cannot authorize a new action, even if the local signing time predates the cutoff.

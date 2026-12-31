@@ -104,7 +104,7 @@ crates/rtk-sdk/src/org_reissue.rs 1
 crates/rtk-sdk/src/outbox.rs 1
 crates/rtk-sdk/src/partner.rs 2
 crates/rtk-sdk/src/push.rs 1
-crates/rtk-sdk/src/receive.rs 12
+crates/rtk-sdk/src/receive.rs 11
 crates/rtk-sdk/src/rejoin.rs 4
 crates/rtk-sdk/src/reminder.rs 3
 crates/rtk-sdk/src/reputation.rs 2
@@ -120,7 +120,7 @@ crates/rtk-sdk/src/secret_word.rs 2
 crates/rtk-sdk/src/space.rs 7
 crates/rtk-sdk/src/space_archive.rs 3
 crates/rtk-sdk/src/space_close.rs 1
-crates/rtk-sdk/src/space_management.rs 5
+crates/rtk-sdk/src/space_management.rs 4
 crates/rtk-sdk/src/store.rs 1
 crates/rtk-sdk/src/transparency.rs 3
 crates/rtk-sdk/src/trust.rs 5

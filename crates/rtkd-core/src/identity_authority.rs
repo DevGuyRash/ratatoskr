@@ -560,12 +560,15 @@ async fn unless_refused<T>(
 /// Remove `device` from this principal everywhere: its revocation at the broker, which ends its
 /// sessions, the signed removal in the principal's journal, on which every member puts it out, and
 /// its place in this device's own spaces. What is cut off in between goes on in
-/// [`resume_removals`]; what is refused does not. The answer counts the spaces it is in still.
+/// [`resume_removals`]. The answer names each space still awaiting removal.
 pub(crate) async fn revoke(
     runtime: &EndpointRuntime,
     state_dir: &Path,
     device: rtk_types::DeviceId,
-) -> Result<(rtk_api::dto::Committed, usize)> {
+) -> Result<(
+    rtk_api::dto::Committed,
+    std::collections::BTreeSet<rtk_types::SpaceId>,
+)> {
     // A command and the maintenance round may be at the same removal.
     let _one = runtime.removals.lock().await;
     let signed = runtime.endpoint().sign_device_removal(device).await;
@@ -628,4 +631,22 @@ pub(crate) async fn revoke(
         seq: taken.at.unwrap_or(position),
     };
     Ok((committed, taken.left))
+}
+
+/// The revocation stands even if a membership commit has yet to land (§4.7).
+pub(crate) fn still_leaving(
+    spaces: &std::collections::BTreeSet<rtk_types::SpaceId>,
+) -> Option<String> {
+    if spaces.is_empty() {
+        return None;
+    }
+    let names = spaces
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some(format!(
+        "Revocation is recorded. The daemon will retry removal in {} spaces where a revoked device may still have access until the membership change is committed: {names}. Check `rtk space get` for each space.",
+        spaces.len()
+    ))
 }

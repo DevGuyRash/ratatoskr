@@ -1340,6 +1340,7 @@ async fn forks_execute_at_the_same_label_and_consume_approval_when_the_label_wea
 
 pub(crate) fn support_create() -> SpaceCreateRequest {
     SpaceCreateRequest {
+        external_rejoin: false,
         name: "notes".into(),
         template: "template.solo".parse().unwrap(),
         confidentiality: rtk_types::Confidentiality::Sealed,

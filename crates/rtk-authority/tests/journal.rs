@@ -93,6 +93,8 @@ impl Person {
     /// The first device and `code` put `next` in force.
     fn replaces_code(&mut self, f: &Fixture, code: &RecoveryCode, next: &RecoveryCode) {
         let rotation = RecoveryKeyRotation {
+            role: None,
+            controllers: None,
             backup_key: None,
             principal: self.principal,
             new_key: next.verifying_key(),
@@ -122,6 +124,8 @@ impl Person {
     ) -> RecoveryAdmission {
         let certificate = self.new_device(f, id, key);
         let rotation = RecoveryKeyRotation {
+            role: None,
+            controllers: None,
             backup_key: None,
             principal: self.principal,
             new_key: next.verifying_key(),
@@ -208,6 +212,7 @@ async fn a_linked_device_is_listed_until_the_journal_removes_it() {
     assert_eq!((again.record, again.entry), (read.record, read.entry));
 
     let removal = rtk_identity::DeviceSetRemoval {
+        ground: None,
         principal: person.principal,
         device: device(80),
         removed_at: f.clock.now(),
@@ -338,6 +343,7 @@ async fn a_contested_recovery_links_nothing() {
     )
     .unwrap();
     let objection = rtk_identity::DeviceControllerVeto {
+        signer: person.key.verifying_key(),
         principal: person.principal,
         change: seen[0].event.as_ref().unwrap().digest().unwrap(),
     };
@@ -436,6 +442,7 @@ async fn only_a_reveal_nobody_objected_to_is_named() {
         person.write(&f, IdentityEvent::Statement(signed));
     }
     let veto = rtk_identity::DeviceControllerVeto {
+        signer: person.key.verifying_key(),
         principal: person.principal,
         change: digests[1],
     };
@@ -566,6 +573,7 @@ async fn a_removal_waits_for_the_device_it_names() {
     let phone = device_key(&mut f);
     person.links(&f, (person.device(), &signer), 80, &phone);
     let removal = rtk_identity::DeviceSetRemoval {
+        ground: None,
         principal: person.principal,
         device: device(80),
         removed_at: f.clock.now(),
@@ -716,6 +724,7 @@ async fn a_different_first_code_holds_back_only_recovery() {
     let standing = person.read_by(&a).await;
     assert!(standing.active.contains(&device(80)));
     let removal = rtk_identity::DeviceSetRemoval {
+        ground: None,
         principal: person.principal,
         device: device(80),
         removed_at: f.clock.now(),
@@ -833,6 +842,7 @@ async fn a_stolen_device_cannot_end_what_the_authority_reads() {
     let removed = [device(80), many(0), many(limit + 5)];
     for device in removed {
         let removal = rtk_identity::DeviceSetRemoval {
+            ground: None,
             principal: person.principal,
             device,
             removed_at: f.clock.now(),
@@ -946,6 +956,7 @@ async fn a_removed_devices_late_rotation_reserves_its_key_without_spending_the_c
     )
     .unwrap();
     let removal = rtk_identity::DeviceSetRemoval {
+        ground: None,
         principal: person.principal,
         device: device(80),
         removed_at: f.clock.now(),

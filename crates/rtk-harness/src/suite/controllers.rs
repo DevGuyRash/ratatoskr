@@ -173,7 +173,7 @@ pub(super) fn run(
             bindings: &[],
             kt_head_at: time,
             kt_max_staleness: DurationMs::from_hours(6),
-            window: DurationMs::from_hours(72),
+            windows: &DurationMs::from_hours(72).into(),
             suspect: &[],
             recorded: &[],
             verifier: None,

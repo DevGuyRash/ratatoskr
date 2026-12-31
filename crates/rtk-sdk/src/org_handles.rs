@@ -266,7 +266,7 @@ impl Endpoint {
         name: &str,
         principal: PrincipalId,
         allow_retired: bool,
-    ) -> Result<rtk_proto::PrincipalCredential> {
+    ) -> Result<SuccessorIdentity> {
         let handle = normalize_handle(name)?;
         let (org, source) = match self.partner_of_domain(handle.org.clone()).await? {
             Some(pair) => pair,
@@ -291,19 +291,72 @@ impl Endpoint {
             .ok_or(SdkError::Outcome(Outcome::TargetUnavailable))?;
         self.run(move |ctx| {
             let log = crate::partner::log_of(ctx.tx, &ctx.inner.trust, org)?;
-            let entry = log.principal_entry(ctx, principal, &proof)?;
+            if proof.lookup.identifier != rtk_kt::LookupIdentifier::Principal(principal) {
+                return Err(Outcome::SignatureInvalid.into());
+            }
+            let (entry, head) = log.lookup_with_head(ctx, &proof)?;
             let [credential] = entry.credentials.as_slice() else { return Err(Outcome::PolicyDenied.into()) };
             if credential.org != org || credential.expiry <= ctx.now || entry.devices.is_empty()
                 || !entry.attributes.iter().any(|a| matches!(a, rtk_kt::KtAttribute::Handle(b)
                     if b.handle == handle.as_str() && b.principal == principal && (allow_retired || b.status == rtk_kt::HandleStatus::Active))) {
                 return Err(Outcome::PolicyDenied.into());
             }
-            Ok(rtk_proto::PrincipalCredential {
+            Ok(SuccessorIdentity {
+                roles: entry.attributes.iter().filter_map(|a| match a {
+                    rtk_kt::KtAttribute::ExternalKeyRole(binding) if binding.role == rtk_proto::BindingRole::Controller.kt_name() => Some(binding.clone()),
+                    _ => None,
+                }).collect(),
+                head,
+                credential: rtk_proto::PrincipalCredential {
                 handle: Some(handle.as_str()),
                 controller_set: entry.controller_set.clone(),
                 ..credential.clone()
-            })
+            }})
         }).await
+    }
+}
+
+/// Current controller set and role records read together from one verified principal lookup.
+pub struct SuccessorIdentity {
+    credential: rtk_proto::PrincipalCredential,
+    roles: Vec<rtk_kt::ExternalKeyRoleBinding>,
+    head: rtk_kt::FreshHead,
+}
+
+impl SuccessorIdentity {
+    pub fn credential(&self) -> &rtk_proto::PrincipalCredential {
+        &self.credential
+    }
+}
+
+impl Endpoint {
+    pub fn successor_complete(
+        &self,
+        proof: &rtk_identity::SignedSuccessorAttestation,
+        from: &SuccessorIdentity,
+        to: &SuccessorIdentity,
+    ) -> Result<bool> {
+        let now = self.now();
+        from.head.require_current(now)?;
+        to.head.require_current(now)?;
+        Ok(proof.complete_at_heads(
+            &from.credential,
+            &to.credential,
+            now,
+            |principal, id| {
+                let side = if principal == from.credential.principal_id {
+                    from
+                } else {
+                    to
+                };
+                side.roles.iter().any(|role| {
+                    role.key_fingerprint.as_slice() == id.as_bytes()
+                        && role.expires_at.is_some()
+                        && rtk_kt::verify_role_binding(role, side.head.head().size, now).is_ok()
+                })
+            },
+            self.inner.webauthn(),
+        )?)
     }
 }
 

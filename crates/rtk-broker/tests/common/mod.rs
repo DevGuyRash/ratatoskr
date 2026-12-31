@@ -261,6 +261,7 @@ impl Org {
     ) -> Signed<PrincipalCredential> {
         Signed::sign(
             PrincipalCredential {
+                recovery_receipts: Vec::new(),
                 external_roles: Vec::new(),
                 enrollment_passkey: None,
                 reissued: false,
@@ -288,6 +289,7 @@ impl Org {
     ) -> Signed<PrincipalCredential> {
         Signed::sign(
             PrincipalCredential {
+                recovery_receipts: Vec::new(),
                 external_roles: Vec::new(),
                 enrollment_passkey: None,
                 reissued: false,
@@ -2190,6 +2192,19 @@ pub fn mls_private(
     vector(&mut out, &[7u8; 12]);
     vector(&mut out, payload);
     out
+}
+
+/// Public RFC 9420 framing of an external commit. As with `mls_private`,
+/// the body is opaque to the delivery service.
+pub fn external_commit(commit: &mut MembershipCommit, epoch: u64) {
+    let mut out = vec![0, 1, 0, 1];
+    vector(&mut out, commit.header.statement.space.as_bytes());
+    out.extend_from_slice(&epoch.to_be_bytes());
+    out.push(4); // new_member_commit
+    vector(&mut out, &commit.header.aad().unwrap());
+    out.push(3); // commit
+    out.extend_from_slice(b"commit");
+    commit.mls = out;
 }
 
 /// The payload [`mls_private`] framed.

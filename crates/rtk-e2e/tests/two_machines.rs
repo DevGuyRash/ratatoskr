@@ -2556,7 +2556,12 @@ fn successor_statements_need_both_organizations_members_and_transfer_no_membersh
             |reply| reply.get("request").cloned(),
         )
     };
-    let first = sign(&old, &input);
+    let mut draft = input.clone();
+    draft["action"] = json!("prepare");
+    let mut unsigned = sign(&old, &draft);
+    assert!(unsigned["proof"].is_string());
+    unsigned["action"] = json!("sign");
+    let first = sign(&old, &unsigned);
     let mut incomplete = first.clone();
     incomplete["action"] = json!("verify");
     let refusal = here
