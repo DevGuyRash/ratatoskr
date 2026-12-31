@@ -1820,6 +1820,12 @@ async fn starts_behind(world: &World, alice: &Seat, mut bob: Seat, space: SpaceI
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_partners_space_that_comes_back_waits_for_feeds_that_cover_it() {
     logged();
+    for pause in ["partner.feeds_received", "partner.feeds_read"] {
+        return_during_feed_refresh(pause).await;
+    }
+}
+
+async fn return_during_feed_refresh(pause: &'static str) {
     let world = World::peered().await;
     let (alice, bob, space) = together(&world, true).await;
     let bob = starts_behind(&world, &alice, bob, space).await;
@@ -1827,7 +1833,7 @@ async fn a_partners_space_that_comes_back_waits_for_feeds_that_cover_it() {
 
     let (entered, there) = tokio::sync::oneshot::channel();
     let (go, held) = tokio::sync::oneshot::channel::<()>();
-    rtk_env::failpoints::pause_once("partner.feeds_read", async move {
+    rtk_env::failpoints::pause_once(pause, async move {
         let _ = entered.send(());
         let _ = held.await;
     });

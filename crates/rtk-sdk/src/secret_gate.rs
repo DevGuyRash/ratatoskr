@@ -445,12 +445,17 @@ fn feed_query(
     })
 }
 
+pub(crate) struct AskedFeeds {
+    query: rtk_broker::endpoint_feeds::FeedQuery,
+    readmissions: u64,
+}
+
 /// Ask for the next round of the feeds, and the query its answer is checked against.
 pub(crate) async fn ask_feeds(
     endpoint: &Endpoint,
     at: Option<Partner>,
     only: Option<SpaceId>,
-) -> Result<(rtk_broker::endpoint_feeds::FeedQuery, rtk_proto::Frame)> {
+) -> Result<(AskedFeeds, rtk_proto::Frame)> {
     endpoint
         .run(move |ctx| {
             let query = feed_query(ctx, at.as_ref(), only)?;
@@ -463,7 +468,8 @@ pub(crate) async fn ask_feeds(
                 "endpoint.feeds"
             };
             let frame = crate::client::domain_frame(ctx, cap, op.into(), query.clone())?;
-            Ok((query, frame))
+            let readmissions = crate::rejoin::readmissions(ctx.tx, at.as_ref())?;
+            Ok((AskedFeeds { query, readmissions }, frame))
         })
         .await
 }
@@ -474,13 +480,18 @@ pub(crate) async fn take_feeds(
     endpoint: &Endpoint,
     at: Option<Partner>,
     only: Option<SpaceId>,
-    query: rtk_broker::endpoint_feeds::FeedQuery,
+    asked: AskedFeeds,
     answer: &rtk_proto::Frame,
 ) -> Result<(FeedRound, bool)> {
     let snapshot: rtk_proto::Signed<rtk_broker::endpoint_feeds::FeedSnapshot> =
         rtk_codec::from_slice(&answer.body)?;
     endpoint
         .run(move |ctx| {
+            if crate::rejoin::readmissions(ctx.tx, at.as_ref())? != asked.readmissions {
+                rtk_env::log::note!(Debug, rtk_env::log::Step::Admission, "a leaf was readmitted after the feed request, asking again");
+                return Ok((FeedRound::Raced, false));
+            }
+            let query = asked.query;
             let round = apply_feed_snapshot(ctx, at.as_ref(), only, &query, &snapshot, None)?;
             let mut waiting = false;
             for space in &query.spaces {
@@ -664,6 +675,9 @@ pub(crate) async fn read_feeds_of(
             "This device lacks current membership records. Let it finish the replacement session and repeat the refresh."))?;
         let answer = client.domain(frame).await.map_err(|e| stale(e,
             "The replacement could not read current authority. Ask its operator to check the original journal and the applied membership."))?;
+        if at.is_some() {
+            rtk_env::failpoints::rendezvous("partner.feeds_received").await;
+        }
         if let (FeedRound::Complete, waiting) =
             take_feeds(endpoint, at, only, query, &answer).await.map_err(|e| stale(e,
                 "The replacement’s signed answer is behind this device. Ask the operator to compare its journal and clock with the last saved answer."))?

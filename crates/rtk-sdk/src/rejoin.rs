@@ -59,6 +59,18 @@ const FEEDS_OWED: &[u8] = b"rejoin-feeds-owed";
 /// The same for one space that a partner's broker sequences and that is held ([`PARTNER_HELD`]).
 const PARTNER_FEEDS_OWED: &str = "partner-space-feeds-owed";
 
+// The same space IDs and feed cursors can survive replacement of a leaf.
+// Count both Welcome and external readmissions in the accepting transaction.
+const READMISSIONS: &str = "feed-readmissions";
+
+fn feed_key(partner: Option<&Partner>) -> &[u8] {
+    partner.map_or(&[], |p| p.org.as_bytes())
+}
+
+pub(crate) fn readmissions(tx: &Tx<'_>, partner: Option<&Partner>) -> Result<u64> {
+    Ok(tx.get(READMISSIONS, feed_key(partner))?.unwrap_or_default())
+}
+
 /// Record, with the Welcome's acceptance, that a rejoining space was readmitted. Its request is
 /// spent: a later restore asks again with a fresh KeyPackage. Under a hold, the feeds and every
 /// journal are read again from here. No date decides that, so no wrong clock ends the hold early or
@@ -66,7 +78,10 @@ const PARTNER_FEEDS_OWED: &str = "partner-space-feeds-owed";
 pub(crate) fn readmitted(tx: &Tx<'_>, space: SpaceId) -> Result<()> {
     tx.delete(FLOW, space.as_bytes())?;
     tx.delete(READMITTERS, space.as_bytes())?;
-    if crate::sequencer::partner(tx, space)?.is_some() {
+    let partner = crate::sequencer::partner(tx, space)?;
+    let next = readmissions(tx, partner.as_ref())?.checked_add(1).ok_or(Outcome::PolicyInputStale)?;
+    tx.put(READMISSIONS, feed_key(partner.as_ref()), &next)?;
+    if partner.is_some() {
         if tx.exists(PARTNER_HELD, space.as_bytes())? {
             tx.put(PARTNER_FEEDS_OWED, space.as_bytes(), &())?;
         }
