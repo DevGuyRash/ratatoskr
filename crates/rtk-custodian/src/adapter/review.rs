@@ -137,7 +137,8 @@ pub struct Reviews(BTreeSet<String>);
 
 impl Reviews {
     /// The records of this release and those in `directory`, as far as the release threshold
-    /// signed them. One that doesn't count is named in the log and changes nothing.
+    /// signed them. The log says of each, by its place, whether it counts; one that doesn't
+    /// changes nothing.
     pub fn load(directory: &std::path::Path) -> crate::Result<Self> {
         let mut records: Vec<Acceptance> =
             serde_json::from_str(include_str!("../../component-reviews.json"))
@@ -170,7 +171,7 @@ impl Reviews {
     /// signatures.
     pub fn verified(records: &[Acceptance], signers: &ReleaseSignerSet, log: &str) -> Self {
         let mut accepted = BTreeSet::new();
-        for record in records {
+        for (index, record) in records.iter().enumerate() {
             let signed = !log.is_empty()
                 && record.review.artifact().is_ok_and(|artifact| {
                     signers
@@ -182,7 +183,7 @@ impl Reviews {
                 Info,
                 rtk_env::log::Step::Custodian,
                 "component review checked",
-                component = record.review.component.identity(),
+                record = index,
                 signed = signed,
                 counts = counts
             );
@@ -235,6 +236,13 @@ impl Reviews {
 impl FromIterator<String> for Reviews {
     fn from_iter<I: IntoIterator<Item = String>>(identities: I) -> Self {
         Self(identities.into_iter().collect())
+    }
+}
+
+#[cfg(feature = "test-support")]
+impl Extend<String> for Reviews {
+    fn extend<I: IntoIterator<Item = String>>(&mut self, identities: I) {
+        self.0.extend(identities);
     }
 }
 

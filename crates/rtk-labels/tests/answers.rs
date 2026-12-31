@@ -109,7 +109,7 @@ fn an_answer_carries_what_its_driver_could_not_establish() {
 #[test]
 fn an_unknown_effect_says_who_may_hold_its_answer() {
     let executor = DeviceId::from_bytes([7; 16]);
-    let text = |call_started, held_answer| {
+    let late = |call_started, held_answer, late_answer| {
         SecurityAnswer::outcome_unknown(UnknownAnswer {
             effects: vec![UnknownEffect {
                 space: SpaceId::from_bytes([1; 16]),
@@ -122,6 +122,7 @@ fn an_unknown_effect_says_who_may_hold_its_answer() {
                 evidence_gap: false,
                 call_started,
                 held_answer,
+                late_answer,
                 may_reconcile: true,
             }],
             in_progress: 0,
@@ -130,6 +131,21 @@ fn an_unknown_effect_says_who_may_hold_its_answer() {
         .text()
         .to_owned()
     };
+    let text = |call_started, held_answer| late(call_started, held_answer, None);
+    let told = late(
+        None,
+        None,
+        Some(LateAnswer {
+            device: executor,
+            told_at: rtk_types::Timestamp::from_millis(0),
+            status: Some(201),
+            text: Some("from outside".into()),
+        }),
+    );
+    assert!(told.contains(&executor.to_string()), "{told}");
+    assert!(told.contains("status 201"), "{told}");
+    assert!(told.contains("evidence, not a result"), "{told}");
+    assert!(!told.contains("from outside"), "{told}");
     let elsewhere = text(None, None);
     assert!(elsewhere.contains(&executor.to_string()), "{elsewhere}");
     assert!(elsewhere.contains("before you decide"), "{elsewhere}");

@@ -127,6 +127,16 @@ pub(super) async fn dispatch(
                 witness_k,
                 goes_public: input.goes_public,
                 register_writers: input.register_writers.map(register_writers),
+                linked_ceiling: input
+                    .linked_ceiling
+                    .map(|names| {
+                        names
+                            .iter()
+                            .map(|name| rtk_policy::Right::new(name))
+                            .collect::<std::result::Result<_, _>>()
+                    })
+                    .transpose()
+                    .map_err(|_| Error::malformed("a right in linked_ceiling"))?,
                 ..Default::default()
             };
             commit_policy(

@@ -4548,6 +4548,44 @@ fn held_answer(ctx: &Ctx<'_>, log: &AttemptLog) -> Result<Option<rtk_labels::ux:
     Ok((!settled).then_some(answer))
 }
 
+/// Where the message with what `sender` says `attempt` was answered is held.
+pub(crate) fn details_key(attempt: AttemptId, sender: DeviceId) -> Vec<u8> {
+    [&attempt.as_bytes()[..], &sender.as_bytes()[..]].concat()
+}
+
+/// How much of a late answer is shown with the effect.
+const LATE_ANSWER: usize = 4096;
+
+/// What another executor was answered to `attempt` and sent into the space, where the journal has
+/// no outcome of it (§10.4). A former holder's answer decides nothing here.
+fn late_answer(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    attempt: Option<&AttemptRecord>,
+) -> Result<Option<rtk_labels::ux::LateAnswer>> {
+    let Some(attempt) = attempt.filter(|attempt| attempt.executor != ctx.inner.device) else {
+        return Ok(None);
+    };
+    let Some((told_at, response)) = settlement::sent_answer(ctx, space, attempt)? else {
+        return Ok(None);
+    };
+    let shown = &response.body[..response.body.len().min(LATE_ANSWER)];
+    // A cut through the last character leaves the rest readable.
+    let text = match std::str::from_utf8(shown) {
+        Ok(text) => Some(text),
+        Err(error) if error.error_len().is_none() => {
+            std::str::from_utf8(&shown[..error.valid_up_to()]).ok()
+        }
+        Err(_) => None,
+    };
+    Ok(Some(rtk_labels::ux::LateAnswer {
+        device: attempt.executor,
+        told_at,
+        status: response.status,
+        text: text.filter(|text| !text.is_empty()).map(str::to_owned),
+    }))
+}
+
 /// Where this device's own attempt stands. A process killed between the call and its record
 /// leaves a journaled attempt without an outcome, and nothing else says so: such an attempt is
 /// unknown as soon as no run of this process holds the effect.
@@ -4749,6 +4787,7 @@ impl Endpoint {
                     evidence_gap: true,
                     call_started: None,
                     held_answer,
+                    late_answer: late_answer(ctx, id, attempt)?,
                     may_reconcile,
                 });
             }
@@ -4813,6 +4852,7 @@ impl Endpoint {
                         .filter(|attempt| attempt.executor == ctx.inner.device)
                         .map(|attempt| log.call_started == Some(attempt.attempt_id)),
                     held_answer: held_answer(ctx, &log)?,
+                    late_answer: late_answer(ctx, id, attempt)?,
                     may_reconcile,
                 });
             }
@@ -4901,6 +4941,7 @@ impl Endpoint {
                         evidence_gap: gap,
                         call_started: None,
                         held_answer: None,
+                        late_answer: late_answer(ctx, id, Some(attempt))?,
                         may_reconcile,
                     });
                 }

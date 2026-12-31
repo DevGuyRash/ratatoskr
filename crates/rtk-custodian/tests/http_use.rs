@@ -5836,8 +5836,14 @@ async fn a_component_review_counts_with_its_threshold_its_build_and_its_rehearsa
     use rtk_custodian::adapter::review::{Acceptance, Component, Review, Reviews};
     use rtk_custodian::protocol::{GateAnswer, GateCall};
 
-    let first = rtk_crypto::SigningKey::generate(&mut rand_core::OsRng, rtk_crypto::KeyClass::ReleaseSigner);
-    let second = rtk_crypto::SigningKey::generate(&mut rand_core::OsRng, rtk_crypto::KeyClass::ReleaseSigner);
+    let first = rtk_crypto::SigningKey::generate(
+        &mut rtk_crypto::OsRng,
+        rtk_crypto::KeyClass::ReleaseSigner,
+    );
+    let second = rtk_crypto::SigningKey::generate(
+        &mut rtk_crypto::OsRng,
+        rtk_crypto::KeyClass::ReleaseSigner,
+    );
     let signers =
         rtk_kt::ReleaseSignerSet::new(vec![first.verifying_key(), second.verifying_key()], 2)
             .unwrap();
@@ -5885,7 +5891,7 @@ async fn a_component_review_counts_with_its_threshold_its_build_and_its_rehearsa
         let custodian = Custodian::open(config).await.unwrap();
         let mut proposed = clause.clone();
         proposed.class = UseClass::Mediated(MraClass::Mra4);
-        match answer_gate(
+        match rtk_custodian::serve::answer_gate(
             &custodian,
             GateCall::AdmissibleClasses {
                 uses: vec![proposed, contained.clone()],

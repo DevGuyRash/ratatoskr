@@ -151,10 +151,11 @@ pub use authority::{
 };
 pub use body::{
     AndonControl, AndonScope, ApprovalRequestPayload, Attachment, ControlPayload, DefectReport,
-    Excerpt, ExternalPayload, InterruptPayload, IntroductionPayload, Locator, LocatorKeyId,
-    LocatorKind, LocatorTarget, Mention, MentionTarget, MessageLineage, NoticePayload, Payload,
-    ProgressPayload, Quote, Reaction, ReactionToken, RegisterWrite, RequestPayload, ResultPayload,
-    ResultStatus, SealedBody, SecretEnvelope, SecretPayload, Severity, TextPayload, TrustFloor,
+    Excerpt, ExtensionOrigin, ExternalPayload, InterruptPayload, IntroductionPayload, Locator,
+    LocatorKeyId, LocatorKind, LocatorTarget, Mention, MentionTarget, MessageLineage,
+    NoticePayload, Payload, ProgressPayload, Quote, Reaction, ReactionToken, RegisterWrite,
+    RequestPayload, ResultPayload, ResultStatus, SealedBody, SecretEnvelope, SecretPayload,
+    Severity, TextPayload, TrustFloor,
 };
 pub use bundle::{
     Bundle, BundleItem, BundleManifest, FeedHead, FreshnessStamp, HighWaterMarks, KtTreeHead,

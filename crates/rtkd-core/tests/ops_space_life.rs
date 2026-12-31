@@ -178,6 +178,7 @@ impl Life {
             self.api[0]
                 .call::<ops::SpaceUpdate>(&SpaceUpdateRequest {
                     register_writers: None,
+                    linked_ceiling: None,
                     space: self.space(),
                     if_generation: generation,
                     confidentiality: None,

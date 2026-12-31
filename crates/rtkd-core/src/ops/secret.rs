@@ -1744,7 +1744,7 @@ pub(super) async fn classify(
 
 /// Give each use the class the custodian's recorded reviews allow (§7.11, §22.3). The custodian
 /// that is asked is the one that admits the uses; another with fewer reviews refuses them.
-async fn classed(
+pub(super) async fn classed(
     custodian: &crate::custody::CustodianPeer,
     mut uses: Vec<UseClause>,
 ) -> Result<Vec<UseClause>> {

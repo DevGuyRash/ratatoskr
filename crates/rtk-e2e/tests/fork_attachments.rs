@@ -188,6 +188,7 @@ async fn refused_configurations(
             verified_within: None,
             goes_public: false,
             register_writers: None,
+            linked_ceiling: None,
         };
         refused(
             daemon.call::<ops::SpaceUpdate>(&update).await.reply,

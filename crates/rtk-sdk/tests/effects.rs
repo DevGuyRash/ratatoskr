@@ -8134,6 +8134,18 @@ async fn a_device_shows_the_answer_the_journal_did_not_take() {
             [(request, device, Some(answer), marked)]
         );
         assert_eq!(held(&t.alice).await, [(request, device, None, marked)]);
+        // Bob's device also told the space, too late for the journal. Alice reads by whom.
+        eventually(&t.alice.endpoint, || async {
+            let inbox = t.alice.endpoint.unknown_effects(None).await.unwrap();
+            inbox.effects[0].late_answer.is_some()
+        })
+        .await;
+        let inbox = t.alice.endpoint.unknown_effects(None).await.unwrap();
+        let late = inbox.effects[0].late_answer.clone().unwrap();
+        assert_eq!(late.device, t.bob.device);
+        assert_eq!(late.status == Some(422), answer == HeldAnswer::Refused);
+        let own = t.bob.endpoint.unknown_effects(None).await.unwrap();
+        assert_eq!(own.effects[0].late_answer, None);
         if answer == HeldAnswer::Done && !marked {
             reconcile(&t.alice, &t.a, space, request, Resolution::ConfirmedDone)
                 .await

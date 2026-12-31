@@ -1222,31 +1222,88 @@ fn recorded_response(
     let Some(seq) = record.details_seq else {
         return Ok(None);
     };
+    let executor = record.executor;
+    match details(ctx, space, seq, attempt, executor)? {
+        Details::Answer(_, response) => Ok(Some(response)),
+        Details::Unreadable => Ok(None),
+        Details::Foreign => Err(Outcome::PolicyDenied.into()),
+    }
+}
+
+/// What a message says an attempt was answered.
+enum Details {
+    /// When the space took the message, and the answer.
+    Answer(Timestamp, ExternalResponse),
+    /// It isn't held here, or its content is gone.
+    Unreadable,
+    /// It isn't about this attempt, not from its executor or not to the request's readers.
+    Foreign,
+}
+
+fn details(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    seq: rtk_types::Seq,
+    attempt: &AttemptRecord,
+    executor: rtk_types::DeviceId,
+) -> Result<Details> {
     let Some(message) = crate::receive::message(ctx.tx, space, seq)?.filter(|m| {
         matches!(
             m.status,
             crate::receive::MessageStatus::Validated | crate::receive::MessageStatus::Own
         )
     }) else {
-        return Ok(None);
+        return Ok(Details::Unreadable);
     };
-    if message.header.statement.sender_device != record.executor
+    if message.header.statement.sender_device != executor
         || message.header.statement.audience
             != crate::request::require(ctx.tx, space, attempt.request_id)?.audience()
     {
-        return Err(Outcome::PolicyDenied.into());
+        return Ok(Details::Foreign);
     }
     if crate::dispatch::retention_gate(ctx, message.reference())?.is_err() {
-        return Ok(None);
+        return Ok(Details::Unreadable);
     }
     let (_, body) = crate::receive::held_opened(ctx.tx, &message)?;
     match body.payload {
         Payload::Control(ControlPayload::OutcomeDetails {
             attempt_id,
             details,
-        }) if attempt_id == attempt.attempt_id => Ok(Some(rtk_codec::from_slice(&details)?)),
-        _ => Err(Outcome::PolicyDenied.into()),
+        }) if attempt_id == attempt.attempt_id => Ok(rtk_codec::from_slice(&details)
+            .map_or(Details::Foreign, |answer| {
+                Details::Answer(message.annotation.statement.delivered_at, answer)
+            })),
+        _ => Ok(Details::Foreign),
     }
+}
+
+/// The answer the executor of `attempt` sent into the space, where the journal has none for it. A
+/// message that is not that executor's own about this attempt says nothing.
+pub(super) fn sent_answer(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    attempt: &AttemptRecord,
+) -> Result<Option<(Timestamp, ExternalResponse)>> {
+    let journaled = ctx.tx.exists(
+        crate::evidence::OUTCOME,
+        &crate::evidence::outcome_key(space, attempt.attempt_id),
+    )?;
+    let sent: Option<MessageRef> = ctx.tx.get(
+        kind::OUTCOME_DETAILS,
+        &details_key(attempt.attempt_id, attempt.executor),
+    )?;
+    let held = crate::request::load(ctx.tx, space, attempt.request_id)?.is_some();
+    let Some(sent) = sent.filter(|sent| held && !journaled && sent.space == space) else {
+        return Ok(None);
+    };
+    Ok(
+        match details(ctx, space, sent.seq, attempt, attempt.executor)? {
+            Details::Answer(at, response) if response != ExternalResponse::none() => {
+                Some((at, response))
+            }
+            _ => None,
+        },
+    )
 }
 
 /// A recovery observation never authorizes a retry, closes an original

@@ -7223,6 +7223,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "jsonschema",
  "proptest",
  "rcgen",
  "rtk-api",

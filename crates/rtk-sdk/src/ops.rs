@@ -1379,8 +1379,13 @@ pub(crate) fn apply_sequenced(
             )?;
         }
         Payload::Control(ControlPayload::OutcomeDetails { attempt_id, .. }) => {
-            ctx.tx
-                .put(kind::OUTCOME_DETAILS, attempt_id.as_bytes(), &message)?;
+            // By sender, so that nobody else's message takes the place of the executor's.
+            let sender = header.statement.sender_device;
+            ctx.tx.put(
+                kind::OUTCOME_DETAILS,
+                &crate::effect::details_key(*attempt_id, sender),
+                &message,
+            )?;
         }
         Payload::DefectReport(_) if own && !history_only => {
             crate::reputation::defect_reported(ctx, message, &header.statement.audience)?;

@@ -718,6 +718,22 @@ pub enum HeldAnswer {
     Refused,
 }
 
+/// What the device that made an attempt was answered, sent into the space after its claim had
+/// passed to another (§10.4). It is evidence for whoever decides and settles nothing.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct LateAnswer {
+    /// The device that was answered.
+    #[schemars(with = "String")]
+    pub device: DeviceId,
+    /// When the space took its message.
+    #[schemars(with = "u64")]
+    pub told_at: Timestamp,
+    /// The HTTP status or what the operation has in its place.
+    pub status: Option<u16>,
+    /// The first 4 KiB of the answer where it is text. The outside system wrote it, no member did.
+    pub text: Option<String>,
+}
+
 /// One external effect whose outcome nobody knows, with its attempt record (§10.3).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct UnknownEffect {
@@ -745,6 +761,9 @@ pub struct UnknownEffect {
     /// `null` says nothing about another executor, which may hold such an answer and shows it when
     /// it is asked itself.
     pub held_answer: Option<HeldAnswer>,
+    /// What another executor was answered, where it told the space and the journal did not take it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub late_answer: Option<LateAnswer>,
     /// Whether the reader holds `reconcile` in the space.
     pub may_reconcile: bool,
 }
@@ -1301,6 +1320,18 @@ impl SecurityAnswer {
                 }
                 (Some(HeldAnswer::Refused), ..) => {
                     text.push_str(". This device made the call and was told that it was refused; the shared record does not have that");
+                }
+                _ if effect.late_answer.is_some() => {
+                    if let Some(late) = &effect.late_answer {
+                        let status = late
+                            .status
+                            .map_or_else(String::new, |status| format!(", with status {status}"));
+                        text.push_str(&format!(
+                            ". Device {} was answered{status} and told the space {}, too late to be recorded. That is evidence, not a result: read the answer, then settle the effect",
+                            late.device,
+                            when(late.told_at)
+                        ));
+                    }
                 }
                 (None, None, Some(executor)) => {
                     text.push_str(&format!(

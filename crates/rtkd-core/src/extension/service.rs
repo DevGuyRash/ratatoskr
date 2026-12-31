@@ -1142,8 +1142,8 @@ impl Extensions {
                 "extension message sent",
                 space = space,
                 request = request,
-                kind = kind.to_string(),
-                extension = origin.operation.namespace()
+                instance = live.declaration.instance,
+                output = index
             );
         }
         Ok(())

@@ -170,6 +170,14 @@ name = "ci"
 required-features = ["adapter-ci", "test-support"]
 
 [[test]]
+name = "shared_shlink"
+required-features = ["adapter-http", "test-support"]
+
+[[test]]
+name = "platform"
+required-features = ["test-support"]
+
+[[test]]
 name = "postgres"
 required-features = ["postgres"]
 
