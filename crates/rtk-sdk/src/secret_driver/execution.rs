@@ -277,6 +277,7 @@ impl Endpoint {
 impl<G: Gate + Send> Use<'_, G> {
     async fn perform(&self, effect: UseEffect) -> Result<UseAnswer> {
         let gift = self.delivery.gift;
+        super::tell_of_restore(self.endpoint, self.gate).await?;
         super::carry_standing(self.endpoint, self.gate, gift).await?;
         let carry = || {
             super::carry_feed(self.gate, gift.handle, |query| {

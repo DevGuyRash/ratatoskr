@@ -382,6 +382,20 @@ async fn carry_standing(endpoint: &Endpoint, gate: &impl Gate, gift: SecretGift)
     }
 }
 
+/// Tell the custodian that this endpoint was restored, if it ever was, before anything is spent
+/// there (§4.6 step 2). It discards its slices once for each restoration.
+pub async fn tell_of_restore(endpoint: &crate::Endpoint, gate: &impl Gate) -> Result<()> {
+    use rtk_custodian::protocol::{GateAnswer, GateCall};
+    let Some(at) = endpoint.rejoin_state().await?.detected_at else {
+        return Ok(());
+    };
+    match gate.ask(GateCall::EndpointRestored { at }).await? {
+        GateAnswer::Done => Ok(()),
+        GateAnswer::Refused(outcome) => Err(outcome.into()),
+        _ => Err(Outcome::Malformed.into()),
+    }
+}
+
 /// Carry the custodian's challenge verbatim. Neither carrier supplies its cursors or time.
 pub async fn carry_feed<F, Fut>(
     gate: &impl Gate,
