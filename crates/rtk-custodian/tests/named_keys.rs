@@ -975,7 +975,16 @@ async fn partner_consent_uses_its_own_log_and_cannot_name_the_certifier() {
 async fn share(across: bool) {
     let env = Env::new();
     let now = env.now();
-    let custodian = env.open().await;
+    // Half of what `consent-freshness` allows where the deployment states nothing (§3.9).
+    let mut config = env.config();
+    config
+        .bounds
+        .set(
+            rtk_types::Param::ConsentFreshness,
+            rtk_types::defaults::Value::Duration(DurationMs::from_mins(30)),
+        )
+        .unwrap();
+    let custodian = Custodian::open(config).await.unwrap();
     let creator = Creator::new(1);
     let other = principal(66);
     let phone = Device::new(3, None);
@@ -1071,6 +1080,12 @@ async fn share(across: bool) {
     };
     assert_eq!(
         activate(None).await,
+        IngestAnswer::Refused(Outcome::PolicyInputStale)
+    );
+    let mut old = consent.clone();
+    old.at = now.saturating_sub(DurationMs::from_mins(40));
+    assert_eq!(
+        activate(Some(Signed::sign(old, &desk.key).unwrap())).await,
         IngestAnswer::Refused(Outcome::PolicyInputStale)
     );
     let mut wrong_key = consent.clone();
