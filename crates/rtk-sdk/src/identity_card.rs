@@ -718,8 +718,7 @@ impl Endpoint {
         if welcome.invitation.statement.space != space {
             return Err(Outcome::NotAdmitted.into());
         }
-        self.run_changed(move |ctx| crate::space::accept_named_welcome(ctx, welcome))
-            .await
+        self.take_welcome(welcome, true).await
     }
 
     /// Get ready to admit `newcomer` to `space`: read from `kt` what the log has to show of it and

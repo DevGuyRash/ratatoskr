@@ -3886,6 +3886,7 @@ where
             let request: wire::SpaceLeave = frame.open()?;
             let accepted = ask_session(session, retry, handle(shared, request.space), |reply| {
                 Command::Leave {
+                    refused: request.refused,
                     caller,
                     read: request.read,
                     reply,

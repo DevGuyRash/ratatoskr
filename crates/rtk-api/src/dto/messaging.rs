@@ -85,6 +85,9 @@ pub enum VerifiedWithinPolicy {
 /// the declaration and do not establish the remote platform or its current availability.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct MemberClassView {
+    /// What this endpoint knows about an outstanding Welcome.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub join_notice: Option<String>,
     /// First position at which we saw this stay. Supply with device on removal.
     #[serde(default)]
     pub since: u64,

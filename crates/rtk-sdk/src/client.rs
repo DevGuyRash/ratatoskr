@@ -2941,7 +2941,11 @@ async fn ask_to_leave<T: FrameTransport>(
         }
         if let std::collections::btree_map::Entry::Vacant(untold) = inflight.leaving.entry(space) {
             untold.insert(tokio::time::Instant::now());
-            let leave = rtk_broker::wire::SpaceLeave { space, read };
+            let leave = rtk_broker::wire::SpaceLeave {
+                space,
+                read,
+                refused: None,
+            };
             frames.push(Frame::wrap(session.corr(), &leave)?);
         }
     }

@@ -588,6 +588,8 @@ impl<'de> Deserialize<'de> for NoticeDeliver {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Notice {
+    /// The device asks for removal from this exact admission (§4.3).
+    WelcomeRefused(Signed<RefusedWelcome>),
     /// Floor state and its policy generation (§6.6), without changing old policy layouts.
     Floor {
         policy: Box<SpacePolicy>,
@@ -728,11 +730,31 @@ pub struct JoinCardRead {
 pub struct ReadmittersRead {
     pub space: SpaceId,
 }
+/// A device that declined the Welcome for this Add asks the space to remove it (§4.3).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RefusedWelcome {
+    pub space: SpaceId,
+    pub device: DeviceId,
+    pub joined_at: Seq,
+    pub package: rtk_proto::KeyPackageRef,
+}
+impl rtk_proto::Statement for RefusedWelcome {
+    fn statement_class(&self) -> rtk_crypto::StatementClass {
+        rtk_crypto::StatementClass::new(
+            "ratatoskr.space.refused-welcome/1",
+            rtk_crypto::KeyClass::Device,
+        )
+    }
+}
+
 /// The calling member device leaves the space (PRD §12.4). A commit can't remove its own sender, so
 /// another member makes it: once asked, the sequencer takes the removal of that device from any of
 /// them, until it is out. It answers [`Accepted`] without a position, and the same to a repetition.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpaceLeave {
+    /// Published to members instead of granting a general leave authorization.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused: Option<Signed<RefusedWelcome>>,
     pub space: SpaceId,
     /// How far the device has read the space. A request from before its present stay began, which
     /// arrives late, is refused: it ended with the stay it was made in.

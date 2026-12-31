@@ -411,10 +411,22 @@ impl Team {
     }
     /// `device` of `who` takes the next place in the team's members, and the log names it.
     async fn logged(&mut self, who: usize, device: Member) -> usize {
-        let identity = |member: &Member| member.endpoint.clone();
         let mut devices = Vec::new();
-        for endpoint in [identity(&self.members[who]), identity(&device)] {
-            devices.push(endpoint.identity().await.unwrap().certificate.statement);
+        for member in self
+            .members
+            .iter()
+            .filter(|m| m.principal == self.members[who].principal)
+            .chain([&device])
+        {
+            devices.push(
+                member
+                    .endpoint
+                    .identity()
+                    .await
+                    .unwrap()
+                    .certificate
+                    .statement,
+            );
         }
         let credential = &device.facts.credential.statement;
         self.world
@@ -1003,11 +1015,45 @@ async fn a_device_that_its_inviter_may_not_remove_is_shown_until_it_is_out() {
     assert_eq!(team.told(CAROL, BOB).await, told);
     let sees_bob = async || team.size(ALICE).await == 3;
     sdk::eventually(&team.members[ALICE].endpoint, sees_bob).await;
-    team.remove(ALICE, BOB).await;
+    let admin = &team.members[ALICE].endpoint;
+    sdk::eventually(admin, || async {
+        admin
+            .space_info(team.space)
+            .await
+            .unwrap()
+            .member_classes
+            .iter()
+            .any(|m| {
+                m.principal == bob
+                    && m.join_notice
+                        .as_ref()
+                        .is_some_and(|notice| notice.contains("Not joined"))
+            })
+    })
+    .await;
+    assert!(
+        team.members[BOB]
+            .endpoint
+            .admission_notice(None)
+            .await
+            .unwrap()
+            .unwrap()
+            .contains("fresh invitation")
+    );
+    team.pass(ALICE).await.unwrap();
+
     let told = Some((declined, false));
     team.until("the end", async || team.told(CAROL, BOB).await == told)
         .await;
     assert_eq!(team.size(CAROL).await, 2);
+    assert!(
+        carol
+            .admission_notice(Some(team.space))
+            .await
+            .unwrap()
+            .unwrap()
+            .contains(&format!("rtk invite {} {bob}", team.space))
+    );
     team.close().await;
 }
 
@@ -3257,6 +3303,37 @@ async fn an_answered_invitation_joins_by_bundle_without_a_side_channel() {
         report.items
     );
     assert_eq!(team.at(BOB).await, joined);
+    team.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn refusing_a_bundled_welcome_keeps_the_request_for_removal() {
+    let _serial = FAILPOINTS.lock().await;
+    let team = Team::new(7835, 2).await;
+    team.let_bob_in().await;
+    let alice = &team.members[ALICE].endpoint;
+    let bob = &team.members[BOB].endpoint;
+    let files = alice
+        .export_bundle_with_options(
+            team.space,
+            rtk_types::Seq(0),
+            rtk_proto::MAX_BUNDLE_LEN,
+            1,
+            false,
+        )
+        .await
+        .unwrap();
+    team.answer(BOB, ConsentAction::Admission, ConsentDecision::Deny)
+        .await;
+    let report = bob.import_bundle(files[0].clone()).await.unwrap();
+    assert_eq!(
+        report.items[0].outcome,
+        Some(Outcome::DeclinedByRecipientPolicy)
+    );
+    assert!(!team.is_in(BOB).await);
+    bob.drive_pending_joins(&team.clients[BOB]).await.unwrap();
+    team.until_alone(ALICE, async || team.size(ALICE).await == 1)
+        .await;
     team.close().await;
 }
 

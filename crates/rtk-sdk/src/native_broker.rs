@@ -529,6 +529,9 @@ fn apply_notice_payload(
                 acknowledgments,
             )?;
         }
+        rtk_broker::wire::Notice::WelcomeRefused(signed) => {
+            crate::contact::receive_refusal(ctx, annotation.space, signed)?
+        }
         rtk_broker::wire::Notice::JoinRequest {
             requester,
             request,

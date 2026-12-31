@@ -396,7 +396,7 @@ fn terminal(ctx: &Ctx<'_>, flow: &mut Flow, status: JoinStatus) -> Result<()> {
         space::burn_invitation(ctx, space, &space::invitation_digest(invitation)?)?;
     }
     flow.progress.status = status;
-    flow.progress.waiting.take_if(|what| what != DEVICE_GONE);
+    flow.progress.waiting = None;
     flow.phase = Phase::Done;
     if let Some(link) = flow.link {
         crate::link_join::forget_credential(ctx, link)?;
@@ -451,7 +451,7 @@ fn follow_ending(ctx: &mut Ctx<'_>, request: RequestId) -> Result<()> {
     Ok(())
 }
 
-/// End an exchange without an admission. A failed Add spent the use, but a withdrawal
+/// End an exchange without an admission. A failed Add did not spend the use. A withdrawal
 /// still has to reach the broker, even if the deadline passed while we waited for the Add.
 fn give_up(ctx: &Ctx<'_>, flow: &mut Flow) -> Result<()> {
     if let Some(link) = flow.approving() {
@@ -1000,7 +1000,6 @@ impl Endpoint {
             if waiting != waited {
                 self.run(move |ctx| {
                     if let Some(mut flow) = ctx.tx.get::<Flow>(FLOW, request.as_bytes())?
-                        && flow.progress.waiting.as_deref() != Some(DEVICE_GONE)
                         && (waiting.is_none() || flow.progress.status == JoinStatus::Pending)
                     {
                         flow.progress.waiting = waiting;
@@ -1070,6 +1069,12 @@ impl Endpoint {
                     }
                 }
             }
+        }
+        if let Err(error) = self.publish_refusals(client).await {
+            tracing::debug!(outcome = %error.outcome(), "signed refusal deferred");
+        }
+        if let Err(error) = self.remove_refused(client).await {
+            tracing::debug!(outcome = %error.outcome(), "removal after signed refusal deferred");
         }
         // Nothing above waits for these.
         if let Some(kt) = kt
@@ -1376,19 +1381,36 @@ impl Endpoint {
                     (Phase::Welcome, JoinHandoff::Welcome(welcome))
                         if welcome.invitation.statement.space == space =>
                     {
-                        if let Err(error) = self.meet_members(welcome, client, kt).await {
-                            if error.outcome() == Outcome::NotAdmitted {
-                                flow.progress.waiting = Some(DEVICE_GONE.into());
-                                self.run(move |ctx| match untouched(ctx, &began)? {
-                                    true => store(ctx, &flow),
-                                    false => Ok(()),
-                                })
-                                .await?;
-                                // The Add stands, so the exchange stays open until it lapses.
-                                return Err(Outcome::PolicyInputStale.into());
+                        let clocks_apart = self.clock_difference().is_some()
+                            || welcome
+                                .commit
+                                .statement
+                                .delivered_at
+                                .is_ahead_of(self.now());
+                        let declined = match self.meet_members(welcome, client, kt).await {
+                            Ok(()) => false,
+                            Err(error)
+                                if error.outcome() == Outcome::NotAdmitted && !clocks_apart =>
+                            {
+                                true
                             }
-                            return Err(error);
-                        }
+                            Err(error) => return Err(error),
+                        };
+                        let welcome = welcome.clone();
+                        return self
+                            .end_step(began, move |ctx| {
+                                if declined || !clocks_apart && space::rules_out(ctx, &welcome)? {
+                                    crate::contact::refuse_welcome(ctx, &welcome)?;
+                                    return terminal(ctx, &mut flow, JoinStatus::NotAdmitted);
+                                }
+                                space::accept_welcome(ctx, welcome)?;
+                                if ctx.tx.exists(OUTDATED, request.as_bytes())? {
+                                    crate::space_management::leave(ctx, space)?;
+                                    return terminal(ctx, &mut flow, JoinStatus::NotAdmitted);
+                                }
+                                terminal(ctx, &mut flow, JoinStatus::Admitted)
+                            })
+                            .await;
                     }
                     _ => {}
                 }
@@ -1454,16 +1476,6 @@ impl Endpoint {
                                     Phase::Commit { requester, pending }
                                 };
                             }
-                            (Phase::Welcome, JoinHandoff::Welcome(welcome))
-                                if welcome.invitation.statement.space == space =>
-                            {
-                                space::accept_welcome(ctx, welcome)?;
-                                if ctx.tx.exists(OUTDATED, request.as_bytes())? {
-                                    crate::space_management::leave(ctx, space)?;
-                                    return terminal(ctx, &mut flow, JoinStatus::NotAdmitted);
-                                }
-                                return terminal(ctx, &mut flow, JoinStatus::Admitted);
-                            }
                             (_, JoinHandoff::Declined) => {
                                 return give_up(ctx, &mut flow);
                             }
@@ -1490,7 +1502,7 @@ impl Endpoint {
                                 return Err(outcome.into());
                             }
                             // Another commit or a change of rights came first. The offer still
-                            // stands and the use is spent, so judge it again in the new epoch.
+                            // stands with the reservation, so judge it again in the new epoch.
                             flow.phase = Phase::Offer { requester };
                             store(ctx, &flow)
                         })
@@ -1579,9 +1591,6 @@ const USE_PENDING: &str =
 const TICKET_MAY_BE_GONE: &str = "the link's server, which again and again did not find the link or was too slow to look it up; this device goes on trying until the deadline, and `rtk request cancel` stops it; if the link ended or was used up, ask for a new one";
 /// What the creator of a link reads that may let nobody in at the moment.
 const INVITE_WITHHELD: &str = "this device's right to invite, which is withheld while a recovery of your identity can be objected to, or while the device is below what the space asks of whoever invites";
-/// What somebody reads whose join waits because the space holds a device the log no longer lists.
-const DEVICE_GONE: &str = "the space to remove a device that one of its members no longer has; if this request ends before that, ask to join again afterwards";
-
 /// What a step of a join exchange lacks when an input of it is out of date.
 fn waits_for(phase: &Phase) -> &'static str {
     match phase {

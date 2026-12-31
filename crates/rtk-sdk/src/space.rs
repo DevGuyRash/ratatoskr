@@ -1685,6 +1685,8 @@ pub struct SpacePosition {
 /// Membership establishes reach at the endpoint, never at a gateway delegate.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MemberClasses {
+    /// Evidence of an outstanding Welcome or a signed refusal (§4.3).
+    pub join_notice: Option<String>,
     /// First position at which we saw this stay.
     pub since: Seq,
     /// This device's comparison with the listed peer. Absent on our own row.
@@ -1729,6 +1731,7 @@ fn member_classes(
 ) -> Result<MemberClasses> {
     let declaration = declared_classes(ctx, member.principal, member.device, &member.device_key)?;
     Ok(MemberClasses {
+        join_notice: crate::contact::join_notice(ctx, record.space, member.device)?,
         since: seen_since(ctx.tx, record, member.device)?,
         comparison: crate::verification::member_view(ctx, record.space, epoch, member.device)?,
         principal: member.principal,
@@ -2482,8 +2485,29 @@ impl Endpoint {
     /// Join through a Welcome: the manifest is re-checked before the Welcome is parsed or its
     /// KeyPackage consumed; a refusal discards it unprocessed.
     pub async fn accept_welcome(&self, welcome: Welcome) -> Result<SpaceId> {
-        self.run_changed(move |ctx| accept_welcome(ctx, welcome))
-            .await
+        self.take_welcome(welcome, false).await
+    }
+
+    pub(crate) async fn take_welcome(&self, welcome: Welcome, named: bool) -> Result<SpaceId> {
+        let clocks_apart = self.clock_difference().is_some()
+            || welcome
+                .commit
+                .statement
+                .delivered_at
+                .is_ahead_of(self.now());
+        self.run_changed(move |ctx| {
+            if !clocks_apart && rules_out(ctx, &welcome)? {
+                crate::contact::refuse_welcome(ctx, &welcome)?;
+                return Ok(None);
+            }
+            if named {
+                accept_named_welcome(ctx, welcome).map(Some)
+            } else {
+                accept_welcome(ctx, welcome).map(Some)
+            }
+        })
+        .await?
+        .ok_or_else(|| Outcome::NotAdmitted.into())
     }
 
     /// Remove a device from a space with a commit (§7.4). Requires `space:admin`, except that a
@@ -6103,6 +6127,7 @@ fn accept_welcome_by(ctx: &mut Ctx<'_>, mut welcome: Welcome, asked: Asked) -> R
     ctx.tx
         .delete(kind::JOIN, &pending.consent.statement.key_package_ref.0)?;
     crate::join_packages::joined(ctx, space)?;
+    crate::contact::joined_here(ctx, space)?;
     // Every sender chain continues from the committer's checkpoint at the commit; a device in
     // the roster without a head there has not sent yet and starts at genesis.
     crate::space_archive::joined(ctx, space, &welcome.checkpoint.statement.chain_heads)?;

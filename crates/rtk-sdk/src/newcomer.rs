@@ -526,6 +526,11 @@ pub(crate) fn epoch_started(
     let mut open = admissions(ctx.tx, space)?;
     open.retain(|device, _| !removes.iter().any(|removed| removed.device == *device));
     for device in adds {
+        if !removes.iter().any(|old| old.device == *device)
+            && let Some(member) = group.members.iter().find(|m| m.device == *device)
+        {
+            crate::contact::observed(ctx, space, seq, at, member, own.is_some())?;
+        }
         crate::join_flow::came_in(ctx, space, *device)?;
         open.insert(
             *device,

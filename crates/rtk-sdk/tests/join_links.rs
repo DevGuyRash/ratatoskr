@@ -223,6 +223,86 @@ async fn offline_guest() {
     shutdown(world).await;
 }
 
+#[test]
+fn a_guest_refusing_the_welcome_is_removed_and_the_ticket_stays_spent() {
+    join_runtime::on_stack(refused_guest);
+}
+
+async fn refused_guest() {
+    use rtk_proto::{ConsentAction, ConsentDecision, ConsentRule, ConsentScope, ConsentSubject};
+    let world = world().await;
+    let (space, thread, _bob, bob_client) = room(&world).await;
+    let (carol, carol_client) = stranger(&world, 315).await;
+    let (link, url) = create(&world, request(&world, space, &[thread], true)).await;
+    let seen = redeem(&world, &carol, &url).await.unwrap();
+    let alice = &world.alice.endpoint;
+    let parties = [(&carol.endpoint, &carol_client), (alice, &world.client)];
+    drive(&parties, "the redemption reaches its creator", || async {
+        !alice.link_redeemers(link).await.unwrap().is_empty()
+    })
+    .await;
+    decide(&world, link, &seen, CeremonyDecision::Confirm).await;
+    // Alice takes the last step of a round, so Carol did not look for the Welcome yet.
+    drive(&parties, "the Welcome is handed over", || async {
+        status(alice, &seen).await == JoinStatus::Admitted
+    })
+    .await;
+    assert_eq!(status(&carol.endpoint, &seen).await, JoinStatus::Pending);
+    let deny = ConsentRule::new(
+        ConsentSubject::Anyone,
+        ConsentAction::Admission,
+        ConsentDecision::Deny,
+        None,
+        ConsentScope::Global,
+        None,
+        false,
+        None,
+        None,
+    )
+    .unwrap();
+    carol.narrow_consent(&world.pki, vec![deny], &[]).await;
+    drive(&parties, "the signed refusal causes a removal", || async {
+        status(&carol.endpoint, &seen).await == JoinStatus::NotAdmitted
+            && !alice
+                .space_info(space)
+                .await
+                .unwrap()
+                .members
+                .contains(&carol.principal)
+    })
+    .await;
+    assert!(
+        carol
+            .endpoint
+            .join_progress(seen.request)
+            .await
+            .unwrap()
+            .unwrap()
+            .waiting
+            .is_none()
+    );
+    assert!(
+        alice
+            .admission_notice(Some(space))
+            .await
+            .unwrap()
+            .unwrap()
+            .contains("rtk invite")
+    );
+    let info = world
+        .client
+        .link_get(space, link, world.origin())
+        .await
+        .unwrap();
+    assert_eq!(info.redemptions, 1);
+    let (other, waiting) = stranger(&world, 316).await;
+    assert!(redeem(&world, &other, &url).await.is_err());
+    for client in [bob_client, carol_client, waiting] {
+        client.stop().await.ok();
+    }
+    shutdown(world).await;
+}
+
 /// Two people redeem one single-use link. The first holds it, the second gets the uniform
 /// not-found, and is let in once the creator refused the first, who stays out.
 #[test]

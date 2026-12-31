@@ -24,7 +24,7 @@ use crate::{BrokerClient, Endpoint, Invitation, JoinDecision, JoinHandoff, Resul
 use rtk_broker::wire::{
     Accepted, AcrossRequest, IntroductionAcross, IntroductionCardPublish, IntroductionCardRead,
     IntroductionCards, IntroductionContent, IntroductionList, IntroductionRead, IntroductionStep,
-    IntroductionSubmit, IntroductionSummary, Introductions,
+    IntroductionSubmit, IntroductionSummary, Introductions, RefusedWelcome,
 };
 use rtk_crypto::{
     AeadKey, AeadNonce, HpkeEnvelope, KeyClass, StatementClass, X25519Public, X25519Secret,
@@ -178,6 +178,8 @@ const ADMITTED: &str = "introduction-admitted";
 /// One admission of a device, and what is known of whether the device joined by it.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 struct Admitted {
+    #[serde(default)]
+    observer: bool,
     recipient: PrincipalId,
     /// The position of the commit. `None` for an admission by a version that did not keep it.
     at: Option<Seq>,
@@ -542,6 +544,246 @@ fn sent_key(space: SpaceId, recipient: PrincipalId) -> Vec<u8> {
 fn admitted_key(space: SpaceId, device: DeviceId) -> Vec<u8> {
     [space.as_bytes().as_slice(), device.as_bytes()].concat()
 }
+/// Signed removal requests awaiting publication, with a separate user-visible result
+/// that survives publication and removal until a new admission.
+const REFUSAL: &str = "welcome-refusal";
+const FAILED: &str = "welcome-failed";
+
+#[derive(Serialize, Deserialize)]
+struct Failure {
+    principal: PrincipalId,
+    direct: bool,
+}
+
+pub(crate) fn failures(ctx: &Ctx<'_>, only: Option<SpaceId>) -> Result<Vec<String>> {
+    let mut notices = Vec::new();
+    for (key, failure) in ctx.tx.scan::<Failure>(FAILED, &[])? {
+        let (space, device) = admitted_place(&key)?;
+        if only.is_some_and(|s| s != space) {
+            continue;
+        }
+        let peer = failure.principal;
+        let next = if failure.direct {
+            format!("Start a new conversation with `rtk dm {peer} --new`.")
+        } else if device == ctx.inner.device {
+            format!("Ask {peer} for a fresh invitation.")
+        } else {
+            format!("To invite again use `rtk invite {space} {peer}`.")
+        };
+        notices.push(format!("Device {device} did not join {space} and requested removal. The old invitation cannot be reused. {next}"));
+    }
+    Ok(notices)
+}
+
+/// Sign only for the invitation and package that this device consented to, and
+/// for an authenticated Add. Never open the MLS group to decline it.
+pub(crate) fn refuse_welcome(ctx: &Ctx<'_>, welcome: &crate::Welcome) -> Result<()> {
+    let invitation = &welcome.invitation.statement;
+    let space = invitation.space;
+    let device = ctx.inner.device;
+    if is_member(ctx, space)? || invitation.invitee != ctx.principal()? {
+        return Err(Outcome::CasConflict.into());
+    }
+    let partner = crate::sequencer::named(ctx, invitation.sequencer)?;
+    let key = partner.map_or(ctx.inner.trust.broker, |p| p.key);
+    let commit = welcome.commit.verify(&key)?;
+    let header = &welcome.commit_header.statement;
+    let inviter = facts::load(ctx.tx, invitation.inviter)?.ok_or(Outcome::PolicyInputStale)?;
+    if commit.space != space
+        || header.space != space
+        || commit.header_digest != welcome.commit_header.digest()?
+        || header.sender_device != invitation.inviter_device
+        || header.op_class != rtk_types::OpClass::Membership
+        || !inviter.keys_of(header.sender_device).any(|key| {
+            welcome.commit_header.verify(key).is_ok() && welcome.invitation.verify(key).is_ok()
+        })
+    {
+        return Err(Outcome::HeaderMismatch.into());
+    }
+    let joined_at = commit.seq;
+    let package = rtk_mls::Group::welcome_recipient(&welcome.welcome)?;
+    let key = admitted_key(space, device);
+    let Some(pending) = ctx
+        .tx
+        .get::<space::PendingJoin>(crate::store::kind::JOIN, &package.0)?
+    else {
+        if ctx.tx.exists(FAILED, &key)? {
+            return Ok(());
+        }
+        return Err(Outcome::NotAdmitted.into());
+    };
+    if pending.invitation.as_ref() != Some(&welcome.invitation)
+        || pending.consent.statement.key_package_ref != package
+        || pending.consent.statement.expiry <= commit.delivered_at
+    {
+        return Err(Outcome::NotAdmitted.into());
+    }
+    let signed = Signed::sign(
+        RefusedWelcome {
+            space,
+            device,
+            joined_at,
+            package,
+        },
+        ctx.inner.keys().signing(),
+    )?;
+    crate::join_packages::end(ctx, package)?;
+    ctx.tx
+        .put(REFUSAL, &crate::store::seq_key(space, joined_at), &signed)?;
+    ctx.tx.put(
+        FAILED,
+        &key,
+        &Failure {
+            principal: invitation.inviter,
+            direct: matches!(invitation.policy.kind, space::SpaceKind::Direct { .. }),
+        },
+    )?;
+    rtk_env::log::note!(
+        Info,
+        rtk_env::log::Step::Admission,
+        "declined the Welcome and queued a signed removal request",
+        space,
+        device,
+        seq = joined_at
+    );
+    Ok(())
+}
+
+pub(crate) fn joined_here(ctx: &Ctx<'_>, space: SpaceId) -> Result<()> {
+    ctx.tx
+        .delete(FAILED, &admitted_key(space, ctx.inner.device))
+}
+
+/// Record the position for every witnessed Add, including link and airlock admissions.
+pub(crate) fn observed(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    seq: Seq,
+    at: Timestamp,
+    member: &rtk_proto::DeviceCertificate,
+    own: bool,
+) -> Result<()> {
+    let device = member.device;
+    let key = admitted_key(space, device);
+    ctx.tx.delete(FAILED, &key)?;
+    if ctx
+        .tx
+        .get::<Admitted>(ADMITTED, &key)?
+        .is_some_and(|a| a.at == Some(seq))
+    {
+        return Ok(());
+    }
+    ctx.tx.put(
+        ADMITTED,
+        &key,
+        &Admitted {
+            recipient: member.principal,
+            at: Some(seq),
+            spoken: spoken(ctx, space, device)?,
+            until: at.saturating_add(rtk_broker::wire::WELCOME_KEPT),
+            word: None,
+            observer: !own,
+        },
+    )
+}
+
+/// A broker cannot accuse a member of refusing, or replay a refusal after a later Add.
+pub(crate) fn receive_refusal(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    signed: &Signed<RefusedWelcome>,
+) -> Result<()> {
+    let value = &signed.statement;
+    let device = value.device;
+    let key = admitted_key(space, device);
+    if value.space != space
+        || crate::acknowledgment::member_since(ctx.tx, space, device)? != Some(value.joined_at)
+    {
+        return Ok(());
+    }
+    let Some(admitted) = ctx.tx.get::<Admitted>(ADMITTED, &key)? else {
+        return Ok(());
+    };
+    if admitted.at != Some(value.joined_at) || joined(ctx, space, device, &admitted)? {
+        return Ok(());
+    }
+    let member = space::roster(ctx, space)?
+        .into_iter()
+        .find(|m| m.device == device)
+        .ok_or(Outcome::NotAdmitted)?;
+    signed.verify(&member.device_key)?;
+    note_word(ctx, space, device, Word::Refused)?;
+    let record = space::load(ctx.tx, space)?;
+    let direct = space::direct_peer(&record, ctx.principal()?).is_some();
+    ctx.tx.put(
+        FAILED,
+        &key,
+        &Failure {
+            principal: member.principal,
+            direct,
+        },
+    )?;
+    rtk_env::log::note!(
+        Info,
+        rtk_env::log::Step::Admission,
+        "verified that the device did not join and asks to be removed",
+        space,
+        device,
+        seq = value.joined_at
+    );
+    Ok(())
+}
+
+pub(crate) fn join_notice(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    device: DeviceId,
+) -> Result<Option<String>> {
+    let Some(held) = ctx
+        .tx
+        .get::<Admitted>(ADMITTED, &admitted_key(space, device))?
+    else {
+        return Ok(None);
+    };
+    if held.at != crate::acknowledgment::member_since(ctx.tx, space, device)?
+        || joined(ctx, space, device, &held)?
+    {
+        return Ok(None);
+    }
+    Ok(Some(
+        match held.word {
+            Some(Word::Refused) => "Not joined. The device requested removal.",
+            _ => "Added. Joining has not been confirmed.",
+        }
+        .into(),
+    ))
+}
+
+impl Endpoint {
+    pub(crate) async fn publish_refusals(&self, client: &BrokerClient) -> Result<()> {
+        let pending = self
+            .run(|ctx| ctx.tx.scan::<Signed<RefusedWelcome>>(REFUSAL, &[]))
+            .await?;
+        for (key, signed) in pending {
+            let space = signed.statement.space;
+            let read = signed.statement.joined_at;
+            let leave = rtk_broker::wire::SpaceLeave {
+                space,
+                read,
+                refused: Some(signed),
+            };
+            match client.request::<_, Accepted>(&leave, WAIT).await {
+                Ok(_) => {}
+                Err(error)
+                    if matches!(error.outcome(), Outcome::EpochStale | Outcome::NotFound) => {}
+                Err(error) => return Err(error),
+            }
+            self.run(move |ctx| ctx.tx.delete(REFUSAL, &key)).await?;
+        }
+        Ok(())
+    }
+}
+
 /// What an [`admitted_key`] names.
 fn admitted_place(key: &[u8]) -> Result<(SpaceId, DeviceId)> {
     let (space, device) = key.split_at(key.len().min(16));
@@ -552,15 +794,17 @@ fn admitted_place(key: &[u8]) -> Result<(SpaceId, DeviceId)> {
 }
 /// `sent` let `device` in with the commit at `at`. What it says from here on is about that.
 fn note_admission(ctx: &Ctx<'_>, sent: &Sent, device: DeviceId, at: Option<Seq>) -> Result<()> {
+    let key = admitted_key(sent.space, device);
+    let old = ctx.tx.get::<Admitted>(ADMITTED, &key)?;
     let admitted = Admitted {
+        observer: false,
         recipient: sent.recipient,
         at,
         spoken: spoken(ctx, sent.space, device)?,
         until: sent.until,
-        word: None,
+        word: old.filter(|a| a.at == at).and_then(|a| a.word),
     };
-    ctx.tx
-        .put(ADMITTED, &admitted_key(sent.space, device), &admitted)
+    ctx.tx.put(ADMITTED, &key, &admitted)
 }
 /// `device` said whether it joined `space` by the admission this device made.
 fn note_word(ctx: &Ctx<'_>, space: SpaceId, device: DeviceId, word: Word) -> Result<()> {
@@ -649,9 +893,9 @@ pub(crate) fn take_bundled_welcome(
     space: SpaceId,
     id: IntroductionId,
     bytes: &[u8],
-) -> Result<()> {
+) -> Result<Option<Outcome>> {
     if is_member(ctx, space)? {
-        return Ok(());
+        return Ok(None);
     }
     let Some(Received::Answered(asked) | Received::Answering(asked, _)) =
         ctx.tx.get(RECEIVED, id.as_bytes())?
@@ -667,14 +911,16 @@ pub(crate) fn take_bundled_welcome(
     let JoinHandoff::Welcome(welcome) = handoff else {
         return Err(Outcome::Malformed.into());
     };
-    if device != asked.device
-        || space::invitation_digest(&welcome.invitation)? != asked.invitation
-        || space::rules_out(ctx, &welcome)?
+    if device != asked.device || space::invitation_digest(&welcome.invitation)? != asked.invitation
     {
         return Err(Outcome::PolicyDenied.into());
     }
+    if space::rules_out(ctx, &welcome)? {
+        refuse_welcome(ctx, &welcome)?;
+        return Ok(Some(Outcome::DeclinedByRecipientPolicy));
+    }
     space::accept_welcome(ctx, welcome)?;
-    Ok(())
+    Ok(None)
 }
 
 /// The spaces with an [`Admitted`].
@@ -1283,6 +1529,9 @@ impl Endpoint {
             }
             for space in admitted_spaces(ctx)? {
                 for (device, admitted, refused) in unjoined(ctx, space)? {
+                    if admitted.observer && !refused {
+                        continue;
+                    }
                     let recipient = admitted.recipient;
                     let of = |item: &SentIntroduction| (item.space, item.recipient);
                     let known = items.iter().position(|item| of(item) == (space, recipient));
@@ -1422,6 +1671,9 @@ impl Endpoint {
                     }
                 }
             }
+        }
+        if let Err(error) = self.publish_refusals(client).await {
+            failure.get_or_insert(error);
         }
         if let Err(error) = self.remove_refused(client).await {
             failure.get_or_insert(error);
@@ -1800,8 +2052,8 @@ impl Endpoint {
     }
 
     /// Join by the Welcome that `sender` answered `asked` with. `false` where a rule of this
-    /// device's controller forbids that ([`space::rules_out`]): this is all the device signs a refusal
-    /// for, by which it is removed (§4.3). Whatever else stands against the Welcome can be this
+    /// device's controller forbids that ([`space::rules_out`]) or a member of that epoch is no
+    /// longer admitted by the log (§4.3). Whatever else stands against the Welcome can be this
     /// machine's clock, the log, somebody's card or a message on its way, and may pass. The device
     /// then tries again until the exchange lapses, and its inviter is told that it is not known to
     /// have joined.
@@ -1836,9 +2088,18 @@ impl Endpoint {
                 })
                 .await?;
             if ruled_out && !clocks_apart {
+                self.run_changed(move |ctx| refuse_welcome(ctx, &welcome))
+                    .await?;
                 return Ok(false);
             }
-            self.meet_members(&welcome, client, kt).await?;
+            if let Err(error) = self.meet_members(&welcome, client, kt).await {
+                if error.outcome() != Outcome::NotAdmitted || clocks_apart {
+                    return Err(error);
+                }
+                self.run_changed(move |ctx| refuse_welcome(ctx, &welcome))
+                    .await?;
+                return Ok(false);
+            }
             self.run_changed(move |ctx| {
                 // Somebody else may have brought it in meanwhile.
                 if !is_member(ctx, asked.space)? {
@@ -2316,7 +2577,7 @@ impl Endpoint {
 
     /// Remove the devices that signed that they did not join after this one had added them (§4.3), and
     /// nobody else. Whatever refuses a removal, the next pass tries it again.
-    async fn remove_refused(&self, client: &BrokerClient) -> Result<()> {
+    pub(crate) async fn remove_refused(&self, client: &BrokerClient) -> Result<()> {
         let refused = self
             .run(|ctx| {
                 let mut refused = Vec::new();

@@ -82,6 +82,8 @@ An accepted Add stands. A local attempt to take back that admission returns `cas
 
 Restoring an older copy of the creator’s data can discard a pending invitation or a local decision. If the copy predates acceptance of the Add, `decide_redemption(false)` can report success even though the guest is already in. Only removal takes the guest out.
 
+A device that cannot take its Welcome because its controller withdrew consent signs a request for removal naming the space, device, Add position and KeyPackage. This also applies when the newcomer learns that a device in that epoch has left its principal’s device set. The endpoint persists the request across disconnects. The sequencer checks it against the current stay and consent. Members that observed the Add verify the signature and position and attempt removal under their ordinary permissions. Until then `rtk space get` distinguishes an unconfirmed Welcome from a signed refusal. A silent device may be reading. The inbox retains the result and the command for a new invitation after removal.
+
 An authorized reservation still occupies one place. Only the Add spends it. If refusal, expiry or replacement wins before the journal decision the Add fails. After the Add even a guest unable to use its Welcome needs a fresh invitation. The spent ticket stays bound to the original redemption.
 
 

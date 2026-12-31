@@ -256,6 +256,7 @@ pub(crate) enum Command {
     },
     /// The calling device asks to be taken out of the space (§12.4).
     Leave {
+        refused: Option<Signed<crate::wire::RefusedWelcome>>,
         caller: Caller,
         read: Seq,
         reply: oneshot::Sender<BrokerResult<Accepted>>,
@@ -2363,11 +2364,12 @@ where
                 let _ = reply.send(self.readmitters(&caller));
             }
             Command::Leave {
+                refused,
                 caller,
                 read,
                 reply,
             } => {
-                let result = self.leave(&caller, read).await;
+                let result = self.leave(&caller, read, refused).await;
                 let _ = reply.send(self.fenced(result).await);
             }
             Command::OpenJoinExchange {
@@ -5215,7 +5217,12 @@ where
 
     /// Keep the caller's request to be taken out of the space until a commit does it (§12.4). It has
     /// `read` the space so far.
-    async fn leave(&mut self, caller: &Caller, read: Seq) -> BrokerResult<Accepted> {
+    async fn leave(
+        &mut self,
+        caller: &Caller,
+        read: Seq,
+        refused: Option<Signed<crate::wire::RefusedWelcome>>,
+    ) -> BrokerResult<Accepted> {
         self.member_write(caller).await?;
         let lease = self.writable().await?;
         let mut txn = self.begin(lease).await?;
@@ -5223,6 +5230,33 @@ where
         let joined_at = self.member(caller)?.joined_at;
         if read < joined_at {
             return Err(BrokerError::refused(Outcome::EpochStale));
+        }
+        if let Some(signed) = refused {
+            let value = signed.verify(&caller.key)?;
+            let member = self.member(caller)?;
+            if value.space != self.space
+                || value.device != caller.device
+                || value.joined_at != joined_at
+                || read != joined_at
+                || member
+                    .consent
+                    .as_ref()
+                    .is_none_or(|c| c.statement.key_package_ref != value.package)
+            {
+                return Err(BrokerError::refused(Outcome::EpochStale));
+            }
+            drop(txn);
+            rtk_env::log::note!(
+                Info,
+                rtk_env::log::Step::Admission,
+                "publishing the device's signed request to undo its admission",
+                space = self.space,
+                device = caller.device,
+                seq = joined_at
+            );
+            return self
+                .sequence_join_notice(Notice::WelcomeRefused(signed))
+                .await;
         }
         if !self.leaves(&mut txn, caller.device, joined_at).await? {
             let request = encode(&Leaving { joined_at })?;
@@ -8190,6 +8224,10 @@ where
             request,
             sealed,
         };
+        self.sequence_join_notice(notice).await
+    }
+
+    async fn sequence_join_notice(&mut self, notice: Notice) -> BrokerResult<Accepted> {
         let key = rtk_proto::DedupKey(rtk_proto::tagged_digest(
             "ratatoskr.broker.join-request",
             &notice,

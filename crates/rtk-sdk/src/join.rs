@@ -526,9 +526,13 @@ impl Endpoint {
                 }
             }
             let links = crate::link_join::pending_count(ctx, only)? + crate::link_enroll::pending_count(ctx, only)?;
-            Ok((count > 0 || links > 0).then(|| format!(
+            let mut notices = crate::contact::failures(ctx, only)?;
+            if count > 0 || links > 0 {
+                notices.push(format!(
                 "Admission decisions waiting. Join requests in `rtk join list` ({count}). Link redemptions in `rtk link list` ({links}). Compare codes independently before approving."
-            )))
+                ));
+            }
+            Ok((!notices.is_empty()).then(|| notices.join(" ")))
         }).await
     }
 
