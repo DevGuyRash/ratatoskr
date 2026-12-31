@@ -9422,10 +9422,6 @@ async fn whoever_waited_for_what_was_no_certificate_goes_on() {
     }
 }
 
-/// Bob certified two keys. The first one counts, so for everybody who read both the grant under the
-/// second is void, and so is what Dave does by it: he lifts Alice's stop. The agent never got the first
-/// key. It cannot tell that the second is void, but that an earlier one of Bob's may be missing, and
-/// waits for it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_role_that_might_not_have_fit_waits_for_a_withheld_entry() {
     let w = Working::start(13_408, None).await;
@@ -9443,6 +9439,10 @@ async fn a_role_that_might_not_have_fit_waits_for_a_withheld_entry() {
     t.close(vec![client, d]).await;
 }
 
+/// Bob certified two keys. The first one counts, so for everybody who read both the grant under the
+/// second is void, and so is what Dave does by it: he lifts Alice's stop. The agent never got the first
+/// key. It cannot tell that the second is void, but that an earlier one of Bob's may be missing, and
+/// waits for it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_grant_under_the_second_key_of_an_issuer_waits_for_the_first() {
     use rtk_policy::CapabilityIssuer;
@@ -9560,76 +9560,79 @@ async fn what_others_sent_before_a_grant_holds_nobody() {
     }
 }
 
-/// Alice lacks Bob's key, which he certified as an ordinary member, and lets the agent Carol in. Carol
-/// knows of the missing key only from what Alice handed her. The first thing she reads is that Bob
-/// grants Dave something under it. She cannot tell whether that counts, so from then on she could take a
-/// stop of Dave's for void, and holds her work. Bob, who lacks nothing, lets her in again.
+/// Carol knows of Bob's missing certificate only from Alice's handoff.
+/// A second certificate in that handoff cannot vouch for a later grant.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_grant_under_a_key_that_only_the_handoff_called_missing() {
-    let (clock, mut t, dave, d) = with_mallory(13_601, &[]).await;
-    let spare = t.alice_away(13_611).await;
-    let missing = harmless(&t, &t.bob).await;
-    t.caught_up(&[&dave]).await;
-    d.close().await;
-    deliver_altered(&t, &t.alice, &[missing], withhold).await;
-    t.alice_back(spare).await;
-    let may = ["grant:issue", "andon", "invite"];
-    let lead = write("lead", 0, &may, &[t.bob.principal]);
-    t.role(RoleMutation::Create, lead, &[&t.alice, &t.bob])
+    for (seed, two) in [(13_601, false), (13_621, true)] {
+        let (clock, mut t, dave, d) = with_mallory(seed, &[]).await;
+        let spare = t.alice_away(seed + 10).await;
+        let missing = harmless(&t, &t.bob).await;
+        let second = rtk_policy::CapabilityIssuer::from_bytes(&[7; 32]);
+        if two {
+            let key = certificate_of(&t, &t.bob, &second);
+            let void = t.bob_sends(CERTIFICATE, key, |_| (), |_| ()).await;
+            assert_eq!(void, Err(Outcome::CasConflict));
+        }
+        t.caught_up(&[&dave]).await;
+        d.close().await;
+        t.away().await;
+        deliver_altered(&t, &t.alice, &[missing], withhold).await;
+        t.alice_back(spare).await;
+        let carol = Member::enroll(&t.pki, seed + 4, PrincipalKind::Agent).await;
+        for member in [&t.alice, &t.bob, &dave] {
+            introduce(member, &carol).await;
+        }
+        let c = t.connect(&carol).await;
+        t.admit(&carol).await;
+        t.caught_up(&[&carol]).await;
+        assert!(!t.held(&carol).await);
+        // The right itself might not have fit. Alice learns this from her
+        // acceptance, Carol from delivery after the incomplete Welcome.
+        let lead = write(
+            "lead",
+            0,
+            &["grant:issue", "andon", "invite"],
+            &[t.bob.principal],
+        );
+        t.role(RoleMutation::Create, lead, &[&t.alice, &carol])
+            .await;
+        assert!(t.held(&t.alice).await);
+        assert!(t.held(&carol).await);
+        t.back().await;
+        t.caught_up(&[&t.bob]).await;
+        common::confirm_growth(&t.bob, t.space).await;
+        if two {
+            let grant = grants_andon(&t, (&t.bob, t.bob.device, &second), &dave).await;
+            t.bob_sends(GRANT, grant, |_| (), |_| ()).await.unwrap_err();
+        } else {
+            let until = t.bob.endpoint.now();
+            let grant = t.bob.endpoint.issue_grant(
+                t.space,
+                dave.principal,
+                dave.endpoint.device_key(),
+                rights(&["andon"]),
+                until.saturating_add(DurationMs::from_mins(30)),
+                None,
+            );
+            grant.await.unwrap();
+        }
+        t.caught_up(&[&t.bob, &carol]).await;
+        assert!(t.held(&carol).await);
+        t.works_it_out(&clock, &[&t.alice, &t.bob, &carol], async || {
+            carol
+                .endpoint
+                .rejoin_request(t.space, t.bob.principal)
+                .await
+                .is_ok()
+        })
         .await;
-    t.away().await;
-    let until = t.bob.endpoint.now();
-    let grant = t.bob.endpoint.issue_grant(
-        t.space,
-        dave.principal,
-        dave.endpoint.device_key(),
-        rights(&["andon"]),
-        until.saturating_add(DurationMs::from_mins(30)),
-        None,
-    );
-    grant.await.unwrap();
-    let carol = Member::enroll(&t.pki, 13_605, PrincipalKind::Agent).await;
-    for member in [&t.alice, &t.bob, &dave] {
-        introduce(member, &carol).await;
+        let welcome = returning(&t, &carol, (&t.bob, t.b.as_ref().unwrap())).await;
+        carol.endpoint.accept_welcome(welcome).await.unwrap();
+        let policy = carol.endpoint.managed_policy(t.space).await.unwrap();
+        assert_eq!(policy.grants.len(), usize::from(!two));
+        t.close(vec![c]).await;
     }
-    let c = t.connect(&carol).await;
-    let admitted = t.admit(&carol).await;
-    t.caught_up(&[&carol]).await;
-    c.close().await;
-    assert!(!t.held(&carol).await);
-
-    t.back().await;
-    t.caught_up(&[&t.bob]).await;
-    common::confirm_growth(&t.bob, t.space).await;
-    eventually(&t.bob.endpoint, || async {
-        let policy = t.bob.endpoint.managed_policy(t.space).await.unwrap();
-        policy.grants.len() == 1
-    })
-    .await;
-    let from_bob = |item: &rtk_proto::Deliver| {
-        item.annotation.statement.seq > admitted
-            && item.header.statement.sender_device == t.bob.device
-    };
-    // He may confirm his state before the grant.
-    let log = t.broker.log(t.space).await;
-    for item in log.into_iter().filter(from_bob) {
-        assert_eq!(item.header.statement.op_class, rtk_types::OpClass::Control);
-        carol.endpoint.process_delivery(item).await.unwrap();
-    }
-    assert_eq!(t.state(&carol).await, SpaceState::Active);
-    assert!(t.held(&carol).await);
-
-    let c = t.connect(&carol).await;
-    t.works_it_out(&clock, &[&t.alice, &t.bob, &carol], async || {
-        let asked = carol.endpoint.rejoin_request(t.space, t.bob.principal);
-        asked.await.is_ok()
-    })
-    .await;
-    let welcome = returning(&t, &carol, (&t.bob, t.b.as_ref().unwrap())).await;
-    carol.endpoint.accept_welcome(welcome).await.unwrap();
-    let policy = carol.endpoint.managed_policy(t.space).await.unwrap();
-    assert_eq!(policy.grants.len(), 1);
-    t.close(vec![c]).await;
 }
 
 /// The same holds for what is not of the state, where a commit or a right rests on it: the data that an

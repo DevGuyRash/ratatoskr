@@ -2781,6 +2781,7 @@ pub(crate) fn accept_entry(
                     crate::secret_standing::given(ctx, message, me, device, secret)?;
                     crate::secret_word::give(ctx, message.space)?;
                 }
+                ctx.unjudged.set(false);
                 let outcome = at_sequenced_time(ctx, &annotation, &body, |ctx| {
                     crate::ops::apply_sequenced(
                         ctx,
@@ -2793,6 +2794,19 @@ pub(crate) fn accept_entry(
                         false,
                     )
                 })?;
+                // An acceptance may arrive before any delivery of this
+                // device's own frame. Record uncertainty on either path once.
+                if ctx.unjudged.take()
+                    && crate::state_control::of(&body.payload)
+                        .is_some_and(|(name, _)| crate::state_control::changes_authority(name))
+                {
+                    crate::missed::note(
+                        ctx,
+                        (message.space, message.seq, statement.delivered_at),
+                        &header,
+                        (true, true),
+                    )?;
+                }
                 if let Some(outcome) = outcome {
                     let me = identity.certificate.statement.principal;
                     at_sequenced_time(ctx, &annotation, &body, |ctx| {

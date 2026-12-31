@@ -88,8 +88,10 @@ const REQUEST_GAP: DurationMs = DurationMs::from_mins(1);
 const PATIENCE: DurationMs = DurationMs::from_mins(5);
 /// What a receiver accepts of an anchor or a request.
 const LIMITS: rtk_codec::Limits = rtk_codec::Limits {
-    max_size: 4096,
-    max_depth: 4,
+    // In addition to each sequence, the handoff can now identify its
+    // device. Allow both maps and the digest, still bounded to NAMED entries.
+    max_size: 16 * 1024,
+    max_depth: 6,
     max_seq_len: missed::NAMED,
 };
 
