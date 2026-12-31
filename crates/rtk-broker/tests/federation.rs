@@ -7950,6 +7950,73 @@ async fn introduction_across(env: Env) {
         open_or_refusal(&alice.call(&across(pair.b_org.id, read())).await).unwrap();
     assert!(ended.joined && ended.ended);
 
+    // Only the space at A is shared. A must still have Bob on the roster
+    // and his admission must identify B as his home (§12.9).
+    use rtk_proto::{
+        ConsentAction, ConsentDecision, ConsentManifest, ConsentRule, ConsentScope, ConsentSubject,
+    };
+    let publication = pair.b_org.sign_kt(KtPublication {
+        org: pair.b_org.id,
+        entry: kt_entry_of(to, &bob_id.credential, &[&bob_id.certificate]),
+        previous: None,
+        journal: 0,
+        issued_at: now(),
+    });
+    open_or_refusal::<KtPublished>(&bob.call(&KtPublish { publication }).await).unwrap();
+    let space = create_space(&mut alice).await;
+    let addition = permitted_commit(&alice_id, &bob_id, space, 0, pair.a_site.id());
+    open_or_refusal::<SendAccepted>(&alice.call(&addition).await).unwrap();
+    let manifest = ConsentManifest {
+        principal: to,
+        version: 1,
+        base_version: None,
+        issued_at: now(),
+        rules: vec![
+            ConsentRule::new(
+                ConsentSubject::Anyone,
+                ConsentAction::Contact,
+                ConsentDecision::Deny,
+                None,
+                ConsentScope::Global,
+                None,
+                false,
+                None,
+                None,
+            )
+            .unwrap(),
+        ],
+    };
+    let filter = rtk_broker::wire::ConsentFilterSubmit {
+        version: 1,
+        projection: consent_filter(&bob_id, pair.b.id, manifest),
+    };
+    open_or_refusal::<AuthorityAck>(&bob.call(&filter).await).unwrap();
+    let from_member = || {
+        across(
+            pair.b_org.id,
+            AcrossRequest::Submit(IntroductionSubmit {
+                recipient: to,
+                id: rtk_types::IntroductionId::from_bytes(random16()),
+                step: IntroductionStep::FromPartnerSpace {
+                    shared_space: space,
+                    sequencer: pair.a_site.id(),
+                    sealed: b"group".to_vec().into(),
+                },
+            }),
+        )
+    };
+    assert_eq!(
+        refused(&eve.call(&from_member()).await),
+        Outcome::DeclinedByRecipientPolicy
+    );
+    open_or_refusal::<Accepted>(&alice.call(&from_member()).await).unwrap();
+    let removal = commit(&alice_id, space, 1, Generation(1), &[], &[bob_id.device]);
+    open_or_refusal::<SendAccepted>(&alice.call(&removal).await).unwrap();
+    assert_eq!(
+        refused(&alice.call(&from_member()).await),
+        Outcome::DeclinedByRecipientPolicy
+    );
+
     for client in [alice, eve, bob] {
         client.close().await;
     }

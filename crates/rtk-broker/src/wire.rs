@@ -1253,6 +1253,12 @@ pub enum IntroductionStep {
         shared_space: SpaceId,
         sealed: serde_bytes::ByteBuf,
     },
+    /// Ask only the named sequencer to attest an existing shared membership (§12.9).
+    FromPartnerSpace {
+        shared_space: SpaceId,
+        sequencer: rtk_proto::BrokerId,
+        sealed: serde_bytes::ByteBuf,
+    },
     /// The recipient's answer. A later answer replaces it until the sender admits one.
     Answer(serde_bytes::ByteBuf),
     /// The recipient's refusal of the Welcome it was sent: it takes no part in the join, and asks

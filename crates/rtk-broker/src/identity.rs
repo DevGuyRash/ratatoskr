@@ -1714,6 +1714,23 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
+    co_member_key(shared, caller.address(), caller.key, space, principal).await
+}
+
+pub(crate) async fn co_member_key<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    caller: crate::DeviceAddress,
+    key: rtk_crypto::VerifyingKey,
+    space: rtk_types::SpaceId,
+    principal: rtk_types::PrincipalId,
+) -> BrokerResult<(
+    Vec<Signed<crate::identity_admission::AdmissionReceipt>>,
+    bool,
+)>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
     let scope = Scope::Space(space);
     shared.journals.settle(scope).await?;
     let mut tx = shared
@@ -1731,8 +1748,8 @@ where
     // ID with its own key, and a key a commit has not admitted is no member's (§4.1, §4.9).
     let member = roster
         .members
-        .get(&caller.device)
-        .is_some_and(|entry| entry.matches_caller(caller, crate::wire::MemberKey::Current));
+        .get(&caller.1)
+        .is_some_and(|entry| entry.principal == caller.0 && entry.key() == key);
     if !member || roster.devices_of(principal).next().is_none() {
         return Err(BrokerError::not_found());
     }

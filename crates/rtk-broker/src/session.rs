@@ -320,7 +320,7 @@ pub(crate) struct Sessions {
     recheck: Mutex<BTreeSet<PrincipalId>>,
 }
 
-fn random<const N: usize>() -> [u8; N] {
+pub(crate) fn random<const N: usize>() -> [u8; N] {
     let mut bytes = [0u8; N];
     rtk_crypto::rand_core::RngCore::fill_bytes(&mut OsRng, &mut bytes);
     bytes

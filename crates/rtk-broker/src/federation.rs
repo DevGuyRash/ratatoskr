@@ -195,6 +195,32 @@ impl Statement for PeerHello {
     }
 }
 
+/// The recipient's home asks the named sequencer about one shared space
+/// after declining an introduction (§12.9). No introduction content travels.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedMembership {
+    home: BrokerId,
+    sequencer: BrokerId,
+    space: SpaceId,
+    sender: DeviceAddress,
+    key: VerifyingKey,
+    recipient: rtk_types::PrincipalId,
+    nonce: [u8; 32],
+}
+
+/// A fresh roster attestation and the recipient's consent to this sequencer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MembershipProof {
+    attestation: Signed<SharedMembership>,
+    admission: Signed<rtk_proto::admission::AdmissionReceipt>,
+}
+
+impl Statement for SharedMembership {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new("ratatoskr.federation.shared-membership/1", KeyClass::Broker)
+    }
+}
+
 /// A forwarded message's route header (§18.7).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Route {
@@ -329,6 +355,16 @@ pub enum PeerMessage {
     /// This only changes the wait for the answer. It grants no access.
     Visible {
         id: u64,
+    },
+    /// Check the present roster as the sequencer (§12.9).
+    CheckMembership {
+        id: u64,
+        question: Box<SharedMembership>,
+    },
+    /// A live answer and the admission binding the recipient to this sequencer.
+    MembershipChecked {
+        id: u64,
+        proof: Option<Box<MembershipProof>>,
     },
     /// The answer to a request.
     Response {
@@ -1644,6 +1680,46 @@ impl Federation {
             }
             _ => Err(BrokerError::refused(Outcome::TargetUnavailable)),
         }
+    }
+
+    pub(crate) async fn shared_membership(
+        &self,
+        peer: BrokerId,
+        space: SpaceId,
+        caller: &crate::Caller,
+        recipient: rtk_types::PrincipalId,
+        home: VerifyingKey,
+    ) -> BrokerResult<()> {
+        let question = SharedMembership {
+            home: self.id,
+            sequencer: peer,
+            space,
+            sender: caller.address(),
+            key: caller.key,
+            recipient,
+            nonce: crate::session::random(),
+        };
+        let denied = BrokerError::not_found;
+        let key = self.peer_key(peer).ok_or_else(denied)?;
+        let answer = self
+            .ask(peer, |id| PeerMessage::CheckMembership {
+                id,
+                question: Box::new(question.clone()),
+            })
+            .await
+            .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))?;
+        let PeerMessage::MembershipChecked {
+            proof: Some(proof), ..
+        } = answer
+        else {
+            return Err(denied());
+        };
+        self.require_trust(peer)?;
+        let MembershipProof {attestation, admission} = *proof;
+        if attestation.verify(&key)? != &question {
+            return Err(denied());
+        }
+        crate::identity_admission::permits(&admission, &home, &key, recipient, space)
     }
 
     pub(crate) async fn validate_admission(
@@ -3007,6 +3083,7 @@ where
         | PeerMessage::LookupUnavailable { id }
         | PeerMessage::RelayChecked { id, .. }
         | PeerMessage::HookAnswer { id, .. }
+        | PeerMessage::MembershipChecked { id, .. }
         | PeerMessage::AdmissionValidated { id, .. }
         | PeerMessage::Journal { id, .. } => federation.answer(peer, id, message),
         PeerMessage::Locate { id, space, path } => {
@@ -3353,6 +3430,57 @@ where
                     Err(_) => return,
                 };
                 federation.notify(peer, PeerMessage::RelayChecked { id, probationary });
+            });
+        }
+        PeerMessage::CheckMembership { id, question } => {
+            let Ok(permit) = budget.clone().try_acquire_owned() else {
+                return true;
+            };
+            let shared = shared.clone();
+            let federation = federation.clone();
+            shared.clone().tracker.spawn(async move {
+                let check = async {
+                    shared.journals.require_not_fail_closed()?;
+                    let home = federation
+                        .peer_key(peer)
+                        .ok_or_else(BrokerError::not_found)?;
+                    let key = shared.keys.verifying_key();
+                    if question.home != peer || question.sequencer != shared.broker_id() {
+                        return Err(BrokerError::not_found());
+                    }
+                    let (entries, _) = crate::identity::co_member_key(
+                        &shared,
+                        question.sender,
+                        question.key,
+                        question.space,
+                        question.recipient,
+                    )
+                    .await?;
+                    let signer = shared.keys.signing().clone();
+                    crate::space::run_compute(&shared, move || {
+                        let admission = entries
+                            .into_iter()
+                            .find(|entry| {
+                                crate::identity_admission::permits(
+                                    entry,
+                                    &home,
+                                    &key,
+                                    question.recipient,
+                                    question.space,
+                                )
+                                .is_ok()
+                            })
+                            .ok_or_else(BrokerError::not_found)?;
+                        Ok(Box::new(MembershipProof { attestation: Signed::sign(*question, &signer)?, admission }))
+                    })
+                    .await
+                };
+                let proof = tokio::time::timeout(ANSWER_WAIT, check)
+                    .await
+                    .ok()
+                    .and_then(Result::ok);
+                federation.notify(peer, PeerMessage::MembershipChecked { id, proof });
+                drop(permit);
             });
         }
         PeerMessage::ValidateAdmission {

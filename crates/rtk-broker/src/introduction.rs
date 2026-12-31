@@ -288,6 +288,7 @@ where
 {
     let bytes = match &request.step {
         IntroductionStep::FromMember { sealed: bytes, .. }
+        | IntroductionStep::FromPartnerSpace { sealed: bytes, .. }
         | IntroductionStep::Introduce(bytes)
         | IntroductionStep::Answer(bytes)
         | IntroductionStep::Refuse(bytes)
@@ -301,7 +302,18 @@ where
         IntroductionStep::FromMember {
             shared_space,
             sealed,
-        } => (IntroductionStep::Introduce(sealed), Some(shared_space)),
+        } => (
+            IntroductionStep::Introduce(sealed),
+            Some((shared_space, shared.broker_id())),
+        ),
+        IntroductionStep::FromPartnerSpace {
+            shared_space,
+            sequencer,
+            sealed,
+        } => (
+            IntroductionStep::Introduce(sealed),
+            Some((shared_space, sequencer)),
+        ),
         step => (step, None),
     };
     let introducing = matches!(step, IntroductionStep::Introduce(_));
@@ -311,7 +323,7 @@ where
         if caller.probationary && request.recipient != caller.principal {
             return Err(BrokerError::refused(Outcome::PolicyDenied));
         }
-        if let Some(space) = common
+        if let Some((space, sequencer)) = common
             && request.recipient != caller.principal
             && shared
                 .consent_filter(request.recipient)
@@ -319,26 +331,46 @@ where
                 .is_some_and(|filter| filter.closed_to_introductions)
         {
             // Never trust a sender-supplied classification. Check both parties on a
-            // roster we sequence, before taking the recipient's mailbox lock.
+            // current roster before taking the recipient's mailbox lock.
             let closed = || BrokerError::refused(Outcome::DeclinedByRecipientPolicy);
             let uniform = |error: BrokerError| match error.outcome() {
                 Outcome::NotFound => closed(),
                 _ => error,
             };
 
-            let (evidence, required) =
-                crate::identity::co_member(shared, caller, space, request.recipient)
+            if sequencer != shared.broker_id() {
+                let federation = shared.federation.as_ref().ok_or_else(closed)?;
+                federation
+                    .shared_membership(
+                        sequencer,
+                        space,
+                        caller,
+                        request.recipient,
+                        shared.keys.verifying_key(),
+                    )
                     .await
                     .map_err(uniform)?;
-            crate::identity::verify_local_membership(
-                shared,
-                request.recipient,
-                space,
-                evidence,
-                required,
-            )
-            .await
-            .map_err(uniform)?;
+                rtk_env::log::note!(
+                    Debug,
+                    rtk_env::log::Step::Introductions,
+                    "sequencer confirmed both members for a closed recipient",
+                    space
+                );
+            } else {
+                let (evidence, required) =
+                    crate::identity::co_member(shared, caller, space, request.recipient)
+                        .await
+                        .map_err(uniform)?;
+                crate::identity::verify_local_membership(
+                    shared,
+                    request.recipient,
+                    space,
+                    evidence,
+                    required,
+                )
+                .await
+                .map_err(uniform)?;
+            }
             verified_member = true;
         }
     }

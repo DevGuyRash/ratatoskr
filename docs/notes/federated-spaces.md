@@ -60,3 +60,7 @@ The daemon checks member journals every minute, skipping overlapping rounds. Eac
 ## Waiting for a private lookup
 
 The sequencer can report that it has established access on the authenticated link. This signal carries only the pending request number. Each relay accepts it once from the peer asked and passes it back under its own incoming number. This retires the short discovery deadline for that question only. The ordinary limit of 30 seconds still applies. A confirmed member can receive a definitive miss in that space even while a different peer is unavailable. Without confirmation, private and absent spaces keep the same response window and availability check. Lost progress grants no access and can cause a retry.
+
+## Contact from a shared space
+
+After a closed recipient's home declines a group invitation, the sender can name a space they already share. The SDK prefers a space sequenced by the recipient's home. Otherwise the recipient's home learns the shared space and its sequencer. It asks only that pinned sequencer, naming the recipient and the sender's principal, device and admitted key. The sequencer checks the roster and signs the exact question with a fresh challenge from the home. Each broker verifies the recipient's completed admission for this home and sequencer. An answer never authorizes a later invitation. Individual refusals and rates still apply. This composition is unreviewed.
