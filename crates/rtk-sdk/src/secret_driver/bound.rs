@@ -228,7 +228,7 @@ pub async fn forget_asked(
 pub async fn asked(endpoint: &Endpoint, purpose: [u8; 32]) -> Result<Vec<(RequestId, Timestamp)>> {
     endpoint
         .run(move |ctx| {
-            let now = ctx.now();
+            let now = ctx.now;
             let mut kept = Vec::new();
             for (key, (request, deadline)) in ctx.tx.scan::<(RequestId, Timestamp)>(ASKED, &[])? {
                 if deadline <= now {

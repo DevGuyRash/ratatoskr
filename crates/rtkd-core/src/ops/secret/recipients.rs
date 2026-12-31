@@ -369,6 +369,16 @@ pub(super) async fn activation_evidence(
                 IngestOrigin::Import | IngestOrigin::ImportFromDevice
             )
         {
+            // The administrator may have admitted this device long ago. The log says whether it
+            // still stands, and the custodian decides what follows from its silence.
+            if custodian.stands_apart() && custodian.checks_named_keys().is_ok() {
+                match evidence(endpoint, policy.creator, device).await {
+                    Ok(proof) => delivery.named.push(proof),
+                    Err(error) => {
+                        tracing::info!(target: "rtk_service", %error, "no log evidence for the confirming device");
+                    }
+                }
+            }
             return Ok((delivery, None));
         }
         check_import_device(endpoint, custodian).await?;

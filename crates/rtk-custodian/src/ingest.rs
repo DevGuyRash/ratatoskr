@@ -36,6 +36,10 @@ pub struct ImportDevice {
     pub device: rtk_types::DeviceId,
     pub key: rtk_crypto::VerifyingKey,
     pub controllers: Vec<rtk_proto::KeyMaterial>,
+    /// When the administrator admitted it. A custodian that can read the log takes this admission
+    /// alone for `kt-max-staleness`, until the log lists the device, and asks the log from then on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admitted_at: Option<Timestamp>,
 }
 
 #[derive(Clone, Copy)]

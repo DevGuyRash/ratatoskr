@@ -658,6 +658,7 @@ pub async fn admit_as_root(service: crate::service::Service, code: String) -> Re
                 device: compared.offer.statement.device,
                 key: compared.offer.statement.device_key,
                 controllers: compared.keys().cloned().collect(),
+                admitted_at: Some(rtk_env::Clock::now(&rtk_env::SystemClock)),
             }),
         )?;
     }

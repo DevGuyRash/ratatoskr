@@ -273,8 +273,38 @@ impl Custodian {
                     "confirmation differs from the administrator's admitted device",
                 ));
             }
+            let mut controllers = pin.controllers.clone();
+            // A device lost, revoked or recovered from elsewhere leaves the log, not this
+            // installation (§4.7). Where root pinned a log, it is asked within the bound of §3.9.
+            if self.pins().is_some() {
+                match evidence {
+                    Some(evidence) => {
+                        let named = self.named_device(principal, evidence).await?;
+                        if named.device != device || named.key != *key {
+                            return Err(Error::policy("the evidence is for another key"));
+                        }
+                        let set = evidence.lookup.entry.controller_set.as_ref();
+                        controllers.retain(|key| set.is_some_and(|set| set.keys().contains(key)));
+                        if controllers.is_empty() {
+                            return Err(Error::new(
+                                Outcome::SeparationRequired,
+                                "the admitted device's controllers are no longer in force",
+                            ));
+                        }
+                    }
+                    None if pin
+                        .admitted_at
+                        .is_some_and(|at| at.is_fresh(self.now(), defaults::KT_MAX_STALENESS)) => {}
+                    None => {
+                        return Err(Error::new(
+                            Outcome::PolicyInputStale,
+                            "no current evidence that the admitted device still stands",
+                        ));
+                    }
+                }
+            }
             return Ok(DecidingDevice {
-                controllers: pin.controllers.clone(),
+                controllers,
                 kind: None,
                 controller_set: None,
                 settled: Vec::new(),

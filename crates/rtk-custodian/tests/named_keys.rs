@@ -1961,3 +1961,83 @@ async fn a_hardware_counter_counts_for_others_once_the_log_has_its_identity() {
     // The second one is lost without a last word.
     assert!(!replace(&Chip::new(&vendor, 0), None).record().whole_history);
 }
+
+/// §4.7 and §3.9: the administrator admitted the deciding device here, and it was revoked somewhere
+/// else. The log says so within the hour that an admission alone lasts.
+#[tokio::test]
+async fn an_admitted_device_that_was_revoked_elsewhere_confirms_nothing() {
+    let env = Env::new();
+    let custodian = env.open().await;
+    custodian.stand_apart();
+    let creator = Creator::new(1);
+    let own = custodian.identity().custodian_key;
+    let laptop = Device::new(20, Some(own));
+    let phone = Device::new(3, None);
+    let controller = key(KeyClass::Controller);
+    let mut org = Org::new();
+    custodian.pin_keys(org.pins());
+    let admission = rtk_custodian::ingest::ImportDevice {
+        principal: creator.principal,
+        device: phone.id,
+        key: phone.key.verifying_key(),
+        controllers: vec![KeyMaterial::Ed25519(controller.verifying_key())],
+        admitted_at: Some(env.now()),
+    };
+    let import = async || {
+        let now = env.now();
+        let policy = own_policy(&creator, own, now);
+        let value = token();
+        let mut request = creator.request(&policy, IngestOrigin::Import, own, value.len(), now);
+        request.recipients[0].principal = creator.principal;
+        request.recipients[0].device = laptop.id;
+        let pending = custodian
+            .put(&creator.context(), request, Zeroizing::new(value))
+            .await;
+        assert!(
+            matches!(pending, IngestAnswer::PendingActivation { .. }),
+            "{pending:?}"
+        );
+        policy
+    };
+    let activate = async |policy: &UsePolicy, named: Vec<KeyEvidence>| {
+        let mut statement = creator
+            .confirm_with_grants(&phone.key, policy, &[], env.now())
+            .statement;
+        statement.class = CeremonyClass::SecretActivation;
+        statement.proposal = rtk_custodian::ingest::proposal_id(policy).unwrap();
+        custodian
+            .activate_delivery(
+                &creator.context(),
+                policy.handle,
+                &Signed::sign(statement, &phone.key).unwrap(),
+                &phone.key.verifying_key(),
+                &[],
+                &rtk_custodian::ingest::Delivery {
+                    named,
+                    local: vec![],
+                },
+                Some(&admission),
+            )
+            .await
+    };
+    // The log may not list a device that was just let in.
+    sealed(activate(&import().await, vec![]).await);
+    env.clock.advance(DurationMs::from_mins(61));
+    let policy = import().await;
+    assert_eq!(
+        activate(&policy, vec![]).await,
+        IngestAnswer::Refused(Outcome::PolicyInputStale)
+    );
+    let now = env.now();
+    org.publish(creator.principal, &[&laptop, &phone], &controller, now);
+    let standing = org.names(creator.principal, &phone, &[&controller], now);
+    sealed(activate(&policy, vec![standing]).await);
+
+    let policy = import().await;
+    org.publish(creator.principal, &[&laptop], &controller, now);
+    let revoked = org.names(creator.principal, &phone, &[&controller], now);
+    assert_eq!(
+        activate(&policy, vec![revoked]).await,
+        IngestAnswer::Refused(Outcome::PolicyInputStale)
+    );
+}
