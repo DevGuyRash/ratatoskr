@@ -19,6 +19,7 @@ use crate::{
     secret_confirmation::DeviceInput,
 };
 use rtk_crypto::{FileKeyStore, KeyClass, KeyStore, OsRng, SigningKey, VerifyingKey};
+use rtk_env::log::{Step, note};
 use rtk_identity::{IdentityAuthorityKeyCertificate, RootCompromiseStatement};
 use rtk_proto::{PrincipalKind, Signed};
 use rtk_sdk::local_broker::TrustAnchor;
@@ -67,6 +68,9 @@ impl FoundedRoot {
 }
 
 fn replacement(state: &Path) -> Result<Option<Reissue>> {
+    if let Some(pin) = online(state)?.and_then(|online| online.pin) {
+        return Ok(Some(pin));
+    }
     let bytes = match std::fs::read(state.join(FILE)) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -126,7 +130,12 @@ async fn founder(state: &Path) -> Result<(EndpointRuntime, SigningKey, TrustAnch
 /// Pin the first signer set locally. A client already provisioned without
 /// signers has to compare the complete pin out of band before following rotations.
 pub async fn certify(state: &Path, keys: Vec<VerifyingKey>, threshold: Option<u8>) -> Result<()> {
-    let (runtime, _, mut anchor) = founder(state).await?;
+    let (runtime, mut anchor) = if let Some(held) = online(state)? {
+        (EndpointRuntime::open(state).await?, held.anchor(state)?)
+    } else {
+        let (runtime, _, anchor) = founder(state).await?;
+        (runtime, anchor)
+    };
     let live = runtime
         .endpoint()
         .org_root(anchor.org)
@@ -156,7 +165,12 @@ pub async fn certify(state: &Path, keys: Vec<VerifyingKey>, threshold: Option<u8
     let mut pin = replacement(state)?.unwrap_or_else(|| org_root::anchor_pin(&anchor));
     pin.anchor = anchor;
     org_root::confirmed(&mut DeviceInput::stdin(), shown).await?;
-    commit(state, &pin)?;
+    if let Some(mut online) = online(state)? {
+        online.pin = Some(pin.clone());
+        online.commit(state)?;
+    } else {
+        commit(state, &pin)?;
+    }
     org_root::print(&serde_json::json!({
         "pin":org_root::text(&pin)?, "fingerprint":pin.fingerprint()?, "member_steps":MEMBER_STEPS
     }))
@@ -240,10 +254,13 @@ pub async fn rotate(state: &Path, keys: Vec<VerifyingKey>, threshold: Option<u8>
     })
 }
 
-/// Install only a complete successor to the local pin, with its private key held here.
+/// Install only a complete successor to the local pin, preserving key custody.
 pub(crate) async fn install(state: &Path, input: &mut DeviceInput) -> Result<()> {
     let carried: org_root::Rotation =
         org_root::carried(input, "rotation", "signed root rotation").await?;
+    if let Some(held) = online(state)? {
+        return held.install(state, carried).await;
+    }
     let (runtime, _, anchor) = founder(state).await?;
     let mut pin = replacement(state)?.ok_or_else(|| Error::denied("no signer pin"))?;
     if pin.rotations.last() != Some(&carried.statement) {
@@ -368,8 +385,24 @@ pub(crate) fn kind(kind: PrincipalKind) -> &'static str {
 /// Give the org this stopped daemon founded a new root and a new authority key, and sign again the
 /// credentials the daemon issued, except those of `without` and of whoever was expelled. A person
 /// reads the list first: a thief who reached the daemon may have had it issue one.
-pub async fn replace(state: &Path, without: &[PrincipalId], choices: &[String]) -> Result<()> {
-    let (runtime, _root, present) = founder(state).await?;
+pub async fn replace(
+    state: &Path,
+    without: &[PrincipalId],
+    choices: &[String],
+    directory: Option<&Path>,
+) -> Result<()> {
+    let offline = online(state)?;
+    let (runtime, present) = if let Some(held) = &offline {
+        if directory.is_none() {
+            return Err(Error::denied(
+                "supply --new-key-dir for the offline replacement root",
+            ));
+        }
+        (EndpointRuntime::open(state).await?, held.anchor(state)?)
+    } else {
+        let (runtime, _, present) = founder(state).await?;
+        (runtime, present)
+    };
     let endpoint = runtime.endpoint();
     let identity = endpoint.identity().await.map_err(domain)?;
     let own = identity.credential.statement.principal_id;
@@ -397,7 +430,16 @@ pub async fn replace(state: &Path, without: &[PrincipalId], choices: &[String]) 
         ));
     }
     let now = endpoint.now();
-    let root = SigningKey::generate(&mut OsRng, KeyClass::OrgRoot);
+    let root = if let Some(directory) = directory {
+        outside(state, directory)?;
+        let new = org_root::made(directory, org_root::ROOT, KeyClass::OrgRoot)?;
+        if new.verifying_key() == present.root {
+            return Err(Error::denied("the compromised root cannot replace itself"));
+        }
+        new
+    } else {
+        SigningKey::generate(&mut OsRng, KeyClass::OrgRoot)
+    };
     let authority = SigningKey::generate(&mut OsRng, KeyClass::IdentityAuthority);
     let certificate = IdentityAuthorityKeyCertificate::sign(
         present.org,
@@ -600,12 +642,51 @@ pub async fn replace(state: &Path, without: &[PrincipalId], choices: &[String]) 
         org_root::confirmed(&mut input, format!("Review the {suspect} flagged decisions. Only rows marked keep will be signed again. Vetoes stay. To keep an excluded transfer, stop and run again with --keep-decision PRINCIPAL:POSITION for that row. Unverified decisions cannot be kept.")).await?;
     }
     let keys = runtime.identity_keys()?;
-    for (name, key) in [(NEXT_ROOT, &root), (NEXT_AUTHORITY, &authority)] {
-        keys.put_signing_key(name, key).map_err(domain)?;
-    }
+    let next = if directory.is_some() {
+        let mut config = if let Some(held) = offline {
+            held.configuration.statement
+        } else {
+            let old = keys
+                .signing_key(ROOT_KEY)
+                .map_err(domain)?
+                .ok_or_else(|| Error::denied(NEED_ROOT))?;
+            crate::identity_authority::configuration(&runtime, &old)
+                .await?
+                .statement
+        };
+        config.authority = reissue.authority()?.clone();
+        config.version = config
+            .version
+            .checked_add(1)
+            .ok_or_else(|| Error::malformed("authority version"))?;
+        let next = Online {
+            namespace: sign_domain(reissue.anchor.org, generation, &config.namespace, &root)?,
+            configuration: Signed::sign(config, &root).map_err(domain)?,
+            pin: Some(reissue.clone()),
+        };
+        next.anchor(state)?;
+        keys.put_signing_key(STAGED, &authority).map_err(domain)?;
+        Some(next)
+    } else {
+        for (name, key) in [(NEXT_ROOT, &root), (NEXT_AUTHORITY, &authority)] {
+            keys.put_signing_key(name, key).map_err(domain)?;
+        }
+        None
+    };
     rtk_env::failpoint!("org-root.replace.before_commit")
         .map_err(|_| Error::refused(Outcome::Failed, "stopped before the new root was named"))?;
-    commit(state, &reissue)?;
+    if let Some(next) = next {
+        next.commit(state)?;
+        next.settle(state, &keys)?;
+        note!(
+            Info,
+            Step::Admission,
+            "committed replacement inventory with an offline root",
+            org = reissue.anchor.org
+        );
+    } else {
+        commit(state, &reissue)?;
+    }
     rtk_env::failpoint!("org-root.replace.after_commit").map_err(|_| {
         Error::refused(
             Outcome::Failed,
@@ -617,7 +698,8 @@ pub async fn replace(state: &Path, without: &[PrincipalId], choices: &[String]) 
 
 /// Finish key installation and return the exact committed pin, even after a restart.
 pub async fn resume(state: &Path) -> Result<()> {
-    let (_runtime, _, _) = founder(state).await?;
+    let runtime = EndpointRuntime::open(state).await?;
+    crate::identity::require_founder(&runtime).await?;
     let pin = replacement(state)?
         .filter(|pin| !pin.credentials.is_empty())
         .ok_or_else(|| Error::refused(Outcome::NotFound, "no committed root replacement"))?;
@@ -691,6 +773,8 @@ pub async fn destinations(state: &Path, generation: u64, ids: &[String], out: &P
 /// contains only public, signed data. The root pin stays in the existing bootstrap.
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct Online {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin: Option<Reissue>,
     pub namespace: Signed<rtk_identity::OrgNamespace>,
     pub configuration: Signed<rtk_authority::OrgConfiguration>,
 }
@@ -709,12 +793,150 @@ pub(crate) fn online(state: &Path) -> Result<Option<Online>> {
     }
 }
 
+/// Only the public configuration and anchor travel to the offline signer.
+pub async fn export(state: &Path) -> Result<()> {
+    let runtime = EndpointRuntime::open(state).await?;
+    let held = online(state)?
+        .ok_or_else(|| Error::denied("first move this root offline with org-root renew"))?;
+    let anchor = held.anchor(state)?;
+    crate::identity::require_founder(&runtime).await?;
+    let trust = org_root::OrgTrust {
+        configuration: crate::roles::AuthorityRoleConfiguration {
+            root: anchor.root,
+            organization: held.configuration,
+            recertified: anchor.authorities.clone(),
+            postgres: None,
+            restored: false,
+            last_verified_journal_head: None,
+        },
+        anchor,
+    };
+    org_root::print(
+        &serde_json::json!({"trust":org_root::text(&trust)?, "root":org_root::fingerprint(&trust.anchor.root)}),
+    )
+}
+
 impl Online {
+    fn commit(&self, state: &Path) -> Result<()> {
+        org_root::write(
+            &state.join(ONLINE),
+            &rtk_codec::to_vec(self).map_err(domain)?,
+        )
+    }
+
+    async fn install(mut self, state: &Path, carried: org_root::Rotation) -> Result<()> {
+        let runtime = EndpointRuntime::open(state).await?;
+        let anchor = self.anchor(state)?;
+        let mut pin = self
+            .pin
+            .take()
+            .unwrap_or_else(|| org_root::anchor_pin(&anchor));
+        if pin.rotations.last() != Some(&carried.statement) {
+            let next = carried.next.ok_or_else(|| {
+                Error::malformed("offline rotation needs its public configuration")
+            })?;
+            let mut live = runtime
+                .endpoint()
+                .org_root(anchor.org)
+                .await
+                .map_err(domain)?;
+            let rtk_identity::OrgRootStatement::Rotation { rotation } = &carried.statement else {
+                return Err(Error::malformed("root rotation"));
+            };
+            if live.key() != anchor.root
+                || !live
+                    .apply(&carried.statement, runtime.endpoint().now())
+                    .map_err(domain)?
+                || next.anchor.org != anchor.org
+                || next.anchor.root != live.key()
+                || next.anchor.generation != live.generation()
+                || next.anchor.signers.as_ref() != live.signers()
+                || next.anchor.probationary != anchor.probationary
+                || next.anchor.authorities != rotation.rotation.authorities
+                || next.configuration.root != live.key()
+            {
+                return Err(Error::denied(
+                    "rotation does not follow the installed founder pin",
+                ));
+            }
+            let mut expected = self.configuration.statement.clone();
+            let certificate = next
+                .anchor
+                .authorities
+                .first()
+                .filter(|cert| cert.key == expected.authority.key)
+                .ok_or_else(|| Error::denied("rotation must retain the online issuer"))?;
+            expected.authority = certificate.clone();
+            expected.version = expected
+                .version
+                .checked_add(1)
+                .ok_or_else(|| Error::malformed("authority version"))?;
+            let namespace = next
+                .anchor
+                .namespace
+                .as_ref()
+                .ok_or_else(|| Error::malformed("missing signed domain"))?;
+            let domain_name = anchor
+                .namespace
+                .as_ref()
+                .map_or(expected.namespace.as_str(), |ns| {
+                    ns.statement.domain.as_str()
+                });
+            if next
+                .configuration
+                .organization
+                .verify(&live.key())
+                .map_err(domain)?
+                != &expected
+                || namespace.statement.domain != domain_name
+                || anchor.authorities.iter().any(|old| {
+                    !next.anchor.authorities.iter().any(|new| {
+                        new.key == old.key
+                            && new.issued_at == old.issued_at
+                            && new.expiry >= old.expiry
+                    })
+                })
+            {
+                return Err(Error::denied(
+                    "rotation changed the organization or lost an issuer",
+                ));
+            }
+            next.anchor.org_root().map_err(domain)?;
+            self.namespace = namespace.clone();
+            self.configuration = next.configuration.organization;
+            pin.anchor = next.anchor;
+            pin.rotations.push(carried.statement);
+            pin.check()?;
+            self.pin = Some(pin.clone());
+            self.commit(state)?;
+            note!(
+                Info,
+                Step::Admission,
+                "installed offline root rotation after verifying both roots, signer threshold and operator configuration",
+                org = anchor.org
+            );
+        }
+        let broker = org_root::anchor_pin(&pin.anchor);
+        org_root::print(
+            &serde_json::json!({"org":pin.anchor.org, "root":org_root::fingerprint(&pin.anchor.root), "generation":pin.anchor.generation, "pin":org_root::text(&broker)?, "fingerprint":broker.fingerprint()?}),
+        )
+    }
+
     fn anchor(&self, state: &Path) -> Result<TrustAnchor> {
         let bootstrap: crate::endpoint::PublicBootstrap =
             rtk_codec::from_slice(&std::fs::read(state.join("endpoint-bootstrap.rce"))?)
                 .map_err(Error::unreadable("founder's public pin"))?;
-        let mut anchor = bootstrap.anchor;
+        let mut anchor = if let Some(pin) = &self.pin {
+            pin.check()?;
+            if bootstrap.anchor.org != pin.anchor.org
+                || bootstrap.anchor.generation > pin.anchor.generation
+            {
+                return Err(Error::denied("offline pin is behind this organization"));
+            }
+            pin.anchor.clone()
+        } else {
+            bootstrap.anchor
+        };
         let config = self.configuration.verify(&anchor.root).map_err(domain)?;
         self.namespace.verify(&anchor.root).map_err(domain)?;
         if config.org != anchor.org || config.authority.org != anchor.org {
@@ -759,9 +981,22 @@ impl Online {
             keys.put_signing_key(AUTHORITY_KEY, &next).map_err(domain)?;
         }
         keys.remove(STAGED).map_err(domain)?;
+        if keys.signing_key(ROOT_KEY).map_err(domain)?.is_some() {
+            keys.remove(ROOT_KEY).map_err(domain)?;
+        }
         org_root::pin_remote(state, &anchor)?;
         Ok(anchor)
     }
+}
+
+fn outside(state: &Path, directory: &Path) -> Result<()> {
+    rtk_ipc::ensure_secure_socket_dir(directory)?;
+    if directory.canonicalize()?.starts_with(state.canonicalize()?) {
+        return Err(Error::denied(
+            "keep the offline root outside the daemon state directory",
+        ));
+    }
+    Ok(())
 }
 
 /// On a stopped founder, take the root offline on first use and replace the
@@ -779,17 +1014,17 @@ pub async fn renew(state: &Path, directory: &Path) -> Result<()> {
     }
     let keys = runtime.identity_keys()?;
     let local = keys.signing_key(ROOT_KEY).map_err(domain)?;
-    if local.is_none() && !directory.join("keys.rce").is_file() {
+    let provider = crate::provider::offline(directory, org_root::ROOT, KeyClass::OrgRoot)?;
+    if provider.is_none() && local.is_none() && !directory.join("keys.rce").is_file() {
         return Err(Error::refused(Outcome::TargetUnavailable, NEED_ROOT));
     }
-    rtk_ipc::ensure_secure_socket_dir(directory)?;
-    if directory.canonicalize()?.starts_with(state.canonicalize()?) {
-        return Err(Error::denied(
-            "keep the offline root outside the daemon state directory",
-        ));
-    }
-    let media = crate::custody::key_store(directory)?;
-    let stored = media.signing_key(org_root::ROOT).map_err(domain)?;
+    outside(state, directory)?;
+    let stored = match provider {
+        Some(key) => Some(key),
+        None => crate::custody::key_store(directory)?
+            .signing_key(org_root::ROOT)
+            .map_err(domain)?,
+    };
     let root = stored
         .as_ref()
         .or(local.as_ref())
@@ -818,7 +1053,7 @@ pub async fn renew(state: &Path, directory: &Path) -> Result<()> {
         org_root::fingerprint(&certificate.key), certificate.expiry.rfc3339()
     )).await?;
     if stored.is_none() {
-        media
+        crate::custody::key_store(directory)?
             .put_signing_key(org_root::ROOT, root)
             .map_err(domain)?;
     }
@@ -827,7 +1062,10 @@ pub async fn renew(state: &Path, directory: &Path) -> Result<()> {
         None => crate::identity_authority::configuration(&runtime, root).await?,
     };
     held.verify(&anchor.root).map_err(domain)?;
+    let mut public = org_root::anchor_pin(&anchor);
+    public.rotations = rotations(state)?;
     let next = Online {
+        pin: Some(public),
         namespace: sign_domain(anchor.org, anchor.generation, "local.invalid", root)?,
         configuration: Signed::sign(
             rtk_authority::OrgConfiguration {
@@ -844,12 +1082,8 @@ pub async fn renew(state: &Path, directory: &Path) -> Result<()> {
         .map_err(domain)?,
     };
     keys.put_signing_key(STAGED, &authority).map_err(domain)?;
-    org_root::write(
-        &state.join(ONLINE),
-        &rtk_codec::to_vec(&next).map_err(domain)?,
-    )?;
+    next.commit(state)?;
     let installed = next.settle(state, &keys)?;
-    keys.remove(ROOT_KEY).map_err(domain)?;
     endpoint
         .renew_online(authority, certificate.clone())
         .await

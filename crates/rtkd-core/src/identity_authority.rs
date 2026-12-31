@@ -263,7 +263,12 @@ async fn open_local(runtime: &EndpointRuntime, state_dir: &Path) -> Result<Local
         .local_authority_seeds()
         .await
         .map_err(domain)?;
-    for former in former_authorities(&directory)? {
+    let former = if crate::founded_root::online(state_dir)?.is_some() {
+        anchor.authorities
+    } else {
+        former_authorities(&directory)?
+    };
+    for former in former {
         root.recertify(former).map_err(domain)?;
     }
     let primary = Arc::new(SqlitePrimaryStore::open(directory.join("primary.db")).map_err(domain)?);

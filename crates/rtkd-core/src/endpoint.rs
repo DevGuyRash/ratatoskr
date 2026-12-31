@@ -720,7 +720,15 @@ impl EndpointRuntime {
         let online = crate::founded_root::online(state_dir)?;
         let (root, replaced) = if let Some(online) = &online {
             let anchor = online.settle(state_dir, &keystore)?;
-            let mut pin = crate::org_root::anchor_pin(&anchor);
+            let mut pin = online
+                .pin
+                .clone()
+                .filter(|pin| {
+                    pin.authority()
+                        .is_ok_and(|old| old.key == online.configuration.statement.authority.key)
+                })
+                .unwrap_or_else(|| crate::org_root::anchor_pin(&anchor));
+            pin.anchor = anchor.clone();
             pin.rotations = crate::founded_root::rotations(state_dir)?;
             (anchor.root, Some(pin))
         } else {

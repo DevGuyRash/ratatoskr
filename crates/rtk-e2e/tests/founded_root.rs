@@ -556,6 +556,98 @@ async fn the_founder_needs_the_pinned_signers_to_rotate() {
     drop(founder);
 }
 
+/// The offline signer only sees public trust. Installation and startup need
+/// neither the retired nor the new root key (§4.1, §18.6).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn offline_rotation_and_partner_list_survive_removing_both_keys() {
+    let mut operator = Daemon::start_person().await;
+    attach_own(&operator).await;
+    let binary = operator.executable().to_owned();
+    let state = operator.state.path().to_str().unwrap().to_owned();
+    drop(operator.process.take());
+    let media = tempfile::tempdir().unwrap();
+    let old = media.path().join("old");
+    let next = media.path().join("new");
+    let list = media.path().join("list");
+    let run = |args: &[&str], input: Option<&Value>| {
+        step(
+            &binary,
+            args,
+            input.map(Value::to_string).as_deref(),
+            true,
+            None,
+        )
+        .unwrap()
+    };
+    run(
+        &[
+            "renew",
+            "--state-dir",
+            &state,
+            "--key-dir",
+            old.to_str().unwrap(),
+        ],
+        None,
+    );
+    let signers = Signers::certify(&binary, &state);
+    let trust = run(&["export", "--state-dir", &state], None);
+    run(
+        &[
+            "partners",
+            "--key-dir",
+            old.to_str().unwrap(),
+            "--out",
+            list.to_str().unwrap(),
+        ],
+        Some(&trust[0]),
+    );
+    rtkd_core::partners::install(operator.state.path(), &list).unwrap();
+    let mut rotation = run(
+        &[
+            "rotate",
+            "--key-dir",
+            old.to_str().unwrap(),
+            "--new-key-dir",
+            next.to_str().unwrap(),
+        ],
+        Some(&trust[0]),
+    );
+    for signer in &signers.keys[..2] {
+        rotation = run(
+            &["sign", "--key-dir", signer.path().to_str().unwrap()],
+            Some(&rotation[0]),
+        );
+    }
+    drop(media);
+    let receipt = run(&["install", "--state-dir", &state], Some(&rotation[0]));
+    assert_eq!(receipt[0]["generation"], 1);
+    operator.restart().await;
+    attach_own(&operator).await;
+    assert_eq!(operator.public_bootstrap().anchor.generation, 1);
+    assert_eq!(
+        done(&operator, &["org-root", "get"]).await["signer_threshold"],
+        2
+    );
+    drop(operator.process.take());
+    let recovery = tempfile::tempdir().unwrap();
+    let replace = run(
+        &[
+            "replace",
+            "--state-dir",
+            &state,
+            "--new-key-dir",
+            recovery.path().to_str().unwrap(),
+        ],
+        None,
+    );
+    drop(recovery);
+    let resumed = run(&["replace", "--state-dir", &state, "--resume"], None);
+    assert_eq!(resumed[0]["pin"], replace.last().unwrap()["pin"]);
+    operator.restart().await;
+    attach_own(&operator).await;
+    assert_eq!(operator.public_bootstrap().anchor.generation, 2);
+}
+
 /// The shipped broker with independent primary and journal stores. Bootstrap
 /// the founder only once. Every restart has to read the same journals.
 struct Site {

@@ -184,8 +184,7 @@ What was only shown against stand-ins is in the [release notes](RELEASE-NOTES.md
 
 ## Organization, authority and root keys
 
-- **A founder with an offline root** (§4.1) needs that machine and its [removable key directory](operations.md#keep-a-founders-root-offline) for the annual online key change. Commands for replacing the root itself or signing partner lists still require a locally held root. Earlier backups can still contain the original private key. A server keeps the last 32 authority certificates, including the current one, to recognize returning devices.
-
+- **PKCS#11 root interoperability** (§4.11). The [offline founder procedure](operations.md#keep-a-founders-root-offline) needs an operator-provisioned Ed25519 token and the signing machine’s OpenSSL provider. Physical login and token removal still need a hardware run. Provider unavailability returns `target-unavailable`.
 
 - **A founded broker cannot replace its own signing and log keys.** Giving the organization another root does not replace the broker keys kept on the same machine.
 - **Authority backup hardware checks** (§4.11). The authority retires each old journal key on replacement or removal. Snapshots that include the old key can still open the record. The passkey change journey uses a software authenticator. PIN, touch and swapping physical keys remain to be checked.

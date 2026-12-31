@@ -40,7 +40,6 @@ pub(crate) fn offered() -> Result<()> {
 /// The list in `bytes`, whose parts hold together. Whether its signature counts is for an endpoint
 /// to say, which knows how the root of its org changed.
 pub(crate) fn decode(bytes: &[u8]) -> Result<Signed<PartnerList>> {
-    offered()?;
     let list: Signed<PartnerList> = rtk_codec::from_slice(bytes)
         .map_err(|_| Error::malformed("list of partner organizations"))?;
     list.statement.validate().map_err(domain)?;
@@ -104,7 +103,6 @@ pub(crate) async fn sign(
     files: &[PathBuf],
     out: &Path,
 ) -> Result<()> {
-    offered()?;
     let partners = files
         .iter()
         .map(|file| crate::connection::read(file))

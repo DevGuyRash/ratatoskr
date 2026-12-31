@@ -423,7 +423,11 @@ fn reissued(current: &OrgTrust, root: &SigningKey, signers: OrgSigners) -> Resul
             recertified.push(again(certificate)?);
         }
     }
-    let name = organization.namespace.clone();
+    let name = anchor
+        .namespace
+        .as_ref()
+        .map(|ns| ns.statement.domain.clone())
+        .unwrap_or_else(|| organization.namespace.clone());
     configuration.root = root.verifying_key();
     configuration.organization = Signed::sign(organization, root).map_err(domain)?;
     configuration.recertified = recertified.clone();
@@ -549,6 +553,12 @@ pub async fn rotate(
 ) -> Result<()> {
     let mut input = DeviceInput::stdin();
     let current: OrgTrust = carried(&mut input, "trust", "org trust").await?;
+    current
+        .configuration
+        .organization
+        .verify(&current.anchor.root)
+        .map_err(domain)?;
+    current.anchor.org_root().map_err(domain)?;
     let old = held(directory)?;
     if old.verifying_key() != current.anchor.root {
         return Err(Error::refused(

@@ -185,7 +185,7 @@ The composition is `unreviewed` under PRD §22.3.
 
 ### Rotating a founder's root (§18.6)
 
-These root operations use the locally held root. To move it to removable storage and replace only the online authority key, follow [the offline founder procedure](operations.md#keep-a-founders-root-offline).
+For a founder using removable storage or a PKCS#11 provider, including rotation, partner signing and emergency replacement, follow [the offline founder procedure](operations.md#keep-a-founders-root-offline).
 
 After founding with `rtk up` or `rtkd server init`, stop the founder. Use its state directory as STATE (the server's `operator` directory). Each signer makes a key with `rtkd org-root create --signer --key-dir KEYS` and supplies the public fingerprint. Run `rtkd org-root certify --state-dir STATE --signer KEY1 --signer KEY2 --threshold 2` once, before distributing the connection if possible. Existing members must verify the first signer pin by a separate channel and use `org-root repin`. Start the server again to refresh the connection file.
 
