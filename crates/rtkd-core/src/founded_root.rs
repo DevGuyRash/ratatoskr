@@ -824,6 +824,7 @@ pub async fn export(state: &Path) -> Result<()> {
             postgres: None,
             restored: false,
             last_verified_journal_head: None,
+            bounds: runtime.endpoint().security_bounds().await.map_err(domain)?,
         },
         anchor,
     };

@@ -562,6 +562,14 @@ async fn the_founder_needs_the_pinned_signers_to_rotate() {
 async fn offline_rotation_and_partner_list_survive_removing_both_keys() {
     let mut operator = Daemon::start_person().await;
     attach_own(&operator).await;
+    drop(operator.process.take());
+    std::fs::write(
+        operator.state.path().join("daemon.toml"),
+        "[bounds]\ncontroller-objection-window=\"96h\"\n",
+    )
+    .unwrap();
+    operator.restart().await;
+    attach_own(&operator).await;
     let binary = operator.executable().to_owned();
     let state = operator.state.path().to_str().unwrap().to_owned();
     drop(operator.process.take());
@@ -591,6 +599,14 @@ async fn offline_rotation_and_partner_list_survive_removing_both_keys() {
     );
     let signers = Signers::certify(&binary, &state);
     let trust = run(&["export", "--state-dir", &state], None);
+    let encoded = data_encoding::BASE64
+        .decode(text(&trust[0]["trust"]).as_bytes())
+        .unwrap();
+    let exported: rtkd_core::org_root::OrgTrust = rtk_codec::from_slice(&encoded).unwrap();
+    assert_eq!(
+        exported.configuration.bounds.controller_objection_window(),
+        rtk_types::DurationMs::from_hours(96)
+    );
     run(
         &[
             "partners",
