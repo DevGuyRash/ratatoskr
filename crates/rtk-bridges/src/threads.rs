@@ -1,4 +1,5 @@
-//! A thread of the platform is a thread of the space (PRD §17.6 "Threads map to threads").
+//! A thread of the platform is a thread of the space (PRD §17.6 "Threads map to threads"), and so is a
+//! further channel of Discord's, whose threads are channels as well ("Channels map to threads").
 use crate::ingest::InboundMessage;
 use crate::store::{BridgeStore, key};
 use crate::{Platform, Result};
@@ -50,7 +51,7 @@ pub(crate) async fn open(
         )
         .await?;
     endpoint
-        .ensure_thread(space, thread, title(native))
+        .ensure_thread(space, thread, title(message, native))
         .await
         .map_err(crate::error::mapped)
 }
@@ -67,15 +68,24 @@ pub(crate) async fn native(
 }
 
 fn named(message: &InboundMessage) -> Option<&str> {
-    (message.account.platform == Platform::Slack
-        && !message.direct
+    (matches!(
+        message.account.platform,
+        Platform::Slack | Platform::Discord
+    ) && !message.direct
         && message.thread != message.channel)
         .then_some(message.thread.as_str())
 }
 
-/// Nothing anybody wrote: a title stays when the message it would quote is burned. Slack names a
-/// thread by the time of its first message, in seconds.
-fn title(native: &str) -> String {
+/// Nothing anybody wrote in it: a title stays when the message it would quote is burned. Slack names
+/// a thread by the time of its first message, in seconds. Discord's channels have names.
+fn title(message: &InboundMessage, native: &str) -> String {
+    if message.account.platform == Platform::Discord {
+        let name = message.place.as_ref().and_then(|place| place.name.as_ref());
+        return name.map_or_else(
+            || format!("Discord channel {native}"),
+            |name| format!("Discord channel {name:?}"),
+        );
+    }
     native
         .split('.')
         .next()

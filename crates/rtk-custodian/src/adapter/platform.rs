@@ -239,6 +239,10 @@ pub enum Request {
     },
     /// Whether the GitHub repository the creator fixed is private now (PRD §25 E3).
     Repository,
+    /// What Discord says of one channel: its name, its kind and the channel it belongs to.
+    Channel {
+        channel: String,
+    },
     Phone(PhoneCommand),
     MatrixRelay {
         registration: rtk_types::RegistrationId,
@@ -417,6 +421,7 @@ impl Request {
                 atom(sid, 128)?;
             }
             Self::Repository => {}
+            Self::Channel { channel } => atom(channel, 32)?,
             Self::TelegramFile { file_id } => {
                 atom(file_id, 256)?;
             }
@@ -487,7 +492,8 @@ impl Request {
             Self::Mailbox { .. }
             | Self::Socket { .. }
             | Self::Poll { .. }
-            | Self::Messages { .. } => "receive",
+            | Self::Messages { .. }
+            | Self::Channel { .. } => "receive",
             Self::Upload { .. } => "upload",
             Self::Download { .. }
             | Self::TelegramFile { .. }
@@ -617,6 +623,7 @@ impl BoundAdapter for Adapter {
             Request::VerifyGithub { .. }
             | Request::VerifyStagedGithub { .. }
             | Request::Repository => platform == "github",
+            Request::Channel { .. } => platform == "discord",
             Request::Phone(_) => platform == "voice",
             _ => !matches!(platform.as_str(), "email" | "voice"),
         };

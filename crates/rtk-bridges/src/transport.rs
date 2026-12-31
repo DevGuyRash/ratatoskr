@@ -414,6 +414,25 @@ impl<A: BoundUseAuthorizer, G: Gate> CustodianPlatform<A, G> {
         }))
     }
 }
+impl<A: BoundUseAuthorizer, G: Gate> CustodianPlatform<A, G> {
+    /// What Discord says of `channel`. One the bot cannot see is nowhere.
+    pub(crate) async fn channel(
+        &self,
+        handle: SecretHandleId,
+        channel: String,
+    ) -> Result<crate::ingest::Place> {
+        let (status, bytes) = self
+            .use_bound(handle, Request::Channel { channel }, None)
+            .await?;
+        match status {
+            200 => serde_json::from_slice(&bytes)
+                .map(|channel| crate::ingest::Place::of(&channel))
+                .map_err(crate::error::malformed),
+            403 | 404 => Ok(crate::ingest::Place::default()),
+            _ => Err(Outcome::TargetUnavailable.into()),
+        }
+    }
+}
 pub struct AuthenticatedFiles<'a, A, G = SocketGate> {
     pub transport: &'a CustodianPlatform<A, G>,
     pub credential: SecretHandleId,
@@ -769,8 +788,13 @@ impl<A: BoundUseAuthorizer, G: Gate> crate::inbound::InboundSource for Custodian
                                 .await?;
                             Err(Outcome::TargetUnavailable.into())
                         }
-                        Session::Event(session) => Ok(vec![(
-                            session.event.map(Inbound::Event),
+                        Session::Event(mut session) => Ok(vec![(
+                            {
+                                if let Ok(event) = &mut session.event {
+                                    self.place(event, now).await?;
+                                }
+                                session.event.map(Inbound::Event)
+                            },
                             Progress::Socket {
                                 acknowledge: session.acknowledge,
                                 resume: session.cursor,
@@ -902,6 +926,40 @@ impl<A: BoundUseAuthorizer, G: Gate> CustodianInbound<A, G> {
     }
 }
 impl<A: BoundUseAuthorizer, G: Gate> CustodianInbound<A, G> {
+    /// Say where a Discord message was said, if not in an attachment's first channel: a thread is
+    /// a channel of its own, and the message does not say of which. A channel can be renamed or
+    /// moved, so it is asked for again after an hour.
+    async fn place(
+        &self,
+        event: &mut crate::ingest::VerifiedEvent,
+        now: rtk_types::Timestamp,
+    ) -> Result<()> {
+        let Some(channel) = event.unplaced()? else {
+            return Ok(());
+        };
+        for id in self.store.attachments().await? {
+            match crate::registration::Registration::open(self.store.clone(), id).await {
+                Ok(held) if held.config().place() == channel => return Ok(()),
+                Ok(_) | Err(crate::Error(Outcome::NotFound)) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        let kept = crate::store::key("discord-channel", &(self.credential, &channel))?;
+        let known: Option<(rtk_types::Timestamp, crate::ingest::Place)> =
+            self.store.get(kept.clone()).await?;
+        let place = match known {
+            Some((at, place)) if at.saturating_add(rtk_types::DurationMs::from_hours(1)) > now => {
+                place
+            }
+            _ => {
+                let place = self.transport.channel(self.credential, channel).await?;
+                self.store.put(kept, (now, place.clone())).await?;
+                place
+            }
+        };
+        event.placed(place);
+        Ok(())
+    }
     async fn commit_position(
         &self,
         registration: &crate::registration::Registration,

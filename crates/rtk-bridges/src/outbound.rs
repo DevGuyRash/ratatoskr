@@ -243,6 +243,13 @@ impl Phone {
         matches!(self, Self::Reject { .. } | Self::Hangup { .. })
     }
 }
+/// The Discord channel a message was posted in, where it is not the attachment's first.
+pub(crate) fn posted_in(
+    registration: rtk_types::RegistrationId,
+    message: MessageRef,
+) -> Result<Vec<u8>> {
+    crate::store::key("posted-in", &(registration, message))
+}
 /// What became of a bridge's copy of a burned message.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CopyState {
@@ -580,7 +587,13 @@ impl Delivery {
         {
             return Err(Outcome::TargetMismatch.into());
         }
-        let target = registration.config.target.clone();
+        let place = registration.config.place();
+        // A thread of Discord's is a channel, and that channel its address.
+        let channel = self
+            .thread
+            .as_deref()
+            .filter(|_| registration.config.platform == Platform::Discord);
+        let target = channel.unwrap_or(place).to_owned();
         if registration.config.matrix_relay() {
             if !crate::registration::relay_sealed_built(Platform::Matrix) {
                 return Err(Outcome::CapabilityAbsent.into());
@@ -661,7 +674,11 @@ impl Delivery {
                     });
                 }
                 Request::Post {
-                    target: user.clone(),
+                    target: if *user == registration.config.target {
+                        place.to_owned()
+                    } else {
+                        user.clone()
+                    },
                     text: text.clone(),
                     files: Vec::new(),
                     thread: None,
@@ -704,7 +721,7 @@ impl Delivery {
                             bytes: f.bytes.clone(),
                         })
                         .collect(),
-                    thread: self.thread.clone(),
+                    thread: self.thread.clone().filter(|_| channel.is_none()),
                 }
             }
         };
@@ -1003,7 +1020,11 @@ impl Delivery {
             .post_for(registration.config.id, message)
             .await?
             .ok_or(Error(Outcome::NotFound))?;
-        Ok(Self::new(registration, message, now, Body::Delete { post }))
+        let channel = registration
+            .store
+            .get(posted_in(registration.config.id, message)?)
+            .await?;
+        Ok(Self::new(registration, message, now, Body::Delete { post }).in_thread(channel))
     }
     /// What a person who burned a message reads of the copy on `platform`, posted at `at`.
     pub fn deletion_notice(

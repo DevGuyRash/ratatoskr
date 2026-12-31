@@ -108,6 +108,11 @@ const DISCORD: Terms = Terms {
     target: known::CHANNEL,
     http: false,
 };
+/// The channel of the main thread, and a second one.
+const DISCORD_CHANNELS: Terms = Terms {
+    target: "900000000000000002,900000000000000004",
+    ..DISCORD
+};
 const SLACK: Terms = Terms {
     provider: Provider::Slack,
     platform: Platform::Slack,
@@ -1208,6 +1213,9 @@ async fn attach_mode(
     platform: Platform,
     relay: bool,
 ) -> BridgeView {
+    // Neither watches the log itself: who the bridge is comes from the broker's.
+    let runtime = alice.context.endpoint().unwrap();
+    assert!(runtime.kt_source().await.is_none());
     let mut request = attachment(base, platform);
     if relay {
         request.mode = Some(rtk_proto::BridgeMode::RelaySealed);
@@ -1757,7 +1765,7 @@ fn a_discord_channel_is_bridged_over_the_gateway_through_drops_and_lost_sessions
 }
 async fn discord() {
     let _serial = SERIAL.lock().await;
-    let r = Running::start(&DISCORD).await;
+    let r = Running::start(&DISCORD_CHANNELS).await;
     awaited("the bridge to identify at the gateway", || async {
         r.fake.sessions().0 == 1
     })
@@ -1800,6 +1808,63 @@ async fn discord() {
             "said while you were gone",
             "in the new session"
         ]
+    );
+
+    // The server's second channel and a thread are channels of their own at Discord and threads of
+    // the space here (PRD §17.6), each of which is answered where it is. A private thread and a
+    // channel nobody named stay outside.
+    let (thread, private) = ("900000000000000005", "900000000000000006");
+    let elsewhere = "900000000000000007";
+    let second = known::SECOND_CHANNEL;
+    r.fake.has_channel(second, "deploys", 0, None);
+    r.fake
+        .has_channel(thread, "release 9", 11, Some(known::CHANNEL));
+    r.fake
+        .has_channel(private, "salaries", 12, Some(known::CHANNEL));
+    r.fake.has_channel(elsewhere, "random", 0, None);
+    r.fake.says_in(private, "human-1", "for few eyes", false);
+    r.fake.says_in(elsewhere, "human-1", "not bridged", false);
+    r.fake.says_in(second, "human-1", "deploying", false);
+    r.fake.says_in(thread, "human-2", "notes are up", false);
+    r.hears("deploying").await;
+    r.hears("notes are up").await;
+    let bob = &r.base.bob.endpoint;
+    for (channel, title, answer) in [
+        (second, "Discord channel \"deploys\"", "saw the deploy"),
+        (thread, "Discord channel \"release 9\"", "saw the notes"),
+    ] {
+        let opened = std::sync::Mutex::new(None);
+        awaited("Bob to know the channel's thread", || async {
+            let threads = bob.threads(r.base.space).await.unwrap();
+            *opened.lock().unwrap() = threads
+                .into_iter()
+                .find(|(_, named)| named == title)
+                .map(|(thread, _)| thread);
+            opened.lock().unwrap().is_some()
+        })
+        .await;
+        let opened = opened.into_inner().unwrap().unwrap();
+        let answered = r.bob_sends_in(opened, answer, &[]).await;
+        r.shows(answer).await;
+        let place = |post: &rtk_testkit::provider::Posted| post.text.contains(answer);
+        let post = r.fake.posts().into_iter().find(place).unwrap();
+        assert_eq!(post.to, channel);
+        // Its burn finds the post there.
+        r.burn(answered).await;
+        awaited("the answer to be deleted", || async {
+            r.fake
+                .posts()
+                .into_iter()
+                .any(|post| place(&post) && post.deleted)
+        })
+        .await;
+    }
+    let texts = r.heard_texts().await;
+    assert!(
+        !texts
+            .iter()
+            .any(|text| text == "for few eyes" || text == "not bridged"),
+        "{texts:?}"
     );
 
     // Bob links his Discord account; the code is said in a private conversation, and what he

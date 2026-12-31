@@ -60,6 +60,9 @@ pub struct InboundMessage {
     /// decides where the message goes and is not part of what is sealed.
     #[serde(skip)]
     pub direct: bool,
+    /// Where a Discord channel other than the attachment's first stands.
+    #[serde(skip)]
+    pub(crate) place: Option<Place>,
     /// The bridge's own mails that this one answers, which say in which thread it belongs.
     #[serde(skip)]
     pub answers: Vec<String>,
@@ -72,6 +75,27 @@ pub struct InboundMessage {
     /// Linked Slack accounts only; offsets refer to this message's text.
     #[serde(default)]
     pub mentions: Vec<rtk_proto::Mention>,
+}
+
+/// What Discord says of a channel: the one a thread was opened in or a category, and its name. A
+/// message names its channel alone.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub(crate) struct Place {
+    parent: Option<String>,
+    pub(crate) name: Option<String>,
+}
+impl Place {
+    /// From Discord's channel object. Who may read a private thread is decided there, one by one,
+    /// so what is said in it belongs to no channel that a bridge serves.
+    pub(crate) fn of(channel: &serde_json::Value) -> Self {
+        let text = |name: &str| channel.get(name)?.as_str().map(str::to_owned);
+        const PRIVATE_THREAD: u64 = 12;
+        Self {
+            parent: text("parent_id")
+                .filter(|_| channel.get("type").and_then(|v| v.as_u64()) != Some(PRIVATE_THREAD)),
+            name: text("name"),
+        }
+    }
 }
 
 /// Where a platform says a file is. Slack gives `url_private` for every file and
@@ -93,8 +117,15 @@ impl InboundMessage {
     pub(crate) fn addressed_to(&self, config: &crate::registration::Config) -> bool {
         self.account.platform == config.platform
             && self.account.workspace == config.namespace
-            && (self.channel == config.target
+            && (self.within(config)
                 || (self.direct && self.account.direct_target() == config.target))
+    }
+    /// Whether it was said in a conversation `config` mirrors, or in a thread of one.
+    pub(crate) fn within(&self, config: &crate::registration::Config) -> bool {
+        let parent = self.place.as_ref().and_then(|place| place.parent.as_ref());
+        config
+            .channels()
+            .any(|named| named == self.channel || parent.is_some_and(|parent| parent == named))
     }
     /// The words after the command this message carries.
     pub(crate) fn command_text(&self) -> String {
@@ -139,6 +170,8 @@ pub struct VerifiedEvent {
     id: String,
     post: String,
     body: Zeroizing<Vec<u8>>,
+    /// What Discord answered about its channel. Never kept: it is no part of what was said.
+    place: Option<Place>,
 }
 /// What an authenticated delivery is.
 pub enum Delivered {
@@ -183,6 +216,7 @@ impl From<StoredEvent> for VerifiedEvent {
             id: event.id,
             post: event.post,
             body: Zeroizing::new(event.body),
+            place: None,
         }
     }
 }
@@ -312,7 +346,28 @@ impl VerifiedEvent {
         } else {
             serde_json::from_slice(&self.body).map_err(malformed)?
         };
-        parse_message(self.platform, &json)
+        let mut message = parse_message(self.platform, &json)?;
+        if self.platform == Platform::Discord {
+            // An interaction brings its channel along.
+            message.place = self
+                .place
+                .clone()
+                .or_else(|| json.get("channel").map(Place::of));
+        }
+        Ok(message)
+    }
+    /// The shared Discord channel it was said in, of which nothing else is known yet.
+    #[cfg(all(any(unix, windows), feature = "custodian-http"))]
+    pub(crate) fn unplaced(&self) -> Result<Option<String>> {
+        if self.platform != Platform::Discord {
+            return Ok(None);
+        }
+        let message = self.message()?;
+        Ok((!message.direct && message.place.is_none()).then_some(message.channel))
+    }
+    #[cfg(all(any(unix, windows), feature = "custodian-http"))]
+    pub(crate) fn placed(&mut self, place: Place) {
+        self.place = Some(place);
     }
     pub(crate) fn post(&self) -> &str {
         &self.post
@@ -668,6 +723,7 @@ impl Verifier {
             id,
             post,
             body,
+            place: None,
         }))
     }
 }
@@ -713,6 +769,9 @@ impl Ingest {
             if let Some((_, body)) = crate::routing::selector(&message.text) {
                 message.text = body.to_owned();
             }
+        }
+        if message.account.platform == Platform::Discord && !message.direct {
+            message.channel = registration.config().place().to_owned();
         }
         Ok(message)
     }
@@ -1291,6 +1350,7 @@ fn parse_message(platform: Platform, json: &serde_json::Value) -> Result<Inbound
         attachment_urls,
         attachment_refusals: vec![],
         direct,
+        place: None,
         answers: vec![],
         mentions: vec![],
     })
@@ -1448,6 +1508,7 @@ pub(crate) fn connection_event(
         id,
         post,
         body: Zeroizing::new(body),
+        place: None,
     };
     event.message()?;
     Ok(event)
@@ -1606,6 +1667,7 @@ impl Ingest {
                 workspace: event.namespace,
                 user: mail.from,
             },
+            place: None,
             channel: "mailbox".into(),
             thread: "mailbox".into(),
             text: mail.text,
@@ -1702,6 +1764,7 @@ pub(crate) fn twilio_event(source: &str, json: serde_json::Value) -> Result<Veri
         id: id.clone(),
         post: id,
         body: Zeroizing::new(serde_json::to_vec(&json).map_err(malformed)?),
+        place: None,
     };
     event.message()?;
     Ok(event)

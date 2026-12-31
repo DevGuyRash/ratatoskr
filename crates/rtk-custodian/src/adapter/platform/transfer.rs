@@ -752,6 +752,29 @@ impl Custodian {
                     Zeroizing::new(json_bytes(&json!({"private": private}))?),
                 ))
             }
+            Request::Channel { channel } => {
+                let (status, body) = self
+                    .platform_http(
+                        plan,
+                        dest,
+                        value,
+                        received,
+                        "GET",
+                        &format!("/api/v10/channels/{}", segment(channel)),
+                        "application/json",
+                        vec![],
+                    )
+                    .await?;
+                if status != 200 {
+                    return Ok((status, Zeroizing::new(json_bytes(&json!({}))?)));
+                }
+                let whole = object(status, &body)?;
+                let told: serde_json::Map<_, _> = ["name", "type", "parent_id"]
+                    .into_iter()
+                    .filter_map(|name| Some((name.to_owned(), whole.get(name)?.clone())))
+                    .collect();
+                Ok((status, Zeroizing::new(json_bytes(&told.into())?)))
+            }
             Request::Download { url } => {
                 let Destination::Origin { origin, .. } = dest else {
                     return Err(outside());

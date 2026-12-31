@@ -113,6 +113,28 @@ pub fn attachment_of(
     rtk_sdk::attachment_of(declaration, bridge, reach_bound).map_err(mapped)
 }
 impl Config {
+    /// The conversations it mirrors, the one of the space's main thread first. A Discord server is
+    /// divided into channels, so an operator may name several there, separated by commas; each of
+    /// the others is a thread of the space (PRD §17.6).
+    pub(crate) fn channels(&self) -> impl Iterator<Item = &str> {
+        let several = self.platform == Platform::Discord;
+        self.target.split(move |c| several && c == ',')
+    }
+    /// Where what is said in the main thread is posted.
+    pub(crate) fn place(&self) -> &str {
+        self.channels().next().unwrap_or(&self.target)
+    }
+    fn check_target(&self) -> Result<()> {
+        check_id(&self.target)?;
+        let mut named = std::collections::BTreeSet::new();
+        if self
+            .channels()
+            .any(|channel| channel.is_empty() || !named.insert(channel))
+        {
+            return Err(Outcome::Malformed.into());
+        }
+        Ok(())
+    }
     pub fn matrix_relay(&self) -> bool {
         self.platform == Platform::Matrix && matches!(self.mode, Mode::RelaySealed)
     }
@@ -244,7 +266,7 @@ impl Registration {
         checks.authority.map_err(Error)?;
         checks.space_policy.map_err(Error)?;
         check_id(&config.namespace)?;
-        check_id(&config.target)?;
+        config.check_target()?;
         check_id(&config.destination_name)?;
         if config.expires <= now {
             return Err(Outcome::PolicyInputStale.into());
@@ -360,7 +382,7 @@ impl Registration {
         };
         platform.require(config.credential)?;
         check_id(&config.namespace)?;
-        check_id(&config.target)?;
+        config.check_target()?;
         if declaration.approval_text != config.approval_text()
             || declaration.destination != Self::destination_of(&config)?
         {
@@ -386,7 +408,7 @@ impl Registration {
         }
         config.platform.require(config.credential)?;
         check_id(&config.namespace)?;
-        check_id(&config.target)?;
+        config.check_target()?;
         store
             .put(key("pair-registration", &config.id)?, true)
             .await?;

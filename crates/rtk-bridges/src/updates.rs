@@ -131,7 +131,7 @@ impl<T> Bridge<T> {
                 if message.account.direct_target() == config.target {
                     own.push(config.id);
                 }
-            } else if message.channel == config.target {
+            } else if message.within(config) {
                 shared.push(config.id);
             }
         }

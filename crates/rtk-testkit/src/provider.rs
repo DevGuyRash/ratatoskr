@@ -110,6 +110,8 @@ pub mod known {
     pub const ISSUE: &str = "7";
     pub const GUILD: &str = "900000000000000001";
     pub const CHANNEL: &str = "900000000000000002";
+    /// Another channel of that server.
+    pub const SECOND_CHANNEL: &str = "900000000000000004";
     pub const TEAM: &str = "T0ACME";
     pub const SLACK_CHANNEL: &str = "C0MIRROR";
     pub const BOT: &str = "900000000000000003";
@@ -154,6 +156,8 @@ struct Inner {
     tree: BTreeMap<String, String>,
     /// Bearer tokens the token endpoint issued.
     tokens: Vec<String>,
+    /// The Discord server's channels, as its API shows each.
+    channels: BTreeMap<String, Value>,
     session: Option<Session>,
     identified: usize,
     resumed: usize,
@@ -256,6 +260,7 @@ impl ProviderFake {
             received: BTreeMap::new(),
             media: BTreeMap::new(),
             tokens: Vec::new(),
+            channels: BTreeMap::new(),
             session: None,
             identified: 0,
             resumed: 0,
@@ -663,11 +668,23 @@ impl ProviderFake {
         }
     }
 
+    /// The server has a channel, or a thread in `parent`: type 0 is a text channel, 11 a public
+    /// thread and 12 a private one.
+    pub fn has_channel(&self, id: &str, name: &str, kind: u8, parent: Option<&str>) {
+        let channel = json!({
+            "id": id, "guild_id": known::GUILD, "name": name, "type": kind, "parent_id": parent,
+        });
+        lock(&self.state).channels.insert(id.to_owned(), channel);
+    }
     /// Someone writes in the guild's channel, or to the bot in private. Returns the message ID.
     pub fn says(&self, author: &str, text: &str, private: bool) -> String {
+        self.says_in(known::CHANNEL, author, text, private)
+    }
+    /// The same in another channel or thread. As at Discord, the message names no parent.
+    pub fn says_in(&self, channel: &str, author: &str, text: &str, private: bool) -> String {
         let id = snowflake();
         let mut message = json!({
-            "id": id, "channel_id": if private { format!("dm-{author}") } else { known::CHANNEL.into() },
+            "id": id, "channel_id": if private { format!("dm-{author}") } else { channel.into() },
             "author": {"id": author, "username": author, "bot": false},
             "content": text, "attachments": [],
         });
@@ -1089,6 +1106,12 @@ impl Inner {
         if let Some(sha) = self.tree.get(path) {
             return json_reply(200, blob(path, sha));
         }
+        if let Some(channel) = path
+            .strip_prefix("/api/v10/channels/")
+            .and_then(|id| self.channels.get(id))
+        {
+            return json_reply(200, channel.clone());
+        }
         json_reply(404, json!({"message": "Not Found"}))
     }
 
@@ -1130,7 +1153,9 @@ impl Inner {
                 Provider::GitHub => {
                     path == format!("/repos/{}/issues/comments/{id}", known::REPOSITORY)
                 }
-                Provider::Discord => path.starts_with("/api/v10/channels/"),
+                Provider::Discord => self.posts.iter().any(|post| {
+                    path == format!("/api/v10/channels/{}/messages/{}", post.to, post.id)
+                }),
                 Provider::Teams => path.starts_with("/teams/v3/conversations/"),
                 // A telephony provider has no request that takes a text message back.
                 Provider::Telnyx | Provider::Twilio => false,

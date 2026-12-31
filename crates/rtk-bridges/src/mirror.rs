@@ -550,6 +550,17 @@ impl<T: PlatformTransport> Bridge<T> {
         let Some(delivery) = self.plan(registration, row).await? else {
             return self.set_cursor(config.id, row.message.seq).await;
         };
+        if config.platform == crate::Platform::Discord
+            && let Some(channel) = &thread
+        {
+            // A burn has to find the post there.
+            self.store
+                .put(
+                    crate::outbound::posted_in(config.id, row.message)?,
+                    channel.clone(),
+                )
+                .await?;
+        }
         let delivery = delivery.in_thread(thread);
         let now = self.clock.now();
         let delivery = self.sealed(registration, row, delivery, relay, now).await?;
@@ -1274,6 +1285,9 @@ impl<T: PlatformTransport> Bridge<T> {
     /// The deletion obligation of this post is met: it leaves the burn watch.
     async fn retire(&self, id: RegistrationId, message: MessageRef) -> Result<()> {
         self.store.delete(attempt_key(id, message)?).await?;
+        self.store
+            .delete(crate::outbound::posted_in(id, message)?)
+            .await?;
         let key = watch_key(id, message);
         self.store
             .transaction(move |tx| {
