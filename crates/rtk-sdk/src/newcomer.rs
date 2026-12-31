@@ -157,6 +157,8 @@ impl Doubt {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct State {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    register_history: crate::coordination::HistoryRules,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     archive_periods: crate::space_archive::Periods,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     requests: crate::request_close::Snapshot,
@@ -338,6 +340,7 @@ fn capture(ctx: &Ctx<'_>, space: SpaceId) -> Result<State> {
         }
     }
     Ok(State {
+        register_history: crate::coordination::histories(ctx.tx, space)?,
         archive_periods: crate::space_archive::periods(ctx.tx, space)?,
         requests: crate::request_close::snapshot(ctx.tx, space)?,
         paired_at: record.paired_at,
@@ -398,6 +401,7 @@ pub(crate) fn restore(ctx: &mut Ctx<'_>, space: SpaceId, cut: &Cut) -> Result<()
 }
 /// Hold `state` from now on, but for its bridges, its call and its admissions.
 fn install(ctx: &mut Ctx<'_>, space: SpaceId, state: &State) -> Result<()> {
+    crate::coordination::replace_histories(ctx.tx, space, &state.register_history)?;
     crate::space_archive::install(ctx.tx, space, &state.archive_periods)?;
     crate::andon::replace(ctx.tx, space, &state.andons)?;
     crate::space_management::replace_pending(ctx.tx, space, &state.pending)?;

@@ -333,14 +333,61 @@ pub(crate) fn apply(
             {
                 return Err(Outcome::PolicyDenied.into());
             }
-            rtk_delivery::Register::with_history(&register, history)?;
-            ctx.tx.put(
-                "register-history-mode",
-                &rtk_codec::to_vec(&(space, register))?,
-                &history,
-            )?;
+            set_history(ctx.tx, space, &register, history)?;
         }
     }
+    Ok(())
+}
+
+pub(crate) const HISTORY: &str = "register-history-mode";
+pub(crate) type HistoryRules = std::collections::BTreeMap<String, rtk_delivery::RegisterHistory>;
+
+fn set_history(
+    tx: &crate::store::Tx<'_>,
+    space: SpaceId,
+    register: &str,
+    history: rtk_delivery::RegisterHistory,
+) -> Result<()> {
+    if !crate::ops::is_register_name(register) {
+        return Err(Outcome::Malformed.into());
+    }
+    rtk_delivery::Register::with_history(register, history)?;
+    let key = rtk_codec::to_vec(&(space, register))?;
+    if history == rtk_delivery::RegisterHistory::All {
+        tx.delete(HISTORY, &key)
+    } else {
+        tx.put(HISTORY, &key, &history)
+    }
+}
+
+/// Rules are policy even for a register with no writes yet. RCE tuples start with
+/// their first field, so this also finds rules written before handoffs carried them.
+pub(crate) fn histories(tx: &crate::store::Tx<'_>, space: SpaceId) -> Result<HistoryRules> {
+    let mut rules = HistoryRules::new();
+    for (key, history) in tx.scan(HISTORY, &rtk_codec::to_vec(&space)?)? {
+        let (_, register): (SpaceId, String) = rtk_codec::from_slice(&key)?;
+        if history != rtk_delivery::RegisterHistory::All {
+            rules.insert(register, history);
+        }
+    }
+    Ok(rules)
+}
+
+pub(crate) fn replace_histories(
+    tx: &crate::store::Tx<'_>,
+    space: SpaceId,
+    rules: &HistoryRules,
+) -> Result<()> {
+    tx.delete_prefix(HISTORY, &rtk_codec::to_vec(&space)?)?;
+    for (register, history) in rules {
+        set_history(tx, space, register, *history)?;
+    }
+    rtk_env::log::note!(
+        Debug,
+        rtk_env::log::Step::Admission,
+        "replaced local register retention rules with the space snapshot",
+        space
+    );
     Ok(())
 }
 

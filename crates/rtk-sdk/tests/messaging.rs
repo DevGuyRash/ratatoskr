@@ -169,7 +169,10 @@ async fn racing_conditional_register_writes_resolve_alike_and_the_loser_learns_c
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn newcomer_checks_conditional_register_writes_without_reading_the_old_value() {
-    let pki = system_pki();
+    use rtk_env::{Clock, ManualClock, SystemClock};
+    use rtk_types::{BurnTrigger, DurationMs};
+    let clock = std::sync::Arc::new(ManualClock::new(SystemClock.now()));
+    let pki = common::Pki::new(clock.clone());
     let broker = pki.sqlite_broker();
     let alice = Member::enroll(&pki, 3, PrincipalKind::Human).await;
     let bob = Member::enroll(&pki, 4, PrincipalKind::Human).await;
@@ -203,6 +206,20 @@ async fn newcomer_checks_conditional_register_writes_without_reading_the_old_val
     };
     let old = write("old", None).await;
     let base = write("private", Some(old)).await;
+    let declaration = alice
+        .endpoint
+        .coordinate(
+            space,
+            rtk_delivery::CoordinationCommand::RegisterHistory {
+                register: "plan".into(),
+                history: rtk_delivery::RegisterHistory::LatestOnly(BurnTrigger::AfterDuration {
+                    after: DurationMs::from_secs(10),
+                }),
+            },
+        )
+        .await
+        .unwrap();
+    a.wait_accepted(declaration, WAIT).await.unwrap();
     common::join(&pki, &alice, &a, &bob, space).await;
     assert!(
         bob.endpoint
@@ -230,6 +247,45 @@ async fn newcomer_checks_conditional_register_writes_without_reading_the_old_val
             .is_some_and(|v| v.seq == last && v.value == b"later")
     })
     .await;
+    // Bob did not receive the declaration as history. Both devices still
+    // retire the shared write, even when its replacement has already burned.
+    for member in [&alice, &bob] {
+        let endpoint = &member.endpoint;
+        let refs = endpoint
+            .register_history_refs(space, "plan".into(), Some(first), 1)
+            .await
+            .unwrap();
+        assert_eq!(refs[0].seq, last);
+        endpoint.burn_local(refs[0]).await.unwrap();
+        assert_eq!(
+            endpoint
+                .register(space, "plan".into())
+                .await
+                .unwrap()
+                .unwrap()
+                .seq,
+            first
+        );
+    }
+    clock.advance(DurationMs::from_secs(11));
+    assert!(
+        bob.endpoint
+            .register(space, "plan".into())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    // The earlier write predates the declaration and remains Alice's fallback.
+    assert_eq!(
+        alice
+            .endpoint
+            .register(space, "plan".into())
+            .await
+            .unwrap()
+            .unwrap()
+            .seq,
+        old
+    );
     a.close().await;
     b.close().await;
 }

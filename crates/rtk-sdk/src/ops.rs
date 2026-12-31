@@ -1540,7 +1540,7 @@ pub(crate) fn apply_sequenced(
             let mode: rtk_delivery::RegisterHistory = ctx
                 .tx
                 .get(
-                    "register-history-mode",
+                    crate::coordination::HISTORY,
                     &rtk_codec::to_vec(&(record.space, &write.register))?,
                 )?
                 .unwrap_or(rtk_delivery::RegisterHistory::All);
