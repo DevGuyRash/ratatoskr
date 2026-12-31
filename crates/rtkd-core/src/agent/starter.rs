@@ -685,7 +685,7 @@ async fn answer_all(stream: &mut LocalStream, runs: &mut Runs<'_>) -> Result<()>
 /// process of; the installation's own needs no name.
 pub async fn run(agent: Option<String>) -> Result<()> {
     #[cfg(target_os = "linux")]
-    if Installation::for_service().is_ok_and(|installation| installation.in_container()) {
+    if Installation::whole().is_ok_and(|installation| installation.in_container()) {
         return run_in_container(agent).await;
     }
     if agent.is_some() {
@@ -775,13 +775,13 @@ async fn connect(held: &mut Held) -> Result<()> {
         return Err(Error::denied("another account answers for the service"));
     }
     let place = Place::of_session(&access)?;
-    held.prepare(&Installation::for_service()?, &place)?;
+    held.prepare(&Installation::whole()?, &place)?;
     serve(stream, &access.authorization, &place).await
 }
 
 #[cfg(target_os = "linux")]
 async fn connect_from_container(held: &mut Held, greeting: &str) -> Result<()> {
-    let installation = Installation::for_service()?;
+    let installation = Installation::whole()?;
     let service = installation.service_uid(Service::Endpoint)?;
     let stream = rtk_ipc::connect_stream(Service::Endpoint.starter_socket()).await?;
     let peer = rtk_ipc::peer_credentials(&stream)?;

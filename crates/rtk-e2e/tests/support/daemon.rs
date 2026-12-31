@@ -310,6 +310,7 @@ async fn canonical(backend: super::common::Backend) {
         (&human, &bootstraps[2]),
     ] {
         daemon.provision_remote(&rtkd_core::endpoint::RemoteBrokerProvision {
+            server_rotations: Vec::new(),
             endpoint: endpoint.clone(),
             ca: env.ca.cert_der().to_vec(),
             broker: broker_key,

@@ -69,9 +69,18 @@ impl Custodian {
                 Ok(steps.to_vec())
             })
             .await??;
+        self.adopt_keys(&steps).await?;
+        Ok(GateAnswer::Done)
+    }
+
+    /// Record verified changes and carry over what was saved under the earlier keys, also what an
+    /// older backup brought back. The same log goes on: cursors, stops and spends stay, and a
+    /// delivery needs a fresh page under the new key before its next use.
+    pub(crate) async fn adopt_keys(&self, steps: &[ServerKeyRotation]) -> Result<()> {
         if steps.is_empty() {
-            return Ok(GateAnswer::Done);
+            return Ok(());
         }
+        let steps = steps.to_vec();
         let all = self
             .transact(|txn, durable| {
                 let mut all = durable.state.meta.server_keys.clone();
@@ -101,8 +110,11 @@ impl Custodian {
                     let record = txn.handle_mut(&id).ok_or(Outcome::NotFound)?;
                     record.sequencer = sequencer;
                     if let (Some(progress), Some(key)) = (record.feed.as_mut(), feed) {
-                        // The same log goes on, so what was read of it stays read.
-                        progress.key = key;
+                        if progress.key != key {
+                            progress.key = key;
+                            progress.complete = false;
+                            progress.next.nonce = self.random();
+                        }
                     }
                 }
                 txn.meta_mut().server_keys.clone_from(&all);
@@ -122,9 +134,9 @@ impl Custodian {
         rtk_env::log::note!(
             Info,
             rtk_env::log::Step::Custodian,
-            "followed a server to its new key, by a change that both keys signed"
+            "follows a server under its new key, by changes that both keys signed, and asks for fresh pages for earlier deliveries"
         );
-        Ok(GateAnswer::Done)
+        Ok(())
     }
 }
 

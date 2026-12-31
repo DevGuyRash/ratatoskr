@@ -215,6 +215,7 @@ async fn native_open_scenario(oblivious: bool) {
     let root = SigningKey::generate(&mut SeededRng::from_u64(51), KeyClass::OrgRoot);
     let broker = SigningKey::generate(&mut SeededRng::from_u64(52), KeyClass::Broker);
     let provision = rtkd_core::endpoint::RemoteBrokerProvision {
+        server_rotations: Vec::new(),
         endpoint: format!("wss://{address}/v1/ws"),
         ca: ca.cert_der().as_ref().to_vec(),
         broker: broker.verifying_key(),

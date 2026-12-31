@@ -3045,6 +3045,19 @@ fn members_and_witnesses_follow_a_server_key_change() {
     follow(&monitored, false, true);
     let changed = rtkd_core::connection::read(&server.directory.join("connection.toml")).unwrap();
     assert_ne!(monitor.kt.log_key, changed.kt.log_key);
+    let followed = rtkd_core::connection::read(&monitored.state.join("connection.toml")).unwrap();
+    assert_eq!(
+        followed.broker.server_rotations,
+        changed.broker.server_rotations
+    );
+    assert_eq!(followed.broker.server_rotations.len(), 1);
+    assert_eq!(
+        followed.broker.server_rotations[0]
+            .verify()
+            .unwrap()
+            .previous,
+        original.broker.broker
+    );
     monitor.kt.log_key = changed.kt.log_key;
     assert_eq!(
         std::fs::read(&monitor_file).unwrap(),

@@ -25,6 +25,7 @@ pub async fn open(dir: &Path) -> EndpointRuntime {
     let bootstrap: PublicBootstrap =
         rtk_codec::from_slice(&std::fs::read(dir.join("endpoint-bootstrap.rce")).unwrap()).unwrap();
     let provision = RemoteBrokerProvision {
+        server_rotations: Vec::new(),
         endpoint: "wss://127.0.0.1:1/v1/ws".into(),
         ca: vec![1],
         broker: rtk_sdk::local_broker::key(&dir.join("broker")).unwrap(),

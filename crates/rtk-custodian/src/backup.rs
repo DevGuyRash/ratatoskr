@@ -50,6 +50,64 @@ struct Contents {
     retired: Vec<SecretHandleId>,
 }
 
+/// A secret that ends with the custodian that holds it, for whoever sets up another one (§7.7).
+/// Its creator rotates it at its source.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeldSecret {
+    pub handle: SecretHandleId,
+    pub creator: PrincipalId,
+    /// `None` for a delivery that waits for an earlier step and was never opened.
+    pub name: Option<String>,
+    pub space: Option<SpaceId>,
+}
+
+/// Everything `state` holds, revoked and used-up secrets too: a copy may still use those.
+fn everything(state: &crate::state::State) -> Vec<HeldSecret> {
+    let mut held = std::collections::BTreeMap::new();
+    for (handle, deferred) in &state.deferred {
+        held.insert(*handle, (deferred.policy.creator, None, None));
+    }
+    for (handle, pending) in &state.pending {
+        let (name, space) = (pending.display_name.clone(), pending.space);
+        held.insert(
+            *handle,
+            (pending.bundle.policy.creator, Some(name), Some(space)),
+        );
+    }
+    for (handle, record) in &state.handles {
+        let (name, space) = (record.display_name.clone(), record.space);
+        held.insert(
+            *handle,
+            (record.bundle.policy.creator, Some(name), Some(space)),
+        );
+    }
+    held.into_iter()
+        .map(|(handle, (creator, name, space))| HeldSecret {
+            handle,
+            creator,
+            name,
+            space,
+        })
+        .collect()
+}
+
+/// What the stopped custodian with this store and these keys holds. Changes nothing.
+pub async fn held_in(
+    store: crate::StoreConfig,
+    keys: &dyn KeyStore,
+    rng: &mut dyn Rng,
+) -> Result<Vec<HeldSecret>> {
+    let loaded = crate::store::Store::open(store).await?.load().await?;
+    let (Some(wrapped), Some(head), Some(verifier)) = (loaded.seeds, loaded.head, loaded.verifier)
+    else {
+        return Ok(Vec::new());
+    };
+    let wrapped = rtk_codec::from_slice(&wrapped).map_err(Error::unreadable)?;
+    let keys = CustodianKeys::unwrap(&wrapped, keys, rng)?;
+    let durable = crate::commit::Durable::load(&keys, head, loaded.records, verifier)?;
+    Ok(everything(&durable.state))
+}
+
 /// The key of one backup, from its 32-byte seed: the X25519 key a ChaCha20 stream keyed by the
 /// seed yields.
 fn backup_key(seed: &[u8; 32]) -> X25519Secret {
@@ -367,6 +425,20 @@ impl Custodian {
         if durable.halted == Some(REPLACED) {
             durable.halted = None;
         }
+    }
+
+    /// What this custodian holds, also when it halted.
+    pub async fn held(&self) -> Vec<HeldSecret> {
+        everything(&self.inner.durable.lock().await.state)
+    }
+
+    /// Stop for good, for a custodian with keys of its own in this one's place (§7.7), and name
+    /// everything held until then. Unlike a restore this also ends a custodian that holds
+    /// secrets or halted. The stop and the list are one step: nothing is accepted after it.
+    pub async fn stop_for_successor(&self) -> Vec<HeldSecret> {
+        let mut durable = self.inner.durable.lock().await;
+        durable.halted = Some(REPLACED);
+        everything(&durable.state)
     }
 
     /// Hold the secrets of a restored backup again (§7.11 "Backups"). Each is accepted as this

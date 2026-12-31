@@ -341,6 +341,7 @@ async fn fork_attachments(backend: Backend) {
         Process::broker(&config, &env.path("captures"), None, false).await;
     assert_eq!(mode, "Serving");
     let remote = RemoteBrokerProvision {
+        server_rotations: Vec::new(),
         endpoint: format!("wss://{address}/v1/ws"),
         ca: env.ca.cert_der().to_vec(),
         broker: broker_key,

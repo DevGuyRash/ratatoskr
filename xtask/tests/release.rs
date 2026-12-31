@@ -2,6 +2,7 @@
 //! that must never be in them.
 use std::path::Path;
 use xtask::{
+    installer,
     inventory::Metadata,
     notices,
     package::{self, program},
@@ -131,6 +132,110 @@ fn release_numbers_grow_with_the_version() {
     for version in ["1.0", "1.0.0-rc.1", "1.0.1000", ""] {
         assert!(package::release_number(version).is_err(), "{version}");
     }
+}
+
+/// A system install pins `release-trust`, and every tier-one system has one (§17.5).
+#[test]
+fn the_package_brings_what_a_system_install_pins() {
+    let component = package::COMPONENTS
+        .iter()
+        .find(|component| component.name == "ratatoskr")
+        .unwrap();
+    assert!(component.channels.contains(&"release-trust"));
+}
+
+/// The programs look for `share` beside `bin`, and only root may write where root runs them.
+#[cfg(unix)]
+#[test]
+fn the_macos_installer_puts_a_component_where_its_programs_find_the_rest() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let (usr, root) = (dir.path().join("usr"), dir.path().join("root"));
+    for (file, text) in [
+        ("bin/rtk", "program"),
+        ("share/ratatoskr/channels/rtkd.rce", "pin"),
+    ] {
+        let path = usr.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    installer::lay_out("ratatoskr", &usr, &root).unwrap();
+    let installed = root.join("Library/Ratatoskr/ratatoskr");
+    assert_eq!(
+        std::fs::read(installed.join("bin/rtk")).unwrap(),
+        b"program"
+    );
+    let channel = installed.join("share/ratatoskr/channels/rtkd.rce");
+    assert_eq!(std::fs::read(channel).unwrap(), b"pin");
+    let found = root.join("private/etc/paths.d/org.ratatoskr.ratatoskr");
+    assert_eq!(
+        std::fs::read_to_string(&found).unwrap(),
+        "/Library/Ratatoskr/ratatoskr/bin\n"
+    );
+    for directory in ["Library", "Library/Ratatoskr", "private/etc/paths.d"] {
+        let mode = std::fs::metadata(root.join(directory))
+            .unwrap()
+            .permissions();
+        assert_eq!(mode.mode() & 0o777, 0o755, "{directory}");
+    }
+}
+
+/// The whole way on the system itself: package, installer, and what is in it again. Windows needs
+/// WiX for it, which only the machines that build releases have.
+#[cfg(any(target_os = "macos", windows))]
+#[cfg_attr(windows, ignore = "needs WiX 5.0.2")]
+#[test]
+fn an_installer_holds_what_its_package_holds() {
+    use std::process::Command;
+    let dir = tempfile::tempdir().unwrap();
+    let programs = dir.path().join("programs");
+    std::fs::create_dir(&programs).unwrap();
+    for program in package::programs() {
+        std::fs::write(programs.join(program.file_name()), program.name).unwrap();
+    }
+    let graph = xtask::inventory::metadata(&workspace::root()).unwrap();
+    let output = dir.path().join("packages");
+    let components = package::COMPONENTS;
+    package::all(
+        &workspace::root(),
+        &graph,
+        components,
+        &programs,
+        None,
+        &output,
+    )
+    .unwrap();
+    for component in components {
+        let made = installer::make(&output.join(component.archive()), &output).unwrap();
+        let opened = dir.path().join(component.name);
+        let (mut open, inside) = if cfg!(windows) {
+            // An administrative installation only unpacks.
+            let mut open = Command::new("msiexec");
+            open.arg("/a").arg(&made).arg("/qn");
+            open.arg(format!("TARGETDIR={}", opened.display()));
+            (open, format!("Ratatoskr Programs/{}", component.name))
+        } else {
+            let mut open = Command::new("/usr/sbin/pkgutil");
+            open.arg("--expand-full").arg(&made).arg(&opened);
+            (
+                open,
+                format!("Payload/Library/Ratatoskr/{}", component.name),
+            )
+        };
+        assert!(open.status().unwrap().success());
+        for program in component.programs() {
+            let name = program.file_name();
+            let held = [opened.join(&inside), opened.join("PFiles64").join(&inside)]
+                .into_iter()
+                .find(|at| at.is_dir())
+                .unwrap_or_else(|| panic!("nothing unpacked for {}", component.name));
+            assert_eq!(
+                std::fs::read(held.join("bin").join(name)).unwrap(),
+                program.name.as_bytes()
+            );
+        }
+    }
+    assert!(installer::make(&dir.path().join("other-1.0.0.tar.gz"), &output).is_err());
 }
 
 #[cfg(target_os = "linux")]

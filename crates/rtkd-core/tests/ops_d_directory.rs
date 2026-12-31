@@ -107,6 +107,7 @@ async fn a_pinned_directory_origin_cannot_supply_a_forged_owner_or_signature_or_
     // As in a deployment, the daemon is provisioned for its broker before it starts.
     let identity = bob.endpoint.identity().await.unwrap();
     let provision = rtkd_core::endpoint::RemoteBrokerProvision {
+        server_rotations: Vec::new(),
         endpoint: format!("wss://{address}/v1/ws"),
         ca: ca.cert_der().to_vec(),
         broker: pki.broker.verifying_key(),

@@ -4,7 +4,8 @@
 //! each service its seeds in a directory of its own below [`HANDED`], and makes its other
 //! directories (`macos`). What a definition holds is static text and the checked path of the
 //! executable, so nothing in it needs escaping.
-use super::{InstallFile, Service};
+use super::{InstallFile, Service, program};
+use crate::kept_small::LOG_FILE;
 use std::{collections::BTreeSet, path::PathBuf};
 
 /// The seeds each service reads, in a directory for each reader.
@@ -46,6 +47,7 @@ fn starter(executable: &str) -> InstallFile {
         text: format!(
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n<key>Label</key><string>{STARTER}</string>\n<key>ProgramArguments</key><array><string>{executable}</string><string>agent-starter</string></array>\n<key>RunAtLoad</key><true/>\n<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>\n<key>ThrottleInterval</key><integer>5</integer>\n<key>ExitTimeOut</key><integer>20</integer>\n</dict></plist>\n"
         ),
+        service: None,
     }
 }
 
@@ -57,10 +59,11 @@ struct Daemon<'a> {
     arguments: Vec<&'a str>,
 }
 impl Daemon<'_> {
-    fn file(&self) -> InstallFile {
+    fn file(&self, service: Option<Service>) -> InstallFile {
         InstallFile {
             relative_path: format!("LaunchDaemons/{}.plist", self.label).into(),
             text: self.text(),
+            service,
         }
     }
     /// Started at every start of the machine and again however its process ends, as the systemd
@@ -80,9 +83,10 @@ impl Daemon<'_> {
             .map(|argument| format!("<string>{argument}</string>"))
             .collect();
         format!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n<key>Label</key><string>{label}</string>\n<key>ProgramArguments</key><array>{arguments}</array>\n<key>UserName</key><string>{user}</string>\n<key>GroupName</key><string>{group}</string>\n<key>EnvironmentVariables</key><dict><key>CREDENTIALS_DIRECTORY</key><string>{}</string><key>HOME</key><string>{}</string></dict>\n<key>RunAtLoad</key><true/>\n<key>KeepAlive</key><true/>\n<key>ThrottleInterval</key><integer>5</integer>\n<key>ExitTimeOut</key><integer>20</integer>\n<key>ProcessType</key><string>Interactive</string>\n<key>Umask</key><integer>63</integer>\n<key>SoftResourceLimits</key><dict><key>Core</key><integer>0</integer><key>NumberOfFiles</key><integer>8192</integer></dict>\n<key>HardResourceLimits</key><dict><key>Core</key><integer>0</integer></dict>\n<key>StandardErrorPath</key><string>{}</string>\n</dict></plist>\n",
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n<key>Label</key><string>{label}</string>\n<key>ProgramArguments</key><array>{arguments}</array>\n<key>UserName</key><string>{user}</string>\n<key>GroupName</key><string>{group}</string>\n<key>EnvironmentVariables</key><dict><key>CREDENTIALS_DIRECTORY</key><string>{}</string><key>HOME</key><string>{}</string><key>{LOG_FILE}</key><string>{}</string></dict>\n<key>RunAtLoad</key><true/>\n<key>KeepAlive</key><true/>\n<key>ThrottleInterval</key><integer>5</integer>\n<key>ExitTimeOut</key><integer>20</integer>\n<key>ProcessType</key><string>Interactive</string>\n<key>Umask</key><integer>63</integer>\n<key>SoftResourceLimits</key><dict><key>Core</key><integer>0</integer><key>NumberOfFiles</key><integer>8192</integer></dict>\n<key>HardResourceLimits</key><dict><key>Core</key><integer>0</integer></dict>\n<key>StandardErrorPath</key><string>{}</string>\n</dict></plist>\n",
             handed(label).display(),
             home.display(),
+            log(label).display(),
             log(label).display(),
         )
     }
@@ -106,12 +110,14 @@ pub(super) fn definitions(
                 home: "/var/root".into(),
                 arguments: vec![executable, "sandbox-launcher"],
             }
-            .file(),
+            .file(None),
         );
     }
     for service in services {
         let (name, user) = (service.name(), service.user());
-        let mut own = vec![executable];
+        let account = service.custody_account();
+        let program = program(executable, *service);
+        let mut own = vec![program.as_str()];
         match service {
             Service::Gateway => own.push("gateway-service"),
             Service::Endpoint => own.push("run"),
@@ -123,10 +129,10 @@ pub(super) fn definitions(
         for daemon in [
             Daemon {
                 label: service.custodian_launchd_label(),
-                user: service.custody_account(),
-                group: service.custody_account(),
+                user: &account,
+                group: &account,
                 home: service.custodian_state(),
-                arguments: vec![executable, "custodian", "--service", &name],
+                arguments: vec![&program, "custodian", "--service", &name],
             },
             Daemon {
                 label: service.launchd_label(),
@@ -136,7 +142,7 @@ pub(super) fn definitions(
                 arguments: own,
             },
         ] {
-            files.push(daemon.file());
+            files.push(daemon.file(Some(*service)));
         }
     }
     files

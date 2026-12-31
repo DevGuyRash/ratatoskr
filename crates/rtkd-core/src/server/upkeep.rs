@@ -590,7 +590,8 @@ pub fn read_witness(path: &Path, addresses: Vec<IpAddr>, ca: Option<&PathBuf>) -
 
 /// The stopped operator and members use the same four signatures. The log
 /// file is written first, so an interrupted write can finish in that order.
-fn follow(connection: &mut Connection, change: &rtk_broker::KeyChange) -> Result<()> {
+fn follow(connection: &mut Connection, rotation: &rtk_broker::ServerKeyRotation) -> Result<()> {
+    let change = rotation.verify().map_err(domain)?;
     let before = connection.broker.broker == change.previous;
     let after = connection.broker.broker == change.broker;
     if connection.kt.vrf != change.vrf
@@ -605,6 +606,9 @@ fn follow(connection: &mut Connection, change: &rtk_broker::KeyChange) -> Result
         return Err(Error::denied(
             "the change does not follow this broker and transparency log",
         ));
+    }
+    if before {
+        connection.broker.server_rotations.push(rotation.clone());
     }
     connection.broker.broker = change.broker;
     connection.kt.log_key = change.log.clone();
@@ -692,15 +696,14 @@ pub async fn rotate_keys(layout: &Layout, resume: bool) -> Result<PathBuf> {
         change
     };
     let change = rotation.verify().map_err(domain)?;
-    follow(&mut connection, change)?;
-    follow(&mut operator, change)?;
+    follow(&mut connection, &rotation)?;
+    follow(&mut operator, &rotation)?;
     let name = "server-keys.rce";
     crate::connection::replace(
         &layout.root,
         name,
         &rtk_codec::to_vec(&rotation).map_err(domain)?,
     )?;
-    keep_change(&layout.operator(), &rotation)?;
     write_followed(&layout.operator(), &operator, change)?;
     crate::connection::replace(
         &layout.root,
@@ -737,37 +740,28 @@ pub async fn rotate_node(config: &Path, cluster: Option<&Path>, resume: bool) ->
     Ok(state.join(name))
 }
 
-/// The signed changes that were followed from files, for the endpoint to take in at its next start:
-/// it still has to check what the replaced keys had signed.
-const CHANGES: &str = "server-key-changes.rce";
-
-fn keep_change(state: &Path, step: &rtk_broker::ServerKeyRotation) -> Result<()> {
-    let mut steps: Vec<rtk_broker::ServerKeyRotation> =
-        match crate::connection::optional(&state.join(CHANGES))? {
-            Some(bytes) => {
-                rtk_codec::from_slice(&bytes).map_err(|_| Error::malformed("server key changes"))?
-            }
-            None => Vec::new(),
-        };
-    if !steps.contains(step) {
-        steps.push(step.clone());
-        crate::connection::replace(state, CHANGES, &rtk_codec::to_vec(&steps).map_err(domain)?)?;
-    }
-    Ok(())
-}
-
-/// Hand the endpoint the changes that a command followed while it was stopped.
-pub(crate) async fn take_changes(state: &Path, endpoint: &rtk_sdk::Endpoint) -> Result<()> {
-    let Some(bytes) = crate::connection::optional(&state.join(CHANGES))? else {
+/// Bring the installed pins and the endpoint to the same key. A command moved the pins while the
+/// daemon was stopped, or the endpoint followed its server in a session. The connection file keeps
+/// the signed changes for both, and for a custodian that starts from it.
+pub(crate) async fn settle_keys(state: &Path, endpoint: &rtk_sdk::Endpoint) -> Result<()> {
+    let Some(mut connection) = crate::connection::pinned(state)? else {
         return Ok(());
     };
-    let line =
-        rtk_broker::KeyLine::decode(&bytes).map_err(|_| Error::malformed("server key changes"))?;
-    if let Some(first) = line.first() {
+    let installed = rtk_broker::KeyLine::new(connection.broker.server_rotations.clone());
+    if let Some(first) = installed.first() {
         endpoint
-            .take_server_changes(first, line)
+            .take_server_changes(first, installed)
             .await
             .map_err(domain)?;
+    }
+    let line = endpoint.server_key_line().await.map_err(domain)?;
+    if line.is_empty() {
+        return Ok(());
+    }
+    let steps = line.since(&connection.broker.broker).map_err(domain)?;
+    for step in steps {
+        follow(&mut connection, step)?;
+        write_followed(state, &connection, step.verify().map_err(domain)?)?;
     }
     Ok(())
 }
@@ -796,8 +790,7 @@ pub fn follow_keys(state: &Path, file: &Path, witness: bool) -> Result<()> {
             .ok_or_else(|| Error::denied("stop the daemon before replacing server pins"))?;
         let mut connection = crate::connection::pinned(state)?
             .ok_or_else(|| Error::denied("missing broker and log pins"))?;
-        follow(&mut connection, change)?;
-        keep_change(state, &rotation)?;
+        follow(&mut connection, &rotation)?;
         write_followed(state, &connection, change)?;
     }
     note!(

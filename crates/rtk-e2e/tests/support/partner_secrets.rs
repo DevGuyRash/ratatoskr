@@ -190,6 +190,7 @@ async fn journey(carry: bool) {
         move || first.lock().unwrap().take().or_else(|| Some(list.clone())),
         tokio_util::sync::CancellationToken::new(),
     )
+    .await
     .unwrap();
     tokio::time::sleep(Duration::from_secs(12)).await;
     final_holder

@@ -78,7 +78,7 @@ fn whole(installation: &Installation, service: Service) -> Result<()> {
 /// T-CELL as this installation has it (§7.11): its init beside `rtkd`, exactly the one the
 /// conformance record says the construction was proved with, and the programs the administrator
 /// put beside them.
-fn cells(installation: &Installation) -> rtk_custodian::CellBackend {
+fn cells(installation: &Installation, service: Service) -> rtk_custodian::CellBackend {
     #[cfg(all(target_os = "linux", feature = "cell-hypervisor"))]
     {
         let named = installation
@@ -87,7 +87,7 @@ fn cells(installation: &Installation) -> rtk_custodian::CellBackend {
             .and_then(|record| record.conformance.cell_init);
         match named {
             Some(digest) => rtk_custodian::CellBackend::hypervisor_signed(
-                &crate::service::cell_init(),
+                &service.cell_init(),
                 &crate::service::veiled_programs(),
                 digest,
             ),
@@ -98,14 +98,14 @@ fn cells(installation: &Installation) -> rtk_custodian::CellBackend {
     }
     #[cfg(not(all(target_os = "linux", feature = "cell-hypervisor")))]
     {
-        let _ = installation;
+        let _ = (installation, service);
         rtk_custodian::CellBackend::Unavailable
     }
 }
 
 /// Run the custodian of `service` until `stop`, as its installed unit does.
 pub async fn run_service(service: Service, stop: impl Future<Output = ()>) -> Result<()> {
-    let installation = Arc::new(Installation::for_service()?);
+    let installation = Arc::new(Installation::for_service(service)?);
     if rtk_ipc::current_user_id() != installation.custodian_uid(service)? {
         return Err(Error::denied(
             "an installed custodian runs only as its own user",
@@ -122,7 +122,7 @@ pub async fn run_service(service: Service, stop: impl Future<Output = ()>) -> Re
         restores,
     } = open_role(
         &state,
-        Some(cells(&installation)),
+        Some(cells(&installation, service)),
         None,
         |build| {
             recorded(
@@ -145,7 +145,8 @@ pub async fn run_service(service: Service, stop: impl Future<Output = ()>) -> Re
             &broker,
             move || crate::partners::readable(crate::service::partner_list(service)),
             cancellation.clone(),
-        )?;
+        )
+        .await?;
     }
     match crate::service::key_pins(service) {
         Ok(Some(pins)) => custodian.pin_keys(pins),
@@ -343,7 +344,7 @@ pub struct ServicePeer {
 impl ServicePeer {
     /// The custodian installed for `service`, which this process runs as.
     pub fn open(service: Service) -> Result<Self> {
-        let installation = Installation::for_service()?;
+        let installation = Installation::for_service(service)?;
         if rtk_ipc::current_user_id() != installation.service_uid(service)? {
             return Err(Error::denied(
                 "an installed service runs only as its own user",
@@ -412,10 +413,10 @@ impl ServicePeer {
                     return ServiceSeparation::observe_container(&stream, self.custodian);
                 }
                 #[cfg(unix)]
-                let observed = ServiceSeparation::observe_account(
+                let observed = ServiceSeparation::observe(
                     &stream,
                     &self.service.custody_root(),
-                    self.service.custody_account(),
+                    &self.service.custody_account(),
                 );
                 #[cfg(windows)]
                 let observed = ServiceSeparation::observe(&stream, &self.service.custody_root());
@@ -594,10 +595,19 @@ impl ServicePeer {
                 "SC-2 is in force between this service, the agents it starts in containers of their own, and the custodian. It does not see other containers: give the volume `custody` to none. `podman ps --all --filter volume=ratatoskr_custody` (or `docker`) lists every container that has it; only `custodian` and the ended `volumes` may be there.".into(),
             );
         }
-        if let Err(error) = separation {
-            report.s2_guidance = Some(format!(
-                "SC-2 is not in force, so do not count your keys as separated from the agents of your account: {error}"
-            ));
+        match separation {
+            Err(error) => {
+                report.s2_guidance = Some(format!(
+                    "SC-2 is not in force, so do not count your keys as separated from the agents of your account: {error}"
+                ));
+            }
+            // The class is earned, and this is what it does not cover here (§17.5).
+            #[cfg(target_os = "macos")]
+            Ok(_) => {
+                report.s2_guidance = Some(crate::service::STILL_REACHES_THE_KEYS.to_owned());
+            }
+            #[cfg(not(target_os = "macos"))]
+            Ok(_) => {}
         }
         #[cfg(not(target_os = "linux"))]
         if crate::sandbox::machine::Runtime::of_daemon().is_err() {

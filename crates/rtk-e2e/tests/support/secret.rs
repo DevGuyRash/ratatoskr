@@ -223,6 +223,7 @@ impl Fixture {
             .await;
             let other = CredentialApi::start(&env.ca, canary.value()).await;
             let remote = rtkd_core::endpoint::RemoteBrokerProvision {
+                server_rotations: Vec::new(),
                 endpoint: format!("wss://{address}/v1/ws"),
                 ca: ca.clone(),
                 broker: broker_key,

@@ -322,6 +322,7 @@ async fn certified(org: &mut Org) -> (Offline, RemoteBrokerProvision, Watched, P
     )
     .unwrap();
     let provision = RemoteBrokerProvision {
+        server_rotations: Vec::new(),
         endpoint: format!("wss://127.0.0.1:{port}/v1/ws"),
         ca: std::fs::read(broker.join("tls.der")).unwrap(),
         broker: rtk_sdk::local_broker::key(&broker).unwrap(),

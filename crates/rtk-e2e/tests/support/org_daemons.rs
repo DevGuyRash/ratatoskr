@@ -39,6 +39,7 @@ pub async fn blank(issuer: &Daemon) -> (Daemon, String) {
     std::fs::write(
         state.path().join("remote-broker.rce"),
         rtk_codec::to_vec(&rtkd_core::endpoint::RemoteBrokerProvision {
+            server_rotations: Vec::new(),
             endpoint: endpoint.clone(),
             ca: std::fs::read(broker.join("tls.der")).unwrap(),
             broker: rtk_sdk::local_broker::key(&broker).unwrap(),

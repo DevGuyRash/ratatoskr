@@ -1165,6 +1165,7 @@ async fn configured_monitor_reaches_real_witnesses_alerts_and_reports_outage_thr
     std::fs::write(
         state.path().join("remote-broker.rce"),
         rtk_codec::to_vec(&RemoteBrokerProvision {
+            server_rotations: Vec::new(),
             endpoint: format!("wss://{}/v1/ws", broker.addr),
             ca: env.ca.cert_der().as_ref().to_vec(),
             broker: broker.key,
@@ -1452,6 +1453,7 @@ async fn a_daemon_reads_a_mail_encryption_binding_fresh_from_witnessed_kt() {
     std::fs::write(
         state.path().join("remote-broker.rce"),
         rtk_codec::to_vec(&RemoteBrokerProvision {
+            server_rotations: Vec::new(),
             endpoint: format!("wss://{}/v1/ws", broker.addr),
             ca: env.ca.cert_der().as_ref().to_vec(),
             broker: broker.key,

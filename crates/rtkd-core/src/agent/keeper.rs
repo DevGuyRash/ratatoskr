@@ -93,7 +93,7 @@ mod machine {
 
     pub(super) fn confine(settings: &RunSettings, briefing: String) -> Result<Cell> {
         // §17.5 names no such construction for a user install of Windows.
-        let installed = crate::service::Installation::for_service()
+        let installed = crate::service::Installation::whole()
             .and_then(|installation| installation.verify_self())
             .is_ok();
         let install = if installed {
@@ -326,7 +326,7 @@ mod linux {
     /// The account an agent has in the container this process runs in, where that is one of the
     /// installation's ([`container`]). The operator's own container has none for them.
     pub(super) fn in_own_container() -> Result<Option<(u32, u32)>> {
-        let Some(installation) = Installation::for_service()
+        let Some(installation) = Installation::whole()
             .ok()
             .filter(Installation::in_container)
         else {

@@ -65,7 +65,9 @@ fn table() -> Result<String> {
 /// is the same in every container that mounts it. None where the keys are on no volume of their own.
 pub(crate) fn custody_volume() -> Option<String> {
     let table = table().ok()?;
-    let roots = [Service::Endpoint, Service::Gateway].map(Service::custody_root);
+    let roots = Service::all()
+        .map(Service::custody_root)
+        .collect::<Vec<_>>();
     // The last one mounted at a place is the one that is seen there.
     let mount = mounts(&table).filter(|mount| roots.iter().any(|root| root == mount.target));
     Some(name(&mount.last()?))
@@ -149,7 +151,9 @@ fn apart(table: &str, volume: &str) -> bool {
         return false;
     };
     let held = Path::new(held);
-    let roots = [Service::Endpoint, Service::Gateway].map(Service::custody_root);
+    let roots = Service::all()
+        .map(Service::custody_root)
+        .collect::<Vec<_>>();
     mounts(table).all(|mount| {
         let same = mount.device == device
             && (mount.root.starts_with(held) || held.starts_with(mount.root));
@@ -166,7 +170,7 @@ pub(crate) fn hidden(peer: &rtk_ipc::PeerCredentials) -> bool {
 /// Make the volumes what the services expect: each directory its own account's, and the seeds, once,
 /// where only their reader finds them. Run as root in a container that ends before the others start.
 pub fn prepare() -> Result<()> {
-    let installation = Installation::for_service()?;
+    let installation = Installation::whole()?;
     if !installation.in_container() || !crate::platform::container_detected() {
         return Err(Error::denied(
             "only a container of an image made with `rtkd install --container` has volumes to prepare",
@@ -198,7 +202,6 @@ pub fn prepare() -> Result<()> {
         directory(&service.state(), 0o700, user)?;
         directory(&Path::new(RUNTIME).join(service.user()), 0o711, user)?;
         directory(&service.custody_root(), 0o700, custodian)?;
-        directory(&service.custodian_state(), 0o700, custodian)?;
         directory(runtime, 0o711, custodian)?;
         let given = [
             (service.name(), user, service.credentials()),
@@ -256,7 +259,7 @@ fn hand_over(path: &Path, seed: &[u8], account: u32) -> Result<()> {
 
 /// Wait for the custodian of `service`, whose container starts at the same time.
 pub fn await_custodian(service: Service) -> Result<()> {
-    if !Installation::for_service()?.in_container() {
+    if !Installation::for_service(service)?.in_container() {
         return Ok(());
     }
     let deadline = Instant::now() + CUSTODIAN;
@@ -313,7 +316,7 @@ mod tests {
             "3 1 8:1 /volumes/custody /mnt rw - ext4 /dev/sda1 rw",
             "3 1 8:1 /volumes /mnt rw - ext4 /dev/sda1 rw",
             "3 1 8:1 /volumes/custody/endpoint /mnt rw - ext4 /dev/sda1 rw",
-            "3 1 8:2 / /var/lib/rtk-custodian ro - ext4 /dev/sdb1 rw",
+            "3 1 8:2 / /var/lib/rtk-custodian-endpoint ro - ext4 /dev/sdb1 rw",
         ] {
             assert!(!apart(&with(line), keys), "{line}");
         }

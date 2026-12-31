@@ -23,6 +23,7 @@ pub mod contracts;
 pub mod deps;
 pub mod evidence;
 pub mod forbid_unsafe;
+pub mod installer;
 pub mod inventory;
 pub mod layouts;
 pub mod license;

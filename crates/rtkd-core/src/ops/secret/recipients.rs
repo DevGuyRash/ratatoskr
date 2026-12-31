@@ -258,15 +258,19 @@ pub(crate) async fn evidence(
             .named_key(principal, device, source.as_ref())
             .await
             .map_err(|error| Error::refused(error.outcome(), "evidence of whose key it is"))?;
+        let sdk = endpoint.endpoint();
+        let (root, rotations) = sdk
+            .org_root_with_rotations(named.authority.org)
+            .await
+            .map_err(domain)?;
         let proof = rtk_custodian::KeyEvidence {
+            rotations,
             acceptance: None,
             authority: named.authority,
             named: named.named,
             checkpoint: named.proof.checkpoint,
             lookup: named.proof.lookup,
         };
-        let sdk = endpoint.endpoint();
-        let root = sdk.org_root(proof.authority.org).await.map_err(domain)?;
         match proof.check_publication(&root, principal, device, sdk.now()) {
             Ok(()) => return Ok(proof),
             Err(error)

@@ -259,7 +259,7 @@ fn respond(response: Option<rtk_sdk::ForkResponse>) -> (ForkFault, String) {
             creator, handle, ..
         }) => (
             ForkFault::Custodian { creator, handle },
-            "PRD §7.7: one custodian signed two uses of the same place in this secret's budget, so its state was rolled back or runs twice, and nobody can say how often the secret was used. Its key does not count any more on this device. Whoever created the secret has to rotate the credential at its source, that is at the service that issued it, before sharing it again. Whoever runs that custodian has to set up a new one. Then agree over another channel who goes on: one of you runs `rtk space recover` with the step `propose` and names them in `members`.".into(),
+            "PRD §7.7: one custodian signed two uses of the same place in this secret's budget, so its state was rolled back or runs twice, and nobody can say how often the secret was used. Its key does not count any more on this device. Whoever created the secret has to rotate the credential at its source, that is at the service that issued it, before sharing it again. Whoever runs that custodian has to set up a new one with `rtkd recovery new-custodian`. Then agree over another channel who goes on: one of you runs `rtk space recover` with the step `propose` and names them in `members`.".into(),
         ),
         Some(rtk_sdk::ForkResponse::ConflictingReservations { .. }) => (
             ForkFault::Unattributed,

@@ -496,8 +496,10 @@ fn launchd_agent(
     .map(string)
     .concat();
     Ok(format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n<key>Label</key>{}\n<key>ProgramArguments</key><array>{arguments}</array>\n<key>RunAtLoad</key><true/>\n<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>\n<key>Umask</key><integer>63</integer>\n<key>StandardErrorPath</key>{}\n</dict></plist>\n",
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n<key>Label</key>{}\n<key>ProgramArguments</key><array>{arguments}</array>\n<key>RunAtLoad</key><true/>\n<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>\n<key>Umask</key><integer>63</integer>\n<key>EnvironmentVariables</key><dict><key>{}</key>{}</dict>\n<key>StandardErrorPath</key>{}\n</dict></plist>\n",
         string(label),
+        crate::kept_small::LOG_FILE,
+        string(text(log)?),
         string(text(log)?)
     ))
 }
@@ -721,13 +723,18 @@ mod manager {
         .ok_or_else(|| Error::denied("registering the logon command"))
     }
     pub fn start(service: &UserService) -> Result<()> {
-        let log = std::fs::File::create(service.log())?;
+        // Whole again for each start, and for appending, so that it can be emptied in between.
+        std::fs::File::create(service.log())?;
+        let log = std::fs::OpenOptions::new()
+            .append(true)
+            .open(service.log())?;
         std::process::Command::new(service.executable())
             .args(["run", "--state-dir"])
             .arg(&service.state)
             .arg("--token-file")
             .arg(service.token_file())
             .arg("--share-token")
+            .env(crate::kept_small::LOG_FILE, service.log())
             .creation_flags(HIDDEN)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())

@@ -37,6 +37,7 @@ impl Node {
     fn provision(&self, env: &Env, state: &Path, founder: &Daemon) -> String {
         let endpoint = format!("wss://{}/v1/ws", self.process.addr);
         let provision = rtkd_core::endpoint::RemoteBrokerProvision {
+            server_rotations: Vec::new(),
             endpoint: endpoint.clone(),
             broker: rtk_sdk::local_broker::key(&self.dir).unwrap(),
             anchor: founder.public_bootstrap().anchor,

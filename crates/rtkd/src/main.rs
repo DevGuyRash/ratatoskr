@@ -260,6 +260,20 @@ enum RecoveryStep {
         #[arg(long)]
         key_file: PathBuf,
     },
+    /// Have a custodian with new keys take the place of one that signed two uses of the same
+    /// place, or whose state somebody else has (PRD §7.7). Its secrets end with it. Without
+    /// `--discard-secrets` this only shows them.
+    NewCustodian {
+        /// The state directory of a user installation. Stop its daemon first.
+        #[arg(long, required_unless_present = "service")]
+        state_dir: Option<PathBuf>,
+        /// An installed service, as administrator. Leave it running.
+        #[arg(long, conflicts_with = "state_dir")]
+        service: Option<String>,
+        /// End the old custodian and every secret in it.
+        #[arg(long)]
+        discard_secrets: bool,
+    },
     /// Type the code to unwrap the key of one backup, which `rtk backup restore --key-file` or
     /// `rtk secret restore --key-file` takes. It is the code that was in force when the backup was
     /// made, and it may have been replaced since.
@@ -556,6 +570,9 @@ enum RemoteStep {
         /// Neither external source alone earns SC-1 or attests the hardware.
         #[arg(long, value_name = "NAME")]
         secret_service: Option<String>,
+        /// The daemon it serves is a bridge: it takes secrets with bound uses only.
+        #[arg(long)]
+        bridge: bool,
     },
     /// On the custodian's machine, after each update of this program: take the release signers'
     /// conformance record for the new build. A running custodian states its class with it when it
@@ -717,7 +734,7 @@ enum Command {
     #[cfg(all(any(unix, windows), feature = "broker"))]
     Server {
         #[command(subcommand)]
-        step: server::Step,
+        step: Box<server::Step>,
     },
     /// Render and explicitly confirm a decision, or a reveal, on an independently enrolled device.
     #[cfg(any(unix, windows))]
@@ -1085,6 +1102,10 @@ struct InstallArgs {
     stage_executable: Option<PathBuf>,
     #[arg(long, conflicts_with = "stage")]
     uninstall: bool,
+    /// Remove this service with its state and keys, for example `bridge-slack`, once for each. The
+    /// others go on. Detach a bridge from its spaces first: afterwards nobody holds its keys.
+    #[arg(long, value_name = "SERVICE", conflicts_with_all = ["stage", "uninstall", "executable", "bridges"])]
+    remove: Vec<String>,
     /// The existing account that operates the services; required for a first installation.
     #[arg(long)]
     operator: Option<String>,
@@ -1126,11 +1147,18 @@ struct InstallArgs {
     /// The destinations a service's custodian may reach, when they are not public.
     #[arg(long = "network", value_name = "SERVICE=FILE")]
     networks: Vec<String>,
-    /// A service's remote broker and its pinned trust.
+    /// A service's broker: the connection file its operator hands out, compared by its fingerprint,
+    /// or the pins alone.
     #[arg(long = "broker", value_name = "SERVICE=FILE")]
     brokers: Vec<String>,
-    /// The key-transparency log a service's remote broker hosts. Name it with every `--broker`: a
-    /// service without it can be introduced to nobody there.
+    /// The custodian on another machine that an installed service uses in place of its own: the
+    /// directory in which `rtkd remote-custodian request` and `connect` paired it. `SERVICE=`
+    /// gives the service its own one back.
+    #[cfg(feature = "remote-custodian")]
+    #[arg(long = "remote-custodian", value_name = "SERVICE=DIR")]
+    remote_custodians: Vec<String>,
+    /// The key-transparency log a service's remote broker hosts, where `--broker` names the pins
+    /// alone: a service without it can be introduced to nobody there.
     #[arg(long = "kt-trust", value_name = "SERVICE=FILE")]
     kt_trust: Vec<String>,
     /// The partner organizations a service trusts, as `rtkd org-root partners` signed them.
@@ -1150,6 +1178,7 @@ fn main() {
             std::process::exit(rtk_api::outcomes::exit_code(&error.outcome()) as i32);
         }
     }
+    rtkd_core::kept_small::watch();
     let code = match rtk_env::on_main_stack(entry) {
         Ok(()) => 0,
         Err(error) => {
@@ -1346,7 +1375,7 @@ fn execute(cli: Cli) -> Result<()> {
     rtk_crypto::log::init(program, state);
     match cli.command {
         #[cfg(all(any(unix, windows), feature = "broker"))]
-        Command::Server { step } => runtime()?.block_on(server::run(step)),
+        Command::Server { step } => runtime()?.block_on(server::run(*step)),
         #[cfg(any(unix, windows))]
         Command::AgentKeeper => rtkd_core::agent::keeper::run(),
         #[cfg(any(
@@ -1525,6 +1554,11 @@ fn execute(cli: Cli) -> Result<()> {
                     )
                     .await
                 }
+                RecoveryStep::NewCustodian {
+                    state_dir,
+                    service,
+                    discard_secrets,
+                } => new_custodian(state_dir, service, discard_secrets).await,
                 RecoveryStep::OpenBackup { backup, key_file } => {
                     rtkd_core::recovery::open_backup(&backup, &key_file).await
                 }
@@ -2509,6 +2543,14 @@ fn install(args: InstallArgs) -> Result<()> {
                 "container images are made on Linux",
             ));
         }
+        if !args.remove.is_empty() {
+            let services = args
+                .remove
+                .iter()
+                .map(|name| Service::parse(name))
+                .collect::<Result<_>>()?;
+            return rtkd_core::service::remove_services(&args.root, &services);
+        }
         rtkd_core::service::SystemInstaller {
             root: args.root,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
@@ -2530,6 +2572,10 @@ fn install(args: InstallArgs) -> Result<()> {
             bridges,
             networks: named(args.networks, Service::parse)?,
             brokers: named(args.brokers, Service::parse)?,
+            #[cfg(feature = "remote-custodian")]
+            remote_custodians: named(args.remote_custodians, Service::parse)?,
+            #[cfg(not(feature = "remote-custodian"))]
+            remote_custodians: Default::default(),
             kt_trust: named(args.kt_trust, Service::parse)?,
             partner_orgs: named(args.partner_orgs, Service::parse)?,
             backup_keys: named(args.backup_keys, Service::parse)?,
@@ -2547,6 +2593,37 @@ fn install(args: InstallArgs) -> Result<()> {
         "system service installation on this platform",
     ))
 }
+#[cfg(any(unix, windows))]
+async fn new_custodian(
+    state_dir: Option<PathBuf>,
+    service: Option<String>,
+    discard: bool,
+) -> Result<()> {
+    if let Some(state) = state_dir {
+        return rtkd_core::custody::succeed(&state, discard).await;
+    }
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        windows
+    ))]
+    if let Some(service) = service {
+        return rtkd_core::custody::succeed_installed(Service::parse(&service)?, discard).await;
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        windows
+    )))]
+    let _ = service;
+    Err(Error::refused(
+        Outcome::CapabilityAbsent,
+        "installed services on this system",
+    ))
+}
+
 #[cfg(feature = "remote-custodian")]
 async fn remote_custodian(step: RemoteStep) -> Result<()> {
     use rtkd_core::custody::remote_host;
@@ -2562,6 +2639,7 @@ async fn remote_custodian(step: RemoteStep) -> Result<()> {
             pkcs11_token,
             pkcs11_id,
             secret_service,
+            bridge,
         } => {
             use remote_host::KeySource;
             let source = match (pkcs11_module, pkcs11_token, pkcs11_id, secret_service) {
@@ -2585,6 +2663,7 @@ async fn remote_custodian(step: RemoteStep) -> Result<()> {
                 release_trust.as_deref(),
                 conformance.as_deref(),
                 source,
+                bridge,
             )
             .await
         }
@@ -2859,7 +2938,33 @@ async fn run(
     }
     // A configured remote custodian (§17.5, SC-1) replaces the custodian child: no local
     // custodian runs, and every gate call goes to its use API.
-    let remote = config.remote_custodian().cloned();
+    // An installed service takes that choice from its administrator alone.
+    let remote = match &installed {
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "freebsd",
+            windows
+        ))]
+        Some((service, _)) => rtkd_core::service::remote_custodian(*service)?,
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "freebsd",
+            windows
+        )))]
+        Some(never) => match *never {},
+        None => config.remote_custodian().cloned(),
+    };
+    if let Some(remote) = &remote
+        && bridge.is_some()
+        && !remote.bridge
+    {
+        return Err(Error::refused(
+            Outcome::PolicyDenied,
+            "a bridge's custodian lets a secret into bound uses only; set that machine's up with `rtkd remote-custodian init --bridge`",
+        ));
+    }
     // The authority is supervised where the operator provisioned its root-signed configuration.
     // It serves enrollment and status monitoring and nothing the endpoint needs, so neither a
     // configuration that authorizes nothing nor a role that cannot start stops the daemon:
@@ -2929,21 +3034,31 @@ async fn run(
         rtkd_core::custody::ConfinedPeer::agents_of(&state_dir, beside)?;
     }
     // With a remote custodian and no authority, nothing is supervised.
-    let supervisor = if plan.children.is_empty() {
-        None
-    } else {
-        Some(Supervisor::start_for(
-            plan,
+    let supervisor = std::sync::OnceLock::new();
+    let bridged = bridge.is_some();
+    let supervise = || -> Result<()> {
+        if plan.children.is_empty() {
+            return Ok(());
+        }
+        let _ = supervisor.set(Supervisor::start_for(
+            plan.clone(),
             RestartPolicy {
                 start_timeout: rtkd_core::supervisor::START_PATIENCE,
                 ..Default::default()
             },
             Arc::new(rtk_env::SystemClock),
             state_dir.clone(),
-            bridge.is_some(),
-        )?)
+            bridged,
+        )?);
+        Ok(())
     };
-    let supervised = |role: ProcessRole| match &supervisor {
+    // An installed service supervises only roles that issue something to others. They start once
+    // this version is the one that stays (below): what they issued before that, going back to the
+    // previous version would take away.
+    if installed.is_none() {
+        supervise()?;
+    }
+    let supervised = |role: ProcessRole| match supervisor.get() {
         Some(supervisor) => supervisor.role(role),
         None => Err(Error::refused(Outcome::Malformed, "unsupervised role")),
     };
@@ -3102,13 +3217,6 @@ async fn run(
                 rtk_api::dto::DaemonRole::Custodian,
             ]
         };
-        if authority == Ok(true) {
-            // Its readiness is not awaited: the endpoint binds its API whether or not it starts.
-            peers.push((ProcessRole::Authority, supervised(ProcessRole::Authority)?));
-        }
-        if enrollment_enabled {
-            peers.push((ProcessRole::Broker, supervised(ProcessRole::Broker)?));
-        }
         // The stores of the installation's other agents open before anything acts for anyone.
         let (tokens, bootstrap) = rtkd_core::api::bootstrap_token(seed)?;
         let endpoint = Arc::new(endpoint);
@@ -3141,6 +3249,14 @@ async fn run(
         ))]
         if let Some((service, custodian)) = &installed {
             custodian.installation().mark_serving(*service)?;
+            supervise()?;
+        }
+        if authority == Ok(true) {
+            // Its readiness is not awaited: the endpoint binds its API whether or not it starts.
+            peers.push((ProcessRole::Authority, supervised(ProcessRole::Authority)?));
+        }
+        if enrollment_enabled {
+            peers.push((ProcessRole::Broker, supervised(ProcessRole::Broker)?));
         }
         // Every start reopens an installation's local broker: the links it serves live until
         // their own expiry (PRD §13.4), not until the daemon stops. Only up can bootstrap one;
@@ -3557,7 +3673,7 @@ async fn run(
             tokio::time::sleep(std::time::Duration::from_secs(4)).await;
         }, if resume_embedded => Err(Error::refused(Outcome::TimedOut, "daemon shutdown")),
     };
-    let cleanup = match supervisor {
+    let cleanup = match supervisor.into_inner() {
         Some(supervisor) => supervisor.shutdown().await,
         None => Ok(()),
     };

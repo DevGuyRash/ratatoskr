@@ -149,6 +149,29 @@ impl Custodian {
         Ok(key)
     }
 
+    /// Pin the installed server at startup and carry saved deliveries, including
+    /// those restored from an older backup, through its signed changes (§7.6).
+    /// This is the same log. Keep cursors, stops and spends, but require a fresh
+    /// response signed by the new key before allowing another use.
+    pub async fn pin_feed_history(
+        &self,
+        key: VerifyingKey,
+        history: &[rtk_broker::ServerKeyRotation],
+    ) -> Result<()> {
+        if history.is_empty() {
+            return self.pin_feed(key);
+        }
+        let history = history.to_vec();
+        let steps = history.clone();
+        self.compute(move || {
+            rtk_broker::ServerKeyRotation::predecessors(key, None, history.iter())
+        })
+        .await?
+        .map_err(|_| Error::new(Outcome::SignatureInvalid, "server rotation history"))?;
+        self.adopt_keys(&steps).await?;
+        self.pin_feed(key)
+    }
+
     /// Pin at process setup only. There is no gate request for changing trust.
     pub fn pin_feed(&self, key: VerifyingKey) -> Result<()> {
         // After a key change either end of it may be what is installed.

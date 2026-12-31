@@ -14,7 +14,7 @@ fn domain(error: impl HasOutcome) -> Error {
     Error::refused(error.outcome(), "connection file")
 }
 
-pub(crate) fn optional(path: &Path) -> Result<Option<Vec<u8>>> {
+fn optional(path: &Path) -> Result<Option<Vec<u8>>> {
     use std::io::Read;
     let file = match std::fs::File::open(path) {
         Ok(file) => file,
@@ -145,6 +145,12 @@ pub(crate) fn recipient_pins(
     broker: &RemoteBrokerProvision,
     log: rtk_sdk::KtTrust,
 ) -> Result<rtk_custodian::KeyPins> {
+    rtk_broker::ServerKeyRotation::predecessors(
+        broker.broker,
+        Some((&log.log_key, log.vrf)),
+        broker.server_rotations.iter(),
+    )
+    .map_err(domain)?;
     Ok(rtk_custodian::KeyPins {
         root: broker
             .anchor

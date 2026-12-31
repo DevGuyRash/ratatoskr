@@ -281,6 +281,7 @@ impl Fixture {
         let directory = dirs[0].path().join("broker");
         rtk_sdk::local_broker::prepare(&directory, anchor.clone(), 34999).unwrap();
         let provision = RemoteBrokerProvision {
+            server_rotations: Vec::new(),
             endpoint: "wss://127.0.0.1:1/v1/ws".into(),
             ca: std::fs::read(directory.join("tls.der")).unwrap(),
             broker: rtk_sdk::local_broker::key(&directory).unwrap(),

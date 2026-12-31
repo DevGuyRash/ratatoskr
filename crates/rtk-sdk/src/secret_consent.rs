@@ -575,6 +575,7 @@ pub(crate) fn unsent_refusal(ctx: &Ctx<'_>, secret: &SecretPayload) -> Result<Op
     };
     let gift = crate::SecretGift::new(&authority.statement, secret.handle.expiry())?;
     let me = ctx.principal()?;
+    let freshness = ctx.bounds()?.consent_freshness();
     for envelope in &secret.envelopes {
         if envelope.device == ctx.inner.device
             || crate::facts::principal_of(ctx.tx, envelope.device)? == Some(me)
@@ -598,11 +599,8 @@ pub(crate) fn unsent_refusal(ctx: &Ctx<'_>, secret: &SecretPayload) -> Result<Op
                 && yes.statement.generation == gift.generation
             {
                 said = true;
-                stands |= held.at.is_fresh(ctx.now, defaults::CONSENT_FRESHNESS)
-                    && yes
-                        .statement
-                        .at
-                        .is_fresh(ctx.now, defaults::CONSENT_FRESHNESS);
+                stands |= held.at.is_fresh(ctx.now, freshness)
+                    && yes.statement.at.is_fresh(ctx.now, freshness);
             }
         }
         if said && !stands {

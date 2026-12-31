@@ -463,6 +463,7 @@ async fn at_authority(env: &Env, org: &authority::Org, site: &Site) -> (Daemon, 
     let host = org_commands::host(org).await;
     let state = tempfile::tempdir().unwrap();
     let remote = RemoteBrokerProvision {
+        server_rotations: Vec::new(),
         endpoint: format!("wss://{}/v1/ws", site.address),
         ca: env.ca.cert_der().to_vec(),
         broker: site.key,

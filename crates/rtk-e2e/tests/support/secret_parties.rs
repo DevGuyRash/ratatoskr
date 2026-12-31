@@ -167,6 +167,7 @@ impl Serving {
 /// Have the custodian with its state in `home` verify the feed of this deployment's broker.
 pub fn follow_broker(world: &deployment::Deployment, home: &std::path::Path) {
     let broker = rtkd_core::endpoint::RemoteBrokerProvision {
+        server_rotations: Vec::new(),
         endpoint: format!("wss://127.0.0.1:{}/v1/ws", world.port),
         ca: world.ca.cert_der().to_vec(),
         broker: world.pki.broker.verifying_key(),
@@ -247,6 +248,7 @@ pub async fn networked_custodian(
         ],
         custodian_key: hex(&identity.custodian_key.to_bytes()),
         statement_key: hex(&identity.statement_key.to_bytes()),
+        bridge: false,
         ownership: Some(
             rtk_custodian::Ownership::sign(
                 rtk_custodian::Placement::at(

@@ -135,6 +135,7 @@ async fn exercise(scenario: Scenario) {
 
     let endpoint = format!("wss://{NAME}:{port}/v1/ws");
     daemon.provision_remote(&rtkd_core::endpoint::RemoteBrokerProvision {
+        server_rotations: Vec::new(),
         endpoint: endpoint.clone(),
         ca: env.ca.cert_der().to_vec(),
         broker: broker_key,

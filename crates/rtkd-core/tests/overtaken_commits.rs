@@ -685,6 +685,7 @@ async fn a_removal_without_an_answer_is_finished(by: By, unanswered: Unanswered)
         rtk_codec::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     let endpoint = format!("wss://127.0.0.1:{}/v1/ws", road.port);
     let provision = RemoteBrokerProvision {
+        server_rotations: Vec::new(),
         endpoint: endpoint.clone(),
         ..provision
     };

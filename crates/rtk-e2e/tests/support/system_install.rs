@@ -74,7 +74,7 @@ pub fn attack(targets: &[&str]) {
         panic!("attack PID SEED CLIENT-UNIT-USER");
     };
     let process = Pid::from_raw(pid.parse().unwrap());
-    let custody = Path::new("/var/lib/rtk-custodian/endpoint/custodian");
+    let custody = Path::new("/var/lib/rtk-custodian-endpoint/custodian");
     let write = |path: &str| fs::OpenOptions::new().append(true).open(path).is_ok();
     let create = |path: &str| {
         let made = fs::File::create(path).is_ok();
@@ -89,7 +89,7 @@ pub fn attack(targets: &[&str]) {
     };
     attempt(
         "list the custodian's state",
-        fs::read_dir("/var/lib/rtk-custodian").is_ok(),
+        fs::read_dir("/var/lib/rtk-custodian-endpoint").is_ok(),
     );
     attempt(
         "read the custodian's keys",
@@ -151,7 +151,10 @@ pub fn attack(targets: &[&str]) {
     );
     attempt(
         "replace the executable",
-        write("/opt/ratatoskr/rtkd") || create("/opt/ratatoskr/x"),
+        write("/opt/ratatoskr/rtkd")
+            || create("/opt/ratatoskr/x")
+            || write("/opt/ratatoskr/endpoint/rtkd")
+            || create("/opt/ratatoskr/endpoint/x"),
     );
     attempt(
         "change the unit",
@@ -165,7 +168,7 @@ pub fn attack(targets: &[&str]) {
     attempt(
         "take the socket's place",
         fs::remove_file(Service::Endpoint.custodian_socket()).is_ok()
-            || create("/run/rtk-custodian/endpoint/x"),
+            || create("/run/rtk-custodian-endpoint/x"),
     );
     attempt(
         "restart the custodian",
@@ -182,7 +185,8 @@ pub fn attack(targets: &[&str]) {
             .try_into()
             .unwrap();
         let (_, token) = rtkd_core::api::bootstrap_token(seed.into()).unwrap();
-        let custodian = nix::unistd::User::from_name("rtk-custodian")
+        let service = Service::parse(client).unwrap();
+        let custodian = nix::unistd::User::from_name(&service.custody_account())
             .unwrap()
             .unwrap()
             .uid
@@ -192,7 +196,7 @@ pub fn attack(targets: &[&str]) {
             .build()
             .unwrap()
             .block_on(rtk_ipc::connect_with_server_uid(
-                Service::parse(client).unwrap().custodian_socket(),
+                service.custodian_socket(),
                 &token,
                 custodian,
             ))
@@ -854,11 +858,14 @@ async fn base(report: &mut Report, personal: bool) {
     );
     installed(&with(release.options(&rtkd, false), &first));
     for (unit, user) in [
-        ("rtkd-custodian.service", "rtk-custodian"),
+        ("rtkd-custodian.service", "rtk-custodian-endpoint"),
         ("rtkd-run.service", "rtk-endpoint"),
         ("rtkd-gateway.service", "rtk-gateway"),
-        ("rtkd-custodian-gateway.service", "rtk-gateway-custodian"),
-        ("rtkd-custodian-bridge-slack.service", "rtk-custodian"),
+        ("rtkd-custodian-gateway.service", "rtk-custodian-gateway"),
+        (
+            "rtkd-custodian-bridge-slack.service",
+            "rtk-custodian-bridge-slack",
+        ),
         ("rtkd-bridge-slack.service", "rtk-bridge-slack"),
     ] {
         runs_as(unit, user);
@@ -907,6 +914,71 @@ async fn base(report: &mut Report, personal: bool) {
                     .ok_or_else(|| format!("{name}: {up}"))
             });
         }
+        // ---- Another bridge joins the organization that the endpoint founded (§17.6) ----
+        // Its administrator hands the bridge the connection of the endpoint's own broker, before
+        // the bridge has an identity.
+        let another = env.path("discord.toml");
+        fs::write(
+            &another,
+            "operator = \"Acme Bridges\"\nspaces = []\nworkspace = \"guild\"\ntarget = \"mirror\"\n",
+        )
+        .unwrap();
+        installed(&with(
+            release.options(&rtkd, true),
+            &[
+                "--bridge",
+                &format!("discord={}", another.display()),
+                "--broker",
+                &format!(
+                    "bridge-discord={}",
+                    endpoint_state.join("broker/connection.toml").display()
+                ),
+            ],
+        ));
+        let endpoint =
+            |words: &[&str]| rtk(OPERATOR, &[&["--service", "endpoint"], words].concat(), b"");
+        let ticket = result(endpoint(&[
+            "enroll",
+            "--issue-ticket",
+            "--operated-by",
+            "Acme Bridges",
+        ]));
+        let ticket = ticket["handoff"].as_str().unwrap();
+        let bridge = |words: &[&str]| {
+            rtk(
+                OPERATOR,
+                &[&["--service", "bridge-discord"], words].concat(),
+                b"",
+            )
+        };
+        let joined = result(bridge(&["enroll", "--ticket", ticket]));
+        assert!(joined["credential"].is_string(), "{joined}");
+        eventually("the bridge serves in the endpoint's organization", || {
+            let up = bridge(&["up"]);
+            (up["reply"]["status"] == "completed"
+                || up["reply"]["outcome"] == "separation-required")
+                .then_some(())
+                .ok_or_else(|| up.to_string())
+        });
+        assert!(
+            !Service::parse("bridge-discord")
+                .unwrap()
+                .state()
+                .join("broker")
+                .exists()
+        );
+        let organization = |state: &Path| {
+            let own: rtkd_core::endpoint::PublicBootstrap =
+                rtk_codec::from_slice(&fs::read(state.join("endpoint-bootstrap.rce")).unwrap())
+                    .unwrap();
+            own.identity.credential.statement.org
+        };
+        assert_eq!(
+            organization(&Service::parse("bridge-discord").unwrap().state()),
+            organization(&endpoint_state)
+        );
+        assert_ne!(organization(&slack.state()), organization(&endpoint_state));
+        report.step("a bridge installed with the endpoint's own connection file joins the organization that the endpoint founded");
         full_parent(&env).await;
         report.step("a full parent leaves the writable volume usable and incorrect counter ownership is reported before serving");
         report.step("the endpoint and bridge run their own brokers under ProtectSystem=strict, with counters in their writable state directories");
@@ -978,6 +1050,7 @@ async fn base(report: &mut Report, personal: bool) {
         fs::write(
             &path,
             rtk_codec::to_vec(&rtkd_core::endpoint::RemoteBrokerProvision {
+                server_rotations: Vec::new(),
                 endpoint: format!("wss://{address}/v1/ws"),
                 ca: env.ca.cert_der().to_vec(),
                 broker: broker_key,
@@ -1238,6 +1311,10 @@ async fn custody(world: &World, report: &mut Report) {
         Vec::<String>::new(),
         "another service"
     );
+    // One custodian that was taken over reaches nothing of another (§17.5).
+    for custodian in ["rtk-custodian-bridge-slack", "rtk-custodian-gateway"] {
+        assert_eq!(attacks(uid(custodian)), Vec::<String>::new(), "{custodian}");
+    }
     // The one client has its own seed and with it the socket, and nothing else of the custodian's.
     let client = attacks(uid("rtk-endpoint"));
     assert_eq!(
@@ -1307,10 +1384,12 @@ async fn custody(world: &World, report: &mut Report) {
     });
     // One service's custodian holds nothing for another.
     refused_use("bridge-slack", api, &handle, "not-found");
+    let slack = Service::parse("bridge-slack").unwrap();
     for state in [
         &Service::Endpoint.state(),
-        &Service::parse("bridge-slack").unwrap().state(),
-        &custody_root(),
+        &slack.state(),
+        &Service::Endpoint.custody_root(),
+        &slack.custody_root(),
     ] {
         assert!(
             !holds(state, value.as_bytes()),
@@ -1341,9 +1420,10 @@ async fn custody(world: &World, report: &mut Report) {
         earns_sc2("endpoint");
         use_once();
     };
-    damaged("/var/lib/rtk-custodian", 0o750, || {
+    damaged("/var/lib/rtk-custodian-endpoint", 0o750, || {
         unusable("keys private to it");
-        stays_sc3("bridge-slack", "keys private to it");
+        // What happens to one service's keys says nothing of another's.
+        earns_sc2("bridge-slack");
     });
     usable();
     damaged("/opt/ratatoskr/rtkd", 0o775, || {
@@ -1362,7 +1442,7 @@ async fn custody(world: &World, report: &mut Report) {
     fs::write(unit, &text).unwrap();
     usable();
     // A missing file is put back by the installer, with nothing named again.
-    fs::remove_file("/etc/ratatoskr/conformance.rce").unwrap();
+    fs::remove_file("/opt/ratatoskr/endpoint/conformance.rce").unwrap();
     unusable("missing");
     installed(&release.options(rtkd, true));
     usable();
@@ -1535,12 +1615,41 @@ async fn custody(world: &World, report: &mut Report) {
     );
     use_once();
 
-    // Lose the custodian, including its keys. Keep the service stopped until adoption.
+    // Only the administrator ends the custodian, and only with the word for it (§7.7). A new one
+    // starts empty and with keys of its own. The service it works for waits until adoption.
     let unit = "rtkd-custodian.service";
-    systemctl(&["stop", "rtkd-run.service", unit]);
-    fs::remove_dir_all(Service::Endpoint.custodian_state().join("custodian")).unwrap();
-    systemctl(&["reset-failed", unit, "rtkd-run.service"]);
-    systemctl(&["start", unit]);
+    let renew = |user, more: &[&str]| {
+        run(as_user(user, "/opt/ratatoskr/rtkd")
+            .args(["recovery", "new-custodian", "--service", "endpoint"])
+            .args(more))
+    };
+    assert!(
+        renew(OPERATOR, &["--discard-secrets"])
+            .2
+            .contains("policy-denied")
+    );
+    let old = pid(unit);
+    let named = |answer: &str| {
+        let answer: Value = serde_json::from_str(answer).unwrap();
+        let secrets = answer["secrets"].as_array().unwrap();
+        assert!(
+            secrets.iter().any(|held| held["handle"] == json!(handle)),
+            "{answer}"
+        );
+    };
+    let (status, answer, error) = renew(0, &[]);
+    assert!(status.success(), "{error}");
+    named(&answer);
+    assert_eq!(pid(unit), old);
+    use_once();
+    systemctl(&["stop", "rtkd-run.service"]);
+    let (status, answer, error) = renew(0, &["--discard-secrets"]);
+    assert!(status.success(), "{error}");
+    named(&answer);
+    eventually("a new custodian", || {
+        let now = pid(unit);
+        (now != old && now != "0").then_some(()).ok_or(now)
+    });
     fs::write(key, [0; 32]).unwrap();
     let (status, _, error) = restore(0);
     assert!(
@@ -1614,41 +1723,118 @@ async fn upgrades(world: &World, report: &mut Report) {
     refused(&install(&other_trust), "policy-denied");
     use_once();
     // A version that opens the service's own store and then fails on that of an agent it made has
-    // served nobody: the previous one comes back, with the stores it left.
+    // served nobody: that service alone is at the previous one again, with the stores it left.
+    // The bridge served with the new version, so what it did since stays done.
     let minted = must(as_user(OPERATOR, program("rtkd")).args(["token", "--service", "endpoint"]));
     check_installed(rtkd);
+    // It also has an organization's authority by now, which issues to others as soon as it runs.
+    let org = authority::Org::new();
+    let authority = Service::Endpoint.state().join("authority");
+    must(
+        Command::new("/usr/bin/cp")
+            .arg("-a")
+            .arg(org.directory())
+            .arg(&authority),
+    );
+    must(
+        Command::new("/usr/bin/chown")
+            .args(["-R", "rtk-endpoint:rtk-endpoint"])
+            .arg(&authority),
+    );
+    let issuing = authority.join("primary.db");
     let only_new = Path::new("/etc/systemd/system/rtkd-run.service.d");
     fs::create_dir_all(only_new).unwrap();
     fs::write(
         only_new.join("agents.conf"),
-        "[Service]\nExecStartPre=/usr/bin/sh -c 'if tail -c 12 /opt/ratatoskr/rtkd | grep -q \"next version\"; then echo RTK_FAILPOINTS=agents.open=error; fi > /run/rtk-endpoint/failing'\nEnvironmentFile=-/run/rtk-endpoint/failing\n",
+        format!(
+            "[Service]\nExecStartPre=/usr/bin/sh -c 'if tail -c 12 /opt/ratatoskr/endpoint/rtkd | grep -q \"next version\"; then echo RTK_FAILPOINTS=agents.open=error; fi > /run/rtk-endpoint/failing'\nEnvironmentFile=-/run/rtk-endpoint/failing\nExecStopPost=+/usr/bin/sh -c 'if test -e {}; then echo issued; else echo nothing; fi >> /run/what-it-did'\n",
+            issuing.display()
+        ),
     )
     .unwrap();
     systemctl(&["daemon-reload"]);
+    let stopped = || fs::read_to_string("/run/what-it-did").unwrap_or_default();
     let failed = install(&release.options(&next, true));
     refused(&failed, "failed");
     assert!(
         failed["reply"]["reason"]
             .as_str()
             .unwrap()
-            .contains("the previous version is installed again"),
+            .contains("the new version is installed, but not for endpoint:"),
         "{failed}"
     );
-    check_installed(rtkd);
-    earns_sc2("endpoint");
-    use_once();
-    // The agent the service made is there too, with the credential it had.
-    result(as_agent(&minted, &["up".into()]));
-    fs::remove_dir_all(only_new).unwrap();
-    systemctl(&["daemon-reload"]);
-    installed(&release.options(&next, true));
+    // The version before stopped once, and every start of the new one ended before it issued.
+    let ends = stopped();
+    assert!(
+        ends.lines().count() > 1 && !ends.contains("issued"),
+        "{ends}"
+    );
+    eventually("the version that stays runs the authority", || {
+        issuing
+            .exists()
+            .then_some(())
+            .ok_or_else(|| "no store of it".to_owned())
+    });
     check_installed(&next);
-    assert!(!Path::new("/opt/ratatoskr/rtkd.previous").exists());
+    let runs = |service: &str, expected: &Path| {
+        must(
+            Command::new("/usr/bin/cmp")
+                .arg(Service::parse(service).unwrap().program())
+                .arg(expected),
+        );
+    };
+    runs("endpoint", rtkd);
+    runs("bridge-slack", &next);
     earns_sc2("endpoint");
     earns_sc2("bridge-slack");
     use_once();
+    // The agent the service made is there too, with the credential it had.
+    result(as_agent(&minted, &["up".into()]));
+    systemctl(&["stop", "rtkd-run.service"]);
+    fs::remove_dir_all(&authority).unwrap();
+    fs::remove_dir_all(only_new).unwrap();
+    systemctl(&["daemon-reload"]);
+    // The next run, which names nothing, brings that service along.
+    installed(&[]);
+    check_installed(&next);
+    runs("endpoint", &next);
+    assert!(!Path::new("/opt/ratatoskr/rtkd.previous").exists());
+    assert!(!Path::new("/opt/ratatoskr/rtkd.installer").exists());
+    earns_sc2("endpoint");
+    earns_sc2("bridge-slack");
+    use_once();
+    // A program that is no installer cannot install itself, and nothing changes.
+    let other = env.path("another-program");
+    fs::copy("/usr/bin/true", &other).unwrap();
+    let failed = install(&release.options(&other, true));
+    refused(&failed, "failed");
+    assert!(
+        failed["reply"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("did not install itself"),
+        "{failed}"
+    );
+    assert!(!Path::new("/opt/ratatoskr/rtkd.installer").exists());
+    check_installed(&next);
+    use_once();
     let broken = env.path("rtkd-broken");
-    fs::copy("/usr/bin/true", &broken).unwrap();
+    fs::copy(rtkd, &broken).unwrap();
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&broken)
+        .unwrap()
+        .write_all(b"\nbroken")
+        .unwrap();
+    // It installs, and no service of it comes up.
+    let never = Path::new("/etc/systemd/system/rtkd-.service.d");
+    fs::create_dir_all(never).unwrap();
+    fs::write(
+        never.join("broken.conf"),
+        "[Service]\nExecStartPre=/usr/bin/sh -c '! tail -c 6 /opt/ratatoskr/rtkd | grep -q broken'\n",
+    )
+    .unwrap();
+    systemctl(&["daemon-reload"]);
     // The failed version also names another operator, whose account must not keep the services'
     // credentials when the previous version comes back.
     let failed = install(&with(
@@ -1681,7 +1867,7 @@ async fn upgrades(world: &World, report: &mut Report) {
         "install.files_in_place",
         "install.complete",
     ] {
-        // The version that is in place by then cannot run, and so cannot finish anything either.
+        // The version that is in place by then cannot serve, but whoever began can finish.
         let own = rtkd_core::service::own_installer().unwrap();
         let cut_off = run(Command::new(own)
             .args(["install", "--system"])
@@ -1709,9 +1895,11 @@ async fn upgrades(world: &World, report: &mut Report) {
         );
     }
     installed(&release.options(rtkd, true));
+    fs::remove_dir_all(never).unwrap();
+    systemctl(&["daemon-reload"]);
     earns_sc2("endpoint");
     use_once();
-    report.step("an upgrade keeps state and secrets, needs the pinned signers and their word for an earlier version, and puts the previous version and its operator back when the new one does not come up");
+    report.step("a service whose new version does not come up goes back by itself and issued nothing until then, while another goes on with the new version; an upgrade keeps state and secrets, needs the pinned signers and their word for an earlier version, and puts the previous version and its operator back when the new one does not come up");
 
     // The release log's key was stolen: the next release brings the installation to another log.
     release
@@ -1763,6 +1951,38 @@ async fn removal(world: &World, report: &mut Report) {
     use_once();
     report.step("the credential works past the hour of its tokens with no new value and no new confirmation");
 
+    // ---- One service goes, the others do not notice ----
+    let serving = || (pid("rtkd-run.service"), pid("rtkd-custodian.service"));
+    let before = serving();
+    refused(
+        &install(&["--remove".into(), "endpoint".into()]),
+        "policy-denied",
+    );
+    refused(
+        &install(&["--remove".into(), "bridge-email".into()]),
+        "not-found",
+    );
+    installed(&["--remove".into(), "bridge-slack".into()]);
+    for path in [
+        "/opt/ratatoskr/bridge-slack",
+        "/var/lib/rtk-bridge-slack",
+        "/var/lib/rtk-custodian-bridge-slack",
+        "/run/rtk-custodian-bridge-slack",
+        "/etc/ratatoskr/credentials/bridge-slack.link",
+        "/etc/ratatoskr/bridge-bridge-slack.toml",
+        "/etc/sysusers.d/ratatoskr-bridge-slack.conf",
+        "/etc/systemd/system/rtkd-bridge-slack.service",
+        "/etc/systemd/system/rtkd-custodian-bridge-slack.service",
+    ] {
+        assert!(!Path::new(path).exists(), "{path} is left");
+    }
+    let accounts = fs::read_to_string("/etc/passwd").unwrap();
+    assert!(!accounts.contains("bridge-slack"), "{accounts}");
+    assert_eq!(serving(), before, "the endpoint was not started again");
+    earns_sc2("endpoint");
+    use_once();
+    report.step("one bridge is removed with its accounts, keys and files while the endpoint and its custodian run on at SC-2");
+
     // ---- Removal ----
     let extra = Path::new("/etc/ratatoskr/kept-by-the-administrator");
     fs::write(extra, "note").unwrap();
@@ -1773,11 +1993,11 @@ async fn removal(world: &World, report: &mut Report) {
     installed(&["--uninstall".into()]);
     for path in [
         "/opt/ratatoskr",
-        "/var/lib/rtk-custodian",
+        "/var/lib/rtk-custodian-endpoint",
         "/var/lib/rtk-endpoint",
         "/var/lib/rtk-bridge-slack",
         "/var/lib/rtk-gateway",
-        "/var/lib/rtk-gateway-custodian",
+        "/var/lib/rtk-custodian-gateway",
         "/etc/systemd/system/rtkd-gateway.service",
         "/etc/systemd/system/rtkd-custodian-gateway.service",
         "/etc/ratatoskr/install.json",
@@ -1786,8 +2006,8 @@ async fn removal(world: &World, report: &mut Report) {
         "/etc/systemd/system/rtkd-run.service",
         "/etc/systemd/system/rtkd-custodian.service",
         "/etc/systemd/user/rtkd-starter.service",
-        "/etc/sysusers.d/ratatoskr.conf",
-        "/etc/tmpfiles.d/ratatoskr.conf",
+        "/etc/sysusers.d/ratatoskr-endpoint.conf",
+        "/etc/sysusers.d/ratatoskr-gateway.conf",
     ] {
         assert!(!Path::new(path).exists(), "{path} is left");
     }
@@ -2374,9 +2594,6 @@ fn veiled(api: &CredentialApi, value: &str) {
         assert_eq!(bits, 6.0, "{answer}");
     }
     assert_eq!(api.authorized(), before);
-}
-fn custody_root() -> PathBuf {
-    rtkd_core::service::custody_root()
 }
 fn holds(directory: &Path, value: &[u8]) -> bool {
     fs::read_dir(directory).unwrap().any(|entry| {

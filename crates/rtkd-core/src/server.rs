@@ -192,6 +192,7 @@ pub async fn initialize(setup: &Setup) -> Result<Connection> {
     };
     let connection = Connection {
         broker: RemoteBrokerProvision {
+            server_rotations: Vec::new(),
             endpoint: endpoint.clone(),
             ca: authority,
             broker: rtk_sdk::local_broker::key(&broker).map_err(domain)?,
@@ -260,6 +261,7 @@ pub fn local_connection(state: &Path) -> Result<Connection> {
     let (key, kt) = rtk_sdk::local_broker::existing_identity(&broker).map_err(domain)?;
     let connection = Connection {
         broker: RemoteBrokerProvision {
+            server_rotations: Vec::new(),
             endpoint: format!("wss://{listen}/v1/ws"),
             ca: std::fs::read(broker.join("tls.der"))?,
             broker: key,

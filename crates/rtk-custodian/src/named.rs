@@ -51,6 +51,9 @@ pub struct KeyPins {
 /// the endpoint's word.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KeyEvidence {
+    /// Public transitions only. Each step must continue the custodian's own pin.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rotations: Vec<rtk_identity::OrgRootStatement>,
     /// The identity authority that named the device, certified by the org's root.
     pub authority: IdentityAuthorityKeyCertificate,
     /// Whose key it is.
@@ -169,6 +172,59 @@ impl Custodian {
         self.checked_device(principal, evidence, &pins, None).await
     }
 
+    /// Keep verified changes even if the name brought with them is refused.
+    /// An old name without the chain cannot reinstate a retired root on restart.
+    async fn follow_root(
+        &self,
+        pinned: &OrgRoot,
+        rotations: &[rtk_identity::OrgRootStatement],
+    ) -> Result<OrgRoot> {
+        let org = pinned.org();
+        let current = |meta: &crate::state::Meta| {
+            meta.rotated_roots
+                .get(&org)
+                .filter(|(installed, _)| *installed == pinned.key())
+                .map_or_else(|| pinned.clone(), |(_, held)| held.clone())
+        };
+        let before = self.read(|state, _| Ok(current(&state.meta))).await?;
+        if rotations.is_empty() {
+            return Ok(before);
+        }
+        let now = self.now();
+        let mut root = before.clone();
+        let rotations = rotations.to_vec();
+        let next = self
+            .compute(move || -> Result<OrgRoot> {
+                for statement in &rotations {
+                    if !matches!(statement, rtk_identity::OrgRootStatement::Rotation { .. }) {
+                        return Err(Outcome::PolicyDenied.into());
+                    }
+                    root.apply(statement, now).map_err(|error| {
+                        Error::new(error.outcome(), "organization root rotation")
+                    })?;
+                }
+                Ok(root)
+            })
+            .await??;
+        if next != before {
+            self.transact(|txn, _| {
+                let held = current(txn.meta());
+                if held == next {
+                    return Ok(());
+                }
+                if held != before {
+                    return Err(Outcome::PolicyInputStale.into());
+                }
+                txn.meta_mut()
+                    .rotated_roots
+                    .insert(org, (pinned.key(), next.clone()));
+                Ok(())
+            })
+            .await?;
+        }
+        Ok(next)
+    }
+
     async fn checked_device(
         &self,
         principal: PrincipalId,
@@ -177,10 +233,10 @@ impl Custodian {
         partner: Option<rtk_types::OrgId>,
     ) -> Result<NamedDevice> {
         let now = self.now();
-        let named = NamedDevice::verify(&evidence.named, &evidence.authority, &pins.root, now)
-            .map_err(|error| {
-                Error::new(error.outcome(), "the identity authority's named device")
-            })?;
+        let root = self.follow_root(&pins.root, &evidence.rotations).await?;
+        let named = NamedDevice::verify(&evidence.named, &evidence.authority, &root, now).map_err(
+            |error| Error::new(error.outcome(), "the identity authority's named device"),
+        )?;
         if named.principal != principal {
             return Err(Error::policy("the named device is another principal's"));
         }

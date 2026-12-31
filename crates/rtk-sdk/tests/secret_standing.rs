@@ -440,7 +440,7 @@ async fn an_end_goes_before_what_was_written_without_the_server() {
     }
 }
 
-/// §12.9: a recipient's yes counts for an hour. A `secret` message that waited longer for the server
+/// §12.9: a recipient's yes counts for the configured lifetime. A `secret` message that waited longer for the server
 /// is withheld, and goes out under the same key once the recipient said yes again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_message_that_outwaited_its_recipients_yes_asks_again() {
@@ -505,7 +505,20 @@ async fn a_message_that_outwaited_its_recipients_yes_asks_again() {
         .send_idempotent(message(), key, [61; 32])
         .await
         .unwrap();
-    clock.advance(rtk_types::DurationMs::from_mins(61));
+    // The deployment tightened its bound after the message was queued (§3.9).
+    let mut bounds = creator.endpoint.security_bounds().await.unwrap();
+    bounds
+        .set(
+            rtk_types::Param::ConsentFreshness,
+            rtk_types::defaults::Value::Duration(rtk_types::DurationMs::from_mins(10)),
+        )
+        .unwrap();
+    creator
+        .endpoint
+        .configure_security_bounds(bounds)
+        .await
+        .unwrap();
+    clock.advance(rtk_types::DurationMs::from_mins(11));
     let creators = start(&creator);
     assert_eq!(
         creators

@@ -162,6 +162,7 @@ impl Pki {
     ) -> rtk_sdk::provision::Connection {
         rtk_sdk::provision::Connection {
             broker: rtk_sdk::provision::RemoteBrokerProvision {
+                server_rotations: Vec::new(),
                 endpoint: format!("wss://{address}/v1/ws"),
                 ca,
                 broker: self.broker.verifying_key(),
