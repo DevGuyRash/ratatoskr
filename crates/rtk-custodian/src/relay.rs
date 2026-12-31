@@ -186,50 +186,52 @@ impl Custodian {
         // budget, never copied.
         let bits = ledger.slice_cap(record.leak_slice).unwrap_or(0) / 2;
         let mut state = record.state.clone();
-        let decision = state.relay(
-            &verified,
-            child,
-            &RelayContext {
-                observed_capabilities: &observed,
-                leakage: LeakTransfer {
-                    source: record.leak_slice,
-                    owner: self.inner.keys.ledger_owner(),
-                    child: child_leak,
-                    bits,
-                },
-                role_membership_verified: call.role_membership_verified,
-                target: &call.request.to,
-                share_authorized: true,
-                consent: call.consent,
-                source_custodian: me,
-                source_slice,
-                grant: SliceGrant {
-                    id: child_slice,
-                    custodian: call.request.recipient.custodian_key.into(),
-                    size: u64::from(call.request.uses.unwrap_or(0)),
-                },
-                register: winner,
-                revocation_as_of: call.facts.revocation_as_of,
-                path: RecipientPath {
-                    mode: CarryMode::S2Bound,
-                    agent: call.recipient_is_agent,
-                    enforcement: call.recipient_enforcement,
-                    custody: Custody {
-                        class: call.recipient_custody,
-                        basis: if call.recipient_attested {
-                            ClassBasis::Attested
-                        } else {
-                            ClassBasis::Declared
-                        },
-                    },
-                    veiled: false,
-                    signed_same_host_ack: false,
-                    require_attested: false,
-                },
+        let context = RelayContext {
+            observed_capabilities: &observed,
+            leakage: LeakTransfer {
+                source: record.leak_slice,
+                owner: self.inner.keys.ledger_owner(),
+                child: child_leak,
+                bits,
             },
-            &mut ledger,
-            now,
-        )?;
+            role_membership_verified: call.role_membership_verified,
+            target: &call.request.to,
+            share_authorized: true,
+            consent: call.consent,
+            source_custodian: me,
+            source_slice,
+            grant: SliceGrant {
+                id: child_slice,
+                custodian: call.request.recipient.custodian_key.into(),
+                size: u64::from(call.request.uses.unwrap_or(0)),
+            },
+            register: winner,
+            revocation_as_of: call.facts.revocation_as_of,
+            path: RecipientPath {
+                mode: CarryMode::S2Bound,
+                agent: call.recipient_is_agent,
+                enforcement: call.recipient_enforcement,
+                custody: Custody {
+                    class: call.recipient_custody,
+                    basis: if call.recipient_attested {
+                        ClassBasis::Attested
+                    } else {
+                        ClassBasis::Declared
+                    },
+                },
+                veiled: false,
+                signed_same_host_ack: false,
+                require_attested: false,
+            },
+        };
+        #[cfg(feature = "test-support")]
+        let asked = self.asked(|| {
+            rtk_secrets::trace::Input::of_relay(&state, &verified, child, &context, &ledger)
+        });
+        let decision = state.relay(&verified, child, &context, &mut ledger, now);
+        #[cfg(feature = "test-support")]
+        self.answered(asked, &decision, &state, Some(&ledger), now)?;
+        let decision = decision?;
         Ok(Decided {
             state,
             ledger,

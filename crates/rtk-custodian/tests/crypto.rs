@@ -145,6 +145,135 @@ fn jwt_call(
     )
 }
 
+/// PRD §15.4. What a custodian allows and refuses follows from the policy, the caller, the counts and
+/// the leakage budget alone, whichever store keeps them: each decision is made again from its record.
+async fn decisions_follow_from_their_records(store: Option<rtk_custodian::StoreConfig>) {
+    let env = Env::new();
+    let mut config = env.config();
+    config.reviewed_adapters = REVIEWED.iter().map(|a| reviewed(a)).collect();
+    if let Some(store) = store {
+        config.store = store;
+    }
+    let custodian = Custodian::open(config).await.unwrap();
+    custodian.vouch_for_recipients();
+    let trace = Arc::new(rtk_env::MemorySink::new());
+    assert!(custodian.trace_decisions(trace.clone()));
+    let creator = Creator::new(1);
+    let key = custodian.identity().custodian_key;
+    let mut policy = policy(
+        &creator,
+        key,
+        SecretKind::SigningKey,
+        vec![jwt_clause()],
+        Some(2),
+        env.now(),
+    );
+    policy.relay = Some(RelayPolicy {
+        targets: vec![RelayTarget::Principal(principal(3))],
+        maximum_depth: 1,
+    });
+    let request = creator.request(&policy, IngestOrigin::Generate, key, 0, env.now());
+    let IngestAnswer::Sealed { payload, .. } = custodian
+        .generate(&creator.context(), request, GenerateSpec::Ed25519SigningKey)
+        .await
+    else {
+        panic!("generated");
+    };
+    let facts = creator.facts(IngestOrigin::Generate);
+    custodian.accept(payload, facts).await.unwrap();
+    let cell = Cell::register(&custodian, env.now()).await;
+    for _ in 0..2 {
+        done(
+            &custodian
+                .use_secret(jwt_call(&cell, &creator, &policy, 60, &env))
+                .await,
+        );
+    }
+    let third = jwt_call(&cell, &creator, &policy, 60, &env);
+    assert!(matches!(
+        custodian.use_secret(third).await.result,
+        UseResult::Refused(_)
+    ));
+    // Nothing is left to hand on either.
+    let other = Env::new();
+    let other = open(&other).await.identity().custodian_key;
+    let mut child = policy.clone();
+    child.depth = 1;
+    child.relay = None;
+    child.recipients = vec![Recipient {
+        device: None,
+        principal: principal(3),
+        agent: true,
+        custodian: other.into(),
+    }];
+    child.budget = BudgetPolicy {
+        carry: None,
+        mode: BudgetMode::Partitioned,
+        count: Some(1),
+        slices: vec![SliceGrant {
+            id: SliceId(random16()),
+            custodian: other.into(),
+            size: 1,
+        }],
+    };
+    let holder = rtk_crypto::SigningKey::generate(&mut OsRng, rtk_crypto::KeyClass::Session);
+    let relay = RelayCall {
+        intent: [0; 32],
+        after: rtk_types::Seq(1),
+        evidence: None,
+        request: RelayRequest {
+            handle: policy.handle,
+            to: RelayTarget::Principal(principal(3)),
+            recipient: CustodianRecipient {
+                principal: principal(3),
+                device: DeviceId::from_bytes([3; 16]),
+                custodian_key: other,
+            },
+            uses: Some(1),
+            narrowing: rtk_codec::to_vec(&RelayNarrowing { child }).unwrap(),
+            request_id: RequestId::from_bytes(random16()),
+        },
+        caller: principal(AGENT),
+        token: creator.token(&policy, &holder.verifying_key(), env.now()),
+        holder: holder.verifying_key().to_bytes(),
+        facts: gate_facts(env.now()),
+        consent: true,
+        role_membership_verified: false,
+        recipient_custody: CustodianClass::Sc1,
+        recipient_attested: false,
+        recipient_enforcement: EnforcementClass::X1,
+        recipient_is_agent: true,
+    };
+    assert!(custodian.relay(relay).await.is_err());
+    let (allowed, refused) = decided_again(&trace);
+    assert_eq!(allowed, 2);
+    assert!(refused >= 2, "a third use and a relay, {refused}");
+}
+
+#[tokio::test]
+async fn decisions_follow_from_their_records_sqlite() {
+    decisions_follow_from_their_records(None).await;
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+async fn decisions_follow_from_their_records_postgres() {
+    let cluster = match rtk_testkit::PgCluster::start().await {
+        Ok(cluster) => cluster,
+        Err(skip) => return skip.report(),
+    };
+    let database = cluster.create_database().await;
+    let config = cluster.config(&database);
+    let manager = deadpool_postgres::Manager::new(config, tokio_postgres::NoTls);
+    let pool = deadpool_postgres::Pool::builder(manager)
+        .max_size(4)
+        .runtime(deadpool_postgres::Runtime::Tokio1)
+        .build()
+        .unwrap();
+    let store = rtk_custodian::StoreConfig::Postgres(pool);
+    decisions_follow_from_their_records(Some(store)).await;
+}
+
 /// §4.9, §7.11. Restore both agents on a fresh custodian. Each key must still
 /// perform its own signed use, only from its own recipient's cell.
 #[tokio::test]
@@ -1482,6 +1611,8 @@ async fn a_restored_custodian_never_reuses_a_sequenced_winner() {
 async fn relay_moves_uses_to_the_recipient_custodian_and_never_widens() {
     let (env_a, env_b) = (Env::new(), Env::new());
     let a = open(&env_a).await;
+    let trace = Arc::new(rtk_env::MemorySink::new());
+    assert!(a.trace_decisions(trace.clone()));
     let b = open(&env_b).await;
     let creator = Creator::new(1);
     let key = a.identity().custodian_key;
@@ -1583,6 +1714,11 @@ async fn relay_moves_uses_to_the_recipient_custodian_and_never_widens() {
 
     let (payload, transferred, ledger) = a.relay(relay(&child)).await.unwrap();
     assert_eq!(transferred, 4);
+    assert_eq!(
+        decided_again(&trace),
+        (1, 2),
+        "one relay, after a wider one and one that was declined"
+    );
     let entry = ledger.verify(&a.identity().statement_key).unwrap();
     assert!(matches!(
         entry.event,

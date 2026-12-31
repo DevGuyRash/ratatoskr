@@ -812,7 +812,7 @@ pub struct PolicyVerification<'a> {
     pub revocation_as_of: Timestamp,
 }
 pub struct VerifiedPolicy<'a> {
-    policy: &'a UsePolicy,
+    pub(crate) policy: &'a UsePolicy,
     pub(crate) caller: PrincipalId,
     pub(crate) holder: [u8; 32],
     pub(crate) space: rtk_types::SpaceId,
@@ -915,6 +915,11 @@ impl VerifiedControllerGrant {
             && g.use_name == clause.name
             && now < g.expires
     }
+    /// One that was verified when the decision it is part of was recorded ([`crate::trace`]).
+    pub(crate) fn recorded(grant: ControllerGrant) -> Self {
+        Self { grant }
+    }
+
     pub fn grant(&self) -> &ControllerGrant {
         &self.grant
     }

@@ -1950,9 +1950,12 @@ async fn a_reveal_is_sealed_to_the_confirming_devices_key_only() {
     let now = env.now();
     let mut policy = policy_for_token(&creator, key, now);
     policy.reveal = rtk_secrets::policy::Reveal::Controller;
+    let trace = std::sync::Arc::new(rtk_env::MemorySink::new());
+    assert!(custodian.trace_decisions(trace.clone()));
     reveal_generation(&custodian, &creator, &policy, now).await;
     policy.generation.0 += 1;
     reveal_generation(&custodian, &creator, &policy, now).await;
+    assert!(decided_again(&trace).0 >= 2, "each generation was revealed");
 
     // Neither reply reached the endpoint. Replacing the first policy and
     // burning the second must leave both signed records ready for delivery.

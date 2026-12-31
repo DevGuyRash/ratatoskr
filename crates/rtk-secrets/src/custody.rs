@@ -113,7 +113,7 @@ pub struct Conformance {
     pub key_build_binding: bool,
     pub attested_until: Option<Timestamp>,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Custody {
     pub class: CustodianClass,
     pub basis: ClassBasis,
@@ -144,7 +144,7 @@ impl Conformance {
         Custody { class, basis }
     }
 }
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct RecipientPath {
     pub mode: CarryMode,
     pub agent: bool,
@@ -191,7 +191,7 @@ pub fn check_recipient(evidence: &CapabilityEvidence, path: RecipientPath) -> Re
     Ok(())
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CryptoOutput {
     PublicSignature,
     AttachedSignature,
@@ -202,7 +202,7 @@ pub enum CryptoOutput {
     LocalDevicePin,
     UnwrapPassphrase,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum OutputDisposition {
     ReturnPublic,
     AttachAtGate,
@@ -221,7 +221,7 @@ pub fn crypto_output(tier: crate::ledger::Tier, output: CryptoOutput) -> OutputD
         _ => OutputDisposition::AttachAtGate,
     }
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DecryptionFormat {
     Age,
     Hpke,
