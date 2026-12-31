@@ -31,7 +31,7 @@ pub(super) fn reviewed(record: &str) -> bool {
     };
     v["component"] == "matrix-sdk-crypto"
         && v["release"] == matrix_sdk_crypto::VERSION
-        && v["olm"] == "vodozemac 0.11.2"
+        && v["olm"] == "vodozemac 0.12.0"
         && v["features"] == json!([])
         && v["scope"]
             == "Ratatoskr Matrix relay v1 including custody, identity, files, lifecycle and wire protocol"

@@ -1,7 +1,7 @@
 {
   "component": "matrix-sdk-crypto",
-  "release": "0.19.1",
-  "olm": "vodozemac 0.11.2",
+  "release": "0.21.0",
+  "olm": "vodozemac 0.12.0",
   "features": [],
   "scope": "Ratatoskr Matrix relay v1 including custody, identity, files, lifecycle and wire protocol",
   "reviewer": "",

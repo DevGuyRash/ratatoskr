@@ -65,6 +65,30 @@ fn encode<T: Serialize + ?Sized>(value: &T) -> Result<Zeroizing<Vec<u8>>> {
 fn decode<T: DeserializeOwned>(value: &[u8]) -> Result<T> {
     serde_json::from_slice(value).map_err(failure)
 }
+/// A cross-signing identity as a homeserver listed it. Before matrix-sdk-crypto 0.21 one with
+/// several keys in one role was kept too (RUSTSEC-2026-0699), and the SDK no longer reads it. Such a
+/// row is left out: trust rests on the pinned device keys alone, never on an identity, and the next
+/// sound listing of that user replaces the row.
+fn identity(row: &[u8]) -> Result<Option<UserIdentityData>> {
+    decode(row).map(Some).or_else(|unreadable| {
+        let stored: serde_json::Value = decode(row)?;
+        let several = stored.as_object().into_iter().flatten().any(|(_, parts)| {
+            [
+                "master_key",
+                "self_signing_key",
+                "user_signing_key",
+                "pinned_master_key",
+            ]
+            .iter()
+            .any(|role| {
+                parts[*role]["keys"]
+                    .as_object()
+                    .is_some_and(|k| k.len() != 1)
+            })
+        });
+        if several { Ok(None) } else { Err(unreadable) }
+    })
+}
 fn slot(value: impl Serialize) -> Result<String> {
     serde_json::to_string(&value).map_err(failure)
 }
@@ -413,7 +437,7 @@ impl DeviceStore {
                     decode::<String>(&v)?,
                 )),
                 "device" => changes.devices.new.push(decode(&v)?),
-                "identity" => changes.identities.new.push(decode(&v)?),
+                "identity" => changes.identities.new.extend(identity(&v)?),
                 "hash" => changes.message_hashes.push(decode(&v)?),
                 "request" => changes.key_requests.push(decode(&v)?),
                 "withheld" => {
@@ -857,6 +881,16 @@ impl CryptoStore for DeviceStore {
     async fn next_batch_token(&self) -> Result<Option<String>, Self::Error> {
         self.index.next_batch_token().await.map_err(Into::into)
     }
+    async fn delete_next_batch_token(&self) -> Result<(), Self::Error> {
+        let _guard = self.writer.lock().await;
+        let mut batch = Batch::default();
+        batch.remove("next", "");
+        self.commit(batch).await?;
+        self.index
+            .delete_next_batch_token()
+            .await
+            .map_err(Into::into)
+    }
     async fn close(&self) -> Result<(), Self::Error> {
         self.index.close().await.map_err(Into::into)
     }
@@ -953,6 +987,73 @@ mod tests {
         let after = open(2).await;
         assert_eq!(after.get_custom_value("word").await.unwrap(), Some(vec![1]));
         after.set_custom_value("word", vec![3]).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_deleted_sync_position_stays_deleted_after_reopening() {
+        let store = get_store("position", None, true).await;
+        let changes = Changes {
+            next_batch_token: Some("s1".into()),
+            ..Default::default()
+        };
+        store.save_changes(changes).await.unwrap();
+        let store = get_store("position", None, false).await;
+        assert_eq!(
+            store.next_batch_token().await.unwrap().as_deref(),
+            Some("s1")
+        );
+        store.delete_next_batch_token().await.unwrap();
+        assert_eq!(store.next_batch_token().await.unwrap(), None);
+        let store = get_store("position", None, false).await;
+        assert_eq!(store.next_batch_token().await.unwrap(), None);
+    }
+
+    /// RUSTSEC-2026-0699: what an older build stored of a homeserver's injected key neither keeps the
+    /// device from opening nor comes back as an identity. Any other unreadable row still refuses.
+    #[tokio::test]
+    async fn a_stored_identity_with_an_injected_master_key_is_left_out() {
+        let store = get_store("injected", None, true).await;
+        let account = Account::new(ruma::user_id!("@bridge:matrix.example"));
+        let keys = account.identity_keys();
+        store
+            .save_pending_changes(PendingChanges {
+                account: Some(account),
+            })
+            .await
+            .unwrap();
+        let sound = UserIdentityData::Other(matrix_sdk_crypto::testing::get_other_identity());
+        let user = sound.user_id().to_owned();
+        let mut row = serde_json::to_value(&sound).unwrap();
+        let write = async |row: &serde_json::Value| {
+            let mut batch = Batch::default();
+            batch.put("identity", user.as_str(), row).unwrap();
+            store.commit(batch).await.unwrap();
+        };
+        write(&row).await;
+        let opened = get_store("injected", None, false).await;
+        assert!(opened.get_user_identity(&user).await.unwrap().is_some());
+
+        let injected = keys.ed25519.to_base64();
+        row["Other"]["master_key"]["keys"][format!("ed25519:{injected}")] = injected.into();
+        write(&row).await;
+        let opened = get_store("injected", None, false).await;
+        assert!(opened.get_user_identity(&user).await.unwrap().is_none());
+        assert_eq!(
+            opened
+                .load_account()
+                .await
+                .unwrap()
+                .unwrap()
+                .identity_keys(),
+            keys
+        );
+
+        let mut unknown = serde_json::to_value(&sound).unwrap();
+        unknown["Other"]["version"] = "unknown".into();
+        write(&unknown).await;
+        let reopened =
+            DeviceStore::open(store.db.clone(), store.name.clone(), store.key.clone()).await;
+        assert!(reopened.is_err());
     }
 
     async fn ends_with_its_attachment(db: impl Fn() -> Db) {
