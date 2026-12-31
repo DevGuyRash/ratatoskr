@@ -247,7 +247,7 @@ fn text<T: Serialize>(value: &T) -> Result<String> {
 
 /// What a person is told wherever they recover: only their own devices and backups say whom they had
 /// blocked (§12.9), and the server cannot give that back.
-pub(crate) const BLOCKS_GONE: &str = "Whom you had blocked is known only to devices you still have and to your backups. If you have neither, your blocks are gone: people you had blocked can reach you again as anybody can whom you never decided about. Restore a backup, or block them again with `rtk consent block`.";
+pub(crate) const RECOVERY_CONSENT: &str = "Only surviving devices and backups know whom you blocked. On the recovered device contact, admission, dispatch, secrets, wakes, mentions and reply notifications stay closed until a controller approves `rtk consent reset`. Restore your backup or repeat your blocks before approving. Without a copy you must enter the names again.";
 
 /// What the person keeps. Whoever holds it can take over the identity, and it says so (§4.6).
 fn sheet(principal: PrincipalId, code: &[u8; CODE_BYTES]) -> serde_json::Value {
@@ -885,7 +885,7 @@ async fn authorize(
         ""
     };
     let rendered = format!(
-        "Recover principal {} onto the new device {} (key {}).{decides} {BLOCKS_GONE}",
+        "Recover principal {} onto the new device {} (key {}).{decides} {RECOVERY_CONSENT}",
         request.principal,
         request.device,
         fingerprint(&request.device_key),
@@ -1134,7 +1134,7 @@ pub async fn finish(state: &Path) -> Result<()> {
         "device": runtime.device(),
         "controllers": controllers,
         "objection_until": until.map(|until| until.rfc3339()),
-        "note": format!("{note} {BLOCKS_GONE}"),
+        "note": format!("{note} {RECOVERY_CONSENT}"),
     }))
 }
 

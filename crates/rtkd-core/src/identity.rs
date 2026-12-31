@@ -2680,13 +2680,14 @@ pub(crate) async fn enroll_link(
                 let (handover, note) = crate::recovery::admitted(runtime, &approval).await?;
                 (
                     Some(handover),
-                    format!("{announced} {} {note}", crate::recovery::BLOCKS_GONE),
+                    format!("{announced} {} {note}", crate::recovery::RECOVERY_CONSENT),
                 )
             } else {
                 (
                     None,
                     format!(
-                        "{announced} Tell the person recovering this account that if they have neither another device nor a backup, their blocks are gone. People they blocked can reach them again. They can restore a backup or block those people again with `rtk consent block`."
+                        "{announced} Tell the person recovering this account the following. {}",
+                        crate::recovery::RECOVERY_CONSENT
                     ),
                 )
             };

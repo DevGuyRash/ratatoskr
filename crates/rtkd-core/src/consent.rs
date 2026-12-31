@@ -249,15 +249,7 @@ pub(crate) async fn block(runtime: &EndpointRuntime, other: PrincipalId) -> Resu
         |held| held.statement,
     );
     let mut again = Vec::new();
-    for action in [
-        ConsentAction::Contact,
-        ConsentAction::Admission,
-        ConsentAction::Dispatch,
-        ConsentAction::Secrets,
-        ConsentAction::Wake,
-        ConsentAction::Mention,
-        ConsentAction::ReplyNotification,
-    ] {
+    for action in rtk_sdk::BLOCK_ACTIONS {
         let deny = rtk_proto::ConsentRule::new(
             ConsentSubject::Principal(other),
             action,

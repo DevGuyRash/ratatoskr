@@ -520,6 +520,7 @@ pub(crate) fn install(
         Some(_) if !sponsored => {}
         _ => facts::record(ctx.tx, &ctx.inner.trust, ctx.now, facts)?,
     }
+    crate::blocks::installed(ctx, credential.principal_id)?;
     ctx.tx.put(kind::SINGLETON, IDENTITY, identity)
 }
 

@@ -24,8 +24,7 @@ use std::{
 use support::{Daemon, completed};
 
 /// What a person who recovers reads of the people they had blocked (§12.9).
-const BLOCKS_GONE: &str =
-    "If you have neither, your blocks are gone: people you had blocked can reach you again";
+const RECOVERY_CONSENT: &str = "stay closed until a controller approves `rtk consent reset`";
 
 /// The admission of `daemon`'s device with `code`, and the code that replaces it. Nothing signed
 /// with the old code is out before the new one was shown.
@@ -40,7 +39,7 @@ async fn authorize(
     client.say(text(&request["handover"]));
     let shown = client.next()["rendered"].clone();
     assert!(text(&shown).contains(text(&request["device"])));
-    assert!(text(&shown).contains(BLOCKS_GONE), "{shown}");
+    assert!(text(&shown).contains(RECOVERY_CONSENT), "{shown}");
     let (sheet, proof) = client.spend(code);
     assert_eq!(sheet["principal"], principal);
     let admission = done(
@@ -117,7 +116,7 @@ async fn a_person_who_lost_every_device_recovers_with_the_code_they_wrote_down()
     let approval = done(&issuer, &admit).await;
     assert_eq!(lost["approval"], approval["approval"]);
     assert!(
-        text(&approval["note"]).contains("their blocks are gone"),
+        text(&approval["note"]).contains(RECOVERY_CONSENT),
         "{approval}"
     );
     take_on(&mut new, &approval["approval"], &endpoint).await;

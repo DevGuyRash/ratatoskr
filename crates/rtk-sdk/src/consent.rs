@@ -360,6 +360,7 @@ pub(crate) fn for_decision(ctx: &Ctx<'_>) -> Result<DecisionRules> {
                 || rule.ceiling().is_some() && !rtk_policy::consent_rule_live(rule, ctx.now)
         });
     }
+    crate::blocks::restrict_recovery(ctx, &mut manifest)?;
     Ok(DecisionRules {
         manifest,
         policy,

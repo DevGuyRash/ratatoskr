@@ -548,7 +548,8 @@ async fn whoever_lost_every_device_starts_their_rules_anew() {
     let principal = old.principal;
     let code = with_code(&mut old).await;
     let o = online(&broker, &old).await;
-    let [bob, carol] = [71, 72].map(person);
+    let sender = Member::enroll(&pki, 8_484, PrincipalKind::Human).await;
+    let (bob, carol) = (sender.principal, person(72));
     submits(&old, &o, decided(&old, based(&old, &denies(bob)).await)).await;
     o.close().await;
 
@@ -632,6 +633,34 @@ async fn whoever_lost_every_device_starts_their_rules_anew() {
     let n = online(&broker, &new).await;
     new.endpoint.sync_identity(&n).await.unwrap();
     assert!(!refuses(&new, bob).await);
+    // No opening or local copy of the block survived. Even after the
+    // recovery window a direct introduction must not reach the airlock.
+    sender.endpoint.apply_feeds(pki.feeds(2)).await.unwrap();
+    sender
+        .endpoint
+        .record_principal(old.facts.clone())
+        .await
+        .unwrap();
+    new.endpoint
+        .record_principal(sender.facts.clone())
+        .await
+        .unwrap();
+    let space = sender
+        .endpoint
+        .create_space(
+            pki.template(rtk_policy::SpaceTemplate::Direct),
+            rtk_sdk::SpaceKind::Direct { peer: principal },
+        )
+        .await
+        .unwrap();
+    let invitation = sender.endpoint.invite(space, principal).await.unwrap();
+    let consider = async || {
+        new.endpoint
+            .consider_invitation(invitation.clone())
+            .await
+            .unwrap()
+    };
+    assert!(matches!(consider().await, rtk_sdk::JoinDecision::Declined));
 
     let by_new = |body: ControllerStatementBody| {
         let statement = ControllerStatement {
@@ -650,6 +679,10 @@ async fn whoever_lost_every_device_starts_their_rules_anew() {
     let anew = by_new(reset(&new, follows, &denies(carol)));
     submits(&new, &n, anew.clone()).await;
     assert!(refuses(&new, carol).await && !refuses(&new, bob).await);
+    assert!(matches!(
+        consider().await,
+        rtk_sdk::JoinDecision::Held { .. }
+    ));
     // It is not only once: what they decide from here on follows from it.
     let dave = person(73);
     let further = by_new(based(&new, &denies(dave)).await);

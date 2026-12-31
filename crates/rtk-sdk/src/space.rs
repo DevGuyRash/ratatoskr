@@ -4123,7 +4123,7 @@ pub(crate) fn consent_withdrawn(
     record: &SpaceRecord,
     readmitter: PrincipalId,
 ) -> Result<bool> {
-    let (manifest, _) = crate::ops::consent_config(ctx.tx)?;
+    let manifest = crate::consent::for_decision(ctx)?.manifest;
     let (action, world) = admission_world(
         ctx,
         record.space,

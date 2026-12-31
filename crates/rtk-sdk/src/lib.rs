@@ -106,6 +106,7 @@ pub use availability::{Availability, MemberAvailability, QuietHoursShown};
 mod authority;
 mod backup;
 mod blocks;
+pub use blocks::BLOCK_ACTIONS;
 mod bridge_approval;
 mod bridge_support;
 mod budget;

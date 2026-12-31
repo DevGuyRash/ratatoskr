@@ -30,6 +30,111 @@ use crate::endpoint::Ctx;
 use crate::space::{SpaceKind, SpaceRecord};
 use crate::{Endpoint, Result};
 
+/// The actions covered by a personal block (§12.9).
+pub const BLOCK_ACTIONS: [ConsentAction; 7] = [
+    ConsentAction::Contact,
+    ConsentAction::Admission,
+    ConsentAction::Dispatch,
+    ConsentAction::Secrets,
+    ConsentAction::Wake,
+    ConsentAction::Mention,
+    ConsentAction::ReplyNotification,
+];
+
+/// A new device can lack even the knowledge that there was a block.
+/// Keep this separate from the signed manifest so neither a default
+/// nor replay of a pre-loss allowance can silently lift the restriction.
+const RECOVERED: &str = "blocks-after-recovery";
+
+pub(crate) fn installed(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<()> {
+    let facts = crate::facts::load(ctx.tx, principal)?.ok_or(rtk_types::Outcome::NotAdmitted)?;
+    let set = facts.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
+    if let Some(device) = set.recovered_through(ctx.inner.device) {
+        ctx.tx
+            .put(RECOVERED, principal.as_bytes(), &(device, true))?;
+        rtk_env::log::note!(
+            Change,
+            rtk_env::log::Step::Consent,
+            "recovered device waits for a controller reset before reopening contact",
+            principal,
+            device
+        );
+    }
+    Ok(())
+}
+
+fn reconcile_recovery(ctx: &Ctx<'_>, state: &IdentityState) -> Result<()> {
+    let principal = ctx.principal()?;
+    let Some((device, held)) = ctx
+        .tx
+        .get::<(DeviceId, bool)>(RECOVERED, principal.as_bytes())?
+    else {
+        return Ok(());
+    };
+    let (reset, _) = crate::identity_journal::resets(ctx, state)?;
+    let waiting = !state.recoveries.iter().any(|record| {
+        record.position < reset
+            && record.announcement.statement.device == Some(device)
+            && record.announcement.statement.kind
+                == rtk_identity::RecoveryEventKind::RecoveredWithRecoveryKey
+            && record.event.is_some()
+    });
+    if waiting != held {
+        crate::consent::changing(ctx)?;
+        ctx.tx
+            .put(RECOVERED, principal.as_bytes(), &(device, waiting))?;
+        rtk_env::log::note!(
+            Change,
+            rtk_env::log::Step::Consent,
+            "rechecked controller reset after device recovery",
+            principal,
+            device,
+            waiting
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn restrict_recovery(
+    ctx: &Ctx<'_>,
+    manifest: &mut Option<ConsentManifest>,
+) -> Result<()> {
+    let principal = ctx.principal()?;
+    if !matches!(
+        ctx.tx
+            .get::<(DeviceId, bool)>(RECOVERED, principal.as_bytes())?,
+        Some((_, true))
+    ) {
+        return Ok(());
+    }
+    let rules = &mut manifest
+        .get_or_insert_with(|| ConsentManifest {
+            principal,
+            version: 0,
+            base_version: None,
+            rules: Vec::new(),
+            issued_at: ctx.now,
+        })
+        .rules;
+    for action in BLOCK_ACTIONS {
+        let rule = ConsentRule::new(
+            ConsentSubject::Anyone,
+            action,
+            ConsentDecision::Deny,
+            None,
+            rtk_proto::ConsentScope::Global,
+            None,
+            false,
+            None,
+            None,
+        )?;
+        if !rules.contains(&rule) {
+            rules.push(rule);
+        }
+    }
+    Ok(())
+}
+
 /// The control that carries this principal's blocks between its own devices.
 pub(crate) const CONTROL: &str = "rtk-sdk.blocks/1";
 const BLOCKS: &str = "consent-blocks";
@@ -287,7 +392,11 @@ pub(crate) fn settle(ctx: &Ctx<'_>, state: Option<&IdentityState>) -> Result<()>
         Some(state) if !lifted.is_empty() => crate::identity_journal::signed_manifest(ctx, state)?,
         _ => None,
     };
-    crate::consent_review::take_blocks(ctx, &standing, &lifted, signed)
+    crate::consent_review::take_blocks(ctx, &standing, &lifted, signed)?;
+    if let Some(state) = state {
+        reconcile_recovery(ctx, state)?;
+    }
+    Ok(())
 }
 
 /// Whether `record` is a note-to-self that another device of this principal is in as well. A paste is
