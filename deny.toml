@@ -93,6 +93,7 @@ skip = [
     { crate = "block-padding@0.4.2", reason = "Matrix CBC through inout 0.2 needs 0.4, pgp needs 0.3" },
     { crate = "itertools@0.15.0", reason = "Matrix SDK requires 0.15, prost-derive uses 0.14" },
     { crate = "toml@1.1.6", reason = "Ruma macros require toml 1, workspace uses 0.9" },
+    { crate = "toml_datetime@1.1.2", reason = "follows toml 1 under Ruma macros; the workspace's toml 0.9 uses toml_datetime 0.7" },
     # The reviewed broker Raft implementation and the adopted OpenPGP stack require
     # incompatible derive-helper majors; skip only the exact older pair.
     { crate = "derive_more@1.0.0", reason = "openraft 0.9.25 requires derive_more 1.0; pgp 0.23 requires derive_more 2" },
@@ -139,10 +140,10 @@ skip = [
     { crate = "cpufeatures@0.2.17", reason = "argon2 0.5, chacha20 0.9, curve25519-dalek 4 and sha2 0.10 use cpufeatures 0.2; chacha20 0.10 and sha2 0.11 use 0.3" },
     { crate = "hkdf@0.12.4", reason = "hkdf 0.12.4 required by age-core, elliptic-curve, opaque-ke; hkdf 0.13.0 required by elliptic-curve, hpke, hpke-rs-rust-crypto" },
     { crate = "hmac@0.12.1", reason = "hmac 0.12.1 required by age, hkdf, opaque-ke; hmac 0.13.0 required by hkdf, openmls_rust_crypto, pbkdf2" },
-    { crate = "sha2@0.10.9", reason = "sha2 0.10.9 required by age, age-core, cranelift-codegen; sha2 0.11.0 required by bp256, bp384, dsa" },
+    { crate = "sha2@0.10.9", reason = "sha2 0.10.9 required by age, age-core, cranelift-codegen; sha2 0.11.3 required by bp256, bp384, dsa" },
     { crate = "ecdsa@0.16.9", reason = "ecdsa 0.16.9 required by p256, p384; ecdsa 0.17.1 required by bp256, bp384, k256" },
     { crate = "rfc6979@0.4.0", reason = "ecdsa 0.16 requires rfc6979 0.4 alongside ecdsa 0.17's 0.6." },
-    { crate = "rand@0.8.8", reason = "rand 0.8.8 required by age, age-core, opaque-ke; rand 0.9.5 required by dimpl, proptest, rust_decimal; rand 0.10.3 required by biscuit-auth, core-models, hickory-net" },
+    { crate = "rand@0.8.8", reason = "rand 0.8.8 required by age, age-core, opaque-ke; rand 0.9.5 required by dimpl, proptest, rust_decimal; rand 0.10.4 required by biscuit-auth, core-models, hickory-net" },
     { crate = "rand_core@0.6.4", reason = "rtk-crypto's generator interface is rand_core 0.6 as ed25519-dalek 2, x25519-dalek 2 and opaque-ke 3 fix it; hpke-rs-rust-crypto 0.7 uses 0.10" },
     { crate = "rand_chacha@0.3.1", reason = "follows rand 0.8 and rand_core 0.6 beside rand 0.10" },
     { crate = "getrandom@0.2.17", reason = "rand_core 0.6 uses getrandom 0.2; rand 0.10 uses getrandom 0.4" },
@@ -153,7 +154,7 @@ skip = [
     # `ssh-key` 0.6, `hpke-rs-rust-crypto` 0.7 and `rtk-crypto` fix; `ohttp` itself takes aead 0.6, aes-gcm 0.11
     # and chacha20poly1305 0.11. The older version of each pair is skipped, so a third version still fails.
     { crate = "aead@0.5.2", reason = "aead 0.5.2 required by aes-gcm, ccm, chacha20poly1305; aead 0.6.1 required by aes-gcm, chacha20poly1305, eax" },
-    { crate = "aes@0.8.4", reason = "aes 0.8.4 required by aes-gcm, dimpl; aes 0.9.3 required by aes-gcm, aes-kw, pgp" },
+    { crate = "aes@0.8.4", reason = "aes 0.8.4 required by aes-gcm, dimpl; aes 0.9.4 required by aes-gcm, aes-kw, pgp" },
     { crate = "aes-gcm@0.10.3", reason = "aes-gcm 0.10.3 required by hpke-rs-rust-crypto, openmls_rust_crypto; aes-gcm 0.11.1 required by hpke, ohttp, pgp" },
     { crate = "base16ct@0.2.0", reason = "base16ct 0.2.0 required by elliptic-curve, sec1; base16ct 1.0.0 required by elliptic-curve, p521, pageant" },
     { crate = "chacha20poly1305@0.10.1", reason = "rtk-crypto and hpke-rs-rust-crypto 0.7 use chacha20poly1305 0.10; hpke 0.14 and ohttp use chacha20poly1305 0.11" },
@@ -166,6 +167,7 @@ skip = [
     { crate = "ff@0.13.1", reason = "elliptic-curve 0.13 and group 0.13 use ff 0.13; elliptic-curve 0.14 and group 0.14 use ff 0.14, as does vrf-rfc9381 0.0.7's curve25519-dalek 5 (under rtk-kt)" },
     { crate = "ghash@0.5.1", reason = "aes-gcm 0.10 uses ghash 0.5; aes-gcm 0.11 uses ghash 0.6" },
     { crate = "group@0.13.0", reason = "elliptic-curve 0.13 uses group 0.13; elliptic-curve 0.14 and vrf-rfc9381 0.0.7's curve25519-dalek 5 (under rtk-kt) use group 0.14" },
+    { crate = "hpke@0.14.1", reason = "ohttp 0.8 requires hpke 0.14; vodozemac 0.12 under the Matrix SDK requires hpke 0.15" },
     { crate = "inout@0.1.4", reason = "cipher 0.4 uses inout 0.1; cipher 0.5 and aead 0.6 use inout 0.2" },
     { crate = "p256@0.13.2", reason = "p256 0.13.2 required by hpke-rs-rust-crypto, openmls_rust_crypto, passkey-auth; p256 0.14.0 required by biscuit-auth, hpke, pgp" },
     { crate = "p384@0.13.1", reason = "p384 0.13.1 required by hpke-rs-rust-crypto, openmls_rust_crypto; p384 0.14.0 required by biscuit-auth, hpke, pgp" },

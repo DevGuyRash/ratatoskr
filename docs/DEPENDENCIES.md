@@ -214,7 +214,7 @@ The pinned provider forces duplicate crate versions that cannot converge within 
 
 ### `sha2`
 
-- **Version · license:** 0.11.0 · `MIT OR Apache-2.0`
+- **Version · license:** 0.11.3 · `MIT OR Apache-2.0`
 - **Why:** SHA-256 for hashes, hash chains and `effect_id` (§10.3), `rtk-net`'s SPKI and OHTTP configuration hashes, and `rtk-broker`'s streaming check that an attachment's stored chunks hash to its name (§7.9).
 - **Alternatives considered:** `ring::digest` (second crypto library); `aws-lc-rs` digest (native code for a pure-Rust-available primitive).
 - **Attack surface:** privileged position — hashes untrusted input; unsafe/native — 53 `unsafe` sites (CPU-feature-dispatched assembly-like intrinsics); reachable code — compression function; publishers — 20 crates beneath it; maintenance — active; ownership — RustCrypto organization.
@@ -230,7 +230,7 @@ The pinned provider forces duplicate crate versions that cannot converge within 
 
 ### `zeroize`
 
-- **Version · license:** 1.9.1 · `Apache-2.0 OR MIT`
+- **Version · license:** 1.9.2 · `Apache-2.0 OR MIT`
 - **Why:** zeroizing containers for keys, passphrases and secret values (ED-6, §22.6 A-20), including `rtk-net`'s TLS PKCS#8 input, HTTP bodies, ACME credential export and OHTTP gateway key material and `rtk-ipc`'s token and bearer values (the protocol libraries keep their own key representations, governed upstream).
 - **Alternatives considered:** `secrecy` (named in §22.6 A-20; it wraps `zeroize` with a `Debug`-redacting box — Ratatoskr's own secret types already refuse `Debug`/`Display`/`Serialize`, so the extra wrapper adds nothing yet); hand-written volatile writes (would need `unsafe`).
 - **Attack surface:** privileged position — touches every secret buffer; unsafe/native — 18 `unsafe` sites (volatile writes and fences, its purpose); reachable code — small; publishers — 5 crates beneath it (`zeroize_derive` proc macro); maintenance — active; ownership — RustCrypto organization.
@@ -406,7 +406,7 @@ At the upgrade in docs/FOLLOWUPS.md, which removes both versions and with them t
 
 ### `tokio`
 
-- **Version · license:** 1.53.3 · `MIT`
+- **Version · license:** 1.54.1 · `MIT`
 - **Security floor:** 1.53.3 fixes RUSTSEC-2026-0386's `AsyncFd` I/O-safety defect; descriptor-owning pipe APIs keep first-party code safe without changing runtime features.
 - **Why:** the async runtime for every I/O edge (§22.6 A-05, ED-14): one task per connection, one actor per space, bounded channels, processes and signals.
 - **Alternatives considered:** `async-std` (discontinued); `smol` (smaller ecosystem for hyper/axum/tokio-postgres).
@@ -439,7 +439,7 @@ At the upgrade in docs/FOLLOWUPS.md, which removes both versions and with them t
 
 ### `http`
 
-- **Version · license:** 1.5.0 · `MIT OR Apache-2.0`
+- **Version · license:** 1.6.0 · `MIT OR Apache-2.0`
 - **Why:** the one HTTP vocabulary (methods, headers, status codes, URIs) that `hyper` and `instant-acme` share, which `rtk-net` also uses for its request and ACME transport records, so no private header types that fail to interoperate.
 - **Alternatives considered:** a hand-written HTTP grammar (rejected by P16); private header and status types (they would not interoperate with `hyper` and `instant-acme`).
 - **Attack surface:** privileged position — holds untrusted header and URI bytes that `hyper` hands it; unsafe/native — 64 `unsafe` sites (header-value and byte-string handling), no build script; reachable code — header, method, status and URI parsing, bounded by `rtk-net` before it gets here; publishers — 2 crates beneath it; maintenance — active; ownership — hyperium.
@@ -654,18 +654,19 @@ At the upgrade in docs/FOLLOWUPS.md, which removes both versions and with them t
 
 ### `matrix-sdk-crypto`
 
-- **Version and license** 0.19.1, Apache-2.0. Matrix Rust SDK implements §25 E3 with vodozemac 0.11.2 (Apache-2.0). No optional features in production. The SDK enables vodozemac defaults, libolm compatibility, precomputed tables, experimental session configuration and legacy PK encryption. No key backup or forwarding service is configured.
-- **Why** The SDK crypto machine handles Olm, Megolm, signatures, device queries, and encrypted attachments. The full client would bring a separate network path. The SDK SQLite backend in 0.21.0 requires rusqlite 0.43 which cannot link beside 0.44. The custodian instead provides CryptoStore on its existing SQLite connection. The 0.19.1 release avoids unrelated updates to Tokio and the rest of the locked graph.
-- **Review record (§22.4)** See [the compiled record](../crates/rtk-custodian/src/adapter/platform/matrix-review.json). Independent reviewer and date remain empty. Open items include the review of custody, device verification, key lifetime, logging, cross-platform behavior and interoperability. Track RustSec and Matrix security releases under the emergency update window. Require a renewed record and rerun store, interoperability and teardown checks for changes. The local RustSec entries for Matrix crypto, vodozemac, Ruma identifier validation, rmp-serde and imbl-sized-chunks list these selected releases as patched. No claim of an independent audit.
+- **Version and license** 0.21.0, Apache-2.0. Matrix Rust SDK implements §25 E3 with vodozemac 0.12.0 (Apache-2.0). Its QR sign-in, which Ratatoskr does not call, takes `hpke` 0.15.3 (MIT OR Apache-2.0) beside the 0.14.1 of `ohttp`. No optional features in production. The SDK enables vodozemac defaults, libolm compatibility, precomputed tables, experimental session configuration and legacy PK encryption. No key backup or forwarding service is configured.
+- **Why** The SDK crypto machine handles Olm, Megolm, signatures, device queries, and encrypted attachments. The full client would bring a separate network path. The SDK SQLite backend in 0.21.0 requires rusqlite 0.43 which cannot link beside 0.44. The custodian instead provides CryptoStore on its existing SQLite connection.
+- **Advisories** 0.20.1 is the first release with the fixes for RUSTSEC-2026-0699 to 0702. 0.21.0 has them too and compiles dehydrated devices only on request. Emoji and QR verification (0700, 0701) and the import of cross-signing keys (0702) are never called. Of 0699 one trace was possible: an older build could store an identity into which a homeserver had put a second key. It granted no trust, because delivery and the "pinned device" mark rest on the pinned device keys. The SDK no longer reads such a row, so the device opens without it. The impersonation feature (`experimental-msc4350`) stays off.
+- **Review record (§22.4)** See [the compiled record](../crates/rtk-custodian/src/adapter/platform/matrix-review.json). Independent reviewer and date remain empty. Open items include the review of custody, device verification, key lifetime, logging, cross-platform behavior and interoperability. Track RustSec and Matrix security releases under the emergency update window. Require a renewed record and rerun store, interoperability and teardown checks for changes. The record names 0.21.0 because the build uses it. For this update the changelogs, the advisories and the differences in the SDK source that the custodian reaches were read. The composition was not reviewed again, and the store suite and the two-client journey have not run with it yet. The local RustSec entries for Matrix crypto, vodozemac, Ruma identifier validation, rmp-serde and imbl-sized-chunks list these selected releases as patched. No claim of an independent audit.
 - **Transitive licensing** as_variant 1.3.0 (enum matching), eyeball 0.8.8, eyeball-im 0.9.1 and readlock 0.1.11 (observable state), imbl 7.1.0 and imbl-sized-chunks 0.2.0 (persistent collections) are unmodified MPL-2.0 dependencies. Include each notice and source location in the distribution. No SDK SQLite, xxhash-rust or Boost license exception remains. Exact duplicate versions and their callers are in deny.toml.
 
 ### `matrix-sdk-common`
 
-Apache-2.0, 0.19.1, no default features. SDK response types and store lease generation are required by the SDK interface. Same Matrix maintainers and release schedule as the machine. Both handle remote data inside the custodian.
+Apache-2.0, 0.21.0, no default features. SDK response types and store lease generation are required by the SDK interface. Same Matrix maintainers and release schedule as the machine. Both handle remote data inside the custodian.
 
 ### `ruma`
 
-MIT, 0.17.2, client-api-c plus SDK compatibility features. Ruma provides Matrix protocol types for key requests, raw events and identifiers, avoiding independent wire parsers. Keep the SDK-compatible version and patched ruma-identifiers-validation 0.14.1 or newer. Ruma maintainers own the parser surface.
+MIT, 0.18.0, client-api-c plus SDK compatibility features. Ruma provides Matrix protocol types for key requests, raw events and identifiers, avoiding independent wire parsers. Keep the SDK-compatible version and patched ruma-identifiers-validation 0.14.1 or newer. Ruma maintainers own the parser surface.
 
 ### `async-trait`
 
@@ -673,7 +674,7 @@ MIT or Apache-2.0, 0.1.92, defaults off. The SDK CryptoStore interface requires 
 
 ### `matrix-sdk-test`
 
-Apache-2.0, 0.19.1, defaults off, development only. SDK-maintained fixtures for the published CryptoStore suites, together with the crypto crate's testing feature. They do not qualify a deployment.
+Apache-2.0, 0.21.0, defaults off, development only. SDK-maintained fixtures for the published CryptoStore suites, together with the crypto crate's testing feature. They do not qualify a deployment.
 
 ### `assert_matches`
 
