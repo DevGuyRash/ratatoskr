@@ -4112,23 +4112,17 @@ fn author_consent_at(
         held.header.statement.thread,
         !within_space,
     )?;
-    let mut projections = rtk_policy::ProjectionStore::default();
-    if let Some(projection) = projection(ctx, reference.space, author)? {
-        projections.accept(projection)?;
-    }
+    let published = projection(ctx, reference.space, author)?;
     let exception = relaxed(ctx, reference, author, None)?;
     let policy = exception.as_ref().unwrap_or(&body.derivative_policy);
     let decision = if within_space {
-        let published = projections
-            .fresh(
-                author,
-                reference.space,
-                ctx.now,
-                rtk_types::defaults::CONSENT_FRESHNESS,
-            )
-            .ok_or(SdkError::Outcome(Outcome::PolicyStaleSyncRequired))?;
-        rtk_policy::evaluate_within_space_derivative(policy.project, published.value)
+        let value = published.map_or(DerivativeValue::WithinSpace, |p| p.value);
+        rtk_policy::evaluate_within_space_derivative(policy.project, value)
     } else {
+        let mut projections = rtk_policy::ProjectionStore::default();
+        if let Some(projection) = published {
+            projections.accept(projection)?;
+        }
         rtk_policy::evaluate_derivative_export_kind(
             ctx.now,
             author,
@@ -4174,13 +4168,15 @@ pub(crate) fn quote_consent(
         held.header.statement.thread,
         false,
     )?;
-    if let Some(projection) = projection(ctx, reference.space, author)? {
-        if !projection.is_fresh(ctx.now, rtk_types::defaults::CONSENT_FRESHNESS) {
-            return Err(Outcome::PolicyStaleSyncRequired.into());
-        }
-        if projection.value == DerivativeValue::Deny {
-            return Err(Outcome::QuoteDeniedByAuthor.into());
-        }
+    // Freshness gates export. A known refusal still holds within the space.
+    if projection(ctx, reference.space, author)?.is_some_and(|p| p.value == DerivativeValue::Deny) {
+        rtk_env::log::note!(
+            Refused,
+            rtk_env::log::Step::Consent,
+            "author denied quotations in the source space",
+            space = reference.space
+        );
+        return Err(Outcome::QuoteDeniedByAuthor.into());
     }
     Ok(())
 }

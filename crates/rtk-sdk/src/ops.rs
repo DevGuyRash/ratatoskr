@@ -364,6 +364,8 @@ pub struct RequestSnapshot {
     pub deadline: Timestamp,
     pub state: rtk_delivery::RequestState,
     pub accepted: bool,
+    /// While evidence is held by an open dispute, the principals who may resolve it.
+    pub dispute_resolvers: BTreeSet<PrincipalId>,
     pub outcome: Option<Outcome>,
     pub result: Option<(ResultStatus, MessageRef)>,
     pub claim: Option<(DeviceId, Generation, Timestamp)>,
@@ -979,8 +981,22 @@ pub(crate) fn apply_sequenced(
                     return Ok(Some(void(error)?));
                 }
             }
-            crate::consent::PUBLISHED_CONTROL if !history_only => {
-                crate::consent::apply_published(ctx, record.space, sender, bytes)?;
+            crate::consent::PUBLISHED_CONTROL => {
+                if let Err(outcome) = receive::verdict(crate::consent::apply_published(
+                    ctx,
+                    record.space,
+                    sender,
+                    bytes,
+                ))? {
+                    rtk_env::log::note!(
+                        Warn,
+                        rtk_env::log::Step::Consent,
+                        "ignored invalid or superseded contact rules",
+                        sender,
+                        outcome
+                    );
+                    return Ok(Some(outcome));
+                }
             }
             crate::approval::REVOKE_CONTROL
             | crate::safety::CONTROL
@@ -1214,14 +1230,14 @@ pub(crate) fn apply_sequenced(
                 let said = crate::governance::Said::Narrowing;
                 crate::governance::consent_said(ctx.tx, message, sender, device, said)?;
             }
-            crate::identity_journal::IDENTITY_CONTROL if !history_only && !own => {
+            crate::identity_journal::IDENTITY_CONTROL if !own => {
                 if let Err(error) =
                     crate::identity_journal::receive(ctx, record.space, sender, bytes)
                 {
                     tracing::info!(target: "rtk_sdk", outcome = %error.outcome(), "ignored an identity notice");
                 }
             }
-            crate::identity_link::DEVICE_SET_CONTROL if !history_only && !own => {
+            crate::identity_link::DEVICE_SET_CONTROL if !own => {
                 if let Err(error) = crate::identity_link::receive(ctx, sender, bytes) {
                     tracing::info!(target: "rtk_sdk", outcome = %error.outcome(), "ignored a device-set notice");
                 }
@@ -4175,6 +4191,7 @@ pub(crate) fn snapshot(
         deadline: record.deadline,
         state: lifecycle.state(),
         accepted: lifecycle.accepted(),
+        dispute_resolvers: crate::request_lifecycle::dispute_resolvers(ctx, &record)?,
         last_generation,
         outcome,
         result: record.result,
@@ -4224,6 +4241,7 @@ pub(crate) fn queued_request(
         message: None,
         state: lifecycle.state(),
         accepted: false,
+        dispute_resolvers: BTreeSet::new(),
         result: None,
         claim: None,
         last_generation: Generation(0),

@@ -1079,6 +1079,9 @@ pub(super) fn view(snapshot: RequestSnapshot) -> rtk_api::dto::RequestView {
         outcome,
         accepted,
         wake: None,
-        waiting: None,
+        waiting: (!snapshot.dispute_resolvers.is_empty()).then(|| {
+            let names = snapshot.dispute_resolvers.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ");
+            format!("An open dispute holds the evidence. These principals can resolve it with `rtk request resolve` — {names}.")
+        }),
     }
 }

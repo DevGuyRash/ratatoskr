@@ -522,8 +522,15 @@ pub(crate) fn check_result(
 /// them to ask again. Asked again, an effect outside would be another one with another key, and whoever
 /// refused it cannot say what others did, so of such a request it says only that nothing is known
 /// (§10.3). A refusal is the word of one recipient, which need not know that: this device does.
-pub(crate) fn became(ctx: &Ctx<'_>, held: &RequestRecord, outcome: Outcome) -> Outcome {
-    if outcome == Outcome::EpochStale && crate::effect::acts_outside(ctx, held) {
+pub(crate) fn became(_ctx: &Ctx<'_>, held: &RequestRecord, outcome: Outcome) -> Outcome {
+    // The registry can differ between readers. Even a reader who declined the
+    // body has the sequenced class, which governs the shared result (§6.5).
+    if outcome == Outcome::EpochStale
+        && matches!(
+            held.header.statement.effect_class,
+            Some(rtk_types::EffectClass::E2 | rtk_types::EffectClass::E3)
+        )
+    {
         return Outcome::OutcomeUnknown { reason: None };
     }
     outcome
