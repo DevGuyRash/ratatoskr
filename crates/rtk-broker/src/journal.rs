@@ -2125,6 +2125,9 @@ pub(crate) struct SpaceState {
     /// Latest signed raise position and the highest unpublished floor (§8.3).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) pending_floor: Option<(rtk_types::Seq, rtk_types::DurationMs)>,
+    /// Last sealed authority edit that could restrict an existing budget (§14.3).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) spend_after: Option<rtk_types::Seq>,
     /// The first position a restore could not account for. The space takes nothing new from then
     /// on: some member may hold what the primary lacks (§19). Only another primary ends this.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2190,6 +2193,8 @@ impl<'de> Deserialize<'de> for SpaceState {
             pending_floor:
                 crate::wire::compat::Newer<Option<(rtk_types::Seq, rtk_types::DurationMs)>>,
             #[serde(default)]
+            spend_after: crate::wire::compat::Newer<Option<rtk_types::Seq>>,
+            #[serde(default)]
             gap: crate::wire::compat::Newer<Option<rtk_types::Seq>>,
         }
         let fields: Fields = crate::wire::compat::fields(deserializer)?;
@@ -2204,6 +2209,7 @@ impl<'de> Deserialize<'de> for SpaceState {
             wake_seq: fields.wake_seq.0,
             retention_revision: fields.retention_revision.0,
             pending_floor: fields.pending_floor.0,
+            spend_after: fields.spend_after.0,
             gap: fields.gap.0,
         })
     }
@@ -2255,6 +2261,7 @@ impl Default for SpaceState {
             wake_seq: None,
             retention_revision: None,
             pending_floor: None,
+            spend_after: None,
             gap: None,
         }
     }

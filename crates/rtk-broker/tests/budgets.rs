@@ -13,6 +13,7 @@ use rtk_types::{Generation, Outcome};
 
 on_both! {
     budget_reservations_are_atomic_bounded_and_durable => reservations;
+    sealed_spending_changes_block_admission_until_projected => spending_change;
     settled_budgets_compact_past_4096_requests => compacted;
     sealed_spend_writes_resolve_in_the_brokers_single_order => sealed_registers;
 }
@@ -30,6 +31,80 @@ fn priced(
         });
     });
     message_with(header, space, 1, b"priced request")
+}
+
+async fn spending_change(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let owner = env.org.identity();
+    let mut client = Client::connect(broker.addr, &env.ca, &owner).await;
+    let space = create_space(&mut client).await;
+    let second = env.org.device_of(owner.principal);
+    add_members(&mut client, space, 0, &[&second]).await;
+    let mut policy = SpacePolicy::new_private(owner.principal);
+    policy.generation = Generation(2);
+    policy.budgets.insert(
+        "compute".into(),
+        BudgetSlice {
+            ceiling: 1,
+            concurrency: 1,
+        },
+    );
+    open_or_refusal::<AuthorityAck>(
+        &client
+            .call(&PolicyChange {
+                space,
+                policy: policy.clone(),
+            })
+            .await,
+    )
+    .unwrap();
+    let edit = Spec {
+        kind: rtk_types::Kind::Control,
+        op_class: rtk_types::OpClass::Control,
+        claim: Some((rtk_proto::StateChange::AuthorityChange, Generation(0))),
+        policy_generation: Generation(2),
+        ..Spec::text()
+    };
+    let accepted: SendAccepted = open_or_refusal(
+        &client
+            .call(&message(&owner, space, 1, &edit, b"sealed stop"))
+            .await,
+    )
+    .unwrap();
+    let spend = |generation| {
+        priced(
+            &owner,
+            space,
+            1,
+            &Spec {
+                policy_generation: Generation(generation),
+                ..Spec::text()
+            },
+        )
+    };
+    assert_eq!(
+        refused(&client.call(&spend(2)).await),
+        Outcome::PolicyInputStale
+    );
+    // An unrelated policy update cannot open the gate.
+    policy.generation = Generation(3);
+    open_or_refusal::<AuthorityAck>(
+        &client
+            .call(&PolicyChange {
+                space,
+                policy: policy.clone(),
+            })
+            .await,
+    )
+    .unwrap();
+    assert_eq!(
+        refused(&client.call(&spend(3)).await),
+        Outcome::PolicyInputStale
+    );
+    policy.generation = Generation(4);
+    policy.spend_through = Some(accepted.annotation.statement.seq);
+    open_or_refusal::<AuthorityAck>(&client.call(&PolicyChange { space, policy }).await).unwrap();
+    open_or_refusal::<SendAccepted>(&client.call(&spend(4)).await).unwrap();
 }
 
 async fn reservations(env: Env) {

@@ -849,6 +849,7 @@ pub(crate) fn merge_replay_state(
         return Err(rtk_store::StoreError::EvidenceGap);
     }
     restored.gap = current.gap;
+    restored.spend_after = restored.spend_after.max(current.spend_after);
     restored.next_seq = match current.gap {
         Some(_) => current.next_seq,
         None => restored.next_seq.max(current.next_seq),
@@ -2716,6 +2717,9 @@ where
         }
         let policy = create.policy;
         policy.validate(self.space)?;
+        if policy.spend_through.is_some() {
+            return Err(BrokerError::refused(Outcome::PolicyInputStale));
+        }
         self.check_anchor(&policy, &caller, Seq(0))?;
         if policy
             .succession
@@ -2820,6 +2824,7 @@ where
             wake_seq: None,
             retention_revision: None,
             pending_floor: None,
+            spend_after: None,
             gap: None,
         });
         let mut roster = match txn.get(StateTable::Registers, roster_key()).await? {
@@ -3461,6 +3466,16 @@ where
             .await?;
         }
         if let Some(claim) = &header.budget_claim {
+            if self.policy.spend_through < state.spend_after {
+                rtk_env::log::note!(
+                    Refused,
+                    rtk_env::log::Step::Policy,
+                    "sealed authority change awaits spending rights projection",
+                    space = self.space,
+                    outcome = Outcome::PolicyInputStale
+                );
+                return Err(BrokerError::refused(Outcome::PolicyInputStale));
+            }
             authorize(
                 registry,
                 caller.principal,
@@ -3684,6 +3699,16 @@ where
         {
             let changes = AuthorityChanges::then(state.changes, acceptance.seq, caller.device);
             next.changes = Some(changes);
+            if authority_change && !self.policy.budgets.is_empty() {
+                next.spend_after = Some(acceptance.seq);
+                rtk_env::log::note!(
+                    Info,
+                    rtk_env::log::Step::Policy,
+                    "paused budget admission until sealed authority is projected",
+                    space = self.space,
+                    seq = acceptance.seq
+                );
+            }
         }
         txn.put(StateTable::Registers, space_state_key(), encode(&next)?)
             .await?;
@@ -6525,6 +6550,13 @@ where
             })
         {
             return Err(BrokerError::refused(Outcome::PolicyDenied));
+        }
+        if policy
+            .spend_through
+            .is_some_and(|seq| seq >= self.state.next_seq)
+            || policy.spend_through < current.spend_through
+        {
+            return Err(BrokerError::refused(Outcome::PolicyInputStale));
         }
         let pending = self.state.pending_floor;
         if let (Some((class, through)), Some((position, floor))) = (retention, pending)

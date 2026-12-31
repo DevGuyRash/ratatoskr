@@ -607,10 +607,24 @@ pub(crate) fn project_rights(
         }
     }
     let mut policy = base.with_departures(&departures);
+    if !policy.budgets.is_empty() {
+        let applied = ctx
+            .tx
+            .get::<rtk_types::Seq>(SPENDING_CHANGE, record.space.as_bytes())?;
+        if applied > policy.spend_through {
+            if crate::missed::lacks_a_withdrawal(ctx.tx, record.space)? {
+                return Err(Outcome::PolicyInputStale.into());
+            }
+            policy.spend_through = applied;
+        }
+    }
     policy.expires = expires;
     policy.wake_limits = wake_limits;
     Ok(policy)
 }
+
+/// High-water mark for a projection, never the cursor of an unrelated later message.
+pub(crate) const SPENDING_CHANGE: &str = "spending-authority-change";
 
 impl Endpoint {
     /// Bring the rights the space's sequencer enforces from the header in line with what the

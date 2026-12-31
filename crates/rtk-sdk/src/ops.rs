@@ -813,6 +813,16 @@ pub(crate) fn apply_sequenced(
 ) -> Result<Option<Outcome>> {
     let message = annotation.statement.message_ref();
     let at = annotation.statement.delivered_at;
+    if matches!(
+        header.statement.claimed_state_change,
+        Some(StateChange::RoleChange | StateChange::AuthorityChange)
+    ) {
+        let key = message.space.as_bytes();
+        let kind = crate::local_broker::SPENDING_CHANGE;
+        if ctx.tx.get::<Seq>(kind, key)? < Some(message.seq) {
+            ctx.tx.put(kind, key, &message.seq)?;
+        }
+    }
     // Of the space's own state this is judged where that is. A close counts by its header alone.
     if crate::state_control::lasts(&body.payload)
         && crate::state_control::of(&body.payload).is_none()
