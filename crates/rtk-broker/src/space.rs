@@ -3852,6 +3852,8 @@ where
                     );
                     return Err(BrokerError::refused(Outcome::Fenced));
                 }
+                // A live lease does not preserve a withdrawn right (§6.9, §12.2).
+                self.authorize_claim(caller.principal, now)?;
             }
         }
         let ClaimChange {

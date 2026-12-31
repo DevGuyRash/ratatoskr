@@ -1068,6 +1068,21 @@ async fn curtailed_claims(env: Env) {
         refused(&send(&mut worker, space, &renew, b"longer").await),
         Outcome::PolicyDenied
     );
+    let progress = Spec {
+        request: held,
+        kind: Kind::Progress,
+        policy_generation: Generation(2),
+        ..Spec::text()
+    };
+    let header = altered_header(&worker_id, space, &progress, b"partial", |h| {
+        h.claim_generation = Generation(1)
+    });
+    let report = message_with(header, space, 1, b"partial");
+    assert_eq!(
+        refused(&worker.call(&report).await),
+        Outcome::PolicyDenied,
+        "reporting progress without renewing still needs the right to claim"
+    );
     owner.close().await;
     worker.close().await;
     broker.stop().await;
