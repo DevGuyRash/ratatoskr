@@ -2470,6 +2470,29 @@ async fn delivery_service(env: Env) {
     let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
     let (space, _) = space_with(&mut alice, &mut [&mut bob]).await;
 
+    // A public external commit has exactly one permitted use at the sequencer (§4.6).
+    let mut disabled = commit(&alice_id, space, 1, Generation(1), &[], &[]);
+    external_commit(&mut disabled, 1);
+    assert_eq!(refused(&alice.call(&disabled).await), Outcome::PolicyDenied);
+    let enabled = SpaceId::from_bytes(random16());
+    let mut policy = SpacePolicy::new_private(alice_id.principal);
+    policy.external_rejoin = true;
+    let made = alice
+        .call(&SpaceCreate {
+            space: enabled,
+            epoch: 0,
+            policy,
+            retention: None,
+        })
+        .await;
+    open_or_refusal::<SpaceCreated>(&made).unwrap();
+    let mut adding = commit(&alice_id, enabled, 0, Generation(1), &[&bob_id], &[]);
+    external_commit(&mut adding, 0);
+    assert_eq!(refused(&alice.call(&adding).await), Outcome::PolicyDenied);
+    let mut returned = commit(&alice_id, enabled, 0, Generation(1), &[], &[]);
+    external_commit(&mut returned, 0);
+    open_or_refusal::<SendAccepted>(&alice.call(&returned).await).unwrap();
+
     // Two members commit in the same epoch (path updates, which need no right): the broker
     // sequences one, and the other was framed in an epoch that has ended.
     let by_alice = commit(&alice_id, space, 1, Generation(1), &[], &[]);
