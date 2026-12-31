@@ -868,6 +868,16 @@ impl Custodian {
                 })
                 .await?;
             match planned {
+                #[cfg(feature = "adapter-platform")]
+                Ok(Plan::Platform(mut plan)) => {
+                    plan.serve(crate::adapter::platform::minted::Parent {
+                        handle: policy.handle,
+                        generation: policy.generation,
+                        lineage: record.lineage,
+                        policy: policy.digest()?,
+                    });
+                    prepared.plan = Some(Plan::Platform(plan));
+                }
                 Ok(plan) => prepared.plan = Some(plan),
                 Err(error) => prepared.plan_error = Some(error),
             }

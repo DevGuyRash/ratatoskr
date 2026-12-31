@@ -20,12 +20,8 @@ pub(super) fn repo(s: &str) -> Result<String> {
     }
     Ok(format!("{}/{}", fields[0], fields[1]))
 }
-/// Access tokens minted for a platform whose credential only asks for them (a Teams client secret,
-/// a GitHub App's key), by the digest of the exchange that minted them. They live in custodian
-/// memory only, are never returned, and are dropped before they expire, when the platform refuses
-/// one, and when a platform credential is retired.
-type CachedToken = std::sync::Arc<tokio::sync::Mutex<Option<(Zeroizing<String>, Timestamp)>>>;
-pub(super) type Tokens = BTreeMap<[u8; 32], CachedToken>;
+/// The longest a Microsoft Entra access token lives (`docs/notes/cloud-token-issuers.md`).
+const TEAMS_TOKEN: rtk_types::DurationMs = rtk_types::DurationMs::from_mins(28 * 60);
 
 /// The app ID and connector service path of a Teams account (`<app id>/teams`).
 fn teams_account(account: &str) -> Result<(&str, &str)> {
@@ -282,8 +278,15 @@ impl Custodian {
             Zeroizing::new(format!("Basic {}", data_encoding::BASE64.encode(&login)))
         } else if plan.platform == "teams" {
             // Every call of every platform would hold this exchange in full.
-            let exchange = self.teams_token(plan, value, received);
-            let token = Box::pin(self.minted(plan, dest, value, exchange)).await?;
+            let asked = SendProgress::default();
+            let exchange = self.teams_token(plan, value, received, asked.clone());
+            let kind = minted::Kind {
+                issuer: plan.gateway.clone(),
+                name: "connector-token",
+                longest: TEAMS_TOKEN,
+                ends_at: None,
+            };
+            let token = Box::pin(self.minted(plan, dest, value, kind, asked, exchange)).await?;
             Zeroizing::new(format!("Bearer {}", *token))
         } else {
             let token = std::str::from_utf8(value.expose()).map_err(|_| outside())?;
@@ -394,55 +397,14 @@ impl Custodian {
         }
         Ok((status, response.body))
     }
-    /// The access token that `exchange` yields for this credential toward `dest`, with how long it
-    /// may be used. It is reused for that long.
-    pub(super) async fn minted(
-        &self,
-        plan: &PlatformPlan,
-        dest: &Destination,
-        value: &SecretValue,
-        exchange: impl Future<Output = Result<(Zeroizing<String>, rtk_types::DurationMs)>>,
-    ) -> Result<Zeroizing<String>> {
-        let mut identity = Zeroizing::new(rtk_codec::to_vec(&(
-            dest,
-            &plan.platform,
-            &plan.account,
-            &plan.gateway,
-            plan.gateway_pin,
-        ))?);
-        identity.extend_from_slice(value.expose());
-        let key = rtk_crypto::sha256(&identity);
-        // Only wait for the same credential. Retirement can detach the
-        // whole cache while a mint is in flight, without repopulating it.
-        let slot = {
-            let mut tokens = self.inner.platform_sessions.1.lock().await;
-            let now = self.now();
-            tokens.retain(|_, slot| {
-                std::sync::Arc::strong_count(slot) > 1
-                    || slot
-                        .try_lock()
-                        .is_ok_and(|entry| entry.as_ref().is_some_and(|(_, until)| now < *until))
-            });
-            tokens.entry(key).or_default().clone()
-        };
-        let mut cached = slot.lock().await;
-        let now = self.now();
-        if let Some((token, until)) = cached.as_ref()
-            && now < *until
-        {
-            return Ok(token.clone());
-        }
-        let (token, lifetime) = exchange.await?;
-        *cached = Some((token.clone(), now.saturating_add(lifetime)));
-        Ok(token)
-    }
     /// The bot's connector access token: the client secret exchanged at the creator-pinned
-    /// token endpoint (OAuth 2.0 client credentials), usable until shortly before it expires.
+    /// token endpoint (OAuth 2.0 client credentials), and how long it lives.
     async fn teams_token(
         &self,
         plan: &PlatformPlan,
         value: &SecretValue,
         received: &crate::usepath::Received,
+        asked: SendProgress,
     ) -> Result<(Zeroizing<String>, rtk_types::DurationMs)> {
         let (app, _) = teams_account(&plan.account)?;
         let secret = std::str::from_utf8(value.expose()).map_err(|_| outside())?;
@@ -472,7 +434,7 @@ impl Custodian {
         // Whatever goes wrong here, nothing has been sent to the connector.
         let unsent = |outcome: Outcome| Error::new(outcome, crate::net::NOT_SENT);
         let response = network
-            .send(request, Limits::default(), SendProgress::default())
+            .send(request, Limits::default(), asked)
             .await
             .map_err(|e| unsent(rtk_types::HasOutcome::outcome(&e)))?;
         received.keep_reply(&response.headers, &response.body);
@@ -502,9 +464,7 @@ impl Custodian {
         {
             return Err(unsent(Outcome::TargetUnavailable));
         }
-        let lifetime =
-            rtk_types::DurationMs::from_secs(granted.expires_in.min(86_400).saturating_sub(300));
-        Ok((token, lifetime))
+        Ok((token, rtk_types::DurationMs::from_secs(granted.expires_in)))
     }
     pub(super) async fn platform_transfer(
         &self,

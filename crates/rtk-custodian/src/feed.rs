@@ -406,7 +406,7 @@ impl Custodian {
         }
         #[cfg(feature = "adapter-platform")]
         if let Some(through) = ended {
-            self.inner.platform_sessions.retire(handle, through).await?;
+            self.retire_platform(handle, through).await?;
         }
         #[cfg(not(feature = "adapter-platform"))]
         let _ = ended;

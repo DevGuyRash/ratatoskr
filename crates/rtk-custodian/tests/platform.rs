@@ -3230,6 +3230,124 @@ async fn a_github_app_posts_with_minted_tokens_and_keeps_its_key_in_custody() {
     assert_eq!(output(&answer, &key).1.as_slice(), b"github file");
 }
 
+/// §7.11, issuance: each token of a GitHub App is on durable record before GitHub is asked. One
+/// whose answer got lost shows on the credential as a possible orphan until its hour is over, also
+/// after a restart. The end of the credential ends its token at GitHub, and not before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_github_apps_tokens_are_on_record_and_end_with_its_key() {
+    let env = Env::new();
+    let ca = rtk_testkit::TestCa::new();
+    let app = App::new(&env, true);
+    let lose = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let ended = Arc::new(Mutex::new(Vec::new()));
+    let api = Fake::start(&ca, {
+        let (app, lose, ended) = (app.clone(), lose.clone(), ended.clone());
+        move |seen| {
+            if (seen.method.as_str(), seen.path.as_str()) == ("DELETE", "/installation/token") {
+                ended
+                    .lock()
+                    .unwrap()
+                    .push(seen.authorization.clone().unwrap());
+                return Reply::Raw(204, vec![], vec![]);
+            }
+            match app.answer(seen) {
+                Some(_)
+                    if seen.path.ends_with("/access_tokens")
+                        && lose.swap(false, std::sync::atomic::Ordering::SeqCst) =>
+                {
+                    Reply::Hangup
+                }
+                Some(reply) => reply,
+                None => Reply::Json(201, json!({"id": 17})),
+            }
+        }
+    })
+    .await;
+    let open = async || {
+        let mut config = env.config();
+        config.network = Some(network(&ca, &[&api.origin], env.clock.clone()));
+        config.reviewed_adapters.insert(reviewed("bridge-platform"));
+        Custodian::open(config).await.unwrap()
+    };
+    let c = open().await;
+    let profile = Profile {
+        platform: "github".into(),
+        account: format!("owner/repo#{}", App::ID),
+        gateway: api.origin.clone(),
+        gateway_pin: api.pin,
+    };
+    let request = Request::Post {
+        target: "7".into(),
+        text: "hello".into(),
+        files: vec![],
+    };
+    let key = app.pem();
+    let (creator, cell, p) = install_as(
+        SecretKind::SigningKey,
+        &c,
+        &env,
+        &profile,
+        api.destination(),
+        &request,
+        &key,
+    )
+    .await;
+    let post = async |c: &Custodian| {
+        c.use_secret(call(
+            &creator,
+            &cell,
+            &p,
+            &profile,
+            &request,
+            effect(),
+            &env,
+        ))
+        .await
+    };
+    let shows = async |c: &Custodian, label: &str| {
+        let panel = c.explain(p.handle).await.unwrap();
+        panel
+            .handle
+            .labels()
+            .iter()
+            .any(|shown| shown.contains(label))
+    };
+    const ORPHAN: &str = "orphan possible";
+    const LIVE: &str = "authority possibly live";
+    assert!(!shows(&c, LIVE).await);
+    assert_eq!(refusal(&post(&c).await), Outcome::TargetUnavailable);
+    assert!(shows(&c, ORPHAN).await, "the answer got lost");
+    drop(c);
+    env.closed().await;
+    let c = open().await;
+    assert!(shows(&c, ORPHAN).await, "and a restart does not forget it");
+    env.clock.advance(rtk_types::DurationMs::from_mins(61));
+    assert!(!shows(&c, ORPHAN).await, "no token lives longer");
+    assert!(!shows(&c, LIVE).await);
+
+    let cell = Cell::register(&c, env.now()).await;
+    let answer = c
+        .use_secret(call(
+            &creator,
+            &cell,
+            &p,
+            &profile,
+            &request,
+            effect(),
+            &env,
+        ))
+        .await;
+    assert_eq!(output(&answer, &key).0, 201);
+    assert!(shows(&c, LIVE).await);
+    assert!(ended.lock().unwrap().is_empty());
+    c.burn(p.handle).await.unwrap();
+    assert_eq!(
+        *ended.lock().unwrap(),
+        [format!("Bearer {}", App::token(1))]
+    );
+    assert!(!shows(&c, LIVE).await, "GitHub confirmed its end");
+}
+
 /// An App that is not installed on the repository, one whose key is another's, and a credential
 /// that is no key are refused, and nothing is posted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -160,6 +160,9 @@ struct Instance {
     /// it issued nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ceremony: Option<[u8; 32]>,
+    /// A session of the credential itself ([`IssuanceBook::start_session`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    session: bool,
 }
 impl Instance {
     /// When authority of a step without a known answer, a crashed one included, is dead at the
@@ -228,6 +231,68 @@ impl IssuanceBook {
             return Err(Error::denied("issuance intent binding"));
         }
         self.admissions.insert(admitted.release);
+        self.open(
+            intent,
+            protocol,
+            policy_digest,
+            confinement.human_ceremony,
+            false,
+            now,
+        );
+        Ok(())
+    }
+    /// A session that a credential opens for the calls its own policy allows (§7.11, "downstream
+    /// artifacts … inherit the parent's policy and stay sealed"). It is no authority beyond the
+    /// credential's and never leaves custody, so no person decides about each one. It has to
+    /// expire at its issuer. Earlier sessions of the credential that are dead there go: a bridge
+    /// opens them for as long as it runs.
+    pub fn start_session(
+        &mut self,
+        intent: Intent,
+        protocol: IssuanceProtocol,
+        policy_digest: [u8; 32],
+        now: Timestamp,
+    ) -> Result<()> {
+        protocol.validate(true)?;
+        if protocol.authority_lifetime.is_none()
+            || protocol.longest_lifetime.is_none()
+            || self.instances.contains_key(&intent.instance)
+            || intent.issuer != protocol.issuer
+        {
+            return Err(Error::denied("issuance intent binding"));
+        }
+        let dead: Vec<_> = self
+            .instances
+            .iter()
+            .filter(|(id, i)| {
+                i.session
+                    && i.intent.lineage == intent.lineage
+                    && i.closure == **id
+                    && self
+                        .closures
+                        .get(id)
+                        .is_some_and(|closure| closure.records.len() == 1)
+                    && matches!(self.closure_open(**id, now), Ok(false))
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for id in dead {
+            self.instances.remove(&id);
+            self.closures.remove(&id);
+            self.owners.retain(|_, owner| *owner != id);
+        }
+        self.open(intent, protocol, policy_digest, None, true, now);
+        Ok(())
+    }
+    fn open(
+        &mut self,
+        intent: Intent,
+        protocol: IssuanceProtocol,
+        policy_digest: [u8; 32],
+        ceremony: Option<[u8; 32]>,
+        session: bool,
+        now: Timestamp,
+    ) {
         let id = intent.instance;
         self.instances.insert(
             id,
@@ -242,7 +307,8 @@ impl IssuanceBook {
                 terminal: false,
                 closure: id,
                 policy_digest,
-                ceremony: confinement.human_ceremony,
+                ceremony,
+                session,
             },
         );
         self.closures.insert(
@@ -252,7 +318,6 @@ impl IssuanceBook {
                 handles: BTreeMap::new(),
             },
         );
-        Ok(())
     }
     pub fn intent(&self, id: IssuanceId) -> Option<&Intent> {
         self.instances.get(&id).map(|i| &i.intent)
@@ -626,6 +691,7 @@ impl IssuanceBook {
                 closure: id,
                 policy_digest,
                 ceremony: None,
+                session: false,
             },
         );
         self.closures.insert(
