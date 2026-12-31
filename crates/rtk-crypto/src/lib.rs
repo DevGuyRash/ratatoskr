@@ -136,10 +136,10 @@ pub fn oidc_key_parts(key: &[u8]) -> Result<(&[u8], &[u8]), CryptoError> {
     let e = public.exponent.as_bytes();
     if !(256..=1024).contains(&n.len())
         || (n.len() == 256 && n[0] < 128)
-        || !n.last().is_some_and(|b| b & 1 == 1)
+        || n.last().is_none_or(|b| b & 1 == 0)
         || !(1..=5).contains(&e.len())
         || e == [1]
-        || !e.last().is_some_and(|b| b & 1 == 1)
+        || e.last().is_none_or(|b| b & 1 == 0)
     {
         return Err(CryptoError::InvalidKey);
     }
