@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- PRD §7.8, §20.1: the Windows installer of one component. `src/installer.rs` calls WiX with it. -->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="$(Component)" Manufacturer="Ratatoskr" Version="$(Version)" UpgradeCode="$(Product)" Scope="perMachine">
+    <MajorUpgrade DowngradeErrorMessage="A newer version of $(Component) is installed. Remove it before you install this one." />
+    <MediaTemplate EmbedCab="yes" />
+    <!-- Apart from `Ratatoskr`, which belongs to the system install and its own upgrades. -->
+    <StandardDirectory Id="ProgramFiles6432Folder">
+      <Directory Id="Vendor" Name="Ratatoskr Programs">
+        <Directory Id="Installed" Name="$(Component)">
+          <Directory Id="Programs" Name="bin" />
+        </Directory>
+      </Directory>
+    </StandardDirectory>
+    <Files Directory="Installed" Include="!(bindpath.Usr)\**" />
+    <Component Id="OnThePath" Directory="Programs" Guid="$(Path)" KeyPath="yes">
+      <CreateFolder />
+      <Environment Id="Path" Name="PATH" Action="set" Part="last" System="yes" Permanent="no" Value="[Programs]" />
+    </Component>
+  </Package>
+</Wix>

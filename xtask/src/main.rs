@@ -8,8 +8,9 @@ use std::process::ExitCode;
 
 use xtask::ci::{ALL_FEATURES_PACKAGES, Part, Share};
 use xtask::{
-    ci, claims, contracts, deps, evidence, forbid_unsafe, inventory, layouts, license, minimal,
-    notices, package, provenance, reproduce, results, sans_io, secrets, supply, tiers, workspace,
+    ci, claims, contracts, deps, evidence, forbid_unsafe, installer, inventory, layouts, license,
+    minimal, notices, package, provenance, reproduce, results, sans_io, secrets, supply, tiers,
+    workspace,
 };
 
 const USAGE: &str = "usage: cargo xtask <command>
@@ -18,6 +19,8 @@ commands:
   vet        frozen cargo-vet using only the committed xtask/supply-chain store
   package <programs-dir> <output-dir> [<channels-dir>]
            the platform packages of every component, with the complete notice set
+  installer <package.tar.gz> <output-dir>
+           the installer that macOS or Windows opens, from a package made there
   reproduce <programs-dir>
            rebuild HEAD elsewhere and compare every shipped program with <programs-dir>
   notices <output-dir>
@@ -109,6 +112,11 @@ fn main() -> ExitCode {
         }
         (Some("package"), Some(programs)) => match (args.next(), args.next(), args.next()) {
             (Some(output), channels, None) => release_packages(&programs, &output, channels),
+            _ => Err(USAGE.to_owned()),
+        },
+        (Some("installer"), Some(package)) => match (args.next(), args.next()) {
+            (Some(output), None) => installer::make(package.as_ref(), output.as_ref())
+                .map(|made| println!("{}", made.display())),
             _ => Err(USAGE.to_owned()),
         },
         (Some("release-archive"), Some(staging)) => match (args.next(), args.next()) {
