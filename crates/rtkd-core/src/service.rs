@@ -35,6 +35,9 @@ use systemd as manager;
 #[cfg(target_os = "linux")]
 mod systemd;
 
+#[cfg(target_os = "linux")]
+pub mod container;
+
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
 mod install;
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
@@ -53,6 +56,8 @@ mod windows;
 pub(crate) mod windows_acl;
 #[cfg(windows)]
 mod windows_install;
+#[cfg(target_os = "linux")]
+pub use container::await_custodian;
 #[cfg(all(target_os = "linux", feature = "cell-hypervisor"))]
 pub(crate) use installation::{cell_init, veiled_programs};
 #[cfg(any(target_os = "macos", target_os = "freebsd"))]
@@ -273,14 +278,18 @@ impl Service {
             .join(self.name())
             .join("control.sock")
     }
-    /// The service whose private state `directory` is.
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
-    pub(crate) fn of_state(directory: &Path) -> Option<Self> {
+    fn all() -> impl Iterator<Item = Self> {
         use BridgePlatform::*;
         [Email, Slack, Github, Discord, Sms, Teams, Voice]
             .map(Self::Bridge)
             .into_iter()
             .chain([Self::Endpoint, Self::Gateway])
+    }
+    /// The service whose private state `directory` is.
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
+    pub(crate) fn of_state(directory: &Path) -> Option<Self> {
+        Self::all()
             .find(|service| directory == service.state() || directory == service.custodian_state())
     }
     /// Its operator-provisioned files in [`CONFIGURATION`].

@@ -814,6 +814,11 @@ enum Command {
     #[cfg(any(target_os = "macos", target_os = "freebsd", windows))]
     #[command(hide = true)]
     SandboxLauncher,
+    /// Give the services of a container image their directories and seeds, once and as root, before
+    /// their containers start (§17.5).
+    #[cfg(target_os = "linux")]
+    #[command(hide = true)]
+    ContainerVolumes,
     /// Managed custodian role; bootstrap is received on the supervisor's private pipe.
     Custodian {
         /// Run as the installed custodian of this service, under its own user (§17.5).
@@ -1025,6 +1030,10 @@ struct InstallArgs {
     system: bool,
     #[arg(long, default_value = "/")]
     root: PathBuf,
+    /// Make a container image below --root instead of an installation: its services each run in a
+    /// container of their own, as packaging/container/compose.yaml starts them.
+    #[arg(long, conflicts_with_all = ["stage", "uninstall", "agent_image"])]
+    container: bool,
     /// Only write the generated units and account files to this new directory.
     #[arg(long)]
     stage: Option<PathBuf>,
@@ -1306,6 +1315,8 @@ fn execute(cli: Cli) -> Result<()> {
         Command::AgentStarter => runtime()?.block_on(rtkd_core::agent::starter::run()),
         #[cfg(any(target_os = "macos", target_os = "freebsd", windows))]
         Command::SandboxLauncher => launcher(),
+        #[cfg(target_os = "linux")]
+        Command::ContainerVolumes => rtkd_core::service::container::prepare(),
         #[cfg(any(unix, windows))]
         Command::Device { step } => runtime()?.block_on(async {
             use rtkd_core::second_device;
@@ -2294,7 +2305,7 @@ fn run_service(service: Service, bridge: Option<BridgeRole>) -> Result<()> {
     )?;
     let config = daemon_config(&state)?;
     let seed = rtkd_core::service::credential("api")?;
-    #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
     rtkd_core::service::await_custodian(service)?;
     let custodian = Arc::new(rtkd_core::custody::ServicePeer::open(service)?);
     runtime()?.block_on(run(
@@ -2445,8 +2456,17 @@ fn install(args: InstallArgs) -> Result<()> {
         if args.uninstall {
             return rtkd_core::service::uninstall(&args.root);
         }
+        #[cfg(windows)]
+        if args.container {
+            return Err(Error::refused(
+                Outcome::CapabilityAbsent,
+                "container images are made on Linux",
+            ));
+        }
         rtkd_core::service::SystemInstaller {
             root: args.root,
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
+            container: args.container,
             operator: args.operator,
             executable: args.executable,
             release: args.release,

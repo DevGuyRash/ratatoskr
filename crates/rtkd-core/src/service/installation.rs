@@ -80,8 +80,20 @@ pub(super) struct Receipt {
     /// The run that made this installation. A service writes it into its own state before it acts
     /// for anyone ([`Installation::mark_serving`]), which is how a later run knows that it did.
     pub attempt: String,
+    /// Whether this is an image whose services each run in a container of their own
+    /// ([`super::container`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub container: bool,
 }
 impl Receipt {
+    /// The §17.5 row its custodians construct.
+    pub fn construction(&self) -> &'static str {
+        if self.container {
+            rtk_labels::platform::LINUX_CONTAINER
+        } else {
+            CONSTRUCTION
+        }
+    }
     pub fn new(operator: String, release_signers: ReleaseSignerSet) -> Self {
         Self {
             version: RECEIPT_VERSION,
@@ -95,6 +107,7 @@ impl Receipt {
                 "{:016x}",
                 rand_core::RngCore::next_u64(&mut rand_core::OsRng)
             ),
+            container: false,
         }
     }
     /// Whether this installation, or one it replaces, put `digest` at `path`.
@@ -306,6 +319,18 @@ impl Installation {
         rtk_crypto::private_fs::sync_directory(&state)?;
         Ok(())
     }
+    /// The §17.5 row this installation's custodians construct.
+    pub fn construction(&self) -> &'static str {
+        self.receipt.construction()
+    }
+    /// Whether each of its services runs in a container of its own.
+    pub fn in_container(&self) -> bool {
+        self.receipt.container
+    }
+    #[cfg(target_os = "linux")]
+    pub(super) fn services(&self) -> Result<BTreeSet<Service>> {
+        self.receipt.services()
+    }
     /// The account whose processes may use the services' local APIs.
     pub fn operator_uid(&self) -> u32 {
         self.operator
@@ -476,7 +501,11 @@ impl Installation {
             Error::absent("no release-signed conformance record for this build is installed")
         })?;
         record
-            .check(CONSTRUCTION, self.build, &self.receipt.release_signers)
+            .check(
+                self.construction(),
+                self.build,
+                &self.receipt.release_signers,
+            )
             .map_err(|_| {
                 Error::absent("the installed conformance record does not cover this build")
             })?;
@@ -568,15 +597,19 @@ pub fn administered(state: &Path) -> Result<Option<Service>> {
 }
 
 /// One of the seeds this service is handed from root's own directory, so that no service identity
-/// can read another's: by systemd (`LoadCredential=`), or on macOS by the installer.
+/// can read another's: by systemd (`LoadCredential=`), on macOS by the installer, or in a container
+/// by the one that prepared its volumes.
 pub fn credential(name: &str) -> Result<Zeroizing<[u8; 32]>> {
-    let directory = std::env::var_os("CREDENTIALS_DIRECTORY").ok_or_else(|| {
+    let given = std::env::var_os("CREDENTIALS_DIRECTORY").map(PathBuf::from);
+    #[cfg(target_os = "linux")]
+    let given = given.or_else(|| super::container::seeds(name));
+    let directory = given.ok_or_else(|| {
         Error::refused(
             Outcome::TargetUnavailable,
             "--service runs only as the installed service",
         )
     })?;
     let mut seed = Zeroizing::new([0; 32]);
-    File::open(Path::new(&directory).join(name))?.read_exact(&mut *seed)?;
+    File::open(directory.join(name))?.read_exact(&mut *seed)?;
     Ok(seed)
 }

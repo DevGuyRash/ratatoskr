@@ -377,7 +377,7 @@ Use `rtk computer add` on the first computer and `rtk computer join` on the new 
 
 ### Secrets on a machine of their own
 
-On an ordinary installation every program of your account can read what the agents there use. On Linux a [system install](../crates/rtkd-core/README.md#linux-system-install) keeps such secrets away from them. So does a custodian on another machine: [set one up and put a secret into it](../crates/rtkd-core/README.md#custodian-on-another-machine).
+On an ordinary installation every program of your account can read what the agents there use. On Linux a [system install](../crates/rtkd-core/README.md#linux-system-install) keeps such secrets away from them, and so does a custodian in [a container of its own](../crates/rtkd-core/README.md#containers) or on another machine: [set one up and put a secret into it](../crates/rtkd-core/README.md#custodian-on-another-machine).
 
 If your organization marks destinations as production or able to mint authority, [install its policy on the custodian](#custody-policy-for-destinations-and-issuers) before creating a secret.
 

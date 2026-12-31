@@ -495,6 +495,18 @@ fn unavailable_reports_name_constructions_failed_layers_and_s2_guidance() {
             .reason
             .contains("separate-container")
     );
+    let apart = rtk_labels::platform::classify(
+        Platform::Linux,
+        InstallType::Container,
+        CustodianClass::Sc2,
+        EnforcementClass::X1,
+        ControllerSeparation::Cc3,
+    );
+    assert_eq!(apart.sc.class, CustodianClass::Sc2);
+    assert_eq!(
+        apart.sc.construction_id,
+        rtk_labels::platform::LINUX_CONTAINER
+    );
 }
 
 /// What launchd is told, read back: every service and every custodian under its own user, with its
@@ -851,6 +863,7 @@ fn a_system_installation_requires_root_before_mutation() {
     let root = tempfile::tempdir().unwrap();
     std::fs::write(root.path().join("unrelated"), "preserved").unwrap();
     let installer = rtkd_core::service::SystemInstaller {
+        container: false,
         root: root.path().to_owned(),
         operator: Some("nobody".into()),
         executable: Some("/usr/bin/true".into()),

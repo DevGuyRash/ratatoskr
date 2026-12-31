@@ -87,6 +87,7 @@ pub fn dispatch(args: &[String]) -> bool {
     nix::unistd::chroot(root).unwrap();
     std::env::set_current_dir("/").unwrap();
     image();
+    container_image();
     true
 }
 
@@ -97,6 +98,7 @@ fn named(name: &str) -> SystemInstaller {
     let at = |suffix: &str| Path::new(RELEASE).join(format!("{name}{suffix}"));
     SystemInstaller {
         root: "/image".into(),
+        container: false,
         operator: Some("owner".into()),
         executable: Some(at("")),
         release: Some(at(".release")),
@@ -133,6 +135,68 @@ fn released(desk: &Desk, name: &str, version: u64, from: Option<u64>) -> SystemI
         .unwrap();
     put(".conformance", rtk_codec::to_vec(&conformance).unwrap());
     named(name)
+}
+
+/// §17.5 "Containers": an image holds the programs, the accounts and the records, and no seed and no
+/// unit. The next image is made from it, and only as an image.
+fn container_image() {
+    let image = Path::new("/container");
+    let at = |path: &str| image.join(path);
+    std::fs::create_dir_all(at("etc")).unwrap();
+    let desk = Desk::open(Path::new("/container-desk")).unwrap();
+    let trust = rtk_codec::to_vec(&desk.trust().unwrap()).unwrap();
+    std::fs::write(Path::new(RELEASE).join("release-trust.rce"), trust).unwrap();
+    let made = |name: &str, version, construction: &str| {
+        let mut installer = released(&desk, name, version, None);
+        let record = desk
+            .conformance(BuildConformance {
+                sha256: rtk_crypto::sha256(name.as_bytes()),
+                constructions: [construction.to_owned()].into(),
+                cell_init: None,
+                proof: [1; 32],
+                issued_at: rtk_env::SystemClock.now(),
+            })
+            .unwrap();
+        let path = installer.conformance.as_ref().unwrap();
+        std::fs::write(path, rtk_codec::to_vec(&record).unwrap()).unwrap();
+        installer.root = image.to_owned();
+        installer.container = true;
+        installer
+    };
+    let own = rtk_labels::platform::LINUX_CONTAINER;
+    let first = made("contained-one", 1, own);
+    let outcome = |result: rtkd_core::Result<()>| result.unwrap_err().outcome();
+    assert_eq!(outcome(first.apply()), Outcome::NotFound, "no base image");
+    let accounts = "root:x:0:0::/:/usr/bin/bash\nowner:x:1000:1000::/:/usr/bin/bash\n";
+    std::fs::write(at("etc/passwd"), accounts).unwrap();
+    std::fs::write(at("etc/group"), "owner:x:1000:\n").unwrap();
+    let mut live = first.clone();
+    live.root = "/".into();
+    assert_eq!(outcome(live.apply()), Outcome::Malformed);
+    // What was proved of systemd's services says nothing about containers.
+    let other = made("contained-one", 1, CONSTRUCTION);
+    assert_eq!(outcome(other.apply()), Outcome::SignatureInvalid);
+
+    made("contained-one", 1, own).apply().unwrap();
+    let mut next = made("contained-two", 2, own);
+    next.release_trust = None;
+    next.apply().unwrap();
+    let program = std::fs::read(at("opt/ratatoskr/rtkd")).unwrap();
+    assert_eq!(program, b"contained-two");
+    let accounts = std::fs::read_to_string(at("etc/passwd")).unwrap();
+    for name in ["rtk-custodian:", "rtk-endpoint:"] {
+        assert!(accounts.lines().any(|line| line.starts_with(name)));
+    }
+    assert!(at("etc/ratatoskr/conformance.rce").is_file());
+    for absent in [
+        "etc/ratatoskr/credentials",
+        "etc/ratatoskr/operator",
+        "etc/systemd",
+    ] {
+        assert!(!at(absent).exists(), "{absent}");
+    }
+    next.container = false;
+    assert_eq!(outcome(next.apply()), Outcome::PolicyDenied);
 }
 
 fn image() {

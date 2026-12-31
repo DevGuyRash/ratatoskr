@@ -58,7 +58,7 @@ On Linux and macOS the same installer can add a [separately released gateway](..
 The custodian states SC-2, and it is in force only while all of the following hold. Both sides check again at every call and otherwise report SC-3 and refuse S2 uses; `rtk --service endpoint daemon status` says which one fails.
 
 - The receipt records a finished installation, and every file it lists is unchanged and root's alone.
-- The service and custodian run the installed programs outside a container. The custodian runs under its designated account and keeps its keys private to it.
+- The service and custodian run the installed programs outside a container, or [each in one of its own](#containers). The custodian runs under its designated account and keeps its keys private to it.
 - A `ConformanceRecord` under the threshold of the release signers says the harness proved `linux-system-service-identity` with exactly this build (§25 F2).
 - The digest of the custodian's conformance statement is in the custodian key's KT entry. The endpoint certifies the key, its identity authority publishes it, and the endpoint reads it back.
 
@@ -73,6 +73,35 @@ The service starts nothing in the operator's session, so an agent that a message
 Set `confined = true` for an agent on macOS or in a Windows system install, and it runs in a Linux virtual machine without a network. Install Apple's `container` or WSL 2.9.3 and [build the image](../../docs/notes/agent-machines.md#the-image) first; without them the agent isn't started, and `rtk adapter status` says what is missing. On Windows the starter reads `%APPDATA%\ratatoskr\agents.toml`. This has not been run on either system.
 
 The installers on macOS and Windows register the starter for the operator, start it at once if they are logged in and remove it with the installation. On macOS it is `/Library/LaunchAgents/org.ratatoskr.rtkd-starter.plist`, which ends at once for every other account, and on Windows the task `\Ratatoskr\agent-starter`.
+
+## Containers
+
+The custodian earns SC-2 in containers only when it has one of its own (PRD §17.5). In one container with the endpoint the class is SC-3, and `daemon status` says why. [`packaging/container`](../../packaging/container) has the image and the compose file, for Docker and for Podman. This has not run yet.
+
+Put `rtkd`, `rtk`, `release.rce`, `release-trust.rce` and `conformance.rce` of one release into a directory, here `release`, and use `podman` or `docker`:
+
+```sh
+podman build --file packaging/container/Containerfile --tag localhost/ratatoskr release
+podman compose --file packaging/container/compose.yaml up --detach
+podman compose --file packaging/container/compose.yaml exec --user operator endpoint rtk --service endpoint daemon status
+```
+
+The image is an offline system install (`rtkd install --system --container --root DIR`) with the accounts, the programs and the signed records. It holds no seed or key, so you can give it to somebody else. A first container makes the directories and seeds on the volumes, and ends. The custodian and the endpoint then run under their own accounts, without privileges and with a read-only file system.
+
+SC-2 holds while all of this is observed. When one ends, the next use of a secret is refused, and `daemon status` names the reason:
+
+- Each side sees the other under its own account and cannot see its processes. Don't share a process namespace, with `pid:` or in a pod that shares one.
+- The custodian's keys are on the volume `custody`, which the endpoint's container doesn't have, under any path and not as part of a larger folder.
+- The image is unchanged, and the release signers' record for `linux-separate-container` names this build.
+- Key transparency carries the custodian's statement.
+
+Give the volume `custody` and its backups to no other container. The two sides can't see a third one that has it.
+
+Run your agents in the endpoint's container, from an image of yours that starts `FROM localhost/ratatoskr`, as the account `operator`. They are confined (X2) only if the runtime lets them make user namespaces, which Docker's default profile refuses; `rtk adapter status` then says so, and tools that need a contained secret don't start.
+
+**Upgrade.** Build the next image from the present one, with `--build-arg BASE=localhost/ratatoskr`. It then refuses a release that is older than the one it holds or that the signers withdrew. Stop the containers, copy the volumes, and start them with the new image. To go back, use the old image with the copies: a store that a new version has changed doesn't open in an old one.
+
+**Backup.** With the containers stopped, copy the volumes `custody`, `endpoint`, `seeds` and `operator` together, and keep the copy as safe as the keys that are in it. The other volumes are made again at the next start.
 
 ## macOS system install
 

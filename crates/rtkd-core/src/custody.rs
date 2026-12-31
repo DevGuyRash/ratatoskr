@@ -778,6 +778,10 @@ pub struct CustodianInfo {
     pub t_cell: rtk_custodian::TCellStatus,
     /// The cores its L cells run on, which no E cell may run on (§7.11 T-CELL).
     pub cell_cores: Vec<usize>,
+    /// In a container of its own: the volume its keys are on, by which its client knows that it has
+    /// not mounted the same (§17.5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume: Option<String>,
 }
 impl CustodianInfo {
     /// Why veiled use is unavailable here, when it is.
@@ -1933,6 +1937,7 @@ impl RemoteCustodian {
                 reason: "T-CELL unavailable: veiled cells run beside a custodian on this host, and this daemon's custodian is remote".to_owned(),
             },
             cell_cores: Vec::new(),
+            volume: None,
         })
     }
 }
@@ -2146,6 +2151,10 @@ fn describe(custodian: &Custodian) -> Result<CustodianInfo> {
         conformance: custodian.statement().map_err(domain)?,
         t_cell: custodian.t_cell(),
         cell_cores: custodian.cell_cores(),
+        #[cfg(target_os = "linux")]
+        volume: crate::service::container::custody_volume(),
+        #[cfg(not(target_os = "linux"))]
+        volume: None,
     })
 }
 

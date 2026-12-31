@@ -460,7 +460,7 @@ What was only shown against stand-ins is in the [release notes](RELEASE-NOTES.md
 
 ## Secrets and custodians
 
-- **Deployment assurance** (§7.11, §17.5, §25 F2). A separate container has no verified SC-2 construction here. Use a qualifying system install or a remote custodian. The installed services have no vendor-backed measured key release or renewal. They report declared custody and cannot satisfy a requirement for attestation.
+- **Deployment assurance** (§7.11, §17.5, §25 F2). A custodian in [a container of its own](../crates/rtkd-core/README.md#containers) is written and has not run with Docker or Podman. An agent in a sibling container whose only network is the gate (X2) is not built: in containers X2 needs a runtime that allows nested namespaces. The installed services have no vendor-backed measured key release or renewal. They report declared custody and cannot satisfy a requirement for attestation.
 
 - **Deployment limits of shared credentials** (PRD §7.11; `rtkd-core/src/ops/secret/recipients.rs`, `rtkd-core/src/secret_reception.rs`). Each has a typed refusal. *By hand:* give each person or agent a credential of its own.
   - **Two people with ordinary installs share once a release is signed for it** (PRD §17.5 "Linux, user install"). The receiving one needs every agent confined and the release signers' record for its exact build, and none was signed yet. The [proof run](../crates/rtk-e2e/tests/user_install.rs) and the journey (`ordinary_installs_share_a_secret_while_every_agent_is_confined`) are written, not run. macOS and Windows have no such construction: a recipient there needs a system install.
