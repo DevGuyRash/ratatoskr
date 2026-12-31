@@ -188,6 +188,9 @@ pub struct Topology {
 impl Topology {
     /// Whether the observed settings meet C3's durability gate.
     pub fn durability(&self) -> Durability {
+        if !self.flushes {
+            return Durability::Unflushed;
+        }
         let sync = matches!(self.synchronous_commit.as_str(), "on" | "remote_apply");
         if self.server_major >= 17
             && sync
@@ -453,7 +456,7 @@ async fn read_primary(client: &Pooled) -> StoreResult<(Durability, bool)> {
     let topology = parse_topology(&row)?;
     let seen: bool = row.get(4);
     let replicated = row.get::<_, bool>(5) || !topology.synchronous_standby_names.trim().is_empty();
-    let durability = if seen || replicated {
+    let durability = if seen || replicated || !topology.flushes {
         topology.durability()
     } else {
         Durability::Standalone
@@ -2250,7 +2253,7 @@ fn warn_unflushed(topology: &Topology) {
         rtk_env::note!(
             Warn,
             rtk_env::log::Step::Storage,
-            "this PostgreSQL server runs with fsync or full_page_writes off: a power cut can take back or damage what it acknowledged. Turn both on"
+            "this PostgreSQL server runs with fsync or full_page_writes off: acknowledged writes may be lost on a crash. Neither E1 on this primary nor independent journals on this server qualify. Turn both on"
         );
     }
 }

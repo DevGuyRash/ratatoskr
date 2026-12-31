@@ -34,8 +34,7 @@ async fn startup_observes_durability_and_refuses_cleartext_or_same_cluster_indep
         .unwrap();
     assert_eq!(primary.durability(), Durability::Standalone);
     primary.ensure_e1_available().await.unwrap();
-    // The disposable cluster runs without fsync, and the broker can say so.
-    assert!(!primary.inspect_topology().await.unwrap().flushes);
+    assert!(primary.inspect_topology().await.unwrap().flushes);
     // An offline physical standby still counts. Removing the slot afterwards
     // must not make a restart silently advertise a standalone deployment.
     let admin = cluster.connect(&db).await;
@@ -128,6 +127,62 @@ async fn startup_observes_durability_and_refuses_cleartext_or_same_cluster_indep
         .durability(),
         Durability::AsyncOnly
     );
+}
+
+#[tokio::test]
+async fn a_crash_can_lose_acknowledged_writes_even_without_failover() {
+    let mut cluster = match PgCluster::start().await {
+        Ok(c) => c,
+        Err(skip) => return skip.report(),
+    };
+    let tls = support::TlsPools::configure(&mut cluster).await;
+    let db = cluster.create_database().await;
+    let primary = PostgresPrimaryStore::from_pool(tls.pool(cluster.config(&db), 2))
+        .await
+        .unwrap();
+    let admin = cluster.connect(&db).await;
+    let space = SpaceId::from_bytes([15; 16]);
+    let lease = SequencerLease::new(Generation(1), BrokerId::from_bytes([15; 32]));
+    primary
+        .advance_generation(space, lease.generation, lease.holder)
+        .await
+        .unwrap();
+    for setting in ["fsync", "full_page_writes"] {
+        for enabled in [false, true] {
+            let value = if enabled { "on" } else { "off" };
+            admin
+                .batch_execute(&format!("ALTER SYSTEM SET {setting} = {value}"))
+                .await
+                .unwrap();
+            admin
+                .batch_execute("SELECT pg_reload_conf()")
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while primary.inspect_topology().await.unwrap().flushes != enabled {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .unwrap();
+            let mut tx = primary.sequenced(space, lease).await.unwrap();
+            if enabled {
+                tx.require_e1().await.unwrap();
+                tx.commit().await.unwrap();
+            } else {
+                let mode = primary.primary_durability().await.unwrap();
+                assert_eq!(mode.label(), "acknowledged writes may be lost on a crash");
+                assert_eq!(
+                    tx.require_e1().await.unwrap_err().outcome(),
+                    Outcome::CapabilityAbsent
+                );
+                assert!(tx.commit().await.is_err());
+                let mut observed = primary.inspect_topology().await.unwrap();
+                observed.synchronous_standby_names = "ANY 1 (s1,s2)".into();
+                assert_eq!(observed.durability(), Durability::Unflushed);
+            }
+        }
+    }
 }
 
 #[tokio::test]

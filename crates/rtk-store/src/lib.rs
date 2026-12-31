@@ -121,7 +121,7 @@ pub enum StoreError {
     #[error("committed; endpoint WAL checkpoint pending")]
     CommittedCheckpointPending,
     /// E1 exactly-once is unavailable on asynchronous replication (§19).
-    #[error("E1 unavailable: acknowledged writes may be lost on failover")]
+    #[error("E1 unavailable: acknowledged writes may be lost")]
     E1Unavailable,
     #[error("outcome-unknown: evidence-gap")]
     EvidenceGap,
@@ -496,12 +496,14 @@ pub enum Durability {
     SynchronousQuorum,
     /// Acknowledged writes may be lost on failover; E1 is unavailable.
     AsyncOnly,
+    /// The server can lose acknowledged writes even without a failover.
+    Unflushed,
 }
 
 impl Durability {
     /// Whether this deployment can commit transactional internal effects.
     pub const fn supports_e1(self) -> bool {
-        !matches!(self, Self::AsyncOnly)
+        !matches!(self, Self::AsyncOnly | Self::Unflushed)
     }
 
     /// Reject operations that depend on E1 when the deployment cannot provide it.
@@ -520,6 +522,7 @@ impl Durability {
             Self::Standalone => "no replication observed; local durability only",
             Self::SynchronousQuorum => "synchronous quorum",
             Self::AsyncOnly => "acknowledged writes may be lost on failover",
+            Self::Unflushed => "acknowledged writes may be lost on a crash",
         }
     }
 }
