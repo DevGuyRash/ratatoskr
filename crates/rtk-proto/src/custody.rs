@@ -26,10 +26,20 @@ pub struct UseGrants {
     pub devices: BTreeSet<DeviceId>,
     /// Who may take a right or a role away here. Anybody else's word on that is void.
     pub editors: BTreeMap<PrincipalId, Option<Timestamp>>,
-    /// The devices that granted something above to a member and have to stay in the space for it.
-    pub rests_on: BTreeMap<PrincipalId, BTreeSet<DeviceId>>,
+    /// Who granted something above to a member. It ends when they leave.
+    pub rests_on: BTreeMap<PrincipalId, BTreeSet<Behind>>,
+    /// The last control taken in here that [`changes_authority`], 0 where there was none.
+    pub changed: Seq,
     /// Hides the rights from a broker enumerating possible assignments.
     pub policy_signature: rtk_crypto::Signature,
+}
+
+/// Who stands behind a grant: its issuer, and the issuer's device where the grant is signed with a
+/// key of that device's own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct Behind {
+    pub issuer: PrincipalId,
+    pub device: Option<DeviceId>,
 }
 
 impl UseGrants {
@@ -77,6 +87,9 @@ pub struct Shift {
     /// Everybody who held one of those rights by what the control changes, and everybody whose
     /// right rests on theirs. Nobody of them uses a secret until new grants say what is left.
     pub loses: BTreeSet<PrincipalId>,
+    /// The last such control its sender had taken in. Whom a later one gave something is not
+    /// named in `loses`.
+    pub seen: Seq,
     /// Whether somebody may hold more than before. Only new grants say who.
     pub gives: bool,
     /// What the space asks before an external effect from here on.

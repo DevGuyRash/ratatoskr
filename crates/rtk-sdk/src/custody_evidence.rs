@@ -6,11 +6,14 @@
 //! sends what it stands for to the members as a sealed control, because nobody can work out later
 //! what held at an earlier position. Each device keeps those it received and shows its custodian
 //! the one the sequencer's signed page names.
+use crate::SpacePolicy;
 use crate::endpoint::Ctx;
 use crate::space::SpaceRecord;
 use crate::{Endpoint, Result, SdkError};
 use rtk_broker::SpacePolicy as BrokerPolicy;
-use rtk_proto::custody::{AttemptProof, EffectOpening, GrantAnchor, Openings, UseGrants};
+use rtk_proto::custody::{
+    ApprovalNeed, AttemptProof, Behind, EffectOpening, GrantAnchor, Openings, Shift, UseGrants,
+};
 use rtk_proto::{Payload, Signed, UseEffect, UseRequest};
 use rtk_types::{Outcome, PrincipalId, Seq, SpaceId, Timestamp};
 use std::collections::{BTreeMap, BTreeSet};
@@ -92,6 +95,36 @@ fn grants(ctx: &mut Ctx<'_>, record: &SpaceRecord) -> Result<UseGrants> {
             .map(|principal| (*principal, policy.runs_out(*principal, &[right], now)))
             .collect()
     };
+    let mut editors: BTreeMap<_, _> = policy
+        .rights
+        .keys()
+        .filter(|principal| {
+            EDITING
+                .iter()
+                .any(|right| policy.holds_at(**principal, right, now))
+        })
+        .map(|principal| (*principal, policy.runs_out(*principal, &EDITING, now)))
+        .collect();
+    editors.insert(policy.creator, None);
+    let mut rests_on: BTreeMap<PrincipalId, BTreeSet<Behind>> = BTreeMap::new();
+    for principal in policy.rights.keys() {
+        for issuance in policy.live_issuances(*principal, now) {
+            let needed = issuance.grants.iter().any(|grant| {
+                HELD.iter().any(|right| {
+                    rtk_policy::Right::new(*right).is_ok_and(|asked| grant.right.covers(&asked))
+                        && !policy.exercises(*principal, right, now)
+                })
+            });
+            if needed {
+                rests_on.entry(*principal).or_default().insert(Behind {
+                    issuer: issuance.issuer,
+                    device: (!crate::capability::under_space(policy, issuance))
+                        .then_some(issuance.device),
+                });
+            }
+        }
+    }
+    let changed = seen(ctx, record.space)?;
     Ok(UseGrants {
         generation: policy.generation,
         users: holders("secret:use"),
@@ -105,8 +138,176 @@ fn grants(ctx: &mut Ctx<'_>, record: &SpaceRecord) -> Result<UseGrants> {
             .into_iter()
             .map(|member| member.device)
             .collect(),
+        editors,
+        rests_on,
+        changed,
         policy_signature: record.policy_statement.signature,
     })
+}
+
+/// The last control that changes who may do what which this device applied in `space`.
+fn seen(ctx: &Ctx<'_>, space: SpaceId) -> Result<Seq> {
+    let listed: Option<Listed> = ctx.tx.get(LISTED, space.as_bytes())?;
+    Ok(listed.and_then(|listed| listed.authority).unwrap_or(Seq(0)))
+}
+
+/// The rights a custodian asks about.
+const HELD: [&str; 4] = ["secret:use", "secret:share", "approval:sign", "andon"];
+/// Those that let somebody take another's away.
+const EDITING: [&str; 4] = ["space:admin", "role:create", "role:edit", "grant:issue"];
+fn asked() -> impl Iterator<Item = &'static str> {
+    HELD.into_iter().chain(EDITING)
+}
+
+/// Put what the change of authority `payload` does to the rights a custodian asks about in front of
+/// its body, for the custodians of the space (§7.11). They cannot work it out: they hold neither the
+/// roles nor the policy.
+pub(crate) fn tell(ctx: &Ctx<'_>, record: &SpaceRecord, payload: &mut Payload) -> Result<()> {
+    let Some((name, body)) = crate::state_control::of(payload)
+        .filter(|(name, _)| crate::state_control::changes_authority(name))
+    else {
+        return Ok(());
+    };
+    // Without it a custodian waits for new grants.
+    let Some(shift) = shift(ctx, record, name, body)? else {
+        return Ok(());
+    };
+    let told = shift.wrap(body)?;
+    if let Payload::Control(rtk_proto::ControlPayload::Domain { body, .. }) = payload {
+        *body = told;
+    }
+    Ok(())
+}
+
+/// What the change `name` does. Everybody whose right hangs on what it takes counts as losing it, even
+/// where another role still confers the same: somebody else may be taking that one at this moment.
+/// None where this device cannot tell whom it concerns.
+fn shift(ctx: &Ctx<'_>, record: &SpaceRecord, name: &str, body: &[u8]) -> Result<Option<Shift>> {
+    use crate::governance::{Conferral, GrantIssuance, RoleEdit, RoleMutation};
+    let now = ctx.now;
+    let mut shift = Shift {
+        seen: seen(ctx, record.space)?,
+        ..Shift::default()
+    };
+    // This device's own earlier changes may be on their way still, and may yet be refused.
+    let mut ahead = record.policy.clone();
+    for change in crate::outbox::open_changes(ctx.tx, record.space)? {
+        if let Some((name, body)) = crate::state_control::of(&change) {
+            crate::governance::anticipate(&mut ahead, name, body)?;
+        }
+    }
+    let concerns = |rights: &BTreeSet<rtk_policy::Right>| {
+        asked().any(|right| crate::governance::covers(rights, right))
+    };
+    for policy in [&record.policy, &ahead] {
+        let mut ends_grants = false;
+        match name {
+            crate::governance::ROLE_CONTROL => {
+                let edit = rtk_codec::from_slice::<Conferral<RoleEdit>>(body)?
+                    .statement
+                    .statement;
+                ends_grants = edit.mutation == RoleMutation::ReplaceAuthority;
+                let mut after = policy.clone();
+                crate::governance::anticipate(&mut after, name, body)?;
+                let old = policy.conferred_by(&edit.role, now);
+                let new = after.conferred_by(&edit.role, now);
+                let held = policy.roles.get(&edit.role).map(|signed| &signed.statement);
+                let ends =
+                    |edit: &RoleEdit| edit.expires.unwrap_or(Timestamp::from_millis(u64::MAX));
+                let sooner = held.is_some_and(|held| ends(&edit) < ends(held));
+                let taken: BTreeSet<_> = old
+                    .iter()
+                    .filter(|right| sooner || !new.iter().any(|new| new.covers(right)))
+                    .cloned()
+                    .collect();
+                let narrowed = concerns(&taken);
+                let conferred = concerns(&old);
+                shift.loses.extend(policy.rights.keys().filter(|principal| {
+                    let dropped = conferred
+                        && held.is_some_and(|held| held.holders.contains(principal))
+                        && !edit.holders.contains(principal);
+                    dropped
+                        || narrowed
+                            && policy
+                                .roles_of(**principal, Some(now))
+                                .any(|role| role.role == edit.role)
+                }));
+                shift.gives |= concerns(&new)
+                    && held.is_none_or(|held| {
+                        !edit.holders.is_subset(&held.holders)
+                            || !new.is_subset(&old)
+                            || ends(&edit) > ends(held)
+                    });
+            }
+            crate::governance::GRANT_CONTROL => {
+                rtk_codec::from_slice::<Conferral<GrantIssuance>>(body)?;
+                shift.gives = true;
+            }
+            crate::governance::GRANT_REVOKE_CONTROL => {
+                let mut after = policy.clone();
+                crate::governance::anticipate(&mut after, name, body)?;
+                let ended: BTreeSet<_> = policy
+                    .grants
+                    .iter()
+                    .filter(|grant| !after.grants.contains(grant))
+                    .filter_map(|grant| grant.statement.grantee())
+                    .collect();
+                if ended.is_empty() {
+                    return Ok(None);
+                }
+                shift.loses.extend(ended);
+            }
+            crate::authority::CONTROL | crate::space_management::CONTROL => {
+                let after = if name == crate::authority::CONTROL {
+                    let mut after = policy.clone();
+                    crate::governance::anticipate(&mut after, name, body)?;
+                    after.generation = rtk_types::Generation(policy.generation.0.saturating_add(1));
+                    after
+                } else {
+                    crate::space_management::after(policy, body)?
+                };
+                shift.approvals = Some(ApprovalNeed {
+                    generation: after.generation,
+                    on_e3: after.policy.approvals_on_e3,
+                    threshold: after.approval_threshold.max(1),
+                });
+                // Without roles and grants, which these change nothing of.
+                let bare = |policy: &SpacePolicy| {
+                    let mut bare = policy.clone();
+                    bare.roles.clear();
+                    bare.grants.clear();
+                    bare
+                };
+                let (was, is) = (bare(policy), bare(&after));
+                for principal in policy.rights.keys() {
+                    for right in asked() {
+                        let of = |policy: &SpacePolicy| {
+                            (
+                                policy.holds_at(*principal, right, now),
+                                policy.permitted(*principal, right),
+                            )
+                        };
+                        let ((held, free), (holds, frees)) = (of(&was), of(&is));
+                        if held && !holds || free && !frees {
+                            shift.loses.insert(*principal);
+                        }
+                        shift.gives |= holds && !held || frees && !free;
+                    }
+                }
+            }
+            _ => return Ok(None),
+        }
+        // A grant ends with its issuer's right to what it grants.
+        let granted: Vec<_> = policy
+            .grants
+            .iter()
+            .map(|grant| &grant.statement)
+            .filter(|grant| ends_grants || shift.loses.contains(&grant.issuer))
+            .filter_map(GrantIssuance::grantee)
+            .collect();
+        shift.loses.extend(granted);
+    }
+    Ok(Some(shift))
 }
 
 /// The grants to sign anew where those in `policy` no longer say what holds, and their digest. Only
@@ -206,10 +407,11 @@ pub(crate) fn openings(
             && let Some(padded) = crate::receive::as_sent(&mark.header.statement, &body)
         {
             controls.insert(mark.seq, serde_bytes::ByteBuf::from(padded.to_vec()));
-        } else {
+        } else if mark.seq > head.anchor.statement.through {
             // It may be a stop that this device has yet to read.
             return Ok(Err(Unknown));
         }
+        // An older one may be from before this device came in, or deleted. The custodian judges that.
     }
     Ok(Ok(Some(Box::new(Openings { grants, controls }))))
 }

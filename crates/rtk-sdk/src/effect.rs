@@ -34,6 +34,7 @@ use rtk_delivery::{
     LookupResult, ReconcilerDecision, RecoveryAction, SignerBinding, classify_operation,
 };
 use rtk_net::{Destination, HttpRequest, Limits, Network, SendProgress};
+use rtk_proto::custody::bound_target;
 use rtk_proto::{
     ApprovalDigest, AttemptEvent, AttemptRecord, ControlPayload, DisclosedObject, DisclosureIntent,
     DisclosurePath, EvidenceEvent, ExtKey, LedgerId, OutcomeRecord, OutcomeStatus, Payload,
@@ -1120,6 +1121,7 @@ impl EffectRunner {
                         record_position: None,
                         commit: None,
                         target: None,
+                        uses: None,
                         attempts: Vec::new(),
                         call_started: None,
                         not_sent: None,

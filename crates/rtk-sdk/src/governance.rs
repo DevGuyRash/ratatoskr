@@ -2125,6 +2125,23 @@ impl SpacePolicy {
         )
     }
 
+    /// What holding `role` confers at `now`, by itself and by its parents.
+    pub(crate) fn conferred_by(&self, role: &str, now: Timestamp) -> BTreeSet<Right> {
+        let mut rights = BTreeSet::new();
+        let mut seen = BTreeSet::new();
+        let mut pending = vec![role];
+        while let Some(name) = pending.pop() {
+            if let Some(edit) = self.roles.get(name).map(|signed| &signed.statement)
+                && edit.expires.is_none_or(|end| now < end)
+                && seen.insert(name)
+            {
+                rights.extend(edit.rights.iter().cloned());
+                pending.extend(edit.parents.iter().map(String::as_str));
+            }
+        }
+        rights
+    }
+
     /// Whether `principal` left the space since `role`'s current version named it as a holder.
     pub(crate) fn lapsed(&self, role: &str, principal: PrincipalId) -> bool {
         self.departed

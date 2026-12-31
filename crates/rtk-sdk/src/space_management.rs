@@ -1354,6 +1354,12 @@ fn raised_floor(
         .then_some(rtk_proto::StateChange::RaiseRetentionFloor(floor)))
 }
 
+/// The policy that the change `body` makes of `current`.
+pub(crate) fn after(current: &SpacePolicy, body: &[u8]) -> Result<SpacePolicy> {
+    let change: Change = rtk_codec::from_slice(body)?;
+    Ok(keep_governance(current, change.policy))
+}
+
 pub(crate) fn apply(
     ctx: &mut Ctx<'_>,
     space: SpaceId,

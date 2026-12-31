@@ -1975,7 +1975,6 @@ impl Sink<'_> {
         slot: rtk_webhooks::workers::Permit,
     ) -> CallResult {
         let round = self.round;
-        let config = self.hook.registration.config();
         let Some(custody) = round.custody else {
             self.stopped(Outcome::CapabilityAbsent);
             return CallResult::NotSent;

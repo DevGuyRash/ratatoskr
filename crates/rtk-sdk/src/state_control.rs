@@ -149,11 +149,17 @@ fn is_call_control(_: &str) -> bool {
     false
 }
 
-/// The name and body of the state control `payload` is, if it is one.
+/// The name and body of the state control `payload` is, if it is one. What a change of authority says
+/// to the custodians in front of its body ([`crate::custody_evidence::shift`]) says nothing to members.
 pub(crate) fn of(payload: &Payload) -> Option<(&str, &[u8])> {
     match payload {
         Payload::Control(ControlPayload::Domain { name, body }) if is_named(name) => {
-            Some((name, body))
+            let own = match rtk_proto::custody::Shift::split(body) {
+                Ok((_, own)) if changes_authority(name) => own,
+                // One that is malformed is no body either, and is refused as that.
+                _ => body,
+            };
+            Some((name, own))
         }
         _ => None,
     }

@@ -1225,7 +1225,7 @@ impl<T: PlatformTransport, G: BoundaryChecks> ExternalSystem for System<'_, T, G
     async fn lookup(&self, _: &EffectPermit) -> LookupAnswer {
         LookupAnswer::Unknown
     }
-    async fn uses(&self, _: Option<LedgerId>, _: &str, _: &[u8]) -> Option<[u8; 32]> {
+    async fn uses(&self, _: Option<rtk_proto::LedgerId>, _: &str, _: &[u8]) -> Option<[u8; 32]> {
         let request = self
             .transport
             .request(self.delivery, self.registration)

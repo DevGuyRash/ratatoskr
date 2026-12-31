@@ -1234,6 +1234,7 @@ pub(crate) fn queue_checked(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<O
     crate::mention::prepare(ctx, &mut compose)?;
     let record = space::load(ctx.tx, compose.space)?;
     space::require_sendable(&record)?;
+    crate::custody_evidence::tell(ctx, &record, &mut compose.payload)?;
     check_mechanisms(
         ctx,
         &record,
@@ -1830,7 +1831,7 @@ pub(crate) fn commit_basis(
 }
 
 /// This device's own changes of authority in `space` that are still on their way, oldest first.
-fn open_changes(tx: &Tx<'_>, space: SpaceId) -> Result<Vec<Payload>> {
+pub(crate) fn open_changes(tx: &Tx<'_>, space: SpaceId) -> Result<Vec<Payload>> {
     let mut changes = Vec::new();
     for (key, ()) in tx.scan::<()>(kind::OUTBOX_OPEN, space.as_bytes())? {
         let Some(entry) = tx.get::<OutboxEntry>(kind::OUTBOX, &key)? else {
@@ -2592,9 +2593,12 @@ fn send_audit(
     // Fences and disclosure intents cannot establish either decision.
     let key = ctx.inner.keys().signing().verifying_key();
     Ok(match payload {
-        Payload::Control(rtk_proto::ControlPayload::Domain { name, body })
+        Payload::Control(rtk_proto::ControlPayload::Domain { name, .. })
             if name == crate::governance::GRANT_CONTROL =>
         {
+            let Some((_, body)) = crate::state_control::of(payload) else {
+                return Ok(None);
+            };
             let issued: crate::governance::Conferral<crate::governance::GrantIssuance> =
                 rtk_codec::from_slice(body)?;
             let grant = issued.statement.verify(&key)?;

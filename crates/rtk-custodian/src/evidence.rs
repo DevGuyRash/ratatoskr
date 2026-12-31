@@ -22,8 +22,8 @@ use rtk_crypto::VerifyingKey;
 use rtk_delivery::{ApprovalBook, ApprovalCandidate, ApprovalContext};
 use rtk_proto::custody::{
     ADMISSIONS_ENDED_CONTROL, ANDON_CONTROL, Andon, AndonScope, AttemptProof, ControlMark,
-    CustodyHead, CustodyMember, LEGACY_ANDON_CONTROL, Openings, Shift, UseGrants, change,
-    changes_authority, holds,
+    CustodyHead, CustodyMember, GrantAnchor, LEGACY_ANDON_CONTROL, Openings, Shift, UseGrants,
+    change, changes_authority, holds,
 };
 use rtk_proto::{ControlPayload, Payload, UseEffect};
 use rtk_secrets::policy::Parameter;
@@ -73,6 +73,8 @@ pub(crate) struct Watch {
     /// Those by somebody who may have gained the right after the grants of their time. The next
     /// grants tell.
     unsure: BTreeMap<Seq, Act>,
+    /// The grants whose signature was checked last. They stand when their signer has left.
+    signed: Option<GrantAnchor>,
     /// The last control taken in. The next page starts behind it.
     pub(crate) through: Seq,
 }
@@ -110,13 +112,20 @@ impl Authority {
         now: Timestamp,
     ) -> Result<(Option<Self>, Watch)> {
         let anchor = &head.anchor.statement;
-        let issuer = head
-            .members
-            .get(&anchor.issuer)
-            .ok_or_else(|| Error::new(Outcome::PolicyInputStale, "grants of a former member"))?;
-        head.anchor
-            .verify(&issuer.key)
-            .map_err(|_| Error::new(Outcome::SignatureInvalid, "grants signature"))?;
+        match head.members.get(&anchor.issuer) {
+            Some(issuer) => {
+                head.anchor
+                    .verify(&issuer.key)
+                    .map_err(|_| Error::new(Outcome::SignatureInvalid, "grants signature"))?;
+            }
+            None if watch.as_ref().and_then(|watch| watch.signed.as_ref()) == Some(anchor) => {}
+            None => {
+                return Err(Error::new(
+                    Outcome::PolicyInputStale,
+                    "grants of a former member",
+                ));
+            }
+        }
         if anchor.space != space
             || shown.grants.digest().map_err(|_| Outcome::Malformed)? != anchor.grants
         {
@@ -129,9 +138,11 @@ impl Authority {
             raised: BTreeMap::new(),
             operators: BTreeMap::new(),
             unsure: BTreeMap::new(),
+            signed: None,
             through: anchor.through,
         });
         let seen = watch.through;
+        watch.signed = Some(anchor.clone());
         let mut authority = Self {
             lost: gone(&shown.grants, &head.members, anchor.through),
             grants: shown.grants,
@@ -162,7 +173,8 @@ impl Authority {
                 );
             }
         }
-        let mut widened = false;
+        // The controls since the grants that may have given somebody something, and by which device.
+        let mut gave: Vec<(Seq, DeviceId)> = Vec::new();
         let mut lost_before = BTreeSet::new();
         for mark in &head.controls {
             if mark.header.statement.space != space {
@@ -205,7 +217,9 @@ impl Authority {
                 // The grants already say what an earlier one left. Who could lift a stop until
                 // then lost that at its place.
                 if current {
-                    widened |= authority.shifts(mark, &body, widened);
+                    if authority.shifts(mark, &body, &gave) {
+                        gave.push((mark.seq, mark.header.statement.sender_device));
+                    }
                 } else if mark.seq > seen
                     && let Ok((Some(shift), _)) = Shift::split(&body)
                 {
@@ -225,6 +239,7 @@ impl Authority {
                 control,
                 state,
             };
+            let widened = !gave.is_empty();
             // Whoever these grants name is believed, and of whoever the last ones named what came
             // before these. A stop counts from anybody who may have the right.
             let named = holds(&authority.grants.operators, mark.sender, mark.at);
@@ -285,15 +300,21 @@ impl Authority {
 
     /// Take away what the control `mark` took, by what it says itself. Returns whether somebody may
     /// hold more than the grants say from here on.
-    fn shifts(&mut self, mark: &ControlMark, body: &[u8], widened: bool) -> bool {
+    fn shifts(&mut self, mark: &ControlMark, body: &[u8], gave: &[(Seq, DeviceId)]) -> bool {
         // Members ignore a change by somebody who may not make it. Who gained that is not known.
-        if !widened && !holds(&self.grants.editors, mark.sender, mark.at) {
+        if gave.is_empty() && !holds(&self.grants.editors, mark.sender, mark.at) {
             return false;
         }
         let Ok((Some(shift), _)) = Shift::split(body) else {
             self.unclear = true;
             return true;
         };
+        // Its sender did not know yet who else holds what it took.
+        let device = mark.header.statement.sender_device;
+        self.unclear |= self.grants.changed > shift.seen
+            || gave
+                .iter()
+                .any(|(seq, by)| *seq > shift.seen && *by != device);
         self.lost.extend(shift.loses);
         if let Some(need) = shift.approvals {
             // What is asked for less counts once the grants say so.
@@ -468,17 +489,23 @@ fn gone(
         })
         .copied()
         .collect();
-    lost.extend(
-        grants
-            .rests_on
-            .iter()
-            .filter(|(_, devices)| {
-                devices
-                    .iter()
-                    .any(|device| !members.get(device).is_some_and(stayed))
+    let granted: Vec<_> = grants
+        .rests_on
+        .iter()
+        .filter(|(_, behind)| {
+            behind.iter().any(|behind| {
+                lost.contains(&behind.issuer)
+                    || !members
+                        .values()
+                        .any(|member| member.principal == behind.issuer && stayed(member))
+                    || behind
+                        .device
+                        .is_some_and(|device| !members.get(&device).is_some_and(stayed))
             })
-            .map(|(principal, _)| *principal),
-    );
+        })
+        .map(|(principal, _)| *principal)
+        .collect();
+    lost.extend(granted);
     lost
 }
 
