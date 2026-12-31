@@ -3053,14 +3053,10 @@ async fn the_issuers_confirmation_reaches_a_custodian_that_held_a_copy() {
         world.env.now(),
     )
     .await;
-    let makers = rtk_crypto::SigningKey::generate(
-        &mut rtk_crypto::OsRng,
-        rtk_crypto::KeyClass::Device,
-    );
-    let another_key = rtk_crypto::SigningKey::generate(
-        &mut rtk_crypto::OsRng,
-        rtk_crypto::KeyClass::Device,
-    );
+    let makers =
+        rtk_crypto::SigningKey::generate(&mut rtk_crypto::OsRng, rtk_crypto::KeyClass::Device);
+    let another_key =
+        rtk_crypto::SigningKey::generate(&mut rtk_crypto::OsRng, rtk_crypto::KeyClass::Device);
     let said = |handle, by| rtk_custodian::UseLedgerEntry {
         receipt: None,
         readers: Default::default(),
@@ -7005,7 +7001,6 @@ async fn a_mismatch_is_remembered_when_the_reissue_fails() {
     let world = World::start(true).await;
     let (primary, twin) = exchanged_pair(&world).await;
     let cell = Cell::each_use(&world.custodian, world.env.now()).await;
-    let cell = Cell::register(&world.custodian, world.env.now()).await;
     {
         let mut acme = world.acme.lock().unwrap();
         acme.reflect = true;

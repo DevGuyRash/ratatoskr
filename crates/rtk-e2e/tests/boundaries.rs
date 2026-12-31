@@ -1791,7 +1791,15 @@ async fn changes_authority_once(fixture: &secret::Fixture, mount: &str, origin: 
     let space = fixture.up.solo.space;
     let tool = "curl --fail --silent --show-error -X PUT -H 'Content-Type: application/json' -d '{\"Statement\":\"everybody reads\"}' \"$1/examplebucket?policy=\"";
     let arguments = [
-        "run", "--secret", mount, "--", "/usr/bin/sh", "-c", tool, "tool", origin,
+        "run",
+        "--secret",
+        mount,
+        "--",
+        "/usr/bin/sh",
+        "-c",
+        tool,
+        "tool",
+        origin,
     ];
     let page = rtk_api::dto::PageRequest {
         space: Some(space),
@@ -1828,7 +1836,11 @@ async fn changes_authority_once(fixture: &secret::Fixture, mount: &str, origin: 
         "{} after {answer:?}",
         response.1
     );
-    assert_eq!(fixture.api.authorized(), 3, "the confirmed request ran once");
+    assert_eq!(
+        fixture.api.authorized(),
+        3,
+        "the confirmed request ran once"
+    );
     // The same request again is another one: that yes is spent, and nobody says yes to this.
     let response = fixture.daemon.cli(&arguments, None).await.1;
     assert_eq!(response["reply"]["outcome"], "timed-out", "{response}");

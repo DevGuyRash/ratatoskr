@@ -15,7 +15,7 @@ use rtk_secrets::CellId;
 use rtk_secrets::policy::{ControllerGrant, UsePolicy};
 use rtk_types::{
     ControllerSeparation, EnforcementClass, Generation, Outcome, PrincipalId, SecretHandle,
-    SecretHandleId, Seq, Timestamp,
+    SecretHandleId, Seq, SpaceId, Timestamp,
 };
 use serde::{Deserialize, Serialize};
 
