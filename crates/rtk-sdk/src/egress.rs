@@ -39,7 +39,9 @@ pub struct StandingPath {
     pub shortened: bool,
     pub description: String,
 }
-/// Local diagnostic recipients are visible before the member signs (§7.5).
+/// What is true of every device that runs this program, whatever its caller wrote (§7.5): it hands
+/// notices to the machine's log, and its database holds the messages it opened, readable to
+/// whoever can read that file.
 pub(crate) fn with_diagnostics(
     mut d: EgressDeclaration,
     attested: bool,
@@ -55,13 +57,13 @@ pub(crate) fn with_diagnostics(
         v.id == recipient.id || (v.kind == DestinationKind::Telemetry && v.name == recipient.name)
     });
     // The organization signed the exact declaration, including persistence.
-    if attested && (!declared || (rtk_env::log::DEVELOPMENT && !d.persists_plaintext_to_disk)) {
+    if attested && (!declared || !d.persists_plaintext_to_disk) {
         return Err(Outcome::PolicyDenied.into());
     }
     if !declared {
         d.destinations.push(recipient);
     }
-    d.persists_plaintext_to_disk |= rtk_env::log::DEVELOPMENT;
+    d.persists_plaintext_to_disk = true;
     Ok(d)
 }
 
