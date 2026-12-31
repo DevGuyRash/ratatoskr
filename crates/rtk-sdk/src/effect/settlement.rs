@@ -898,6 +898,15 @@ impl EffectRunner {
         // transport can prepare the result and sign its send generation (§4.6).
         self.endpoint
             .run_changed(move |ctx| {
+                // What comes back from an extension's call is the extension's content. A device
+                // that finishes another's call knows only the operation.
+                let made_by = match &log.made_by {
+                    Some(origin) => Some(origin.clone()),
+                    None if log.extension.is_some() => {
+                        crate::extension::origin_of(ctx, log.space, log.request)?
+                    }
+                    None => None,
+                };
                 let id = crate::ops::queue_result(
                     ctx,
                     log.space,
@@ -911,6 +920,7 @@ impl EffectRunner {
                     },
                     Some(generation),
                     None,
+                    made_by,
                 )?;
                 log.result = Some(id);
                 persist_log(ctx, &mut log)?;

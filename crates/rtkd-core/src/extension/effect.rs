@@ -30,11 +30,17 @@ use rtk_wasm::{
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use zeroize::Zeroizing;
 
+/// How often a call that provably never left is tried again in one invocation, and the first wait.
+const UNSENT_RETRIES: u32 = 3;
+const UNSENT_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
+
 /// What the endpoint admitted for one invocation. The child's effect call must match it.
 pub(crate) struct Admitted {
     pub instance: RegistrationId,
     pub generation: Generation,
     pub scope: InvocationScope,
+    /// The extension as what comes of the invocation names it (§16.2c).
+    pub origin: rtk_proto::ExtensionOrigin,
     pub message: MessageRef,
     /// The operation as the module's verified manifest defines it.
     pub operation: OperationDescriptor,
@@ -222,6 +228,10 @@ pub(super) async fn resume(
     let admitted = Admitted {
         instance: grant.instance,
         generation: grant.generation,
+        origin: rtk_proto::ExtensionOrigin {
+            operation: scope.operation.clone(),
+            module: None,
+        },
         scope,
         message: verified.message,
         operation: original,
@@ -379,7 +389,11 @@ async fn authorized(endpoint: &Endpoint, admitted: &Admitted, origin: &str) -> R
     {
         named = true;
         endpoint
-            .verified_request(admitted.scope.space, grant.source)
+            .verified_grant(
+                admitted.scope.space,
+                grant.source,
+                Some((admitted.scope.operation.to_string(), Vec::new())),
+            )
             .await
             .map_err(|error| error.outcome())?;
     }
@@ -394,6 +408,42 @@ async fn authorized(endpoint: &Endpoint, admitted: &Admitted, origin: &str) -> R
         .await
         .map_err(|error| error.outcome())?;
     Ok(())
+}
+
+/// Run an effect, and again a bounded number of times while the journal proves that nothing left
+/// (§10.2: a failure before the call is no attempt at the effect, so it is retried whatever the
+/// class). Each run journals its own attempt. The invocation's deadline ends the wait.
+async fn run_unsent<S: ExternalSystem>(
+    runner: &EffectRunner,
+    client: &BrokerClient,
+    space: rtk_types::SpaceId,
+    request: RequestId,
+    system: &S,
+    class: EffectClass,
+) -> rtk_sdk::Result<EffectOutcome> {
+    let mut wait = UNSENT_WAIT;
+    for again in 1..=UNSENT_RETRIES {
+        let result = runner.run(client, space, request, system).await;
+        let retry = class == EffectClass::E3
+            && matches!(&result, Err(error) if error.outcome() == Outcome::TargetUnavailable)
+            && runner.last_never_left(space, request).await?;
+        if !retry {
+            return result;
+        }
+        rtk_env::log::note!(
+            Info,
+            rtk_env::log::Step::Extension,
+            "extension call not sent; trying again",
+            space = space,
+            request = request,
+            again = again
+        );
+        let mut jitter = [0];
+        rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut jitter);
+        tokio::time::sleep(wait + wait * u32::from(jitter[0]) / 512).await;
+        wait *= 2;
+    }
+    runner.run(client, space, request, system).await
 }
 
 /// Perform the effect the child asked for, or refuse it. Refusal is always typed.
@@ -497,7 +547,7 @@ async fn run(
         sends: AtomicU32::new(sends),
         earlier_open: AtomicBool::new(resume.is_some()),
     };
-    let runner = EffectRunner::new(endpoint.clone());
+    let runner = EffectRunner::for_extension(endpoint.clone(), admitted.origin.clone());
     // A sink that forgets its keys before this endpoint's retries and redrives end is not E2
     // (§10.2). Nothing is journaled or sent under a class it does not have.
     let class = runner
@@ -515,7 +565,7 @@ async fn run(
     let result = if let Some((asked, _)) = resume {
         runner.resume_extension(client, asked, &system).await
     } else {
-        runner.run(client, space, request, &system).await
+        run_unsent(&runner, client, space, request, &system, class).await
     }
     .map_err(|error| error.outcome())?;
     let (status, outcome, output) = match result {

@@ -444,6 +444,9 @@ impl ExtensionInstance {
         host.check()?;
         let (value, mut host) = module.execute(host, &export)?;
         host.check()?;
+        // The value the export returns leaves the guest like any output (§16.3).
+        host.meter
+            .charge(MeterAxis::Output, std::mem::size_of_val(&value) as u64)?;
         host.meter.finish_time()?;
         if host.state_changed {
             let mut c = self.inner.control.lock().map_err(|_| Error::Host)?;

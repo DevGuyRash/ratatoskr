@@ -73,7 +73,7 @@ pub fn error_watcher() -> Result<Manifest> {
 /// output, so an invocation that is repeated after a crash reports nothing twice.
 pub(super) async fn dispatch(
     endpoint: &Endpoint,
-    operation: &ExtensionKind,
+    origin: &rtk_proto::ExtensionOrigin,
     space: SpaceId,
     thread: ThreadId,
     request: RequestId,
@@ -81,7 +81,11 @@ pub(super) async fn dispatch(
 ) -> Result<Vec<rtk_sdk::OutboxId>> {
     let mut sent = Vec::new();
     for (index, output) in result.output.iter().enumerate() {
-        let (report, occurrences) = decode(operation.namespace(), &output.bytes)?;
+        // One with a kind goes out as a message of that kind.
+        if output.kind.is_some() {
+            continue;
+        }
+        let (report, occurrences) = decode(origin.operation.namespace(), &output.bytes)?;
         let intent = rtk_proto::tagged_digest(
             "ratatoskr.extension.defect-report/1",
             &(request, index as u64),
@@ -91,11 +95,12 @@ pub(super) async fn dispatch(
         key.copy_from_slice(&intent[..16]);
         sent.push(
             endpoint
-                .report_defect(
+                .report_defect_by(
                     space,
                     Some(thread),
                     report,
                     occurrences > 1,
+                    Some(origin.clone()),
                     RequestId::from_bytes(key),
                     intent,
                 )

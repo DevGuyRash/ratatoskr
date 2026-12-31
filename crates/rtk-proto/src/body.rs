@@ -46,6 +46,21 @@ pub struct MessageLineage {
     pub parent_constraints: Vec<u8>,
     pub derived_from: std::collections::BTreeSet<MessageRef>,
     pub trust_floor: TrustFloor,
+    /// The extension that produced the content, where one did (§16.2c). The sender vouches for
+    /// having run it, not for what it says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extension: Option<ExtensionOrigin>,
+}
+
+/// Which extension produced a message's content (§16.2c).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtensionOrigin {
+    /// The operation that ran; it names the extension's namespace.
+    pub operation: ExtensionKind,
+    /// SHA-256 of the module and its generation. Absent where another device finished the work
+    /// and doesn't know them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub module: Option<([u8; 32], rtk_types::Generation)>,
 }
 
 /// The sealed body.
@@ -143,6 +158,7 @@ impl SealedBody {
                 } else {
                     TrustFloor::MemberVerified
                 },
+                extension: None,
             },
             payload,
             reply_to: None,
@@ -1044,6 +1060,7 @@ impl WireBodyV1 {
                 parent_constraints: Vec::new(),
                 derived_from: Default::default(),
                 trust_floor,
+                extension: None,
             },
             payload: self.payload,
             reply_to: self.reply_to,

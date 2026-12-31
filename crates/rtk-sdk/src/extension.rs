@@ -6,12 +6,14 @@
 //! decides retention now, and verifies the sender's capability token for exactly that operation
 //! and those arguments at the tool-call boundary, so a sender who no longer holds the matching
 //! right confers nothing.
+use crate::OutboxId;
 use crate::endpoint::Ctx;
 use crate::{Endpoint, Result, SdkError};
-use rtk_proto::Payload;
+use rtk_policy::OperationRequest;
+use rtk_proto::{ExtensionOrigin, Payload, ResultPayload, ResultStatus};
 use rtk_types::{
-    E3Stance, EffectClass, MessageRef, Outcome, PrincipalId, RegistrationId, RequestId, SpaceId,
-    ThreadId,
+    E3Stance, EffectClass, ExtensionKind, MessageRef, Outcome, PrincipalId, RegistrationId,
+    RequestId, SpaceId, ThreadId,
 };
 use zeroize::Zeroizing;
 
@@ -40,7 +42,33 @@ fn commit_refusal<T>(result: Result<T>) -> Result<Result<T>> {
     }
 }
 
-fn verify(ctx: &mut Ctx<'_>, space: SpaceId, request: RequestId) -> Result<VerifiedRequest> {
+/// The extension that ran `request`, by the operation the request names (§16.2c).
+pub(crate) fn origin_of(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    request: RequestId,
+) -> Result<Option<ExtensionOrigin>> {
+    let held = crate::request::require(ctx.tx, space, request)?;
+    let Some(message) = crate::receive::message(ctx.tx, space, held.message().seq)? else {
+        return Ok(None);
+    };
+    let Payload::Request(asked) = crate::receive::held_body(ctx.tx, &message)?.payload else {
+        return Ok(None);
+    };
+    Ok(asked.op.parse().ok().map(|operation| ExtensionOrigin {
+        operation,
+        module: None,
+    }))
+}
+
+/// Verify `request` now. `starts` is the operation a grant is used for: what the grant's own chain
+/// of requests forbids, the grant can't start either (§14.9).
+fn verify(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    request: RequestId,
+    starts: Option<&(String, Vec<u8>)>,
+) -> Result<VerifiedRequest> {
     crate::recovery_evidence::require_ready(ctx)?;
     crate::facts::require_fresh_in(ctx, space)?;
     let held = crate::request::require(ctx.tx, space, request)?;
@@ -49,6 +77,16 @@ fn verify(ctx: &mut Ctx<'_>, space: SpaceId, request: RequestId) -> Result<Verif
     }
     crate::dispatch::require_asked_since(ctx, &held)?;
     let message = held.message();
+    // Somebody who asked may have narrowed it, and this device may not have read that. What was
+    // begun outside is settled all the same (§10.3).
+    if crate::safety::may_be_constrained(ctx, message)?
+        && matches!(
+            crate::effect::begun(ctx, &held)?,
+            crate::effect::Begun::Never
+        )
+    {
+        return Err(Outcome::PolicyInputStale.into());
+    }
     let record = crate::space::load(ctx.tx, space)?;
     if crate::dispatch::automation_paused(ctx, &record)?
         || crate::andon::on_own_work(ctx, space)?.stop_execution
@@ -76,8 +114,27 @@ fn verify(ctx: &mut Ctx<'_>, space: SpaceId, request: RequestId) -> Result<Verif
             &[],
         )
     })?;
+    if let Some((op, args)) = starts {
+        let member = crate::posture::current(ctx.tx, &ctx.inner.trust, sender.device, ctx.now)?
+            .map(|posture| posture.declaration);
+        let started = OperationRequest {
+            space: Some(space),
+            thread: Some(held.header.statement.thread),
+            ..OperationRequest::new(op.clone(), args.clone())
+        };
+        if !crate::safety::constraints(ctx, space, request)?.permits(
+            &started,
+            member.as_ref(),
+            ctx.inner.registry.resolve(op).effect_class,
+        ) {
+            return Err(Outcome::PolicyDenied.into());
+        }
+    }
     crate::approval::plan(ctx, &record, &held, &payload.op, &payload.args)?;
     let descriptor = ctx.inner.registry.resolve(&payload.op);
+    if !crate::arguments::fit(&ctx.inner.registry, &payload.op, &payload.args) {
+        return Err(Outcome::Malformed.into());
+    }
     Ok(VerifiedRequest {
         message,
         thread: held.header.statement.thread,
@@ -89,6 +146,21 @@ fn verify(ctx: &mut Ctx<'_>, space: SpaceId, request: RequestId) -> Result<Verif
     })
 }
 
+impl crate::EffectRunner {
+    /// A runner whose results say that they are what `origin`'s call brought back (§16.2c).
+    pub fn for_extension(endpoint: Endpoint, origin: ExtensionOrigin) -> Self {
+        let mut runner = Self::new(endpoint);
+        runner.made_by = Some(origin);
+        runner
+    }
+
+    /// Whether the journal proves that the latest attempt at the effect of `request` never left
+    /// this device.
+    pub async fn last_never_left(&self, space: SpaceId, request: RequestId) -> Result<bool> {
+        self.never_left(space, request).await
+    }
+}
+
 impl Endpoint {
     /// Re-authorize a held request now, without executing it, and return what an executor of
     /// it may use: the sender, the operation and its exact arguments (PRD §6.4, §16.4).
@@ -97,8 +169,77 @@ impl Endpoint {
         space: SpaceId,
         request: RequestId,
     ) -> Result<VerifiedRequest> {
-        self.run_changed(move |ctx| commit_refusal(verify(ctx, space, request)))
+        self.run_changed(move |ctx| commit_refusal(verify(ctx, space, request, None)))
             .await?
+    }
+
+    /// [`Self::verified_request`] of the grant `grant`, which starts `operation` with `arguments`.
+    pub async fn verified_grant(
+        &self,
+        space: SpaceId,
+        grant: RequestId,
+        operation: Option<(String, Vec<u8>)>,
+    ) -> Result<VerifiedRequest> {
+        self.run_changed(move |ctx| commit_refusal(verify(ctx, space, grant, operation.as_ref())))
+            .await?
+    }
+
+    /// Close a claimed request with what the extension `origin` made of it. Its readers see the
+    /// extension's name and the lowest trust floor (§16.2c).
+    pub async fn send_extension_result(
+        &self,
+        space: SpaceId,
+        thread: ThreadId,
+        request: RequestId,
+        origin: ExtensionOrigin,
+        output: Vec<u8>,
+    ) -> Result<OutboxId> {
+        self.run_changed(move |ctx| {
+            crate::ops::queue_result(
+                ctx,
+                space,
+                thread,
+                ResultPayload {
+                    request,
+                    status: ResultStatus::Completed,
+                    output,
+                    possible_duplicates: 0,
+                    output_unavailable: false,
+                },
+                None,
+                None,
+                Some(origin),
+            )
+        })
+        .await
+    }
+
+    /// Send what a module emitted under one of its declared kinds as a message of that kind (§6.1),
+    /// to whoever takes part in the request it came of. Queued once for each `key`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_extension_message(
+        &self,
+        space: SpaceId,
+        thread: ThreadId,
+        request: RequestId,
+        origin: ExtensionOrigin,
+        kind: ExtensionKind,
+        body: Vec<u8>,
+        key: RequestId,
+        intent: [u8; 32],
+    ) -> Result<OutboxId> {
+        self.run_changed(move |ctx| {
+            crate::outbox::submit_idempotent(ctx, space, key, intent, |ctx| {
+                let held = crate::request::require(ctx.tx, space, request)?;
+                let mut compose =
+                    crate::Compose::new(space, thread, Payload::Extension { kind, body });
+                compose.audience = held.audience();
+                compose.derived_from.insert(held.message());
+                compose.extension = Some(origin);
+                crate::outbox::queue(ctx, compose)
+            })
+        })
+        .await
     }
 
     /// Spend a one-invocation grant on `invocation`, durably and at most once: a grant bound to

@@ -472,6 +472,9 @@ struct AttemptLog {
     /// past attempt's key to a new lookup service.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     extension: Option<settlement::ExtensionLookup>,
+    /// The extension whose call this is (§16.2c).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    made_by: Option<rtk_proto::ExtensionOrigin>,
     /// The result message.
     result: Option<OutboxId>,
     /// First attempt under this key, including an earlier holder's (§10.2).
@@ -514,6 +517,7 @@ impl AttemptLog {
 /// Runs E2/E3 effects journal-first (§10.3).
 pub struct EffectRunner {
     endpoint: Endpoint,
+    pub(crate) made_by: Option<rtk_proto::ExtensionOrigin>,
 }
 
 /// How long a claim's lease lasts once taken.
@@ -969,7 +973,10 @@ impl EffectRunner {
     }
     /// A runner for `endpoint`.
     pub fn new(endpoint: Endpoint) -> Self {
-        EffectRunner { endpoint }
+        EffectRunner {
+            endpoint,
+            made_by: None,
+        }
     }
 
     async fn lock(&self, space: SpaceId, request: RequestId) -> tokio::sync::OwnedMutexGuard<()> {
@@ -1027,6 +1034,7 @@ impl EffectRunner {
         thread: ThreadId,
         generation: Generation,
     ) -> Result<()> {
+        let made_by = self.made_by.clone();
         self.endpoint
             .run(move |ctx| {
                 let effect = crate::outbound::effect_id(ctx.tx, space, request)?;
@@ -1040,6 +1048,9 @@ impl EffectRunner {
                 let key = log_key(space, request);
                 let mut log = match read_log(ctx, &key)? {
                     Some(mut log) => {
+                        if made_by.is_some() {
+                            log.made_by = made_by;
+                        }
                         log.claim_generation = generation;
                         log.lease_expires = lease_expires;
                         log
@@ -1067,6 +1078,7 @@ impl EffectRunner {
                         response: None,
                         answer_shown: false,
                         extension: None,
+                        made_by,
                         result: None,
                         key_started: None,
                         duplicates: 0,
@@ -1079,6 +1091,21 @@ impl EffectRunner {
                     .checked_add(1)
                     .ok_or(SdkError::Outcome(Outcome::Fenced))?;
                 ctx.tx.put(kind::ATTEMPT, &key, &log)
+            })
+            .await
+    }
+
+    pub(crate) async fn never_left(&self, space: SpaceId, request: RequestId) -> Result<bool> {
+        self.endpoint
+            .run(move |ctx| {
+                let log = read_log(ctx, &log_key(space, request))?;
+                Ok(log.is_some_and(|log| {
+                    let last = log
+                        .record
+                        .as_ref()
+                        .map(|record| record.statement.attempt_id);
+                    last.is_some_and(|attempt| log.outcome.is_none() && log.never_left(attempt))
+                }))
             })
             .await
     }

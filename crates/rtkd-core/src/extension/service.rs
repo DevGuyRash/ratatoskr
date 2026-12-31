@@ -195,6 +195,34 @@ pub struct Extensions {
     declaring: tokio::sync::Mutex<()>,
 }
 
+/// Why a request or a grant starts nothing now, in words where waiting or asking again helps
+/// (§14.9, §16.4).
+fn unverified(error: &rtk_sdk::SdkError, what: &str) -> Error {
+    let outcome = error.outcome();
+    let reason = match outcome {
+        Outcome::PolicyInputStale => format!(
+            "a constraint on this {what} may not have reached this device, or its view of what was revoked is too old. Nothing was run. Try again once the device has caught up"
+        ),
+        Outcome::EpochStale => format!(
+            "this {what} was made before something this device missed for good, so nobody can tell it whether the {what} was restricted since. Nothing was run. Make the {what} again"
+        ),
+        Outcome::Malformed => format!(
+            "the arguments of this {what} do not match the schema the extension declares. Nothing was run"
+        ),
+        _ => {
+            return Error::refused(
+                outcome,
+                if what == "grant" {
+                    "extension grant authority"
+                } else {
+                    "extension request authority"
+                },
+            );
+        }
+    };
+    Error::Explained { outcome, reason }
+}
+
 impl Extensions {
     pub(crate) fn new(
         catalog: Arc<Catalog>,
@@ -688,9 +716,13 @@ impl Extensions {
         let mut spent = Vec::new();
         for source in sources {
             let held = endpoint
-                .verified_request(instance.space, *source)
+                .verified_grant(
+                    instance.space,
+                    *source,
+                    operation.map(|operation| (operation.to_string(), Vec::new())),
+                )
                 .await
-                .map_err(|error| Error::refused(error.outcome(), "extension grant authority"))?;
+                .map_err(|error| unverified(&error, "grant"))?;
             let grant: Grant = rtk_codec::from_slice(&held.arguments)
                 .map_err(|_| Error::malformed("extension grant"))?;
             let manifest = &live.package.package.manifest;
@@ -757,7 +789,7 @@ impl Extensions {
         let held = endpoint
             .verified_request(space, request)
             .await
-            .map_err(|error| Error::refused(error.outcome(), "extension request authority"))?;
+            .map_err(|error| unverified(&error, "request"))?;
         let operation: rtk_types::ExtensionKind = held
             .operation
             .parse()
@@ -825,7 +857,12 @@ impl Extensions {
         // nothing a request presented can authorize another, and a grant revoked afterwards is
         // never found alive. Other requests keep running: nothing is revoked here.
         let until = endpoint.now().saturating_add(GRANT_WINDOW);
+        let origin = rtk_proto::ExtensionOrigin {
+            operation: operation.clone(),
+            module: Some((live.declaration.module_hash, live.declaration.generation)),
+        };
         let admitted = Admitted {
+            origin: origin.clone(),
             instance: instance.id,
             generation: live.declaration.generation,
             scope: InvocationScope {
@@ -1008,7 +1045,7 @@ impl Extensions {
                 .contains(super::defects::DESTINATION)
         {
             for sent in
-                super::defects::dispatch(endpoint, &operation, space, held.thread, request, &result)
+                super::defects::dispatch(endpoint, &origin, space, held.thread, request, &result)
                     .await?
             {
                 client
@@ -1017,11 +1054,16 @@ impl Extensions {
                     .map_err(domain)?;
             }
         }
+        // What the module emitted under one of its kinds is a message of that kind (§6.1).
+        if admitted.holds(&Capability::Output, endpoint.now()) {
+            self.send_kinds(endpoint, client, &live, &origin, &held, request, &result)
+                .await?;
+        }
         if !performed {
             let body = rtk_codec::to_vec(&(result.value, &result.output))
                 .map_err(|_| Error::malformed("extension output"))?;
             let outbox = endpoint
-                .send_result(space, held.thread, request, ResultStatus::Completed, body)
+                .send_extension_result(space, held.thread, request, origin, body)
                 .await
                 .map_err(domain)?;
             client
@@ -1049,6 +1091,62 @@ impl Extensions {
             result: Some(result),
             completion,
         })
+    }
+
+    /// Send each output that names a kind the verified manifest declares as a message of that kind.
+    /// Each is queued once for its place in the request's output, so a repeated invocation sends
+    /// none twice.
+    #[allow(clippy::too_many_arguments)]
+    async fn send_kinds(
+        &self,
+        endpoint: &Endpoint,
+        client: &BrokerClient,
+        live: &Live,
+        origin: &rtk_proto::ExtensionOrigin,
+        held: &rtk_sdk::VerifiedRequest,
+        request: RequestId,
+        result: &InvocationResult,
+    ) -> Result<()> {
+        let space = held.message.space;
+        for (index, output) in result.output.iter().enumerate() {
+            let Some(kind) = &output.kind else { continue };
+            // The process names the kind; only the manifest this endpoint verified declares it.
+            if !live.package.package.manifest.kinds.contains(kind) {
+                return Err(Error::denied("extension message kind"));
+            }
+            let intent =
+                rtk_proto::tagged_digest("ratatoskr.extension.message/1", &(request, index as u64))
+                    .map_err(domain)?;
+            let mut key = [0; 16];
+            key.copy_from_slice(&intent[..16]);
+            let sent = endpoint
+                .send_extension_message(
+                    space,
+                    held.thread,
+                    request,
+                    origin.clone(),
+                    kind.clone(),
+                    output.bytes.to_vec(),
+                    RequestId::from_bytes(key),
+                    intent,
+                )
+                .await
+                .map_err(domain)?;
+            client
+                .wait_accepted(sent, BROKER_WAIT)
+                .await
+                .map_err(domain)?;
+            rtk_env::log::note!(
+                Info,
+                rtk_env::log::Step::Extension,
+                "extension message sent",
+                space = space,
+                request = request,
+                kind = kind.to_string(),
+                extension = origin.operation.namespace()
+            );
+        }
+        Ok(())
     }
 
     /// Replace the running module of `namespace` with another provisioned one (PRD §16.5):

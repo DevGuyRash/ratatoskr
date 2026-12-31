@@ -48,6 +48,10 @@ pub struct EndpointProvision {
 pub(crate) struct Catalog {
     provision: EndpointProvision,
 }
+fn declares_nothing(schema: &str) -> bool {
+    serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(schema)
+        .is_ok_and(|schema| schema.is_empty())
+}
 fn refused(error: impl HasOutcome) -> Error {
     Error::refused(error.outcome(), "extension catalog")
 }
@@ -96,6 +100,13 @@ impl Catalog {
                 }
             }
             // A swap keeps the endpoint's operation registry, which is fixed at start.
+            if manifest
+                .operations
+                .iter()
+                .any(|op| !rtk_sdk::is_arguments_schema(&op.arguments_schema))
+            {
+                return Err(Error::malformed("extension arguments schema"));
+            }
             let first = provision.first(&manifest.namespace);
             if first.is_none_or(|first| first.package.manifest.operations != manifest.operations) {
                 return Err(Error::malformed("extension catalog operations"));
@@ -138,7 +149,13 @@ impl Catalog {
                     .map_err(refused)?;
                 let mut descriptor = OperationDescriptor::new(
                     op.name.as_str(),
-                    format!("{}/1", op.name),
+                    // An approval names the exact schema it was given for (§6.9).
+                    format!(
+                        "{}@{}",
+                        op.name,
+                        data_encoding::HEXLOWER
+                            .encode(&rtk_crypto::sha256(op.arguments_schema.as_bytes()))
+                    ),
                     rights,
                     op.op_class,
                     op.effective_class(),
@@ -147,10 +164,16 @@ impl Catalog {
                     op.human_ceremony,
                 )
                 .map_err(refused)?;
+                // An empty schema declares nothing: the module decodes any bytes itself.
+                descriptor.arguments_schema =
+                    (!declares_nothing(&op.arguments_schema)).then(|| op.arguments_schema.clone());
                 let adapter = super::effect::declaration(op);
                 descriptor.keyed_lookup = adapter.durable_external_keys && adapter.external_lookup;
                 descriptor.external_retention_window = op.external_retention;
                 registry.register(descriptor).map_err(refused)?;
+            }
+            for kind in &manifest.kinds {
+                registry.declare_kind(kind.clone());
             }
         }
         Ok(())
