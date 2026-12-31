@@ -788,7 +788,7 @@ MIT or Apache-2.0, 1.5.0, defaults off, development only. Assertion macros used 
 - **Why:** the optional `rtk-adapters/pty` Tier C wrapper owns the harness PTY, fixed 120×40 terminal geometry, child launch and byte injection. The wrapper supplies the tested environment and performs whole-screen recognition before writing anything.
 - **Alternatives considered:** `pty-process` (Unix-only and less suitable for the Windows target set); direct libc/ConPTY bindings (platform-specific and would put unsafe process and terminal code in Ratatoskr).
 - **Attack surface:** privileged position — starts the selected harness and transports its terminal bytes; unsafe/native — the upstream Unix and Windows PTY implementations use platform bindings; reachable code — PTY setup, child lifecycle, terminal reads and writes; publishers — its small WezTerm-maintained dependency set; maintenance — active and used by WezTerm; ownership — WezTerm project.
-- **Features:** `default-features = false`; the crate has no default runtime features. It is optional and compiled only for the `pty` feature; no terminal parser or shell is enabled by the dependency itself.
+- **Features:** `default-features = false`; the crate has no default runtime features. It is compiled only for the `pty` feature, which `rtkd` turns on for Linux and macOS; no terminal parser or shell is enabled by the dependency itself.
 
 ### `signed_note`
 
