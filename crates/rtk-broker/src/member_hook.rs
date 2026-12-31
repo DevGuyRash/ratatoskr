@@ -864,7 +864,13 @@ where
                         messages.push((message.header.statement, annotation.delivered_at));
                     } else {
                         use rtk_env::log::{Step, note};
-                        note!(Debug, Step::Delivery, "webhook advances by header alone", space, seq = annotation.seq);
+                        note!(
+                            Debug,
+                            Step::Delivery,
+                            "webhook advances by header alone",
+                            space,
+                            seq = annotation.seq
+                        );
                     }
                     annotation
                 } else if frame.is::<wire::NoticeDeliver>() {

@@ -2685,7 +2685,14 @@ async fn resume<T: FrameTransport>(
                     continue;
                 }
                 let mut after = read_from(record.joined_at);
-                rtk_env::log::note!(Debug, rtk_env::log::Step::Session, "checking the signed history of this stay", space = record.space, after, through = record.cursor);
+                rtk_env::log::note!(
+                    Debug,
+                    rtk_env::log::Step::Session,
+                    "checking the signed history of this stay",
+                    space = record.space,
+                    after,
+                    through = record.cursor
+                );
                 // The successor cannot produce a historical signature anew.
                 if route.space.is_some()
                     && let Some(last) = crate::succession::moves(ctx.tx, record.space)?.last()

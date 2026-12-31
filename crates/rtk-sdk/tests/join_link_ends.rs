@@ -1954,10 +1954,16 @@ async fn withdrawn(when: Withdrawal) {
                 common::introduce(&bob, &other).await;
                 common::introduce(&world.alice, &other).await;
                 common::join(&world.pki, &bob, &bob_client, &other, space).await;
-                common::eventually(alice, || async { alice.rejoin_request(space, bob.principal).await.is_ok() }).await;
+                common::eventually(alice, || async {
+                    alice.rejoin_request(space, bob.principal).await.is_ok()
+                })
+                .await;
                 let request = alice.rejoin_request(space, bob.principal).await.unwrap();
                 let pending = bob.endpoint.readmit(request).await.unwrap();
-                bob_client.wait_accepted(pending.commit, WAIT).await.unwrap();
+                bob_client
+                    .wait_accepted(pending.commit, WAIT)
+                    .await
+                    .unwrap();
                 let welcome = bob.endpoint.welcome(pending).await.unwrap();
                 alice.accept_welcome(welcome).await.unwrap();
                 connection.stop().await.ok();

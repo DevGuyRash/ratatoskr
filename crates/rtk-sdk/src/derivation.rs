@@ -898,12 +898,21 @@ struct BridgePublication {
     base: [u8; 32],
 }
 
-fn bridge_base(held: Option<&rtk_policy::ConsentProjection>) -> Result<[u8;32]> {
-    Ok(rtk_proto::tagged_digest("ratatoskr.bridge-consent-base/1", &held)?)
+fn bridge_base(held: Option<&rtk_policy::ConsentProjection>) -> Result<[u8; 32]> {
+    Ok(rtk_proto::tagged_digest(
+        "ratatoskr.bridge-consent-base/1",
+        &held,
+    )?)
 }
 
-fn lost_base(bytes: &[u8], next: &rtk_policy::ConsentProjection, held: Option<&rtk_policy::ConsentProjection>) -> Result<bool> {
-    if next.bridge_attachments.is_empty() || held.is_some_and(|held| next.bridge_attachments.is_subset(&held.bridge_attachments)) {
+fn lost_base(
+    bytes: &[u8],
+    next: &rtk_policy::ConsentProjection,
+    held: Option<&rtk_policy::ConsentProjection>,
+) -> Result<bool> {
+    if next.bridge_attachments.is_empty()
+        || held.is_some_and(|held| next.bridge_attachments.is_subset(&held.bridge_attachments))
+    {
         return Ok(false);
     }
     let base = bridge_base(held)?;
@@ -1075,8 +1084,15 @@ pub(crate) fn apply_consent(
     if next.cg == 0 || next.principal != sender || next.space != space || !dated(ctx, &next) {
         return Err(Outcome::PolicyDenied.into());
     }
-    if widening.is_none() && lost_base(bytes, &next, last_published(ctx, space, sender)?.as_ref())? {
-        rtk_env::log::note!(Debug, rtk_env::log::Step::Control, "bridge publication lost its preceding decision", space, sender);
+    if widening.is_none() && lost_base(bytes, &next, last_published(ctx, space, sender)?.as_ref())?
+    {
+        rtk_env::log::note!(
+            Debug,
+            rtk_env::log::Step::Control,
+            "bridge publication lost its preceding decision",
+            space,
+            sender
+        );
         return Err(rtk_policy::PolicyError::ProjectionRegressed.into());
     }
     let counts = match recorded_projection(ctx.tx, space, sender)? {
@@ -3980,7 +3996,9 @@ pub(crate) fn lost_publication(ctx: &Ctx<'_>, payload: &Payload) -> Result<bool>
     let next = publication(name, body)?.0;
     if name == CONSENT_CONTROL {
         let held = last_published(ctx, next.space, next.principal)?;
-        return Ok(held.as_ref().is_some_and(|held| held.cg >= next.cg || widens(&next, held))
+        return Ok(held
+            .as_ref()
+            .is_some_and(|held| held.cg >= next.cg || widens(&next, held))
             || lost_base(body, &next, held.as_ref())?);
     }
     let key = rtk_codec::to_vec(&(next.space, next.principal))?;

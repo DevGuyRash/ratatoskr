@@ -584,11 +584,25 @@ fn standing(
     if let Some(refusal) = &held.refusal {
         // A recipient can decline the offer. It cannot report the outcome of the
         // sender's operation. Check on read too, including answers kept across upgrades.
-        if !matches!(refusal, Outcome::PolicyDenied | Outcome::PolicyInputStale
-            | Outcome::DeclinedByRecipientPolicy | Outcome::UnsupportedForRecipient) {
+        if !matches!(
+            refusal,
+            Outcome::PolicyDenied
+                | Outcome::PolicyInputStale
+                | Outcome::DeclinedByRecipientPolicy
+                | Outcome::UnsupportedForRecipient
+        ) {
             use rtk_env::log::{Step, note};
-            note!(Refused, Step::Consent, "recipient gave an invalid offer refusal", space, device);
-            return Ok(Some(SecretConsent { refusal: Some(Outcome::DeclinedByRecipientPolicy), ..held }));
+            note!(
+                Refused,
+                Step::Consent,
+                "recipient gave an invalid offer refusal",
+                space,
+                device
+            );
+            return Ok(Some(SecretConsent {
+                refusal: Some(Outcome::DeclinedByRecipientPolicy),
+                ..held
+            }));
         }
     } else {
         let Some(signed) = &held.acceptance else {

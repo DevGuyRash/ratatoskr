@@ -522,7 +522,13 @@ pub(crate) fn asked_before(ctx: &Ctx<'_>, message: MessageRef) -> Result<bool> {
 pub(crate) fn require_constraints(ctx: &Ctx<'_>, message: MessageRef) -> Result<()> {
     if may_be_constrained(ctx, message)? {
         use rtk_env::log::{Step, note};
-        note!(Refused, Step::Policy, "requester restrictions may be missing", message, outcome = Outcome::PolicyInputStale);
+        note!(
+            Refused,
+            Step::Policy,
+            "requester restrictions may be missing",
+            message,
+            outcome = Outcome::PolicyInputStale
+        );
         return Err(Outcome::PolicyInputStale.into());
     }
     Ok(())

@@ -2451,8 +2451,7 @@ fn may_be_sequenced(ctx: &Ctx<'_>, entry: &OutboxEntry) -> Result<bool> {
     // the log ahead of the commit that this device applied.
     Ok(match (&entry.state, &entry.kind) {
         (EntryState::Prepared { header, mls, .. }, EntryKind::Message) => {
-            crate::transparent::epoch(&record, header, mls)?
-                >= epoch_of(ctx, entry.space)?
+            crate::transparent::epoch(&record, header, mls)? >= epoch_of(ctx, entry.space)?
         }
         _ => true,
     })
@@ -3132,11 +3131,16 @@ fn sendable<T>(
                 before_read.filter(|_| session.is_some_and(|r| !r.reserved.contains(&entry.id)));
             // A full read after the last try can release a signed consent
             // that this device alone could deliver. A bundle stays fenced.
-            if before_read.is_some() && entry.meta.kind == Kind::Control
+            if before_read.is_some()
+                && entry.meta.kind == Kind::Control
                 && !crate::transmission::settling(ctx.tx, entry.id)?
                 && let Some(bytes) = body(ctx.tx, &entry)?
-                && let Payload::Control(rtk_proto::ControlPayload::Domain { name, .. }) = &crate::store::stored_body(&bytes)?.payload
-                && matches!(name.as_str(), crate::derivation::CONSENT_CONTROL | crate::derivation::WIDENING_CONTROL)
+                && let Payload::Control(rtk_proto::ControlPayload::Domain { name, .. }) =
+                    &crate::store::stored_body(&bytes)?.payload
+                && matches!(
+                    name.as_str(),
+                    crate::derivation::CONSENT_CONTROL | crate::derivation::WIDENING_CONTROL
+                )
                 && !crate::consent::usable(ctx)?
             {
                 crate::transmission::absent(ctx, &entry, before_read)?;

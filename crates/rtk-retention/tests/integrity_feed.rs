@@ -843,7 +843,7 @@ fn incomplete_verification_inputs_and_clock_skew_are_stale_not_contradicted() {
     let checkpoint = Signed::sign(
         Checkpoint {
             readmission: None,
-        burns: None,
+            burns: None,
             space: space(),
             position: Seq(1),
             chain_heads: vec![],

@@ -3900,7 +3900,8 @@ where
             run_compute(&self.shared, move || {
                 let content = header.verify_frame(&key, &frame)?;
                 crate::session::envelope_of(&header, content)
-            }).await?
+            })
+            .await?
         } else {
             crate::session::envelope_of(&message.header, &message.mls)?
         };

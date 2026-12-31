@@ -462,7 +462,10 @@ fn resolving_a_handle_reports_a_name_whose_proof_fails() {
 fn secret_operations_preserve_publication_and_effect_outcomes() {
     use OperationId::*;
     for (outcome, ids) in [
-        (Outcome::DurablyQueued, &[SecretPut, SecretRelay, SecretReveal, SecretBackup][..]),
+        (
+            Outcome::DurablyQueued,
+            &[SecretPut, SecretRelay, SecretReveal, SecretBackup][..],
+        ),
         (Outcome::DecryptFailed, &[SecretPut, Confirm, Run]),
         (Outcome::SignatureInvalid, &[SecretList, CustodianGet]),
     ] {
@@ -471,7 +474,11 @@ fn secret_operations_preserve_publication_and_effect_outcomes() {
         }
     }
     for id in [SecretPut, Confirm, SecretBackup] {
-        for outcome in [Outcome::TargetBurned, Outcome::TargetMismatch, Outcome::BudgetDenied] {
+        for outcome in [
+            Outcome::TargetBurned,
+            Outcome::TargetMismatch,
+            Outcome::BudgetDenied,
+        ] {
             assert!(id.spec().allows(&outcome), "{id}: {outcome}");
         }
     }

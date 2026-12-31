@@ -981,7 +981,13 @@ pub(crate) fn apply_sequenced(
             }
             crate::consent::PUBLISHED_CONTROL => {
                 // Only a newer projection can replace the one already held.
-                rtk_env::log::note!(Debug, rtk_env::log::Step::Consent, "checking contact publication in sequence", message, history_only);
+                rtk_env::log::note!(
+                    Debug,
+                    rtk_env::log::Step::Consent,
+                    "checking contact publication in sequence",
+                    message,
+                    history_only
+                );
                 crate::consent::apply_published(ctx, record.space, sender, bytes)?;
             }
             crate::approval::REVOKE_CONTROL

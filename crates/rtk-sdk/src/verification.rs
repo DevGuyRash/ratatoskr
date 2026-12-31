@@ -598,8 +598,12 @@ fn sign_checkpoint(
     let Some(chain_heads) = crate::chain::heads_at(ctx.tx, space, position)? else {
         return Ok(None);
     };
-    let burns = ctx.tx.get::<rtk_retention::feed::BurnFeed>(kind::BURN_FEED, space.as_bytes())?
-        .and_then(|feed| feed.burn_checkpoint(burn_position.unwrap_or(feed.journal_head().position)));
+    let burns = ctx
+        .tx
+        .get::<rtk_retention::feed::BurnFeed>(kind::BURN_FEED, space.as_bytes())?
+        .and_then(|feed| {
+            feed.burn_checkpoint(burn_position.unwrap_or(feed.journal_head().position))
+        });
     let readmission = crate::chain::readmission(ctx, space)?;
     if readmission
         .as_ref()
@@ -650,7 +654,13 @@ fn own_against(
     let Some(known) = note_at(ctx.tx, &log, head.size)? else {
         return Ok(None);
     };
-    let checkpoint = sign_checkpoint(ctx, space, theirs.position, (theirs.epoch, authenticator), theirs.burns.map(|head| head.position))?;
+    let checkpoint = sign_checkpoint(
+        ctx,
+        space,
+        theirs.position,
+        (theirs.epoch, authenticator),
+        theirs.burns.map(|head| head.position),
+    )?;
     Ok(checkpoint.map(|checkpoint| ComparisonArtifacts {
         checkpoint,
         kt_checkpoint: if known.head() == head {
@@ -850,8 +860,8 @@ pub(crate) fn observe(
         ctx.tx.put(UNJUDGED, &own_claims, &(remote, at))?;
         return state(ctx, space);
     };
-    let waiting_for_burns = remote.checkpoint.statement.burns.is_some()
-        && left.checkpoint.statement.burns.is_none();
+    let waiting_for_burns =
+        remote.checkpoint.statement.burns.is_some() && left.checkpoint.statement.burns.is_none();
     if waiting_for_burns && !guest {
         ctx.tx.put(UNJUDGED, &own_claims, &(&remote, at))?;
     } else {

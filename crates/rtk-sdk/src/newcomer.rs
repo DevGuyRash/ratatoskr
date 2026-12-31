@@ -496,7 +496,10 @@ pub(crate) fn epoch_started(
         adds,
         removes.iter().map(|removed| removed.device),
     )?;
-    if !ctx.tx.exists(crate::space_management::RENEWAL, &crate::store::seq_key(space, seq))? {
+    if !ctx.tx.exists(
+        crate::space_management::RENEWAL,
+        &crate::store::seq_key(space, seq),
+    )? {
         missed::epoch_started(ctx.tx, space)?;
     }
     if !adds.is_empty() && own.is_none() {
@@ -559,21 +562,50 @@ pub(crate) fn epoch_started(
         ctx.tx.delete(DOUBT, space.as_bytes())?;
     }
     space::store(ctx.tx, &record)?;
-    follow_epoch(ctx, space, (seq, at), own, &group.members, removes, group.epoch)?;
+    follow_epoch(
+        ctx,
+        space,
+        (seq, at),
+        own,
+        &group.members,
+        removes,
+        group.epoch,
+    )?;
     crate::verification::epoch_started(ctx, space, group.epoch, &group.members)
 }
 
 /// Replay only the state consequences of a verified self-update. Its roster and
 /// policy did not change. The MLS ratchet and verification history stay ahead.
-pub(crate) fn renewed_again(ctx: &mut Ctx<'_>, space: SpaceId, seq: Seq, at: Timestamp, epoch: u64) -> Result<()> {
+pub(crate) fn renewed_again(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    seq: Seq,
+    at: Timestamp,
+    epoch: u64,
+) -> Result<()> {
     let roster = space::roster(ctx, space)?;
     #[cfg(feature = "calls")]
     crate::calls::commit_applied(ctx, space, epoch, at, &[], &[])?;
-    rtk_env::log::note!(Debug, rtk_env::log::Step::Control, "replaying space state across a key refresh", space, seq, epoch);
+    rtk_env::log::note!(
+        Debug,
+        rtk_env::log::Step::Control,
+        "replaying space state across a key refresh",
+        space,
+        seq,
+        epoch
+    );
     follow_epoch(ctx, space, (seq, at), None, &roster, &[], epoch)
 }
 
-fn follow_epoch(ctx: &mut Ctx<'_>, space: SpaceId, (seq, at): (Seq, Timestamp), own: Option<crate::OutboxId>, roster: &[DeviceCertificate], removes: &[DeviceCertificate], epoch:u64) -> Result<()> {
+fn follow_epoch(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    (seq, at): (Seq, Timestamp),
+    own: Option<crate::OutboxId>,
+    roster: &[DeviceCertificate],
+    removes: &[DeviceCertificate],
+    epoch: u64,
+) -> Result<()> {
     let mut record = space::load(ctx.tx, space)?;
     crate::governance::follow_roster(&mut record.policy, roster, removes, at);
     space::store(ctx.tx, &record)?;
@@ -585,7 +617,8 @@ fn follow_epoch(ctx: &mut Ctx<'_>, space: SpaceId, (seq, at): (Seq, Timestamp), 
     let digest = capture(ctx, space)?.digest()?;
     let mut view = view(ctx.tx, space)?;
     view.starts.insert(epoch, digest);
-    view.starts.retain(|start, _| start.saturating_add(EPOCHS) > epoch);
+    view.starts
+        .retain(|start, _| start.saturating_add(EPOCHS) > epoch);
     ctx.tx.put(VIEW, space.as_bytes(), &view)
 }
 
@@ -1077,7 +1110,13 @@ fn judge_anchor(
             if let Some(seq) = missed::inherited_gap(ctx.tx, space)? {
                 // The signed handoff already disclosed the missing frame.
                 // Ask for a replacement covering it, then require confirmation.
-                rtk_env::log::note!(Debug, rtk_env::log::Step::Control, "requesting readmission for a disclosed gap in the handoff", space, seq);
+                rtk_env::log::note!(
+                    Debug,
+                    rtk_env::log::Step::Control,
+                    "requesting readmission for a disclosed gap in the handoff",
+                    space,
+                    seq
+                );
             } else {
                 for party in sources(&open, mine).into_iter().chain([sender]) {
                     crate::contradiction::concerns(ctx, space, party)?;

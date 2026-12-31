@@ -842,8 +842,13 @@ async fn an_unread_acceptance_is_recovered_from_a_member() {
     let request = team.submit().await;
     team.complete(request).await;
     team.c.close().await;
-    let evidence = vec![AcceptanceEvidence::ArtifactHash([17;32])];
-    let id = team.alice.endpoint.accept_request(team.space, request, evidence.clone()).await.unwrap();
+    let evidence = vec![AcceptanceEvidence::ArtifactHash([17; 32])];
+    let id = team
+        .alice
+        .endpoint
+        .accept_request(team.space, request, evidence.clone())
+        .await
+        .unwrap();
     let seq = team.a.wait_accepted(id, WAIT).await.unwrap();
     let carol = &team.carol.endpoint;
     let cursor = carol.space_info(team.space).await.unwrap().cursor;
@@ -855,14 +860,24 @@ async fn an_unread_acceptance_is_recovered_from_a_member() {
             carol.process_delivery(item).await.unwrap();
         }
     }
-    assert!(carol.acceptance_evidence(team.space, request).await.unwrap().is_none());
+    assert!(
+        carol
+            .acceptance_evidence(team.space, request)
+            .await
+            .unwrap()
+            .is_none()
+    );
     team.c = BrokerClient::start(carol.clone(), team.broker.connector());
     team.c.connected(WAIT).await.unwrap();
     carol.request_state_confirmations().await.unwrap();
     eventually(carol, || async {
-        carol.acceptance_evidence(team.space, request).await.unwrap()
+        carol
+            .acceptance_evidence(team.space, request)
+            .await
+            .unwrap()
             .is_some_and(|proof| proof.statement.statement.evidence == evidence)
-    }).await;
+    })
+    .await;
     team.close().await;
 }
 

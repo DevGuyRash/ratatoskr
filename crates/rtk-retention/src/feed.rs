@@ -101,7 +101,7 @@ pub struct BurnFeed {
     burned: BTreeMap<MessageRef, rtk_proto::BurnNotice>,
     latest_burn: Option<Timestamp>,
     /// One prefix per deletion, regardless of the number of other authority events.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     prefixes: BTreeMap<u64, [u8; 32]>,
 }
 impl BurnFeed {
@@ -153,13 +153,23 @@ impl BurnFeed {
         if position > self.head.position || self.prefixes.len() != self.burned.len() {
             return None;
         }
-        let hash = self.prefixes.range(..=position).next_back().map_or([0; 32], |(_, h)| *h);
+        let hash = self
+            .prefixes
+            .range(..=position)
+            .next_back()
+            .map_or([0; 32], |(_, h)| *h);
         Some(FeedHead { position, hash })
     }
 
-    fn remember(&mut self, position: u64, target: MessageRef, notice: rtk_proto::BurnNotice) -> Result<(), Error> {
+    fn remember(
+        &mut self,
+        position: u64,
+        target: MessageRef,
+        notice: rtk_proto::BurnNotice,
+    ) -> Result<(), Error> {
         let previous = self.prefixes.last_key_value().map_or([0; 32], |(_, h)| *h);
-        let next = rtk_proto::tagged_digest("ratatoskr.burn-prefix/1", &(previous, position, &notice))?;
+        let next =
+            rtk_proto::tagged_digest("ratatoskr.burn-prefix/1", &(previous, position, &notice))?;
         self.prefixes.insert(position, next);
         self.burned.insert(target, notice);
         Ok(())

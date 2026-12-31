@@ -3633,8 +3633,15 @@ pub(crate) fn readmit(
 ) -> Result<PendingAdmission> {
     let space = request.space;
     if let Some(seq) = request.missing
-        && crate::missed::still_missing(ctx.tx, space, seq)? {
-        rtk_env::log::note!(Debug, rtk_env::log::Step::Control, "readmission waits for the change missing from the earlier handoff", space, seq);
+        && crate::missed::still_missing(ctx.tx, space, seq)?
+    {
+        rtk_env::log::note!(
+            Debug,
+            rtk_env::log::Step::Control,
+            "readmission waits for the change missing from the earlier handoff",
+            space,
+            seq
+        );
         return Err(Outcome::PolicyInputStale.into());
     }
     let certificate = &request.certificate.statement;

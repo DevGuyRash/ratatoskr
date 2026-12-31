@@ -116,7 +116,8 @@ pub(crate) fn takes_away(payload: &Payload) -> bool {
 /// Whether whoever never read `payload` may be behind the members: it is of the space's state, or takes
 /// something away. Members hand each other copies of nothing else.
 pub(crate) fn leaves_behind(payload: &Payload) -> bool {
-    of(payload).is_some() || takes_away(payload)
+    of(payload).is_some()
+        || takes_away(payload)
         || matches!(payload, Payload::Control(ControlPayload::Domain { name, .. })
             if name == crate::request_lifecycle::CONTROL || name == crate::acceptance::CONTROL)
 }
@@ -419,10 +420,20 @@ pub(crate) fn apply(
     }
     if matches!(effect, Effect::Added) {
         let after = crate::newcomer::state_size(ctx, space)?;
-        if changes_rights && (after > before || after > MAX_STATE)
-            && crate::missed::uncertain_size(ctx.tx, space, seq)? {
+        if changes_rights
+            && (after > before || after > MAX_STATE)
+            && crate::missed::uncertain_size(ctx.tx, space, seq)?
+        {
             ctx.unjudged.set(true);
-            rtk_env::log::note!(Debug, rtk_env::log::Step::Control, "missing state could change whether this right fits", space, seq, before, after);
+            rtk_env::log::note!(
+                Debug,
+                rtk_env::log::Step::Control,
+                "missing state could change whether this right fits",
+                space,
+                seq,
+                before,
+                after
+            );
         }
         if after > MAX_STATE && after > before {
             return Err(Outcome::Overloaded.into());

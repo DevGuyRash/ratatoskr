@@ -420,7 +420,14 @@ fn member_burn_projection_authenticates_links_and_never_turns_a_notice_into_dele
     let mut omitted = record.statement.clone();
     omitted.notice = None;
     omitted.proof = None;
-    hidden.apply_record(&Signed::sign(omitted, &f.broker).unwrap(), &f.broker_public, None, false).unwrap();
+    hidden
+        .apply_record(
+            &Signed::sign(omitted, &f.broker).unwrap(),
+            &f.broker_public,
+            None,
+            false,
+        )
+        .unwrap();
     assert_eq!(metadata_only.journal_head(), hidden.journal_head());
     assert_ne!(metadata_only.burn_checkpoint(1), hidden.burn_checkpoint(1));
     assert_eq!(metadata_only.burn_checkpoint(0), hidden.burn_checkpoint(0));

@@ -152,9 +152,8 @@ impl Statement for PublicHeader {
 
 /// Detached from the header, which is already MLS authenticated data (§6.3).
 /// The ciphertext changes on re-encryption, while references to the header do not.
-const CONTROL_FRAME: rtk_crypto::StatementClass = rtk_crypto::StatementClass::new(
-    "ratatoskr.control-frame/1", rtk_crypto::KeyClass::Device,
-);
+const CONTROL_FRAME: rtk_crypto::StatementClass =
+    rtk_crypto::StatementClass::new("ratatoskr.control-frame/1", rtk_crypto::KeyClass::Device);
 
 impl Signed<PublicHeader> {
     /// Commit controls are authenticated separately by MLS.
@@ -164,7 +163,11 @@ impl Signed<PublicHeader> {
 
     /// Sign the exact control frame after encryption (§7.7). A device that
     /// cannot open it can still tell whether the sender supplied these bytes.
-    pub fn bind_frame(&self, key: &rtk_crypto::SigningKey, frame: &mut Vec<u8>) -> Result<(), ProtoError> {
+    pub fn bind_frame(
+        &self,
+        key: &rtk_crypto::SigningKey,
+        frame: &mut Vec<u8>,
+    ) -> Result<(), ProtoError> {
         if self.binds_ciphertext() {
             let binding = (self.digest()?, rtk_crypto::sha256(frame));
             frame.extend_from_slice(&key.sign(CONTROL_FRAME, &binding)?.to_bytes());
@@ -175,21 +178,32 @@ impl Signed<PublicHeader> {
     /// The MLS bytes for framing inspection. This does not authenticate them.
     pub fn frame_content<'a>(&self, frame: &'a [u8]) -> Result<&'a [u8], ProtoError> {
         if self.binds_ciphertext() {
-            return frame.split_last_chunk::<64>().map(|(bytes, _)| bytes)
+            return frame
+                .split_last_chunk::<64>()
+                .map(|(bytes, _)| bytes)
                 .ok_or(ProtoError::HeaderMismatch("missing control binding"));
         }
         Ok(frame)
     }
 
     /// Check a nonempty delivery or submission and return its MLS bytes.
-    pub fn verify_frame<'a>(&self, key: &rtk_crypto::VerifyingKey, frame: &'a [u8]) -> Result<&'a [u8], ProtoError> {
+    pub fn verify_frame<'a>(
+        &self,
+        key: &rtk_crypto::VerifyingKey,
+        frame: &'a [u8],
+    ) -> Result<&'a [u8], ProtoError> {
         if !self.binds_ciphertext() {
             return Ok(frame);
         }
-        let (bytes, signature) = frame.split_last_chunk::<64>()
+        let (bytes, signature) = frame
+            .split_last_chunk::<64>()
             .ok_or(ProtoError::HeaderMismatch("missing control binding"))?;
         let binding = (self.digest()?, rtk_crypto::sha256(bytes));
-        key.verify(CONTROL_FRAME, &binding, &rtk_crypto::Signature::from_bytes(signature))?;
+        key.verify(
+            CONTROL_FRAME,
+            &binding,
+            &rtk_crypto::Signature::from_bytes(signature),
+        )?;
         Ok(bytes)
     }
 

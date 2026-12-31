@@ -367,12 +367,19 @@ async fn a_gift_from_outside_is_accepted_only_under_its_alias() {
         body: rtk_codec::to_vec(&refusal).unwrap(),
     });
     let thread = user.endpoint.space_info(space).await.unwrap().main_thread;
-    let id = user.endpoint.send(rtk_sdk::Compose::new(space, thread, control)).await.unwrap();
+    let id = user
+        .endpoint
+        .send(rtk_sdk::Compose::new(space, thread, control))
+        .await
+        .unwrap();
     let seq = users.wait_accepted(id, WAIT).await.unwrap();
     eventually(&creator.endpoint, || async {
         creator.endpoint.space_info(space).await.unwrap().cursor >= seq
-    }).await;
-    let answer = ask(&creators, space, &user, offered.clone(), WAIT).await.unwrap();
+    })
+    .await;
+    let answer = ask(&creators, space, &user, offered.clone(), WAIT)
+        .await
+        .unwrap();
     assert_eq!(answer.refusal, Some(Outcome::DeclinedByRecipientPolicy));
 
     let scope = |generation| rtk_proto::secret_scope(offered.handle, Generation(generation));

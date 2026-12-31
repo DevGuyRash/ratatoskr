@@ -1136,7 +1136,12 @@ async fn a_stale_bundle_brings_the_spaces_state_up_to_date() {
     let (carol, c) = carol_of(&t, 9963).await;
     t.away().await;
     common::consent::blocks(&t.alice, t.bob.principal).await;
-    let contact = t.alice.endpoint.publish_contact_consent(t.space).await.unwrap();
+    let contact = t
+        .alice
+        .endpoint
+        .publish_contact_consent(t.space)
+        .await
+        .unwrap();
     t.a.wait_accepted(contact, WAIT).await.unwrap();
     t.role(
         RoleMutation::Create,
@@ -1156,8 +1161,15 @@ async fn a_stale_bundle_brings_the_spaces_state_up_to_date() {
         assert_eq!(imported.freshness, Some(Outcome::BundleStale));
     }
     assert_eq!(t.decision(&t.bob, "call:start").await.unwrap(), None);
-    let intro = t.bob.endpoint.send_introduction(t.space, t.alice.principal, t.bob.principal, "hello".into()).await;
-    assert_eq!(intro.unwrap_err().outcome(), Outcome::DeclinedByRecipientPolicy);
+    let intro = t
+        .bob
+        .endpoint
+        .send_introduction(t.space, t.alice.principal, t.bob.principal, "hello".into())
+        .await;
+    assert_eq!(
+        intro.unwrap_err().outcome(),
+        Outcome::DeclinedByRecipientPolicy
+    );
     t.back().await;
     t.admit(&carol).await;
     t.confirmed(&carol).await;
@@ -5063,19 +5075,30 @@ async fn catch_up(seed: u64, removed: bool, named: bool) {
                     removed_at: signed_at,
                 },
                 &key,
-            ).unwrap(),
+            )
+            .unwrap(),
             signer: key.verifying_key(),
         };
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         let journal = t.pki.sqlite_broker();
         journal.keep_journal(vec![common::recovery::journaled(
-            &t.pki, 1, t.pki.now(), rtk_identity::IdentityRecord::DeviceSet(removal)
+            &t.pki,
+            1,
+            t.pki.now(),
+            rtk_identity::IdentityRecord::DeviceSet(removal),
         )]);
         let reader = BrokerClient::start_bootstrap(dave.endpoint.clone(), journal.connector());
         reader.connected(WAIT).await.unwrap();
         dave.endpoint.sync_member_identities(&reader).await.unwrap();
         reader.close().await;
-        assert!(!dave.endpoint.identity_notices_of(t.bob.principal).await.unwrap().is_empty());
+        assert!(
+            !dave
+                .endpoint
+                .identity_notices_of(t.bob.principal)
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
     let d = BrokerClient::start(dave.endpoint.clone(), t.broker.connector());
     d.connected(WAIT).await.unwrap();
@@ -6779,7 +6802,8 @@ async fn a_harmless_gap_of_the_state_is_closed_and_stops_no_newcomer() {
             alice.burn_local(message).await.unwrap();
             eventually(alice, || async {
                 alice.space_info(t.space).await.unwrap().epoch > info.epoch
-            }).await;
+            })
+            .await;
         }
         t.ask(&[(&t.alice, &t.a)]).await;
         if overtaken {
@@ -7548,10 +7572,17 @@ async fn a_newcomer_asks_its_admitter_for_a_state_covering_the_disclosed_gap() {
     t.contradicted(&carol).await;
     let reasons = carol.endpoint.contradictions(t.space).await.unwrap();
     assert_eq!(reasons, ["missing-control"]);
-    let asked = carol.endpoint.rejoin_request(t.space, t.alice.principal).await.unwrap();
+    let asked = carol
+        .endpoint
+        .rejoin_request(t.space, t.alice.principal)
+        .await
+        .unwrap();
     assert_eq!(asked.missing, Some(missing));
     let early = t.alice.endpoint.readmit(asked).await;
-    assert_eq!(early.map(drop).unwrap_err().outcome(), Outcome::PolicyInputStale);
+    assert_eq!(
+        early.map(drop).unwrap_err().outcome(),
+        Outcome::PolicyInputStale
+    );
     // Alice comes back through Bob, and holds what he does.
     common::confirm_growth(&t.bob, t.space).await;
     t.ask(&[(&t.alice, &t.a)]).await;
@@ -8106,14 +8137,26 @@ async fn a_missing_control_that_names_every_member_is_asked_for() {
     let bob = &t.bob;
     let thread = bob.endpoint.space_info(t.space).await.unwrap().main_thread;
     let said = says(&t, (bob, t.b.as_ref().unwrap()), thread).await;
-    let subset = t.bob_sends("rtk-sdk.of-a-later-build/1", vec![0], |sent| {
-        sent.audience = rtk_proto::Audience::Principals([bob.principal, carol.principal].into());
-        sent.request = Some(rtk_sdk::RequestHeader {
-            request_id: rtk_types::RequestId::from_bytes([77;16]),
-            parent: None, op_class: rtk_types::OpClass::Control,
-            effect_class: None, capability: None, effect_key: None,
-        });
-    }, |_| ()).await.unwrap();
+    let subset = t
+        .bob_sends(
+            "rtk-sdk.of-a-later-build/1",
+            vec![0],
+            |sent| {
+                sent.audience =
+                    rtk_proto::Audience::Principals([bob.principal, carol.principal].into());
+                sent.request = Some(rtk_sdk::RequestHeader {
+                    request_id: rtk_types::RequestId::from_bytes([77; 16]),
+                    parent: None,
+                    op_class: rtk_types::OpClass::Control,
+                    effect_class: None,
+                    capability: None,
+                    effect_key: None,
+                });
+            },
+            |_| (),
+        )
+        .await
+        .unwrap();
     deliver_altered(&t, &carol, &[subset], withhold).await;
     quotes(&t, &carol, said).await.unwrap();
     let everybody = all.map(|member| member.principal).into();
@@ -9389,11 +9432,13 @@ async fn a_role_that_might_not_have_fit_waits_for_a_withheld_entry() {
     let t = &w.t;
     let first = harmless(t, &t.bob).await;
     let lead = write("lead", 0, &["andon"], &[w.dave.principal]);
-    t.role(RoleMutation::Create, lead, &[&t.alice, &t.bob, &w.dave]).await;
+    t.role(RoleMutation::Create, lead, &[&t.alice, &t.bob, &w.dave])
+        .await;
     deliver_altered(t, &w.agent, &[first], withhold).await;
     assert!(t.held(&w.agent).await);
     let client = t.connect(&w.agent).await;
-    t.works_it_out(&w.clock, &w.all(), async || !t.held(&w.agent).await).await;
+    t.works_it_out(&w.clock, &w.all(), async || !t.held(&w.agent).await)
+        .await;
     let Working { t, d, .. } = w;
     t.close(vec![client, d]).await;
 }
@@ -9493,11 +9538,16 @@ async fn what_others_sent_before_a_grant_holds_nobody() {
         // it without this key cannot produce the same evidence.
         let from = t.info_cursor(agent).await;
         for mut item in t.broker.log(t.space).await {
-            if item.annotation.statement.seq <= from { continue; }
+            if item.annotation.statement.seq <= from {
+                continue;
+            }
             if item.annotation.statement.seq == garbage {
-                item.mls.truncate(item.header.frame_content(&item.mls).unwrap().len());
+                item.mls
+                    .truncate(item.header.frame_content(&item.mls).unwrap().len());
                 damage(&mut item.mls);
-                item.header.bind_frame(&device_key(dave), &mut item.mls).unwrap();
+                item.header
+                    .bind_frame(&device_key(dave), &mut item.mls)
+                    .unwrap();
             }
             agent.endpoint.process_delivery(item).await.unwrap();
         }

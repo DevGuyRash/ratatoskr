@@ -1444,11 +1444,20 @@ fn take_on(
         new.push(record(ctx.tx, store, notice)?);
         if let Ok(Some(IdentityEvent::Record(IdentityRecord::DeviceSet(
             DeviceSetChange::Removed { removal, .. },
-        )))) = IdentityEvent::from_authority(&notice.event) {
+        )))) = IdentityEvent::from_authority(&notice.event)
+        {
             let at = notice.receipt.statement.sequenced_at;
             if removal_receipt(ctx.tx, &removal)?.is_none_or(|held| at < held) {
-                ctx.tx.put(REMOVAL_RECEIPT, &rtk_codec::to_vec(&removal)?, &at)?;
-                rtk_env::log::note!(Debug, rtk_env::log::Step::Journal, "dated device removal by signed journal receipt", principal, device = removal.statement.device, at);
+                ctx.tx
+                    .put(REMOVAL_RECEIPT, &rtk_codec::to_vec(&removal)?, &at)?;
+                rtk_env::log::note!(
+                    Debug,
+                    rtk_env::log::Step::Journal,
+                    "dated device removal by signed journal receipt",
+                    principal,
+                    device = removal.statement.device,
+                    at
+                );
             }
         }
     }

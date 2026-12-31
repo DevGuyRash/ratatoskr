@@ -558,12 +558,25 @@ async fn dispatch<P: JournalApplier, J: JournalStore>(
             let said = &notice.statement;
             let (principal, device, space) = (said.principal, said.device, said.space);
             let record = service.principal(principal).await?;
-            if record.revoked || !record.devices.iter().any(|cert| cert.statement.device == device) {
+            if record.revoked
+                || !record
+                    .devices
+                    .iter()
+                    .any(|cert| cert.statement.device == device)
+            {
                 return Err(rtk_authority::Error::Refused(Outcome::NotAdmitted));
             }
             notice.verify(&service.active_device(device).await?)?;
             // The report is an alert, never authority to stop somebody else's space.
-            rtk_env::log::note!(Warn, rtk_env::log::Step::Operator, "member stopped sending because authenticated evidence conflicts", principal, device, space, found_at = said.found_at);
+            rtk_env::log::note!(
+                Warn,
+                rtk_env::log::Step::Operator,
+                "member stopped sending because authenticated evidence conflicts",
+                principal,
+                device,
+                space,
+                found_at = said.found_at
+            );
             Response::Done
         }
         Request::Status => Response::Status {

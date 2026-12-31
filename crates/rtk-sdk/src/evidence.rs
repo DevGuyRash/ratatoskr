@@ -358,12 +358,28 @@ pub(crate) fn complete_after(ctx: &Ctx<'_>, space: SpaceId, since: Timestamp) ->
 }
 /// The sequencer lists every still-open claim of this device. Only a complete
 /// reading after expiry can settle its absence. No gap may cover this request.
-pub(crate) fn closed_since(ctx: &Ctx<'_>, space: SpaceId, request: RequestId, expiry: Timestamp) -> Result<bool> {
+pub(crate) fn closed_since(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    request: RequestId,
+    expiry: Timestamp,
+) -> Result<bool> {
     let proof: Option<EvidenceHead> = ctx.tx.get(COMPLETE, space.as_bytes())?;
-    let closed = proof.is_some_and(|head| head.at > expiry && !head.at.is_ahead_of(ctx.now)
-        && !head.gaps.contains(&request) && !head.claims.contains_key(&request));
+    let closed = proof.is_some_and(|head| {
+        head.at > expiry
+            && !head.at.is_ahead_of(ctx.now)
+            && !head.gaps.contains(&request)
+            && !head.claims.contains_key(&request)
+    });
     if closed {
-        rtk_env::log::note!(Debug, rtk_env::log::Step::Journal, "complete replay no longer lists the expired claim", space, request, expiry);
+        rtk_env::log::note!(
+            Debug,
+            rtk_env::log::Step::Journal,
+            "complete replay no longer lists the expired claim",
+            space,
+            request,
+            expiry
+        );
     }
     Ok(closed)
 }

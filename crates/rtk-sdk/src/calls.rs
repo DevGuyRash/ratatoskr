@@ -1535,16 +1535,23 @@ fn content_hold(
     let record = space::load(ctx.tx, space)?;
     // A starter can end their call without administrative rights. Only their controls
     // since the announcement can do so. Any administrator's mute is a space-wide hole.
-    let mut uncertain = crate::receive::behind(ctx, space)?
-        || crate::missed::hole(ctx.tx, space)?.is_some();
-    if !uncertain && let Some(state) = ctx.tx.get::<CallSession>(STATE, space.as_bytes())?
+    let mut uncertain =
+        crate::receive::behind(ctx, space)? || crate::missed::hole(ctx.tx, space)?.is_some();
+    if !uncertain
+        && let Some(state) = ctx.tx.get::<CallSession>(STATE, space.as_bytes())?
         && let Some(owner) = crate::facts::principal_of(ctx.tx, state.call.owner())?
     {
-        uncertain = crate::missed::may_have_taken_back(ctx.tx, space, owner, state.announcement.seq)?;
+        uncertain =
+            crate::missed::may_have_taken_back(ctx.tx, space, owner, state.announcement.seq)?;
     }
     if uncertain {
         use rtk_env::log::{Step, note};
-        note!(Refused, Step::Media, "missing controls may have ended the call or muted this device", space);
+        note!(
+            Refused,
+            Step::Media,
+            "missing controls may have ended the call or muted this device",
+            space
+        );
         return Ok(Some((Outcome::PolicyInputStale, None)));
     }
     if let Some(outcome) = crate::verification::hold(ctx, &record)? {

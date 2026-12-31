@@ -710,7 +710,12 @@ pub(crate) fn missed_withdrawal(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()>
             && held.invited_until.is_some()
             && matches!(held.decision, Some(Decision::Admit | Decision::Lapsed))
         {
-            rtk_env::log::note!(Debug, rtk_env::log::Step::Control, "ending earlier link invitation after possible withdrawal", space);
+            rtk_env::log::note!(
+                Debug,
+                rtk_env::log::Step::Control,
+                "ending earlier link invitation after possible withdrawal",
+                space
+            );
             refuse(ctx, held)?;
         }
     }

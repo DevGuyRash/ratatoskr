@@ -897,14 +897,24 @@ fn retire_with(
             // descendant by the root preserves every denial, including its expiry.
             for ids in std::iter::once(&mut policy.revoked).chain(policy.unsequenced.values_mut()) {
                 if let Some(expiry) = late.revocation.iter().find_map(|id| ids.remove(id)) {
-                    let expiry = until.max(expiry).max(ids.get(first).copied().unwrap_or(until));
+                    let expiry = until
+                        .max(expiry)
+                        .max(ids.get(first).copied().unwrap_or(until));
                     ids.insert(first.clone(), expiry);
                     ended.push((first.clone(), expiry));
-                    rtk_env::log::note!(Info, rtk_env::log::Step::Policy, "full revocation table retained the capability root", space = late.space, expiry);
+                    rtk_env::log::note!(
+                        Info,
+                        rtk_env::log::Step::Policy,
+                        "full revocation table retained the capability root",
+                        space = late.space,
+                        expiry
+                    );
                     return Ok(ended);
                 }
             }
-            return Err(crate::store::corrupt("revocation missing from a retired capability"));
+            return Err(crate::store::corrupt(
+                "revocation missing from a retired capability",
+            ));
         }
         policy.revoked.insert(first.clone(), until);
         ended.push((first.clone(), until));

@@ -159,7 +159,8 @@ impl Endpoint {
     /// The fallback does the full check in the original transaction and
     /// owns all refusals, local failures and their retry accounting.
     pub(crate) async fn prepare_opening(&self, item: &Deliver) -> Option<Opening> {
-        if item.header.binds_ciphertext() || item.header.statement.op_class == OpClass::Membership
+        if item.header.binds_ciphertext()
+            || item.header.statement.op_class == OpClass::Membership
             || item.header.statement.sender_device == self.device()
             || item.mls.is_empty()
         {

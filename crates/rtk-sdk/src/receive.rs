@@ -351,16 +351,40 @@ fn feedback(tx: &Tx<'_>, message: MessageRef, outcome: Outcome) -> Result<Denial
 }
 
 fn follow_refused(
-    ctx: &Ctx<'_>, annotation: &SignedAnnotation, header: &SignedHeader,
-    sender: PrincipalId, deadline: Timestamp, history_only: bool, constraints: &[u8],
+    ctx: &Ctx<'_>,
+    annotation: &SignedAnnotation,
+    header: &SignedHeader,
+    sender: PrincipalId,
+    deadline: Timestamp,
+    history_only: bool,
+    constraints: &[u8],
 ) -> Result<()> {
     let recorded = with_savepoint(ctx.tx, || {
-        crate::request::record_refused(ctx, annotation, header, sender, deadline, history_only, constraints)
+        crate::request::record_refused(
+            ctx,
+            annotation,
+            header,
+            sender,
+            deadline,
+            history_only,
+            constraints,
+        )
     });
     let message = annotation.statement.message_ref();
     match verdict(recorded)? {
-        Ok(()) => rtk_env::log::note!(Debug, rtk_env::log::Step::Reception, "following a locally refused request without its content", message),
-        Err(outcome) => rtk_env::log::note!(Refused, rtk_env::log::Step::Reception, "request cannot join the shared lifecycle", message, outcome),
+        Ok(()) => rtk_env::log::note!(
+            Debug,
+            rtk_env::log::Step::Reception,
+            "following a locally refused request without its content",
+            message
+        ),
+        Err(outcome) => rtk_env::log::note!(
+            Refused,
+            rtk_env::log::Step::Reception,
+            "request cannot join the shared lifecycle",
+            message,
+            outcome
+        ),
     }
     Ok(())
 }
@@ -2124,7 +2148,12 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
                     received = crate::device_rotation::leaf_key(ctx, message.space, device)?
                         .is_some_and(|key| header.verify_frame(&key, &mls).is_ok());
                     if !received {
-                        rtk_env::log::note!(Refused, rtk_env::log::Step::Control, "control ciphertext lacks the device signature", message);
+                        rtk_env::log::note!(
+                            Refused,
+                            rtk_env::log::Step::Control,
+                            "control ciphertext lacks the device signature",
+                            message
+                        );
                     }
                 }
                 let at = (message.space, message.seq, statement.delivered_at);
@@ -2955,10 +2984,13 @@ fn foreign_delivery(
         }
         crate::succession::require_ready(ctx, space_id)?;
         let frame = if header.binds_ciphertext() {
-            let key = crate::device_rotation::leaf_key(ctx, space_id, header.statement.sender_device)?
-                .ok_or(Outcome::NotAdmitted)?;
+            let key =
+                crate::device_rotation::leaf_key(ctx, space_id, header.statement.sender_device)?
+                    .ok_or(Outcome::NotAdmitted)?;
             header.verify_frame(&key, &mls)?
-        } else { &mls };
+        } else {
+            &mls
+        };
         if !labeled_commit
             && let Some(opening) = ctx.opening.take()
             && let Some(app) = opening.apply(tx, &deliver)?
@@ -3082,8 +3114,20 @@ fn foreign_delivery(
             // device has already left does not.
             if commit && record.state == SpaceState::Active && outcome != Outcome::EpochStale {
                 let breaks_lock = matches!(error, SdkError::Mls(rtk_mls::Error::MembershipLock));
-                rtk_env::log::note!(Refused, rtk_env::log::Step::Admission, "rejected commit stops the space", space = space_id, breaks_lock, outcome);
-                crate::contradiction::reject_commit(ctx, space_id, (&annotation, &header), breaks_lock)?;
+                rtk_env::log::note!(
+                    Refused,
+                    rtk_env::log::Step::Admission,
+                    "rejected commit stops the space",
+                    space = space_id,
+                    breaks_lock,
+                    outcome
+                );
+                crate::contradiction::reject_commit(
+                    ctx,
+                    space_id,
+                    (&annotation, &header),
+                    breaks_lock,
+                )?;
             }
             if !commit {
                 unread(ctx, &header)?;
@@ -3276,8 +3320,7 @@ fn take_opened(
     let parted = !matches!(&opened.body().payload, Payload::Control(_))
         && crate::state_control::of(&opened.body().payload).is_none()
         && crate::partner::parted(ctx, sender.principal)?;
-    if parted && !matches!(&opened.body().payload, Payload::Request(_))
-    {
+    if parted && !matches!(&opened.body().payload, Payload::Request(_)) {
         return Ok(Processed::Done(deny(
             ctx,
             &annotation,
@@ -3299,7 +3342,9 @@ fn take_opened(
     // whether it is a feed, a replay or maintenance that wakes it.
     let expired_here = if let Some(deadline) = deadline {
         ctx.clock >= deadline
-            && ctx.tx.get::<(Seq, Timestamp)>(REQUEST_WAIT, record.space.as_bytes())?
+            && ctx
+                .tx
+                .get::<(Seq, Timestamp)>(REQUEST_WAIT, record.space.as_bytes())?
                 == Some((message.seq, deadline))
     } else {
         false
@@ -3330,7 +3375,9 @@ fn take_opened(
         }
         judge_item(ctx, record, opened, sender, Boundary::Dispatch)
     });
-    if !parted && !expired_here && let Ok(checked) = &judged
+    if !parted
+        && !expired_here
+        && let Ok(checked) = &judged
         && let Payload::Request(request) = &checked.opened.body().payload
         && !history_only
         && ctx.clock < request.deadline
@@ -3436,9 +3483,26 @@ fn take_opened(
             if ctx.clock < deadline {
                 return Ok(Processed::WaitUntil(deadline));
             }
-            let report = deny(ctx, &annotation, &header, &mls, sender.principal,
-                (!history_only).then_some(&record.policy), 4, Outcome::TimedOut, receipts)?;
-            follow_refused(ctx, &annotation, &header, sender.principal, deadline, history_only, &parent_constraints)?;
+            let report = deny(
+                ctx,
+                &annotation,
+                &header,
+                &mls,
+                sender.principal,
+                (!history_only).then_some(&record.policy),
+                4,
+                Outcome::TimedOut,
+                receipts,
+            )?;
+            follow_refused(
+                ctx,
+                &annotation,
+                &header,
+                sender.principal,
+                deadline,
+                history_only,
+                &parent_constraints,
+            )?;
             return Ok(Processed::Done(report));
         }
         Err(Rejection::Step(step, outcome)) => {
@@ -3465,12 +3529,30 @@ fn take_opened(
                 )?;
                 crate::burn::track_quote(ctx.tx, message, &body)?;
             }
-            let follow = step == 5 || parted && step == 2 && outcome == Outcome::NotAdmitted
+            let follow = step == 5
+                || parted && step == 2 && outcome == Outcome::NotAdmitted
                 || expired_here && step == 4 && outcome == Outcome::TimedOut;
-            let denied = deny(ctx, &annotation, &header, &mls, sender.principal,
-                (!history_only).then_some(&record.policy), step, outcome, receipts)?;
+            let denied = deny(
+                ctx,
+                &annotation,
+                &header,
+                &mls,
+                sender.principal,
+                (!history_only).then_some(&record.policy),
+                step,
+                outcome,
+                receipts,
+            )?;
             if follow && let Some(deadline) = deadline {
-                follow_refused(ctx, &annotation, &header, sender.principal, deadline, history_only, &parent_constraints)?;
+                follow_refused(
+                    ctx,
+                    &annotation,
+                    &header,
+                    sender.principal,
+                    deadline,
+                    history_only,
+                    &parent_constraints,
+                )?;
             }
             return Ok(Processed::Done(denied));
         }

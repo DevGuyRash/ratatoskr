@@ -1848,12 +1848,21 @@ async fn a_speaker_goes_quiet_while_a_mute_is_missing() {
     let t = Team::new().await;
     let announcement = t.start().await;
     t.rights(t.b.principal, false, true).await;
-    t.command(&t.b, &t.bc, t.join_command(&t.b, announcement).await).await;
+    t.command(&t.b, &t.bc, t.join_command(&t.b, announcement).await)
+        .await;
     let standing = async || t.b.endpoint.call_standing(announcement).await.unwrap();
     assert_eq!(standing().await, CallStanding::Speaking);
     t.gate_b.hold();
-    let mute = |muted| CallCommand::Mute { announcement, device: t.b.device, muted };
-    let sent = t.a.endpoint.call_command(t.space, t.thread, mute(true)).await.unwrap();
+    let mute = |muted| CallCommand::Mute {
+        announcement,
+        device: t.b.device,
+        muted,
+    };
+    let sent =
+        t.a.endpoint
+            .call_command(t.space, t.thread, mute(true))
+            .await
+            .unwrap();
     let seq = t.ac.wait_accepted(sent, WAIT).await.unwrap();
     let cursor = t.b.endpoint.space_info(t.space).await.unwrap().cursor;
     for mut item in t._broker.log(t.space).await {
@@ -1864,12 +1873,21 @@ async fn a_speaker_goes_quiet_while_a_mute_is_missing() {
             t.b.endpoint.process_delivery(item).await.unwrap();
         }
     }
-    assert_eq!(standing().await, CallStanding::Listening { outcome: Outcome::PolicyInputStale, proposal: None });
+    assert_eq!(
+        standing().await,
+        CallStanding::Listening {
+            outcome: Outcome::PolicyInputStale,
+            proposal: None
+        }
+    );
     let media = t.b.endpoint.prepare_call_media(announcement).await;
     assert_eq!(media.err().unwrap().outcome(), Outcome::PolicyInputStale);
     t.gate_b.release();
     t.b.endpoint.request_state_confirmations().await.unwrap();
-    eventually(&t.b.endpoint, || async { standing().await == CallStanding::Muted }).await;
+    eventually(&t.b.endpoint, || async {
+        standing().await == CallStanding::Muted
+    })
+    .await;
     t.command(&t.a, &t.ac, mute(false)).await;
     assert_eq!(standing().await, CallStanding::Speaking);
     t.close().await;

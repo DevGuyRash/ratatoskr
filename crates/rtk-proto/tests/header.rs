@@ -424,7 +424,7 @@ fn a_control_binds_the_exact_encrypted_frame_and_its_header() {
     sent.bind_frame(&keys.device, &mut frame).unwrap();
     assert_eq!(sent.verify_frame(&key, &frame).unwrap(), &[9; 80]);
     let mut different = sent.clone();
-    different.statement.thread = rtk_types::ThreadId::from_bytes([99;16]);
+    different.statement.thread = rtk_types::ThreadId::from_bytes([99; 16]);
     assert!(different.verify_frame(&key, &frame).is_err());
     for cut in 0..frame.len() {
         assert!(sent.verify_frame(&key, &frame[..cut]).is_err());

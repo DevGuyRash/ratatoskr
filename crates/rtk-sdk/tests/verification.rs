@@ -22,18 +22,32 @@ async fn members_disagree_on_burns_at_one_authority_position() {
     let cursor = alice.endpoint.space_info(space).await.unwrap().cursor;
     eventually(&bob.endpoint, || async {
         bob.endpoint.space_info(space).await.unwrap().cursor >= cursor
-    }).await;
+    })
+    .await;
     for member in [&alice, &bob] {
-        member.endpoint.apply_burn_feed(space, vec![], pki.burn_head(space, cursor)).await.unwrap();
+        member
+            .endpoint
+            .apply_burn_feed(space, vec![], pki.burn_head(space, cursor))
+            .await
+            .unwrap();
     }
     let mut view = bob.endpoint.comparison(space).await.unwrap();
-    let key = bob.keystore.signing_key(rtk_sdk::DEVICE_KEY).unwrap().unwrap();
+    let key = bob
+        .keystore
+        .signing_key(rtk_sdk::DEVICE_KEY)
+        .unwrap()
+        .unwrap();
     let mut statement = view.checkpoint.statement;
     statement.burns.as_mut().unwrap().hash[0] ^= 1;
     view.checkpoint = Signed::sign(statement, &key).unwrap();
-    assert!(matches!(alice.endpoint.compare_peer(view).await.unwrap(),
-        rtk_kt::VerificationState::Contradicted { .. }));
-    assert_eq!(alice.endpoint.space_info(space).await.unwrap().state, SpaceState::Contradicted);
+    assert!(matches!(
+        alice.endpoint.compare_peer(view).await.unwrap(),
+        rtk_kt::VerificationState::Contradicted { .. }
+    ));
+    assert_eq!(
+        alice.endpoint.space_info(space).await.unwrap().state,
+        SpaceState::Contradicted
+    );
     a.close().await;
     b.close().await;
 }

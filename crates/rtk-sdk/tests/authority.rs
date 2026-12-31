@@ -1203,9 +1203,18 @@ async fn stale_revocations_hold_a_request_until_the_feed_or_its_deadline() {
                 ep.refusal(message).await.unwrap().unwrap().outcome,
                 Outcome::TimedOut
             );
-            assert!(ep.request_snapshot(s.space, request).await.unwrap().is_some());
+            assert!(
+                ep.request_snapshot(s.space, request)
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
             assert!(ep.inbox_entry(message).await.unwrap().is_none());
-            assert!(ep.authorize_tool(message, CHARGE_E2.into(), args).await.is_err());
+            assert!(
+                ep.authorize_tool(message, CHARGE_E2.into(), args)
+                    .await
+                    .is_err()
+            );
         } else {
             ep.apply_feeds(s.pki.feeds(2)).await.unwrap();
             assert!(ep.inbox_entry(message).await.unwrap().is_some());

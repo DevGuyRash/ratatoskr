@@ -337,7 +337,8 @@ fn inherited(tx: &Tx<'_>, space: SpaceId) -> Result<BTreeMap<Seq, MissingRestric
 fn missing_restrictions(tx: &Tx<'_>, space: SpaceId) -> Result<BTreeMap<Seq, MissingRestriction>> {
     let mut found = inherited(tx, space)?;
     for (seq, gap) in gaps(tx, space)? {
-        if gap.takes_away && !gap.partial
+        if gap.takes_away
+            && !gap.partial
             && let Some(author) = gap.sender
             && let Some(message) = receive::message(tx, space, seq)?
         {
@@ -570,7 +571,9 @@ pub(crate) fn inherited_gap(tx: &Tx<'_>, space: SpaceId) -> Result<Option<Seq>> 
 }
 
 pub(crate) fn still_missing(tx: &Tx<'_>, space: SpaceId, seq: Seq) -> Result<bool> {
-    Ok(tx.get::<Gap>(MISSED, &seq_key(space, seq))?.is_some_and(|gap| !gap.agreed))
+    Ok(tx
+        .get::<Gap>(MISSED, &seq_key(space, seq))?
+        .is_some_and(|gap| !gap.agreed))
 }
 
 /// Whether this device keeps the state from before a missing control, to go back to.
@@ -617,7 +620,9 @@ pub(crate) fn lacks_key_of(
         let sent = match gap.unread {
             Some(device) => Some(device),
             None if gap.sender.is_none() => return Ok(true),
-            None => receive::message(tx, space, *at)?.map(|held| held.header.statement.sender_device),
+            None => {
+                receive::message(tx, space, *at)?.map(|held| held.header.statement.sender_device)
+            }
         };
         if sent == Some(issuer) {
             return Ok(true);
@@ -629,7 +634,9 @@ pub(crate) fn lacks_key_of(
 /// consume or free room. A sender's own undecodable frame consumes none.
 pub(crate) fn uncertain_size(tx: &Tx<'_>, space: SpaceId, before: Seq) -> Result<bool> {
     Ok(gaps(tx, space)?.range(..before).any(|(_, gap)| {
-        !gap.agreed && !gap.partial && (gap.unread.is_some() || gap.epoch != 0 && (!gap.by_sender || gap.sender.is_none()))
+        !gap.agreed
+            && !gap.partial
+            && (gap.unread.is_some() || gap.epoch != 0 && (!gap.by_sender || gap.sender.is_none()))
     }) || tx.exists(UNREAD_MORE, space.as_bytes())?)
 }
 const UNREAD_MORE: &str = "unlisted-state-changes";
@@ -872,7 +879,8 @@ pub(crate) fn note(
     }
     let takes_away = sender.is_none() || header.statement.op_class == OpClass::Control;
     // What is of the space's state goes to every member, though it may name each of them.
-    let partial = signed && !state_control::is_for_all(&header.statement.audience, &space::roster(ctx, space)?);
+    let partial = signed
+        && !state_control::is_for_all(&header.statement.audience, &space::roster(ctx, space)?);
     if !takes_away && partial {
         return Ok(());
     }
@@ -896,7 +904,15 @@ pub(crate) fn note(
         let before = (seq, crate::newcomer::cut(ctx, space)?);
         ctx.tx.put(BEFORE, space.as_bytes(), &before)?;
     }
-    rtk_env::log::note!(Debug, rtk_env::log::Step::Control, "control missing at the original audience", space, seq, partial, hole);
+    rtk_env::log::note!(
+        Debug,
+        rtk_env::log::Step::Control,
+        "control missing at the original audience",
+        space,
+        seq,
+        partial,
+        hole
+    );
     ctx.tx.put(MISSED, &seq_key(space, seq), &gap)?;
     if hole && !behind {
         share(ctx.tx, &record, seq)?;
@@ -988,7 +1004,10 @@ impl Missed {
     /// What a test makes a device say.
     #[cfg(feature = "test-support")]
     pub(crate) fn naming(named: BTreeSet<Seq>) -> Self {
-        Self { named, ..Self::default() }
+        Self {
+            named,
+            ..Self::default()
+        }
     }
     pub(crate) fn is_empty(&self) -> bool {
         self.named.is_empty() && !self.more
@@ -1031,7 +1050,9 @@ impl Missed {
 /// What this device lacks of the state at the start of `epoch`.
 pub(crate) fn stated(tx: &Tx<'_>, space: SpaceId, epoch: u64) -> Result<Missed> {
     let gaps = gaps(tx, space)?;
-    let mut before = gaps.into_iter().filter(|(_, gap)| gap.epoch < epoch && !gap.agreed);
+    let mut before = gaps
+        .into_iter()
+        .filter(|(_, gap)| gap.epoch < epoch && !gap.agreed);
     let mut said = Missed::default();
     for (seq, gap) in before.by_ref().take(NAMED) {
         said.named.insert(seq);
@@ -1617,9 +1638,17 @@ fn judge_position(ctx: &mut Ctx<'_>, space: SpaceId, position: u64) -> Result<()
             share(ctx.tx, &record, Seq(position))?;
         }
     }
-    if held.status == MessageStatus::Commit && ctx.tx.exists(crate::space_management::RENEWAL, &key)? {
+    if held.status == MessageStatus::Commit
+        && ctx.tx.exists(crate::space_management::RENEWAL, &key)?
+    {
         let annotation = &held.annotation.statement;
-        return crate::newcomer::renewed_again(ctx, space, Seq(position), annotation.delivered_at, annotation.epoch.saturating_add(1));
+        return crate::newcomer::renewed_again(
+            ctx,
+            space,
+            Seq(position),
+            annotation.delivered_at,
+            annotation.epoch.saturating_add(1),
+        );
     }
     if held.header.statement.kind != Kind::Control
         || matches!(held.status, MessageStatus::Commit | MessageStatus::Burned)

@@ -226,9 +226,11 @@ pub fn compare_views(
     };
     let kind = if a.epoch == b.epoch && a.epoch_authenticator != b.epoch_authenticator {
         Some(ContradictionKind::EpochAuthenticator)
-    } else if a.burns.zip(b.burns).is_some_and(|(left, right)| {
-        left.position == right.position && left.hash != right.hash
-    }) {
+    } else if a
+        .burns
+        .zip(b.burns)
+        .is_some_and(|(left, right)| left.position == right.position && left.hash != right.hash)
+    {
         Some(ContradictionKind::BurnFeed)
     } else if a.position == b.position && chains(a) != chains(b) {
         Some(ContradictionKind::SenderCheckpoint)

@@ -714,7 +714,9 @@ impl PrincipalFacts {
         // its journal receipt, even if the signer backdated the removal.
         let mut effective = Vec::new();
         for change in self.removals {
-            if crate::identity_journal::removal_receipt(tx, &change.removal)?.is_none_or(|receipt| receipt <= at) {
+            if crate::identity_journal::removal_receipt(tx, &change.removal)?
+                .is_none_or(|receipt| receipt <= at)
+            {
                 effective.push(change);
             }
         }
