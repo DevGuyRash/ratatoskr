@@ -91,6 +91,7 @@ pub struct DispatchContext {
 impl DispatchContext {
     /// This context as each local agent has it: with the agent's endpoint and state directory, as
     /// for a call it makes itself.
+    #[cfg(feature = "notify")]
     pub(crate) async fn of_agents(&self) -> Vec<Arc<Self>> {
         let agents = self.agents.bindings().await.into_iter();
         agents

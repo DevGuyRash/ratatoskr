@@ -7,7 +7,7 @@ use rtk_crypto::{ComputePool, SigningKey};
 use rtk_proto::Signed;
 #[cfg(feature = "slack")]
 use rtk_types::SecretHandleId;
-use rtk_types::{Outcome, PrincipalId, RegistrationId, Timestamp};
+use rtk_types::{Outcome, RegistrationId, Timestamp};
 use rtk_webhooks::signing::MacAdapter;
 #[cfg(feature = "slack")]
 use rtk_webhooks::signing::MacInput;
@@ -207,6 +207,7 @@ impl VerifiedEvent {
     /// Whether the sender's client waits for an answer: a Teams `adaptiveCard/action`, a slash
     /// command of Slack's, and any Discord interaction. None is what a socket brought, which has
     /// been answered there.
+    #[cfg(all(any(unix, windows), feature = "custodian-http"))]
     pub(crate) fn awaits_answer(&self) -> bool {
         match self.platform {
             Platform::Teams => {
@@ -451,6 +452,7 @@ impl Verifier {
     }
 
     /// Whether the platform first asks the address to prove itself, before anything is bridged.
+    #[cfg(all(any(unix, windows), feature = "custodian-http"))]
     pub(crate) fn proves_itself(&self) -> bool {
         match self {
             #[cfg(feature = "slack")]
@@ -1290,7 +1292,10 @@ pub use teams::TeamsKeys;
 /// Discord's event with the guild it belongs to. A direct one names none: the bridge serves one
 /// guild, whose name its authenticated source carries, and accounts are the same everywhere on
 /// Discord.
-#[cfg(feature = "discord")]
+#[cfg(any(
+    feature = "discord",
+    all(any(unix, windows), feature = "custodian-http")
+))]
 fn discord_event(mut json: serde_json::Value, source: &str) -> Result<serde_json::Value> {
     if json.get("bridge_direct").is_some() {
         return Err(Outcome::Malformed.into());
@@ -1461,7 +1466,7 @@ pub(crate) struct TakenMail {
     pub replay: bool,
     /// The command in its subject, the address it says it is from, and the member whose own
     /// signature carried both, if one did.
-    pub command: Option<(Option<PrincipalId>, Account, Operation)>,
+    pub command: Option<(Option<rtk_types::PrincipalId>, Account, Operation)>,
 }
 #[cfg(all(any(unix, windows), feature = "email"))]
 impl Ingest {

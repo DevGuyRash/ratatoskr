@@ -218,6 +218,8 @@ impl<T: PlatformTransport> Bridge<T> {
         }
         #[cfg(feature = "email")]
         {
+            #[cfg(not(any(feature = "openpgp", feature = "smime")))]
+            let _ = now;
             let config = registration.config();
             if config.platform != crate::Platform::Email {
                 return Ok(delivery);
@@ -287,6 +289,7 @@ impl<T: PlatformTransport> Bridge<T> {
 
     /// Those of `authors` who opt in to this attachment now, in `thread` or else in the space (PRD
     /// §12.9, §17.6 "each author opts in per platform"). Of a message its own policy counts besides.
+    #[cfg_attr(not(any(feature = "email", feature = "voice")), allow(dead_code))]
     pub(crate) async fn opted_in(
         &self,
         registration: &Registration,

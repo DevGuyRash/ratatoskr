@@ -642,6 +642,7 @@ fn projections(
     let registration = rtk_types::RegistrationId::from_bytes([0; 16]);
     let platform = Kind::Bridge {
         platform: "chat".into(),
+        thread: None,
     };
     let policy = DerivativePolicy {
         cross_post: DerivativeValue::Allow,
@@ -717,6 +718,7 @@ fn projections(
                     now,
                     Kind::Bridge {
                         platform: "other".into(),
+                        thread: None,
                     },
                     Some(registration),
                 )? == Decision::Withheld,

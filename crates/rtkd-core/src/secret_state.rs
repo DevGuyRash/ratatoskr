@@ -202,6 +202,7 @@ const RECEIVED: &str = "secret-received";
 /// The ends of this principal's own secrets, by handle ([`End`]).
 const ENDS: &str = "secret-ends";
 /// What the space of each secret has yet to be told of the signatures refused under it.
+#[cfg(feature = "notify")]
 const REJECTED: &str = "secret-rejected";
 /// Rotations awaiting their activation (§7.11 "rotate"): the active generation's record stays
 /// in place until the next one activates.
@@ -230,15 +231,18 @@ pub(crate) fn briefing_policy(state: &Path, handle: SecretHandleId) -> Result<Us
 pub(crate) fn save_received(state: &Path, received: &Received) -> Result<()> {
     save_in(state, RECEIVED, received.policy.handle, received)
 }
+#[cfg(feature = "notify")]
 pub(crate) fn rejected(state: &Path) -> impl Iterator<Item = Result<SecretHandleId>> {
     handles(state, REJECTED)
 }
+#[cfg(feature = "notify")]
 pub(crate) fn load_rejected(
     state: &Path,
     handle: SecretHandleId,
 ) -> Result<Option<crate::notify_worker::Rejections>> {
     load_from(state, REJECTED, handle)
 }
+#[cfg(feature = "notify")]
 pub(crate) fn save_rejected(
     state: &Path,
     handle: SecretHandleId,
@@ -246,6 +250,7 @@ pub(crate) fn save_rejected(
 ) -> Result<()> {
     save_in(state, REJECTED, handle, rejections)
 }
+#[cfg(feature = "notify")]
 pub(crate) fn remove_rejected(state: &Path, handle: SecretHandleId) -> Result<()> {
     remove_from(state, REJECTED, handle)
 }
