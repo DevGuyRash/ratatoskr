@@ -520,6 +520,7 @@ where
                     continue;
                 };
                 let header = &message.header.statement;
+                let sender = message.sender_slot.unwrap_or(header.sender_device);
                 let target = MessageRef {
                     space: self.space,
                     seq: item.seq,
@@ -531,7 +532,7 @@ where
                     target,
                     self.roster
                         .members
-                        .get(&header.sender_device)
+                        .get(&sender)
                         .map_or(PrincipalId::from_bytes([0; 16]), |member| member.principal),
                     record.accepted_at(),
                 );
@@ -639,7 +640,7 @@ where
                         None => crate::acknowledgment::principals(
                             &self.roster,
                             &crate::acknowledgment::audience(&record, item.seq, &self.roster),
-                            header.sender_device,
+                            sender,
                         ),
                     };
                     Some((deadline, audience))
@@ -647,7 +648,7 @@ where
                     None
                 };
                 history.wake_denied = record.wake_denied();
-                history.sign_burn(header, now, shared.keys.signing(), ceiling)?;
+                history.sign_burn(sender, header, now, shared.keys.signing(), ceiling)?;
                 drop(tx);
                 let slot = self.burn_slot(now);
                 let earlier = self.unplaced().await?;

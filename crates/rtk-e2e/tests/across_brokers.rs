@@ -106,7 +106,6 @@ impl Org {
             .arg(&list)
             .args(partners)
             .env_clear()
-            .env("RTK_E2E_PARTNERS", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -559,7 +558,6 @@ async fn deployments(
             device: rtk_types::DeviceId::from_bytes([0; 16]),
             apart: None,
         };
-        org.daemon.enable_partner_test().await;
         if supervised {
             org.start_daemon().await;
         } else {
@@ -596,6 +594,7 @@ async fn two_partners(backend: Backend) {
     let mut alice = orgs.pop().unwrap();
     let host = host.unwrap();
     bob.apart = Some(provisioned::device_key(&mut bob.daemon).await);
+    carol.apart = Some(provisioned::device_key(&mut carol.daemon).await);
     let (org, person, number) = homes::home(alice.daemon.state.path());
     assert_eq!(org, service.org);
     assert_eq!(person.to_string(), alice.principal);
@@ -665,6 +664,15 @@ async fn two_partners(backend: Backend) {
         "{waiting}"
     );
     assert_eq!(carol.done(&["airlock", "list"]).await["held"], json!([]));
+    // Each partner publishes exactly what its operator installed. The third
+    // organization can now enter the same MLS group through the ordinary CLI.
+    for org in [&alice, &bob, &carol] {
+        std::fs::copy(
+            org.daemon.state.path().join(rtkd_core::partners::FILE),
+            org.site.state.join(rtk_broker::config::PUBLIC_PARTNERS),
+        )
+        .unwrap();
+    }
     bob.start().await;
     // No second dm command. Maintenance retries the original request.
     let direct = bob.accepts(&alice, None).await;
@@ -707,6 +715,16 @@ async fn two_partners(backend: Backend) {
         other.says(group, message).await;
         alice.hears(message).await;
     }
+    eventually("mutual partner pins permit a third home", || async {
+        let reply = bob.reply(&["invite", &east, &carol.principal]).await;
+        (reply["status"] == "completed").then_some(())
+    })
+    .await;
+    carol.accepts(&bob, Some(&east)).await;
+    carol.is_in(&east, &bob).await;
+    carol.says(&east, "one group across three homes").await;
+    alice.hears("one group across three homes").await;
+    bob.hears("one group across three homes").await;
     let live = service.kt_entry(&host, person).await.unwrap();
     assert!(
         live.credentials
@@ -836,6 +854,10 @@ async fn starts_without_partners(
     let status = alice.done(&["daemon", "status"]).await;
     serves_its_own(&status);
     assert_eq!(status["partners_refused"]["outcome"], outcome, "{status}");
+    assert_eq!(
+        status["custodian_partners_refused"]["outcome"], outcome,
+        "{status}"
+    );
     assert!(status["partners"].is_null(), "{status}");
     alice
         .says(&alice.solo.to_string(), "a note meanwhile")
@@ -874,7 +896,8 @@ async fn a_list_dated_ahead_stops_only_the_partners_and_only_until_the_clock_is_
     tokio::time::sleep(Duration::from_secs(60)).await;
     let status = eventually("the partners count again", || async {
         let status = alice.done(&["daemon", "status"]).await;
-        status["partners_refused"].is_null().then_some(status)
+        (status["partners_refused"].is_null() && status["custodian_partners_refused"].is_null())
+            .then_some(status)
     })
     .await;
     assert_eq!(status["partners"][0]["org"], bob.org.as_str(), "{status}");
@@ -898,6 +921,24 @@ async fn a_list_dated_ahead_that_was_replaced_meanwhile_never_counts() {
     assert!(status["partners"].is_null(), "{status}");
     assert!(status["partners_refused"].is_null(), "{status}");
     serves_its_own(&status);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unreadable_partner_list_is_reported_by_the_custodian() {
+    let (mut alice, _bob) = orgs().await;
+    drop(alice.daemon.process.take());
+    std::fs::write(
+        alice.daemon.state.path().join(rtkd_core::partners::FILE),
+        b"unreadable",
+    )
+    .unwrap();
+    alice.start_daemon().await;
+    let status = alice.done(&["daemon", "status"]).await;
+    serves_its_own(&status);
+    assert_eq!(
+        status["custodian_partners_refused"]["outcome"], "malformed",
+        "{status}"
+    );
 }
 
 /// The organization's root was replaced after it signed the installed list.

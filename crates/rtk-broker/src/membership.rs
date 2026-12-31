@@ -137,6 +137,7 @@ pub(crate) async fn apply(
             seq
         );
     }
+    crate::succession::switch::membership(tx, &record.change).await?;
     record.change.apply(&mut roster);
     let mut next = record.next;
     if before.gap.is_none() {

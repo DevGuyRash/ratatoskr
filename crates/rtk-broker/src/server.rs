@@ -816,6 +816,7 @@ where
                     &session,
                     frame,
                     None,
+                    None,
                 )
                 .await
             }
@@ -1169,6 +1170,32 @@ where
                 };
             let body = serde_json::json!({"primary_durability": label, "e1": e1});
             respond(status, "application/json", Bytes::from(body.to_string()))
+        }
+        (Method::GET, crate::config::PARTNER_LIST_PATH) => {
+            use tokio::io::AsyncReadExt;
+            let path = server
+                .shared
+                .state_directory
+                .join(crate::config::PUBLIC_PARTNERS);
+            let Ok(file) = tokio::fs::File::open(path).await else {
+                return not_found();
+            };
+            let mut body = Vec::new();
+            let limit = crate::config::MAX_PARTNER_LIST;
+            if file
+                .take(limit as u64 + 1)
+                .read_to_end(&mut body)
+                .await
+                .is_err()
+                || body.len() > limit
+            {
+                return not_found();
+            }
+            respond(
+                StatusCode::OK,
+                "application/vnd.ratatoskr.partner-orgs",
+                Bytes::from(body),
+            )
         }
         (Method::GET, path @ ("/v1/operator-statement" | "/v1/operator-statement/inclusion")) => {
             let Some(proof) = server.shared.operator.proof() else {
@@ -2582,6 +2609,7 @@ where
                             &server.router,
                             session,
                             frame,
+                            None,
                             None,
                         )
                         .await

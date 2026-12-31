@@ -54,7 +54,7 @@ pub(super) async fn dispatch(
             crate::api::completed(operation, status(endpoint.endpoint(), input.space).await?)
         }
         (OperationId::SpaceRecover, Request::SpaceRecover(input)) => {
-            let answer = recover(operation, &endpoint, input).await;
+            let answer = recover(operation, &context, &endpoint, input).await;
             context
                 .changes
                 .send_modify(|value| *value = value.wrapping_add(1));
@@ -274,6 +274,7 @@ fn respond(response: Option<rtk_sdk::ForkResponse>) -> (ForkFault, String) {
 
 async fn recover(
     operation: OperationId,
+    context: &DispatchContext,
     runtime: &EndpointRuntime,
     step: SpaceRecoverRequest,
 ) -> Result<Value> {
@@ -487,6 +488,100 @@ async fn recover(
                     proposal,
                     handovers,
                 },
+            )
+        }
+        SpaceRecoverRequest::RecoverSpend { space, handle } => {
+            use rtk_custodian::protocol::{GateAnswer, GateCall, SpendCut};
+            let peer = context.custodian.as_ref().ok_or_else(|| {
+                Error::refused(
+                    Outcome::TargetUnavailable,
+                    "recipient custodian unavailable",
+                )
+            })?;
+            let (plan, _) = endpoint.appointed_space(space).await.map_err(fresh_error)?;
+            if endpoint.retired_destination(space).await.map_err(domain)? != Some(plan.destination)
+            {
+                return Err(Error::refused(
+                    Outcome::Fenced,
+                    "Activate the agreed destination first.",
+                ));
+            }
+            let cut = SpendCut {
+                principal: runtime.principal(),
+                handle,
+                source: space,
+                destination: plan.destination,
+                anchor: plan.statement.anchor.seq,
+                commitment: plan.statement.anchor.hash,
+            };
+            let mut items = Vec::new();
+            let mut prior = None;
+            let review = loop {
+                let answer = peer
+                    .gate(GateCall::RecoverSpend {
+                        cut: cut.clone(),
+                        items,
+                    })
+                    .await?;
+                let review = match answer {
+                    GateAnswer::SpendReview(review) => review,
+                    GateAnswer::Refused(outcome) => {
+                        return Err(Error::refused(
+                            outcome,
+                            "The custodian could not verify the original spend register.",
+                        ));
+                    }
+                    _ => return Err(Error::malformed("spend register recovery reply")),
+                };
+                if review.through == cut.anchor && review.remaining.is_some() {
+                    break review;
+                }
+                if prior.is_some_and(|seq| seq >= review.through) || review.through >= cut.anchor {
+                    return Err(Error::refused(
+                        Outcome::SecretBudgetUnreachable,
+                        "Incomplete spend history.",
+                    ));
+                }
+                prior = Some(review.through);
+                items = crate::secret_register::page(endpoint, space, review.through, cut.anchor)
+                    .await?;
+            };
+            let text = serde_json::json!({"source":space, "destination":plan.destination, "through":review.through,
+                "remaining_at_anchor":review.remaining, "outcome_unknown":review.unknown,
+                "guidance":"Review each excluded reservation with its executor. No use was authorized or refunded."}).to_string();
+            crate::api::completed(
+                operation,
+                SpaceRecoverResult {
+                    voters: vec![],
+                    space,
+                    proposal: None,
+                    handovers: vec![RecoveryHandover {
+                        to: runtime.principal(),
+                        text,
+                    }],
+                },
+            )
+        }
+        SpaceRecoverRequest::ResolveAttempt {
+            space,
+            request,
+            attempt,
+            resolution,
+            work,
+        } => {
+            runtime.require_succession_route()?;
+            let report = parse(&work, "Give the original operator’s signed work report.")?;
+            let proposal = rtk_sdk::EffectRunner::new(endpoint.clone())
+                .review_original(space, request, attempt, resolution, report)
+                .await
+                .map_err(fresh_error)?;
+            crate::api::reported(
+                operation,
+                Outcome::CeremonyRequired,
+                Some(proposal),
+                Some(
+                    "Check the original evidence for this attempt. Confirm the decision separately. No call will be repeated.",
+                ),
             )
         }
         SpaceRecoverRequest::Reconcile {
@@ -1253,9 +1348,9 @@ async fn succession(
         .as_ref()
         .map(|p| {
             format!(
-                "{} This build can transfer at most {} message and notice positions.",
+                "{} Voters check message and notice positions in pages of up to {}.",
                 p.rule(),
-                rtk_broker::succession::MAX_ITEMS
+                rtk_broker::succession::PAGE
             )
         })
         .unwrap_or_default();

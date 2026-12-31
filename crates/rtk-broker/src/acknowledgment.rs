@@ -53,22 +53,24 @@ pub(crate) fn audience(record: &LogRecord, seq: Seq, roster: &Roster) -> BTreeSe
         return BTreeSet::new();
     };
     let header = &message.header.statement;
+    let sender_slot = message.sender_slot.unwrap_or(header.sender_device);
     let sender = roster
         .members
-        .get(&header.sender_device)
+        .get(&sender_slot)
         .map(|entry| entry.principal);
     roster
         .members
         .iter()
         .filter(|(device, entry)| {
-            **device != header.sender_device
+            **device != sender_slot
                 && Some(entry.principal) != sender
                 && matches!(
                     classify(
                         record,
                         seq,
                         Recipient {
-                            device: **device,
+                            slot: **device,
+                            device: entry.certificate.statement.device,
                             principal: entry.principal,
                             joined_at: entry.joined_at,
                             until: None,

@@ -92,6 +92,9 @@ fn local(
         return Err(Outcome::Fenced.into());
     }
     let mut records = Vec::new();
+    let mut page = rtk_broker::succession::PageCheck::default();
+    let mut verified_through = None;
+    let mut matches = true;
     for position in record.joined_at.0.max(1)..=record.cursor.0 {
         let signed = receive::shown(ctx.tx, source, Seq(position))?
             .ok_or(HistoryGap::Unverified { position })?;
@@ -99,7 +102,17 @@ fn local(
         if at.space != source || at.seq != Seq(position) {
             return Err(HistoryGap::Unverified { position }.into());
         }
+        let result = page.observe(proposal, at).map_err(refused)?;
         records.push(signed);
+        if let Some((_, valid)) = result {
+            matches &= valid;
+            if matches && records.len() > 1 && proposal.pages.contains_key(&Seq(position)) {
+                // Keep the signed admission itself and only the unchecked
+                // tail. The inspection hash commits to all omitted pages.
+                records.truncate(1);
+                verified_through = Some(Seq(position));
+            }
+        }
     }
     // Only the digest travels. The capability root and private membership
     // material never appear in a report or the confirmation.
@@ -111,6 +124,7 @@ fn local(
         device: ctx.inner.device,
         inspection: statement.anchor.hash,
         settings,
+        verified_through,
         records,
         admission: crate::chain::admission(ctx.tx, source)?,
         conflict: proof,
@@ -646,13 +660,19 @@ fn participant(
     decided_at: Option<rtk_types::Timestamp>,
 ) -> Result<Plan> {
     let plan = checked(ctx, certificate, decided_at)?;
-    participant_history(ctx, &plan, certificate.ballots.iter().map(|b| &b.report))?;
+    participant_history(
+        ctx,
+        &plan,
+        &certificate.offer.statement.proposal,
+        certificate.ballots.iter().map(|b| &b.report),
+    )?;
     Ok(plan)
 }
 
 fn participant_history<'a>(
     ctx: &mut Ctx<'_>,
     plan: &Plan,
+    proposal: &rtk_broker::succession::Proposal,
     reports: impl Iterator<Item = &'a Signed<History>>,
 ) -> Result<()> {
     let source = plan.statement.space;
@@ -692,9 +712,26 @@ fn participant_history<'a>(
     // Earlier material is covered by the first admission checkpoint,
     // compared to this member's own record in verify_admissions.
     let first = common.keys().next().ok_or(Outcome::Fenced)?;
+    let mut page = rtk_broker::succession::PageCheck::default();
+    let last_page = proposal
+        .pages
+        .last_key_value()
+        .map_or(Seq(0), |(end, _)| *end);
     for n in held.joined_at.0.max(first.0)..=at.0 {
         let own = receive::shown(ctx.tx, source, Seq(n))?
             .ok_or(HistoryGap::Unverified { position: n })?;
+        if Seq(n) <= last_page {
+            let seen = sequencer::verify_item(ctx, &own)?;
+            if seen.seq != Seq(n)
+                || matches!(
+                    page.observe(proposal, seen).map_err(refused)?,
+                    Some((_, false))
+                )
+            {
+                return Err(HistoryGap::Different { position: n }.into());
+            }
+            continue;
+        }
         if common
             .get(&Seq(n))
             .is_none_or(|seen| !seen.same_item(&own.statement))
@@ -790,7 +827,12 @@ impl From<Certificate> for FreshDraft {
 
 fn proposed_membership(ctx: &mut Ctx<'_>, draft: &FreshDraft) -> Result<Plan> {
     let (plan, _) = examine(ctx, draft)?;
-    participant_history(ctx, &plan, draft.reports.iter())?;
+    participant_history(
+        ctx,
+        &plan,
+        &draft.offer.statement.proposal,
+        draft.reports.iter(),
+    )?;
     Ok(plan)
 }
 

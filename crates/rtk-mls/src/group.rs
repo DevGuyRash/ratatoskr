@@ -351,7 +351,7 @@ impl Group {
         for leaf in group.export_ratchet_tree().leaves() {
             policy::check_leaf(leaf, &policy.required)?;
             let cert = v.recorded_credential(leaf.credential(), leaf.signature_key().as_slice())?;
-            if !devices.insert(cert.device) {
+            if !devices.insert((cert.principal, cert.device)) {
                 return Err(Error::Credential);
             }
         }
@@ -505,11 +505,15 @@ impl Group {
             let existing = v.recorded_credential(&member.credential, &member.signature_key)?;
             if replace && existing.device == cert.device && existing.principal == cert.principal {
                 old = Some(member.index);
-            } else if existing.device == cert.device || existing.device_key == cert.device_key {
+            } else if (existing.device == cert.device && existing.principal == cert.principal)
+                || existing.device_key == cert.device_key
+            {
                 return Err(Error::Credential);
             }
         }
-        if replace && (old.is_none() || cert.device == own.device) {
+        if replace
+            && (old.is_none() || (cert.device == own.device && cert.principal == own.principal))
+        {
             return Err(Error::Refused(Outcome::NotFound));
         }
         admit(&cert)?;
@@ -550,8 +554,9 @@ impl Group {
             if v.recorded_credential(&member.credential, &member.signature_key)?
                 .device
                 == device
+                && target.replace(member.index).is_some()
             {
-                target = Some(member.index)
+                return Err(Error::Refused(Outcome::PolicyDenied));
             }
         }
         let target = target.ok_or(Error::Refused(Outcome::NotFound))?;
@@ -781,13 +786,13 @@ impl Group {
             .members()
             .map(|m| v.recorded_credential(&m.credential, &m.signature_key))
             .collect::<Result<Vec<_>, _>>()?;
-        members.sort_by_key(|m| m.device);
+        members.sort_by_key(|m| (m.device, m.principal));
         let mut claimed = point.members.clone();
-        claimed.sort_by_key(|m| m.device);
+        claimed.sort_by_key(|m| (m.device, m.principal));
         if members != claimed
-            || members
-                .windows(2)
-                .any(|pair| pair[0].device == pair[1].device)
+            || members.windows(2).any(|pair| {
+                pair[0].device == pair[1].device && pair[0].principal == pair[1].principal
+            })
             || group.group_id() != &self.id()
             || point.epoch.checked_add(1) != Some(group.epoch().as_u64())
             || self.validate_policy(&group, v)? != *expected
@@ -989,7 +994,7 @@ impl Group {
                 let cert =
                     v.recorded_credential(leaf.credential(), leaf.signature_key().as_slice())?;
                 next.membership.check(&cert)?;
-                if !devices.insert(cert.device) {
+                if !devices.insert((cert.principal, cert.device)) {
                     return Err(Error::Credential);
                 }
             }

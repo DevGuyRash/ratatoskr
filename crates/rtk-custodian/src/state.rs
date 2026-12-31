@@ -137,6 +137,12 @@ pub(crate) struct HandleRecord {
     /// persisted under the same anchored head as the use state.
     #[serde(default)]
     pub spend: Option<rtk_secrets::sealed_register::SealedSpendLog>,
+    /// An archive never replaces active spend authority or refunds a reservation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projection: Option<(
+        crate::protocol::SpendCut,
+        rtk_secrets::sealed_register::SealedSpendLog,
+    )>,
     /// The twin's handle, when a twin is armed for this secret's MRA-2 reads.
     pub twin: Option<SecretHandleId>,
     /// Destinations that echoed the value (scrubbing matches); rotate at source.

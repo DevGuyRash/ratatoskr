@@ -87,9 +87,11 @@ where
         return Ok(false);
     };
     let roster: crate::wire::Roster = crate::wire::decode(&bytes)?;
-    Ok(roster.members.get(&caller.device).is_some_and(|entry| {
-        entry.matches_caller(caller, crate::wire::MemberKey::CurrentOrPrevious)
-    }))
+    Ok(roster
+        .member(caller.principal, caller.device)
+        .is_some_and(|entry| {
+            entry.matches_caller(caller, crate::wire::MemberKey::CurrentOrPrevious)
+        }))
 }
 
 pub(crate) async fn handle<P, J>(
@@ -301,13 +303,42 @@ where
     } else {
         None
     };
-    let home = if query.spaces.is_empty()
+    let home = if !scoped
         && feeds
             .as_ref()
             .is_some_and(|s| s.statement.kt_head.is_some())
     {
+        let listed = if let Some(service) = &shared.enrollment {
+            tokio::time::timeout(HEAD_WAIT, service.listing(caller.principal, caller.device))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .flatten()
+                .map(|reply| reply.entry)
+        } else {
+            crate::kt::held(shared, caller.principal).await?
+        };
+        let directory = listed
+            .filter(|entry| {
+                entry
+                    .credentials
+                    .iter()
+                    .any(|c| c.org == caller.org && c.principal_id == caller.principal)
+            })
+            .and_then(|entry| {
+                entry.devices.into_iter().find(|c| {
+                    c.principal == caller.principal
+                        && c.device == caller.device
+                        && c.device_key == caller.key
+                })
+            })
+            .map(|certificate| rtk_proto::endpoint_feeds::DirectoryDevice {
+                org: caller.org,
+                certificate,
+            });
         Some(Signed::sign(
             crate::succession::fresh::HomeCheck {
+                directory,
                 agreement: query.nonce,
                 device: caller.device,
                 at,

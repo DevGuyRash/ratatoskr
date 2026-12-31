@@ -26,6 +26,7 @@ use rtk_store::{JournalApplier, JournalKind};
 use rtk_types::{DeviceId, PrincipalId, Timestamp};
 
 on_both! {
+    a_retired_issuer_requires_the_current_roots_signature => carried_issuer;
     an_unproven_revocation_waits_through_restarts_for_the_key => waits_for_the_key;
     revocations_past_the_bound_are_asked_for_again => past_the_bound;
     a_new_key_fetches_what_was_turned_away => fetched_by_its_key;
@@ -250,6 +251,7 @@ impl Partner {
             principal: credential.statement.principal_id,
             position,
             message: PeerMessage::Authority {
+                issuer: None,
                 route: Route {
                     message: event.dedup_key().unwrap().0,
                     path: vec![BrokerId::from_key(&self.key.verifying_key())],
@@ -343,6 +345,26 @@ async fn wait_in_force(broker: &TestBroker, principal: PrincipalId) {
     })
     .await
     .expect("the revocation takes effect");
+}
+
+async fn carried_issuer(env: Env) {
+    let partner = Partner::new(&env);
+    let broker = partner.start(&env, partner.org.anchor.clone()).await;
+    let [_, mut valid] = partner.unproven();
+    let [_, mut wrong] = partner.unproven();
+    let other = SigningKey::generate(&mut OsRng, KeyClass::OrgRoot);
+    for (entry, root) in [(&mut valid, &partner.org.root), (&mut wrong, &other)] {
+        let PeerMessage::Authority { issuer, .. } = &mut entry.message else {
+            unreachable!()
+        };
+        *issuer = Some(Box::new(partner.certified(root)));
+    }
+    let (accepted, refused) = (valid.principal, wrong.principal);
+    let peer = partner.replay(&broker, &[wrong, valid]).await;
+    wait_in_force(&broker, accepted).await;
+    assert!(!in_force(&broker, refused).await);
+    drop(peer);
+    broker.stop().await;
 }
 
 /// The broker stops after its checkpoint passed the entry, so the partner never sends it again.

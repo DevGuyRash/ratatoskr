@@ -878,6 +878,13 @@ impl Endpoint {
                     Some(Acknowledge::Regression(d.space)),
                     separation(ctx, d.space)?,
                 ),
+                TypedDecision::Reinitialize(d)
+                    if d.plan.without_separation
+                        && d.plan.template.policy.min_label
+                            != rtk_types::ConfidentialityLabel::HostConfidential =>
+                {
+                    (None, separation(ctx, Some(d.plan.source))?)
+                }
                 TypedDecision::Reinitialize(_) => (None, crate::Separation::Required),
                 _ => return Err(Outcome::PolicyDenied.into()),
             };

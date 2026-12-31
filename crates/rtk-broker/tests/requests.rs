@@ -3459,6 +3459,7 @@ async fn reconcile_evidence(env: Env) {
                 decision: Vec::new(),
             };
             let text = rtk_proto::GapResolution {
+                destination: None,
                 space,
                 request: record.request_id,
                 attempt: (record.attempt_id != rtk_types::AttemptId::from_bytes([0; 16]))
@@ -3483,6 +3484,7 @@ async fn reconcile_evidence(env: Env) {
             ReconciliationRecord {
                 resolution: Resolution::ConfirmedDone,
                 ceremony: Some(Box::new(ReconciliationCeremony {
+                    destination: None,
                     // The declaration is opaque at this tier. SDK tests verify its signer.
                     posture: Some(vec![1].into()),
                     created_at: time,

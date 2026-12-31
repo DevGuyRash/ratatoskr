@@ -791,6 +791,9 @@ pub struct InstallArgs {
     /// daemon afterwards.
     #[arg(long, value_name="FILE", conflicts_with_all=["system","args","kt_trust"])]
     pub partner_orgs: Option<PathBuf>,
+    /// Fetch and install the signed partner list published by the connected server.
+    #[arg(long, conflicts_with_all=["system","args","kt_trust","partner_orgs","no_service","remove"])]
+    pub fetch_partners: bool,
     /// Make the Linux system install, as root; `/opt/ratatoskr/rtkd install --system` upgrades and
     /// removes it. The options after it are those of `rtkd install --system`: `--operator`, `--executable`, `--release`,
     /// `--release-trust`, `--conformance`, `--cell-init`, `--bridge`, `--network`, `--broker`,
@@ -4834,6 +4837,12 @@ async fn warn_expiring(client: &SurfaceClient) {
             stopped.principal, stopped.evidence, stopped.remedy
         );
     }
+    if let Some(refused) = result.custodian_partners_refused {
+        eprintln!(
+            "The custodian did not confirm the partner list ({}). {}",
+            refused.outcome, refused.remedy
+        );
+    }
     if let Some(refused) = result.partners_refused {
         eprintln!(
             "The installed list of partner organizations does not count ({}), so nobody of another organization is trusted: {}.",
@@ -5707,9 +5716,13 @@ where
             return response_exit_code(&value);
         }
         // The daemon takes it on at its next start, so none has to run now.
-        if let Some(list) = &args.partner_orgs {
+        if args.fetch_partners || args.partner_orgs.is_some() {
             let state = cli.state_dir.unwrap_or_else(crate::default_state_dir);
-            let value = match rtkd_core::partners::install(&state, list) {
+            let installed = match &args.partner_orgs {
+                Some(list) => rtkd_core::partners::install(&state, list),
+                None => rtkd_core::partners::fetch(&state).await,
+            };
+            let value = match installed {
                 Ok(()) => {
                     eprintln!(
                         "The list is in place. A daemon that runs here takes it on when it is restarted."
@@ -6947,6 +6960,7 @@ mod tests {
         let invocation = install_invocation(&InstallArgs {
             kt_trust: None,
             partner_orgs: None,
+            fetch_partners: false,
             system: false,
             no_service: false,
             remove: false,

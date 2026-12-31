@@ -230,6 +230,31 @@ async fn same_number(env: Env) {
     let mut member = Client::connect(broker.addr, &env.ca, &owner).await;
     let space = create_space(&mut member).await;
     let mut stranger = Client::connect(broker.addr, &env.ca, &other).await;
+    broker
+        .running
+        .kt_append(
+            rtk_kt::LookupIdentifier::Principal(owner.principal),
+            kt_entry_of(owner.principal, &owner.credential, &[&owner.certificate]),
+        )
+        .await;
+    let page = feeds(&mut member, &broker.key, &[], &[]).await.unwrap();
+    let proof = page.home.unwrap();
+    let checked = proof.verify(&broker.key).unwrap();
+    assert_eq!(
+        checked.listed(checked.at).unwrap().certificate,
+        owner.certificate.statement
+    );
+    assert!(
+        checked
+            .listed(
+                checked
+                    .at
+                    .saturating_add(rtk_types::DurationMs::from_days(1))
+            )
+            .is_none()
+    );
+    let other_page = feeds(&mut stranger, &broker.key, &[], &[]).await.unwrap();
+    assert!(other_page.home.unwrap().statement.directory.is_none());
     assert_eq!(
         feeds(&mut stranger, &broker.key, &[space], &[]).await.err(),
         Some(Outcome::NotFound)
@@ -237,6 +262,36 @@ async fn same_number(env: Env) {
     feeds(&mut member, &broker.key, &[space], &[])
         .await
         .unwrap();
+    let add = commit(&owner, space, 0, Generation(1), &[&other], &[]);
+    open_or_refusal::<SendAccepted>(&member.call(&add).await).unwrap();
+    for client in [&mut member, &mut stranger] {
+        feeds(client, &broker.key, &[space], &[]).await.unwrap();
+        resume(client, space, 0).await;
+    }
+    // The common fixture normally assumes globally distinct device numbers.
+    // Begin the second person's independent chain at genesis.
+    let prior = sender_head(space, &owner);
+    rewind_sender(space, &other, None);
+    let reply = send_text(&mut stranger, space, 1, b"second principal").await;
+    rewind_sender(space, &owner, prior);
+    let answer = send_text(&mut member, space, 1, b"first principal").await;
+    assert_eq!(
+        answer.annotation.statement.seq.0,
+        reply.annotation.statement.seq.0 + 1
+    );
+    use rtk_broker::wire::{KeptReports, Report, ReportsRead};
+    open_or_refusal::<AuthorityAck>(&stranger.call(&burn(&other, space, &reply)).await).unwrap();
+    let read = ReportsRead { space, taken: 0 };
+    let page: KeptReports = open_or_refusal(&stranger.call(&read).await).unwrap();
+    assert!(
+        page.reports
+            .iter()
+            .any(|report| matches!(report, Report::Receipt(signed)
+        if signed.verify(&broker.key).unwrap().subject() ==
+            &rtk_proto::ReceiptSubject::Message(reply.annotation.statement.message_ref())))
+    );
+    let page: KeptReports = open_or_refusal(&member.call(&read).await).unwrap();
+    assert!(page.reports.is_empty());
     broker.stop().await;
 }
 

@@ -1714,8 +1714,8 @@ fn burned_ahead(
     }
     let header = burned.signed_header.clone();
     let device = header.statement.sender_device;
-    if device != ctx.inner.device {
-        let Some(sender) = facts::principal_of(ctx.tx, device)? else {
+    if !ours(ctx, &header)? {
+        let Some(sender) = author(ctx, &header)? else {
             return Ok(Some(Err(Outcome::PolicyInputStale)));
         };
         if !sender_signed(ctx, &header, sender, device, None)? {
@@ -2022,13 +2022,7 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
             // A commit is signed with the key its sender's leaf holds before it, also when the
             // commit installs a rotated key there (§4.5).
             let before = (header.statement.op_class == OpClass::Membership)
-                .then(|| {
-                    crate::device_rotation::leaf_key(
-                        ctx,
-                        statement.space,
-                        header.statement.sender_device,
-                    )
-                })
+                .then(|| signed_leaf(ctx, &header).map(|leaf| leaf.map(|m| m.device_key)))
                 .transpose()?
                 .flatten();
             // Keep the signed grant as evidence. It never schedules work from a file,
@@ -2087,8 +2081,7 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
                     ctx.tx
                         .raw()
                         .execute_batch("ROLLBACK TO rtk_item; RELEASE rtk_item")?;
-                    let sender = facts::principal_of(ctx.tx, header.statement.sender_device)?
-                        .unwrap_or(PrincipalId::from_bytes([0; 16]));
+                    let sender = author(ctx, &header)?.unwrap_or(PrincipalId::from_bytes([0; 16]));
                     deny(
                         ctx,
                         &annotation,
@@ -2115,13 +2108,13 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
             if ctx.unjudged.take() {
                 let device = header.statement.sender_device;
                 let signed = as_described
-                    && match facts::principal_of(ctx.tx, device)? {
+                    && match author(ctx, &header)? {
                         Some(sender) => sender_signed(ctx, &header, sender, device, before)?,
                         None => false,
                     };
                 if signed && received && header.binds_ciphertext() {
-                    received = crate::device_rotation::leaf_key(ctx, message.space, device)?
-                        .is_some_and(|key| header.verify_frame(&key, &mls).is_ok());
+                    received = signed_leaf(ctx, &header)?
+                        .is_some_and(|leaf| header.verify_frame(&leaf.device_key, &mls).is_ok());
                     if !received {
                         rtk_env::log::note!(
                             Refused,
@@ -2150,9 +2143,9 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
             if (header.statement.claimed_state_change.is_some()
                 || header.statement.kind == rtk_types::Kind::Request
                 || crate::request_close::burns_with_request(&header.statement))
-                && (device != ctx.inner.device
+                && (!ours(ctx, &header)?
                     || space::load(ctx.tx, message.space)?.cursor < message.seq)
-                && let Some(sender) = facts::principal_of(ctx.tx, device)?
+                && let Some(sender) = author(ctx, &header)?
                 && sender_signed(ctx, &header, sender, device, before)?
             {
                 crate::space_close::apply(ctx, &annotation, &header, sender)?;
@@ -2191,6 +2184,30 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
     Ok(Step::Applied)
 }
 
+/// A device number alone cannot select the author (§4.1). Preserve
+/// the fast path for a known signer and check the actual MLS leaves
+/// when an independently certified device has the same number.
+fn signed_leaf(ctx: &mut Ctx<'_>, header: &SignedHeader) -> Result<Option<DeviceCertificate>> {
+    Ok(space::shown_roster(ctx, header.statement.space)?
+        .into_iter()
+        .find(|member| {
+            member.device == header.statement.sender_device
+                && header.verify(&member.device_key).is_ok()
+        }))
+}
+
+fn author(ctx: &mut Ctx<'_>, header: &SignedHeader) -> Result<Option<PrincipalId>> {
+    let device = header.statement.sender_device;
+    facts::signer(ctx.tx, device, |key| header.verify(key).is_ok())
+}
+
+fn ours(ctx: &Ctx<'_>, header: &SignedHeader) -> Result<bool> {
+    Ok(header.statement.sender_device == ctx.inner.device
+        && crate::device_rotation::own_keys(ctx)?
+            .iter()
+            .any(|key| header.verify(key).is_ok()))
+}
+
 /// Whether `header` is signed by its sender `device` of `principal`: with the device's current
 /// key, or, for a device that rotated its key (§4.5), with the key its leaf held when it sent
 /// the header (`before`, for a commit, or the leaf's key at this endpoint's epoch).
@@ -2214,7 +2231,9 @@ pub(crate) fn sender_signed(
     }
     let key = match before {
         Some(key) => Some(key),
-        None => crate::device_rotation::leaf_key(ctx, header.statement.space, device)?,
+        None => signed_leaf(ctx, header)?
+            .filter(|leaf| leaf.principal == principal)
+            .map(|leaf| leaf.device_key),
     };
     Ok(key.is_some_and(|key| header.verify(&key).is_ok()))
 }
@@ -2224,7 +2243,7 @@ pub(crate) fn sender_signed(
 /// name is sealed, so any control counts. A header its sender did not sign says nothing reliable.
 fn unread(ctx: &mut Ctx<'_>, header: &SignedHeader) -> Result<()> {
     let device = header.statement.sender_device;
-    let sender = facts::principal_of(ctx.tx, device)?.unwrap_or(PrincipalId::from_bytes([0; 16]));
+    let sender = author(ctx, header)?.unwrap_or(PrincipalId::from_bytes([0; 16]));
     let for_me = match &header.statement.audience {
         rtk_proto::Audience::ThreadSubscribers => true,
         rtk_proto::Audience::Principals(named) => named.contains(&ctx.principal()?),
@@ -2246,7 +2265,7 @@ fn follow_chain(
     before: Option<rtk_crypto::VerifyingKey>,
 ) -> Result<()> {
     let sender = header.statement.sender_device;
-    if sender == ctx.inner.device {
+    if ours(ctx, header)? {
         return Ok(());
     }
     let record = space::load(ctx.tx, header.statement.space)?;
@@ -2254,14 +2273,14 @@ fn follow_chain(
         // The Welcome that readmits this device carries every chain head.
         return Ok(());
     }
-    let Some(principal) = facts::principal_of(ctx.tx, sender)? else {
+    let Some(principal) = author(ctx, header)? else {
         return Ok(());
     };
     if !sender_signed(ctx, header, principal, sender, before)? {
         // Not the sender's header: nothing of its chain is learned from it.
         return Ok(());
     }
-    crate::chain::append(ctx, annotation.statement.seq, header)
+    crate::chain::append(ctx, annotation.statement.seq, header, principal)
 }
 
 impl crate::dispatch::InboxState {
@@ -2307,7 +2326,7 @@ fn process_delivery(
         denial: None,
         expired_undelivered: false,
     };
-    if header.statement.sender_device == ctx.inner.device {
+    if ours(ctx, &header)? {
         if bundle_state.is_some() && record.state != SpaceState::Rejoining {
             crate::bundle::uncover(ctx, &header, &mut deliver.mls)?;
         }
@@ -2378,13 +2397,12 @@ fn header_only(
     );
     let device = header.statement.sender_device;
     // Nor does a header say anything before its sender's signature holds.
-    let signed = match facts::principal_of(ctx.tx, device)? {
+    let signed = match author(ctx, header)? {
         Some(sender) => sender_signed(ctx, header, sender, device, None)?,
         None => false,
     };
     unread(ctx, header)?;
-    let sender =
-        facts::principal_of(ctx.tx, device)?.ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+    let sender = author(ctx, header)?.ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
     facts::device_key(ctx.tx, ctx.now, &ctx.inner.trust, sender, device)?;
     if !signed {
         return Err(Outcome::SignatureInvalid.into());
@@ -2636,7 +2654,7 @@ fn refuse_own(
     outcome: Outcome,
 ) -> Result<()> {
     let seq = annotation.statement.seq;
-    crate::chain::append(ctx, seq, header)?;
+    crate::chain::append(ctx, seq, header, ctx.principal()?)?;
     entry.state = EntryState::Failed(outcome);
     outbox::store(ctx.tx, &entry)?;
     let me = ctx.principal()?;
@@ -2816,7 +2834,7 @@ pub(crate) fn accept_entry(
             }
         }
     }
-    crate::chain::append(ctx, statement.seq, &header)?;
+    crate::chain::append(ctx, statement.seq, &header, ctx.principal()?)?;
     if let EntryKind::Commit(purpose) = &entry.kind
         && let space::CommitPurpose::Add { consent, .. } = &**purpose
     {
@@ -2988,9 +3006,9 @@ fn foreign_delivery(
         }
         crate::succession::require_ready(ctx, space_id)?;
         let frame = if header.binds_ciphertext() {
-            let key =
-                crate::device_rotation::leaf_key(ctx, space_id, header.statement.sender_device)?
-                    .ok_or(Outcome::NotAdmitted)?;
+            let key = signed_leaf(ctx, &header)?
+                .map(|leaf| leaf.device_key)
+                .ok_or(Outcome::NotAdmitted)?;
             header.verify_frame(&key, &mls)?
         } else {
             &mls
@@ -3139,8 +3157,7 @@ fn foreign_delivery(
             }
             // The header's device is unauthenticated until MLS verifies it; the denial row
             // names whoever the roster says holds it.
-            let sender = facts::principal_of(ctx.tx, header.statement.sender_device)?
-                .unwrap_or(PrincipalId::from_bytes([0; 16]));
+            let sender = author(ctx, &header)?.unwrap_or(PrincipalId::from_bytes([0; 16]));
             let step = if commit { 2 } else { 1 };
             return Ok(Processed::Done(deny(
                 ctx,
@@ -3778,7 +3795,7 @@ pub(crate) fn open_copy(
     let plaintext = Zeroizing::new(body);
     // The key its leaf holds, or one it held before, also of a member that left since.
     let mut signers = space::roster(ctx, statement.space)?;
-    if let Some(principal) = facts::principal_of(ctx.tx, statement.sender_device)?
+    if let Some(principal) = author(ctx, header)?
         && let Some(facts) = facts::load(ctx.tx, principal)?
         && let Some(entry) = facts.entry(statement.sender_device)
         && let Some(key) = facts
@@ -3856,7 +3873,7 @@ pub(crate) fn judge_again(
     let judged = verdict(judged)?;
     if judged.is_err() {
         let statement = &header.statement;
-        if let Some(sender) = facts::principal_of(ctx.tx, statement.sender_device)? {
+        if let Some(sender) = author(ctx, header)? {
             at_time(ctx, annotation.statement.delivered_at, |ctx| {
                 crate::derivation::generation_seen(ctx, statement.space, sender, header, body)
             })?;
@@ -3900,10 +3917,7 @@ fn erase_copy(ctx: &Ctx<'_>, space: SpaceId, seq: Seq, burn: bool) -> Result<()>
         crate::quorum::forget(ctx, record.reference())?;
         crate::burn::derived(ctx.tx, &original, body.as_ref())?;
         crate::burn::redact_quotes_of(ctx.tx, record.reference())?;
-        if burn
-            && original.has_content()
-            && original.header.statement.sender_device != ctx.inner.device
-        {
+        if burn && original.has_content() && !ours(ctx, &original.header)? {
             let claim = device_receipt(ctx, ReceiptKind::Burned, record.reference())?;
             if let Some(views) = ctx
                 .tx
@@ -3927,11 +3941,11 @@ fn erase_copy(ctx: &Ctx<'_>, space: SpaceId, seq: Seq, burn: bool) -> Result<()>
                 rtk_proto::BurnAuthorization::Explicit(request) => {
                     request.statement.requester == ctx.inner.device
                 }
-                _ => record.header.statement.sender_device == ctx.inner.device,
+                _ => ours(ctx, &record.header)?,
             },
             // The trigger of a global burn can fire here before its tombstone arrives.
             None => {
-                record.header.statement.sender_device == ctx.inner.device
+                ours(ctx, &record.header)?
                     || !ctx
                         .tx
                         .get::<rtk_retention::copy::RecipientCopy>(kind::COPY, &key)?

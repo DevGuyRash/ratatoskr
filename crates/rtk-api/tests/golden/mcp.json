@@ -36440,6 +36440,10 @@
     "description": "Acknowledge a loss, agree on a fresh destination or recover without the member the evidence names.",
     "inputSchema": {
       "$defs": {
+        "AttemptId": {
+          "pattern": "^attempt:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
         "HeaderDigest": {
           "pattern": "^header:[a-z2-7]{51}[aq]$",
           "type": "string"
@@ -36469,6 +36473,17 @@
         },
         "RequestId": {
           "pattern": "^request:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
+        "Resolution": {
+          "enum": [
+            "confirmed-done",
+            "confirmed-not-done",
+            "abandoned"
+          ]
+        },
+        "SecretHandleId": {
+          "pattern": "^secret:[a-z2-7]{25}[aeimquy4]$",
           "type": "string"
         },
         "Seq": {
@@ -36631,6 +36646,62 @@
                 "step",
                 "offer",
                 "ballots"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "Ask the recipient custodian to recompute its sealed spend register.",
+              "properties": {
+                "handle": {
+                  "$ref": "#/$defs/SecretHandleId"
+                },
+                "space": {
+                  "$ref": "#/$defs/SpaceId"
+                },
+                "step": {
+                  "const": "recover-spend",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "step",
+                "space",
+                "handle"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "Review one discarded attempt and ask for a separate, signed decision.",
+              "properties": {
+                "attempt": {
+                  "$ref": "#/$defs/AttemptId"
+                },
+                "request": {
+                  "$ref": "#/$defs/RequestId"
+                },
+                "resolution": {
+                  "$ref": "#/$defs/Resolution"
+                },
+                "space": {
+                  "$ref": "#/$defs/SpaceId"
+                },
+                "step": {
+                  "const": "resolve-attempt",
+                  "type": "string"
+                },
+                "work": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "step",
+                "space",
+                "request",
+                "attempt",
+                "resolution",
+                "work"
               ],
               "type": "object"
             },
@@ -37151,6 +37222,62 @@
             "step",
             "offer",
             "ballots"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Ask the recipient custodian to recompute its sealed spend register.",
+          "properties": {
+            "handle": {
+              "$ref": "#/$defs/SecretHandleId"
+            },
+            "space": {
+              "$ref": "#/$defs/SpaceId"
+            },
+            "step": {
+              "const": "recover-spend",
+              "type": "string"
+            }
+          },
+          "required": [
+            "step",
+            "space",
+            "handle"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Review one discarded attempt and ask for a separate, signed decision.",
+          "properties": {
+            "attempt": {
+              "$ref": "#/$defs/AttemptId"
+            },
+            "request": {
+              "$ref": "#/$defs/RequestId"
+            },
+            "resolution": {
+              "$ref": "#/$defs/Resolution"
+            },
+            "space": {
+              "$ref": "#/$defs/SpaceId"
+            },
+            "step": {
+              "const": "resolve-attempt",
+              "type": "string"
+            },
+            "work": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "step",
+            "space",
+            "request",
+            "attempt",
+            "resolution",
+            "work"
           ],
           "type": "object"
         },

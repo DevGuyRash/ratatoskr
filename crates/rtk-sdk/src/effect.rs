@@ -2528,6 +2528,7 @@ impl EffectRunner {
                         ctx,
                         crate::ceremony::TypedDecision::ReconcileEvidenceGap(
                             crate::ceremony::GapResolution {
+                                destination: None,
                                 previous,
                                 space,
                                 request,
@@ -2573,9 +2574,20 @@ impl EffectRunner {
                 .await?
         };
         // What the journal can still tell comes first: a later attempt is another decision.
-        let _ = client.synchronize_evidence(decided.space).await;
+        if decided.destination.is_none() {
+            let _ = client.synchronize_evidence(decided.space).await;
+        }
         let _guard = self.lock(decided.space, decided.request).await;
-        let latest = self.latest_attempt(decided.space, decided.request).await?;
+        let latest = if let Some(destination) = decided.destination {
+            if self.endpoint.retired_destination(decided.space).await? != Some(destination)
+                || client.successor_space != Some(destination)
+            {
+                return Err(Outcome::Fenced.into());
+            }
+            decided.attempt
+        } else {
+            self.latest_attempt(decided.space, decided.request).await?
+        };
         let (note, ceremony) = self
             .endpoint
             .run_changed(move |ctx| {
@@ -2611,6 +2623,7 @@ impl EffectRunner {
                 Ok(Ok((
                     note,
                     Box::new(rtk_proto::ReconciliationCeremony {
+                        destination: decided.destination,
                         posture: Some(rtk_codec::to_vec(&posture)?.into()),
                         previous: decided.previous,
                         created_at: pending.created_at,
@@ -2620,6 +2633,9 @@ impl EffectRunner {
                 )))
             })
             .await??;
+        if decided.destination.is_some() {
+            return self.confirm_original(client, decided, ceremony).await;
+        }
         self.settle(
             client,
             decided.space,

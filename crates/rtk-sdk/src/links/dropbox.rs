@@ -1337,6 +1337,7 @@ impl Endpoint {
                     let card = IdentityCard::of(ctx, ctx.principal()?)?
                         .ok_or(Outcome::PolicyInputStale)?;
                     rtk_codec::to_vec(&deposits::SecretDepositSubmission {
+                        home: crate::secret_gate::directory(ctx)?,
                         deposit,
                         authorization,
                         introduction: rtk_codec::to_vec(&card)?.into(),

@@ -6462,6 +6462,18 @@ async fn transfer<P, J>(
     let mut a = Client::connect(broker.addr, &env.ca, &owner).await;
     let space = create_space(&mut a).await;
     let blob = upload_file(&mut a, space).await;
+    // Cross a page boundary between the two anchored files. The
+    // successor must find both, including the one with missing bytes.
+    if intact {
+        for n in 0..64 {
+            let file = upload_file(&mut a, space).await;
+            if n < 33 {
+                let mut entry = message(&owner, space, 0, &Spec::text(), b"another live file");
+                attach(&mut a, &mut entry, &[(file, None)], clock.now()).await;
+                open_or_refusal::<SendAccepted>(&a.call(&entry).await).unwrap();
+            }
+        }
+    }
     let draft = upload_file(&mut a, space).await;
     let cards = put_cards(
         &mut a,

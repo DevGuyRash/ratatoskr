@@ -103,7 +103,7 @@ crates/rtk-sdk/src/openings.rs 3
 crates/rtk-sdk/src/ops.rs 10
 crates/rtk-sdk/src/org_reissue.rs 1
 crates/rtk-sdk/src/outbox.rs 1
-crates/rtk-sdk/src/partner.rs 2
+crates/rtk-sdk/src/partner.rs 1
 crates/rtk-sdk/src/push.rs 1
 crates/rtk-sdk/src/receive.rs 11
 crates/rtk-sdk/src/rejoin.rs 4
@@ -145,7 +145,7 @@ crates/rtkd-core/src/delegates.rs 3
 crates/rtkd-core/src/endpoint.rs 29
 crates/rtkd-core/src/extension/broker.rs 2
 crates/rtkd-core/src/extension/service.rs 1
-crates/rtkd-core/src/identity.rs 30
+crates/rtkd-core/src/identity.rs 29
 crates/rtkd-core/src/identity_authority.rs 5
 crates/rtkd-core/src/label_runtime.rs 1
 crates/rtkd-core/src/link_duties.rs 6
@@ -168,7 +168,7 @@ crates/rtkd-core/src/ops/secret.rs 4
 crates/rtkd-core/src/ops/secret/recipients.rs 1
 crates/rtkd-core/src/ops/space.rs 3
 crates/rtkd-core/src/ops/up.rs 1
-crates/rtkd-core/src/partners.rs 5
+crates/rtkd-core/src/partners.rs 2
 crates/rtkd-core/src/provider_budget.rs 3
 crates/rtkd-core/src/reconciler.rs 5
 crates/rtkd-core/src/roles/authority.rs 2

@@ -1312,6 +1312,7 @@ impl Endpoint {
             }
             for n in 0..count {
                 let permission = rtk_broker::identity_admission::JournalPermission {
+                    home: crate::secret_gate::directory(ctx)?.map(Box::new),
                     principal: identity.certificate.statement.principal,
                     org: identity.credential.statement.org,
                     device: ctx.inner.device,

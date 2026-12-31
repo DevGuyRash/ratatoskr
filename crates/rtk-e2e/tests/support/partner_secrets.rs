@@ -187,7 +187,7 @@ async fn journey(carry: bool) {
     rtkd_core::partners::pin_at_start(
         &holder,
         &home.broker,
-        move || first.lock().unwrap().take().or_else(|| Some(list.clone())),
+        move || Ok(first.lock().unwrap().take().or_else(|| Some(list.clone()))),
         tokio_util::sync::CancellationToken::new(),
     )
     .await

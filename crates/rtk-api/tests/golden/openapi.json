@@ -6173,6 +6173,17 @@
             ],
             "description": "How far this machine's clock is from its broker's. Absent while they agree."
           },
+          "custodian_partners_refused": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PartnersRefused"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Why the custodian refused the partner list or could not confirm its status."
+          },
           "device_checkpoint": {
             "anyOf": [
               {
@@ -36180,6 +36191,62 @@
               "step",
               "offer",
               "ballots"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Ask the recipient custodian to recompute its sealed spend register.",
+            "properties": {
+              "handle": {
+                "$ref": "#/components/schemas/SecretHandleId"
+              },
+              "space": {
+                "$ref": "#/components/schemas/SpaceId"
+              },
+              "step": {
+                "const": "recover-spend",
+                "type": "string"
+              }
+            },
+            "required": [
+              "step",
+              "space",
+              "handle"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Review one discarded attempt and ask for a separate, signed decision.",
+            "properties": {
+              "attempt": {
+                "$ref": "#/components/schemas/AttemptId"
+              },
+              "request": {
+                "$ref": "#/components/schemas/RequestId"
+              },
+              "resolution": {
+                "$ref": "#/components/schemas/Resolution"
+              },
+              "space": {
+                "$ref": "#/components/schemas/SpaceId"
+              },
+              "step": {
+                "const": "resolve-attempt",
+                "type": "string"
+              },
+              "work": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "step",
+              "space",
+              "request",
+              "attempt",
+              "resolution",
+              "work"
             ],
             "type": "object"
           },

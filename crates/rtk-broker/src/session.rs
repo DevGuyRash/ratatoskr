@@ -321,7 +321,7 @@ pub(crate) struct Sessions {
     recheck: Mutex<BTreeSet<PrincipalId>>,
 }
 
-fn random<const N: usize>() -> [u8; N] {
+pub(crate) fn random<const N: usize>() -> [u8; N] {
     let mut bytes = [0u8; N];
     rtk_crypto::rand_core::RngCore::fill_bytes(&mut OsRng, &mut bytes);
     bytes
@@ -2511,7 +2511,7 @@ fn after(seq: Seq) -> Seq {
 /// the next, which the device subscribes to once it took its Welcome (§4.6).
 fn ends_stay(record: &LogRecord, seq: Seq, recipient: Recipient) -> bool {
     seq > recipient.joined_at
-        && matches!(record, LogRecord::Commit(c) if c.removes.contains(&recipient.device))
+        && matches!(record, LogRecord::Commit(c) if c.removes.contains(&recipient.slot))
 }
 
 /// The response to a request frame: the frames to send back (each carrying the request's
@@ -2523,6 +2523,7 @@ pub(crate) async fn dispatch<P, J>(
     session: &Arc<Session>,
     frame: Frame,
     progress: Option<crate::lanes::Progress>,
+    upstream: Option<crate::federation::VisibilityReport>,
 ) -> Vec<Frame>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
@@ -2575,7 +2576,8 @@ where
     let lookup = asked.is_some();
     let asked = asked.unwrap_or_default();
     let visibility = Visibility {
-        confirmed: lookup.then(Arc::default),
+        confirmed: (lookup || partners || upstream.is_some()).then(Arc::default),
+        upstream,
         // A roster can establish access to space-wide information, including
         // bridge status. It cannot establish ownership of a webhook or notify
         // registration, or access to another principal's journal.
@@ -2646,6 +2648,14 @@ where
     } else {
         None
     };
+    let single = if visibility.upstream.is_some() {
+        spaces_of(&frame).and_then(|spaces| match spaces.as_slice() {
+            [space] => Some(*space),
+            _ => None,
+        })
+    } else {
+        None
+    };
     let result = if let Err(error) = current {
         Err(error)
     } else if shared.journals.mode() == crate::journal::ServingMode::FailClosed && !read {
@@ -2686,6 +2696,22 @@ where
             }
         }
     };
+    // The member may know this space even if the particular object is absent.
+    // Do not let the availability of unrelated peers change that answer.
+    if matches!(&result, Err(BrokerError::Refused(Outcome::NotFound)))
+        && !visibility.known()
+        && let Some(space) = single
+        && matches!(
+            tokio::time::timeout(
+                NOT_FOUND_FLOOR,
+                crate::endpoint_feeds::is_member(shared, space, &session.caller)
+            )
+            .await,
+            Ok(Ok(true))
+        )
+    {
+        visibility.confirm();
+    }
     let outcome = result.as_ref().err().map(rtk_types::HasOutcome::outcome);
     if let Some(outcome) = &outcome {
         rtk_env::log::note!(
@@ -2754,14 +2780,36 @@ where
 #[derive(Clone, Default)]
 pub(crate) struct Visibility {
     confirmed: Option<Arc<AtomicBool>>,
+    upstream: Option<crate::federation::VisibilityReport>,
     members_suffice: bool,
 }
 
 impl Visibility {
-    pub(crate) async fn established(&self) {
-        if let Some(known) = &self.confirmed {
-            known.store(true, Ordering::Relaxed);
+    pub(crate) fn relaying(report: crate::federation::VisibilityReport) -> Self {
+        Self {
+            confirmed: Some(Arc::default()),
+            upstream: Some(report),
+            members_suffice: false,
         }
+    }
+
+    pub(crate) fn confirm(&self) {
+        if let Some(known) = &self.confirmed
+            && !known.swap(true, Ordering::Relaxed)
+        {
+            if let Some(upstream) = &self.upstream {
+                upstream.send();
+            }
+            rtk_env::log::note!(
+                Debug,
+                rtk_env::log::Step::Broker,
+                "access established for this request, keeping the full answer window"
+            );
+        }
+    }
+
+    pub(crate) async fn established(&self) {
+        self.confirm();
         rtk_env::failpoints::rendezvous("broker.visible").await;
     }
 
@@ -2809,6 +2857,7 @@ where
     };
     let member = tokio::time::timeout_at(deadline, member).await;
     if visibility.members_suffice && matches!(member, Ok(Some(true))) {
+        visibility.confirm();
         return hanging.await;
     }
     tokio::time::sleep_until(deadline).await;
@@ -3134,7 +3183,7 @@ where
     for _ in 0..3 {
         let roster = space.roster.borrow().clone();
         let targets = message.header.statement.audience.clone();
-        let sender = caller.device;
+        let sender = roster.slot(caller.principal, caller.device);
         rtk_env::failpoints::rendezvous("broker.prepare_recipients").await;
         let prepared = run_compute(shared, move || {
             Prepared::new(roster.clone(), sender, &targets)
@@ -3301,7 +3350,16 @@ where
                 true => Some(frame.open::<wire::WebhookRemove>()?.registration),
                 false => None,
             };
-            let answers = forward(shared, peer, space, session, frame, caller.probationary).await?;
+            let answers = forward(
+                shared,
+                peer,
+                space,
+                session,
+                frame,
+                caller.probationary,
+                Some(held.visibility),
+            )
+            .await?;
             if let Some(id) = ended
                 && answers.iter().any(Frame::is::<wire::WebhookRemoved>)
             {
@@ -3599,34 +3657,40 @@ where
             let envelope = prepare(shared, &caller, &commit.header, &commit.mls).await?;
             check_consents(shared, &commit).await?;
             crate::endpoint_state::observe(shared, &caller, commit.device_generation).await?;
-            // The homes answer before the space's actor has the commit, which judges it in one go and
-            // waits for nobody. A stranger's commit asks nobody: the actor refuses it.
+            use crate::space::CommitReply;
             let id = commit.header.statement.space;
-            let from = (caller.principal, caller.device);
-            let mut permissions = commit.permissions.iter();
-            let abroad =
-                permissions.any(|permission| Vouched::abroad(shared, permission.statement.org));
-            let vouched =
-                if abroad && matches!(crate::space::listed(shared, from, id).await, Ok(Some(_))) {
-                    let adds = commit.adds.iter().zip(&commit.permissions);
-                    let adds = adds.map(|(added, permission)| {
-                        (permission.statement.org, added.clone(), permission.clone())
-                    });
-                    let _place = session.peer_slots.reserve(&shared.limits)?;
-                    Vouched::by_homes(shared, session, adds.collect()).await
-                } else {
-                    Vouched::default()
+            let submit = |commit, envelope, vouched| {
+                sequence(session, retry, handle(shared, id), |reply| {
+                    Command::Commit {
+                        caller: caller.clone(),
+                        commit,
+                        envelope,
+                        vouched,
+                        reply,
+                    }
+                })
+            };
+            let accepted =
+                match submit(Box::new(commit), envelope, None).await? {
+                    CommitReply::Accepted(accepted) => *accepted,
+                    CommitReply::AskHomes(commit, envelope) => {
+                        let adds = commit.adds.iter().zip(&commit.permissions).map(
+                            |(added, permission)| {
+                                (permission.statement.org, added.clone(), permission.clone())
+                            },
+                        );
+                        let vouched = {
+                            let _place = session.peer_slots.reserve(&shared.limits)?;
+                            Vouched::by_homes(shared, session, adds.collect()).await
+                        };
+                        match submit(commit, envelope, Some(vouched)).await? {
+                            CommitReply::Accepted(accepted) => *accepted,
+                            CommitReply::AskHomes(..) => {
+                                return Err(BrokerError::refused(Outcome::TargetUnavailable));
+                            }
+                        }
+                    }
                 };
-            let accepted = sequence(session, retry, handle(shared, id), |reply| {
-                Command::Commit {
-                    caller,
-                    commit: Box::new(commit),
-                    envelope,
-                    vouched,
-                    reply,
-                }
-            })
-            .await?;
             Ok(vec![Frame::wrap(0, &accepted)?])
         }
         (caps::SIGNATURE_BINDING, wire::ops::SPACE_CREATE) => {
@@ -4145,6 +4209,7 @@ where
                             session,
                             frame,
                             caller.probationary,
+                            None,
                         )
                         .await;
                     }
@@ -4806,7 +4871,7 @@ where
     let nowhere = crate::introduction::NO_SPACE;
     match peers.as_slice() {
         [] => return Err(BrokerError::not_found()),
-        [peer] => return forward(shared, *peer, nowhere, session, frame, probationary).await,
+        [peer] => return forward(shared, *peer, nowhere, session, frame, probationary, None).await,
         _ => {}
     }
     let submit = matches!(&across.request, AcrossRequest::Submit(_));
@@ -4835,7 +4900,15 @@ where
     let mut answers: futures::stream::FuturesUnordered<_> = peers
         .into_iter()
         .map(|peer| {
-            let request = forward(shared, peer, nowhere, session, probe.clone(), probationary);
+            let request = forward(
+                shared,
+                peer,
+                nowhere,
+                session,
+                probe.clone(),
+                probationary,
+                None,
+            );
             async move { (peer, request.await) }
         })
         .collect();
@@ -4876,7 +4949,7 @@ where
         return Err(unavailable());
     }
     let peer = destination.ok_or_else(BrokerError::not_found)?;
-    forward(shared, peer, nowhere, session, frame, probationary).await
+    forward(shared, peer, nowhere, session, frame, probationary, None).await
 }
 
 /// Forward `frame` of `session`'s device for `space` to `peer`, the next broker toward the
@@ -4889,6 +4962,7 @@ async fn forward<P, J>(
     session: &Session,
     frame: Frame,
     probationary: bool,
+    visibility: Option<&Visibility>,
 ) -> BrokerResult<Vec<Frame>>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
@@ -4919,6 +4993,10 @@ where
     let resume = frame.is::<SessionResume>();
     let about_space = resume || frame.is::<Receipts>() || spaces_of(&frame).is_some();
     let read_only = resume || only_asks(frame.cap.as_str(), &frame.op);
+    let visibility = visibility.cloned().unwrap_or_else(|| Visibility {
+        confirmed: Some(Arc::default()),
+        ..Visibility::default()
+    });
     let query = federation.forward(
         peer,
         space,
@@ -4926,6 +5004,7 @@ where
         frame,
         probationary,
         authorities.clone(),
+        visibility.clone(),
     );
     let frames = if resume {
         // The peer owns any subscription it already accepted, for this session
@@ -4970,7 +5049,15 @@ where
         let (visible, available) = tokio::join!(
             tokio::time::timeout(
                 LOOKUP_ROUND,
-                federation.forward(peer, space, session, check, probationary, authorities)
+                federation.forward(
+                    peer,
+                    space,
+                    session,
+                    check,
+                    probationary,
+                    authorities,
+                    Visibility::default()
+                )
             ),
             all_peers_answer(shared)
         );
@@ -4989,7 +5076,7 @@ where
             });
         }
     }
-    if frames.iter().any(missing) {
+    if frames.iter().any(missing) && !visibility.known() {
         all_peers_answer(shared).await?;
     }
     Ok(frames)
@@ -5084,7 +5171,16 @@ where
     let reach = remote_space(shared, session, space).await?;
     if let Reach::Peer(peer) = reach {
         let frame = Frame::wrap(corr, &Receipts { receipts })?;
-        let answers = forward(shared, peer, space, session, frame, caller.probationary).await?;
+        let answers = forward(
+            shared,
+            peer,
+            space,
+            session,
+            frame,
+            caller.probationary,
+            None,
+        )
+        .await?;
         return confirmation(&answers, corr);
     }
     let retry = DurationMs::from_millis(shared.limits.retry_after_ms);
@@ -5127,7 +5223,16 @@ where
         shared.journals.require_not_fail_closed()?;
         let cursors = vec![cursor];
         let frame = Frame::wrap(corr, &SessionResume { cursors })?;
-        let answers = forward(shared, peer, space, session, frame, caller.probationary).await?;
+        let answers = forward(
+            shared,
+            peer,
+            space,
+            session,
+            frame,
+            caller.probationary,
+            None,
+        )
+        .await?;
         return confirmation(&answers, corr);
     }
     // Decide a miss before submitting the subscription, which may outlive

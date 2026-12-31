@@ -532,6 +532,36 @@ where
     })
 }
 
+/// Keep the certificate alongside the credential while the issuer is still
+/// installed. A partner can lose that pin before the first replay (§18.6).
+pub(crate) async fn revocation_issuer<P, J>(
+    shared: &Shared<P, J>,
+    credential: &rtk_proto::Signed<rtk_proto::PrincipalCredential>,
+) -> BrokerResult<Option<Box<rtk_identity::IdentityAuthorityKeyCertificate>>>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    if shared.anchor(credential.statement.org).is_none() {
+        return Ok(None);
+    }
+    let trust = crate::org_root::trust(shared, credential.statement.org).await?;
+    let credential = credential.clone();
+    crate::space::run_compute(shared, move || {
+        Ok(trust
+            .authorities()
+            .iter()
+            .find(|cert| {
+                cert.issued_at <= credential.statement.issued_at
+                    && credential.statement.issued_at < cert.expiry
+                    && credential.verify(&cert.key).is_ok()
+            })
+            .cloned()
+            .map(Box::new))
+    })
+    .await
+}
+
 /// Commit and enforce a revocation, for a caller that holds the lock of its scope.
 async fn commit_revocation_locked<P, J>(
     shared: &Arc<Shared<P, J>>,
@@ -559,6 +589,7 @@ where
             &event,
             event.dedup_key()?,
             crate::journal::AuthorityData {
+                issuer: revocation_issuer(shared, credential).await?,
                 credential: Some(credential.clone()),
                 ..Default::default()
             },
@@ -652,6 +683,7 @@ pub(crate) async fn prove_foreign<P, J>(
     shared: &Shared<P, J>,
     credential: &rtk_proto::Signed<rtk_proto::PrincipalCredential>,
     event: &AuthorityEvent,
+    issuer: Option<&rtk_identity::IdentityAuthorityKeyCertificate>,
 ) -> BrokerResult<Foreign>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
@@ -681,6 +713,32 @@ where
             // No key signed it that this broker holds for the org, or the org's root is declared
             // compromised and vouches for nothing until the operator pins another.
             Err(BrokerError::Refused(Outcome::NotAdmitted | Outcome::PolicyInputStale)) => {
+                if let Some(issuer) = issuer {
+                    let trust = crate::org_root::trust(shared, credential.statement.org).await?;
+                    let issuer = issuer.clone();
+                    let signed = credential.clone();
+                    let proven = crate::space::run_compute(shared, move || {
+                        Ok(trust.current().is_ok_and(|(root, _)| {
+                            rtk_identity::verify_principal_credential(
+                                &signed,
+                                &issuer,
+                                root,
+                                signed.statement.issued_at,
+                            )
+                            .is_ok_and(|verified| verified.principal_id == principal)
+                        }))
+                    })
+                    .await?;
+                    if proven {
+                        rtk_env::log::note!(
+                            Info,
+                            rtk_env::log::Step::Admission,
+                            "the pinned root confirms the issuer of a partner revocation",
+                            principal
+                        );
+                        return Ok(Foreign::Proven);
+                    }
+                }
                 // A repeat of one in force needs no proof again: the key that gave it may be gone.
                 let known = shared.journals.applied(event.scope(), event.dedup_key()?);
                 return Ok(if known.await? {
@@ -705,13 +763,14 @@ where
 pub(crate) async fn apply_foreign<P, J>(
     shared: &Arc<Shared<P, J>>,
     sessions: &Sessions,
-    credential: &rtk_proto::Signed<rtk_proto::PrincipalCredential>,
-    event: &AuthorityEvent,
+    entry: &crate::unproven::ForeignRevocation,
 ) -> BrokerResult<bool>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
+    let credential = entry.credential.as_ref();
+    let event = entry.event.as_ref();
     let AuthorityEvent::Revocation { target, .. } = event else {
         return Err(BrokerError::refused(Outcome::PolicyDenied));
     };
@@ -729,6 +788,7 @@ where
             .applied_head(rtk_store::JournalKind::Authority, scope)
             .await?;
         let data = crate::journal::AuthorityData {
+            issuer: entry.issuer.clone(),
             credential: Some(credential.clone()),
             ..Default::default()
         };
@@ -910,7 +970,12 @@ where
     if excluded.contains(&credential.statement.org) {
         return Ok(None);
     }
+    let issuer = match data.issuer {
+        Some(cert) => Some(cert),
+        None => timely(revocation_issuer(shared, &credential)).await?,
+    };
     Ok(Some(PeerMessage::Authority {
+        issuer,
         route: crate::federation::Route::new(shared.broker_id(), event.dedup_key()?.0),
         credential: Box::new(credential),
         event: Box::new(event),

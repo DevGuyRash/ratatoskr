@@ -166,6 +166,9 @@ pub struct DepositCommitted {
 /// receiver's own trust anchors, and empty when the depositor has nothing to say.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SecretDepositSubmission {
+    /// A replacement checks this against the original home key (§13.5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home: Option<Signed<rtk_proto::endpoint_feeds::HomeCheck>>,
     pub deposit: crate::dropbox::Deposit,
     pub authorization: Signed<crate::dropbox::DepositorAuthorization>,
     pub introduction: serde_bytes::ByteBuf,

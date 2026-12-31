@@ -37,7 +37,7 @@ fn refusal(error: BrokerError) -> Error {
                 "Resolve the outstanding evidence gaps on the original server before transferring this space. Do not repeat the outside actions."
             }
             Outcome::CapabilityAbsent => {
-                "The operator must provide live E1 durability, one conversation or group plus any private notebooks, the original local or PostgreSQL journals, single coordination and at most 4096 positions. Remove bootstrap_kt for the new server. Object journals, federation, external witnesses and operator inclusion proofs cannot move with this command."
+                "The operator must provide live E1 durability, one conversation or group plus any private notebooks, the original local or PostgreSQL journals, and single coordination. Remove bootstrap_kt for the new server. Object journals, federation, external witnesses and operator inclusion proofs cannot move with this command."
             }
             Outcome::Fenced | Outcome::JournalUnavailable => {
                 "The storage operator must supply the live primary, both complete journals, the original place and the current generation. A backup, a missing position or a conflicting history cannot be used."
@@ -104,7 +104,7 @@ pub async fn operator(
                 rtk_broker::selected_succession(&config, space, selection)
                     .await
                     .map_err(refusal)?;
-            let through = offer.statement.proposal.history.len();
+            let through = offer.statement.proposal.tip().0;
             let files = offer.statement.files.map(
                 |files| serde_json::json!({"withheld":files.withheld,"missing":files.missing}),
             );
@@ -216,13 +216,19 @@ pub async fn appointment(
     } else {
         "The quorum appointed this destination. No conversation has started. Each member must agree separately. Keep the original stores and the certificate."
     };
-    let actions: Vec<_> = work
-        .statement
-        .attempts
+    let pages = work
         .iter()
-        .map(|item| {
+        .map(|page| {
+            rtk_codec::to_vec(page)
+                .map(|bytes| BASE64.encode(&bytes))
+                .map_err(|_| invalid())
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let actions: Vec<_> = work.iter().enumerate()
+        .flat_map(|(page, batch)| batch.statement.attempts.iter().map(move |item| (page, item)))
+        .map(|(page, item)| {
             serde_json::json!({
-                "space":plan.statement.space, "request":item.request, "attempt":item.attempt,
+                "work_page":page + 1, "space":plan.statement.space, "request":item.request, "attempt":item.attempt,
                 "class":item.class, "recorded":item.recorded, "resolution":item.resolution,
                 "epoch":item.epoch, "claim_generation":item.claim_generation,
                 "review":if item.class == rtk_types::EffectClass::E3 ||
@@ -231,9 +237,9 @@ pub async fn appointment(
             })
         })
         .collect();
-    let encoded = BASE64.encode(&rtk_codec::to_vec(&work).map_err(|_| invalid())?);
+    let encoded = pages.first().ok_or_else(invalid)?;
     Ok(serde_json::json!({
-        "work":encoded, "actions":actions, "agreed_destination":agreements.then_some(plan.destination),
+        "work":encoded, "work_pages":pages, "actions":actions, "agreed_destination":agreements.then_some(plan.destination),
         "space":plan.statement.space, "destination":plan.destination, "members":plan.members, "left_out":plan.left_out,
         "through":plan.statement.anchor.seq, "end":plan.end, "fork":plan.fork,
         "generation":plan.statement.generation, "installed":false,

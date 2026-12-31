@@ -233,6 +233,10 @@ impl Endpoint {
     ) -> Result<Vec<SpendPrefixItem>> {
         self.run(move |ctx| {
             let unreachable = || SdkError::Outcome(Outcome::SecretBudgetUnreachable);
+            let (source, through) = crate::succession::read_prefix(ctx, space)?;
+            if source != space || through.is_some_and(|end| terminal > end) {
+                return Err(unreachable());
+            }
             let mut items = Vec::new();
             let mut bytes = 0usize;
             for seq in after.0.saturating_add(1)..=terminal.0 {
@@ -445,12 +449,17 @@ fn feed_query(
     })
 }
 
+pub(crate) struct AskedFeeds {
+    query: rtk_broker::endpoint_feeds::FeedQuery,
+    readmissions: u64,
+}
+
 /// Ask for the next round of the feeds, and the query its answer is checked against.
 pub(crate) async fn ask_feeds(
     endpoint: &Endpoint,
     at: Option<Partner>,
     only: Option<SpaceId>,
-) -> Result<(rtk_broker::endpoint_feeds::FeedQuery, rtk_proto::Frame)> {
+) -> Result<(AskedFeeds, rtk_proto::Frame)> {
     endpoint
         .run(move |ctx| {
             let query = feed_query(ctx, at.as_ref(), only)?;
@@ -463,7 +472,14 @@ pub(crate) async fn ask_feeds(
                 "endpoint.feeds"
             };
             let frame = crate::client::domain_frame(ctx, cap, op.into(), query.clone())?;
-            Ok((query, frame))
+            let readmissions = crate::rejoin::readmissions(ctx.tx, at.as_ref())?;
+            Ok((
+                AskedFeeds {
+                    query,
+                    readmissions,
+                },
+                frame,
+            ))
         })
         .await
 }
@@ -474,13 +490,22 @@ pub(crate) async fn take_feeds(
     endpoint: &Endpoint,
     at: Option<Partner>,
     only: Option<SpaceId>,
-    query: rtk_broker::endpoint_feeds::FeedQuery,
+    asked: AskedFeeds,
     answer: &rtk_proto::Frame,
 ) -> Result<(FeedRound, bool)> {
     let snapshot: rtk_proto::Signed<rtk_broker::endpoint_feeds::FeedSnapshot> =
         rtk_codec::from_slice(&answer.body)?;
     endpoint
         .run(move |ctx| {
+            if crate::rejoin::readmissions(ctx.tx, at.as_ref())? != asked.readmissions {
+                rtk_env::log::note!(
+                    Debug,
+                    rtk_env::log::Step::Admission,
+                    "a leaf was readmitted after the feed request, asking again"
+                );
+                return Ok((FeedRound::Raced, false));
+            }
+            let query = asked.query;
             let round = apply_feed_snapshot(ctx, at.as_ref(), only, &query, &snapshot, None)?;
             let mut waiting = false;
             for space in &query.spaces {
@@ -666,6 +691,9 @@ pub(crate) async fn read_feeds_of(
             "This device lacks current membership records. Let it finish the replacement session and repeat the refresh."))?;
         let answer = client.domain(frame).await.map_err(|e| stale(e,
             "The replacement could not read current authority. Ask its operator to check the original journal and the applied membership."))?;
+        if at.is_some() {
+            rtk_env::failpoints::rendezvous("partner.feeds_received").await;
+        }
         if let (FeedRound::Complete, waiting) =
             take_feeds(endpoint, at, only, query, &answer).await.map_err(|e| stale(e,
                 "The replacement’s signed answer is behind this device. Ask the operator to compare its journal and clock with the last saved answer."))?
@@ -753,6 +781,27 @@ pub(crate) async fn read_organizer_home(
     Err(Outcome::PolicyInputStale.into())
 }
 
+const DIRECTORY: &str = "home-directory-device";
+type DirectoryProof = rtk_proto::Signed<rtk_proto::endpoint_feeds::HomeCheck>;
+
+pub(crate) fn directory(ctx: &Ctx<'_>) -> Result<Option<DirectoryProof>> {
+    let Some(proof) = ctx
+        .tx
+        .get::<DirectoryProof>(DIRECTORY, ctx.inner.device.as_bytes())?
+    else {
+        return Ok(None);
+    };
+    let identity = ctx.identity()?;
+    Ok(proof
+        .verify(&ctx.inner.trust.broker)?
+        .listed(ctx.now)
+        .is_some_and(|entry| {
+            entry.org == identity.credential.statement.org
+                && entry.certificate == identity.certificate.statement
+        })
+        .then_some(proof))
+}
+
 /// Apply one broker-signed feed snapshot and persist its cursors in the same transaction.
 /// Revocations and burns journaled after the cursors are recorded; heads (and with them the
 /// freshness gate) advance only when the snapshot read every scope through its head.
@@ -813,6 +862,19 @@ fn apply_feed_snapshot(
         // Two commands read at the same time, and the later answer was applied first. This one is no
         // step back of the broker's, and what it says is older than what is held: ask again.
         let read_at = feeds.statement.revocation_head.map(|(_, at)| at);
+        if only.is_none() && at.is_none() {
+            let key = ctx.inner.device.as_bytes();
+            if let Some(home) = &snapshot.home
+                && home
+                    .verify(&sequencer)?
+                    .current(query.nonce, ctx.inner.device, ctx.now)
+                && home.statement.directory.is_some()
+            {
+                ctx.tx.put(DIRECTORY, key, home)?;
+            } else {
+                ctx.tx.delete(DIRECTORY, key)?;
+            }
+        }
         if let Some(dest) = organizer {
             let home = snapshot.home.as_ref().ok_or(Outcome::PolicyInputStale)?;
             crate::succession::record_home(

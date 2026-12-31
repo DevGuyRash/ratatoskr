@@ -178,7 +178,7 @@ fn org_sign_in_vouches_once_and_still_needs_the_person_and_passkey() {
         .machine
         .done(&["--agent", "assistant", "enroll", "--args", &request]);
     assert!(start["credential"].is_null());
-    let person = new_device().for_partners();
+    let person = new_device();
     std::fs::write(
         person.disk.path().join("start"),
         start["handover"].as_str().unwrap(),

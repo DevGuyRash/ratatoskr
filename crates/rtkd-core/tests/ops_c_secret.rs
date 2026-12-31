@@ -1439,6 +1439,7 @@ async fn a_bridges_older_drop_box_ends_at_the_first_secret_left_in_it() {
         ciphertext: descriptor.seal(&*value).unwrap(),
     };
     let submission = rtk_links::deposits::SecretDepositSubmission {
+        home: None,
         authorization: deposit.authorize(&certificate, &device).unwrap(),
         deposit,
         introduction: Default::default(),

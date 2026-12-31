@@ -2110,6 +2110,7 @@ impl AppointmentFixture {
             successor: *successor,
             authority: head,
             evidence: head,
+            pages: Default::default(),
             history: vec![[9; 32]; 9],
         };
         let mut decision = proposal.statement(policy, &devices).unwrap();

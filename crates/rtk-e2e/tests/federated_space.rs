@@ -1278,6 +1278,30 @@ async fn members_of_two_orgs_talk_at_one_broker() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_number_shared_by_two_homes_keeps_separate_sender_chains() {
+    logged();
+    let mut world = World::peered().await;
+    world.a_pki.same_number = Some([53; 16]);
+    world.b_pki.same_number = world.a_pki.same_number;
+    let (alice, bob, space) = together(&world, false).await;
+    assert_eq!(alice.member.device, bob.member.device);
+    assert_ne!(alice.member.principal, bob.member.principal);
+    assert_ne!(
+        alice.member.endpoint.device_key(),
+        bob.member.endpoint.device_key()
+    );
+    talk(&alice, &bob, space).await;
+    say(&alice.member, &alice.client, space, "still separate").await;
+    has(
+        &bob,
+        space,
+        &["from one org", "from the other", "still separate"],
+    )
+    .await;
+    world.close([alice, bob]).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn members_of_two_orgs_talk_across_two_brokers() {
     logged();
     let world = World::peered().await;
@@ -1820,6 +1844,12 @@ async fn starts_behind(world: &World, alice: &Seat, mut bob: Seat, space: SpaceI
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_partners_space_that_comes_back_waits_for_feeds_that_cover_it() {
     logged();
+    for pause in ["partner.feeds_received", "partner.feeds_read"] {
+        return_during_feed_refresh(pause).await;
+    }
+}
+
+async fn return_during_feed_refresh(pause: &'static str) {
     let world = World::peered().await;
     let (alice, bob, space) = together(&world, true).await;
     let bob = starts_behind(&world, &alice, bob, space).await;
@@ -1827,7 +1857,7 @@ async fn a_partners_space_that_comes_back_waits_for_feeds_that_cover_it() {
 
     let (entered, there) = tokio::sync::oneshot::channel();
     let (go, held) = tokio::sync::oneshot::channel::<()>();
-    rtk_env::failpoints::pause_once("partner.feeds_read", async move {
+    rtk_env::failpoints::pause_once(pause, async move {
         let _ = entered.send(());
         let _ = held.await;
     });
@@ -2216,9 +2246,9 @@ async fn a_loss_at_home_is_noticed_beside_a_partners_space() {
     world.close([alice, bob]).await;
 }
 
-/// Alice's org lists two partners. Neither may know the other, so a space has people of one of them.
+/// Alice cannot infer that her two partners trust one another.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_space_has_people_of_two_orgs_at_most() {
+async fn a_third_organization_waits_for_mutual_trust() {
     logged();
     let world = World::peered().await;
     let (alice, bob, space) = together(&world, true).await;
@@ -2236,7 +2266,7 @@ async fn a_space_has_people_of_two_orgs_at_most() {
         .await
         .unwrap();
     let refused = endpoint.invite(space, carol.principal).await.unwrap_err();
-    assert_eq!(refused.outcome(), Outcome::CapabilityAbsent);
+    assert_eq!(refused.outcome(), Outcome::PolicyInputStale);
     talk(&alice, &bob, space).await;
     world.close([alice, bob]).await;
 }

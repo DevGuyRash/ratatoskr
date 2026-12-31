@@ -110,6 +110,7 @@ on_both! {
     the_time_tells_no_space_while_a_peer_says_nothing => silences_distance;
     a_partner_in_doubt_about_somebody_tells_them_of_no_private_space => partner_in_doubt;
     a_silent_partner_delays_no_space_at_another => silent_beside_another;
+    a_visible_remote_read_can_outlast_discovery => visible_remote_read;
     receipts_for_a_private_space_at_a_peer_find_nothing => receipts_nowhere;
     many_spaces_at_a_stopped_partner_hold_up_no_message_at_home => many_spaces_away;
     a_silent_peer_holds_up_no_other_request_and_no_delivery => silent_peer;
@@ -1037,6 +1038,54 @@ async fn partner_in_doubt(env: Env) {
     pair.b.stop().await;
 }
 
+/// A progress report releases only the privacy deadline for this question.
+async fn visible_remote_read(env: Env) {
+    let org = Org::new(false);
+    let (_, broker, mut peer) = with_fake_peer(&env, &org, None).await;
+    let mut reader = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let space = SpaceId::from_bytes(random16());
+    let query = read(space);
+    let answer = async {
+        loop {
+            match peer.recv(WAIT).await.unwrap() {
+                PeerMessage::Locate { id, .. } => {
+                    peer.send(&PeerMessage::Located {
+                        id,
+                        relays: Some(0),
+                    })
+                    .await;
+                }
+                PeerMessage::Request { id, frame, .. } => {
+                    peer.send(&PeerMessage::Visible { id }).await;
+                    tokio::time::sleep(Duration::from_millis(1200)).await;
+                    let end = rtk_proto::CursorEnd {
+                        space,
+                        through: Seq(7),
+                        e1_available: None,
+                    };
+                    let frames = vec![Frame::wrap(frame.corr, &end).unwrap()];
+                    peer.send(&PeerMessage::Response { id, frames }).await;
+                    break;
+                }
+                _ => {}
+            }
+        }
+    };
+    let (reply, ()) = tokio::join!(reader.call(&query), answer);
+    assert_eq!(
+        reply.open::<rtk_proto::CursorEnd>().unwrap().through,
+        Seq(7)
+    );
+    // No marker for this second request, even though the route is cached.
+    let hidden = tokio::time::timeout(PROMPT, reader.call(&query))
+        .await
+        .unwrap();
+    assert_eq!(refused(&hidden), Outcome::TargetUnavailable);
+    reader.close().await;
+    drop(peer);
+    broker.stop().await;
+}
+
 /// The server that has a space says so at once. The others, which may say nothing, are not waited for.
 async fn silent_beside_another(env: Env) {
     let ca = PeerCa::new();
@@ -1085,6 +1134,16 @@ async fn silent_beside_another(env: Env) {
         let end = answer.open::<rtk_proto::CursorEnd>().unwrap();
         assert_eq!((end.space, end.through), (space, through));
         assert!(began.elapsed() < PROMPT, "{:?}", began.elapsed());
+        // The real sequencer knows Bob is a member. A missing record in
+        // this space cannot be at the other, silent peer.
+        let absent = IdentityLogRead {
+            principal: env.org.identity().principal,
+            after: 0,
+            authority: None,
+            space: Some(space),
+            org: Some(env.org.id),
+        };
+        assert_eq!(refused(&bob.call(&absent).await), Outcome::NotFound);
     };
     tokio::select! {
         () = story => {}
@@ -1266,6 +1325,21 @@ async fn judged_after_the_answer(env: Env) {
     fake.send(&vouched(&key, question)).await;
     let first = alice.response(sent[0]).await.unwrap();
     let first = open_or_refusal::<SendAccepted>(&first).unwrap();
+    // A connected but silent home must not delay the durable acknowledgement or
+    // a definitive local refusal. Keep it connected without answering anything.
+    let again = tokio::time::timeout(PROMPT, alice.call(&adding))
+        .await
+        .unwrap();
+    assert_eq!(
+        open_or_refusal::<SendAccepted>(&again).unwrap().annotation,
+        first.annotation
+    );
+    let mut stale = commit(&alice_id, space, 0, Generation(1), &[&eve], &[]);
+    permit(&mut stale, &[&eve], space, site.id());
+    let refused_here = tokio::time::timeout(PROMPT, alice.call(&stale))
+        .await
+        .unwrap();
+    assert_eq!(refused(&refused_here), Outcome::EpochStale);
     let from = fake.id;
     drop(fake);
     let deadline = tokio::time::Instant::now() + WAIT;
@@ -3283,7 +3357,7 @@ async fn ended_in_the_middle(env: Env) {
 }
 
 /// A partner that is slow to vouch for devices is asked about few at a time, so somebody else's request
-/// reaches it. The commits here are refused in the end, which nobody knows before the partner answered.
+/// reaches it. Each commit must be locally admissible to reach the partner.
 async fn room_beside_additions(env: Env) {
     let f_org = Org::new(false);
     let (site, a, mut fake) = with_fake_peer(&env, &f_org, None).await;
@@ -3295,7 +3369,7 @@ async fn room_beside_additions(env: Env) {
     let mut commits = Vec::new();
     for _ in 0..14 {
         let space = create_space(&mut alice).await;
-        let mut adding = commit(&alice_id, space, 5, Generation(1), &added, &[]);
+        let mut adding = commit(&alice_id, space, 0, Generation(1), &added, &[]);
         permit(&mut adding, &added, space, site.id());
         commits.push(alice.corr_frame(Frame::wrap(0, &adding).unwrap()));
     }
@@ -3486,6 +3560,7 @@ async fn upgrade_after_the_answer(env: Env) {
             _ => rtk_types::DurationMs::from_hours(1),
         };
         let permission = rtk_broker::identity_admission::JournalPermission {
+            home: None,
             principal: bob.principal,
             org: f_org.id,
             device: bob.device,
@@ -4307,7 +4382,14 @@ async fn priority_lane_full(env: Env) {
     let mut replayed = BTreeSet::new();
     while replayed.len() < REVOKED {
         match fake.recv(WAIT).await {
-            Some(PeerMessage::Authority { event, .. }) => {
+            Some(PeerMessage::Authority {
+                event,
+                issuer,
+                credential,
+                ..
+            }) => {
+                let issuer = issuer.expect("replay carries the root-certified issuer");
+                credential.verify(&issuer.key).unwrap();
                 if let AuthorityEvent::Revocation {
                     target: RevocationTarget::Device { device, .. },
                     ..
@@ -4347,6 +4429,7 @@ async fn expired_credential(env: Env) {
         at: now(),
     };
     fake.send(&PeerMessage::Authority {
+        issuer: None,
         route: route(fake.id, 9),
         credential: Box::new(credential),
         event: Box::new(event),
@@ -4701,6 +4784,7 @@ async fn member_journal_reads(env: Env) {
     );
     let forged = Signed::sign(
         rtk_broker::identity_admission::JournalPermission {
+            home: None,
             principal: alice_id.principal,
             org: env.org.id,
             device: alice_id.device,
@@ -5513,6 +5597,7 @@ async fn captured_admission(env: Env) {
     // Home validation authenticates only the current KT device and the exact audience.
     // An unconsummated valid permission gets historical validation but no journal read.
     let base = rtk_broker::identity_admission::JournalPermission {
+        home: None,
         principal: alice_id.principal,
         org: env.org.id,
         device: alice_id.device,
@@ -7419,6 +7504,7 @@ async fn large_snapshot(env: Env) {
             at: now(),
         };
         fake.send(&PeerMessage::Authority {
+            issuer: None,
             route: Route {
                 message: event.dedup_key().unwrap().0,
                 path: vec![fake.id],
@@ -7875,6 +7961,73 @@ async fn introduction_across(env: Env) {
     let ended: IntroductionContent =
         open_or_refusal(&alice.call(&across(pair.b_org.id, read())).await).unwrap();
     assert!(ended.joined && ended.ended);
+
+    // Only the space at A is shared. A must still have Bob on the roster
+    // and his admission must identify B as his home (§12.9).
+    use rtk_proto::{
+        ConsentAction, ConsentDecision, ConsentManifest, ConsentRule, ConsentScope, ConsentSubject,
+    };
+    let publication = pair.b_org.sign_kt(KtPublication {
+        org: pair.b_org.id,
+        entry: kt_entry_of(to, &bob_id.credential, &[&bob_id.certificate]),
+        previous: None,
+        journal: 0,
+        issued_at: now(),
+    });
+    open_or_refusal::<KtPublished>(&bob.call(&KtPublish { publication }).await).unwrap();
+    let space = create_space(&mut alice).await;
+    let addition = permitted_commit(&alice_id, &bob_id, space, 0, pair.a_site.id());
+    open_or_refusal::<SendAccepted>(&alice.call(&addition).await).unwrap();
+    let manifest = ConsentManifest {
+        principal: to,
+        version: 1,
+        base_version: None,
+        issued_at: now(),
+        rules: vec![
+            ConsentRule::new(
+                ConsentSubject::Anyone,
+                ConsentAction::Contact,
+                ConsentDecision::Deny,
+                None,
+                ConsentScope::Global,
+                None,
+                false,
+                None,
+                None,
+            )
+            .unwrap(),
+        ],
+    };
+    let filter = rtk_broker::wire::ConsentFilterSubmit {
+        version: 1,
+        projection: consent_filter(&bob_id, pair.b.id, manifest),
+    };
+    open_or_refusal::<AuthorityAck>(&bob.call(&filter).await).unwrap();
+    let from_member = || {
+        across(
+            pair.b_org.id,
+            AcrossRequest::Submit(IntroductionSubmit {
+                recipient: to,
+                id: rtk_types::IntroductionId::from_bytes(random16()),
+                step: IntroductionStep::FromPartnerSpace {
+                    shared_space: space,
+                    sequencer: pair.a_site.id(),
+                    sealed: b"group".to_vec().into(),
+                },
+            }),
+        )
+    };
+    assert_eq!(
+        refused(&eve.call(&from_member()).await),
+        Outcome::DeclinedByRecipientPolicy
+    );
+    open_or_refusal::<Accepted>(&alice.call(&from_member()).await).unwrap();
+    let removal = commit(&alice_id, space, 1, Generation(1), &[], &[bob_id.device]);
+    open_or_refusal::<SendAccepted>(&alice.call(&removal).await).unwrap();
+    assert_eq!(
+        refused(&alice.call(&from_member()).await),
+        Outcome::DeclinedByRecipientPolicy
+    );
 
     for client in [alice, eve, bob] {
         client.close().await;

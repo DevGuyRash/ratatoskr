@@ -2238,11 +2238,11 @@ impl Endpoint {
             }
             Phase::Submit(bytes) => {
                 let mut submitted = submit(IntroductionStep::Introduce(bytes.clone())).await;
-                // Only disclose a common roster to its own sequencer, and only
+                // Disclose the shared space to the recipient home and its sequencer only
                 // if needed. The invitation itself stays sealed. A new direct
                 // conversation still requires contact consent (§6.11).
                 if matches!(&submitted, Err(e) if e.outcome() == Outcome::DeclinedByRecipientPolicy)
-                    && let Some(shared_space) = self
+                    && let Some((shared_space, sequencer)) = self
                         .run(move |ctx| {
                             if !space::find(ctx.tx, space)?
                                 .is_some_and(|record| record.policy.kind == crate::SpaceKind::Group)
@@ -2250,15 +2250,30 @@ impl Endpoint {
                                 return Ok(None);
                             }
                             let tx = ctx.tx;
-                            space::shared_space(ctx, recipient, |id| {
+                            if let Some(id) = space::shared_space(ctx, recipient, |id| {
                                 Ok(crate::sequencer::partner(tx, id)?.map(|p| p.org) == org)
-                            })
+                            })? {
+                                return Ok(Some((id, None)));
+                            }
+                            let Some(id) = space::shared_space(ctx, recipient, |_| Ok(true))?
+                            else {
+                                return Ok(None);
+                            };
+                            Ok(Some((id, Some(crate::sequencer::id(ctx, id)?))))
                         })
                         .await?
                 {
-                    submitted = submit(IntroductionStep::FromMember {
-                        shared_space,
-                        sealed: bytes.clone(),
+                    let sealed = bytes.clone();
+                    submitted = submit(match sequencer {
+                        None => IntroductionStep::FromMember {
+                            shared_space,
+                            sealed,
+                        },
+                        Some(sequencer) => IntroductionStep::FromPartnerSpace {
+                            shared_space,
+                            sequencer,
+                            sealed,
+                        },
                     })
                     .await;
                 }

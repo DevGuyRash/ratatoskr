@@ -641,10 +641,31 @@ pub enum RelayLookup {
     Entry(u64),
 }
 
+/// The endpoint's verified recovery cut. A projection never grants a use.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpendCut {
+    pub principal: PrincipalId,
+    pub handle: SecretHandleId,
+    pub source: rtk_types::SpaceId,
+    pub destination: rtk_types::SpaceId,
+    pub anchor: Seq,
+    pub commitment: [u8; 32],
+}
+
+/// Private result for the local recipient. No secret or command is returned.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpendReview {
+    pub through: Seq,
+    pub remaining: Option<u64>,
+    pub unknown: Vec<Seq>,
+}
+
 /// Calls on the use socket (the gate only).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[allow(clippy::large_enum_variant)] // one call per frame; boxing would buy nothing
 pub enum GateCall {
+    /// Independent partner list judgment at this custodian (§18.1).
+    PartnerStatus,
     RetireReplaced {
         handle: rtk_types::SecretHandleId,
         generation: rtk_types::Generation,
@@ -744,6 +765,11 @@ pub enum GateCall {
     ReplayReserve {
         passport: Signed<UseRequest>,
         terminal: Seq,
+        items: Vec<ReserveProofItem>,
+    },
+    /// Recompute a private register through an appointed checkpoint (§18.4).
+    RecoverSpend {
+        cut: SpendCut,
         items: Vec<ReserveProofItem>,
     },
     /// Principal-scoped current handle inventory.
@@ -919,11 +945,13 @@ impl GateCall {
                 | Self::AdapterClasses { .. }
                 | Self::AdmissibleClasses { .. }
                 | Self::CancelGeneration { .. }
+                | Self::PartnerStatus
                 | Self::Conformance
                 | Self::VQuorum
                 | Self::Attempted { .. }
                 | Self::RetireExchange { .. }
                 | Self::ReserveStatus { .. }
+                | Self::RecoverSpend { .. }
                 | Self::Revoke { .. }
                 | Self::Burn { .. }
                 | Self::Retire { .. }
@@ -937,6 +965,10 @@ impl GateCall {
 /// Answers on the use socket.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum GateAnswer {
+    PartnerStatus {
+        listed: bool,
+        refused: Option<Outcome>,
+    },
     Recovery(rtk_secrets::registry::RecoveryDisclosure, Vec<String>),
     /// A single-use reference to the policy awaiting local entry.
     Entry(rtk_types::RequestId),
@@ -950,6 +982,7 @@ pub enum GateAnswer {
     Redelivered(rtk_proto::SecretEnvelope),
     /// Private spend-register progress, and this passport's won slot once proven.
     ReserveProgress(ReserveProgress),
+    SpendReview(SpendReview),
     /// A reservation signed by this custodian, to publish in the creating space.
     ReserveProposal(Signed<rtk_secrets::sealed_register::SpendProposal>),
     /// Current metadata only.

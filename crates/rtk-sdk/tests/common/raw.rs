@@ -175,6 +175,7 @@ impl RawDevice {
         let permission = invitation.statement.sequencer.map(|sequencer| {
             self.signer
                 .sign_statement(rtk_broker::identity_admission::JournalPermission {
+                    home: None,
                     principal: self.certificate.statement.principal,
                     org: self.facts.credential.statement.org,
                     device: self.certificate.statement.device,

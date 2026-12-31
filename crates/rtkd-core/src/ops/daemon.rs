@@ -408,6 +408,10 @@ async fn status(operation: OperationId, context: &DispatchContext) -> Result<Val
         Some(endpoint) => partner_organizations(endpoint).await?,
         None => Default::default(),
     };
+    let custodian_partners_refused = match &context.custodian {
+        Some(peer) => custodian_partners(peer, !partners.is_empty()).await,
+        None => None,
+    };
     crate::api::completed(
         operation,
         rtk_api::dto::DaemonStatus {
@@ -469,6 +473,7 @@ async fn status(operation: OperationId, context: &DispatchContext) -> Result<Val
             org_roots,
             partners,
             partners_refused,
+            custodian_partners_refused,
             foreign_codes,
             accepted_codes,
         },
@@ -523,6 +528,59 @@ async fn unpublished_spaces(
             })
         })
         .collect())
+}
+
+/// The endpoint cannot speak for the custodian, which can run under a
+/// different root or on a separate host (§18.1).
+async fn custodian_partners(
+    peer: &CustodianPeer,
+    expected: bool,
+) -> Option<rtk_api::dto::PartnersRefused> {
+    use rtk_custodian::protocol::{GateAnswer, GateCall};
+    let outcome = match tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        peer.gate(GateCall::PartnerStatus),
+    )
+    .await
+    {
+        Ok(Ok(
+            GateAnswer::PartnerStatus {
+                refused: Some(outcome),
+                ..
+            }
+            | GateAnswer::Refused(outcome),
+        )) => outcome,
+        Ok(Ok(GateAnswer::PartnerStatus {
+            listed,
+            refused: None,
+        })) => {
+            if listed || !expected {
+                return None;
+            }
+            Outcome::NotFound
+        }
+        Ok(Err(error)) => error.outcome(),
+        Ok(Ok(_)) => Outcome::Malformed,
+        Err(_) => Outcome::TimedOut,
+    };
+    let remedy = match outcome {
+        Outcome::PolicyInputStale => {
+            "Check the custodian host clock and the date of its installed list. The custodian retries a future date."
+        }
+        Outcome::NotFound | Outcome::Malformed => {
+            "Install a readable signed partner list on the custodian host and restart the custodian."
+        }
+        Outcome::TimedOut | Outcome::TargetUnavailable => {
+            "The custodian could not report its decision. Check its connection and retry."
+        }
+        _ => {
+            "Check the custodian host's organization root and reinstall a list signed by that root. Restart the custodian."
+        }
+    };
+    Some(rtk_api::dto::PartnersRefused {
+        outcome,
+        remedy: remedy.into(),
+    })
 }
 
 /// The partners the installed list names, or why it does not count (§18.1).

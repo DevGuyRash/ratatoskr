@@ -101,6 +101,16 @@ pub(crate) struct Partners {
 }
 
 impl Custodian {
+    /// Report the host's decision about the signed list (§18.1). No gate call
+    /// can change this judgment or install trust.
+    pub fn partner_refusal(&self, outcome: Option<Outcome>) {
+        *self
+            .inner
+            .partner_refusal
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = outcome;
+    }
+
     /// Only the custodian host installs these, after checking its organization's
     /// signed list. A change or withdrawal takes effect at the next start.
     pub fn pin_partners(

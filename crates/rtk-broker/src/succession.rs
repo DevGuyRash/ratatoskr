@@ -48,10 +48,6 @@ pub enum HistoryGap {
     )]
     PartnerReturn,
     #[error(
-        "A fresh space cannot name another successor. This version cannot transfer its earlier archive and the active group together. Keep both stores and their journals."
-    )]
-    FreshSource,
-    #[error(
         "The declared auditor is missing. Include the auditor and obtain their agreement. The members cannot drop an audit requirement during recovery."
     )]
     Auditor,
@@ -113,9 +109,7 @@ impl rtk_types::HasOutcome for HistoryGap {
     fn outcome(&self) -> Outcome {
         match self {
             Self::PartnerReturn => Outcome::JournalUnavailable,
-            Self::Guest | Self::RevokedMember | Self::Auditor | Self::FreshSource => {
-                Outcome::PolicyDenied
-            }
+            Self::Guest | Self::RevokedMember | Self::Auditor => Outcome::PolicyDenied,
             Self::Prepared => Outcome::CapabilityAbsent,
             Self::LeftOut => Outcome::NotAdmitted,
             Self::Different { .. } => Outcome::HeaderMismatch,
@@ -362,7 +356,10 @@ impl Plan {
 
 /// Only metadata digests travel to voters. Every position must be
 /// accounted for, including messages erased under a verified burn.
-pub const MAX_ITEMS: usize = 4096;
+pub const PAGE: usize = 128;
+// Retain exact position comparisons for recent disagreements, including
+// an incomplete final page and the last two completed pages.
+const RECENT: usize = 2 * PAGE;
 /// Keep the signed proof inside the bounded command and session frames.
 pub const MAX_VOTES: usize = 128;
 
@@ -375,6 +372,10 @@ pub struct Proposal {
     pub successor: VerifyingKey,
     pub authority: JournalHead,
     pub evidence: JournalHead,
+    /// The end of each complete page and the digest of all its positions.
+    /// Both the pages and the individual tail are in the signed anchor.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pages: BTreeMap<Seq, [u8; 32]>,
     pub history: Vec<[u8; 32]>,
 }
 
@@ -469,28 +470,68 @@ fn item(
     )?)
 }
 
-impl Proposal {
-    /// Check the common parts of the signed annotation. Wake grants and franking tags
-    /// can differ between recipients.
-    pub fn contains(&self, annotation: &DeliveryAnnotation) -> BrokerResult<bool> {
-        let Some(index) = annotation
-            .seq
-            .0
-            .checked_sub(1)
-            .and_then(|i| usize::try_from(i).ok())
-        else {
-            return Ok(false);
+fn page_digest(items: &[[u8; 32]]) -> BrokerResult<[u8; 32]> {
+    Ok(tagged_digest("ratatoskr.succession.page/1", items)?)
+}
+
+/// One sequential comparison. No item from an incomplete page can certify
+/// the page. A voter starts at its own admission, always a page boundary.
+#[derive(Default)]
+pub struct PageCheck {
+    items: Vec<[u8; 32]>,
+}
+
+impl PageCheck {
+    /// None while a page is incomplete, otherwise its first position and verdict.
+    pub fn observe(
+        &mut self,
+        proposal: &Proposal,
+        at: &DeliveryAnnotation,
+    ) -> BrokerResult<Option<(Seq, bool)>> {
+        let seq = at.seq;
+        if at.space != proposal.space || seq.0 == 0 {
+            return Err(fenced());
+        }
+        let hash = item(
+            at.space,
+            seq,
+            at.generation,
+            at.header_digest,
+            at.delivered_at,
+            at.epoch,
+        )?;
+        let last = proposal.paged_through();
+        if seq > last {
+            let index = usize::try_from(seq.0 - last.0 - 1).map_err(|_| fenced())?;
+            return Ok(Some((seq, proposal.history.get(index) == Some(&hash))));
+        }
+        self.items.push(hash);
+        if self.items.len() > PAGE {
+            return Err(fenced());
+        }
+        let Some(digest) = proposal.pages.get(&seq) else {
+            return Ok(None);
         };
-        Ok(annotation.space == self.space
-            && self.history.get(index)
-                == Some(&item(
-                    self.space,
-                    annotation.seq,
-                    annotation.generation,
-                    annotation.header_digest,
-                    annotation.delivered_at,
-                    annotation.epoch,
-                )?))
+        let start = Seq(seq
+            .0
+            .checked_sub(self.items.len() as u64 - 1)
+            .ok_or_else(fenced)?);
+        let matches = page_digest(&self.items)? == *digest;
+        self.items.clear();
+        Ok(Some((start, matches)))
+    }
+}
+
+impl Proposal {
+    fn paged_through(&self) -> Seq {
+        self.pages.last_key_value().map_or(Seq(0), |(end, _)| *end)
+    }
+
+    pub fn tip(&self) -> Seq {
+        Seq(self
+            .paged_through()
+            .0
+            .saturating_add(self.history.len() as u64))
     }
 
     /// Supply the actual policy and devices held locally. The broker uses its fenced
@@ -511,10 +552,18 @@ impl Proposal {
             || self.evidence.scope != scope
             || generation == Generation(0)
             || self.evidence.generation != generation
-            || self.history.is_empty()
-            || self.history.len() > MAX_ITEMS
+            || self.tip().0 == 0
+            || self.tip().0 == u64::MAX
+            || self.history.len() >= RECENT + PAGE
         {
             return Err(denied());
+        }
+        let mut previous = 0;
+        for end in self.pages.keys() {
+            if end.0 == 0 || end.0 - previous > PAGE as u64 {
+                return Err(denied());
+            }
+            previous = end.0;
         }
         let (electorate, required) = plan.quorum(&policy.lock)?.required()?;
         if self.selection.voters.len() != required || !self.selection.voters.is_subset(&electorate)
@@ -572,7 +621,7 @@ impl Proposal {
             new_broker: successor,
             generation: generation.next().ok_or_else(fenced)?,
             anchor: Anchor {
-                seq: Seq(self.history.len() as u64),
+                seq: self.tip(),
                 hash: tagged_digest("ratatoskr.succession.direct", &(self, policy, devices))?,
             },
         })
@@ -700,7 +749,8 @@ struct Source {
     state: SpaceState,
     roster: Roster,
     previous: BrokerId,
-    blobs: crate::blob::Inventory,
+    // Raw root commits to every page of the file inventory.
+    blobs: Vec<u8>,
 }
 
 fn agrees(applied: JournalHead, head: JournalHead) -> bool {
@@ -730,18 +780,18 @@ async fn source<T: ApplyTxn>(tx: &mut T) -> BrokerResult<Source> {
     if state.policy_generation != policy.generation
         || state.epoch != roster.epoch
         || roster.members.is_empty()
-        || !roster.members.values().any(|e| e.joined_at == Seq(0))
+        || (!roster.members.values().any(|e| e.joined_at == Seq(0))
+            && !roster
+                .departed
+                .values()
+                .any(|left| left.entry.joined_at == Seq(0)))
     {
         return Err(fenced());
     }
     let mut devices = Devices::new();
     for (&device, entry) in &roster.members {
         let cert = &entry.certificate.statement;
-        if device != cert.device
-            || entry.principal != cert.principal
-            || entry.guest.is_some()
-            || entry.rotated_from.is_some()
-        {
+        if device != cert.device || entry.principal != cert.principal || entry.guest.is_some() {
             return Err(denied());
         }
         devices.insert(device, (cert.principal, cert.device_key));
@@ -765,8 +815,6 @@ async fn source<T: ApplyTxn>(tx: &mut T) -> BrokerResult<Source> {
     let blobs = tx
         .get_sequenced(StateTable::Registers, crate::blob::inventory_key())
         .await?
-        .map(|bytes| decode(&bytes))
-        .transpose()?
         .ok_or(BrokerError::Failed("missing attachment inventory"))?;
     Ok(Source {
         blobs,
@@ -882,40 +930,40 @@ async fn checkpoint<P: JournalApplier, J: JournalStore>(
         // The primary rechecks the unchanged tip again under the transfer lock.
         require_intact_tip(Seq(count), decision.statement.anchor.seq)?;
     }
-    if count > MAX_ITEMS as u64 {
-        return Err(BrokerError::refused(Outcome::CapabilityAbsent));
-    }
-    // Departures are read limits, not admissions. A group may lose ordinary
-    // members, but a voter must not have had another device that could have
-    // voted separately. The roster caches only recent departures. Check
-    // admissions in the whole log as well, including evicted stays. The
-    // founding device must still be present (source).
-    let voters = if source.roster.departed.is_empty() {
-        None
-    } else {
-        let group = source
-            .policy
-            .succession
-            .as_ref()
-            .and_then(|plan| plan.group.as_ref())
-            .ok_or_else(fenced)?;
-        if source
-            .roster
-            .departed
-            .values()
-            .any(|left| group.principals.contains(&left.entry.principal))
+    // A departed voting device may have cast a competing vote. A group
+    // removal alone cannot retire that vote. Require the original home's
+    // durable device removal, including for older evicted departures.
+    let plan = source.policy.succession.as_ref().ok_or_else(denied)?;
+    let (eligible, _) = plan.quorum(&source.policy.lock)?.required()?;
+    let mut former = BTreeSet::new();
+    for left in source.roster.departed.values() {
+        let cert = &left.entry.certificate.statement;
+        if eligible.contains(&cert.principal)
+            && source.roster.member(cert.principal, cert.device).is_none()
         {
-            return Err(fenced());
+            former.insert((cert.principal, cert.device));
         }
-        let devices = source
-            .devices
-            .iter()
-            .filter(|(_, (principal, _))| group.principals.contains(principal))
-            .map(|(device, (principal, key))| (*principal, (*device, *key)))
-            .collect::<BTreeMap<_, _>>();
-        Some(std::sync::Arc::new(devices))
+    }
+    let mut pages = BTreeMap::new();
+    let joins = source
+        .roster
+        .members
+        .values()
+        .map(|entry| entry.joined_at.0.max(1))
+        .collect::<BTreeSet<_>>();
+    let mut history = Vec::with_capacity(PAGE);
+    let mut append = |n: u64, hash| -> BrokerResult<()> {
+        history.push(hash);
+        // Leave a tail of individual hashes for the most recent checkpoint.
+        // An admission is always a page of its own, even after a burn.
+        if n <= count.saturating_sub(RECENT as u64)
+            && (history.len() == PAGE || joins.contains(&n) || joins.contains(&(n + 1)))
+        {
+            pages.insert(Seq(n), page_digest(&history)?);
+            history.clear();
+        }
+        Ok(())
     };
-    let mut history = Vec::with_capacity(count as usize);
     let mut erased = None;
     for n in 1..=count {
         let seq = Seq(n);
@@ -930,38 +978,58 @@ async fn checkpoint<P: JournalApplier, J: JournalStore>(
                     erased.insert(burns::load(primary, authority, compute, auth, &source).await?)
                 }
             };
-            history.push(
+            append(
+                n,
                 burns
                     .remove(seq)
                     .ok_or(HistoryGap::Unverified { position: n })?,
-            );
+            )?;
             continue;
         };
         if row.generation > auth.generation {
             return Err(HistoryGap::Unverified { position: n }.into());
         }
-        let voters = voters.clone();
-        history.push(
-            compute
-                .submit(move || -> BrokerResult<_> {
-                    let record = LogRecord::decode(&row.ciphertext)?;
-                    if let LogRecord::Commit(c) = &record
-                        && let Some(voters) = voters
-                    {
-                        for cert in &c.adds {
-                            let cert = &cert.statement;
-                            if voters
-                                .get(&cert.principal)
-                                .is_some_and(|&device| device != (cert.device, cert.device_key))
-                            {
-                                return Err(fenced());
-                            }
-                        }
-                    }
-                    item_of(space, seq, row.generation, &record)
-                })?
-                .await??,
-        );
+        let (hash, added) = compute
+            .submit(move || -> BrokerResult<_> {
+                let record = LogRecord::decode(&row.ciphertext)?;
+                let hash = item_of(space, seq, row.generation, &record)?;
+                let added = match record {
+                    LogRecord::Commit(c) => c.adds,
+                    _ => Vec::new(),
+                };
+                Ok((hash, added))
+            })?
+            .await??;
+        for added in added {
+            let cert = added.statement;
+            if eligible.contains(&cert.principal)
+                && source.roster.member(cert.principal, cert.device).is_none()
+            {
+                former.insert((cert.principal, cert.device));
+            }
+        }
+        append(n, hash)?;
+    }
+    for (person, device) in former {
+        let scope = Scope::Principal(person);
+        let mut read = primary
+            .begin_apply(JournalKind::Authority, scope, None)
+            .await?;
+        if !agrees(read.head(), authority.head(scope).await?)
+            || read
+                .get(crate::journal::removed_device_key(device))
+                .await?
+                .is_none()
+        {
+            rtk_env::log::note!(
+                Refused,
+                rtk_env::log::Step::Broker,
+                "the former voting device lacks an authoritative retirement",
+                space = space,
+                principal = person
+            );
+            return Err(fenced());
+        }
     }
     if erased.is_some_and(|others| !others.is_accounted()) {
         return Err(fenced());
@@ -1036,6 +1104,7 @@ async fn checkpoint<P: JournalApplier, J: JournalStore>(
         successor,
         authority: auth,
         evidence: proof,
+        pages,
         history,
     };
     proposal.statement(&source.policy, &source.devices)?;
@@ -1043,7 +1112,8 @@ async fn checkpoint<P: JournalApplier, J: JournalStore>(
 }
 
 // An ordinary daemon also publishes its private notebook. It stays on its
-// old route. No second conversation, group or bridge may come along.
+// old route. Only a verified retirement can associate an archive with
+// the appointed group.
 async fn check_companions<
     P: JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
@@ -1059,11 +1129,24 @@ async fn check_companions<
         .transpose()?
         .and_then(|policy| policy.succession)
         .is_some_and(|plan| plan.pair.is_some());
+    let mut origin = journals
+        .primary
+        .read_register(target, switch::origin_key())
+        .await?;
     for scope in journals.authority.scopes().await? {
         if let Scope::Space(id) = scope
             && id != target
             && Some(id) != destination
         {
+            if let Some(cut) = switch::held(&journals.primary, id).await?
+                && cut.plan.destination == target
+            {
+                if origin.take().is_none() || cut.plan.statement.space != id {
+                    return Err(fenced());
+                }
+                cut.verify_origin(&journals.primary, target).await?;
+                continue;
+            }
             let policy: SpacePolicy = decode(
                 &journals
                     .authority_state(scope, policy_key())
@@ -1074,6 +1157,9 @@ async fn check_companions<
                 return Err(BrokerError::refused(Outcome::CapabilityAbsent));
             }
         }
+    }
+    if origin.is_some() {
+        return Err(fenced());
     }
     Ok(())
 }
@@ -1145,6 +1231,11 @@ pub(crate) async fn inspect<
         previous: past
             .past
             .iter()
+            .filter(|tenure| {
+                tenure
+                    .authority
+                    .is_none_or(|head| head.scope == Scope::Space(space))
+            })
             .map(|tenure| (tenure.through, tenure.key))
             .collect(),
     };
@@ -1276,6 +1367,7 @@ where
     let scopes = journals.authority.scopes().await?;
     let mut restricted = None;
     let mut archive = None;
+    let mut accompanying = None;
     let mut found = false;
     for scope in scopes {
         let Scope::Space(space) = scope else { continue };
@@ -1292,9 +1384,16 @@ where
             .transpose()?;
         let cut = switch::held(&journals.primary, space).await?;
         if let Some(saved) = &cut
-            && (saved.plan.statement.new_broker != broker
-                || request.is_some()
-                || saved.plan.statement.space != space)
+            && saved.plan.statement.new_broker != broker
+        {
+            if request.is_some() || saved.plan.statement.space != space || accompanying.is_some() {
+                return Err(fenced());
+            }
+            accompanying = cut;
+            continue;
+        }
+        if let Some(saved) = &cut
+            && (request.is_some() || saved.plan.statement.space != space)
         {
             return Err(fenced());
         }
@@ -1391,6 +1490,12 @@ where
     }
     if requested.is_some() && !found {
         return Err(denied());
+    }
+    if let Some(cut) = accompanying {
+        if archive.is_some() || restricted != Some(cut.plan.destination) {
+            return Err(fenced());
+        }
+        archive = Some(switch::carry(journals, keys, cut, files, clock.now()).await?);
     }
     Ok((restricted, archive))
 }
@@ -1645,8 +1750,6 @@ where
         let inventory = tx
             .get(StateTable::Registers, crate::blob::inventory_key())
             .await?
-            .map(|bytes| decode::<crate::blob::Inventory>(&bytes))
-            .transpose()?
             .ok_or_else(fenced)?;
         if inventory != source.blobs {
             return Err(fenced());
@@ -1754,8 +1857,8 @@ where
 
 #[derive(Default, Serialize, Deserialize)]
 struct History {
-    /// The exact map verified against the quorum's anchor under the transfer
-    /// fence. A later Add or key rotation cannot expand this appointment.
+    /// Starts with the keys verified against the anchor. Only application
+    /// of the membership journal changes these bindings thereafter.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     devices: Devices,
     #[serde(default)]
@@ -1788,7 +1891,13 @@ where
         );
         BrokerError::refused(Outcome::NotAdmitted)
     };
-    if history.devices.get(&cert.device) != Some(&(cert.principal, cert.device_key)) {
+    if ![
+        cert.device,
+        crate::wire::qualified_device(cert.principal, cert.device),
+    ]
+    .into_iter()
+    .any(|slot| history.devices.get(&slot) == Some(&(cert.principal, cert.device_key)))
+    {
         return Err(refused());
     }
     let entry = crate::space::listed(shared, (cert.principal, cert.device), space)

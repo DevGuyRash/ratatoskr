@@ -274,6 +274,9 @@ pub enum Resolution {
 /// Settling a request that is `outcome-unknown: evidence-gap`, as its reconciler (§10.2).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct GapResolution {
+    /// A decision about one retired attempt, with no permission to re-execute.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub destination: Option<SpaceId>,
     /// The space.
     pub space: SpaceId,
     /// The request.
@@ -292,6 +295,8 @@ impl<'de> Deserialize<'de> for GapResolution {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Fields {
+            #[serde(default)]
+            destination: crate::compat::Newer<Option<SpaceId>>,
             space: SpaceId,
             request: RequestId,
             attempt: Option<AttemptId>,
@@ -301,6 +306,7 @@ impl<'de> Deserialize<'de> for GapResolution {
         }
         let f: Fields = crate::compat::fields(deserializer)?;
         Ok(Self {
+            destination: f.destination.0,
             space: f.space,
             request: f.request,
             attempt: f.attempt,
@@ -313,6 +319,22 @@ impl<'de> Deserialize<'de> for GapResolution {
 impl GapResolution {
     /// The CER-7d text, shared by the presenting client and journal verifiers (§20.1).
     pub fn render(&self, id: rtk_types::ProposalId, expiry: Timestamp) -> String {
+        if let (Some(destination), Some(attempt)) = (self.destination, self.attempt) {
+            let action = match self.resolution {
+                Resolution::ConfirmedDone => "Confirm that this attempt happened",
+                Resolution::ConfirmedNotDone => "Confirm that this attempt did not happen",
+                Resolution::Abandoned => "Abandon this attempt with its outcome unknown",
+            };
+            let prior = self.previous.map_or_else(String::new, |previous| {
+                format!("Earlier decision {previous:?}.\n")
+            });
+            return format!(
+                "{prior}Request {} in retired space {} has an unknown outcome after the move to {destination}.\n{action}?\nAttempt {attempt}. This records a decision only for this attempt. It cannot authorize another call.\nProposal {id} expires {}.\n",
+                self.request,
+                self.space,
+                expiry.rfc3339()
+            );
+        }
         let mut text = format!(
             "Request {} in space {} is outcome-unknown: evidence-gap. The record of what was \
                  attempted for it is incomplete or was already decided about, so nobody can tell \
@@ -353,6 +375,9 @@ impl GapResolution {
 /// record and its journal scope, so no untyped proposal bytes enter the journal.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ReconciliationCeremony {
+    /// A decision about one retired attempt, with no permission to re-execute.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub destination: Option<SpaceId>,
     pub created_at: Timestamp,
     pub expiry: Timestamp,
     pub confirmation: Signed<crate::CeremonyConfirmation>,
@@ -368,6 +393,8 @@ impl<'de> Deserialize<'de> for ReconciliationCeremony {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Fields {
+            #[serde(default)]
+            destination: crate::compat::Newer<Option<SpaceId>>,
             created_at: Timestamp,
             expiry: Timestamp,
             confirmation: Signed<crate::CeremonyConfirmation>,
@@ -377,6 +404,7 @@ impl<'de> Deserialize<'de> for ReconciliationCeremony {
         }
         let f: Fields = crate::compat::fields(deserializer)?;
         Ok(Self {
+            destination: f.destination.0,
             created_at: f.created_at,
             expiry: f.expiry,
             confirmation: f.confirmation,
@@ -422,6 +450,7 @@ impl ReconciliationRecord {
         let proof = self.ceremony.as_ref().ok_or_else(invalid)?;
         let c = proof.confirmation.verify(key)?;
         let gap = GapResolution {
+            destination: proof.destination,
             space,
             request: self.request_id,
             attempt: (self.attempt_id != AttemptId::from_bytes([0; 16])).then_some(self.attempt_id),

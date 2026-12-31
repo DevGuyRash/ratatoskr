@@ -182,7 +182,10 @@ pub(crate) fn open(
     let sender = state
         .members
         .into_iter()
-        .find(|member| member.device == header.statement.sender_device)
+        .find(|member| {
+            member.device == header.statement.sender_device
+                && header.verify(&member.device_key).is_ok()
+        })
         .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
     message.open(header, &sender.device_key)?;
     if message.epoch() != state.epoch {

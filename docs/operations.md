@@ -932,8 +932,6 @@ If the identity authority runs as a separate service, put the members’ public 
 
 ## Share spaces with another organization's server
 
-**This version does not offer it:** the commands below answer `capability-absent`, because the test across two servers has not passed ([what is open](FOLLOWUPS.md#spaces-and-members)). The steps are for a version that does.
-
 People of two organizations can share spaces once their servers peer and each organization lists the other as a partner (PRD §18.1). Both operators do the same steps. Each server needs [independent witnesses](#add-independent-witnesses) first: servers peer only over a log that somebody else watches too.
 
 **What you disclose to each partner.** With journal witnessing enabled, each partner gets a sealed copy of both complete journals, including scopes outside your shared spaces. The partner learns the broker, the journal kind, space, principal and organization IDs or deployment scope, positions and counts, generations, chain hashes, encrypted lengths, log origins and changes, checkpoint proofs and witness details. It sees when checkpoints arrive (normally checked every minute), how much changed, outages, retries and recovery requests. These reveal patterns of activity. Entries carry no readable body or deduplication key. Anyone who also has the original broker seed can open them. Protect the seed separately.
@@ -966,7 +964,7 @@ People of two organizations can share spaces once their servers peer and each or
    rtkd server run --dir /srv/ratatoskr/server
    ```
 
-6. On every other machine of your organization, run `rtk install --partner-orgs partners.rce` and restart its daemon. Each replacement must have a later signing date. Keep the signing machine’s clock accurate. The installer verifies the list against the installed organization root, so update that pin first after a root change. For a system service, configure its broker first or in the same command. Install the list as root: `rtkd install --system --partner-orgs endpoint=partners.rce`.
+6. To make the signed list and all partner connection addresses publicly readable, run `rtkd server peer publish --dir /srv/ratatoskr/server`. On each connected machine run `rtk install --fetch-partners`. Repeat publication and retrieval after each change, including an empty list to remove every partner. For private distribution, give members the file and run `rtk install --partner-orgs partners.rce`. Restart the member daemon after installation. Each replacement must have a later signing date. Keep the signing machine’s clock accurate. The installer verifies the list against the installed organization root, so update that pin first after a root change. For a system service, configure its broker first or in the same command. Install the list as root: `rtkd install --system --partner-orgs endpoint=partners.rce`.
 
 Signing and installation refuse a list dated more than five minutes ahead of the local clock. If a machine starts with its clock that far behind an installed list, the daemon and the custodian start without partners and say so. Shortly after the clock is right, the list installed by then counts, without a restart. An installed list that does not count for any other reason, such as a root replaced since, also stops only the partners. Check the signing machine against an independent clock before preparing the list. The signer checks again after confirmation, but cannot detect a clock that stays fast throughout.
 

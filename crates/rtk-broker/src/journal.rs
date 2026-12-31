@@ -51,6 +51,7 @@ use crate::wire::{decode, encode, state_key};
 /// need no supplement retain their original wire encoding; earlier entries remain readable.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct AuthorityData {
+    pub(crate) issuer: Option<Box<rtk_identity::IdentityAuthorityKeyCertificate>>,
     pub(crate) appointment: Option<Box<crate::succession::Appointment>>,
     pub(crate) sequenced_at: Option<Timestamp>,
     /// The position and time of the notice of this decision in its space's log. Nothing but earlier
@@ -109,6 +110,7 @@ impl Serialize for AuthorityData {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
         let legacy = self.legacy_encoding
+            && self.issuer.is_none()
             && self.appointment.is_none()
             && self.burn_proof.is_none()
             && self.burned.is_none()
@@ -126,7 +128,8 @@ impl Serialize for AuthorityData {
             )?,
             false => serializer.serialize_struct(
                 "AuthorityDataV2",
-                4 + usize::from(self.appointment.is_some())
+                4 + usize::from(self.issuer.is_some())
+                    + usize::from(self.appointment.is_some())
                     + usize::from(self.retention.is_some())
                     + usize::from(self.acknowledgments.is_some())
                     + usize::from(self.burned.is_some())
@@ -143,6 +146,9 @@ impl Serialize for AuthorityData {
         }
         if let Some(appointment) = &self.appointment {
             fields.serialize_field("appointment", appointment)?;
+        }
+        if let Some(issuer) = &self.issuer {
+            fields.serialize_field("issuer", issuer)?;
         }
         fields.serialize_field("card", &self.card)?;
         if self.creator.is_some() {
@@ -192,6 +198,7 @@ impl<'de> Deserialize<'de> for AuthorityData {
                 self,
                 mut map: M,
             ) -> Result<Self::Value, M::Error> {
+                let mut issuer = None;
                 let mut appointment = None;
                 let mut card = None;
                 let mut credential = None;
@@ -239,6 +246,7 @@ impl<'de> Deserialize<'de> for AuthorityData {
                             }
                             present = value;
                         }
+                        "issuer" => issuer = Some(map.next_value()?),
                         "appointment" => appointment = Some(map.next_value()?),
                         "creator" => {
                             creator = Some(Box::new(
@@ -265,6 +273,7 @@ impl<'de> Deserialize<'de> for AuthorityData {
                             return Err(serde::de::Error::unknown_field(
                                 &key,
                                 &[
+                                    "issuer",
                                     "appointment",
                                     "acknowledgments",
                                     "card",
@@ -290,6 +299,7 @@ impl<'de> Deserialize<'de> for AuthorityData {
                 Ok(AuthorityData {
                     burned: burned.flatten(),
                     reduced: reduced.flatten(),
+                    issuer,
                     appointment,
                     creator,
                     sequenced_at,
@@ -2737,7 +2747,27 @@ pub(crate) async fn replay_sender(
         .await?
         .is_some()
     {
-        let head = state_key("sender-head", header.statement.sender_device.as_bytes());
+        let device = header.statement.sender_device;
+        // A replayed header still bears the original signature. Resolve
+        // its queue against the roster before this journal position.
+        let roster: crate::wire::Roster = tx
+            .get_sequenced(Registers, crate::space::roster_key())
+            .await?
+            .map(|bytes| rtk_codec::from_slice(&bytes))
+            .transpose()
+            .map_err(store_invalid)?
+            .unwrap_or_default();
+        let slot = roster
+            .members
+            .iter()
+            .find_map(|(slot, member)| {
+                (*slot != device
+                    && member.certificate.statement.device == device
+                    && header.verify(&member.key()).is_ok())
+                .then_some(*slot)
+            })
+            .unwrap_or(device);
+        let head = state_key("sender-head", slot.as_bytes());
         let prior = tx.get_sequenced(Registers, head).await?;
         let next = match crate::space::next_sender(prior, header) {
             Ok(next) => next,
@@ -3491,10 +3521,23 @@ pub(crate) async fn check_reconciliation<T: ApplyTxn>(
         .await?;
     // A decision naming no attempt is stale as soon as the first one lands.
     // A named attempt may itself be missing after a restore (§19).
-    if latest.is_some_and(|latest| {
-        record.attempt_id == rtk_types::AttemptId::from_bytes([0; 16])
-            || (original.is_some() && latest != attempt)
-    }) {
+    // A retired journal never authorizes another attempt. Its independently
+    // confirmed decisions name one specific attempt, even for a repeated effect.
+    let archived = record
+        .ceremony
+        .as_ref()
+        .is_some_and(|c| c.destination.is_some())
+        && original.is_some()
+        && tx
+            .get_sequenced(StateTable::Registers, crate::succession::switch::cut_key())
+            .await?
+            .is_some();
+    if !archived
+        && latest.is_some_and(|latest| {
+            record.attempt_id == rtk_types::AttemptId::from_bytes([0; 16])
+                || (original.is_some() && latest != attempt)
+        })
+    {
         return Err(StoreError::Refused(Outcome::PolicyInputStale));
     }
     if let Some(proof) = &record.ceremony {

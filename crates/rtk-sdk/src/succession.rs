@@ -31,6 +31,8 @@ const MOVES: &str = "succession-moves";
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Move {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub votes: Vec<SuccessionVote>,
     // Later policy edits must not authorize a signer for an earlier generation.
     pub eligible: std::collections::BTreeSet<rtk_proto::BrokerId>,
     pub previous: VerifyingKey,
@@ -43,6 +45,119 @@ pub(crate) struct Move {
 
 pub(crate) fn moves(tx: &Tx<'_>, space: SpaceId) -> Result<Vec<Move>> {
     Ok(tx.get(MOVES, space.as_bytes())?.unwrap_or_default())
+}
+
+/// A newcomer did not witness the old epochs. Require the actual votes
+/// under independently certified voter keys and the installed receipt
+/// for each generation. An invitation cannot itself name a new broker.
+pub(crate) fn invited_moves(ctx: &Ctx<'_>, letter: &space::Invitation) -> Result<Vec<Move>> {
+    use rtk_delivery::{SuccessionPolicy, SuccessionSigner, verify_succession};
+    if letter.appointments.is_empty() {
+        return Ok(Vec::new());
+    }
+    let plan = letter
+        .policy
+        .succession
+        .as_ref()
+        .ok_or(Outcome::NotAdmitted)?;
+    if plan.origin != ctx.inner.trust.broker || plan.pair.is_some() {
+        return Err(Outcome::NotAdmitted.into());
+    }
+    let quorum = plan
+        .quorum(&space::admission_lock(&letter.group))
+        .map_err(refused)?;
+    let (eligible, required) = quorum.required().map_err(|e| SdkError::from(e.outcome()))?;
+    let mut previous = plan.origin;
+    let mut generation = rtk_types::Generation(1);
+    let mut after = Seq(0);
+    let mut result = Vec::new();
+    for (installed, votes) in &letter.appointments {
+        let statement = Installed::verify(installed).map_err(refused)?;
+        if votes.len() != required
+            || statement.anchor.seq <= after
+            || previous == installed.statement.2
+        {
+            return Err(Outcome::Fenced.into());
+        }
+        let mut devices = std::collections::BTreeMap::new();
+        let selected = statement.selection.as_ref().ok_or(Outcome::NotAdmitted)?;
+        if !selected.voters.is_subset(&eligible) {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        for &principal in &selected.voters {
+            let facts = crate::facts::load(ctx.tx, principal)?.ok_or(Outcome::PolicyInputStale)?;
+            for vote in votes {
+                let device = vote.statement.device;
+                if let Some(key) = facts.keys_of(device).find(|key| vote.verify(key).is_ok()) {
+                    devices.insert(
+                        device,
+                        SuccessionSigner {
+                            principal,
+                            key: *key,
+                            verified_anchor: statement.anchor,
+                        },
+                    );
+                }
+            }
+        }
+        verify_succession(
+            statement,
+            votes,
+            &SuccessionPolicy {
+                space: letter.space,
+                generation,
+                eligible_brokers: plan.brokers.clone(),
+                quorum: quorum.clone(),
+                devices,
+            },
+        )
+        .map_err(|e| SdkError::from(e.outcome()))?;
+        result.push(Move {
+            votes: votes.clone(),
+            proof: None,
+            previous,
+            eligible: plan.brokers.clone(),
+            successor: installed.statement.2,
+            installed: installed.clone(),
+        });
+        previous = installed.statement.2;
+        generation = statement.generation;
+        after = statement.anchor.seq;
+    }
+    if Some(rtk_proto::BrokerId::from_key(&previous)) != letter.sequencer {
+        return Err(Outcome::Fenced.into());
+    }
+    Ok(result)
+}
+
+pub(crate) fn join_installed(ctx: &Ctx<'_>, letter: &space::Invitation) -> Result<()> {
+    let mut incoming = invited_moves(ctx, letter)?;
+    if incoming.is_empty() {
+        return Ok(());
+    }
+    let current = moves(ctx.tx, letter.space)?;
+    if current.len() > incoming.len()
+        || current
+            .iter()
+            .zip(&incoming)
+            .any(|(old, new)| old.installed != new.installed)
+    {
+        return Err(Outcome::Fenced.into());
+    }
+    // The invitation proves the installation but cannot supply the former server's
+    // page that this device retained for its custodian.
+    for (old, new) in current.into_iter().zip(&mut incoming) {
+        new.proof = old.proof;
+        if !old.votes.is_empty() {
+            new.votes = old.votes;
+        }
+    }
+    for entry in &incoming {
+        retirement::remember(ctx.tx, entry.votes.iter())?;
+    }
+    ctx.tx.put(MOVES, letter.space.as_bytes(), &incoming)?;
+    ctx.inner.route_change.send_replace(());
+    Ok(())
 }
 
 pub(crate) fn current(tx: &Tx<'_>, space: SpaceId) -> Result<Option<VerifyingKey>> {
@@ -202,6 +317,16 @@ fn check_history(
     }
     let (mut policy, devices, mut statement) =
         membership(ctx, proposal, &record, decided_at, inspection)?;
+    let mut page = rtk_broker::succession::PageCheck::default();
+    let mut compare = |n, seen: &rtk_proto::DeliveryAnnotation| -> Result<()> {
+        if seen.seq != Seq(n) {
+            return Err(HistoryGap::Different { position: n }.into());
+        }
+        if let Some((first, false)) = page.observe(proposal, seen).map_err(refused)? {
+            return Err(HistoryGap::Different { position: first.0 }.into());
+        }
+        Ok(())
+    };
     // Check the entire overlap first. A difference early in it must not
     // be hidden by a matching last item or by unequal advertised lengths.
     // A joiner can vouch only for its own stay, starting at its Welcome.
@@ -209,9 +334,7 @@ fn check_history(
         let annotation =
             receive::shown(ctx.tx, space, Seq(n))?.ok_or(HistoryGap::Unverified { position: n })?;
         let seen = sequencer::verify_item(ctx, &annotation)?;
-        if seen.seq != Seq(n) || !proposal.contains(seen).map_err(refused)? {
-            return Err(HistoryGap::Different { position: n }.into());
-        }
+        compare(n, seen)?;
     }
     let tip = statement.anchor.seq;
     if allow_carried
@@ -229,9 +352,7 @@ fn check_history(
                 },
             )?;
             let seen = sequencer::verify_item(ctx, &annotation)?;
-            if seen.seq != Seq(n) || !proposal.contains(seen).map_err(refused)? {
-                return Err(HistoryGap::Different { position: n }.into());
-            }
+            compare(n, seen)?;
         }
         if !ctx
             .tx
@@ -476,6 +597,13 @@ impl Endpoint {
                 routes.remove(&active.plan.statement.space);
                 routes.insert(active.plan.destination);
             }
+            for (_, entries) in ctx.tx.scan::<Vec<Move>>(MOVES, &[])? {
+                if let Some(entry) = entries.last()
+                    && !retired(ctx.tx, entry.installed.statement.0.space)?
+                {
+                    routes.insert(entry.installed.statement.0.space);
+                }
+            }
             routes.extend(crate::pair_service::space(ctx.tx)?);
             Ok(routes.into_iter().collect())
         })
@@ -630,6 +758,7 @@ impl Endpoint {
             }
             let previous = sequencer::key(ctx, space)?;
             moves.push(Move {
+                votes: decision.votes.clone(),
                 eligible: policy
                     .succession
                     .as_ref()
@@ -682,7 +811,11 @@ pub(crate) fn archive(
     if active.plan.statement.space != source || active.plan.destination != dest {
         return Err(Outcome::Fenced.into());
     }
-    Ok(Some((dest, active.plan.statement.anchor.seq, active.key)))
+    Ok(Some((
+        dest,
+        active.plan.statement.anchor.seq,
+        current(tx, dest)?.ok_or(Outcome::Fenced)?,
+    )))
 }
 
 pub(crate) fn retention_key(ctx: &Ctx<'_>, space: SpaceId) -> Result<VerifyingKey> {
@@ -919,8 +1052,8 @@ pub(crate) fn is_fresh_group(tx: &Tx<'_>, space: SpaceId) -> Result<bool> {
 }
 
 pub(crate) fn require_naming(tx: &Tx<'_>, space: SpaceId) -> Result<()> {
-    if is_fresh_group(tx, space)? {
-        return Err(HistoryGap::FreshSource.into());
+    if retired(tx, space)? || frozen(tx, space)? {
+        return Err(Outcome::Fenced.into());
     }
     Ok(())
 }

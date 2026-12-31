@@ -804,9 +804,47 @@ async fn a_member_without_the_right_ends_nobody_elses_invitation() {
 /// answered is in it (§7.7).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn every_survivor_comes_into_the_space_a_recovery_makes() {
+    recovered_group(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_survivor_confirms_the_exception_to_controller_separation() {
+    recovered_group(true).await;
+}
+
+async fn recovered_group(exception: bool) {
     let world = world().await;
-    let space = bare_space(&world).await;
     let alice = &world.alice.endpoint;
+    let space = if exception {
+        let team = world.pki.template(SpaceTemplate::Team);
+        let mut policy = team.policy.clone();
+        policy.floor.max_separation = rtk_types::ControllerSeparation::Cc3;
+        let space = alice
+            .create_named_space(
+                team,
+                rtk_sdk::SpaceKind::Group,
+                rtk_sdk::space_management::CreationOptions {
+                    name: "Recovering team".into(),
+                    policy: Some(policy),
+                    confidentiality: rtk_types::Confidentiality::Sealed,
+                    discoverability: rtk_types::Discoverability::Private,
+                    default_burn: None,
+                    retention: None,
+                    group: Default::default(),
+                    witness_k: None,
+                    kt_max_staleness: None,
+                    verified_within: None,
+                },
+            )
+            .await
+            .unwrap();
+        alice.publish_space(&world.client, space).await.unwrap();
+        world.client.register_endpoint_state().await.unwrap();
+        world.client.flush();
+        space
+    } else {
+        bare_space(&world).await
+    };
     let (bob, bob_client) = second_member(&world, space, 312).await;
     let (carol, carol_client) = second_member(&world, space, 314).await;
     common::introduce(&bob, &carol).await;
@@ -847,6 +885,16 @@ async fn every_survivor_comes_into_the_space_a_recovery_makes() {
         .propose_reinitialization(space, None, vec![], team)
         .await
         .unwrap();
+    let warning = "without controller separation";
+    assert_eq!(
+        alice
+            .proposal(proposed.proposal)
+            .await
+            .unwrap()
+            .text
+            .contains(warning),
+        exception
+    );
     let confirmation = common::confirmed(&world.alice, proposed.proposal).await;
     alice
         .confirm_recovery(proposed.proposal, confirmation)
@@ -856,6 +904,17 @@ async fn every_survivor_comes_into_the_space_a_recovery_makes() {
         panic!("one invitation");
     };
     assert_eq!(*to, carol.principal);
+    let mut changed = invited.clone();
+    changed.plan.without_separation = !exception;
+    assert_eq!(
+        carol
+            .endpoint
+            .answer_reinitialization(changed)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
     let asked = carol
         .endpoint
         .answer_reinitialization(invited.clone())
@@ -863,6 +922,16 @@ async fn every_survivor_comes_into_the_space_a_recovery_makes() {
     let Err(rtk_sdk::SdkError::CeremonyRequired(proposal)) = asked else {
         panic!("Carol's human decides");
     };
+    assert_eq!(
+        carol
+            .endpoint
+            .proposal(proposal)
+            .await
+            .unwrap()
+            .text
+            .contains(warning),
+        exception
+    );
     let confirmation = common::confirmed(&carol, proposal).await;
     let endpoint = &carol.endpoint;
     endpoint
@@ -883,6 +952,7 @@ async fn every_survivor_comes_into_the_space_a_recovery_makes() {
     endpoint.join_reinitialized(welcome).await.unwrap();
     for member in [alice, endpoint] {
         let info = member.space_info(destination).await.unwrap();
+        assert_eq!(info.label_text.contains(warning), exception);
         assert_eq!(
             info.members,
             [world.alice.principal, carol.principal].into()

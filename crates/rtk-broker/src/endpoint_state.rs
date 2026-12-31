@@ -277,7 +277,7 @@ where
     };
     // Startup precedes reading the commit that confirms a rotation. Match the
     // space reader's keys for both the current stay and a stay that ended.
-    let device = caller.device;
+    let device = roster.slot(caller.principal, caller.device);
     let matches = |entry: &crate::wire::RosterEntry| {
         entry.matches_caller(caller, crate::wire::MemberKey::CurrentOrPrevious)
     };
@@ -402,13 +402,14 @@ where
     let query = signed.verify(&caller.key)?;
     let current = query.current.verify(&caller.key)?;
     let space = current.space;
-    let members = roster(shared, space).await?.members;
+    let roster = roster(shared, space).await?;
+    let members = &roster.members;
     let other = query.recipient;
     if current.device != caller.device
         || current.observer != caller.device
         || other == caller.device
-        || !members
-            .get(&caller.device)
+        || !roster
+            .member(caller.principal, caller.device)
             .is_some_and(|m| m.matches_caller(caller, crate::wire::MemberKey::Current))
     {
         return Err(BrokerError::refused(Outcome::NotAdmitted));
@@ -476,8 +477,7 @@ where
     let space = query.space;
     let roster = roster(shared, space).await?;
     let member = roster
-        .members
-        .get(&caller.device)
+        .member(caller.principal, caller.device)
         .filter(|m| m.matches_caller(caller, crate::wire::MemberKey::Current))
         .ok_or_else(BrokerError::not_found)?;
     let policy = shared
@@ -504,10 +504,9 @@ where
             || report.certificate != member.certificate.statement
             || report.members.len() != roster.members.len()
             || !report.members.iter().all(|m| {
-                seen.insert(m.device)
+                seen.insert((m.principal, m.device))
                     && roster
-                        .members
-                        .get(&m.device)
+                        .member(m.principal, m.device)
                         .is_some_and(|held| held.certificate.statement == *m)
             })
         {
@@ -542,13 +541,19 @@ where
         // Prefer the returning device's own signed copy, then peers who
         // joined earliest and are most likely to be in its saved roster.
         let mut peers: Vec<_> = roster.members.iter().collect();
-        peers.sort_by_key(|(device, peer)| (**device != caller.device, peer.joined_at));
-        for (device, peer) in peers {
+        peers.sort_by_key(|(_, peer)| {
+            (
+                peer.principal != caller.principal
+                    || peer.certificate.statement.device != caller.device,
+                peer.joined_at,
+            )
+        });
+        for (_, peer) in peers {
             if let Some(bytes) = primary
                 .state(
                     JournalKind::Authority,
                     Scope::Principal(peer.principal),
-                    key(*device),
+                    key(peer.certificate.statement.device),
                 )
                 .await?
             {

@@ -246,7 +246,6 @@ pub struct Daemon {
     executable: PathBuf,
     elapsed_ms: u64,
     failpoints: Option<String>,
-    partner_cli: Option<PathBuf>,
 }
 impl Daemon {
     pub async fn start() -> Self {
@@ -257,7 +256,7 @@ impl Daemon {
         let state = tempfile::tempdir().unwrap();
         let executable = binary("rtkd", "rtkd").await;
         let (process, client, authorization) =
-            Self::launch(state.path(), &executable, None, true, 0, false, true).await;
+            Self::launch(state.path(), &executable, None, true, 0, true).await;
         Self {
             state,
             process: Some(process),
@@ -266,7 +265,6 @@ impl Daemon {
             executable,
             elapsed_ms: 0,
             failpoints: None,
-            partner_cli: None,
         }
     }
     /// The `rtkd` executable this daemon runs.
@@ -316,7 +314,6 @@ impl Daemon {
             failpoints.as_deref(),
             false,
             0,
-            false,
             expect_custodian,
         )
         .await;
@@ -328,7 +325,6 @@ impl Daemon {
             executable,
             elapsed_ms: 0,
             failpoints,
-            partner_cli: None,
         }
     }
     fn spawn_daemon(
@@ -337,7 +333,6 @@ impl Daemon {
         failpoints: Option<&str>,
         person: bool,
         elapsed_ms: u64,
-        partner_test: bool,
     ) -> (Process, rtk_api::LocalClient, zeroize::Zeroizing<String>) {
         let mut seed = zeroize::Zeroizing::new([0; 32]);
         rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut *seed);
@@ -356,9 +351,6 @@ impl Daemon {
             .env("RTK_TEST_ELAPSED_MS", elapsed_ms.to_string());
         if let Some(spec) = failpoints {
             command.env("RTK_FAILPOINTS", spec);
-        }
-        if partner_test {
-            command.env("RTK_E2E_PARTNERS", "1");
         }
         let mut process = Process::spawn(command, &state.join("captures"), "daemon");
         process
@@ -383,7 +375,6 @@ impl Daemon {
             self.failpoints.as_deref(),
             false,
             self.elapsed_ms,
-            self.partner_cli.is_some(),
         );
         self.process = Some(process);
         self.client = client;
@@ -395,17 +386,10 @@ impl Daemon {
         failpoints: Option<&str>,
         person: bool,
         elapsed_ms: u64,
-        partner_test: bool,
         expect_custodian: bool,
     ) -> (Process, rtk_api::LocalClient, zeroize::Zeroizing<String>) {
-        let (mut process, client, authorization) = Self::spawn_daemon(
-            state,
-            executable,
-            failpoints,
-            person,
-            elapsed_ms,
-            partner_test,
-        );
+        let (mut process, client, authorization) =
+            Self::spawn_daemon(state, executable, failpoints, person, elapsed_ms);
         tokio::time::timeout(Duration::from_secs(180), async {
             loop {
                 if let Some(status) = process.child.try_wait().unwrap() {
@@ -456,20 +440,6 @@ impl Daemon {
         self.executable = timed_binary("rtkd").await;
         self.restart().await;
     }
-    /// Only the two-server journey uses these test builds, from the next restart on.
-    pub async fn enable_partner_test(&mut self) {
-        let (daemon, cli) = tokio::task::spawn_blocking(|| {
-            let features = &["rtkd-core/test-support"];
-            (
-                rtk_testkit::bin_path_with_features("rtkd", "rtkd", features),
-                rtk_testkit::bin_path_with_features("rtk-cli", "rtk", features),
-            )
-        })
-        .await
-        .unwrap();
-        self.executable = daemon;
-        self.partner_cli = Some(cli);
-    }
     /// Restart from a folder that holds `rtkd` and `rtk` side by side, as a package puts them.
     pub async fn restart_as_installed(&mut self, programs: &std::path::Path) {
         for (from, name) in [
@@ -497,7 +467,6 @@ impl Daemon {
             failpoints,
             false,
             self.elapsed_ms,
-            self.partner_cli.is_some(),
             expect_custodian,
         )
         .await;
@@ -558,10 +527,7 @@ impl Daemon {
         args: &[&str],
         input: Option<&[u8]>,
     ) -> (ExitStatus, Vec<u8>) {
-        let mut command = match &self.partner_cli {
-            Some(cli) => Command::new(cli),
-            None => Command::new(binary("rtk-cli", "rtk").await),
-        };
+        let mut command = Command::new(binary("rtk-cli", "rtk").await);
         if json {
             command.arg("--json");
         }
@@ -580,9 +546,6 @@ impl Daemon {
             command
                 .current_dir(state)
                 .env("RTK_API_TOKEN", self.authorization.as_str());
-        }
-        if self.partner_cli.is_some() {
-            command.env("RTK_E2E_PARTNERS", "1");
         }
         command.args(args);
         let captures = tempfile::tempdir_in(self.state.path().join("captures")).unwrap();

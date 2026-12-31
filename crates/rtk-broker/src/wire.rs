@@ -1298,6 +1298,12 @@ pub enum IntroductionStep {
         shared_space: SpaceId,
         sealed: serde_bytes::ByteBuf,
     },
+    /// Ask only the named sequencer to attest an existing shared membership (§12.9).
+    FromPartnerSpace {
+        shared_space: SpaceId,
+        sequencer: rtk_proto::BrokerId,
+        sealed: serde_bytes::ByteBuf,
+    },
     /// The recipient's answer. A later answer replaces it until the sender admits one.
     Answer(serde_bytes::ByteBuf),
     /// The recipient's refusal of the Welcome it was sent: it takes no part in the join, and asks
@@ -2325,6 +2331,9 @@ pub enum LogRecord {
 /// A sequenced application message.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MessageRecord {
+    /// Internal queue address when another principal uses the same device number.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_slot: Option<DeviceId>,
     /// The coordinator's decision on this decline, retained for catch-up.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub claim_exhausted: bool,
@@ -2363,6 +2372,9 @@ pub struct MessageRecord {
 /// A sequenced MLS commit.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommitRecord {
+    /// Internal queue address when another principal uses the same device number.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_slot: Option<DeviceId>,
     /// The sender-signed header.
     pub header: SignedHeader,
     /// The MLS commit.
@@ -2504,8 +2516,10 @@ impl LogRecord {
     /// The device that sent it, when a member did.
     pub fn sender(&self) -> Option<DeviceId> {
         match self {
-            LogRecord::Message(m) => Some(m.header.statement.sender_device),
-            LogRecord::Commit(c) => Some(c.header.statement.sender_device),
+            LogRecord::Message(m) => {
+                Some(m.sender_slot.unwrap_or(m.header.statement.sender_device))
+            }
+            LogRecord::Commit(c) => Some(c.sender_slot.unwrap_or(c.header.statement.sender_device)),
             LogRecord::Notice(_) => None,
         }
     }
@@ -2735,6 +2749,7 @@ impl RosterEntry {
     /// After lookup by device ID, match the principal and the key admitted here (§4.1, §4.5).
     pub(crate) fn matches_caller(&self, caller: &crate::Caller, key: MemberKey) -> bool {
         self.principal == caller.principal
+            && self.certificate.statement.device == caller.device
             && (self.key() == caller.key
                 || matches!(key, MemberKey::CurrentOrPrevious)
                     && self.rotated_from == Some(caller.key))
@@ -2760,7 +2775,8 @@ impl RosterEntry {
 pub struct Roster {
     /// The current MLS epoch.
     pub epoch: u64,
-    /// Member devices.
+    /// Storage slots, including the pre-collision device numbers. Look
+    /// up an authenticated member with both parts of its identity.
     pub members: BTreeMap<DeviceId, RosterEntry>,
     /// The ended stays of devices, so that one that was away can still read up to its removal and
     /// learn of it. A roster without any keeps the shape stored before.
@@ -2836,7 +2852,52 @@ pub(crate) fn departure_key(device: DeviceId) -> rtk_proto::DedupKey {
     state_key("departure", device.as_bytes())
 }
 
+/// An alternative per-space storage address for colliding device numbers.
+/// It confers no authority. Every use checks the certificate's full identity.
+pub fn qualified_device(principal: PrincipalId, device: DeviceId) -> DeviceId {
+    let mut pair = [0; 32];
+    pair[..16].copy_from_slice(principal.as_bytes());
+    pair[16..].copy_from_slice(device.as_bytes());
+    let mut id = [0; 16];
+    id.copy_from_slice(&state_key("member-slot", &pair).0[..16]);
+    DeviceId::from_bytes(id)
+}
+
 impl Roster {
+    /// Preserve the existing queue, cursor and sender chain of the first
+    /// holder. The other holder retains its slot when the first leaves.
+    pub fn slot(&self, principal: PrincipalId, device: DeviceId) -> DeviceId {
+        let matches = |entry: &RosterEntry| {
+            entry.principal == principal && entry.certificate.statement.device == device
+        };
+        let held = |id: &DeviceId| {
+            self.members
+                .get(id)
+                .or_else(|| self.departed.get(id).map(|d| &d.entry))
+        };
+        if let Some(entry) = held(&device) {
+            return if matches(entry) {
+                device
+            } else {
+                qualified_device(principal, device)
+            };
+        }
+        let other = qualified_device(principal, device);
+        if held(&other).is_some_and(matches) {
+            other
+        } else {
+            device
+        }
+    }
+
+    pub fn member(&self, principal: PrincipalId, device: DeviceId) -> Option<&RosterEntry> {
+        self.members
+            .get(&self.slot(principal, device))
+            .filter(|entry| {
+                entry.principal == principal && entry.certificate.statement.device == device
+            })
+    }
+
     /// The commit at `seq` removes `device`, which has read the space up to `read` and whose departure
     /// `before` stands in a register, if the roster names none. Returns the departure the roster has no
     /// more room for, which its caller stores under [`departure_key`].
@@ -2881,9 +2942,9 @@ impl Roster {
     /// The devices of `principal`.
     pub fn devices_of(&self, principal: PrincipalId) -> impl Iterator<Item = DeviceId> + '_ {
         self.members
-            .iter()
-            .filter(move |(_, m)| m.principal == principal)
-            .map(|(d, _)| *d)
+            .values()
+            .filter(move |m| m.principal == principal)
+            .map(|m| m.certificate.statement.device)
     }
 }
 
@@ -2922,6 +2983,7 @@ impl ViewClass {
 /// the position of its removal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Recipient {
+    pub(crate) slot: DeviceId,
     pub(crate) device: DeviceId,
     pub(crate) principal: PrincipalId,
     pub(crate) joined_at: Seq,
@@ -2958,10 +3020,11 @@ pub(crate) fn classify(record: &LogRecord, seq: Seq, recipient: Recipient) -> Vi
         }
         LogRecord::Commit(c) => {
             // A device whose leaf it replaces (§4.6) reads the commit: its old leaf has to judge it.
-            if !c.removes.contains(&recipient.device)
-                && c.adds
-                    .iter()
-                    .any(|cert| cert.statement.device == recipient.device)
+            if !c.removes.contains(&recipient.slot)
+                && c.adds.iter().any(|cert| {
+                    cert.statement.principal == recipient.principal
+                        && cert.statement.device == recipient.device
+                })
             {
                 ViewClass::Welcome
             } else {

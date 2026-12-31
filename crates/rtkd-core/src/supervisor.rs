@@ -840,12 +840,6 @@ mod local {
         command.process_group(0);
         #[cfg(windows)]
         command.creation_flags(0x200); // CREATE_NEW_PROCESS_GROUP
-        // A partner journey must exercise the same list check in the
-        // supervised custodian as in its daemon (test builds only).
-        #[cfg(feature = "test-support")]
-        if role == ProcessRole::Custodian && std::env::var_os("RTK_E2E_PARTNERS").is_some() {
-            command.env("RTK_E2E_PARTNERS", "1");
-        }
         if enrollment {
             command.arg("--enrollment-child");
         }

@@ -46,6 +46,50 @@ impl Statement for PartnerList {
 }
 
 impl PartnerList {
+    /// Read only from this connection's pinned HTTPS origin (§18.1). This
+    /// authenticates a public list, never installs it or grants a new pin.
+    pub async fn fetch(
+        connection: &Connection,
+        clock: std::sync::Arc<dyn rtk_env::Clock>,
+    ) -> Result<Signed<Self>> {
+        use rtk_broker::config::{MAX_PARTNER_LIST, PARTNER_LIST_PATH};
+        let source = connection.kt_source(clock.clone())?;
+        let destination =
+            rtk_net::Destination::parse(&format!("{}{PARTNER_LIST_PATH}", source.broker))?;
+        let request = rtk_net::HttpRequest::new(http::Method::GET, destination, Default::default());
+        let limits = rtk_net::Limits {
+            response_bytes: MAX_PARTNER_LIST,
+            ..Default::default()
+        };
+        let response = source
+            .network
+            .send(request, limits, rtk_net::SendProgress::default())
+            .await?;
+        if response.status != http::StatusCode::OK {
+            return Err(if response.status == http::StatusCode::NOT_FOUND {
+                Outcome::NotFound
+            } else {
+                Outcome::TargetUnavailable
+            }
+            .into());
+        }
+        let list: Signed<Self> = rtk_codec::from_slice(&response.body)?;
+        let root = connection.broker.anchor.org_root()?;
+        let signed = list.verify(&root.key())?;
+        if root.is_compromised() || signed.org != root.org() {
+            return Err(Outcome::NotAdmitted.into());
+        }
+        signed.validate()?;
+        signed.check_update(None, clock.now())?;
+        rtk_env::log::note!(
+            Debug,
+            rtk_env::log::Step::Discovery,
+            "fetched partner list signed by the pinned organization",
+            org = signed.org
+        );
+        Ok(list)
+    }
+
     const SKEW: DurationMs = DurationMs::from_mins(5);
 
     /// Check the date again after the operator confirms the prepared list.
@@ -650,6 +694,55 @@ impl Endpoint {
         Ok(source)
     }
 
+    /// Refresh the signed lists used only to check whether several partner
+    /// organizations can share a roster (§18.1). No new pin is learned here.
+    pub async fn refresh_partner_lists(&self) -> Result<()> {
+        use futures::{StreamExt, stream};
+        let partners = self
+            .run(|ctx| ctx.tx.scan::<Connection>(kind::PARTNER_ORG, &[]))
+            .await?;
+        if partners.len() < 2 {
+            return Ok(());
+        }
+        stream::iter(partners)
+            .for_each_concurrent(4, |(_, partner)| async move {
+                let org = partner.broker.anchor.org;
+                let refresh = async {
+                    let signed = PartnerList::fetch(&partner, self.clock()).await?;
+                    self.run(move |ctx| {
+                        if find(ctx.tx, org)?.as_ref() != Some(&partner) {
+                            return Err(Outcome::PolicyInputStale.into());
+                        }
+                        let previous = ctx.tx.get::<ObservedList>(OBSERVED, org.as_bytes())?;
+                        signed.statement.check_update(
+                            previous.as_ref().map(|p| &p.signed.statement),
+                            ctx.now,
+                        )?;
+                        ctx.tx.put(
+                            OBSERVED,
+                            org.as_bytes(),
+                            &ObservedList {
+                                signed,
+                                at: ctx.now,
+                            },
+                        )
+                    })
+                    .await
+                };
+                if let Err(error) = refresh.await {
+                    rtk_env::log::note!(
+                        Warn,
+                        rtk_env::log::Step::Discovery,
+                        "could not refresh a partner's list for multi-organization admissions",
+                        org,
+                        outcome = rtk_types::HasOutcome::outcome(&error)
+                    );
+                }
+            })
+            .await;
+        Ok(())
+    }
+
     /// Read the logs of the partners whose people this endpoint shares a space with (§7.6, §7.7):
     /// what a member of another org says it saw of its log is compared with what the log says here.
     /// A partner that cannot be reached keeps what was last seen of it and holds nobody else up.
@@ -721,11 +814,18 @@ fn accept(ctx: &Ctx<'_>, list: &Signed<PartnerList>) -> Result<()> {
     }
 }
 
-/// `newcomer` joins `space` only where that leaves it with people of two orgs at most;
-/// `capability-absent` otherwise. A member can check the people of a third org only if its own
-/// administrator lists that org as well. Whoever adds them does not know that, and such a member
-/// would wait at the commit for good.
-pub(crate) fn require_two_orgs(
+const OBSERVED: &str = "partner-signed-list";
+
+#[derive(Serialize, Deserialize)]
+struct ObservedList {
+    signed: Signed<PartnerList>,
+    at: Timestamp,
+}
+
+/// The local list establishes one edge to each partner. Before introducing
+/// a third organization check every other edge in both directions, under
+/// current pins. Check again at the Add, including admission by link.
+pub(crate) fn require_mutual_trust(
     ctx: &mut Ctx<'_>,
     space: SpaceId,
     newcomer: PrincipalId,
@@ -740,12 +840,63 @@ pub(crate) fn require_two_orgs(
         let facts = crate::facts::load(ctx.tx, principal)?.ok_or(Outcome::PolicyInputStale)?;
         let org = facts.credential.statement.org;
         check_home(trust, &facts.credential.statement)?;
-        found.insert(log_of(ctx.tx, trust, org)?.partner());
+        log_of(ctx.tx, trust, org)?;
+        found.insert(org);
     }
-    if found.len() > 2 {
-        tracing::warn!(target: "rtk_sdk", %space, principal = %newcomer, "a space takes people of two organizations at most");
-        return Err(Outcome::CapabilityAbsent.into());
+    if found.len() <= 2 {
+        return Ok(());
     }
+    let bound = crate::space::load(ctx.tx, space)?
+        .policy
+        .kt_max_staleness
+        .min(ctx.bounds()?.kt_max_staleness());
+    for &org in &found {
+        if log_of(ctx.tx, trust, org)?.partner().is_none() {
+            continue;
+        }
+        let observed = ctx
+            .tx
+            .get::<ObservedList>(OBSERVED, org.as_bytes())?
+            .filter(|item| item.at.is_fresh(ctx.now, bound) && item.signed.statement.org == org)
+            .ok_or(Outcome::PolicyInputStale)?;
+        let root = crate::trust::root(ctx, org)?;
+        if root.is_compromised() {
+            return Err(Outcome::PolicyInputStale.into());
+        }
+        let list = observed.signed.verify(&root.key())?;
+        for &other in &found {
+            if other == org {
+                continue;
+            }
+            let log = log_of(ctx.tx, trust, other)?;
+            let key = find(ctx.tx, other)?.map_or(trust.broker, |p| p.broker.broker);
+            let peer = crate::trust::root(ctx, other)?;
+            if peer.is_compromised()
+                || !list.partners.iter().any(|p| {
+                    p.broker.anchor.org == other
+                        && p.broker.anchor.root == peer.key()
+                        && p.broker.broker == key
+                        && p.kt == log.kt
+                })
+            {
+                rtk_env::log::note!(
+                    Refused,
+                    rtk_env::log::Step::Admission,
+                    "partner list does not pin every organization on the proposed roster",
+                    space,
+                    org
+                );
+                return Err(Outcome::NotAdmitted.into());
+            }
+        }
+    }
+    rtk_env::log::note!(
+        Debug,
+        rtk_env::log::Step::Admission,
+        "all organizations on the proposed roster pin one another",
+        space,
+        count = found.len()
+    );
     Ok(())
 }
 

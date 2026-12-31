@@ -11,7 +11,7 @@
 //! before this endpoint joined.
 
 use rtk_proto::{ChainHead, ChainLink, Checkpoint, SignedHeader};
-use rtk_types::{DeviceId, Outcome, Seq, SpaceId};
+use rtk_types::{DeviceId, Outcome, PrincipalId, Seq, SpaceId};
 use serde::{Deserialize, Serialize};
 
 use crate::endpoint::Ctx;
@@ -36,6 +36,42 @@ fn chain_key(space: SpaceId, device: DeviceId) -> Vec<u8> {
     let mut key = space.as_bytes().to_vec();
     key.extend_from_slice(device.as_bytes());
     key
+}
+
+// A signed header names the device number. The MLS leaf and device
+// signature establish which principal's independent chain it advances.
+const FIRST: &str = "chain-first-principal";
+
+pub(crate) fn slot(
+    tx: &Tx<'_>,
+    space: SpaceId,
+    principal: PrincipalId,
+    device: DeviceId,
+) -> Result<DeviceId> {
+    Ok(
+        match tx.get::<PrincipalId>(FIRST, &chain_key(space, device))? {
+            Some(first) if first != principal => {
+                rtk_broker::wire::qualified_device(principal, device)
+            }
+            _ => device,
+        },
+    )
+}
+
+/// The first holder retains the pre-existing chain through departures,
+/// readmissions and rotations. A Welcome supplies the same ordered leaves.
+pub(crate) fn remember(
+    tx: &Tx<'_>,
+    space: SpaceId,
+    members: &[rtk_proto::DeviceCertificate],
+) -> Result<()> {
+    for member in members {
+        let key = chain_key(space, member.device);
+        if !tx.exists(FIRST, &key)? {
+            tx.put(FIRST, &key, &member.principal)?;
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn load(tx: &Tx<'_>, space: SpaceId, device: DeviceId) -> Result<Option<ChainState>> {
@@ -160,7 +196,7 @@ pub(crate) fn heads_at(
             let previous = header.statement.prev_link;
             if index == 0
                 || next.position != index
-                || header.statement.sender_device != sender
+                || slot(tx, space, row.sender, header.statement.sender_device)? != sender
                 || header.statement.space != space
                 || at.statement.space != space
                 || at.statement.seq != seq
@@ -218,11 +254,16 @@ pub(crate) fn authenticator(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<[u8; 32
 /// Take the next authenticated header of its sender at sequence `seq`. A broken link keeps the
 /// two conflicting artifacts as evidence and contradicts the space; the chain then follows the
 /// header it received.
-pub(crate) fn append(ctx: &mut Ctx<'_>, seq: Seq, header: &SignedHeader) -> Result<()> {
+pub(crate) fn append(
+    ctx: &mut Ctx<'_>,
+    seq: Seq,
+    header: &SignedHeader,
+    principal: PrincipalId,
+) -> Result<()> {
     let statement = &header.statement;
-    let key = chain_key(statement.space, statement.sender_device);
-    let state =
-        load(ctx.tx, statement.space, statement.sender_device)?.unwrap_or(ChainState::GENESIS);
+    let sender = slot(ctx.tx, statement.space, principal, statement.sender_device)?;
+    let key = chain_key(statement.space, sender);
+    let state = load(ctx.tx, statement.space, sender)?.unwrap_or(ChainState::GENESIS);
     let position = state
         .position
         .checked_add(1)
@@ -234,30 +275,19 @@ pub(crate) fn append(ctx: &mut Ctx<'_>, seq: Seq, header: &SignedHeader) -> Resu
             &seq_key(statement.space, seq),
             &(state, header.clone()),
         )?;
-        if let Some(sender) = crate::facts::principal_of(ctx.tx, statement.sender_device)? {
-            crate::contradiction::concerns(ctx, statement.space, sender)?;
-        }
+        crate::contradiction::concerns(ctx, statement.space, principal)?;
         crate::space::contradict_with(ctx, statement.space, "sender-chain-gap")?;
     }
     let next = ChainState {
         position,
         link: statement.prev_link.next(position, header)?,
     };
-    ctx.tx.put(
-        STEP,
-        &seq_key(statement.space, seq),
-        &(statement.sender_device, state),
-    )?;
+    ctx.tx
+        .put(STEP, &seq_key(statement.space, seq), &(sender, state))?;
     if let Some(old) = seq.0.checked_sub(REMEMBERED) {
         ctx.tx.delete(STEP, &seq_key(statement.space, Seq(old)))?;
     }
-    crate::space_archive::sequenced(
-        ctx.tx,
-        statement.space,
-        seq,
-        statement.sender_device,
-        position,
-    )?;
+    crate::space_archive::sequenced(ctx.tx, statement.space, seq, sender, position)?;
     ctx.tx.put(kind::SENDER_CHAIN, &key, &next)
 }
 
