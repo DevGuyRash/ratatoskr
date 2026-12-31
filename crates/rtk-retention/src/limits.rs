@@ -20,11 +20,31 @@ impl BurnProvision {
             Self::CryptographicErasure => "enforced-conditional",
         }
     }
+    /// What it is, with its label, as every answer about a deletion says it.
+    pub fn line(self) -> String {
+        let what = match self {
+            Self::CompliantDeletion => {
+                "Compliant deletion: Ratatoskr software stops access and deletes the message at the server and at every member. Nobody can check from outside whether a host or a member runs it."
+            }
+            Self::SignedDeletionClaims => {
+                "Signed deletion claims: the server and each device sign what they did and when. That is a claim, not a proof."
+            }
+            Self::CryptographicErasure => {
+                "Cryptographic erasure: once every copy of every key to the message is destroyed, whatever is kept of its ciphertext is unreadable. A device can confirm only its own copies."
+            }
+        };
+        format!("{what} Label: {}.", self.label())
+    }
 }
+/// §8.1. Where the cryptographic erasure of a deleted message stands on the device that answers.
+pub const EPOCH_CURRENT: &str =
+    "This device deleted the message. Its keys go with the next key change of the space.";
+pub const EPOCH_OVER: &str =
+    "This device deleted the message, and the keys that could open it are gone here.";
 pub const CHAIN_LIMIT: &str = "A valid chain shows consistent headers and authorized tombstones. It does not show deletion, agreement on rendered content, or application of a burn.";
 pub const WITHHOLDING_LIMIT: &str = "Withholding a message until its time trigger fires is indistinguishable from ordinary delay except by monitoring delivery latency.";
 /// §8.1, §9.2. What a server's deletion claim leaves out for a message with files.
-pub const FILES_REMAIN: &str = "A burn ends access to the files through this message. The server's deletion claim leaves out their bytes. They may stay for another use or a retention duty, or until the server removes them.";
+pub const FILES_REMAIN: &str = "A burn ends access to the files through this message. The server's deletion claim leaves out their bytes. They may stay for another use or a retention duty, or until the server removes them. A transfer under way can still finish, and whoever keeps the sealed message can recover the key of its file.";
 pub const BURN_LIMITS: [&str; 12] = [
     "Model providers that already received the content in a context window.",
     "Copies, screenshots, logs, or swap space an endpoint wrote outside Ratatoskr.",

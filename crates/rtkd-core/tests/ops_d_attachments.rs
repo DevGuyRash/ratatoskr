@@ -535,7 +535,21 @@ async fn a_burn_says_that_the_bytes_of_files_may_remain() {
             preserve_for_report: Some(false),
         };
         let burned = completed(api.call::<ops::Burn>(&burn).await);
-        assert_eq!(says(&burned.disclosures.unwrap().limits), with_file);
+        let limits = burned.disclosures.unwrap().limits;
+        assert_eq!(says(&limits), with_file);
+        // §8.1: the three things a burn does, each with its fixed label.
+        for (provision, label) in [
+            ("Compliant deletion", "advisory against hostile parties."),
+            ("Signed deletion claims", "Label: advisory."),
+            ("Cryptographic erasure", "Label: enforced-conditional."),
+        ] {
+            assert!(
+                limits
+                    .iter()
+                    .any(|line| line.starts_with(provision) && line.ends_with(label)),
+                "{limits:?}"
+            );
+        }
         for target in [
             ExplainTarget::Message(message),
             ExplainTarget::Wake(message),

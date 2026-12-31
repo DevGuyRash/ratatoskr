@@ -1178,6 +1178,24 @@ async fn hide_until_floor_is_the_senders_choice_and_hides_without_deleting() {
         .await;
     let label = life.read(1, closed).await.unwrap().burn_label.unwrap();
     assert!(label.contains("deleted at the retention floor"), "{label}");
+    // Somebody who deletes their own copy is told that it is only hidden so far.
+    let chosen = life.message("hidden by choice", burn(BurnTrigger::OnSpaceClose, true));
+    let chosen = life.send(0, chosen).await;
+    let own = rtk_api::dto::BurnRequest {
+        message: chosen,
+        preserve_for_report: None,
+    };
+    let Reply::Reported {
+        outcome: Outcome::DurablyQueued,
+        reason: Some(reason),
+        ..
+    } = life.api[1].call::<ops::BurnOwnCopy>(&own).await.reply
+    else {
+        panic!("a hidden copy is reported as deleted");
+    };
+    assert!(reason.contains("not deleted yet"), "{reason}");
+    life.gone(1, chosen).await;
+    assert!(life.read(0, chosen).await.is_ok());
     assert_outcome(
         &life.api[1]
             .call::<ops::Ack>(&AckRequest {

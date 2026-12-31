@@ -401,7 +401,7 @@ pub(super) async fn dispatch(
             {
                 return Ok(answer);
             }
-            endpoint
+            let hidden = endpoint
                 .endpoint()
                 .burn_own_copy(input.message)
                 .await
@@ -409,6 +409,18 @@ pub(super) async fn dispatch(
             context
                 .changes
                 .send_modify(|value| *value = value.wrapping_add(1));
+            // Hidden is not deleted, and the answer may not claim it is (§8.1).
+            if let Some(until) = hidden {
+                return crate::api::reported(
+                    operation,
+                    Outcome::DurablyQueued,
+                    None,
+                    Some(&format!(
+                        "This copy is hidden from now on, and not deleted yet: the space keeps messages until {}. It is deleted then.",
+                        until.rfc3339()
+                    )),
+                );
+            }
             crate::api::completed(
                 operation,
                 rtk_api::dto::MessageRequest {

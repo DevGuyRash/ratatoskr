@@ -3969,6 +3969,32 @@ pub enum Erasure {
     Erased,
 }
 
+/// The state behind [`Endpoint::erasure`].
+pub(crate) fn erasure_of(ctx: &mut Ctx<'_>, held: &MessageRecord) -> Result<Erasure> {
+    if held.status != MessageStatus::Burned {
+        return Ok(Erasure::Held);
+    }
+    // Erased only when nothing derived from it is left here either.
+    if crate::burn::remaining(ctx.tx, held)? {
+        return Ok(Erasure::Burned);
+    }
+    let sealed_in = held.annotation.statement.epoch;
+    // A group that is gone has no epoch left to hold the keys; one that cannot be read
+    // is a fault of this endpoint's storage, and says nothing about the erasure.
+    let current = with_mls(ctx, |p, v| {
+        match Group::from_space(held.header.statement.space).info(p, v) {
+            Ok(snapshot) => Ok(Some(snapshot).filter(|snapshot| snapshot.active)),
+            Err(error @ rtk_mls::Error::Storage(_)) => Err(error.into()),
+            Err(_) => Ok(None),
+        }
+        .map(|snapshot| snapshot.map(|snapshot| snapshot.epoch))
+    })?;
+    Ok(match current {
+        Some(epoch) if epoch <= sealed_in => Erasure::Burned,
+        _ => Erasure::Erased,
+    })
+}
+
 /// A verified global burn of a message applies to every local copy, and to the excerpts that
 /// quoting replies held here carry of it, whether or not this endpoint held the target. It is stored
 /// first, because what is erased with the message depends on whether it burned for everybody. Whoever
@@ -4222,28 +4248,7 @@ impl Endpoint {
         self.run(move |ctx| {
             let held = self::message(ctx.tx, message.space, message.seq)?
                 .ok_or(SdkError::Outcome(Outcome::NotFound))?;
-            if held.status != MessageStatus::Burned {
-                return Ok(Erasure::Held);
-            }
-            // Erased only when nothing derived from it is left here either.
-            if crate::burn::remaining(ctx.tx, &held)? {
-                return Ok(Erasure::Burned);
-            }
-            let sealed_in = held.annotation.statement.epoch;
-            // A group that is gone has no epoch left to hold the keys; one that cannot be read
-            // is a fault of this endpoint's storage, and says nothing about the erasure.
-            let current = with_mls(ctx, |p, v| {
-                match Group::from_space(message.space).info(p, v) {
-                    Ok(snapshot) => Ok(Some(snapshot).filter(|snapshot| snapshot.active)),
-                    Err(error @ rtk_mls::Error::Storage(_)) => Err(error.into()),
-                    Err(_) => Ok(None),
-                }
-                .map(|snapshot| snapshot.map(|snapshot| snapshot.epoch))
-            })?;
-            Ok(match current {
-                Some(epoch) if epoch <= sealed_in => Erasure::Burned,
-                _ => Erasure::Erased,
-            })
+            erasure_of(ctx, &held)
         })
         .await
     }

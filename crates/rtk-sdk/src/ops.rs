@@ -3349,10 +3349,20 @@ impl Endpoint {
     /// Burn this endpoint's own copy of a message because its user chose to (§8.2). Everybody else
     /// keeps theirs. Inside the retention floor the copy has to stay
     /// (`burn-conflicts-retention-floor`), or is only hidden until then when its sender chose
-    /// `hide-until-floor` (§8.3).
-    pub async fn burn_own_copy(&self, message: MessageRef) -> Result<()> {
+    /// `hide-until-floor` (§8.3). Returns until when it stays hidden, if it is not gone yet.
+    pub async fn burn_own_copy(&self, message: MessageRef) -> Result<Option<Timestamp>> {
         self.run_changed(move |ctx| {
-            crate::dispatch::retire_local(ctx, message, crate::dispatch::LocalBurn::Own)
+            crate::dispatch::retire_local(ctx, message, crate::dispatch::LocalBurn::Own)?;
+            let held = crate::receive::held(ctx.tx, message)?;
+            if !held.has_content() {
+                return Ok(None);
+            }
+            let record = crate::space::load(ctx.tx, message.space)?;
+            let header = &held.header.statement;
+            let envelope = crate::space_management::message_envelope(ctx.tx, &record, header)?;
+            Ok(Some(
+                envelope.floor_at(held.annotation.statement.delivered_at)?,
+            ))
         })
         .await
     }
@@ -3360,7 +3370,7 @@ impl Endpoint {
     /// Burn this endpoint's own copy of a message (§8.2): its plaintext, flags and index
     /// entries go here and nowhere else.
     pub async fn burn_local(&self, message: MessageRef) -> Result<()> {
-        self.burn_own_copy(message).await
+        self.burn_own_copy(message).await.map(drop)
     }
 
     /// Create a locator for a held message (§6.12): `AEAD(locator_key, {space, kind, seq,
