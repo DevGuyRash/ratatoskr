@@ -630,6 +630,7 @@ impl BrokerClient {
         tokio::time::timeout(PARTNER_LIMIT, self.listen_to(partner))
             .await
             .unwrap_or(Err(Outcome::TimedOut.into()))?;
+        rtk_env::failpoints::rendezvous("partner.feeds_read").await;
         let mut failure = None;
         let round = self
             .endpoint

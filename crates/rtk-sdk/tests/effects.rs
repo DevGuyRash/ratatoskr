@@ -1535,6 +1535,58 @@ async fn an_executor_that_returned_hands_an_unknown_e3_outcome_to_the_reconciler
     Box::pin(takeover(NOTIFY_E3, e3_target, mode, between)).await;
 }
 
+/// A device that was let in again reads what others did before it answers for an old request. Removed
+/// before it has, it is told nothing more about the space, and does not go on asking.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_removed_device_asks_for_no_more_evidence() {
+    let pki = Pki::new(Arc::new(SystemClock));
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 55, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 56, PrincipalKind::Agent).await;
+    let carol = Member::enroll(&pki, 57, PrincipalKind::Agent).await;
+    introduce(&alice, &bob).await;
+    introduce(&alice, &carol).await;
+    introduce(&bob, &carol).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    // Whom Carol believes, besides Alice, that nothing is missing any more.
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    let c = BrokerClient::start(carol.endpoint.clone(), broker.connector());
+    for client in [&a, &b, &c] {
+        client.connected(WAIT).await.unwrap();
+    }
+    let template = pki.template(SpaceTemplate::Team);
+    let created = alice.endpoint.create_space(template, SpaceKind::Group);
+    let space = created.await.unwrap();
+    common::join(&pki, &alice, &a, &bob, space).await;
+    common::join(&pki, &alice, &a, &carol, space).await;
+    let request = effect_request(&alice, &[&carol], &a, space, NOTIFY_E3, 7).await;
+    c.close().await;
+    miss_a_limit(&pki, &broker, (&alice, &a), &carol, (space, request)).await;
+    let c = BrokerClient::start(carol.endpoint.clone(), broker.connector());
+    c.connected(WAIT).await.unwrap();
+    let_in_again((&alice, &a), &carol, space).await;
+    released(&carol, space).await;
+    // It would have to say what became of the request, and has not read the evidence.
+    assert!(carol.endpoint.next_dispatch().await.unwrap().is_none());
+    assert_eq!(answer(&alice, space, request).await, None);
+
+    let removed = alice
+        .endpoint
+        .remove_device(space, carol.device)
+        .await
+        .unwrap();
+    a.wait_accepted(removed, WAIT).await.unwrap();
+    eventually(&carol.endpoint, || async {
+        let info = carol.endpoint.space_info(space).await.unwrap();
+        info.state == rtk_sdk::SpaceState::Removed
+    })
+    .await;
+    carol.endpoint.drive_rejoin(&c).await.unwrap();
+    for client in [a, b, c] {
+        client.close().await;
+    }
+}
+
 /// Looking an outcome up starts nothing, also where the other system says that it knows of none.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_executor_that_returned_does_not_try_an_old_effect_again() {

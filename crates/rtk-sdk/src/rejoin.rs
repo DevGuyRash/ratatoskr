@@ -56,6 +56,8 @@ pub(crate) fn rejoin_state(tx: &Tx<'_>) -> Result<RejoinState> {
 /// Present from the return of a space of the own broker until the feeds are read again: what was read
 /// before it says nothing of that space, so it does not end the hold on E2/E3 work (§4.6 step 5).
 const FEEDS_OWED: &[u8] = b"rejoin-feeds-owed";
+/// The same for one space that a partner's broker sequences and that is held ([`PARTNER_HELD`]).
+const PARTNER_FEEDS_OWED: &str = "partner-space-feeds-owed";
 
 /// Record, with the Welcome's acceptance, that a rejoining space was readmitted. Its request is
 /// spent: a later restore asks again with a fresh KeyPackage. Under a hold, the feeds and every
@@ -64,7 +66,13 @@ const FEEDS_OWED: &[u8] = b"rejoin-feeds-owed";
 pub(crate) fn readmitted(tx: &Tx<'_>, space: SpaceId) -> Result<()> {
     tx.delete(FLOW, space.as_bytes())?;
     tx.delete(READMITTERS, space.as_bytes())?;
-    if !rejoin_state(tx)?.resync_pending || crate::sequencer::partner(tx, space)?.is_some() {
+    if crate::sequencer::partner(tx, space)?.is_some() {
+        if tx.exists(PARTNER_HELD, space.as_bytes())? {
+            tx.put(PARTNER_FEEDS_OWED, space.as_bytes(), &())?;
+        }
+        return Ok(());
+    }
+    if !rejoin_state(tx)?.resync_pending {
         return Ok(());
     }
     for space in resynced(tx)? {
@@ -73,10 +81,17 @@ pub(crate) fn readmitted(tx: &Tx<'_>, space: SpaceId) -> Result<()> {
     tx.put(kind::SINGLETON, FEEDS_OWED, &())
 }
 
-/// The own broker answered for both its feeds in every space there is now. Heads that come without the
-/// question, as over the local API, do not say which spaces they cover, and settle nothing.
-pub(crate) fn feeds_read(tx: &Tx<'_>) -> Result<()> {
-    tx.delete(kind::SINGLETON, FEEDS_OWED)
+/// A broker, the own one or a `partner`'s, answered for both its feeds in `spaces`, which are all it
+/// sequences now. Heads that come without the question, as over the local API, do not say which
+/// spaces they cover, and settle nothing.
+pub(crate) fn feeds_read(tx: &Tx<'_>, partner: Option<&Partner>, spaces: &[SpaceId]) -> Result<()> {
+    if partner.is_none() {
+        return tx.delete(kind::SINGLETON, FEEDS_OWED);
+    }
+    for space in spaces {
+        tx.delete(PARTNER_FEEDS_OWED, space.as_bytes())?;
+    }
+    Ok(())
 }
 
 /// Whether nobody is left to commit this device's fresh leaf: the restored state knows no other
@@ -848,7 +863,8 @@ impl Endpoint {
             .run(|ctx| {
                 let mut owed = Vec::new();
                 for record in space::all(ctx.tx)? {
-                    if crate::missed::evidence_owed(ctx.tx, record.space)?
+                    if record.state != SpaceState::Removed
+                        && crate::missed::evidence_owed(ctx.tx, record.space)?
                         && crate::sequencer::partner(ctx.tx, record.space)?.is_none()
                     {
                         owed.push(record.space);
@@ -886,12 +902,16 @@ impl Endpoint {
         space: SpaceId,
     ) -> Result<()> {
         // A device that stopped because it missed a control is not held, and comes back all the same.
-        let (held, owed, away) = self
+        let (held, owed, away, unfed) = self
             .run(move |ctx| {
                 Ok((
                     ctx.tx.exists(PARTNER_HELD, space.as_bytes())?,
                     crate::missed::evidence_owed(ctx.tx, space)?,
                     asks(ctx, &space::load(ctx.tx, space)?)?,
+                    match ctx.tx.exists(PARTNER_FEEDS_OWED, space.as_bytes())? {
+                        true => crate::sequencer::partner(ctx.tx, space)?,
+                        false => None,
+                    },
                 ))
             })
             .await?;
@@ -901,12 +921,18 @@ impl Endpoint {
         if !held && !owed {
             return Ok(());
         }
+        // It came back after this round had read the partner's feeds.
+        if unfed.is_some() {
+            crate::secret_gate::read_feeds_of(self, client, unfed).await?;
+        }
         client.synchronize_evidence(space).await?;
         if !held {
             return Ok(());
         }
         self.run(move |ctx| {
-            if crate::burn_sync::unread(ctx.tx, space)? {
+            if ctx.tx.exists(PARTNER_FEEDS_OWED, space.as_bytes())?
+                || crate::burn_sync::unread(ctx.tx, space)?
+            {
                 return Err(SdkError::Outcome(Outcome::PolicyInputStale));
             }
             if ctx.tx.get::<bool>(PARTNER_HELD, space.as_bytes())? == Some(true) {
