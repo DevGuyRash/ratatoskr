@@ -229,8 +229,9 @@ pub struct AuthorInput {
     pub freshness: rtk_types::DurationMs,
 }
 
-/// Temporary, narrow metadata seam for the parallel `rtk-secrets` implementation.
-/// No secret value, policy token or caller-supplied successful verdict can enter this seam.
+/// What a secret would be used for, as metadata. This crate cannot reach a custodian and answers
+/// `unknown`; the daemon evaluates a secret's preflight itself (`rtkd-core/src/ops/diagnostics.rs`).
+/// No secret value, policy token or caller-supplied successful verdict can enter here.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct SecretInput {
     pub handle: rtk_types::SecretHandleId,

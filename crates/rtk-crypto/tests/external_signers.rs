@@ -70,6 +70,43 @@ mod sshsig {
         }
     }
 
+    /// §21.4: the installed OpenSSH signs a statement with a key it makes, and only that statement
+    /// verifies.
+    #[test]
+    fn stock_ssh_keygen_signs_what_this_crate_verifies() {
+        let directory = tempfile::tempdir().unwrap();
+        let ssh_keygen = |arguments: &str| {
+            let status = std::process::Command::new("ssh-keygen")
+                .current_dir(directory.path())
+                .args(arguments.split(' '))
+                .status()
+                .expect("OpenSSH is required for interoperability");
+            assert!(status.success(), "ssh-keygen {arguments}");
+        };
+        let read = |name: &str| std::fs::read_to_string(directory.path().join(name)).unwrap();
+        let signed = signed_bytes(CONTROLLER_TEST, &statement()).unwrap();
+        std::fs::write(directory.path().join("statement"), signed).unwrap();
+        // An empty argument after `-N`: the key has no passphrase.
+        ssh_keygen("-q -t ed25519 -N  -f key");
+        ssh_keygen(&format!(
+            "-q -Y sign -n {SSHSIG_CONTROLLER_NAMESPACE} -f key statement"
+        ));
+        let key = SshPublicKey::from_openssh(&read("key.pub")).unwrap();
+        let signature = read("statement.sig");
+        let verify = |class| {
+            verify_sshsig(
+                &key,
+                SSHSIG_CONTROLLER_NAMESPACE,
+                class,
+                &statement(),
+                &signature,
+                false,
+            )
+        };
+        assert_eq!(verify(CONTROLLER_TEST), Ok(()));
+        assert_eq!(verify(OTHER_CLASS), Err(CryptoError::VerificationFailed));
+    }
+
     #[test]
     fn an_openssh_signature_verifies_in_the_controller_namespace() {
         let key = SshPublicKey::from_openssh(&fixture("ssh-ed25519.pub")).unwrap();

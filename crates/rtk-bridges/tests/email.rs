@@ -3,8 +3,75 @@
 #[path = "support/certificates.rs"]
 mod certificates;
 #[cfg(feature = "openpgp")]
+#[path = "support/gnupg.rs"]
+mod gnupg;
+#[cfg(feature = "openpgp")]
 #[path = "support/mail.rs"]
 mod mail;
+
+/// §21.4: an independent OpenPGP implementation opens what the bridge seals, finds the protected
+/// headers in it, and signs what the bridge verifies.
+#[cfg(feature = "openpgp")]
+#[test]
+fn gnupg_opens_protected_mail_and_signs_what_the_bridge_verifies() {
+    use mailparse::MailHeaderMap;
+    let peer = gnupg::Peer::new("human@example.test");
+    let now = rtk_env::Clock::now(&rtk_env::SystemClock);
+    let expiry = now.saturating_add(rtk_types::DurationMs::from_hours(1));
+    let principal = rtk_types::PrincipalId::from_bytes([1; 16]);
+    let key = rtk_bridges::email::BoundEncryptionKey::parse(
+        &peer.certificate,
+        &peer.encryption,
+        principal,
+        expiry,
+    )
+    .unwrap();
+    let mail = rtk_bridges::email::protect(
+        "bridge@example.test",
+        "human@example.test",
+        "Thu, 9 Oct 2026 00:00:00 +0000",
+        "Q3 plan",
+        "inner text",
+        &[],
+        &key,
+        now,
+        &mut rtk_crypto::SeededRng::from_u64(8),
+        None,
+    )
+    .unwrap();
+    let wire = std::str::from_utf8(mail.bytes()).unwrap();
+    let start = wire.find("-----BEGIN PGP MESSAGE-----").unwrap();
+    let clear = peer.run(&["--decrypt"], &wire.as_bytes()[start..]);
+    let payload = mailparse::parse_mail(&clear).unwrap();
+    assert_eq!(payload.ctype.params["hp"], "cipher");
+    assert_eq!(
+        payload.headers.get_first_value("Subject").unwrap(),
+        "Q3 plan"
+    );
+    assert!(
+        payload
+            .headers
+            .get_all_values("HP-Outer")
+            .contains(&"Subject: Encrypted message".to_owned())
+    );
+    assert_eq!(payload.subparts[0].get_body().unwrap(), "inner text");
+
+    let signer = rtk_bridges::email::BoundEmailSigner::parse(
+        &peer.certificate,
+        peer.primary.clone(),
+        principal,
+        expiry,
+    )
+    .unwrap();
+    let signature = peer.run(&["--armor", "--detach-sign"], &clear);
+    let signature = std::str::from_utf8(&signature).unwrap();
+    assert!(matches!(
+        signer.verify_mime(&clear, signature, now).unwrap(),
+        rtk_bridges::ingest::Trust::MemberVerified { .. }
+    ));
+    assert!(signer.verify_mime(b"tampered", signature, now).is_err());
+}
+
 #[cfg(feature = "openpgp")]
 #[test]
 fn protected_email_hides_subject_filenames_and_mime_structure() {

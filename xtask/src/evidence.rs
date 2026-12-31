@@ -276,7 +276,45 @@ const PEERS: &[(&str, &str, &str, &str)] = &[
         "curl_and_stock_age_fetch_descriptor_and_deposit_armored_ciphertext",
         "interop.tls",
     ),
+    (
+        "rtk-crypto",
+        "external_signers",
+        "sshsig::stock_ssh_keygen_signs_what_this_crate_verifies",
+        "interop.ssh-signatures",
+    ),
+    (
+        "rtk-crypto",
+        "webauthn",
+        "an_assertion_made_with_user_verification_verifies",
+        "interop.webauthn",
+    ),
+    (
+        "rtk-webhooks",
+        "signatures",
+        "published_standard_webhooks_vectors_and_custodial_hmac",
+        "interop.standard-webhooks",
+    ),
+    (
+        "rtk-bridges",
+        "email",
+        "gnupg_opens_protected_mail_and_signs_what_the_bridge_verifies",
+        "interop.openpgp-hp",
+    ),
 ];
+
+/// The independent implementation that the [`PEERS`] of a protocol run against.
+fn peer(target: &str) -> Option<&'static str> {
+    Some(match target {
+        "interop.age" => "Go age",
+        "interop.tls" => "curl",
+        "interop.ssh-signatures" => "OpenSSH",
+        // Published output of another implementation, not a program that runs.
+        "interop.webauthn" => "W3C WebAuthn Level 3 test vectors",
+        "interop.standard-webhooks" => "Standard Webhooks and Svix published vectors",
+        "interop.openpgp-hp" => "GnuPG",
+        _ => return None,
+    })
+}
 
 const CASES: &[(&str, &str, &str, &str)] = &[
     // §25 B4: speaking and silent senders leave identical traces at the forwarder.
@@ -596,12 +634,7 @@ fn test_result(
             u64::try_from(completed_at).map_err(|e| e.to_string())?,
         ),
         target: case_target(target)?,
-        kind: if matches!(target, "interop.age" | "interop.tls") {
-            let peer = if target == "interop.age" {
-                "Go age"
-            } else {
-                "curl"
-            };
+        kind: if let Some(peer) = peer(target) {
             EvidenceKind::Interoperability {
                 implementations: [peer.into()].into(),
                 required_implementations: Default::default(),
