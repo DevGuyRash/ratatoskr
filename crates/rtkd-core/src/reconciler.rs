@@ -213,7 +213,15 @@ async fn in_custody(
                 }
                 // A direct secret.use asks for the adapter call, not delivery of a queued job.
                 AttemptReport::Webhook { .. } if effect.operation == "secret.use" => answered(None),
-                AttemptReport::Done { .. } if effect.operation != WEBHOOK_ONCE => answered(None),
+                // Its caller can still get the answer by repeating the request.
+                AttemptReport::Kept { until } if until > endpoint.endpoint().now() => {
+                    return Ok(Pass::Open);
+                }
+                AttemptReport::Done { .. } | AttemptReport::Kept { .. }
+                    if effect.operation != WEBHOOK_ONCE =>
+                {
+                    answered(None)
+                }
                 AttemptReport::Refused(_) if effect.operation == "secret.use" => Shown {
                     resolution: Resolution::ConfirmedNotDone,
                     response: None,

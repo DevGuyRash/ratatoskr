@@ -14,7 +14,9 @@
 //!
 //! The use goes through the same gate path as the daemon's own workers ([`SecretUse`]). One with an
 //! external effect is journaled before the custodian is asked, under the caller's request ID: the
-//! same call again reads that effect's outcome and never causes a second one. A provider call
+//! same call again reads that effect's outcome and never causes a second one. A use whose answer is
+//! charged to the secret's leak budget is journaled too, whatever its effect: the custodian keeps
+//! the answer under the attempt's key, and the same call again gets the same bytes. A provider call
 //! reserves its maximum against the monetary ledger the caller names ([`ProviderBudget`]).
 use crate::{
     Error, Result,
@@ -227,7 +229,7 @@ struct Asked {
         &'static rtk_custodian::adapter::OperationManifest,
         rtk_delivery::BudgetId,
     )>,
-    /// How the use is journaled; one without an external effect is not.
+    /// How the use is journaled; one without an external effect or a charged answer is not.
     journaled: Option<Call>,
 }
 struct Call {
@@ -235,6 +237,8 @@ struct Call {
     arguments: Vec<u8>,
     target: String,
     intent: [u8; 32],
+    /// The custodian keeps the answer (§7.11 CI-4′).
+    kept: bool,
 }
 impl Asked {
     async fn read(
@@ -329,17 +333,28 @@ impl Asked {
             (None, Some(_)) => return Err(Error::malformed("only a provider call takes a budget")),
             (None, None) => None,
         };
-        let journaled = if clause.effect == EffectClass::E1 {
+        let internal = clause.effect == EffectClass::E1;
+        let kept = internal
+            && (clause.form.is_veiled()
+                || clause.charged
+                || record.policy.require_charged
+                || record.policy.high_value
+                || built.is_some_and(|operation| operation.predicate.is_some()));
+        let journaled = if internal && !kept {
             None
         } else {
-            let Destination::Origin { origin, .. } = &clause.destination else {
-                return Err(outside("the use's destination"));
+            let target = match &clause.destination {
+                Destination::Origin { origin, .. } => origin.clone(),
+                // The program runs in the custodian's own cell.
+                Destination::Executable { .. } if kept => "custodian:cell".to_owned(),
+                _ => return Err(outside("the use's destination")),
             };
             Some(Call {
                 generation: record.policy.generation,
                 intent,
                 arguments,
-                target: origin.clone(),
+                target,
+                kept,
             })
         };
         Ok(Self {
@@ -783,7 +798,8 @@ async fn outcome(
 }
 
 /// One use as the effect runner calls it. No destination of an adapter keeps an idempotency key
-/// for us or answers a lookup, so every such use is at most once.
+/// for us or answers a lookup, so every such use is at most once. A charged answer is the
+/// custodian's to keep, so a lost one is asked for again.
 struct Journaled<'a> {
     custody: &'a SecretUse<crate::custody::CustodianPeer>,
     custodian: &'a crate::custody::CustodianPeer,
@@ -792,6 +808,7 @@ struct Journaled<'a> {
     generation: Generation,
     arguments: Vec<u8>,
     target: String,
+    kept: bool,
     /// A provider call's reservation, made once its request is sequenced.
     provider: Option<(&'a rtk_sdk::Endpoint, ProviderBudget)>,
     attempt: Mutex<Option<AttemptId>>,
@@ -812,14 +829,25 @@ impl<'a> Journaled<'a> {
             generation: call.generation,
             arguments: call.arguments.clone(),
             target: call.target.clone(),
+            kept: call.kept,
             provider: None,
             attempt: Mutex::new(None),
+        }
+    }
+    fn answered(&self, output: Value) -> ExternalResponse {
+        ExternalResponse {
+            status: None,
+            body: serde_json::to_vec(&(self.generation, output)).unwrap_or_default(),
         }
     }
 }
 impl ExternalSystem for Journaled<'_> {
     fn declaration(&self) -> ExternalDeclaration {
-        rtk_sdk::secret_driver::bound::declaration()
+        if self.kept {
+            rtk_sdk::secret_driver::bound::kept_declaration()
+        } else {
+            rtk_sdk::secret_driver::bound::declaration()
+        }
     }
     fn target(&self) -> &str {
         &self.target
@@ -869,14 +897,32 @@ impl ExternalSystem for Journaled<'_> {
             provider_budget::settle(endpoint, budget.ledger, permit.request, true, usage).await;
         }
         match performed.used {
-            Used::Done(output) => CallResult::Done(response(
-                serde_json::to_vec(&(self.generation, output)).unwrap_or_default(),
-            )),
+            Used::Done(output) => CallResult::Done(self.answered(output)),
             Used::Unknown => CallResult::Ambiguous(response(Vec::new())),
             Used::Refused(outcome) => refused(outcome),
         }
     }
-    async fn lookup(&self, _: &EffectPermit) -> LookupAnswer {
-        LookupAnswer::Unknown
+    async fn lookup(&self, permit: &EffectPermit) -> LookupAnswer {
+        use rtk_custodian::protocol::AttemptReport;
+        if !self.kept {
+            return LookupAnswer::Unknown;
+        }
+        match self.custody.attempted(permit.ext_key).await {
+            // Never admitted, so nothing was computed or charged. Were the first call still on its
+            // way, the custodian would admit only one of the two under this key.
+            Ok(AttemptReport::Absent) => LookupAnswer::NotFound,
+            // The caller's authority is checked anew, and the custodian computes nothing.
+            Ok(AttemptReport::Kept { .. }) => {
+                let work =
+                    self.custody
+                        .perform_once(self.handle, self.wanted.clone(), Some(permit));
+                match work.await.used {
+                    Used::Done(output) => LookupAnswer::Found(self.answered(output)),
+                    Used::Refused(outcome) => LookupAnswer::Refused(outcome),
+                    Used::Unknown => LookupAnswer::Unknown,
+                }
+            }
+            _ => LookupAnswer::Unknown,
+        }
     }
 }

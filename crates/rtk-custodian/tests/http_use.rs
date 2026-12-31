@@ -2095,6 +2095,95 @@ async fn the_charged_predicate_reserves_before_sending_and_stops_at_q_l() {
     assert_eq!(explanation.spent_bits, 4.0);
 }
 
+/// §7.11 CI-4′, AT-50, AT-51: whoever lost a charged answer repeats the call under its key, from
+/// another cell and after a restart, and gets the stored bytes. Nothing is computed, sent or charged
+/// again, and the answer that took the last of the budget is still there.
+#[tokio::test]
+async fn a_lost_charged_answer_is_handed_out_again_under_its_key() {
+    let world = World::start(true).await;
+    let value = low_entropy_key();
+    world
+        .acme
+        .lock()
+        .unwrap()
+        .keys
+        .push(String::from_utf8(value.clone()).unwrap());
+    let policy = policy(
+        &world.creator,
+        world.key(),
+        SecretKind::Token,
+        vec![predicate(world.fake.destination())],
+        None,
+        world.env.now(),
+    );
+    let now = world.env.now();
+    import(&world.custodian, &world.creator, &policy, &value, now).await;
+    let probe = |cell: &Cell, prefix: &str, ext_key| {
+        cell.call(
+            &world.creator,
+            &policy,
+            "bound:acme-http:verify_key_prefix",
+            &params(&[("prefix", text(prefix))]),
+            UseEffect::Journaled {
+                class: ExternalClass::E2,
+                attempt_id: AttemptId::from_bytes(random16()),
+                ext_key,
+            },
+            None,
+            now,
+        )
+    };
+    let caller = principal(AGENT);
+    let key = ExtKey(random32());
+    let first = Cell::register(&world.custodian, now).await;
+    assert_eq!(
+        world.custodian.attempt_report(caller, key).await.unwrap(),
+        AttemptReport::Absent
+    );
+    let lost = done(&world.custodian.use_secret(probe(&first, "0a", key)).await);
+    assert_eq!(symbol(&lost), 1);
+    for prefix in ["ff", "fe", "fd"] {
+        let other = probe(&first, prefix, ExtKey(random32()));
+        done(&world.custodian.use_secret(other).await);
+    }
+    let spent = world.custodian.explain(policy.handle).await.unwrap();
+    assert_eq!((spent.spent_bits, spent.remaining_bits), (4.0, 0.0));
+
+    world.custodian.destroy_cell(first.id).await.unwrap();
+    assert_eq!(
+        world.custodian.attempt_report(caller, key).await.unwrap(),
+        AttemptReport::Kept {
+            until: policy.expires
+        }
+    );
+    let second = Cell::register(&world.custodian, now).await;
+    for _ in 0..2 {
+        let again = done(&world.custodian.use_secret(probe(&second, "0a", key)).await);
+        assert_eq!(again, lost, "the stored bytes");
+    }
+    let another = world.custodian.use_secret(probe(&second, "ff", key)).await;
+    assert!(
+        matches!(another.result, UseResult::Refused(_)),
+        "the key names one call"
+    );
+    let fresh = probe(&second, "0a", ExtKey(random32()));
+    assert_eq!(
+        refusal(&world.custodian.use_secret(fresh).await),
+        Outcome::SecretBudgetExhausted
+    );
+    assert_eq!(probes(&world.fake), 4, "the destination heard no more");
+    let after = world.custodian.explain(policy.handle).await.unwrap();
+    assert_eq!(after.spent_bits, 4.0);
+    drop(world.custodian);
+    let reopened = world.env.open().await;
+    assert_eq!(
+        reopened.attempt_report(caller, key).await.unwrap(),
+        AttemptReport::Kept {
+            until: policy.expires
+        }
+    );
+}
+
 /// §7.11 CI-1′, CI-2: an uncertified answer kept in a short-lived cell leaves the main cell's
 /// charges as they were. In the cell that holds one, everything the cell supplies toward a
 /// destination is charged too, and nothing goes out that no budget covers.
@@ -3433,7 +3522,7 @@ async fn an_exchange_nobody_knows_the_end_of_is_closed_at_its_issuer() {
     );
     assert_eq!(
         custodian.attempt_report(other, issued).await.unwrap(),
-        AttemptReport::Unknown,
+        AttemptReport::Absent,
         "only whoever made the call is told"
     );
     for key in [refused, issued] {
@@ -4846,7 +4935,7 @@ async fn only_a_proved_refusal_survives_as_evidence_of_non_delivery() {
         );
         assert_eq!(
             reopened.attempt_report(principal(7), key).await.unwrap(),
-            AttemptReport::Unknown
+            AttemptReport::Absent
         );
     }
 }

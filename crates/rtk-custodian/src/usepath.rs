@@ -101,6 +101,10 @@ pub(crate) struct Bound {
     refused: bool,
 }
 
+/// How long after its scheduled emission an open release may take to commit before a delivery
+/// queued behind it gives up.
+const BARRIER_SETTLES: std::time::Duration = std::time::Duration::from_secs(2);
+
 fn bound(request: &UseRequest) -> Option<Bound> {
     match request.effect {
         UseEffect::Journaled {
@@ -2145,6 +2149,8 @@ impl Custodian {
     /// Λ (CI-1′): a non-certified mediated output returned into a cell adds the lineage to the
     /// cell's label, refused with `cell-would-seal` when the lineage cannot cover the cell's
     /// declared release need.
+    /// What waits longer than the open release's own schedule and [`BARRIER_SETTLES`] is not
+    /// delivered. The effect stands, and its caller learns that the answer is missing.
     async fn deliver_into_cell(
         &self,
         cell: CellId,
@@ -2155,7 +2161,23 @@ impl Custodian {
         let me = self.inner.keys.ledger_owner();
         // A delivery during a cell's open release transaction waits for its commit (CI-4′:
         // nothing enters the cell between reserve and commit).
-        for _ in 0..100 {
+        let scheduled = self
+            .read(|state, _| {
+                Ok(state
+                    .open_releases
+                    .values()
+                    .filter(|open| open.cell == cell)
+                    .filter_map(|open| open.channel.emits_at(0).ok())
+                    .max())
+            })
+            .await?
+            .map_or(rtk_types::DurationMs::ZERO, |at| {
+                at.saturating_since(self.now())
+            });
+        let deadline = tokio::time::Instant::now()
+            + std::time::Duration::from_millis(scheduled.as_millis())
+            + BARRIER_SETTLES;
+        loop {
             let delivered = self
                 .transact(|txn, _| {
                     let fence = txn
@@ -2171,6 +2193,9 @@ impl Custodian {
                 .await?;
             if delivered {
                 return Ok(());
+            }
+            if tokio::time::Instant::now() >= deadline {
+                break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }

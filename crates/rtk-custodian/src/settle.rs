@@ -142,9 +142,18 @@ impl Custodian {
                 .get(&ext_key.0)
                 .filter(|binding| binding.caller == principal)
             else {
-                return Ok(AttemptReport::Unknown);
+                return Ok(AttemptReport::Absent);
             };
             let exchange = binding.use_name == EXCHANGE;
+            if binding.class == rtk_proto::ExternalClass::E2
+                && let Some(release) = binding.release
+                && state.releases.stored(release).is_some()
+                && let Some(record) = state.handles.get(&binding.handle)
+            {
+                return Ok(AttemptReport::Kept {
+                    until: record.bundle.policy.expires,
+                });
+            }
             if binding.use_name == ISSUE
                 && let Some(answer) = &binding.created
             {

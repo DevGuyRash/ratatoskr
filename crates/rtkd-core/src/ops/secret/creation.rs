@@ -741,8 +741,11 @@ async fn how_ended(
                     Ended::Unknown { asked }
                 });
             }
-            AttemptReport::Done { .. } | AttemptReport::Webhook { .. } | AttemptReport::Unknown => {
-            }
+            AttemptReport::Done { .. }
+            | AttemptReport::Kept { .. }
+            | AttemptReport::Webhook { .. }
+            | AttemptReport::Absent
+            | AttemptReport::Unknown => {}
         }
         if ask_issuer
             && let Way::Code(target) = way_of(record)?

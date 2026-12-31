@@ -203,7 +203,15 @@ pub enum AttemptReport {
     },
     /// The destination refused a use or exchange and nothing took effect.
     Refused(Outcome),
-    /// This custodian does not know, or knows no such call.
+    /// A charged answer is stored here. Whoever asked for it gets the same bytes by making the
+    /// call again under its key, and nothing more is charged (§7.11 CI-4′).
+    Kept {
+        /// When the secret's policy ends, and with it every release.
+        until: rtk_types::Timestamp,
+    },
+    /// This custodian has not admitted a call of this principal under the key.
+    Absent,
+    /// This custodian does not know.
     Unknown,
 }
 

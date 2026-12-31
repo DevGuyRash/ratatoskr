@@ -6538,7 +6538,7 @@ async fn cloud_assertions_are_provider_bound_and_access_tokens_become_sealed_han
         );
         assert_eq!(
             c.attempt_report(principal(7), ext_key).await.unwrap(),
-            AttemptReport::Unknown,
+            AttemptReport::Absent,
             "another caller learns nothing"
         );
         let AttemptReport::Done {

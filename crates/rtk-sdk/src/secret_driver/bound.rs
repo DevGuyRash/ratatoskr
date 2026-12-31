@@ -281,6 +281,17 @@ pub fn declaration() -> crate::ExternalDeclaration {
     }
 }
 
+/// The custodian itself keeps a charged release under its key for as long as it keeps the secret
+/// (PRD §7.11 CI-4′), so the same call gets the same bytes.
+pub fn kept_declaration() -> crate::ExternalDeclaration {
+    crate::ExternalDeclaration {
+        durable_external_keys: true,
+        external_lookup: true,
+        external_retention: DurationMs::from_millis(u64::MAX),
+        duplicate_tolerant: false,
+    }
+}
+
 /// A reconciler can prove the effect without recovering its private output.
 pub fn projection(ended: crate::EffectOutcome) -> std::result::Result<Vec<u8>, rtk_types::Outcome> {
     released_projection(ended, true)

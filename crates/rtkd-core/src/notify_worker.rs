@@ -401,6 +401,21 @@ impl<G: Gate> SecretUse<G> {
         performed
     }
 
+    /// What the custodian has on record of this endpoint's call under `ext_key`.
+    pub(crate) async fn attempted(
+        &self,
+        ext_key: rtk_proto::ExtKey,
+    ) -> Result<rtk_custodian::protocol::AttemptReport> {
+        let principal = self.context.endpoint()?.principal();
+        match BridgeGate(self.gate.as_ref())
+            .ask(GateCall::Attempted { principal, ext_key })
+            .await?
+        {
+            GateAnswer::Attempted(report) => Ok(report),
+            _ => Err(Error::malformed("custodian attempt reply")),
+        }
+    }
+
     /// The same for a local delegate of the endpoint, while it can act (§12.5).
     pub(crate) fn on_behalf_of(self, behalf: Option<Arc<crate::delegates::Live>>) -> Self {
         Self { behalf, ..self }
