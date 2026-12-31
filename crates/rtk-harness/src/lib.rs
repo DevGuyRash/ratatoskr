@@ -37,4 +37,5 @@ pub mod registry;
 mod suite;
 pub use registry::{Coverage, ScenarioResult, run_catalogues, run_scenarios};
 pub use registry::{SCENARIO_IDS, scenario_registry};
+pub use suite::files::file_scenario_on;
 pub mod coverage;

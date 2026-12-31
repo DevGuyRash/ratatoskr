@@ -35,6 +35,21 @@ fn all_102_standing_scenarios_execute_and_pass() {
                 .all(|(name, ok)| !name.is_empty() && *ok)
         );
     }
+    let files = report.iter().find(|r| r.id == "H-EFF-2").unwrap();
+    for required in [
+        "interrupted view",
+        "burn between chunks",
+        "effect retry",
+        "restore preserves shared bytes",
+    ] {
+        assert!(
+            files
+                .checks
+                .iter()
+                .any(|(name, ok)| name.contains(required) && *ok),
+            "{required}"
+        );
+    }
     let authority = report
         .iter()
         .find(|result| result.id == "H-RACE-3")
