@@ -15,7 +15,10 @@ mod support;
 
 use common::{Backend, Env};
 use provisioned::{confirmed, device_key, strangers};
-use rtk_api::{dto::*, ops};
+use rtk_api::{
+    dto::{CryptoProfile, *},
+    ops,
+};
 use rtk_types::*;
 use serde_json::{Value, json};
 use support::{Daemon, completed};

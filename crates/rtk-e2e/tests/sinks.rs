@@ -542,6 +542,7 @@ impl Mirrors {
                 registrations::bridge_auth(),
                 &projections,
                 pki.now(),
+                rtk_types::defaults::CONSENT_FRESHNESS,
             )
             .unwrap();
             let op = dispatch.operation(Platform::Slack);
