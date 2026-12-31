@@ -567,6 +567,7 @@ async fn send_then_read_preserves_the_same_json_and_typed_surface_contract() {
                                 shared: None,
                                 burn_label: None,
                                 host_readable: Some(false),
+                                conversation: None,
                             });
                             json!(
                                 ops::MessageSend::response(Reply::Reported {
@@ -692,6 +693,7 @@ async fn call_success_comes_from_the_executor_and_pair_refusal_names_the_record(
             thread: rtk_types::ThreadId::from_bytes([4; 16]),
             starter: rtk_types::DeviceId::from_bytes([3; 16]),
             forwarded_by: None,
+            forwarder_logging: None,
             participants: vec![rtk_types::DeviceId::from_bytes([3; 16])],
             muted: vec![],
             recorders: vec![],

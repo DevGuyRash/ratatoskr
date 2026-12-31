@@ -13,8 +13,17 @@ use crate::ingest::AttachmentSource;
 use crate::mirror::MirrorReport;
 use crate::outbound::PlatformTransport;
 use crate::start::StartReport;
-use rtk_types::{RegistrationId, SpaceId};
+use rtk_types::{PrincipalId, RegistrationId, SpaceId};
 use std::sync::Arc;
+
+/// A space the operator serves, and who made it. An ID names nobody, so the operator says whose
+/// space it has to be.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Served {
+    pub id: SpaceId,
+    pub creator: PrincipalId,
+}
 
 /// A bridge, where it takes platform events from, and the spaces its operator serves.
 pub struct Service<T, S, F> {
@@ -24,7 +33,7 @@ pub struct Service<T, S, F> {
     pub files: F,
     /// Spaces whose invitations this bridge answers: the operator names them, because a bridge
     /// that is not yet a member can see nothing of a space.
-    pub spaces: Vec<SpaceId>,
+    pub spaces: Vec<Served>,
     /// The template a bridged pair space is made from when a platform user starts talking.
     pub pair_template: rtk_policy::TemplateDocument,
 }
@@ -81,7 +90,7 @@ impl<T: PlatformTransport, S: InboundSource, F: AttachmentSource> Service<T, S, 
         for space in &self.spaces {
             round
                 .handoffs
-                .push((*space, self.bridge.serve_handoffs(*space).await));
+                .push((space.id, self.bridge.serve_handoffs(space).await));
         }
         round.adopted = self.bridge.adopt().await;
         round.media = self.bridge.sweep_media().await;
@@ -92,7 +101,8 @@ impl<T: PlatformTransport, S: InboundSource, F: AttachmentSource> Service<T, S, 
         // One platform connection serves every attachment, so one of them reads it for all: the
         // attachment itself while there is one, and otherwise a pair a platform user started.
         let reader = self.reader(&attachments).await;
-        let mut spaces: std::collections::BTreeSet<_> = self.spaces.iter().copied().collect();
+        let mut spaces: std::collections::BTreeSet<_> =
+            self.spaces.iter().map(|space| space.id).collect();
         for id in attachments {
             let registration = match self.bridge.registration(id).await {
                 Ok(registration) => {
@@ -157,6 +167,9 @@ impl<T: PlatformTransport, S: InboundSource, F: AttachmentSource> Service<T, S, 
                 Ok(InboundReport::default())
             };
             let mirror = self.bridge.mirror_pass(&registration).await;
+            if let Err(error) = self.bridge.serve_updates(&registration).await {
+                tracing::debug!(registration = %id, outcome = %error.0, "a summary waits");
+            }
             let dialogue = self.bridge.serve_dialogue(&registration).await;
             // Platform users' requests to start talking were taken by the inbound pass; they are
             // answered once the attachment is ready, in order.

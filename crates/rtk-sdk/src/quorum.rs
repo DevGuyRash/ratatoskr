@@ -147,8 +147,10 @@ fn known(ctx: &Ctx<'_>, watch: &QuorumWatch) -> Result<bool> {
                     |held| held.reference() == message && held.sender == me && held.has_content(),
                 )
         }
-        QuorumTarget::Request(request) => crate::request::load(ctx.tx, watch.space, request)?
-            .is_some_and(|held| !held.history_only),
+        QuorumTarget::Request(request) | QuorumTarget::Children(request) => {
+            crate::request::load(ctx.tx, watch.space, request)?
+                .is_some_and(|held| !held.history_only)
+        }
     })
 }
 

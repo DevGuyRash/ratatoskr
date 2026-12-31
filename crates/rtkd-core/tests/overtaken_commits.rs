@@ -176,9 +176,7 @@ impl Lost {
         )
         .await;
         // The first device is in two spaces with Alice's, and Bob administers one of them.
-        let team = first
-            .release_template(rtk_policy::SpaceTemplate::Team)
-            .unwrap();
+        let team = rtk_policy::TemplateDocument::builtin(rtk_policy::SpaceTemplate::Team);
         let apart = first
             .endpoint()
             .create_space(team, rtk_sdk::SpaceKind::Group)

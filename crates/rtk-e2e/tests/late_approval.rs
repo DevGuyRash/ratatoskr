@@ -86,6 +86,8 @@ async fn late_approval() {
     let provision = NetworkProvision {
         ca: world.ca.cert_der().to_vec(),
         postgres: None,
+        bounds: Default::default(),
+        ports: Vec::new(),
         destinations: vec![PinnedDestination {
             origin: api.origin(),
             addresses: vec!["127.0.0.1".parse().unwrap()],

@@ -2425,6 +2425,7 @@ async fn each_space_gets_its_own_process_and_a_clean_shutdown_retires_the_declar
     let second_space = completed(
         e.daemon
             .call::<ops::SpaceCreate>(&SpaceCreateRequest {
+                external_rejoin: false,
                 name: "second".into(),
                 template: "template.solo".parse().unwrap(),
                 confidentiality: rtk_types::Confidentiality::Sealed,

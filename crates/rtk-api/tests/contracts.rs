@@ -226,9 +226,11 @@ fn template_preview_carries_the_full_existing_signed_policy_document() {
     let document = rtk_policy::TemplateDocument::builtin(rtk_policy::SpaceTemplate::Team);
     let value = json!({
         "id":"template.team", "description":"Team", "confidentiality":"sealed", "discoverability":"private", "required_capabilities":[],
-        "document":Rce::new(&document).unwrap()
+        "document":Rce::new(&document).unwrap(), "publisher":{"by":"program"}
     });
     let dto: TemplateView = serde_json::from_value(value.clone()).unwrap();
+    let reply = Reply::refused(Outcome::SignatureInvalid).unwrap();
+    ops::TemplateGet::response(reply).unwrap();
     assert_eq!(serde_json::to_value(dto).unwrap(), value);
 }
 

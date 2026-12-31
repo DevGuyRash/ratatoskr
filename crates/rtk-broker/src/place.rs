@@ -292,7 +292,7 @@ pub(crate) fn same_directory(one: &Path, other: &Path) -> io::Result<bool> {
 
 pub(crate) fn advice(directory: &Path) -> String {
     format!(
-        "Stop the original. For a complete replacement, move the original away and start normally. If anything may be missing, check [state] dir and run rtkd broker --config '{}' --restored once. With local journals that permanently blocks authority changes and E2/E3 work.",
+        "Stop the original. For a complete replacement, move the original away and start normally. If anything may be missing, check [state] dir and run rtkd broker --config '{}' --restored once. With local journals that blocks authority changes and E2/E3 work until you accept what may be missing: rtkd broker --config '{0}' --accept-loss.",
         directory.join("broker.toml").display()
     )
 }

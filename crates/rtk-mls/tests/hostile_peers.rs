@@ -266,7 +266,7 @@ fn new_member_external_commit_is_refused() {
     let raw = mls::MlsGroup::load(p.storage(), &mls::GroupId::from_slice(space().as_bytes()))
         .unwrap()
         .unwrap();
-    // The wrapper never exports this. A malicious member can still construct an external commit.
+    // The default policy never exports this. An MLS member can still construct an external commit.
     let group_info = raw
         .export_group_info(p.crypto(), &alice.signer, true)
         .unwrap()
@@ -357,4 +357,99 @@ fn forged_update_path_credential_is_verified_before_merge() {
         ));
     }
     assert_eq!(bob.info(&w, group).epoch, 1);
+}
+
+#[test]
+fn external_return_requires_the_same_device_key_and_space_and_refreshes_the_leaf() {
+    let w = World::new();
+    let mut alice = w.device(1);
+    let mut bob = w.device(2);
+    let policy = GroupPolicy {
+        external_rejoin: true,
+        ..Default::default()
+    };
+    let group = alice.create(&w, space(), policy.clone());
+    invite(&w, group, &mut alice, &mut bob);
+    let point = {
+        let p = Provider::new(&w.crypto, &mut bob.rng, &bob.store);
+        group
+            .rejoin_point(&p, &bob.signer, &w.validation())
+            .unwrap()
+    };
+    // Only the other member sees this epoch. Nothing from the old MLS store
+    // is available on return, including the pending handshake.
+    let update = alice.header(space());
+    let current = {
+        let p = Provider::new(&w.crypto, &mut alice.rng, &alice.store);
+        group
+            .self_update(&p, &alice.signer, &update, &w.validation())
+            .unwrap();
+        group
+            .merge_pending(&p, &alice.signer, &[], &w.validation(), |_| Ok(()))
+            .unwrap();
+        group
+            .rejoin_point(&p, &alice.signer, &w.validation())
+            .unwrap()
+    };
+    bob.store = MemoryKv::default();
+    let header = bob.header(space());
+    let p = Provider::new(&w.crypto, &mut bob.rng, &bob.store);
+    assert!(
+        group
+            .external_rejoin(&p, &alice.signer, &point, &header, &policy, &w.validation())
+            .is_err()
+    );
+    assert!(
+        Group::from_space(SpaceId::from_bytes([71; 16]))
+            .external_rejoin(&p, &bob.signer, &point, &header, &policy, &w.validation())
+            .is_err()
+    );
+    assert!(
+        group
+            .external_rejoin(
+                &p,
+                &bob.signer,
+                &point,
+                &header,
+                &GroupPolicy::default(),
+                &w.validation()
+            )
+            .is_err()
+    );
+    let mut forged = current.clone();
+    forged.statement.epoch += 1;
+    assert!(
+        group
+            .external_rejoin_from(
+                &p,
+                &bob.signer,
+                &alice.certificate,
+                &forged,
+                &header,
+                &policy,
+                &w.validation()
+            )
+            .is_err()
+    );
+    let wire = group
+        .external_rejoin_from(
+            &p,
+            &bob.signer,
+            &alice.certificate,
+            &current,
+            &header,
+            &policy,
+            &w.validation(),
+        )
+        .unwrap();
+    assert!(Envelope::decode(&wire).unwrap().external);
+    let changed = alice.process_commit(&w, group, &wire, &header, &[]);
+    assert_eq!(changed.updates, [bob.certificate.clone()]);
+    assert!(changed.removes.is_empty() && changed.adds.is_empty());
+    assert_eq!(alice.info(&w, group).members.len(), 2);
+    let (header, bytes) = alice.encrypt(&w, group, b"after return");
+    assert_eq!(
+        bob.decrypt(&w, group, &header, &bytes).plaintext.as_slice(),
+        b"after return"
+    );
 }

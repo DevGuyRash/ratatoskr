@@ -65,6 +65,7 @@ pub(crate) fn is_core(cap: &str, op: &str) -> bool {
                 | crate::succession::INSTALLED
                 | crate::succession::FILES
                 | crate::succession::fresh::SETTLE
+                | crate::endpoint_state::REJOIN_POINT
                 | "endpoint.checkpoint"
                 | "endpoint.feeds"
                 | crate::report_tag::CHECK
@@ -603,6 +604,7 @@ impl Sessions {
         let mut live = self.live.lock().unwrap_or_else(|e| e.into_inner());
         live.insert(session.id, session.clone());
         self.registered(page, caller.principal);
+        crate::partner_hook::returned(shared, &caller);
         rtk_env::log::ready(rtk_env::log::Step::Session);
         Ok(session)
     }
@@ -3255,7 +3257,21 @@ where
                 crate::identity::check_burn_key(shared, &caller, &burn.request, shared.now())
                     .await?;
             }
-            return forward(shared, peer, space, session, frame, caller.probationary).await;
+            if crate::partner_hook::kept_at_home(&cap, &op) {
+                let place = crate::partner_hook::Place::abroad(shared, space)?;
+                return crate::partner_hook::request(shared, &caller, place, &frame).await;
+            }
+            let ended = match cap == AUTHORITY_CAP && op == wire::ops::WEBHOOK_REMOVE {
+                true => Some(frame.open::<wire::WebhookRemove>()?.registration),
+                false => None,
+            };
+            let answers = forward(shared, peer, space, session, frame, caller.probationary).await?;
+            if let Some(id) = ended
+                && answers.iter().any(Frame::is::<wire::WebhookRemoved>)
+            {
+                crate::partner_hook::removed(shared, &caller, space, id).await?;
+            }
+            return Ok(answers);
         }
         Some((Reach::Here, space)) => Some((caller.clone(), space)),
         Some((Reach::Nowhere, _)) | None => None,
@@ -3423,6 +3439,7 @@ where
             caps::SIGNATURE_BINDING,
             "endpoint.register"
             | "endpoint.startup"
+            | crate::endpoint_state::REJOIN_POINT
             | "endpoint.checkpoint"
             | crate::endpoint_state::OBSERVE_SPACE,
         ) => Ok(vec![
@@ -4161,41 +4178,15 @@ where
                 },
             )?])
         }
-        wire::ops::MEMBER_HOOK => {
-            let input: wire::MemberHook = frame.open()?;
-            let rights = member_of(shared, &caller, input.space).await?;
-            if !crate::policy::holds(&rights, crate::policy::rights::READ)
-                || session.origin.is_some()
-                || caller.probationary
-            {
+        op if crate::partner_hook::kept_at_home(AUTHORITY_CAP, op) => {
+            // A partner's member keeps them at its own broker (§18.7).
+            if session.origin.is_some() {
                 return Err(BrokerError::refused(Outcome::PolicyDenied));
             }
-            let status = crate::member_hook::request(shared, &caller, input).await?;
-            Ok(vec![Frame::wrap(0, &status)?])
-        }
-        wire::ops::OWN_PINGS => {
-            let input: wire::OwnPings = frame.open()?;
-            member_of(shared, &caller, input.space).await?;
-            let result = crate::ping_hook::own_pings(shared, &caller, input.space).await?;
-            Ok(vec![Frame::wrap(0, &result)?])
-        }
-        wire::ops::PING_HOOK => {
-            let input: wire::PingHook = frame.open()?;
-            member_of(shared, &caller, input.space).await?;
-            if session.origin.is_some() || caller.probationary {
-                return Err(BrokerError::refused(Outcome::PolicyDenied));
-            }
-            let status = crate::ping_hook::request(shared, &caller, input).await?;
-            Ok(vec![Frame::wrap(0, &status)?])
-        }
-        wire::ops::INGEST_HOOK => {
-            let input: wire::IngestHook = frame.open()?;
-            member_of(shared, &caller, input.space).await?;
-            if session.origin.is_some() || caller.probationary {
-                return Err(BrokerError::refused(Outcome::PolicyDenied));
-            }
-            let status = crate::ingest_hook::request(shared, &caller, input).await?;
-            Ok(vec![Frame::wrap(0, &status)?])
+            let spaces = spaces_of(&frame).unwrap_or_default();
+            let space = *spaces.first().ok_or_else(BrokerError::not_found)?;
+            let place = crate::partner_hook::Place::here(space);
+            crate::partner_hook::request(shared, &caller, place, &frame).await
         }
         wire::ops::WEBHOOK_DECLARE => {
             let input: wire::WebhookDeclare = frame.open()?;
@@ -4206,9 +4197,10 @@ where
                 rtk_webhooks::registration::Kind::Egress
             }
             .right();
+            // A partner's member may too: its own endpoint serves the registration, so all this
+            // broker holds is that it exists and whose it is (§18.7).
             let authority = crate::context::authority(shared);
             if !crate::policy::holds(&rights, right)
-                || session.origin.is_some()
                 || caller.probationary
                 || authority
                     .registration_removed(input.space, input.registration)
@@ -4316,7 +4308,8 @@ where
                 .remove_registration(space, registration, kind)
                 .await?;
             if kind == RegistrationKind::Webhook {
-                crate::ingest_hook::forget(shared, space, registration).await?;
+                let place = crate::partner_hook::Place::here(space);
+                crate::ingest_hook::forget(shared, place, registration).await?;
             }
             let committed = authority
                 .committed(
@@ -5100,6 +5093,20 @@ where
     result
 }
 
+/// Follow a partner's space from `cursor` in a session without a connection (§17.3).
+pub(crate) async fn resume_abroad<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    session: &Session,
+    cursor: Cursor,
+) -> BrokerResult<()>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let corr = u64::from_be_bytes(random());
+    resume_space(shared, session, &session.caller, corr, cursor).await
+}
+
 /// Where a request about a space is answered (§18.1).
 enum Reach {
     /// Toward the space's sequencer through this peer.
@@ -5371,6 +5378,11 @@ pub fn spaces_of(frame: &Frame) -> Option<Vec<SpaceId>> {
                 return None;
             };
             *space
+        }
+        (caps::SIGNATURE_BINDING, crate::endpoint_state::REJOIN_POINT) => {
+            let query: Signed<crate::endpoint_state::RejoinQuery> =
+                wire::decode(&frame.body).ok()?;
+            query.statement.space
         }
         (caps::SIGNATURE_BINDING, "endpoint.checkpoint") => {
             let query: Signed<rtk_proto::GenerationExchange> = wire::decode(&frame.body).ok()?;
@@ -5775,7 +5787,8 @@ pub(crate) fn envelope_of(
     let envelope = crate::mls::read_envelope(mls)?;
     if envelope.space != header.statement.space
         || envelope.authenticated_data != header.aad()?
-        || envelope.sender == Some(crate::mls::SenderType::NewMemberCommit)
+        || (envelope.sender == Some(crate::mls::SenderType::NewMemberCommit)
+            && envelope.content_type != crate::mls::ContentType::Commit)
     {
         return Err(BrokerError::refused(Outcome::SignatureInvalid));
     }

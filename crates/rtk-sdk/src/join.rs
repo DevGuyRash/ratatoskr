@@ -750,7 +750,7 @@ fn card_is_genuine(
     signed: bool,
 ) -> Result<bool> {
     let value = &card.statement;
-    if value.version == 0 || value.issued_at > ctx.now || !signed {
+    if value.version == 0 || value.issued_at.is_ahead_of(ctx.now) || !signed {
         return Ok(false);
     }
     match value.subject {

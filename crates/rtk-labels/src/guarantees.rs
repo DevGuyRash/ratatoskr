@@ -2,6 +2,7 @@
 use crate::{
     Error,
     evidence::{EvidenceRequirement, VerifiedManifest},
+    inventory::UNPROTECTED_FIELDS,
 };
 use rtk_proto::BridgeMode;
 use rtk_types::{EnforcementClass, EvidenceStatus, Outcome, Param};
@@ -133,9 +134,11 @@ pub fn bridge_assurance(
     let statement = match mode {
         BridgeMode::RelaySealed if matrix => MATRIX_RELAY_LABEL.into(),
         BridgeMode::Notify => format!("fixed-schema activity metadata reaches {platform}"),
-        BridgeMode::Mirror => format!("plaintext reaches the bridge operator and {platform}"),
+        BridgeMode::Mirror => format!(
+            "plaintext reaches the bridge operator and {platform}, which keeps what it receives"
+        ),
         BridgeMode::RelaySealed => format!(
-            "encrypted from the bridge to your key; the bridge operator can read it; {platform} receives ciphertext and unprotected addresses, dates, sizes, message and threading IDs, and MIME outer structure"
+            "encrypted from the bridge to your key; the bridge operator can read it; {platform} receives ciphertext and sees {UNPROTECTED_FIELDS}"
         ),
     };
     let plaintext_recipients = match mode {

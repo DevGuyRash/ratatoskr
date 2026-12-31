@@ -113,6 +113,23 @@ impl RecoverySettlement {
             return Err(IdentityError::PolicyDenied);
         }
         crate::known::verify(&self.removal, &self.signer)?;
+        if consent.role != rotation.role || rotation.controllers.is_some() {
+            return Err(IdentityError::PolicyDenied);
+        }
+        let delegate;
+        let code = if let Some(role) = &consent.role {
+            delegate = set.role_for(
+                role,
+                &crate::RecoveryAction::Remove(consent.device),
+                consent.removed_at,
+            )?;
+            if role.mandate.next != Some(rotation.new_key) {
+                return Err(IdentityError::PolicyDenied);
+            }
+            &delegate
+        } else {
+            code
+        };
         crate::known::verify(&self.consent, code)?;
         crate::known::verify(&self.rotation, code)?;
         crate::known::signed(

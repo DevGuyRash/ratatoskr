@@ -190,7 +190,7 @@ impl Custodian {
             &[],
             &pins.witnesses,
             now,
-            defaults::KT_MAX_STALENESS,
+            self.inner.bounds.kt_max_staleness(),
             &pins.origin,
             &pins.log_key,
         )

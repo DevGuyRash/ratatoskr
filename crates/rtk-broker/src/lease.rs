@@ -43,7 +43,7 @@ enum Backend {
     Single,
     #[cfg(feature = "raft")]
     Raft {
-        members: std::collections::BTreeSet<BrokerId>,
+        members: crate::raft::Members,
         path: std::path::PathBuf,
         ttl: DurationMs,
         clock: Arc<dyn Clock>,
@@ -62,11 +62,11 @@ impl Leases {
     /// `members` is the explicitly configured cluster, including this broker; every other
     /// member must also be a pinned peer. Federation peers outside this set cannot vote.
     #[cfg(feature = "raft")]
-    pub fn raft(
+    pub(crate) fn raft(
         holder: BrokerId,
         clock: Arc<dyn Clock>,
         path: std::path::PathBuf,
-        members: std::collections::BTreeSet<BrokerId>,
+        members: crate::raft::Members,
         ttl: DurationMs,
     ) -> Self {
         Self {
@@ -85,6 +85,7 @@ impl Leases {
     #[cfg(feature = "raft")]
     pub(crate) async fn start_raft(
         &self,
+        primary: &impl rtk_store::JournalApplier,
         federation: Option<&Arc<crate::federation::Federation>>,
         compute: Arc<rtk_crypto::ComputePool>,
         tracker: tokio_util::task::TaskTracker,
@@ -102,6 +103,7 @@ impl Leases {
                 BrokerError::Config("Raft requires pinned peer connections".into())
             })?;
             if members
+                .now
                 .iter()
                 .any(|peer| *peer != self.holder && !federation.is_pinned(*peer))
             {
@@ -109,10 +111,12 @@ impl Leases {
                     "each Raft member must be a pinned peer".into(),
                 ));
             }
-            federation.set_cluster(members.clone());
+            federation.set_cluster(members.now.clone());
+            let known = crate::raft::known(primary).await?;
             let running = crate::raft::Coordinator::start(
                 self.holder,
                 members.clone(),
+                &known,
                 path.clone(),
                 *ttl,
                 federation,
@@ -121,6 +125,7 @@ impl Leases {
                 cancel,
             )
             .await?;
+            crate::raft::remember(primary, self.holder, running.settled()).await?;
             if let Err(error) = coordinator.set(running) {
                 let running = match error {
                     tokio::sync::SetError::AlreadyInitializedError(running)

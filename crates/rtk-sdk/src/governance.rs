@@ -232,9 +232,7 @@ pub(crate) fn anticipate(policy: &mut SpacePolicy, name: &str, bytes: &[u8]) -> 
     Ok(())
 }
 
-pub(crate) const ROLE_CONTROL: &str = "rtk-sdk.role/3";
-pub(crate) const GRANT_CONTROL: &str = "rtk-sdk.grant/2";
-pub(crate) const GRANT_REVOKE_CONTROL: &str = "rtk-sdk.grant-revoke";
+pub(crate) use rtk_proto::custody::{GRANT_CONTROL, GRANT_REVOKE_CONTROL, ROLE_CONTROL};
 const ROLE_AUDIT: &str = "role-edit-audit";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -435,9 +433,11 @@ impl Endpoint {
                     authority_generation,
                 )?);
             }
-            // PC-09. Report a violated security bound from ScopedGrant first.
+            // PC-09. Report a violated security bound first: the registry's from ScopedGrant,
+            // then the one this deployment chose.
+            crate::capability::require_lifetime(ctx, &rights, ctx.now, expiry)?;
             // The local issuer still declines grants beyond its one-hour policy.
-            if expiry.saturating_since(ctx.now) > rtk_types::defaults::CAPABILITY_TOKEN_LIFETIME {
+            if expiry.saturating_since(ctx.now) > ctx.bounds()?.capability_token_lifetime() {
                 return Err(Outcome::PolicyDenied.into());
             }
             let constraints = crate::authority::constraints_on(&record, issuer, ctx.now);
@@ -565,7 +565,7 @@ impl Endpoint {
                 let Some(grant) = issuance.grants.first() else {
                     continue;
                 };
-                if grant.grantee != me || grant.issued_at > at || grant.expiry <= at {
+                if grant.grantee != me || grant.issued_at.is_ahead_of(at) || grant.expiry <= at {
                     continue;
                 }
                 if let Some(device) = device {
@@ -871,9 +871,29 @@ fn retire(
     ended.into_iter().collect()
 }
 
+#[cfg(feature = "test-support")]
+impl Endpoint {
+    /// Fill the normal grant reservation with unrelated, live revocations for a capacity test.
+    pub async fn fill_grant_reservation(&self, space: SpaceId) -> Result<()> {
+        self.run(move |ctx| {
+            let mut record = space::load(ctx.tx, space)?;
+            let until = ctx.now.saturating_add(LONGEST_TOKEN);
+            for n in record.policy.reserved()..MAX_REVOKED {
+                record
+                    .policy
+                    .revoked
+                    .insert((n as u64).to_be_bytes().to_vec(), until);
+            }
+            space::store(ctx.tx, &record)
+        })
+        .await
+    }
+}
+
 /// End what shares the capability of `late`, a grant that was revoked before it came, as if it had come
 /// before that. Its first identifier stays revoked, so that nothing made of that capability counts later
-/// either. At capacity, promote the revoked descendant to its verified capability root.
+/// either. Each revoked attenuation can identify at most one root. Its slot outside the grant
+/// budget covers that root too. A full grant budget must never turn a tightening into a no-op.
 fn retire_with(
     policy: &mut SpacePolicy,
     late: &GrantIssuance,
@@ -893,28 +913,14 @@ fn retire_with(
     let known = (policy.all_revoked()).any(|(id, held)| id == first && *held >= until);
     if until > at && !known {
         if !policy.revoked.contains_key(first) && policy.reserved() >= MAX_REVOKED {
-            // grant_claims verified the complete path. Replacing one revoked
-            // descendant by the root preserves every denial, including its expiry.
-            for ids in std::iter::once(&mut policy.revoked).chain(policy.unsequenced.values_mut()) {
-                if let Some(expiry) = late.revocation.iter().find_map(|id| ids.remove(id)) {
-                    let expiry = until
-                        .max(expiry)
-                        .max(ids.get(first).copied().unwrap_or(until));
-                    ids.insert(first.clone(), expiry);
-                    ended.push((first.clone(), expiry));
-                    rtk_env::log::note!(
-                        Info,
-                        rtk_env::log::Step::Policy,
-                        "full revocation table retained the capability root",
-                        space = late.space,
-                        expiry
-                    );
-                    return Ok(ended);
+            // Keep the matching reservation at least as long as the extra identifier, including
+            // when a grant was dated ahead of the sequencer within the clock tolerance.
+            for (id, expires) in policy.unsequenced.values_mut().flatten() {
+                if late.revocation.contains(id) {
+                    *expires = (*expires).max(until);
+                    break;
                 }
             }
-            return Err(crate::store::corrupt(
-                "revocation missing from a retired capability",
-            ));
         }
         policy.revoked.insert(first.clone(), until);
         ended.push((first.clone(), until));
@@ -1646,6 +1652,14 @@ pub(crate) fn apply_grant_issuance(
     grants.retain(|held| first_expiry(&held.statement) > at);
     if record.policy.revokes(issuance) {
         let ended = retire_with(&mut record.policy, issuance, at)?;
+        rtk_env::log::note!(
+            Info,
+            rtk_env::log::Step::Policy,
+            "prior revocation ends a late grant and its siblings",
+            space,
+            seq
+        );
+        crate::dispatch::realign_windows(ctx, &record)?;
         remember_revoked(ctx, (space, seq), ended.into_iter())?;
         return space::store(ctx.tx, &record);
     }
@@ -1678,7 +1692,13 @@ pub(crate) fn verify_held(ctx: &Ctx<'_>, space: SpaceId, policy: &SpacePolicy) -
     record.policy = policy.clone();
     if policy.roles.len() > MAX_ROLES
         || policy.grants.len() > MAX_GRANTS
-        || policy.reserved() > MAX_REVOKED
+        || policy.reserved()
+            > MAX_REVOKED
+                + policy
+                    .unsequenced
+                    .values()
+                    .map(BTreeMap::len)
+                    .sum::<usize>()
         || policy
             .unsequenced
             .values()
@@ -1944,6 +1964,7 @@ pub(crate) fn continues(
         roles = left;
     }
     states[1].policy.departed = new.departed.clone();
+    states[1].policy.changes = new.changes.clone();
     if statement != last && statement != read {
         let device = statement.statement.creator_device;
         let later = statement.statement.generation > last.statement.generation;
@@ -2147,6 +2168,23 @@ impl SpacePolicy {
         )
     }
 
+    /// What holding `role` confers at `now`, by itself and by its parents.
+    pub(crate) fn conferred_by(&self, role: &str, now: Timestamp) -> BTreeSet<Right> {
+        let mut rights = BTreeSet::new();
+        let mut seen = BTreeSet::new();
+        let mut pending = vec![role];
+        while let Some(name) = pending.pop() {
+            if let Some(edit) = self.roles.get(name).map(|signed| &signed.statement)
+                && edit.expires.is_none_or(|end| now < end)
+                && seen.insert(name)
+            {
+                rights.extend(edit.rights.iter().cloned());
+                pending.extend(edit.parents.iter().map(String::as_str));
+            }
+        }
+        rights
+    }
+
     /// Whether `principal` left the space since `role`'s current version named it as a holder.
     pub(crate) fn lapsed(&self, role: &str, principal: PrincipalId) -> bool {
         self.departed
@@ -2330,7 +2368,15 @@ pub(crate) fn require_use_threshold(
     statement: &SignedControllerStatement,
 ) -> Result<()> {
     let set = current_controller_set(ctx)?;
-    let count = signatures(ctx, &set, statement)?;
+    require_use_from(ctx, &set, statement)
+}
+
+pub(crate) fn require_use_from(
+    ctx: &Ctx<'_>,
+    set: &ControllerSet,
+    statement: &SignedControllerStatement,
+) -> Result<()> {
+    let count = signatures(ctx, set, statement)?;
     if count == 0 || count < usize::from(set.use_threshold()) {
         return Err(Outcome::PolicyDenied.into());
     }
@@ -2384,13 +2430,13 @@ fn signers(
         crate::facts::marks(ctx.tx)?
             .kt_at
             .unwrap_or(Timestamp::from_millis(0)),
-        rtk_types::defaults::KT_MAX_STALENESS,
+        ctx.bounds()?.kt_max_staleness(),
         ctx.inner.webauthn(),
     )?)
 }
 
 // Both device and controller narrowings have the same effect at every delivery boundary.
-fn install_narrowing(ctx: &mut Ctx<'_>, manifest: &ConsentManifest) -> Result<()> {
+pub(crate) fn install_narrowing(ctx: &mut Ctx<'_>, manifest: &ConsentManifest) -> Result<()> {
     let old = in_force(ctx)?;
     rtk_policy::validate_narrowing(&old, manifest)?;
     crate::consent::changing(ctx)?;
@@ -2398,6 +2444,7 @@ fn install_narrowing(ctx: &mut Ctx<'_>, manifest: &ConsentManifest) -> Result<()
     crate::identity_bindings::retain_manifest(ctx, &old)?;
     let denied = crate::consent_review::denied_here(ctx, Some(&old), manifest)?;
     crate::blocks::decided(ctx, &denied)?;
+    crate::blocks::edited(ctx, &old, manifest)?;
     ctx.tx.put(kind::SINGLETON, b"consent-manifest", manifest)
 }
 
@@ -2565,7 +2612,16 @@ pub(crate) fn apply_effect(ctx: &Ctx<'_>, statement: &SignedControllerStatement)
         ControllerStatementBody::ConsentNarrow(_) => return Err(Outcome::JournalUnavailable.into()),
         ControllerStatementBody::ConsentLoosen(manifest)
         | ControllerStatementBody::ConsentReplace(manifest) => {
-            let next = crate::consent_review::replacement(ctx, manifest)?;
+            // The journal and our sealed copy can arrive in either order.
+            // A still missing version is not a permanent CAS failure.
+            let next = match crate::consent_review::replacement(ctx, manifest) {
+                Err(SdkError::Outcome(Outcome::CasConflict))
+                    if manifest.base_version.unwrap_or(0) > in_force(ctx)?.version =>
+                {
+                    return Err(Outcome::PolicyInputStale.into());
+                }
+                result => result?,
+            };
             put_in_force(ctx, statement, next)?;
         }
         ControllerStatementBody::BridgeOptIn {

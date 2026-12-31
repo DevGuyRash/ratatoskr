@@ -16,6 +16,10 @@ Use `rtk template list` and `rtk template get --args '{"template":"template.revi
 rtk template apply --args '{"create":{"template":"template.review","name":"Review","confidentiality":"sealed","discoverability":"private","history_policy":"none","required_capabilities":[]}}'
 ```
 
+## The built-in templates
+
+They are part of the program, so the signatures of its release cover them. `rtk template get` says who vouches for a template: `release` if the installation verified that release and its signatures, `program` if it did not, `organization` with the ID of whoever signed it. An endpoint takes a document under the release's name only if it is exactly the one it was built with. No key made on the machine signs templates.
+
 ## Other publishers
 
 A different publisher must already be pinned by the endpoint. Its signed document can be inspected without an application grant. To authorize a particular principal, the principal's own root operator includes an entry like the following in the list. Replace the three strings with the publisher's organization ID, the grantee's principal ID and the exact `document` string returned by the publisher's `template get`.

@@ -1126,6 +1126,7 @@ async fn request_use(
                 return Err(Outcome::HeaderMismatch.into());
             }
             call.content = Some(content.into());
+            call.taken_in = Some(approval_digest);
             let answer = session.custodian.use_secret(*call).await;
             admitted(&session, &answer);
             answer

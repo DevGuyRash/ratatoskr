@@ -14,6 +14,7 @@ use std::{
 };
 
 const SPACE: &str = "space:aaaaaaaaaaaaaaaaaaaaaaaaaa";
+const CREATOR: &str = "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa";
 const HANDLE: &str = "secret:aaaaaaaaaaaaaaaaaaaaaaaaaa";
 
 fn write(directory: &Path, text: &str) -> std::path::PathBuf {
@@ -23,7 +24,7 @@ fn write(directory: &Path, text: &str) -> std::path::PathBuf {
 }
 fn provisioning(extra: &str) -> String {
     format!(
-        "operator = \"Acme Bridges\"\nspaces = [\"{SPACE}\"]\nworkspace = \"team\"\ntarget = \"channel\"\ncredential = \"{HANDLE}\"\n{extra}"
+        "operator = \"Acme Bridges\"\nspaces = [{{ id = \"{SPACE}\", creator = \"{CREATOR}\" }}]\nworkspace = \"team\"\ntarget = \"channel\"\ncredential = \"{HANDLE}\"\n{extra}"
     )
 }
 
@@ -34,6 +35,10 @@ fn the_operators_provisioning_names_handles_and_never_a_secret() {
     assert_eq!(config.workspace, "team");
     assert_eq!(config.target, "channel");
     assert_eq!(config.spaces.len(), 1);
+    assert_eq!(config.spaces[0].creator.to_string(), CREATOR);
+    // An ID alone names nobody, so it is no space the operator could mean.
+    let alone = provisioning("").replace(&format!(", creator = \"{CREATOR}\""), "");
+    assert!(BridgeConfig::parse(&alone).is_err());
     assert!(!config.private_repository);
     assert_eq!(config.operator_party().unwrap().to_string(), "Acme Bridges");
     // Where the controller keys are is the operator's own statement, never assumed.

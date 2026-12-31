@@ -1929,6 +1929,7 @@ async fn what_a_revoked_device_issued_counts_nowhere_it_is_known_to_be_revoked()
     let key = device_key(&t.bob);
     let removal = Signed::sign(
         rtk_identity::DeviceSetRemoval {
+            ground: None,
             principal: t.bob.principal,
             device: t.bob.device,
             removed_at: t.pki.now(),
@@ -5070,6 +5071,7 @@ async fn catch_up(seed: u64, removed: bool, named: bool) {
         let removal = rtk_identity::DeviceSetChange::Removed {
             removal: Signed::sign(
                 rtk_identity::DeviceSetRemoval {
+                    ground: None,
                     principal: t.bob.principal,
                     device: t.bob.device,
                     removed_at: signed_at,
@@ -5935,6 +5937,37 @@ async fn that_members_hold_one_state_does_not_show_what_one_took_back() {
     deliver_altered(t, agent, &[], withhold).await;
     common::confirm_growth(agent, t.space).await;
     assert!(!w.knows_the_limit().await);
+    assert_eq!(
+        agent
+            .endpoint
+            .begin_handling(t.space, w.request)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyInputStale
+    );
+    let begin = rtk_delivery::CoordinationCommand::BeginStep {
+        workflow: w.later_request,
+        request: w.request,
+        generation: rtk_types::Generation(1),
+        resume: false,
+    };
+    assert_eq!(
+        agent
+            .endpoint
+            .coordinate(t.space, begin)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyInputStale
+    );
+    assert_eq!(
+        submits(t, agent, Some(w.request))
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyInputStale
+    );
     assert_eq!(w.starts(w.forbidden).await, Err(Outcome::NotVisible));
     w.starts(w.later).await.unwrap();
 
@@ -6515,6 +6548,7 @@ async fn a_stale_bundle_shows_why_a_device_was_taken_out() {
     let after = t.info_cursor(&agent).await;
     let key = device_key(&carol);
     let removal = rtk_identity::DeviceSetRemoval {
+        ground: None,
         principal: carol.principal,
         device: carol.device,
         removed_at: t.pki.now(),
@@ -9906,6 +9940,7 @@ fn decision_on_copies(
         value,
         bridge_attachments: Default::default(),
         published_at: author.endpoint.now().saturating_add(ahead),
+        bridge_threads: Default::default(),
     }
 }
 /// `author` publishes `decision` as it is; where that was sequenced.
@@ -10042,7 +10077,7 @@ async fn a_return_does_not_undo_the_number_of_a_refused_first_decision() {
         };
         t.alice.endpoint.falsify_state(t.space, lie).await.unwrap();
         let welcome = returning(&t, &t.bob, (&t.alice, &t.a)).await;
-        let accepted = t.bob.endpoint.accept_welcome(welcome).await;
+        let accepted = t.bob.endpoint.accept_welcome(welcome.clone()).await;
         let accepted = accepted.map(drop).map_err(|error| error.outcome());
         let expected = if handed == Some(5) {
             Ok(())
@@ -10050,6 +10085,20 @@ async fn a_return_does_not_undo_the_number_of_a_refused_first_decision() {
             Err(Outcome::PolicyInputStale)
         };
         assert_eq!(accepted, expected, "{handed:?}");
+        if handed == Some(3) {
+            let endpoint = &t.bob.endpoint;
+            let proposal = endpoint
+                .propose_acknowledgment(rtk_sdk::Acknowledge::Contradiction(t.space))
+                .await
+                .unwrap();
+            endpoint
+                .confirm_recovery(proposal, common::confirmed(&t.bob, proposal).await)
+                .await
+                .unwrap();
+            endpoint.accept_welcome(welcome).await.unwrap();
+            let protected = decision_of(&t, &t.bob, &carol).await;
+            assert!(protected.is_none_or(|(cg, value)| cg >= 4 && value != Allow));
+        }
         t.close(vec![c, d]).await;
     }
 }
@@ -10248,7 +10297,10 @@ async fn phone_ends_with(t: &Team, phone: &Member, last: (u64, rtk_proto::Deriva
         assert_eq!(decision_of(t, member, &t.alice).await, Some(last));
     }
     // Nothing that was given up counts for what the phone itself does next.
-    let policy = phone.endpoint.default_derivative_policy(t.space).await;
+    let policy = phone
+        .endpoint
+        .default_derivative_policy(t.space, None)
+        .await;
     assert_eq!(policy.unwrap().project, last.1);
     p.close().await;
 }
@@ -10823,6 +10875,25 @@ async fn a_revocation_ends_what_comes_after_it_and_what_shares_its_capability() 
     let _ = t.bob_sends(GRANT, grant, |_| (), |_| ()).await;
     held(0).await;
 
+    // A late grant can reveal the common root even after all ordinary slots filled.
+    let earlier = rtk_types::Timestamp::from_millis(minted.as_millis() - 10_000);
+    let late = grants_andon_part(&t, bob, &dave, Some((earlier, 7))).await;
+    let ids = grant_in(&late).statement.revocation;
+    t.bob_revokes(vec![ids[1].clone()]).await.unwrap();
+    t.caught_up(&all).await;
+    for member in all {
+        member
+            .endpoint
+            .fill_grant_reservation(t.space)
+            .await
+            .unwrap();
+    }
+    t.bob_sends(GRANT, late, |_| (), |_| ()).await.unwrap();
+    held(0).await;
+    for member in all {
+        let policy = member.endpoint.managed_policy(t.space).await.unwrap();
+        assert!(policy.revoked.contains_key(&ids[0]));
+    }
     let (erin, e) = person(&t, 13_924, &all).await;
     t.admit(&erin).await;
     t.confirmed(&erin).await;

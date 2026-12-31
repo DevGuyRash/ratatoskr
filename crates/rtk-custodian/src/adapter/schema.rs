@@ -14,6 +14,23 @@ use std::collections::BTreeMap;
 /// Parameters of one use, as `rtk_proto::UseRequest::parameters` carries them.
 pub type ParamMap = BTreeMap<String, Parameter>;
 
+/// The digest of one exact use: the secret, the use's name and everything it signs, content by its
+/// digest. An attempt commits to it (§10.3), and the custodian compares the use it is asked for.
+/// The reservation of a provider call is left out: it is made after the attempt, and the
+/// custodian checks it itself.
+pub fn use_digest(
+    handle: rtk_types::SecretHandleId,
+    name: &str,
+    parameters: &ParamMap,
+) -> Result<[u8; 32]> {
+    let signed: BTreeMap<&String, &Parameter> = parameters
+        .iter()
+        .filter(|(name, _)| *name != "reservation_sha256")
+        .collect();
+    rtk_proto::tagged_digest("ratatoskr.custody.exact-use/1", &(handle, name, signed))
+        .map_err(|_| Outcome::Malformed.into())
+}
+
 /// Kinds of bound-use adapter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AdapterKind {

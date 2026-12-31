@@ -12,6 +12,22 @@ pub enum CryptoProfile {
     Standard,
     LongTermConfidential,
 }
+impl From<CryptoProfile> for rtk_types::CryptoProfile {
+    fn from(profile: CryptoProfile) -> Self {
+        match profile {
+            CryptoProfile::Standard => Self::Standard,
+            CryptoProfile::LongTermConfidential => Self::LongTermConfidential,
+        }
+    }
+}
+impl From<rtk_types::CryptoProfile> for CryptoProfile {
+    fn from(profile: rtk_types::CryptoProfile) -> Self {
+        match profile {
+            rtk_types::CryptoProfile::Standard => Self::Standard,
+            rtk_types::CryptoProfile::LongTermConfidential => Self::LongTermConfidential,
+        }
+    }
+}
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum HistoryPolicy {
@@ -234,6 +250,7 @@ pub struct ExtensionRuntimeEvidence {
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum SuccessorAction {
+    Prepare,
     Sign,
     Verify,
     Publish,

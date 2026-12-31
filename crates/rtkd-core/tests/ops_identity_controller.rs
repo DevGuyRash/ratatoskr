@@ -3771,9 +3771,7 @@ async fn a_device_carries_a_proposal_it_received_in_one_space_into_its_others() 
     let shared = d_runtime
         .endpoint()
         .create_space(
-            d_runtime
-                .release_template(rtk_policy::SpaceTemplate::Team)
-                .unwrap(),
+            rtk_policy::TemplateDocument::builtin(rtk_policy::SpaceTemplate::Team),
             rtk_sdk::SpaceKind::Group,
         )
         .await
@@ -3887,9 +3885,7 @@ async fn a_device_carries_an_open_proposal_into_a_space_it_joins_later() {
     let space = d_runtime
         .endpoint()
         .create_space(
-            d_runtime
-                .release_template(rtk_policy::SpaceTemplate::Team)
-                .unwrap(),
+            rtk_policy::TemplateDocument::builtin(rtk_policy::SpaceTemplate::Team),
             rtk_sdk::SpaceKind::Group,
         )
         .await
@@ -5458,9 +5454,7 @@ async fn a_re_issuance_of_a_principal_with_no_device_left_reaches_its_spaces() {
         let space = owner
             .endpoint()
             .create_space(
-                owner
-                    .release_template(rtk_policy::SpaceTemplate::Team)
-                    .unwrap(),
+                rtk_policy::TemplateDocument::builtin(rtk_policy::SpaceTemplate::Team),
                 rtk_sdk::SpaceKind::Group,
             )
             .await
@@ -5958,9 +5952,7 @@ async fn a_linked_device_rotates_its_key_and_authenticates_with_it_through_kt() 
     let space = d_runtime
         .endpoint()
         .create_space(
-            d_runtime
-                .release_template(rtk_policy::SpaceTemplate::Team)
-                .unwrap(),
+            rtk_policy::TemplateDocument::builtin(rtk_policy::SpaceTemplate::Team),
             rtk_sdk::SpaceKind::Group,
         )
         .await
@@ -7477,6 +7469,7 @@ async fn maintenance_upgrades_a_legacy_membership_before_device_loss() {
     let a = api::Api::start(daemon.dir.path(), daemon.runtime.clone()).await;
     let view = api::completed(
         a.call::<ops::SpaceCreate>(&SpaceCreateRequest {
+            external_rejoin: false,
             name: "legacy-membership".into(),
             template: "template.solo".parse().unwrap(),
             confidentiality: rtk_types::Confidentiality::Sealed,

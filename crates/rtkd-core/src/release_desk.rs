@@ -767,6 +767,16 @@ pub async fn publish_operator(
     let directory = line(state, &trust.origin)?;
     let key = own_log_key(state, &trust)?;
     let (mut log, heads, last) = replay(&directory, &trust.origin)?;
+    let mut leaves = Vec::new();
+    rtk_kt::LogStore::visit_leaves(
+        &SqliteStore::open(directory.join("log.db")).map_err(domain)?,
+        &trust.origin,
+        &mut |leaf| {
+            leaves.push(leaf.to_vec());
+            Ok(())
+        },
+    )
+    .map_err(domain)?;
     let log_index = if last.as_deref() == Some(digest.as_slice()) {
         log.head().size - 1
     } else {
@@ -787,6 +797,7 @@ pub async fn publish_operator(
             inclusion_proof: log.inclusion(log_index).map_err(domain)?,
         },
         consistency: consistency_proofs(&log, &heads)?,
+        earlier: rtk_broker::earlier_entries(&log, &leaves, log_index).map_err(domain)?,
     };
     std::fs::write(output, rtk_codec::to_vec(&release).map_err(domain)?)?;
     Ok(())

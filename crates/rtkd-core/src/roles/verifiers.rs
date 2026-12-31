@@ -181,7 +181,7 @@ async fn open(state: &Path, gateway: bool, pins: &Installation) -> Result<Custod
         conformance: custody::user_install(SystemClock.now(), [0; 32]),
         cells: rtk_custodian::CellBackend::Unavailable,
         rng: Box::new(rtk_crypto::OsRng),
-        gate_minted_lifetime: CustodianConfig::DEFAULT_GATE_MINTED_LIFETIME,
+        bounds: Default::default(),
         designations: rtk_custodian::Designations::load(&dir).map_err(domain)?,
         reviewed_adapters: Default::default(),
     })

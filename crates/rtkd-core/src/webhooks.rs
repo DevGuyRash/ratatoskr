@@ -519,7 +519,8 @@ pub(crate) async fn shared_secret(
 /// This endpoint uses a webhook's secret itself, and a custodian it can drive refuses every such
 /// use (§7.11, §17.5): say so before anyone is told of a webhook that could never work.
 pub(crate) async fn usable_custody(context: &DispatchContext) -> Result<()> {
-    let classes = context.current_classes().await;
+    // Whoever asks for the webhook, the daemon signs its deliveries.
+    let classes = context.own().current_classes().await;
     if classes.custodian == rtk_types::CustodianClass::Sc3
         || classes.enforcement == rtk_types::EnforcementClass::X0
     {
@@ -577,6 +578,28 @@ impl Egress {
     fn id(&self) -> RegistrationId {
         self.registration.config().id
     }
+    fn source(&self) -> String {
+        format!(
+            "ratatoskr:principal/{}",
+            self.registration.config().registrant
+        )
+    }
+    /// What a sink that is a Ratatoskr deployment itself registers this sender with (§25 E4), signed
+    /// by `signer`. Encrypted events have no signed time that such a sink could read, so there is no
+    /// profile of them.
+    pub(crate) fn sender_profile(
+        &self,
+        signer: &rtk_crypto::SigningKey,
+    ) -> Result<Option<rtk_webhooks::ingest::Published>> {
+        if self.age_recipient.is_some() {
+            return Ok(None);
+        }
+        let mode = self.registration.config().signing_mode;
+        rtk_webhooks::ingest::SenderProfile::ratatoskr(self.source(), mode)
+            .publish(signer)
+            .map(Some)
+            .map_err(domain)
+    }
     fn event_path(&self, state: &Path, event: &EventId) -> Result<PathBuf> {
         let name = data_encoding::HEXLOWER.encode(&rtk_crypto::sha256(event.as_str().as_bytes()));
         Ok(directory(state)?.join(format!("{}-{name}.event", self.id().to_bare_string())))
@@ -608,11 +631,25 @@ impl WebhookWorker {
         context: Arc<DispatchContext>,
         gate: G,
     ) -> Self {
+        Self::serving(context, gate, true)
+    }
+    /// The same for a local agent of an installation, whose own worker has the listener for both.
+    pub(crate) fn start_for_agent<G: rtk_bridges::transport::Gate + 'static>(
+        context: Arc<DispatchContext>,
+        gate: G,
+    ) -> Self {
+        Self::serving(context, gate, false)
+    }
+    fn serving<G: rtk_bridges::transport::Gate + 'static>(
+        context: Arc<DispatchContext>,
+        gate: G,
+        listens: bool,
+    ) -> Self {
         let stop = CancellationToken::new();
         let stopping = stop.clone();
         let task = tokio::spawn(async move {
             tokio::select! {
-                () = run(context.clone(), Arc::new(gate), stopping.clone()) => {}
+                () = run(context.clone(), Arc::new(gate), listens, stopping.clone()) => {}
                 () = retire_pings(&context) => {}
             }
         });
@@ -659,6 +696,7 @@ async fn retire_pings(context: &DispatchContext) {
 async fn run<G: rtk_bridges::transport::Gate + 'static>(
     context: Arc<DispatchContext>,
     gate: Arc<G>,
+    listens: bool,
     stop: CancellationToken,
 ) {
     let compute = match compute() {
@@ -684,7 +722,9 @@ async fn run<G: rtk_bridges::transport::Gate + 'static>(
             () = stop.cancelled() => break,
             _ = ticker.tick() => {}
         }
-        listener.keep(&context, &gate, &custody).await;
+        if listens {
+            listener.keep(&context, &gate, &custody).await;
+        }
         if let Err(error) = custody.tell_rejections(false).await {
             tracing::debug!(outcome = %error.outcome(), "rejected signatures not yet on record");
         }
@@ -814,20 +854,22 @@ async fn round(
         if hook.registration.challenge_due(now)
             && hook.registration.pending_challenge(now).is_none()
         {
-            challenge(&runtime, &mut hook.registration, now)?;
+            challenge(&runtime, &mut hook, now)?;
             changed = true;
         }
-        let verified = hook.registration.pending_challenge(now).is_none();
+        // The sink serves a token that names the new key before the old one stops signing. A delivery
+        // whose outcome nobody knows may still be sent again.
+        let unproven = hook.registration.rotation_pending();
         let oldest = hook
             .jobs
             .iter()
-            .filter(|job| job.state == JobState::Waiting)
+            .filter(|job| matches!(job.state, JobState::Waiting | JobState::Unknown))
             .map(|job| job.queued)
             .min();
         let before = hook.keys.len();
         hook.keys.retain(|key| {
             key.retired.is_none_or(|retired| {
-                !verified
+                unproven
                     || now < retired.saturating_add(defaults::RETRY_HORIZON)
                     || oldest.is_some_and(|queued| queued < retired)
             })
@@ -953,12 +995,17 @@ pub(crate) async fn registration_status(
 /// Challenge the sink's origin (§17.3): the owner serves the token it is shown there.
 pub(crate) fn challenge(
     runtime: &EndpointRuntime,
-    registration: &mut Registration,
+    hook: &mut Egress,
     now: Timestamp,
 ) -> Result<()> {
-    registration
+    let key = hook.keys.first().and_then(|key| match key.material {
+        Material::Ed25519 { public, .. } => Some(public),
+        Material::Shared(_) => None,
+    });
+    hook.registration
         .challenge(
             runtime.bridge_signer()?.as_ref(),
+            key,
             &mut rtk_crypto::OsRng,
             now,
         )
@@ -1019,10 +1066,10 @@ async fn settle(runner: &EffectRunner, carrier: SpaceId, job: &mut Job) -> Resul
         return Ok(standing);
     }
 }
-/// Drop this endpoint's own copies of what a finished delivery carried (PRD §8).
+/// Drop what a finished delivery carried: its file here, and its request on every device (PRD §8).
 async fn forget(
     context: &DispatchContext,
-    endpoint: &Endpoint,
+    runtime: &EndpointRuntime,
     carrier: SpaceId,
     hook: &Egress,
     job: &Job,
@@ -1032,22 +1079,35 @@ async fn forget(
         _ => {}
     }
     match job.request {
-        Some((request, _)) => drop_request(endpoint, carrier, request).await.map(drop),
+        Some((request, _)) => drop_request(runtime, carrier, request).await.map(drop),
         None => Ok(()),
     }
 }
-/// Drop the request that carries a message, which holds its words. Whether it was there: one never
-/// authored is not, nor is one still on its way.
-async fn drop_request(endpoint: &Endpoint, carrier: SpaceId, request: RequestId) -> Result<bool> {
-    let dropped = async {
-        let copy = endpoint.request_message(carrier, request).await?;
-        endpoint.burn_local(copy).await
+/// Drop the request that carries a message, which holds its words, here and on the member's other
+/// devices. Whether it was there: one never authored is not, nor is one still on its way.
+async fn drop_request(
+    runtime: &EndpointRuntime,
+    carrier: SpaceId,
+    request: RequestId,
+) -> Result<bool> {
+    let endpoint = runtime.endpoint();
+    let copy = match endpoint.request_message(carrier, request).await {
+        Ok(copy) => copy,
+        Err(SdkError::Outcome(Outcome::NotFound)) => return Ok(false),
+        Err(error) => return Err(domain(error)),
     };
-    match dropped.await {
-        Ok(()) | Err(SdkError::Outcome(Outcome::TargetBurned)) => Ok(true),
-        Err(SdkError::Outcome(Outcome::NotFound)) => Ok(false),
-        Err(error) => Err(domain(error)),
+    match endpoint.burn_local(copy).await {
+        Ok(()) | Err(SdkError::Outcome(Outcome::TargetBurned)) => {}
+        Err(error) => return Err(domain(error)),
     }
+    // They got it like any message of this member's, so the space has to say that it burned.
+    let devices = endpoint.space_info(carrier).await.map_err(domain)?.devices;
+    if devices.len() > 1 {
+        let burn = endpoint.request_burn(copy).await.map_err(domain)?;
+        let client = runtime.sequencer().await?;
+        client.burn(burn).await.map_err(domain)?;
+    }
+    Ok(true)
 }
 
 /// Drop what `job` carried, everywhere this endpoint keeps it, because `reason` says it is never to
@@ -1066,7 +1126,7 @@ async fn let_go(
     if let Some((request, _)) = job.request {
         runner.hand_over(carrier, request).await.map_err(domain)?;
     }
-    forget(context, endpoint, carrier, hook, &job).await?;
+    forget(context, runtime, carrier, hook, &job).await?;
     job.kept = false;
     job.at = endpoint.now();
     match settle(&runner, carrier, &mut job).await? {
@@ -1143,7 +1203,7 @@ async fn tidy(
         } else if expired {
             changed = true;
             let carrier = job.carrier(runtime).await?;
-            forget(context, endpoint, carrier, hook, &job).await?;
+            forget(context, runtime, carrier, hook, &job).await?;
             job.kept = false;
             kept.push(job);
         } else {
@@ -1157,7 +1217,7 @@ async fn tidy(
         let carries = |job: &Job| job.kept && job.request.is_some_and(|(held, _)| held == request);
         if !hook.jobs.iter().any(carries) {
             let dropped = match request_home(endpoint, request).await? {
-                Some(carrier) => drop_request(endpoint, carrier, request).await?,
+                Some(carrier) => drop_request(runtime, carrier, request).await?,
                 None => false,
             };
             // A request nobody sequenced by now expired long ago.
@@ -1193,7 +1253,7 @@ pub(crate) async fn authorized(
         return Err(Outcome::PolicyDenied);
     }
     endpoint
-        .require_fresh_authority()
+        .require_fresh_authority_in(space)
         .await
         .map_err(|error| error.outcome())
 }
@@ -1382,7 +1442,7 @@ impl Round<'_> {
         };
         let authority = authority.and(
             endpoint
-                .require_fresh_authority()
+                .require_fresh_authority_in(config.space)
                 .await
                 .map_err(|e| e.outcome()),
         );
@@ -1551,7 +1611,7 @@ impl Round<'_> {
             )
             | (_, EffectStanding::Done) => {
                 tracing::debug!(registration = %id, "webhook-delivered");
-                forget(self.context, self.endpoint(), carrier, hook, &job).await?;
+                forget(self.context, &self.runtime, carrier, hook, &job).await?;
                 hook.delivered(self.endpoint(), carrier, &job).await?;
                 hook.jobs.remove(index);
                 store(state, hook)
@@ -1677,7 +1737,7 @@ impl Round<'_> {
                 .saturating_add(1);
             job.arrived.push(request);
         }
-        drop_request(self.endpoint(), carrier, request)
+        drop_request(&self.runtime, carrier, request)
             .await
             .map(drop)
     }
@@ -1808,10 +1868,7 @@ impl Plan {
         FrozenEvent::egress(
             EgressEvent {
                 id: self.event.clone(),
-                source: &format!(
-                    "ratatoskr:principal/{}",
-                    hook.registration.config().registrant
-                ),
+                source: &hook.source(),
                 created: self.created,
                 message: self.message,
                 ledger,
@@ -1943,6 +2000,38 @@ impl Sink<'_> {
         store(state, &hook)?;
         Ok(event)
     }
+    /// Recovery checks the commitment before call(), without freezing a new event.
+    fn prepared_event(&self) -> Result<&FrozenEvent> {
+        if let Some(event) = self.prepared.get() {
+            return Ok(event);
+        }
+        let digest = self
+            .job
+            .digest
+            .ok_or_else(|| Error::malformed("missing webhook digest"))?;
+        let restored = restore_event(self.hook, &self.round.context.state_dir, self.job, digest)?;
+        Ok(self.prepared.get_or_init(|| restored))
+    }
+    /// The use of the shared secret that delivers `event`.
+    fn wanted(&self, event: &FrozenEvent) -> Option<BoundUse> {
+        let config = self.hook.registration.config();
+        let sink = rtk_net::Destination::parse(&config.sink_url).ok()?;
+        let mut parameters = vec![
+            ("path", Parameter::Text(path(&sink).to_owned())),
+            ("msg_id", Parameter::Text(event.id().as_str().to_owned())),
+        ];
+        let operation = delivery_use(&config.stance);
+        if operation == "deliver_event" {
+            let repeat = config.stance == Stance::DuplicateTolerant;
+            parameters.push(("repeat", Parameter::Boolean(repeat)));
+        }
+        Some(BoundUse::new(
+            "webhook-v1",
+            operation,
+            parameters,
+            event.bytes().to_vec(),
+        ))
+    }
     /// A `compat-hmac` delivery: the custodian signs the whole event with the shared secret and
     /// sends it, and says only what the sink answered (§7.11 "Where the output goes").
     async fn through_custody(
@@ -1955,25 +2044,14 @@ impl Sink<'_> {
         slot: rtk_webhooks::workers::Permit,
     ) -> CallResult {
         let round = self.round;
-        let config = self.hook.registration.config();
         let Some(custody) = round.custody else {
             self.stopped(Outcome::CapabilityAbsent);
             return CallResult::NotSent;
         };
-        let Ok(sink) = rtk_net::Destination::parse(&config.sink_url) else {
+        let Some(wanted) = self.wanted(event) else {
             self.stopped(Outcome::Malformed);
             return CallResult::NotSent;
         };
-        let mut parameters = vec![
-            ("path", Parameter::Text(path(&sink).to_owned())),
-            ("msg_id", Parameter::Text(event.id().as_str().to_owned())),
-        ];
-        let operation = delivery_use(&config.stance);
-        if operation == "deliver_event" {
-            let repeat = config.stance == Stance::DuplicateTolerant;
-            parameters.push(("repeat", Parameter::Boolean(repeat)));
-        }
-        let wanted = BoundUse::new("webhook-v1", operation, parameters, event.bytes().to_vec());
         let Ok(policy) = round.context.config.webhooks() else {
             return CallResult::NotSent;
         };
@@ -2063,36 +2141,31 @@ impl ExternalSystem for Sink<'_> {
         ledger: LedgerId,
         args: &[u8],
     ) -> rtk_sdk::Result<Option<rtk_proto::WebhookEvidence>> {
-        let event = self
-            .frozen(ledger, args)
-            .map_err(|e| SdkError::Outcome(e.outcome()))?;
+        let event = match self.prepared.get() {
+            Some(event) => event,
+            None => {
+                let frozen = self
+                    .frozen(ledger, args)
+                    .map_err(|e| SdkError::Outcome(e.outcome()))?;
+                self.prepared.get_or_init(|| frozen)
+            }
+        };
         let evidence = rtk_proto::WebhookEvidence {
             payload_digest: event.digest(),
             internal_exception: self.hook.registration.internal_exception().is_some(),
         };
-        self.prepared
-            .set(event)
-            .map_err(|_| SdkError::Outcome(Outcome::CasConflict))?;
         Ok(Some(evidence))
+    }
+    async fn uses(&self, _: Option<LedgerId>, _: &str, _: &[u8]) -> Option<[u8; 32]> {
+        let handle = self.hook.shared()?;
+        self.wanted(self.prepared_event().ok()?)?.digest(handle)
     }
     async fn call(&self, permit: &EffectPermit, _: &str, _: &[u8]) -> CallResult {
         let round = self.round;
         let config = self.hook.registration.config();
         let shared = self.hook.shared();
         let prepared = async {
-            // A resumed, already journaled attempt skips preparation.
-            let event = match self.prepared.get() {
-                Some(event) => event,
-                None => {
-                    let digest = self
-                        .job
-                        .digest
-                        .ok_or_else(|| Error::malformed("missing webhook digest"))?;
-                    let restored =
-                        restore_event(self.hook, &round.context.state_dir, self.job, digest)?;
-                    self.prepared.get_or_init(|| restored)
-                }
-            };
+            let event = self.prepared_event()?;
             let signers = if shared.is_some() {
                 Vec::new()
             } else {

@@ -63,7 +63,7 @@ const LOG_PAGE: usize = 128;
 /// How far this broker's clock may have been set back for the journal's times to go on from the
 /// last entry. A last entry later than that was dated by a clock that was wrong, and going on from
 /// it would date everything until then in the future.
-const SET_BACK: rtk_types::DurationMs = rtk_types::DurationMs::from_hours(1);
+const SET_BACK: rtk_types::DurationMs = rtk_types::defaults::CLOCK_LEAD;
 /// The devices of a principal whose admission evidence one peer journal read carries, and that
 /// the principal's home broker checks.
 const EVIDENCE: usize = 8;
@@ -281,7 +281,7 @@ fn announced_device(
         return None;
     };
     (certificate.statement.principal == principal
-        && announcement.statement.proposed_at <= at
+        && !announcement.statement.proposed_at.is_ahead_of(at)
         && code.check(certificate).is_ok()
         && rtk_identity::RecoveryAnnouncement::of_recovered(
             announcement,
@@ -468,6 +468,7 @@ impl Recoveries {
         principal: rtk_types::PrincipalId,
         at: rtk_types::Timestamp,
         listed: &[rtk_proto::DeviceCertificate],
+        directory: Option<&rtk_kt::KtEntry>,
     ) -> BrokerResult<(
         &'a Signed<rtk_proto::DeviceCertificate>,
         &'a rtk_identity::SpentCode,
@@ -486,7 +487,8 @@ impl Recoveries {
         {
             return Err(BrokerError::refused(Outcome::DeviceDuplicate));
         }
-        if self.unusable
+        let rotation = &code.rotation.statement;
+        if (self.unusable && rotation.role.is_none())
             || self
                 .checked
                 .as_ref()
@@ -495,14 +497,23 @@ impl Recoveries {
             return Err(BrokerError::refused(Outcome::PolicyInputStale));
         }
         // Older directory publications left the first code to the authority.
-        let in_force = match self.codes.current() {
-            Some(held) => held == code.signer,
-            None => !self
-                .changes
-                .iter()
-                .any(|change| made_with(change, &code.signer)),
+        let in_force = if let Some(role) = &rotation.role {
+            // A role is independent of the code. Its temporary delegate never becomes
+            // the code in force and may be used only for this exact announcement.
+            let action =
+                rtk_identity::RecoveryAction::Admit(Box::new(certificate.statement.clone()));
+            self.checked.is_some()
+                && directory.and_then(|entry| recovery_delegate(entry, role, &action, at))
+                    == Some(code.signer)
+        } else {
+            match self.codes.current() {
+                Some(held) => held == code.signer,
+                None => !self
+                    .changes
+                    .iter()
+                    .any(|change| made_with(change, &code.signer)),
+            }
         };
-        let rotation = &code.rotation.statement;
         if in_force
             && rotation.old_key.is_none_or(|old| old == code.signer)
             && rotation.new_key != code.signer
@@ -576,15 +587,21 @@ impl Recoveries {
                 {
                     return;
                 }
-                if let Some(held) = settlement {
-                    self.settled.insert(held.removed());
-                }
                 if self.codes.may_follow(statement) && self.codes.has_room(self.announced.len()) {
                     self.codes.record(statement, index);
-                    if settlement.is_none() {
+                    if let Some(held) = settlement {
+                        self.settled.insert(held.removed());
+                    } else {
                         self.brought.push((statement.new_key, by));
                     }
                     waiting.wake([Awaits::Code(statement.new_key)]);
+                } else if let Some(held) = settlement {
+                    rtk_env::log::note!(
+                        Refused,
+                        rtk_env::log::Step::Admission,
+                        "settlement requires a fresh recovery signer",
+                        principal = held.principal()
+                    );
                 }
             }
         }
@@ -653,6 +670,18 @@ impl Recoveries {
             }
         }
         keys
+    }
+
+    fn signed_objection(
+        &self,
+        announced: &Announced,
+        veto: &Signed<rtk_identity::DeviceControllerVeto>,
+    ) -> bool {
+        let key = veto.statement.signer;
+        announced.present.iter().any(|held| {
+            self.keys_since(held.device, held.device_key, announced.position)
+                .contains(&key)
+        }) && veto.verify(&key).is_ok()
     }
 
     /// The device that was there before `announced`, and the key of it that signed `signed`: the one
@@ -744,7 +773,14 @@ fn recorded(
     let first_code = history::first_binding(entries, &first.statement)
         .and_then(|(_, binding, alone)| alone.then_some(binding.statement.key));
     let index = rtk_identity::JournalIndex::of(entries);
-    let initial = history::History::listed(first, first_code, now, &index)?;
+    let initial = history::History::listed(
+        first,
+        first_code,
+        credential.objection_windows.clone(),
+        now,
+        &index,
+    )?
+    .with_credential(credential)?;
     let controllers = credential.controller_set.as_ref();
     let history = initial.follow(
         entries,
@@ -753,7 +789,7 @@ fn recorded(
         Some(root),
     )?;
     let set = &history.set;
-    let window = rtk_types::defaults::CONTROLLER_OBJECTION_WINDOW;
+    let windows = &credential.objection_windows;
     let mut found = Recoveries {
         codes: CodeHistory::new(set.recovery_key()),
         unusable: first_code.is_none(),
@@ -768,7 +804,7 @@ fn recorded(
             bindings: &[],
             kt_head_at: now,
             kt_max_staleness: rtk_types::defaults::KT_MAX_STALENESS,
-            window,
+            windows,
             suspect: &[],
             recorded: &[],
             verifier: None,
@@ -780,7 +816,7 @@ fn recorded(
             .is_some_and(|code| state.void_codes.contains(&code));
         state.recoveries
     } else {
-        rtk_identity::replay_recoveries(entries, owner, set, Some(root), window, now)?
+        rtk_identity::replay_recoveries(entries, owner, set, Some(root), windows, now)?
     };
     for entry in &history.facts.chain {
         let cert = &entry.certificate.statement;
@@ -877,8 +913,12 @@ where
     J: JournalStore + Clone + 'static,
 {
     use rtk_identity::{DeviceSetChange, IdentityRecord, RecoveryEventKind};
-    let window = rtk_types::defaults::CONTROLLER_OBJECTION_WINDOW;
     let directory = crate::kt::held(shared, principal).await?;
+    let windows = directory
+        .as_ref()
+        .and_then(|directory| directory.credentials.first())
+        .map(|credential| credential.objection_windows.clone())
+        .unwrap_or_default();
     let mut entries = Vec::new();
     let mut admissions = std::collections::HashSet::new();
     let mut first_spend = None;
@@ -954,9 +994,8 @@ where
             .ok_or_else(|| BrokerError::refused(Outcome::PolicyInputStale))?;
         let trust = crate::org_root::trust(shared, credential.org).await?;
         let (root, _) = trust.current()?;
-        let now = entries
-            .last()
-            .map_or(shared.now(), |entry| shared.now().max(entry.sequenced_at));
+        // A receipt dated before a clock correction cannot advance an objection deadline.
+        let now = shared.now();
         let entries = rtk_identity::recertified(&entries, principal, |cert, time| {
             root.vouched(cert, time).is_ok()
         });
@@ -1014,11 +1053,10 @@ where
         Some((_, binding, alone)) => alone.then_some(binding.statement.key),
         None => first_spend,
     };
-    let now = entries
-        .last()
-        .map_or(shared.now(), |last| last.sequenced_at.max(shared.now()));
-    let applied = rtk_identity::history::listed_changes(principal, &base, code, &entries, now)
-        .map_err(|error| BrokerError::from_outcome(&error))?;
+    let now = shared.now();
+    let applied =
+        rtk_identity::history::listed_changes(principal, &base, code, &windows, &entries, now)
+            .map_err(|error| BrokerError::from_outcome(&error))?;
     let mut applied = applied.into_iter().peekable();
     let mut found = Recoveries::default();
     if binding.is_some() {
@@ -1039,7 +1077,7 @@ where
                         .digest()
                         .is_ok_and(|digest| digest == target)
                     && match &record {
-                        IdentityRecord::DeviceVeto(veto) => found.signer(announced, veto).is_some(),
+                        IdentityRecord::DeviceVeto(veto) => found.signed_objection(announced, veto),
                         IdentityRecord::RecoveryVeto(veto) => found
                             .codes
                             .current()
@@ -1076,7 +1114,7 @@ where
                     announcement.statement.org,
                     announcement.statement.proposed_at,
                     at,
-                    window,
+                    windows.at(at),
                 ) else {
                     continue;
                 };
@@ -1210,7 +1248,7 @@ where
                 .announced
                 .iter()
                 .find(of)
-                .filter(|announced| recoveries.signer(announced, &veto).is_some())
+                .filter(|announced| recoveries.signed_objection(announced, &veto))
                 .ok_or_else(refused)?;
             if now >= announced.event.window_ends() {
                 return Err(expired());
@@ -1278,6 +1316,19 @@ where
     Ok(vec![IdentityLogEntry { receipt, event }])
 }
 
+fn recovery_delegate(
+    entry: &rtk_kt::KtEntry,
+    role: &rtk_identity::RecoveryRoleUse,
+    action: &rtk_identity::RecoveryAction,
+    at: rtk_types::Timestamp,
+) -> Option<rtk_crypto::VerifyingKey> {
+    let initial = entry.credentials.first()?.controller_set.as_ref()?;
+    let grant = role
+        .required_role(entry.principal, action, at, initial)
+        .ok()?;
+    entry.holds_role(&grant).then_some(role.mandate.delegate)
+}
+
 /// The devices of `principal` that the log or its journal names and nobody removed, where `record`, about
 /// to be journaled `at`, announces a recovery by code: they are the ones that may object (§4.6). The log
 /// follows the journal, so a device let in just before is in the journal alone, among them one that
@@ -1295,13 +1346,16 @@ where
     // Only a complete log can establish that the proposed key has never been listed.
     crate::kt::refresh(shared).await?;
     shared.kt.require_complete()?;
-    let listed = shared
-        .kt
-        .entry(principal)?
-        .map(|entry| entry.devices)
-        .unwrap_or_default();
+    let directory = shared.kt.entry(principal)?;
     let known = recoveries(shared, principal).await?;
-    known.recovery(record, principal, at, &shared.kt.device_history(principal)?)?;
+    known.recovery(
+        record,
+        principal,
+        at,
+        &shared.kt.device_history(principal)?,
+        directory.as_ref(),
+    )?;
+    let listed = directory.map(|entry| entry.devices).unwrap_or_default();
     let mut present: Vec<rtk_proto::DeviceCertificate> = Vec::new();
     let legacy = listed.iter().filter(|_| known.checked.is_none());
     for held in legacy.chain(&known.admitted) {
@@ -1361,6 +1415,32 @@ where
         Ok(Some(rtk_identity::IdentityEvent::Record(record))) => Some(record),
         _ => None,
     };
+    if let Some(rtk_identity::IdentityRecord::DeviceSet(
+        rtk_identity::DeviceSetChange::RecoveryRotated { rotation, .. },
+    )) = &record
+        && let Some(proof) = &rotation.statement.controllers
+        && !proof.grants.is_empty()
+    {
+        let entry = crate::kt::held(shared, principal)
+            .await?
+            .ok_or_else(|| BrokerError::refused(Outcome::PolicyInputStale))?;
+        let now = shared.now();
+        if entry.controller_set.as_ref() != Some(&proof.set)
+            || proof.grants.iter().any(|grant| {
+                !grant.role().is_ok_and(|role| {
+                    role.valid_from <= now && now < role.expires && entry.holds_role(&role)
+                })
+            })
+        {
+            rtk_env::log::note!(
+                Refused,
+                rtk_env::log::Step::Admission,
+                "handover lacks a current controller grant",
+                principal
+            );
+            return Err(BrokerError::refused(Outcome::PolicyDenied));
+        }
+    }
     // Whom the code admitted comes in with its announcement alone.
     if let Some(rtk_identity::IdentityRecord::DeviceSet(rtk_identity::DeviceSetChange::Admitted {
         certificate,
@@ -1377,6 +1457,55 @@ where
         record,
         Some(rtk_identity::IdentityRecord::Recertified { .. })
     );
+    // Unauthenticated objections must never be amplified into work for every
+    // reader. Removed devices use the separate historical appeal.
+    let candidate = match &record {
+        Some(rtk_identity::IdentityRecord::DeviceVeto(veto)) if principal == caller.principal => {
+            let veto = veto.clone();
+            let key = caller.key;
+            Some(
+                crate::space::run_compute(shared, move || {
+                    Ok(veto.statement.signer == key && veto.verify(&key).is_ok())
+                })
+                .await?,
+            )
+        }
+        Some(rtk_identity::IdentityRecord::RecoveryVeto(veto)) if principal == caller.principal => {
+            let key = recoveries(shared, principal).await?.codes.current();
+            let veto = veto.clone();
+            let entry = if veto.statement.role.is_some() {
+                crate::kt::held(shared, principal).await?
+            } else {
+                None
+            };
+            let now = shared.now();
+            Some(
+                crate::space::run_compute(shared, move || {
+                    let signer = if let Some(role) = veto.statement.role.as_ref() {
+                        entry.as_ref().and_then(|entry| {
+                            let action =
+                                rtk_identity::RecoveryAction::Object(veto.statement.change);
+                            recovery_delegate(entry, role, &action, now)
+                        })
+                    } else {
+                        key
+                    };
+                    Ok(signer.is_some_and(|key| veto.verify(&key).is_ok()))
+                })
+                .await?,
+            )
+        }
+        _ => None,
+    };
+    if candidate == Some(false) {
+        rtk_env::log::note!(
+            Refused,
+            rtk_env::log::Step::Journal,
+            "objection signature does not match the submitting device or current recovery signer",
+            principal
+        );
+        return Err(BrokerError::refused(Outcome::SignatureInvalid));
+    }
     let by_code = record.is_some_and(|record| record.is_recovery_by_code());
     let own = principal == caller.principal;
     if by_code
@@ -1416,7 +1545,8 @@ where
     let mut revokes = None;
     if !shared.journals.is_revoked(principal, device).await? {
         let target = rtk_proto::RevocationTarget::Device { principal, device };
-        crate::authority::may_revoke(shared, caller, &target, None).await?;
+        crate::authority::may_revoke(shared, caller, &target, removal.statement.ground.clone())
+            .await?;
         revokes = Some(caller.credential.clone());
     }
     journal_locked(shared, principal, &submit.event, revokes).await

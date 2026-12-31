@@ -199,6 +199,7 @@ async fn declarations(
             },
             stance,
             signing_keys: Vec::new(),
+            sender_profile: None,
             callback_url: None,
             declaration: Some(declared),
             secret: None,
@@ -342,6 +343,7 @@ fn transport(space: SpaceId, status: MemberHookStatus) -> Result<Observed> {
         stance: WebhookStance::E3AtMostOnce,
         internal_exception: status.internal_exception,
         signing_keys: Vec::new(),
+        sender_profile: None,
         callback_url: None,
         declaration: None,
         secret: None,
@@ -385,6 +387,11 @@ pub(super) async fn check_registration<'a>(
     if !rights.iter().any(|held| held.covers(&required)) {
         return Err(Error::denied("webhook registration authority"));
     }
+    // A registration starts on authority that is known to be current, or not at all (PRD §5.1).
+    endpoint
+        .require_fresh_authority_in(input.space)
+        .await
+        .map_err(domain)?;
     if input.kind == WebhookKind::MemberDelivery {
         return member_destination(input, endpoint.device(), endpoint.now()).map(Some);
     }

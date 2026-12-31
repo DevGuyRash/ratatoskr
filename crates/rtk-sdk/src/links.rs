@@ -971,6 +971,23 @@ pub(crate) fn resolve_sources(
     })
 }
 
+/// Re-open the exact copy this creator committed to when making a projection ticket.
+pub(crate) fn projection_seed(
+    ctx: &Ctx<'_>,
+    link: LinkId,
+) -> Result<Option<crate::ExportSelection>> {
+    let held = saved(ctx, link)?;
+    let Some(digest) = crate::join_link::projection(&held.draft) else {
+        return Ok(None);
+    };
+    let join = held.input.join.as_ref().ok_or(Outcome::TargetMismatch)?;
+    let manifest = projected(ctx, held.input.space, join)?.ok_or(Outcome::TargetMismatch)?;
+    if crate::join_link::manifest_digest(&manifest)? != digest {
+        return Err(Outcome::TargetMismatch.into());
+    }
+    Ok(Some(manifest.statement.selection))
+}
+
 /// The manifest of the projection a join link opens, as this endpoint made it.
 fn projected(
     ctx: &Ctx<'_>,
@@ -1805,9 +1822,8 @@ impl CreationSystem<'_> {
                     .map_err(mapped)?;
                 let declaration = active.declaration().clone();
                 let pass = passphrase(private_get(ctx, PASSPHRASE, link)?)?;
-                let options = pass
-                    .as_ref()
-                    .map(|pass| (pass, rtk_crypto::Argon2Params::DEFAULT));
+                let cost = rtk_crypto::Argon2Params::chosen(&ctx.bounds()?);
+                let options = pass.as_ref().map(|pass| (pass, cost));
                 let fragment =
                     rtk_links::urls::Fragment::generate(rtk_net::Origin::parse(&state.origin)?);
                 // An L3 link's factor is a generated credential the gateway checks; no box is

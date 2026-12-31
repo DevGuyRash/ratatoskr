@@ -340,6 +340,7 @@ async fn device_removal_requires_the_principals_live_device() {
     let (human, key) = f.enroll(&a, 70, PrincipalKind::Human).await;
     let (other, other_key) = f.enroll(&a, 71, PrincipalKind::Human).await;
     let removal = rtk_identity::DeviceSetRemoval {
+        ground: None,
         principal: human.credential.statement.principal_id,
         device: human.certificate.statement.device,
         removed_at: f.clock.now(),
@@ -358,6 +359,7 @@ async fn device_removal_requires_the_principals_live_device() {
         .await
         .unwrap();
     let recovery_removal = rtk_identity::DeviceSetRecoveryRemoval {
+        role: None,
         principal: other.credential.statement.principal_id,
         device: other.certificate.statement.device,
         removed_at: f.clock.now(),

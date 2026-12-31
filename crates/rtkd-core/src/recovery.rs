@@ -43,7 +43,7 @@ use rtk_identity::{
 };
 use rtk_proto::{Admitter, ControllerSet, DeviceCertificate, Signed};
 use rtk_sdk::{RecoverySetupDecision, TypedDecision};
-use rtk_types::{ClientClass, DurationMs, HasOutcome, KeyCustody, Outcome, PrincipalId, Timestamp};
+use rtk_types::{ClientClass, HasOutcome, KeyCustody, Outcome, PrincipalId, Timestamp};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{path::Path, time::Duration};
 use zeroize::Zeroizing;
@@ -247,7 +247,7 @@ fn text<T: Serialize>(value: &T) -> Result<String> {
 
 /// What a person is told wherever they recover: only their own devices and backups say whom they had
 /// blocked (§12.9), and the server cannot give that back.
-pub(crate) const BLOCKS_GONE: &str = "Whom you had blocked is known only to devices you still have and to your backups. If you have neither, your blocks are gone: people you had blocked can reach you again as anybody can whom you never decided about. Restore a backup, or block them again with `rtk consent block`.";
+pub(crate) const RECOVERY_CONSENT: &str = "Only surviving devices and backups know whom you blocked. On the recovered device contact, admission, dispatch, secrets, wakes, mentions and reply notifications stay closed until a controller approves `rtk consent reset`. Restore your backup or repeat your blocks before approving. Without a copy you must enter the names again.";
 
 /// What the person keeps. Whoever holds it can take over the identity, and it says so (§4.6).
 fn sheet(principal: PrincipalId, code: &[u8; CODE_BYTES]) -> serde_json::Value {
@@ -616,26 +616,64 @@ pub(crate) async fn typed_code(input: &mut DeviceInput) -> Result<Zeroizing<[u8;
 
 /// Where the code in force comes from: the person types it, or their security key opened it
 /// ([`crate::recovery_key`]).
+struct RoleSigner {
+    agent: crate::external_signing::Agent,
+    grant: rtk_api::dto::KeyBindRequest,
+}
+
 enum CurrentSigner {
+    Role(RecoveryCode, Box<RoleSigner>),
     Code(RecoveryCode),
     Hardware(rtk_crypto::SigningKey),
 }
 impl CurrentSigner {
+    async fn mandate(
+        &self,
+        action: rtk_identity::RecoveryAction,
+        next: Option<VerifyingKey>,
+    ) -> Result<Option<Box<rtk_identity::RecoveryRoleUse>>> {
+        let Self::Role(_, role) = self else {
+            return Ok(None);
+        };
+        let mandate = rtk_identity::RecoveryMandate {
+            authorization: role.grant.statement.decode().map_err(domain)?,
+            evidence: role.grant.evidence.decode().map_err(domain)?,
+            action,
+            delegate: self.verifying_key(),
+            next,
+        };
+        let signature = role
+            .agent
+            .detached(rtk_identity::RECOVERY_MANDATE, &mandate)
+            .await?;
+        rtk_env::log::note!(
+            Info,
+            rtk_env::log::Step::Admission,
+            "external recovery action signed",
+            principal = mandate.authorization.statement.principal
+        );
+        Ok(Some(Box::new(rtk_identity::RecoveryRoleUse {
+            mandate,
+            signature,
+        })))
+    }
+
     fn verifying_key(&self) -> VerifyingKey {
         match self {
-            Self::Code(code) => code.verifying_key(),
+            Self::Code(code) | Self::Role(code, _) => code.verifying_key(),
             Self::Hardware(key) => key.verifying_key(),
         }
     }
     fn sign<T: rtk_proto::Statement>(&self, value: &T) -> Result<rtk_crypto::Signature> {
         match self {
-            Self::Code(code) => code.sign(value).map_err(domain),
+            Self::Code(code) | Self::Role(code, _) => code.sign(value).map_err(domain),
             Self::Hardware(key) => key.sign(value.statement_class(), value).map_err(domain),
         }
     }
 }
 
 enum Held {
+    Role(Box<RoleSigner>),
     Hardware(rtk_crypto::SigningKey),
     Typed,
     Opened(PrincipalId, RecoveryCode),
@@ -649,6 +687,30 @@ impl Held {
                 return Err(Error::malformed(
                     "choose a sealed code or a recovery signer",
                 ));
+            }
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct SelectedRole {
+                agent_file: std::path::PathBuf,
+                binding_file: std::path::PathBuf,
+            }
+            if let Ok(paths) =
+                serde_json::from_str::<SelectedRole>(&crate::external_signing::public_file(path)?)
+            {
+                let agent = crate::external_signing::Agent::read(&paths.agent_file)?;
+                let grant: rtk_api::dto::KeyBindRequest = serde_json::from_str(
+                    &crate::external_signing::public_file(&paths.binding_file)?,
+                )
+                .map_err(|_| Error::malformed("recovery role grant"))?;
+                let statement = grant.statement.decode().map_err(domain)?;
+                let now = rtk_env::Clock::now(&rtk_env::SystemClock);
+                if !matches!(&statement.statement.body,rtk_proto::ControllerStatementBody::RoleBinding(b) if b.role==rtk_proto::BindingRole::RecoverySigner && b.key==agent.key && b.validity_start<=now && now<b.expiry)
+                {
+                    return Err(Error::denied(
+                        "choose a current recovery role for this agent",
+                    ));
+                }
+                return Ok(Self::Role(Box::new(RoleSigner { agent, grant })));
             }
             return Ok(Self::Hardware(crate::provider::selected(
                 path,
@@ -672,6 +734,28 @@ impl Held {
         rendered: String,
     ) -> Result<CurrentSigner> {
         match self {
+            Self::Role(role) => {
+                if role
+                    .grant
+                    .statement
+                    .decode()
+                    .map_err(domain)?
+                    .statement
+                    .principal
+                    != principal
+                {
+                    return Err(Error::denied("recovery role belongs to another principal"));
+                }
+                crate::org_root::confirmed(
+                    input,
+                    format!("{rendered} Sign this recovery action with the selected external key."),
+                )
+                .await?;
+                Ok(CurrentSigner::Role(
+                    RecoveryCode::generate(&mut OsRng),
+                    role,
+                ))
+            }
             Self::Hardware(key) => {
                 crate::org_root::confirmed(
                     input,
@@ -710,20 +794,100 @@ fn handed_over(
     principal: PrincipalId,
     next: &[u8; CODE_BYTES],
     at: Timestamp,
+    role: Option<Box<rtk_identity::RecoveryRoleUse>>,
 ) -> Result<Signed<RecoveryKeyRotation>> {
     let rotation = RecoveryKeyRotation {
+        old_key: role.is_none().then(|| old.verifying_key()),
+        role,
+        controllers: None,
         principal,
         new_key: signer(next)?.verifying_key(),
         backup_key: Some(Box::new(
             signer(next)?.bind_backup_key(principal).map_err(domain)?,
         )),
-        old_key: Some(old.verifying_key()),
         rotated_at: at,
     };
     Ok(Signed {
         signature: old.sign(&rotation)?,
         statement: rotation,
     })
+}
+
+/// §4.11. The separate device makes the new code itself, so the requesting daemon
+/// cannot substitute a key for one the person just recorded.
+pub async fn change_by_controllers(state: &Path, controllers: &[std::path::PathBuf]) -> Result<()> {
+    let runtime = second_device::second_device(state).await?;
+    let endpoint = runtime.endpoint();
+    let mut input = DeviceInput::stdin();
+    let request: CodeChangeRequest =
+        carried(&mut input, "handover", "request for a new recovery code").await?;
+    dated(request.not_before)?;
+    // Opening a deciding device alone does not start a session. Read current
+    // controllers only from the broker pinned when this device joined.
+    let home = runtime.broker_provision().await?;
+    runtime.start_remote_broker(&home.endpoint).await?;
+    let client = runtime.sequencer().await?;
+    let history = endpoint.sync_identity(&client).await.map_err(domain)?;
+    let own = endpoint.code_change_request().await.map_err(domain)?;
+    if own.principal != request.principal || own.signer != request.signer {
+        return Err(Error::denied(
+            "this request does not replace your current code",
+        ));
+    }
+    let keys = runtime.identity_keys()?;
+    let mut signers = Vec::new();
+    for name in second_device::CONTROLLER_KEYS {
+        if let Some(key) = keys.signing_key(name).map_err(domain)? {
+            signers.push(key);
+        }
+    }
+    let next = fresh();
+    let code = signer(&next)?;
+    let (mut proof, bare) = rtk_identity::ControllerHandover::prepare(
+        &request,
+        &history,
+        &code,
+        &signers.iter().collect::<Vec<_>>(),
+    )
+    .map_err(domain)?;
+    crate::org_root::confirmed(&mut input, format!("Use your controllers to replace the recovery code of {} at the request of device {}. The previous code will no longer recover your identity. Keep it for old backups.", request.principal, request.device)).await?;
+    if !controllers.is_empty() {
+        let source = runtime.kt_reader().await?;
+        for path in controllers {
+            let agent = crate::external_signing::Agent::read(path)?;
+            let id = agent.key.id().map_err(domain)?;
+            if !proof.set.keys().contains(&agent.key)
+                || proof.signatures.iter().any(|(key, _)| *key == id)
+            {
+                return Err(Error::denied(
+                    "choose distinct controllers in the current set",
+                ));
+            }
+            let grant = endpoint
+                .handover_grant(id, Some(&source))
+                .await
+                .map_err(domain)?;
+            let signature = agent
+                .detached(rtk_identity::CONTROLLER_HANDOVER, &(&proof.set, &bare))
+                .await?;
+            proof.grants.push(grant);
+            proof.signatures.push((id, signature));
+        }
+    }
+    let change = proof.finish(bare, &code, &history).map_err(domain)?;
+    written_down(&mut input, request.principal, &next).await?;
+    let backup = change
+        .statement
+        .backup_key
+        .as_ref()
+        .ok_or_else(|| Error::denied("missing backup key"))?;
+    rtk_env::log::note!(
+        Info,
+        rtk_env::log::Step::Admission,
+        "controllers approved a new recovery code",
+        principal = request.principal
+    );
+    print(&serde_json::json!({"handover":text(&change)?, "recovery_key":text(backup)?}))
 }
 
 /// Replace the code while the person still has it and their devices (§4.6, §4.11). The daemon's
@@ -757,6 +921,8 @@ pub async fn change(
         }
         crate::org_root::confirmed(&mut input,format!("Replace the only recovery signer of {} with {}. Losing access to the provider loses recovery. This key cannot open your backups. Keep the previous code until you have a new backup protected by a passphrase.",request.principal,fingerprint(&new_key))).await?;
         let rotation = RecoveryKeyRotation {
+            role: None,
+            controllers: None,
             principal: request.principal,
             new_key,
             backup_key: None,
@@ -790,15 +956,14 @@ pub async fn change(
         .map_err(domain)?;
     written_down(&mut input, request.principal, &next).await?;
     let at = dated(request.not_before)?;
-    let rotation = handed_over(&old, request.principal, &next, at)?;
+    let rotation = handed_over(&old, request.principal, &next, at, None)?;
     print(&serde_json::json!({ "handover": text(&rotation)?, "recovery_key": text(&backup_key)? }))
 }
 
-/// The date of what is signed now for a daemon that asks for none before `not_before`. The next change
-/// of the code has to be dated later, so one far ahead would leave the person without another.
+/// Refuse to sign a handover dated far ahead by a daemon with a different clock.
 fn dated(not_before: Timestamp) -> Result<Timestamp> {
     let now = rtk_env::Clock::now(&rtk_env::SystemClock);
-    if not_before > now.saturating_add(DurationMs::from_hours(1)) {
+    if not_before.is_ahead_of(now) {
         return Err(Error::refused(
             Outcome::PolicyInputStale,
             "the daemon asks for a date far ahead of this device's clock: compare the two clocks and start again",
@@ -848,7 +1013,14 @@ pub async fn settle(sealed: Option<&Sealed>, provider: Option<&Path>) -> Result<
         .map_err(domain)?;
     written_down(&mut input, request.principal, &next).await?;
     let at = dated(request.not_before)?;
+    let role = old
+        .mandate(
+            rtk_identity::RecoveryAction::Remove(request.removed),
+            Some(signer(&next)?.verifying_key()),
+        )
+        .await?;
     let consent = DeviceSetRecoveryRemoval {
+        role: role.clone(),
         principal: request.principal,
         device: request.removed,
         removed_at: at,
@@ -858,9 +1030,37 @@ pub async fn settle(sealed: Option<&Sealed>, provider: Option<&Path>) -> Result<
             signature: old.sign(&consent)?,
             statement: consent,
         },
-        rotation: handed_over(&old, request.principal, &next, at)?,
+        rotation: handed_over(&old, request.principal, &next, at, role)?,
     };
     print(&serde_json::json!({ "handover": text(&proof)?, "recovery_key": text(&backup_key)? }))
+}
+
+/// Produce the public identity.veto request for an exact pending decision (§4.6).
+pub async fn veto_with_signer(provider: &Path, principal: PrincipalId, digest: &str) -> Result<()> {
+    let change: [u8; 32] = data_encoding::HEXLOWER
+        .decode(digest.as_bytes())
+        .ok()
+        .and_then(|d| d.try_into().ok())
+        .ok_or_else(|| Error::malformed("veto digest"))?;
+    let old = Held::of(None, Some(provider))?
+        .asked(
+            &mut DeviceInput::stdin(),
+            principal,
+            format!("Object to decision {digest} of {principal}."),
+        )
+        .await?;
+    let statement = rtk_identity::RecoveryControllerVeto {
+        principal,
+        change,
+        role: old
+            .mandate(rtk_identity::RecoveryAction::Object(change), None)
+            .await?,
+    };
+    let veto = Signed {
+        signature: old.sign(&statement)?,
+        statement,
+    };
+    print(&serde_json::json!({"proposal":rtk_sdk::proposal_id(&change),"recovery":text(&veto)?}))
 }
 
 /// What the person's old code signed, and what the next one says backups are sealed to.
@@ -885,7 +1085,7 @@ async fn authorize(
         ""
     };
     let rendered = format!(
-        "Recover principal {} onto the new device {} (key {}).{decides} {BLOCKS_GONE}",
+        "Recover principal {} onto the new device {} (key {}).{decides} {RECOVERY_CONSENT}",
         request.principal,
         request.device,
         fingerprint(&request.device_key),
@@ -920,12 +1120,18 @@ async fn authorize(
             })
         })
         .transpose()?;
+    let role = old
+        .mandate(
+            rtk_identity::RecoveryAction::Admit(Box::new(certificate.clone())),
+            Some(signer(&next)?.verifying_key()),
+        )
+        .await?;
     let proof = RecoveryProof {
         certificate: Signed {
             signature: old.sign(&certificate)?,
             statement: certificate,
         },
-        rotation: handed_over(&old, request.principal, &next, at)?,
+        rotation: handed_over(&old, request.principal, &next, at, role)?,
     };
     Ok(Authorized {
         proof,
@@ -944,6 +1150,14 @@ struct Replacement {
     log: rtk_sdk::KtTrust,
 }
 
+impl Replacement {
+    fn comparison(&self) -> Result<String> {
+        let digest =
+            rtk_proto::tagged_digest("ratatoskr.daemon.replacement", self).map_err(domain)?;
+        Ok(crate::ceremony::comparison(&digest))
+    }
+}
+
 /// What comes back once that device is admitted: its identity, and the principal's identity journal,
 /// from which it knows whether anybody objected and which controllers are in force.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -953,7 +1167,7 @@ struct Recovered {
 }
 
 /// On the daemon: the text to carry to the device that takes the place of the person's lost one.
-pub(crate) async fn invite(runtime: &EndpointRuntime) -> Result<String> {
+pub(crate) async fn invite(runtime: &EndpointRuntime) -> Result<(String, String)> {
     offered()?;
     if runtime.endpoint().controller_set().await.is_err() {
         return Err(Error::refused(
@@ -961,11 +1175,12 @@ pub(crate) async fn invite(runtime: &EndpointRuntime) -> Result<String> {
             "this principal has no controllers a device could take over",
         ));
     }
-    text(&Replacement {
+    let request = Replacement {
         principal: runtime.principal(),
         broker: runtime.broker_provision().await?,
         log: runtime.endpoint().kt_trust().clone(),
-    })
+    };
+    Ok((text(&request)?, request.comparison()?))
 }
 
 /// On the daemon: what to carry back to the device of `approval`, and until when others can object.
@@ -1012,9 +1227,30 @@ pub(crate) async fn admitted(
 /// because the code signs no second one after it was used.
 pub async fn replace(state: &Path, sealed: Option<&Sealed>, provider: Option<&Path>) -> Result<()> {
     offered()?;
-    let held = Held::of(sealed, provider)?;
     let mut input = DeviceInput::stdin();
     let shown: Replacement = carried(&mut input, "handover", "replacement request").await?;
+    // Confirm before opening a hardware signer or writing either trust anchor.
+    let comparison = shown.comparison()?;
+    let principal = shown.principal;
+    let rendered = format!(
+        "Compare {comparison} with the code displayed by `rtk enroll --recover-device` on your daemon for principal {principal}. It covers the organization, broker and key log. Only if they match, type the separate confirmation code below."
+    );
+    if let Err(error) = crate::org_root::confirmed(&mut input, rendered).await {
+        rtk_env::log::note!(
+            Refused,
+            rtk_env::log::Step::Enrollment,
+            "replacement settings were not confirmed",
+            principal
+        );
+        return Err(error);
+    }
+    rtk_env::log::note!(
+        Info,
+        rtk_env::log::Step::Enrollment,
+        "person confirmed the comparison of replacement settings",
+        principal
+    );
+    let held = Held::of(sealed, provider)?;
     let runtime = second_device::begin(state, &shown.broker, &shown.log).await?;
     let saved = state.join(ADMISSION);
     if saved.try_exists()? {
@@ -1066,7 +1302,7 @@ pub async fn replace(state: &Path, sealed: Option<&Sealed>, provider: Option<&Pa
 pub async fn finish(state: &Path) -> Result<()> {
     let mut input = DeviceInput::stdin();
     let what = "recovery approval";
-    let line = input.text(crate::device_handover::MAX_REPLY, what).await?;
+    let line = input.text(crate::device_handover::MAX_TEXT, what).await?;
     let recovered: Recovered = read_field(&line, "handover", what, |encoded| {
         crate::device_handover::decode(encoded, what)
     })?;
@@ -1105,7 +1341,7 @@ pub async fn finish(state: &Path) -> Result<()> {
         "device": runtime.device(),
         "controllers": controllers,
         "objection_until": until.map(|until| until.rfc3339()),
-        "note": format!("{note} {BLOCKS_GONE}"),
+        "note": format!("{note} {RECOVERY_CONSENT}"),
     }))
 }
 

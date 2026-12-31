@@ -48,7 +48,30 @@ pub(super) async fn diagnostic(
     }
 }
 
+/// What a bridge of `mode` keeps from whom, property by property (PRD §17.6, §3.2).
+pub(super) async fn assurance(
+    endpoint: &rtk_sdk::Endpoint,
+    space: rtk_types::SpaceId,
+    mode: rtk_proto::BridgeMode,
+    platform: rtk_api::dto::Platform,
+    operator: &str,
+    infrastructure: &str,
+) -> rtk_labels::BridgeAssurance {
+    let party = |name: &str| name.parse().ok();
+    let placement = rtk_labels::inventory::Placement::Service {
+        operator: party(operator),
+        infrastructure: party(infrastructure),
+    };
+    let name = format!("{platform:?}").to_lowercase();
+    let shown = rtk_sdk::platform_display(&name).map_or(name.clone(), str::to_owned);
+    // The check refuses where the host may read nothing: the answer is then that it would.
+    let hosted = endpoint.host_disclosure(space, placement).await;
+    rtk_labels::bridge_assurance(mode, hosted.unwrap_or(true), shown)
+}
+
 pub(super) struct Preview {
+    /// The mode the attachment gets.
+    pub(super) mode: rtk_proto::BridgeMode,
     pub authorization: rtk_delivery::BridgeAuthorization,
     pub registration: Option<rtk_types::RegistrationId>,
     pub own_consent: bool,
@@ -347,6 +370,7 @@ pub(crate) mod enabled {
         }
         let runtime = context.endpoint()?;
         let endpoint = runtime.endpoint();
+        let mode = mode(&runtime, input).await?;
         let identity = endpoint.identity().await.map_err(domain)?;
         let held = match input.approval {
             // The plan the approval was asked for, which the space's approvers decide.
@@ -357,7 +381,7 @@ pub(crate) mod enabled {
         let plan = held.unwrap_or_else(|| {
             planned(
                 RegistrationId::from_bytes([0; 16]),
-                input,
+                (input, mode),
                 platform,
                 &identity,
             )
@@ -377,11 +401,12 @@ pub(crate) mod enabled {
             .map_err(domain)?;
         Ok(Preview {
             registration,
+            mode,
             own_consent,
             authorization: rtk_delivery::BridgeAuthorization {
                 attachment: if input.approval.is_some() && registration.is_none() {
                     Err(Outcome::NotFound)
-                } else if !matches_plan(&plan, input, platform) {
+                } else if !matches_plan(&plan, (input, mode), platform) {
                     Err(Outcome::PolicyDenied)
                 } else {
                     attach::check(endpoint, &plan, None)
@@ -410,15 +435,52 @@ pub(crate) mod enabled {
         })
     }
 
+    /// The mode a request asks for, or the one it gets where it names none: relay-sealed for mail to
+    /// somebody whose OpenPGP or S/MIME key is bound, and mirror for everything else (PRD §17.6). A
+    /// binding that cannot be read now is not taken for none: their mail would go out in the clear.
+    async fn mode(
+        runtime: &EndpointRuntime,
+        input: &rtk_api::dto::BridgeAttachRequest,
+    ) -> Result<rtk_proto::BridgeMode> {
+        use rtk_proto::BridgeMode;
+        if let Some(mode) = input.mode {
+            return Ok(mode);
+        }
+        if input.platform != rtk_api::dto::Platform::Email {
+            return Ok(BridgeMode::Mirror);
+        }
+        if input.relay_certificate.is_some() {
+            return Ok(BridgeMode::RelaySealed);
+        }
+        let kt = runtime.kt_reader().await.ok();
+        let bound = runtime
+            .endpoint()
+            .mail_encryption_binding(runtime.principal(), kt.as_ref())
+            .await;
+        match bound {
+            Ok(_) => Err(Error::refused(
+                Outcome::PolicyDenied,
+                "your key for mail is bound, so what reaches you by mail is encrypted to it: give its certificate as `relay_certificate`. To have mail providers read everything instead, say `\"mode\": \"mirror\"`",
+            )),
+            Err(error) if rtk_types::HasOutcome::outcome(&error) == Outcome::NotFound => {
+                Ok(BridgeMode::Mirror)
+            }
+            Err(error) => Err(Error::refused(
+                rtk_types::HasOutcome::outcome(&error),
+                "whether you have a bound key for mail cannot be read now. Say which `mode` you want",
+            )),
+        }
+    }
+
     fn matches_plan(
         held: &AttachPlan,
-        input: &rtk_api::dto::BridgeAttachRequest,
+        (input, mode): (&rtk_api::dto::BridgeAttachRequest, rtk_proto::BridgeMode),
         platform: rtk_bridges::Platform,
     ) -> bool {
         held.space == input.space
             && held.bridge == input.principal
             && held.platform == platform
-            && held.mode == input.mode
+            && held.mode == mode
             && held.operator == input.operator
             && held.infrastructure == input.infrastructure
             && held.stance == input.stance
@@ -427,7 +489,7 @@ pub(crate) mod enabled {
     /// The attachment a request asks for, with the platform's own reach and lifetime.
     fn planned(
         registration: RegistrationId,
-        input: &rtk_api::dto::BridgeAttachRequest,
+        (input, mode): (&rtk_api::dto::BridgeAttachRequest, rtk_proto::BridgeMode),
         platform: rtk_bridges::Platform,
         identity: &rtk_sdk::Identity,
     ) -> AttachPlan {
@@ -436,7 +498,7 @@ pub(crate) mod enabled {
             space: input.space,
             bridge: input.principal,
             platform,
-            mode: input.mode,
+            mode,
             operator: input.operator.clone(),
             infrastructure: input.infrastructure.clone(),
             stance: input.stance,
@@ -502,14 +564,15 @@ pub(crate) mod enabled {
                 Some("bridge milestone not present in this build (PRD §25 E3)"),
             );
         }
-        if matches!(input.mode, rtk_proto::BridgeMode::Notify) {
+        let mode = mode(runtime, &input).await?;
+        if mode == rtk_proto::BridgeMode::Notify {
             // Notify is the recipient's own registration, never an attachment.
             return Err(Error::refused(
                 Outcome::PolicyDenied,
                 "notify is not a bridge attachment",
             ));
         }
-        if matches!(input.mode, rtk_proto::BridgeMode::RelaySealed)
+        if mode == rtk_proto::BridgeMode::RelaySealed
             && !rtk_bridges::registration::relay_sealed_built(platform)
         {
             // Only mail has a key binding to seal to (PRD §4.11, §17.6). Matrix's encrypted
@@ -530,6 +593,22 @@ pub(crate) mod enabled {
         let store = store(context)?;
         let now = rtk_env::SystemClock.now();
         let identity = endpoint.identity().await.map_err(domain)?;
+        let unaware = endpoint
+            .members_without_platform(input.space, platform.name())
+            .await
+            .map_err(domain)?;
+        if !unaware.is_empty() {
+            let names: Vec<_> = unaware.iter().map(ToString::to_string).collect();
+            return crate::api::reported(
+                operation,
+                Outcome::UnsupportedForRecipient,
+                None,
+                Some(&format!(
+                    "These members run a version that does not know this platform, and the space would stop for them: {}. Have them update first, or take them out.",
+                    names.join(", ")
+                )),
+            );
+        }
         // One's own approval of what one attaches never counts, nor an agent's (PRD §17.6).
         let approvable = endpoint
             .people_can_approve(input.space, vec![me, input.principal])
@@ -554,7 +633,7 @@ pub(crate) mod enabled {
             rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut registration);
             let plan = planned(
                 RegistrationId::from_bytes(registration),
-                &input,
+                (&input, mode),
                 platform,
                 &identity,
             );
@@ -598,25 +677,32 @@ pub(crate) mod enabled {
             attach::keep(&store, proposal, &plan)
                 .await
                 .map_err(domain)?;
-            let words = if by_itself(endpoint, plan.space, plan.bridge)
+            let mut words = match mode {
+                rtk_proto::BridgeMode::RelaySealed => format!(
+                    "{} Visible to mail providers: {}.",
+                    rtk_sdk::RELAY_LABEL,
+                    rtk_sdk::UNPROTECTED_FIELDS
+                ),
+                _ => rtk_sdk::MIRROR_APPROVAL.to_owned(),
+            };
+            words.push_str(" The space's approvers are asked: each finds it in `rtk approval list` and decides it on a device of their own. Then repeat this request with `approval` set to this proposal.");
+            if by_itself(endpoint, plan.space, plan.bridge)
                 .await
                 .map_err(domain)?
             {
-                "this platform keeps what it receives. The space's approvers are asked: each finds it in `rtk approval list` and decides it on a device of their own. Then repeat this request with `approval` set to this proposal. The agent is a member of the space already, so it stays one when this attachment ends: take it out then with `rtk space remove` if it should go."
-            } else {
-                "this platform keeps what it receives. The space's approvers are asked: each finds it in `rtk approval list` and decides it on a device of their own. Then repeat this request with `approval` set to this proposal."
-            };
+                words.push_str(" The agent is a member of the space already, so it stays one when this attachment ends: take it out then with `rtk space remove` if it should go.");
+            }
             return crate::api::reported(
                 operation,
                 Outcome::CeremonyRequired,
                 Some(proposal),
-                Some(words),
+                Some(&words),
             );
         };
         let Some(held) = plan_for(context, proposal).await? else {
             return Err(Error::refused(Outcome::NotFound, "attachment approval"));
         };
-        if !matches_plan(&held, &input, platform) {
+        if !matches_plan(&held, (&input, mode), platform) {
             return Err(Error::refused(
                 Outcome::PolicyDenied,
                 "the request is not the one approved",
@@ -1168,7 +1254,7 @@ pub(crate) mod enabled {
                         CopyState::Requested => BurnCopyState::Requested,
                         CopyState::Trying => BurnCopyState::Unfinished,
                         CopyState::Refused => BurnCopyState::Refused,
-                        CopyState::Kept => BurnCopyState::Kept,
+                        CopyState::Kept | CopyState::Unconfirmed => BurnCopyState::Kept,
                     },
                     Delivery::deletion_notice(platform, at, state, files),
                 ),

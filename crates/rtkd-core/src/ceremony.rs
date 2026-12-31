@@ -84,6 +84,17 @@ pub(crate) fn code(bytes: &[u8]) -> String {
         .to_ascii_lowercase()
 }
 
+/// The 80 bits a person compares across devices (§4.3, §4.6).
+#[cfg(any(unix, windows))]
+pub(crate) fn comparison(digest: &[u8; 32]) -> String {
+    code(&digest[..10])
+        .as_bytes()
+        .chunks(4)
+        .map(String::from_utf8_lossy)
+        .collect::<Vec<_>>()
+        .join("-")
+}
+
 /// Sign what a person decided about `proposal` in a shell of this machine (§20.1). No program of
 /// the same account is kept from this path, so the confirmation says it was made in a shared
 /// shell, and whatever needs a separated channel refuses it. An agent has no decision to make

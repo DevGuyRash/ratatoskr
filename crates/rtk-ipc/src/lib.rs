@@ -88,8 +88,9 @@ async fn accept_transport(listener: &Listener) -> Result<LocalStream, IpcError> 
     Ok(listener.accept().await?.0)
 }
 
-/// The maximum size of one IPC payload, in bytes.
-pub const MAX_FRAME_SIZE: usize = 1024 * 1024;
+/// The maximum size of one IPC payload, in bytes: a MiB of content, which a webhook event may have
+/// (PRD §25 C1), and the call around it.
+pub const MAX_FRAME_SIZE: usize = 1024 * 1024 + 64 * 1024;
 
 /// The number of random bytes in every client token.
 pub const CLIENT_TOKEN_BYTES: usize = 32;
@@ -1257,6 +1258,17 @@ impl LoopbackHttpGuard {
         host: Option<&str>,
         origin: Option<&str>,
     ) -> Result<(), IpcError> {
+        self.check_source(host, origin)?;
+        let authorization = authorization.ok_or(IpcError::AuthorizationRejected)?;
+        self.tokens
+            .verify_authorization(authorization)
+            .map(|_| ())
+            .map_err(|_| IpcError::AuthorizationRejected)
+    }
+
+    /// The part of [`Self::check`] that needs no token: whether a page of `origin` may call here at
+    /// all. A browser asks this before it sends the token.
+    pub fn check_source(&self, host: Option<&str>, origin: Option<&str>) -> Result<(), IpcError> {
         let host = host
             .map(normalize_host)
             .transpose()?
@@ -1269,11 +1281,7 @@ impl LoopbackHttpGuard {
         {
             return Err(IpcError::OriginRejected);
         }
-        let authorization = authorization.ok_or(IpcError::AuthorizationRejected)?;
-        self.tokens
-            .verify_authorization(authorization)
-            .map(|_| ())
-            .map_err(|_| IpcError::AuthorizationRejected)
+        Ok(())
     }
 
     /// The configured loopback Host authority.

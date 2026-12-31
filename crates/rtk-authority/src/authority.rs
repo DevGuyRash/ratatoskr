@@ -353,6 +353,7 @@ pub struct Authority<P, J, K> {
     pub(crate) root: OrgRoot,
     pub(crate) keys: Arc<K>,
     pub(crate) authority_key: String,
+    pub(crate) objection_window: DurationMs,
     pub(crate) clock: Arc<dyn rtk_env::Clock>,
     pub(crate) compute: Arc<ComputePool>,
     pub(crate) pending_devices:
@@ -503,6 +504,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             verifier_keys: None,
             keys,
             authority_key,
+            objection_window: rtk_types::defaults::CONTROLLER_OBJECTION_WINDOW,
             clock,
             compute,
             kt_seeds,
@@ -522,6 +524,12 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             authority.finish_retirement().await?;
         }
         Ok(authority)
+    }
+    /// Hold the authority to the deployment's security bounds: the objection window of the
+    /// credentials it issues and renews from now on (§3.9).
+    pub fn held_to(mut self, bounds: rtk_types::SecurityBounds) -> Self {
+        self.objection_window = bounds.controller_objection_window();
+        self
     }
     pub fn configuration(&self) -> &OrgConfiguration {
         &self.config
@@ -592,7 +600,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         let now = self.clock.now();
         if c.org != self.config.org
             || !self.config.operators.contains(&c.signer)
-            || c.issued_at > now
+            || c.issued_at.is_ahead_of(now)
             || c.expiry <= now
             || c.expiry <= c.issued_at
             || c.expiry.saturating_since(c.issued_at) > DurationMs::from_hours(1)
@@ -1033,7 +1041,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             || confirmed.device != claim.device
             || confirmed.decision != CeremonyDecision::Confirm
             || confirmed.confirmed_at < proposal.created_at
-            || confirmed.confirmed_at > now
+            || confirmed.confirmed_at.is_ahead_of(now)
             || confirmed.confirmed_at >= proposal.expiry
             || now >= proposal.expiry
             || proposal.created_at < record.ticket.issued_at
@@ -1256,6 +1264,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             .await?;
         let credential = self
             .sign(PrincipalCredential {
+                recovery_receipts: Vec::new(),
                 external_roles: Vec::new(),
                 enrollment_passkey,
                 reissued: reissue.is_some(),
@@ -1265,6 +1274,10 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
                 org: self.config.org,
                 handle: None,
                 controller_set: Some(controllers.clone()),
+                objection_windows: rtk_proto::ObjectionWindows::issued(
+                    self.objection_window,
+                    self.clock.now(),
+                ),
                 issued_at: self.clock.now(),
                 expiry: plan.credential_expiry,
             })
@@ -1475,7 +1488,6 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         for device in &record.devices {
             let id = device.statement.device;
             if device.statement.principal != principal
-                || device.statement.issued_at > self.clock.now()
                 || self.db.raw(key("device", &id)?).await?.is_some()
                 || self
                     .db
@@ -1540,13 +1552,16 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         // its clock ran ahead is recognized by the day it says it did.
         let renewed: Option<Timestamp> = self.db.read(key(RENEWED_AT, &principal)?).await?;
         if !rtk_identity::renewal_due(held.expiry, now)
+            && !rtk_identity::window_differs(held, self.objection_window, now)
             && held.issued_at <= now
             && renewed.is_none_or(|at| at <= now)
         {
             return Ok(record);
         }
         let authority = &self.config.authority;
-        let Some(next) = rtk_identity::CredentialRenewal::next(held, authority, now) else {
+        let Some(next) =
+            rtk_identity::CredentialRenewal::next(held, authority, self.objection_window, now)
+        else {
             return Ok(record);
         };
         self.record_renewal(rtk_identity::CredentialRenewal {
@@ -1567,6 +1582,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         if record.revoked
             || renewal.authority.key != self.config.authority.key
             || next.handle != held.handle
+            || next.recovery_receipts != held.recovery_receipts
             || next.external_roles != held.external_roles
         {
             return Err(denied());
@@ -1577,6 +1593,10 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         let principal = next.principal_id;
         record.enrollment.credential = renewal.credential;
         record.authority_certificate = renewal.authority;
+        entry.credential_proof(
+            record.enrollment.credential.signature,
+            rtk_codec::to_vec(&record.authority_certificate)?,
+        );
         tx.changes.push(self.db.change(pk, &record).await?);
         let renewed_at = self.clock.now();
         tx.changes.push(
@@ -1655,6 +1675,9 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             // signed removal and addition checks, but cannot establish a new set.
             return Ok(None);
         };
+        set = set
+            .with_enrolled_controllers(&record.enrollment.credential.statement)?
+            .with_history_root(&self.root);
         let mut recoveries = record.recoveries.iter();
         let mut changes = history.changes.iter().peekable();
         let mut removed = rtk_identity::history::KeysOfRemoved::new();
@@ -1662,7 +1685,14 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             if index > 0 {
                 let signer = match certificate.statement.admitted_by {
                     Admitter::Device(id) => set.device(id).ok_or_else(missing)?.current_key(),
-                    Admitter::RecoverySigner(_) => set.recovery_key().ok_or_else(missing)?,
+                    Admitter::RecoverySigner(_) => {
+                        match record.proofs.get(&certificate.statement.device) {
+                            Some(rtk_identity::DeviceProof::ExternalRecovery(_, role)) => {
+                                role.mandate.delegate
+                            }
+                            _ => set.recovery_key().ok_or_else(missing)?,
+                        }
+                    }
                     _ => return Err(denied()),
                 };
                 set.admit_certificate(
@@ -2165,12 +2195,25 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             return Ok(record);
         }
         record.require_room(c.admitted_by)?;
-        let signer = record.recovery_key.ok_or_else(missing)?;
-        // A spent code signs for nobody any more.
-        admission
-            .certificate
-            .verify(&signer)
-            .map_err(|_| missing())?;
+        let signer = if let Some(role) = &admission.rotation.statement.role {
+            let credential = &record.enrollment.credential.statement;
+            let set = credential.controller_set.as_ref().ok_or_else(denied)?;
+            let grant = role.required_role(
+                c.principal,
+                &rtk_identity::RecoveryAction::Admit(Box::new(c.clone())),
+                now,
+                set,
+            )?;
+            if !self.kt_entry(&record).await?.holds_role(&grant) {
+                return Err(denied());
+            }
+            role.mandate.delegate
+        } else {
+            record.recovery_key.ok_or_else(missing)?
+        };
+        // A spent code signs for nobody any more. Also bind a detached mandate
+        // to the same admission and replacement as the journal will accept.
+        admission.announced(signer, now).map_err(|_| missing())?;
         if let Some(controllers) = &admission.controllers {
             controllers.named_by(&signer)?;
             // The org manages these controllers, and a code never takes them over (§25 F1).
@@ -2186,9 +2229,9 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         if c.admitted_by != Admitter::RecoverySigner(c.principal)
             || c.client_class != ClientClass::Native
             || c.key_custody != KeyCustody::PrincipalHeld
-            || c.issued_at > now
+            || c.issued_at.is_ahead_of(now)
             || rotation.principal != c.principal
-            || rotation.rotated_at > now
+            || rotation.rotated_at.is_ahead_of(now)
             || rotation.new_key == c.device_key
         {
             return Err(denied());
@@ -2209,7 +2252,10 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         entry.devices.push(c.clone());
         record.proofs.insert(
             c.device,
-            rtk_identity::DeviceProof::Recovery(Box::new(admission.announcement.clone())),
+            rtk_identity::DeviceProof::recovery(
+                &admission.announcement,
+                &admission.rotation.statement,
+            ),
         );
         record.devices.push(admission.certificate.clone());
         record.recovery_key = Some(rotation.new_key);

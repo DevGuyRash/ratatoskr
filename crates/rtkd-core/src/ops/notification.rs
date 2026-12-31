@@ -92,6 +92,9 @@ pub(super) async fn dispatch(
                     rtk_api::dto::QuorumTarget::Message(message) => {
                         rtk_sdk::QuorumTarget::Message(message)
                     }
+                    rtk_api::dto::QuorumTarget::Children(request) => {
+                        rtk_sdk::QuorumTarget::Children(request)
+                    }
                     rtk_api::dto::QuorumTarget::Request(request) => {
                         rtk_sdk::QuorumTarget::Request(request)
                     }
@@ -256,6 +259,9 @@ fn quorum_view(record: rtk_sdk::QuorumRecord) -> rtk_api::dto::QuorumView {
         target: match record.watch.target {
             rtk_sdk::QuorumTarget::Message(message) => rtk_api::dto::QuorumTarget::Message(message),
             rtk_sdk::QuorumTarget::Request(request) => rtk_api::dto::QuorumTarget::Request(request),
+            rtk_sdk::QuorumTarget::Children(request) => {
+                rtk_api::dto::QuorumTarget::Children(request)
+            }
         },
         required: record.watch.required,
         participants: record.watch.participants.into_iter().collect(),

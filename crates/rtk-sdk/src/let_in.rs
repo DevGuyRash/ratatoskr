@@ -10,7 +10,7 @@ use crate::endpoint::Ctx;
 use crate::store::Tx;
 use crate::{Endpoint, Result};
 use rtk_proto::DeviceCertificate;
-use rtk_types::{DeviceId, PrincipalId, RegistrationId, Seq, SpaceId};
+use rtk_types::{DeviceId, DurationMs, PrincipalId, RegistrationId, Seq, SpaceId, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -118,6 +118,9 @@ pub(crate) fn bind(tx: &Tx<'_>, space: SpaceId, device: DeviceId, binding: Bindi
 /// How a member device came in, by `space ‖ device`. It lasts as long as the device is a member, also
 /// across a readmission (§4.6).
 const LET_IN: &str = "member-device-let-in";
+/// How long after the admission an attachment can still be announced. The approvals it rests on
+/// count for minutes, so one that nobody announced by then failed.
+const ANNOUNCED_WITHIN: DurationMs = DurationMs::from_hours(1);
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(crate) struct LetIn {
@@ -127,13 +130,22 @@ pub(crate) struct LetIn {
     pub attachment: Option<RegistrationId>,
     /// The attachment ended locally or was announced. A standing attachment always wins.
     pub over: bool,
+    /// When it came in, or when this device did and found it there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    since: Option<Timestamp>,
 }
 
 fn key(space: SpaceId, device: DeviceId) -> Vec<u8> {
     [space.as_bytes().as_slice(), device.as_bytes()].concat()
 }
 
-pub(crate) fn of(tx: &Tx<'_>, space: SpaceId, device: DeviceId) -> Result<Option<LetIn>> {
+/// How `device` came in, as this device knows it at `now`.
+pub(crate) fn of(
+    tx: &Tx<'_>,
+    space: SpaceId,
+    device: DeviceId,
+    now: Timestamp,
+) -> Result<Option<LetIn>> {
     let at = key(space, device);
     let local = tx.get::<LetIn>(LET_IN, &at)?;
     let Some(Binding {
@@ -145,7 +157,10 @@ pub(crate) fn of(tx: &Tx<'_>, space: SpaceId, device: DeviceId) -> Result<Option
         return Ok(local);
     };
     let mut known = local.unwrap_or_default();
-    known.over = announced || (known.attachment == Some(id) && known.over);
+    let failed = known
+        .since
+        .is_some_and(|since| now >= since.saturating_add(ANNOUNCED_WITHIN));
+    known.over = announced || failed || (known.attachment == Some(id) && known.over);
     known.attachment = Some(id);
     Ok(Some(known))
 }
@@ -155,7 +170,7 @@ pub(crate) fn of(tx: &Tx<'_>, space: SpaceId, device: DeviceId) -> Result<Option
 pub(crate) fn members_changed(
     tx: &Tx<'_>,
     space: SpaceId,
-    (committer, seq): (DeviceId, Seq),
+    (committer, seq, at): (DeviceId, Seq, Timestamp),
     adds: &[DeviceId],
     removes: &[DeviceCertificate],
     roster: &[DeviceCertificate],
@@ -189,6 +204,7 @@ pub(crate) fn members_changed(
     for device in adds.iter().filter(|device| !removed(device)) {
         let let_in = LetIn {
             committed: Some((committer, seq)),
+            since: Some(at),
             ..LetIn::default()
         };
         tx.put(LET_IN, &key(space, *device), &let_in)?;
@@ -208,6 +224,22 @@ pub(crate) fn joined(ctx: &Ctx<'_>, space: SpaceId, readmitted: bool) -> Result<
     tx.delete_prefix(BOUND, space.as_bytes())?;
     tx.delete_prefix(LET_IN, space.as_bytes())?;
     own.map_or(Ok(()), |own| tx.put(LET_IN, &key(space, me), &own))
+}
+
+/// This device came into `space` at `at` and was handed how `device` had come in.
+pub(crate) fn found(
+    tx: &Tx<'_>,
+    space: SpaceId,
+    device: DeviceId,
+    binding: Binding,
+    at: Timestamp,
+) -> Result<()> {
+    bind(tx, space, device, binding)?;
+    let mut let_in = tx
+        .get::<LetIn>(LET_IN, &key(space, device))?
+        .unwrap_or_default();
+    let_in.since.get_or_insert(at);
+    tx.put(LET_IN, &key(space, device), &let_in)
 }
 
 /// Only an approved announcement for this admission can turn absence into evidence of expiry.
@@ -272,7 +304,13 @@ impl Endpoint {
                 if member.principal != bridge {
                     continue;
                 }
-                let mut let_in = of(ctx.tx, space, member.device)?.unwrap_or_default();
+                let mut let_in = ctx
+                    .tx
+                    .get::<LetIn>(LET_IN, &key(space, member.device))?
+                    .unwrap_or_default();
+                if let Some(known) = of(ctx.tx, space, member.device, ctx.now)? {
+                    let_in.attachment = known.attachment;
+                }
                 let by_another = let_in
                     .committed
                     .is_some_and(|(by, _)| by != ctx.inner.device);
@@ -289,8 +327,10 @@ impl Endpoint {
     /// The attachment that let this device into `space`, where it is known.
     pub async fn let_in_by(&self, space: SpaceId) -> Result<Option<RegistrationId>> {
         let device = self.device();
-        self.run(move |ctx| Ok(of(ctx.tx, space, device)?.and_then(|let_in| let_in.attachment)))
-            .await
+        self.run(move |ctx| {
+            Ok(of(ctx.tx, space, device, ctx.now)?.and_then(|let_in| let_in.attachment))
+        })
+        .await
     }
 
     /// Remember that `registration` is over, which the space may never hear: whom it let in has to

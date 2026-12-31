@@ -205,26 +205,8 @@ impl SealedSpendLog {
                         "state opening unavailable",
                     )
                 })?;
-                if plaintext.len() > 1024 * 1024
-                    || plaintext.len() as u64 != u64::from(header.size_bucket.0)
-                {
-                    return Err(Error::malformed("state opening size"));
-                }
-                let body = rtk_proto::SealedBody::from_plaintext(plaintext)
-                    .map_err(|_| Error::malformed("state opening"))?;
-                let encoded = body
-                    .encode()
-                    .map_err(|_| Error::malformed("state encoding"))?;
-                let context = header
-                    .commitment_input()
-                    .map_err(|_| Error::malformed("state commitment header"))?;
-                rtk_crypto::verify_opening(
-                    &header.content_commitment,
-                    &body.franking_key,
-                    &context,
-                    &encoded,
-                )
-                .map_err(|_| Error::new(Outcome::SignatureInvalid, "state commitment opening"))?;
+                let body = rtk_proto::custody::open_body(header, plaintext)
+                    .map_err(|outcome| Error::new(outcome, "state opening"))?;
                 let Payload::State(write) = body.payload else {
                     return Err(Error::malformed("state kind mismatch"));
                 };

@@ -112,7 +112,7 @@ pub(crate) fn record_home(
     {
         return Err(Outcome::PolicyInputStale.into());
     }
-    facts::check_log_head(facts::marks(ctx.tx)?.kt, kt)?;
+    facts::marks(ctx.tx)?.check_heads(kt)?;
     if let Some((old, prior)) = ctx
         .tx
         .get::<(Signed<HomeCheck>, KtTreeHead)>(HOME, dest.as_bytes())?
@@ -142,6 +142,6 @@ pub(crate) fn require_home(ctx: &Ctx<'_>, plan: &Plan) -> Result<Signed<HomeChec
     {
         return Err(Outcome::PolicyInputStale.into());
     }
-    facts::check_log_head(facts::marks(ctx.tx)?.kt, kt)?;
+    facts::marks(ctx.tx)?.check_heads(kt)?;
     Ok(home)
 }

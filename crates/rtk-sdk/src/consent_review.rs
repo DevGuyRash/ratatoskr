@@ -164,6 +164,73 @@ fn restates(old: &ConsentManifest, new: &ConsentManifest) -> bool {
         })
 }
 
+/// A reference rule issued independently on two devices can have different
+/// end dates. Compare both narrowings to the later end, so the earlier
+/// end still wins. This base is never installed.
+pub(crate) fn align_expiries(base: &mut ConsentManifest, held: &ConsentManifest) {
+    for rule in base.rules.iter_mut().filter(|r| renewable(r)) {
+        if let Some(later) = held
+            .rules
+            .iter()
+            .filter(|candidate| {
+                candidate.expiry() > rule.expiry()
+                    && at(rule, candidate.expiry()).as_ref() == Some(*candidate)
+            })
+            .max_by_key(|r| r.expiry())
+        {
+            *rule = later.clone();
+        }
+    }
+}
+
+/// Carry only a signed reissue of the same allowances, never a new review
+/// date or a replacement that would require the journal's objection window.
+pub(crate) fn repeat_issue(
+    ctx: &Ctx<'_>,
+    set: &rtk_proto::ControllerSet,
+    statement: &SignedControllerStatement,
+) -> Result<bool> {
+    let ControllerStatementBody::ConsentReplace(next) = statement.statement.body.opened() else {
+        return Err(Outcome::PolicyDenied.into());
+    };
+    let Some(held) = crate::ops::consent_config(ctx.tx)?.0 else {
+        return Ok(false);
+    };
+    if next.version <= held.version {
+        return Ok(true);
+    }
+    follows(&held, next)?;
+    if !is_agent(ctx)?
+        || statement.statement.principal != ctx.principal()?
+        || next.principal != held.principal
+        || !restates(&held, next)
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    crate::governance::require_use_from(ctx, set, statement)?;
+    bounded(ctx, next, statement.statement.signed_at.min(ctx.now))?;
+    crate::identity_bindings::retain_manifest(ctx, &held)?;
+    if let Some(mut review) = review(ctx)? {
+        review.issued = held
+            .rules
+            .iter()
+            .zip(&next.rules)
+            .filter(|(old, _)| review.issued.contains(old))
+            .map(|(_, new)| new.clone())
+            .collect();
+        ctx.tx.put(kind::SINGLETON, REVIEW, &review)?;
+    }
+    issue(ctx, Some(&held), next)?;
+    rtk_env::log::note!(
+        Change,
+        rtk_env::log::Step::Consent,
+        "applied signed expiry changes from another device",
+        from = held.version,
+        to = next.version
+    );
+    Ok(true)
+}
+
 /// Put `next` in force, which says what `held` said with other ends, or is the first version.
 fn issue(ctx: &Ctx<'_>, held: Option<&ConsentManifest>, next: &ConsentManifest) -> Result<()> {
     crate::consent::changing(ctx)?;
@@ -348,6 +415,17 @@ pub(crate) fn take_blocks(
     ctx.tx.put(kind::SINGLETON, b"consent-manifest", &next)
 }
 
+pub(crate) fn install_edit(
+    ctx: &Ctx<'_>,
+    held: &ConsentManifest,
+    next: &ConsentManifest,
+) -> Result<()> {
+    crate::identity_bindings::retain_manifest(ctx, held)?;
+    crate::consent::changing(ctx)?;
+    keep_decision(ctx, Some(held), next)?;
+    ctx.tx.put(kind::SINGLETON, b"consent-manifest", next)
+}
+
 /// Let `next`, which only refuses more than `held`, leave the decision in force the one it was.
 fn keep_decision(
     ctx: &Ctx<'_>,
@@ -396,9 +474,7 @@ pub(crate) fn keep_denials(
         // Do not add a block just to remove it again in a second
         // version. Peers can receive the next statement before the lift.
         let lifted = crate::blocks::lifted_by(ctx, statement.digest()?)?;
-        denials.retain(|rule| {
-            next.rules.contains(rule) || crate::blocks::is_block(rule) && !lifted.contains(rule)
-        });
+        denials.retain(|rule| next.rules.contains(rule) || !lifted.contains(rule));
         ctx.tx.put(kind::SINGLETON, DENIED_HERE, &denials)?;
     }
     for rule in denials {
@@ -407,6 +483,14 @@ pub(crate) fn keep_denials(
         }
     }
     Ok(next)
+}
+
+pub(crate) fn answers_withdrawal(rule: &ConsentRule, space: Option<rtk_types::SpaceId>) -> bool {
+    use rtk_proto::ConsentScope::{Space, Thread};
+    rule.decision() == ConsentDecision::Deny
+        && rule.action() == rtk_proto::ConsentAction::Derivatives
+        && *rule.subject() == rtk_proto::ConsentSubject::ViaBridge
+        && space.is_none_or(|id| matches!(rule.scope(), Space(s) | Thread(s, _) if s == id))
 }
 
 /// Take the withdrawals that `opt_in` answers out of `rules`: those of the same bridge, no wider
@@ -418,20 +502,17 @@ pub(crate) fn lift_withdrawals(
     opt_in: &ConsentRule,
     rules: &mut Vec<ConsentRule>,
 ) -> Result<()> {
-    use rtk_proto::ConsentScope::{Global, Space, Thread};
-    let answered = |rule: &ConsentRule| {
-        rule.decision() == ConsentDecision::Deny
-            && (rule.subject(), rule.action(), rule.bridge())
-                == (opt_in.subject(), opt_in.action(), opt_in.bridge())
-            && match (opt_in.scope(), rule.scope()) {
-                (Global, _) => true,
-                (Space(opted), Space(held) | Thread(held, _)) => opted == held,
-                _ => false,
-            }
+    let space = match opt_in.scope() {
+        rtk_proto::ConsentScope::Global => None,
+        rtk_proto::ConsentScope::Space(id) => Some(id),
+        _ => return Err(Outcome::PolicyDenied.into()),
     };
+    let answered =
+        |rule: &ConsentRule| rule.bridge() == opt_in.bridge() && answers_withdrawal(rule, space);
     let mut denials = denials(ctx)?;
     if ctx.tx.exists(SUBMITTED_HERE, &statement.digest()?)? {
-        denials.retain(|rule| !answered(rule));
+        let lifted = crate::blocks::lifted_by(ctx, statement.digest()?)?;
+        denials.retain(|rule| !answered(rule) || !lifted.contains(rule));
         ctx.tx.put(kind::SINGLETON, DENIED_HERE, &denials)?;
     }
     rules.retain(|rule| !answered(rule) || denials.contains(rule));
@@ -546,9 +627,7 @@ impl Endpoint {
         self.run(move |ctx| {
             let mut lifted = Vec::new();
             for rule in denials(ctx)? {
-                if !next.rules.contains(&rule)
-                    && (!crate::blocks::is_block(&rule) || crate::blocks::seen(ctx, &next, &rule)?)
-                {
+                if !next.rules.contains(&rule) && crate::blocks::seen(ctx, &next, &rule)? {
                     lifted.push(rule);
                 }
             }
@@ -706,7 +785,8 @@ impl Endpoint {
             follows(&held, next)?;
             crate::identity_bindings::retain_manifest(ctx, &held)?;
             reviewed(ctx, next, issued.reviewed_at)?;
-            issue(ctx, Some(&held), next)
+            issue(ctx, Some(&held), next)?;
+            crate::blocks::reissued(ctx, &statement)
         })
         .await
     }
@@ -811,7 +891,8 @@ impl Endpoint {
                 crate::identity_bindings::retain_manifest(ctx, held)?;
             }
             reviewed(ctx, next, statement.statement.signed_at.min(ctx.now))?;
-            issue(ctx, held.as_ref(), next)
+            issue(ctx, held.as_ref(), next)?;
+            crate::blocks::reissued(ctx, &statement)
         })
         .await?;
         // What waited for this decision is decided by it.
@@ -852,7 +933,8 @@ impl Endpoint {
                     ctx.tx.put(kind::SINGLETON, REVIEW, &version)?;
                 }
             }
-            issue(ctx, held.as_ref(), next)
+            issue(ctx, held.as_ref(), next)?;
+            crate::blocks::reissued(ctx, &statement)
         })
         .await
     }

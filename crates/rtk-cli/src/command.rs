@@ -893,6 +893,9 @@ pub struct DmArgs {
     pub new: bool,
     #[arg(long = "from-bridged")]
     pub from_bridged: Option<String>,
+    /// After the peer joins, register fixed-schema updates with your own destination and credential handle.
+    #[arg(long, num_args = 3, value_names = ["PLATFORM", "TARGET", "HANDLE"], requires = "target", conflicts_with_all = ["new", "args", "from_bridged"])]
+    pub notify: Vec<String>,
     /// A short note for the peer's controller; it is shown as untrusted text.
     #[arg(long)]
     pub note: Option<String>,
@@ -959,6 +962,9 @@ pub struct SpaceRemoveArgs {
 #[derive(Args, Debug)]
 #[command(group = clap::ArgGroup::new("what").required(true).args(["name", "args"]))]
 pub struct SpaceCreateArgs {
+    /// Allow the same verified device to replace its own MLS leaf after a restore.
+    #[arg(long, requires = "name", conflicts_with = "args")]
+    pub external_rejoin: bool,
     /// Select pinned witnesses as JSON or @FILE with witnesses (hex keys) and threshold.
     #[arg(long, requires = "name", conflicts_with = "args")]
     pub witnesses: Option<String>,
@@ -1314,7 +1320,7 @@ simple_group!(BridgeOperation { Attach => BridgeAttach, Detach => BridgeDetach, 
 simple_group!(ContactCommand { Set => ContactSet, List => ContactList });
 simple_group!(NotifyCommand { Add => NotifyAdd, Remove => NotifyRemove, List => NotifyList });
 simple_group!(GatewayCommand { Install => GatewayInstall, Examine => GatewayExamine, Start => GatewayStart, Status => GatewayStatus, Stop => GatewayStop });
-simple_group!(CallCommand { List => CallList, Start => CallStart, Join => CallJoin, Leave => CallLeave, End => CallEnd, Mute => CallMute, Record => CallRecord, SetSpeakingMode => CallSetSpeakingMode, MediaStatus => CallMediaStatus, AudioWrite => CallAudioWrite, AudioRead => CallAudioRead });
+simple_group!(CallCommand { List => CallList, Start => CallStart, Join => CallJoin, Leave => CallLeave, End => CallEnd, Mute => CallMute, Record => CallRecord, SetSpeakingMode => CallSetSpeakingMode, MediaStatus => CallMediaStatus, AudioWrite => CallAudioWrite, AudioRead => CallAudioRead, VideoWrite => CallVideoWrite, VideoRead => CallVideoRead, SpeechRead => CallSpeechRead });
 simple_group!(AndonCommand { List ("ls") => AndonList });
 simple_group!(NoticeCommand { Post => NoticePost, Cancel => NoticeCancel, List => NoticeList });
 simple_group!(MentionCommand { Results => MentionResults, Pull => MentionPull });
@@ -2572,6 +2578,7 @@ fn space_create_invocation(args: &SpaceCreateArgs) -> Result<Invocation, Surface
     policy.single_thread = args.single_thread;
     let policy = (args.without_separation || args.single_thread).then_some(policy);
     let request = SpaceCreateRequest {
+        external_rejoin: args.external_rejoin,
         name,
         template: template.id().parse().map_err(|_| SurfaceError::Malformed)?,
         confidentiality,
@@ -2734,10 +2741,20 @@ fn dm_invocation(args: &DmArgs) -> Result<Invocation, SurfaceError> {
         },
         _ => return Err(SurfaceError::Malformed),
     };
-    Ok(Invocation::new(
+    let mut invocation = Invocation::new(
         OperationId::Dm,
         serde_json::to_vec(&request).map_err(|_| SurfaceError::Malformed)?,
-    ))
+    );
+    invocation.direct_notify = match args.notify.as_slice() {
+        [] => None,
+        [platform, target, credential] if !target.is_empty() && target.len() <= 256 => Some((
+            parse_json_id(platform)?,
+            target.clone(),
+            parse_id(credential)?,
+        )),
+        _ => return Err(SurfaceError::Malformed),
+    };
+    Ok(invocation)
 }
 
 fn daemon_invocation(
@@ -4574,20 +4591,20 @@ fn rehearse(args: &RehearseArgs, json_mode: bool) -> i32 {
     }
     let mut scenarios = Vec::new();
     let mut failures = Vec::new();
-    let seeds = args.seed.map_or_else(
+    let seeds: Vec<u64> = args.seed.map_or_else(
         || (0..args.seeds).map(u64::from).collect(),
         |seed| vec![seed],
     );
+    let catalogues = match rtk_harness::run_catalogues(&seeds) {
+        Ok(catalogues) => catalogues,
+        Err(error) => {
+            let value = reported(OperationId::Rehearse, error.outcome(), Some("harness"));
+            emit_line(render(&value, json_mode));
+            return response_exit_code(&value);
+        }
+    };
     let mut evidence = None;
-    for seed in seeds {
-        let reports = match rtk_harness::run_scenarios(seed) {
-            Ok(reports) => reports,
-            Err(error) => {
-                let value = reported(OperationId::Rehearse, error.outcome(), Some("harness"));
-                emit_line(render(&value, json_mode));
-                return response_exit_code(&value);
-            }
-        };
+    for (seed, reports) in seeds.into_iter().zip(catalogues) {
         for mut report in reports {
             if report.id == "H-RCH-4" {
                 rehearse_platform_classes(&mut report);
@@ -6106,6 +6123,14 @@ where
     {
         eprintln!("{warning}");
     }
+    if let Err(error) = crate::link::strengthen(&client, &mut invocation, call_timeout).await {
+        let value = reported(operation, error.outcome(), Some("generated passphrase"));
+        emit_line(render(&value, cli.json));
+        if let Some(lease) = lease {
+            lease.shutdown().await;
+        }
+        return response_exit_code(&value);
+    }
     // A passphrase or pasted content reaches the daemon as a private transfer, never as a
     // command-line or JSON value, and is removed again once the call has been answered.
     for (index, upload) in invocation.uploads.iter().enumerate() {
@@ -6153,7 +6178,16 @@ where
                 )
                 .await;
             }
-            let call = client.call(operation.spec(), &invocation.arguments, call_timeout);
+            let call = async {
+                let body = client
+                    .call(operation.spec(), &invocation.arguments, call_timeout)
+                    .await?;
+                if operation == OperationId::Enroll {
+                    complete_handover(&client, body, call_timeout).await
+                } else {
+                    Ok(body)
+                }
+            };
             match operation {
                 OperationId::Up => crate::patiently("The installation is being set up", call).await,
                 OperationId::Enroll if links_device => {
@@ -6191,14 +6225,19 @@ where
         if operation == OperationId::DirectorySearch
             && let Ok(body) = &result
             && let Ok(value) = serde_json::from_slice::<Value>(body)
-            && value["reply"]["reason"] == rtk_net::fetch::DIRECT_FETCH_DISCLOSURE
+            && let Some(disclosure) = [
+                rtk_net::fetch::DIRECT_FETCH_DISCLOSURE,
+                rtk_net::fetch::USER_SET_DISCLOSURE,
+            ]
+            .into_iter()
+            .find(|text| value["reply"]["reason"] == *text)
             && let Ok(mut search) =
                 serde_json::from_slice::<DirectorySearchRequest>(&invocation.arguments)
             && !search.direct_fetch_disclosed
         {
             search.direct_fetch_disclosed = true;
             if let Ok(encoded) = serde_json::to_vec(&search) {
-                eprintln!("{}", rtk_net::fetch::DIRECT_FETCH_DISCLOSURE);
+                eprintln!("{disclosure}");
                 invocation.arguments = encoded;
                 continue;
             }
@@ -6544,6 +6583,46 @@ where
         if !shown {
             emit_line(render(&value, cli.json));
         }
+        if let Some((platform, target, credential)) = invocation.direct_notify.take() {
+            if value["reply"]["status"] == "completed" {
+                let notice = async {
+                    let space = serde_json::from_value(value["reply"]["result"]["space"].clone())
+                        .map_err(|_| SurfaceError::Malformed)?;
+                    let input = NotifyAddRequest {
+                        platform,
+                        target,
+                        credential: Some(credential),
+                        destinations: vec![NotifySpace {
+                            space,
+                            space_alias: "conversation".into(),
+                        }],
+                        mentions: false,
+                        replies: false,
+                        sender_alias: false,
+                        choice: DigestChoice::EveryMessage,
+                        cadence: DigestCadence::Immediate,
+                    };
+                    let bytes = serde_json::to_vec(&input).map_err(|_| SurfaceError::Malformed)?;
+                    let response = client
+                        .call(OperationId::NotifyAdd.spec(), &bytes, call_timeout)
+                        .await?;
+                    serde_json::from_slice::<Value>(&response).map_err(|_| SurfaceError::Malformed)
+                }
+                .await;
+                value = notice.unwrap_or_else(|error| {
+                    reported(
+                        OperationId::NotifyAdd,
+                        error.outcome(),
+                        Some("direct space opened, notify registration unconfirmed"),
+                    )
+                });
+                emit_line(render(&value, cli.json));
+            } else if !cli.json {
+                eprintln!(
+                    "Notifications were not registered. Repeat the command after the peer joins."
+                );
+            }
+        }
         let code = response_exit_code(&value);
         if code != 0 {
             exit_code = code;
@@ -6557,6 +6636,40 @@ where
 
 /// Allow the daemon to return its own timeout before the transport gives up.
 const ENROLL_PATIENCE: u64 = rtkd_core::api::ENROLL_DEADLINE.as_secs() + 5;
+
+async fn complete_handover(
+    client: &SurfaceClient,
+    body: Vec<u8>,
+    timeout: Duration,
+) -> Result<Vec<u8>, SurfaceError> {
+    let invalid = || SurfaceError::OutcomeUnknown;
+    let mut response: Response<EnrollmentResult> =
+        serde_json::from_slice(&body).map_err(|_| invalid())?;
+    let Reply::Completed { result } = &mut response.reply else {
+        return Ok(body);
+    };
+    if result.handover_next.is_none() {
+        return Ok(body);
+    }
+    result
+        .collect_handover(
+            async |page| {
+                let request = serde_json::to_vec(&page).map_err(|_| invalid())?;
+                let body = client
+                    .call(OperationId::Enroll.spec(), &request, timeout)
+                    .await?;
+                let next: Response<EnrollmentResult> =
+                    serde_json::from_slice(&body).map_err(|_| invalid())?;
+                match next.reply {
+                    Reply::Completed { result } => Ok(result),
+                    _ => Err(invalid()),
+                }
+            },
+            invalid,
+        )
+        .await?;
+    serde_json::to_vec(&response).map_err(|_| invalid())
+}
 
 /// Send a ticket's claim to the organization's identity authority through the broker this machine
 /// is connected to, so that nobody has to carry it. Where that is not possible now, the answer
@@ -6895,6 +7008,7 @@ mod tests {
             target: Some(principal.to_string()),
             new: true,
             from_bridged: None,
+            notify: Vec::new(),
             note: Some("hello".into()),
             args: None,
         })

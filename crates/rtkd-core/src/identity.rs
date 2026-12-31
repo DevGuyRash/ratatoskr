@@ -155,7 +155,6 @@ async fn maintain_endpoint(
     // Each member learns renames from the home log, without telling the issuer which
     // spaces they share. The same bounded refresh serves bridge member lookups.
     if let Ok(spaces) = runtime.endpoint().spaces().await
-        && !spaces.is_empty()
         && let Ok(source) = runtime.kt_reader().await
     {
         let _ = runtime
@@ -969,10 +968,16 @@ pub(crate) async fn confirm(
             rtk_sdk::identity_ops::IdentityDecision::LinkDevice { .. } => link_error(error),
             _ => domain(error),
         })?;
-    if let IdentityOutcome::RemovalDecided(device) = outcome {
-        // The one way every removal takes. If it is cut off here, `device.revoke` goes on with it.
-        crate::identity_authority::revoke(runtime, runtime.state_directory(), device).await?;
-    }
+    let leaving = match &outcome {
+        IdentityOutcome::RemovalDecided(device) => {
+            let (_, spaces) =
+                crate::identity_authority::revoke(runtime, runtime.state_directory(), *device)
+                    .await?;
+            crate::identity_authority::still_leaving(&spaces)
+        }
+        IdentityOutcome::Recovered { left, .. } => crate::identity_authority::still_leaving(left),
+        _ => None,
+    };
     if let IdentityOutcome::ExpulsionDecided(member) = outcome {
         expel(runtime, &org_authority(runtime).await?, member).await?;
     }
@@ -998,9 +1003,13 @@ pub(crate) async fn confirm(
                 "The computer is linked. Repeat approve to collect its approval and invite it to your note-to-self.",
             ),
         ),
-        IdentityOutcome::RemovalDecided(_)
-        | IdentityOutcome::ExpulsionDecided(_)
-        | IdentityOutcome::Recovered { .. }
+        IdentityOutcome::RemovalDecided(_) | IdentityOutcome::Recovered { .. } => reported(
+            OperationId::Confirm,
+            Outcome::DurablyQueued,
+            None,
+            leaving.as_deref(),
+        ),
+        IdentityOutcome::ExpulsionDecided(_)
         | IdentityOutcome::Bound(ControllerWrite::Applied)
         | IdentityOutcome::Revoked
         | IdentityOutcome::Rotated
@@ -1176,6 +1185,7 @@ pub(crate) fn result(runtime: &EndpointRuntime) -> EnrollmentResult {
         recovery_code: None,
         admission: None,
         handover: None,
+        handover_next: None,
         note: None,
     }
 }
@@ -2295,11 +2305,17 @@ pub(crate) async fn enroll_link(
                 .settle_recovery(&client, proof)
                 .await
                 .map_err(domain)?;
-            crate::identity_authority::revoke(runtime, &context.state_dir, device).await?;
+            let (_, spaces) =
+                crate::identity_authority::revoke(runtime, &context.state_dir, device).await?;
+            let leaving = crate::identity_authority::still_leaving(&spaces)
+                .map(|s| format!(" {s}"))
+                .unwrap_or_default();
             completed(
                 operation,
                 EnrollmentResult {
-                    note: Some("The device is removed, and what was objected to is settled. The new recovery code counts from now on. The old one still opens the backups you made with it: make a new backup, and then destroy the old code and those backups together. If you were recovering, start that again with the new code; the 72 hours begin anew.".into()),
+                    note: Some(format!(
+                        "The device is removed, and what was objected to is settled. The new recovery code counts from now on. The old one still opens the backups you made with it: make a new backup, and then destroy the old code and those backups together. If you were recovering, start that again with the new code; the 72 hours begin anew.{leaving}"
+                    )),
                     ..result(runtime)
                 },
             )
@@ -2352,13 +2368,18 @@ pub(crate) async fn enroll_link(
                 },
             )
         }
-        EnrollLink::ReplaceDevice => completed(
-            operation,
-            EnrollmentResult {
-                handover: Some(crate::recovery::invite(runtime).await?),
+        EnrollLink::HandoverPage { cursor } => {
+            completed(operation, crate::device_handover::fetch(runtime, &cursor)?)
+        }
+        EnrollLink::ReplaceDevice => {
+            let (handover, code) = crate::recovery::invite(runtime).await?;
+            completed(operation, EnrollmentResult {
+                handover: Some(handover),
+                code: Some(code),
+                note: Some("Compare this code with the one on your replacement device before entering your recovery code. Stop if they differ.".into()),
                 ..result(runtime)
-            },
-        ),
+            })
+        }
         EnrollLink::AdmitDevice { answer, code } => {
             let admitted = crate::second_device::admit(runtime, &answer, &code)
                 .await
@@ -2372,9 +2393,8 @@ pub(crate) async fn enroll_link(
             completed(
                 operation,
                 EnrollmentResult {
-                    handover: Some(admitted.handover),
                     note: Some(admitted.note),
-                    ..result(runtime)
+                    ..crate::device_handover::begin(runtime, admitted.handover)?
                 },
             )
         }
@@ -2678,13 +2698,14 @@ pub(crate) async fn enroll_link(
                 let (handover, note) = crate::recovery::admitted(runtime, &approval).await?;
                 (
                     Some(handover),
-                    format!("{announced} {} {note}", crate::recovery::BLOCKS_GONE),
+                    format!("{announced} {} {note}", crate::recovery::RECOVERY_CONSENT),
                 )
             } else {
                 (
                     None,
                     format!(
-                        "{announced} Tell the person recovering this account that if they have neither another device nor a backup, their blocks are gone. People they blocked can reach them again. They can restore a backup or block those people again with `rtk consent block`."
+                        "{announced} Tell the person recovering this account the following. {}",
+                        crate::recovery::RECOVERY_CONSENT
                     ),
                 )
             };
@@ -2692,9 +2713,11 @@ pub(crate) async fn enroll_link(
                 operation,
                 EnrollmentResult {
                     approval: Some(artifact(&approval, "recovery approval")?),
-                    handover,
                     note: Some(note),
-                    ..result(runtime)
+                    ..match handover {
+                        Some(text) => crate::device_handover::begin(runtime, text)?,
+                        None => result(runtime),
+                    }
                 },
             )
         }

@@ -286,6 +286,7 @@ impl Fixture {
             broker: rtk_sdk::local_broker::key(&directory).unwrap(),
             anchor: anchor.clone(),
             addresses: vec![std::net::Ipv4Addr::LOCALHOST.into()],
+            behind_proxy: false,
         };
         std::fs::write(
             dirs[0].path().join("remote-broker.rce"),
@@ -531,7 +532,7 @@ impl Fixture {
         let space = members[0]
             .endpoint()
             .create_space(
-                members[0].release_template(template).unwrap(),
+                rtk_policy::TemplateDocument::builtin(template),
                 rtk_sdk::SpaceKind::Group,
             )
             .await

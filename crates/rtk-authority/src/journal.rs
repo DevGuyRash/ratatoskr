@@ -184,7 +184,20 @@ fn walk(
         certificate: first.clone(),
     };
     let mut contested = rtk_identity::ContestedDevices::default();
-    let mut history = History::new(initial, base, now, false, &index).follow(
+    let mut history = History::new(
+        initial,
+        base,
+        record
+            .enrollment
+            .credential
+            .statement
+            .objection_windows
+            .clone(),
+        now,
+        false,
+        &index,
+    )
+    .follow(
         &journal,
         &mut contested,
         record
@@ -268,6 +281,77 @@ fn walk(
     })
 }
 
+/// A service without an endpoint verifier still authenticates detached
+/// two-way grants before it starts monitoring their keys (§4.11).
+fn replay_grants(
+    entries: &[JournaledIdentity],
+    context: &IdentityContext<'_>,
+    now: rtk_types::Timestamp,
+) -> Result<rtk_identity::IdentityState> {
+    use rtk_identity::{JournalPoint, StatementState};
+    use rtk_proto::{BindingRole, ControllerStatementBody};
+    let state = rtk_identity::replay_identity(entries, context, now)?;
+    let mut bindings = Vec::new();
+    for grant in &state.statements {
+        let ControllerStatementBody::RoleBinding(role) = &grant.statement.statement.body else {
+            continue;
+        };
+        if !matches!(grant.state, StatementState::Applied { .. })
+            || !matches!(
+                role.role,
+                BindingRole::Controller | BindingRole::RecoverySigner
+            )
+        {
+            continue;
+        }
+        let point = JournalPoint {
+            position: grant.position,
+            at: grant.sequenced_at,
+        };
+        let Some(set) = state
+            .history
+            .iter()
+            .rev()
+            .find(|version| version.point < point)
+        else {
+            continue;
+        };
+        for entry in entries
+            .iter()
+            .take_while(|entry| entry.position < grant.position)
+        {
+            if let IdentityEvent::Record(IdentityRecord::BindingEvidence {
+                principal,
+                statement,
+                evidence,
+            }) = &entry.event
+                && *principal == context.owner
+                && *statement == grant.digest
+                && let Ok(binding) = rtk_identity::RecoveryRoleUse::verified_grant(
+                    &grant.statement,
+                    evidence,
+                    &set.set,
+                    role.role,
+                )
+            {
+                bindings.push(binding.effective_from(point));
+                break;
+            }
+        }
+    }
+    if bindings.is_empty() {
+        return Ok(state);
+    }
+    Ok(rtk_identity::replay_identity(
+        entries,
+        &IdentityContext {
+            bindings: &bindings,
+            ..*context
+        },
+        now,
+    )?)
+}
+
 impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, K> {
     /// What this authority learned from `principal`'s journal about its device set.
     pub async fn device_history(&self, principal: PrincipalId) -> Result<DeviceHistory> {
@@ -286,10 +370,8 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         principal: PrincipalId,
         entries: &[JournaledIdentity],
     ) -> Result<Option<JournalStanding>> {
-        self.follow_journal_with(principal, entries, |entries, context, now| {
-            rtk_identity::replay_identity(entries, context, now).map_err(Into::into)
-        })
-        .await
+        self.follow_journal_with(principal, entries, replay_grants)
+            .await
     }
 
     /// The deployment supplies the evidence and authenticator checks it shares with
@@ -324,19 +406,17 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         let Some(initial) = self.initial_set(&held, first_code).await? else {
             return Ok(None);
         };
-        // The broker dates an entry after the one before it, and may be a little ahead.
-        let now = entries.last().map_or(self.clock.now(), |last| {
-            last.sequenced_at.max(self.clock.now())
-        });
-        let window = rtk_types::defaults::CONTROLLER_OBJECTION_WINDOW;
+        let now = self.clock.now();
+        let windows = &held.enrollment.credential.statement.objection_windows;
         let others = self.devices_of_others(principal, entries).await?;
+        let initial = initial.with_enrolled_controllers(&held.enrollment.credential.statement)?;
         let walked = walk(initial, &held, entries, &others, &self.root, now)?;
         let mut custody = rtk_identity::replay_custody(
             entries,
             principal,
             &walked.set,
             Some(&self.root),
-            window,
+            windows,
             now,
         )?;
         let managed: Option<ControllerSet> =
@@ -353,7 +433,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
                     bindings: &[],
                     kt_head_at: now,
                     kt_max_staleness: rtk_types::defaults::KT_MAX_STALENESS,
-                    window,
+                    windows,
                     suspect: &[],
                     recorded: &[],
                     verifier: None,
@@ -404,10 +484,16 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         let settled = state.as_ref().map_or_else(Vec::new, |state| {
             rtk_identity::SettledReveal::among(&state.statements, now)
         });
-        let controllers = state.and_then(|state| state.controller_set);
+        let controllers = state
+            .as_ref()
+            .and_then(|state| state.controller_set.clone());
 
         let current = self.kt_entry(&held).await?;
         let mut entry = current.clone();
+        if let Some(state) = state {
+            self.follow_grants(&mut tx, &mut record, &mut entry, &state.bindings)
+                .await?;
+        }
         entry.devices = record
             .devices
             .iter()

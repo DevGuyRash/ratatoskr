@@ -92,6 +92,23 @@ pub struct DispatchContext {
 }
 
 impl DispatchContext {
+    /// This context as each local agent has it: with the agent's endpoint and state directory, as
+    /// for a call it makes itself.
+    #[cfg(feature = "notify")]
+    pub(crate) async fn of_agents(&self) -> Vec<Arc<Self>> {
+        let agents = self.agents.bindings().await.into_iter();
+        agents
+            .map(|(endpoint, state_dir)| {
+                Arc::new(Self {
+                    endpoint: Some(endpoint),
+                    state_dir,
+                    caller: None,
+                    ..self.clone()
+                })
+            })
+            .collect()
+    }
+
     /// A run borrows its principal's endpoint, never the authority to end its gifts.
     async fn require_secret_owner(&self) -> Result<()> {
         if let Some(caller) = self.caller
@@ -103,8 +120,29 @@ impl DispatchContext {
         Ok(())
     }
 
-    /// The classes in force now. A system install verifies its custodian's construction afresh
-    /// (§17.5), so damage, or a repair, shows at the next question.
+    /// Whether this work is for an agent that the launcher confined on an ordinary install: the
+    /// custodian runs as its own user, and it reaches neither the custodian's process nor its files
+    /// (§17.5 "Linux, user install"). Whoever else asks there is another program of that user.
+    pub(crate) fn confined(&self) -> Option<crate::custody::Confined> {
+        matches!(self.custodian, Some(CustodianPeer::Local(_)))
+            .then(|| crate::custody::Confined::of(&self.classes))
+            .flatten()
+    }
+
+    /// The daemon's own part in work somebody asked it for: what it does later by itself is judged by
+    /// what everybody on this device can reach.
+    #[cfg(all(any(unix, windows), feature = "notify"))]
+    pub(crate) fn own(&self) -> Self {
+        let mut own = self.clone();
+        own.caller = None;
+        if own.confined().is_some() {
+            own.classes.custodian = rtk_types::CustodianClass::Sc3;
+        }
+        own
+    }
+
+    /// The classes in force now toward whoever asks. A system install verifies its custodian's
+    /// construction afresh (§17.5), so damage, or a repair, shows at the next question.
     pub async fn current_classes(&self) -> rtk_api::dto::ClassReport {
         #[cfg(any(
             target_os = "linux",
@@ -138,16 +176,35 @@ impl DispatchContext {
         {
             classes.custodian = class;
         }
+        if self.confined().is_some() {
+            classes.custodian = rtk_types::CustodianClass::Sc2;
+            classes.construction_id = Some(rtk_labels::platform::LINUX_CONFINEMENT.into());
+            classes.s2_guidance = None;
+            classes
+                .unavailable
+                .retain(|id| !id.as_str().starts_with("secret.s2."));
+        }
         classes
     }
     /// Exercise authenticated dispatch as an activated run in an in-process
     /// deployment, using the same binding and withdrawal as the agent worker.
     #[cfg(feature = "test-support")]
     pub async fn dispatch_as_run(self: &Arc<Self>, request: Request) -> Result<Value> {
+        let class = rtk_adapters::activation::RunClass::UNCONFINED;
+        self.dispatch_as_run_at(class, request).await
+    }
+
+    /// The same for a run that the launcher measured `class` of.
+    #[cfg(feature = "test-support")]
+    pub async fn dispatch_as_run_at(
+        self: &Arc<Self>,
+        class: rtk_adapters::activation::RunClass,
+        request: Request,
+    ) -> Result<Value> {
         let binding = crate::api::RunBinding {
             endpoint: self.endpoint()?,
             state_dir: self.state_dir.clone(),
-            class: rtk_adapters::activation::RunClass::UNCONFINED,
+            class,
         };
         let token = self.agents.lend_run(&self.tokens, binding).await?;
         let caller = ApiCaller {
@@ -463,6 +520,7 @@ async fn dispatch_scoped(
             scoped.endpoint = Some(run.endpoint);
             scoped.state_dir = run.state_dir;
             scoped.classes.enforcement = run.class.enforcement;
+            scoped.classes.custodian = run.class.custodian;
         } else if let Some((endpoint, state_dir)) = context.agents.endpoint(caller.token).await {
             scoped.endpoint = Some(endpoint);
             scoped.state_dir = state_dir;
@@ -846,8 +904,9 @@ async fn dispatch_scoped(
         NotifyAdd | NotifyRemove | NotifyList => {
             apart(move || notify::dispatch(operation, request, context))
         }
-        CallList | CallMediaStatus | CallAudioWrite | CallAudioRead | CallStart | CallJoin
-        | CallLeave | CallEnd | CallMute | CallRecord | CallSetSpeakingMode => {
+        CallList | CallMediaStatus | CallAudioWrite | CallAudioRead | CallVideoWrite
+        | CallVideoRead | CallSpeechRead | CallStart | CallJoin | CallLeave | CallEnd
+        | CallMute | CallRecord | CallSetSpeakingMode => {
             apart(move || call::dispatch(operation, request, context))
         }
         BlobWrite | BlobRead | BlobRemove | BundleExport | BundleImport => {
@@ -1003,8 +1062,10 @@ pub fn space_view(info: &rtk_sdk::SpaceInfo) -> rtk_api::dto::SpaceView {
         template_policy: Some(info.template_policy.clone()),
         label_text: info.label_text.clone(),
         space: info.space,
+        creator: Some(info.creator),
         name: info.name.clone(),
         confidentiality: info.confidentiality,
+        profile: info.profile.into(),
         discoverability: info.discoverability,
         label: info.label,
         policy_generation: info.policy_generation,

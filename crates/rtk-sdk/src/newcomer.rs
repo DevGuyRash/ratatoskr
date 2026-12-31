@@ -513,7 +513,7 @@ pub(crate) fn epoch_started(
     crate::let_in::members_changed(
         ctx.tx,
         space,
-        (committer.device, seq),
+        (committer.device, seq, ctx.now),
         adds,
         removes,
         &group.members,
@@ -831,7 +831,7 @@ pub(crate) fn accept(
     committer: (DeviceId, PrincipalId),
     committer_key: &VerifyingKey,
     (sealed, heads): (&[u8], &[rtk_proto::ChainHead]),
-    held: Option<&SpaceRecord>,
+    (held, confirmed_return): (Option<&SpaceRecord>, bool),
 ) -> Result<Option<crate::LabelStateSnapshot>> {
     let me = ctx.inner.device;
     let (key, aad) = handoff_key(ctx, space, commit, me)?;
@@ -901,6 +901,7 @@ pub(crate) fn accept(
         &state.derivatives,
         &state.derivative_floors,
         &handoff.missed,
+        confirmed_return,
     )?;
     // Whatever this device kept from an earlier stay in the space is not the space's state now.
     crate::ops::inherit_registers(ctx.tx, space, commit, handoff.registers.clone())?;
@@ -918,7 +919,7 @@ pub(crate) fn accept(
         if !binding.agrees_with(ctx.tx, member, heads)? {
             return Err(Outcome::HeaderMismatch.into());
         }
-        crate::let_in::bind(ctx.tx, space, device, binding)?;
+        crate::let_in::found(ctx.tx, space, device, binding, ctx.now)?;
     }
     #[cfg(feature = "calls")]
     crate::calls::snapshot::install(ctx, space, state.calls.as_deref(), &group)?;

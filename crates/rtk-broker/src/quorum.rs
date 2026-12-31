@@ -25,6 +25,8 @@ pub enum QuorumTarget {
     Message(MessageRef),
     /// They claim this request.
     Request(RequestId),
+    /// Claim a direct child of this request in the same space.
+    Children(RequestId),
 }
 
 /// Set a condition, or read how it stands: the same frame does both.
@@ -71,6 +73,9 @@ impl rtk_proto::FrameBody for QuorumState {
 pub(crate) fn key(target: &QuorumTarget) -> rtk_proto::DedupKey {
     match target {
         QuorumTarget::Message(message) => message_key(message.seq),
+        QuorumTarget::Children(request) => {
+            crate::wire::state_key("quorum-children", request.as_bytes())
+        }
         QuorumTarget::Request(request) => {
             crate::wire::state_key("quorum-request", request.as_bytes())
         }

@@ -28,6 +28,9 @@ pub struct SuccessorAttestation {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SignedSuccessorAttestation {
     pub statement: SuccessorAttestation,
+    /// Public certificates for detached signatures. The two fingerprints come from KT.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub certificates: std::collections::BTreeMap<ControllerKeyId, String>,
     pub from_signatures: Vec<(ControllerKeyId, ControllerSignature)>,
     pub to_signatures: Vec<(ControllerKeyId, ControllerSignature)>,
 }
@@ -49,6 +52,48 @@ impl VerifiedSuccessorAttestation {
 }
 
 impl SignedSuccessorAttestation {
+    fn side(&self, principal: PrincipalId) -> Result<StatementClass, IdentityError> {
+        if principal == self.statement.from_principal {
+            Ok(SUCCESSOR_FROM)
+        } else if principal == self.statement.to_principal {
+            Ok(SUCCESSOR_TO)
+        } else {
+            Err(IdentityError::PolicyDenied)
+        }
+    }
+
+    /// Bytes for the selected controller's detached signature. WebAuthn uses their SHA-256.
+    pub fn signing_bytes(&self, principal: PrincipalId) -> Result<Vec<u8>, IdentityError> {
+        rtk_crypto::signed_bytes(self.side(principal)?, &self.statement)
+            .map_err(|_| IdentityError::Invalid("successor statement"))
+    }
+
+    /// Accumulate one signature without replacing another controller's contribution.
+    /// Untrusted until both use thresholds have been checked.
+    pub fn contribute(
+        &mut self,
+        principal: PrincipalId,
+        key: &KeyMaterial,
+        signature: ControllerSignature,
+        certificate: Option<String>,
+    ) -> Result<(), IdentityError> {
+        self.side(principal)?;
+        let id = key
+            .id()
+            .map_err(|_| IdentityError::Invalid("controller id"))?;
+        let signatures = if principal == self.statement.from_principal {
+            &mut self.from_signatures
+        } else {
+            &mut self.to_signatures
+        };
+        signatures.retain(|(held, _)| *held != id);
+        signatures.push((id, signature));
+        if let Some(cert) = certificate {
+            self.certificates.insert(id, cert);
+        }
+        Ok(())
+    }
+
     pub fn sign_ed25519(
         statement: SuccessorAttestation,
         from: &[&SigningKey],
@@ -73,6 +118,7 @@ impl SignedSuccessorAttestation {
         let to_signatures = sign(to, SUCCESSOR_TO)?;
         Ok(Self {
             statement,
+            certificates: Default::default(),
             from_signatures,
             to_signatures,
         })
@@ -120,32 +166,8 @@ impl SignedSuccessorAttestation {
         max_staleness: DurationMs,
         verifier: Option<&dyn crate::WebAuthnVerifier>,
     ) -> Result<(), IdentityError> {
+        self.check_parties(from, to, now)?;
         let statement = &self.statement;
-        let old = normalize_handle(&statement.from_handle)?;
-        let new = normalize_handle(&statement.to_handle)?;
-        if statement.from_principal != from.principal_id
-            || statement.from_org != from.org
-            || statement.to_principal != to.principal_id
-            || statement.to_org != to.org
-            || from.principal_id == to.principal_id
-            || from.org == to.org
-            || old.org == new.org
-            || from.handle.as_deref() != Some(statement.from_handle.as_str())
-            || to.handle.as_deref() != Some(statement.to_handle.as_str())
-            || old.as_str() != statement.from_handle
-            || new.as_str() != statement.to_handle
-            || now < statement.issued_at
-            || now >= statement.expiry
-            || now >= from.expiry
-            || now >= to.expiry
-            || statement.forward_until.is_some_and(|until| {
-                until <= statement.issued_at
-                    || until > statement.expiry
-                    || until.saturating_since(statement.issued_at) > DurationMs::from_days(90)
-            })
-        {
-            return Err(IdentityError::PolicyDenied);
-        }
         for (principal, bindings, signatures, class) in [
             (from, from_bindings, &self.from_signatures, SUCCESSOR_FROM),
             (to, to_bindings, &self.to_signatures, SUCCESSOR_TO),
@@ -174,5 +196,86 @@ impl SignedSuccessorAttestation {
             }
         }
         Ok(())
+    }
+}
+
+impl SignedSuccessorAttestation {
+    fn check_parties(
+        &self,
+        from: &rtk_proto::PrincipalCredential,
+        to: &rtk_proto::PrincipalCredential,
+        now: Timestamp,
+    ) -> Result<(), IdentityError> {
+        let statement = &self.statement;
+        let old = normalize_handle(&statement.from_handle)?;
+        let new = normalize_handle(&statement.to_handle)?;
+        if statement.from_principal != from.principal_id
+            || statement.from_org != from.org
+            || statement.to_principal != to.principal_id
+            || statement.to_org != to.org
+            || from.principal_id == to.principal_id
+            || from.org == to.org
+            || old.org == new.org
+            || from.handle.as_deref() != Some(statement.from_handle.as_str())
+            || to.handle.as_deref() != Some(statement.to_handle.as_str())
+            || old.as_str() != statement.from_handle
+            || new.as_str() != statement.to_handle
+            || now < statement.issued_at
+            || now >= statement.expiry
+            || now >= from.expiry
+            || now >= to.expiry
+            || statement.forward_until.is_some_and(|until| {
+                until <= statement.issued_at
+                    || until > statement.expiry
+                    || until.saturating_since(statement.issued_at) > DurationMs::from_days(90)
+            })
+        {
+            return Err(IdentityError::PolicyDenied);
+        }
+        Ok(())
+    }
+
+    /// Check a partial or complete proof against the two current home-log lookups. The driver
+    /// supplies only external roles live at the authenticated head of the respective log.
+    pub fn complete_at_heads(
+        &self,
+        from: &rtk_proto::PrincipalCredential,
+        to: &rtk_proto::PrincipalCredential,
+        now: Timestamp,
+        live: impl Fn(PrincipalId, ControllerKeyId) -> bool,
+        verifier: Option<&dyn crate::WebAuthnVerifier>,
+    ) -> Result<bool, IdentityError> {
+        self.check_parties(from, to, now)?;
+        let mut complete = true;
+        for (principal, signatures) in [(from, &self.from_signatures), (to, &self.to_signatures)] {
+            let set = principal
+                .controller_set
+                .as_ref()
+                .ok_or(IdentityError::PolicyDenied)?;
+            let mut seen = std::collections::BTreeSet::new();
+            for (id, signature) in signatures {
+                let key = set
+                    .keys()
+                    .iter()
+                    .find(|key| key.id().ok() == Some(*id))
+                    .ok_or(IdentityError::PolicyDenied)?;
+                if !seen.insert(*id)
+                    || (!matches!(key, KeyMaterial::Ed25519(_))
+                        && !live(principal.principal_id, *id))
+                    || !crate::controller::verify_material_signature(
+                        key,
+                        signature,
+                        self.side(principal.principal_id)?,
+                        &self.statement,
+                        self.certificates.get(id).map(String::as_str),
+                        verifier,
+                    )?
+                {
+                    return Err(IdentityError::SignatureInvalid);
+                }
+            }
+            complete &= seen.len() >= usize::from(set.use_threshold());
+        }
+        Ok(complete)
     }
 }

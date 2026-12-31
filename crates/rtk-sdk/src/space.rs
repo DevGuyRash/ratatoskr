@@ -168,6 +168,7 @@ impl SpaceKind {
     }
 }
 
+/// What a bridged pair space says of itself, and the best label it can have.
 pub(crate) fn bridged_label(lock: &MembershipLock) -> Option<(ConfidentialityLabel, String)> {
     let MembershipLock::BridgedPair {
         bridge,
@@ -178,6 +179,8 @@ pub(crate) fn bridged_label(lock: &MembershipLock) -> Option<(ConfidentialityLab
     else {
         return None;
     };
+    // The lock keeps the platform's registered name.
+    let platform = crate::platform_display(platform).unwrap_or(platform);
     Some((
         ConfidentialityLabel::Sealed,
         format!(
@@ -288,6 +291,8 @@ pub struct SpacePolicy {
     pub auto_admit: Option<crate::AutoAdmitRule>,
     /// Who was declared to receive reports (§9.4), once anybody or nobody was.
     pub reporting: Option<crate::ReportingPolicy>,
+    /// Where the latest changes of who may do what stand (§7.11).
+    pub changes: crate::AuthorityChanges,
     /// Previous separation and key count when the last change to these
     /// requirements lowered either of them (§25 F1). Covered by the policy signature.
     pub lowered_from: Option<(rtk_types::ControllerSeparation, u8)>,
@@ -382,6 +387,8 @@ struct SpacePolicyFieldsV2 {
     auto_admit: Option<crate::AutoAdmitRule>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reporting: Option<crate::ReportingPolicy>,
+    #[serde(default, skip_serializing_if = "crate::AuthorityChanges::is_empty")]
+    changes: crate::AuthorityChanges,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     lowered_from: Option<(rtk_types::ControllerSeparation, u8)>,
 }
@@ -456,7 +463,8 @@ impl<'de> Deserialize<'de> for SpacePolicy {
 
 impl SpacePolicy {
     /// Drop everything that changes only by its own sequenced controls and commits: who is a
-    /// member, authority, roles, grants, revocations, issuer keys and the moderator.
+    /// member, authority, roles, grants, revocations, issuer keys, the moderator and where it last
+    /// changed.
     pub(crate) fn clear_governance(&mut self) {
         self.rights.clear();
         self.authority.clear();
@@ -470,6 +478,7 @@ impl SpacePolicy {
         self.issuers.clear();
         self.join_links.clear();
         self.reporting = None;
+        self.changes = Default::default();
     }
 
     /// An agents-only space (`swarm`) admits no human principal (§6.15).
@@ -850,6 +859,9 @@ pub(crate) struct SpaceRecord {
     /// A message burned here was encrypted under epoch keys this device may still hold: the next
     /// prepare commits a self-update so the epoch advances and those keys are erased (§8.1).
     pub erasure_pending: bool,
+    /// When this device last gave its place in the group new keys (§7.4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leaf_renewed_at: Option<Timestamp>,
     /// The newest invitation used to admit this device, for its policy.
     pub invitation: Option<Signed<Invitation>>,
     /// Local start of the wait for newcomer state confirmation.
@@ -907,7 +919,30 @@ impl SpaceRecord {
     pub fn is_followed(&self) -> bool {
         matches!(self.state, SpaceState::Active | SpaceState::Closed)
     }
+
+    /// Whether `device` owes the space new keys of its own. §7.4 asks for scheduled updates and
+    /// names no interval. Each device has its own hour of the day after, so that the devices of a
+    /// space do not all commit at once.
+    pub fn leaf_renewal_due(&self, device: DeviceId, now: Timestamp) -> bool {
+        let spread = device
+            .as_bytes()
+            .iter()
+            .chain(self.space.as_bytes())
+            .fold(0u64, |sum, byte| {
+                sum.wrapping_mul(31).wrapping_add(u64::from(*byte))
+            })
+            % 24;
+        let since = self.leaf_renewed_at.unwrap_or(self.opened_at);
+        self.state == SpaceState::Active
+            && now
+                >= since
+                    .saturating_add(LEAF_RENEWAL)
+                    .saturating_add(DurationMs::from_hours(spread))
+    }
 }
+
+/// How long a device uses the same keys for its place in a group.
+const LEAF_RENEWAL: DurationMs = DurationMs::from_days(7);
 
 pub(crate) fn load(tx: &Tx<'_>, space: SpaceId) -> Result<SpaceRecord> {
     if let Some(record) = find(tx, space)? {
@@ -1723,6 +1758,8 @@ pub struct SpaceInfo {
     pub name: String,
     /// The space.
     pub space: SpaceId,
+    /// Who made it and signed its policy.
+    pub creator: PrincipalId,
     /// Its kind.
     pub kind: SpaceKind,
     /// Its template.
@@ -1735,6 +1772,8 @@ pub struct SpaceInfo {
     pub discoverability: Discoverability,
     /// Confidentiality (Sealed by default).
     pub confidentiality: Confidentiality,
+    /// The profile it encrypts under now (§7.2).
+    pub profile: rtk_types::CryptoProfile,
     /// Its state here.
     pub state: SpaceState,
     /// The MLS epoch.
@@ -1995,9 +2034,14 @@ impl Endpoint {
                 return Ok((id, invitation));
             }
             let who = *counterpart;
-            let id = create_space(ctx, template, pair, None)?;
-            let first = load(ctx.tx, id)?.policy.generation;
-            begin_broker_generation(ctx.tx, id, first, first)?;
+            let id = match left_empty(ctx, &pair)? {
+                Some(id) => id,
+                None => create_space(ctx, template, pair, None)?,
+            };
+            if broker_generation(ctx.tx, id)?.is_none() {
+                let first = load(ctx.tx, id)?.policy.generation;
+                begin_broker_generation(ctx.tx, id, first, first)?;
+            }
             let invitation = invite(ctx, id, who, None)?;
             if crate::pair_service::space(ctx.tx)? == Some(id) {
                 ctx.tx.put(kind::SINGLETON, FIRST, &invitation)?;
@@ -2058,12 +2102,22 @@ impl Endpoint {
                 let record = load(ctx.tx, source)?;
                 require_sendable(&record)?;
                 let MembershipLock::BridgedPair {
-                    linked_principal: Some(linked),
+                    linked_principal,
                     counterpart,
                     ..
                 } = record.group.membership
                 else {
                     return Err(Outcome::NotAdmitted.into());
+                };
+                let linked = match linked_principal {
+                    Some(original) => original,
+                    None => ctx
+                        .tx
+                        .get::<PrincipalId>(
+                            crate::bridge_support::PAIR_LINK_CONTROL,
+                            source.as_bytes(),
+                        )?
+                        .ok_or(Outcome::NotAdmitted)?,
                 };
                 let me = ctx.principal()?;
                 let peer = if me == counterpart {
@@ -2246,6 +2300,17 @@ impl Endpoint {
         .await
     }
 
+    /// Who else reads `space`, where it is a conversation through a bridge (PRD §6.11). `None` for
+    /// any other space, and for one this endpoint does not know.
+    pub async fn bridged_statement(&self, space: SpaceId) -> Result<Option<String>> {
+        self.run(move |ctx| match load(ctx.tx, space) {
+            Ok(record) => Ok(bridged_label(&record.group.membership).map(|(_, text)| text)),
+            Err(error) if rtk_types::HasOutcome::outcome(&error) == Outcome::NotFound => Ok(None),
+            Err(error) => Err(error),
+        })
+        .await
+    }
+
     /// A space as this endpoint sees it.
     pub async fn space_info(&self, space: SpaceId) -> Result<SpaceInfo> {
         self.run(move |ctx| view(ctx, space)).await
@@ -2306,31 +2371,29 @@ impl Endpoint {
     /// the group (§6.1).
     pub async fn create_thread(&self, space: SpaceId, title: String) -> Result<ThreadId> {
         self.run_changed(move |ctx| {
-            let record = load(ctx.tx, space)?;
             let thread = ThreadId::from_bytes(ctx.random());
-            let announcement = ThreadAnnouncement {
-                default_burn: None,
-                thread,
-                title: title.clone(),
-            };
-            ctx.tx
-                .put(kind::THREAD, &thread_key(space, thread), &announcement)?;
-            outbox::queue(
-                ctx,
-                Compose::new(
-                    space,
-                    record.main_thread,
-                    Payload::Control(ControlPayload::Domain {
-                        name: THREAD_CONTROL.into(),
-                        body: rtk_codec::to_vec(&announcement)?,
-                    }),
-                ),
-            )?;
+            announce_thread(ctx, space, thread, title.clone())?;
             Ok(thread)
         })
         .await
     }
 
+    /// Open `thread`, whose ID the caller derived from what the thread stands for. However often it
+    /// is asked for, also after an interruption, the space is told of it once.
+    pub async fn ensure_thread(
+        &self,
+        space: SpaceId,
+        thread: ThreadId,
+        title: String,
+    ) -> Result<()> {
+        self.run_changed(move |ctx| {
+            if ctx.tx.exists(kind::THREAD, &thread_key(space, thread))? {
+                return Ok(());
+            }
+            announce_thread(ctx, space, thread, title.clone())
+        })
+        .await
+    }
     /// The sealed title of a thread. It is empty where this member knows the thread only by its
     /// messages: a title announced before it joined is history (§7.3), and one may have burned.
     /// `None` for a thread it does not know.
@@ -2887,10 +2950,54 @@ pub(crate) fn acknowledge(ctx: &mut Ctx<'_>, record: &mut SpaceRecord) -> Result
     store(ctx.tx, record)
 }
 
+fn announce_thread(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    thread: ThreadId,
+    title: String,
+) -> Result<()> {
+    let record = load(ctx.tx, space)?;
+    let announcement = ThreadAnnouncement {
+        default_burn: None,
+        thread,
+        title,
+    };
+    ctx.tx
+        .put(kind::THREAD, &thread_key(space, thread), &announcement)?;
+    outbox::queue(
+        ctx,
+        Compose::new(
+            space,
+            record.main_thread,
+            Payload::Control(ControlPayload::Domain {
+                name: THREAD_CONTROL.into(),
+                body: rtk_codec::to_vec(&announcement)?,
+            }),
+        ),
+    )?;
+    Ok(())
+}
 pub(crate) fn thread_key(space: SpaceId, thread: ThreadId) -> Vec<u8> {
     let mut key = space.as_bytes().to_vec();
     key.extend_from_slice(thread.as_bytes());
     key
+}
+
+/// The pair space of `kind` that this device is alone in: a stop between its creation and its
+/// registration left it, and the next try goes on with it.
+fn left_empty(ctx: &mut Ctx<'_>, kind: &SpaceKind) -> Result<Option<SpaceId>> {
+    for record in all(ctx.tx)? {
+        if record.policy.kind == *kind
+            && matches!(
+                record.state,
+                SpaceState::Active | SpaceState::PendingPublication
+            )
+            && view(ctx, record.space)?.devices.len() == 1
+        {
+            return Ok(Some(record.space));
+        }
+    }
+    Ok(None)
 }
 
 fn create_space(
@@ -2987,6 +3094,7 @@ fn initial_policy(
     creator: PrincipalId,
     capability_root: CapabilityRoot,
     auditor: Option<PrincipalId>,
+    bounds: &rtk_types::SecurityBounds,
 ) -> Result<(SpacePolicy, GroupPolicy)> {
     let (mut group, principals) = kind.initial_group(creator, template.policy.history_none)?;
     let retention_floor = DurationMs::from_days(u64::from(
@@ -3015,11 +3123,11 @@ fn initial_policy(
         buckets: Vec::new(),
         capability_root,
         rights: BTreeMap::new(),
-        kt_max_staleness: rtk_types::defaults::KT_MAX_STALENESS,
+        kt_max_staleness: bounds.kt_max_staleness(),
         verified_within: crate::VerifiedWithin::default(),
         card: Default::default(),
         auto_admit: None,
-        witness_k: rtk_types::defaults::KT_WITNESS_K,
+        witness_k: bounds.kt_witness_k(),
         creator,
         approval_threshold: 1,
         auditor,
@@ -3036,6 +3144,7 @@ fn initial_policy(
         issuers: BTreeMap::new(),
         join_links: Default::default(),
         reporting: None,
+        changes: Default::default(),
         succession: None,
         lowered_from: None,
     };
@@ -3086,8 +3195,8 @@ pub(crate) fn plan_edited_space(
     }
     match (template.template, &kind) {
         (SpaceTemplate::Direct, SpaceKind::Direct { peer }) if *peer != me => {}
-        (SpaceTemplate::Solo, SpaceKind::Solo) => {}
-        (SpaceTemplate::Direct | SpaceTemplate::Solo, _)
+        (SpaceTemplate::Solo | SpaceTemplate::Paste, SpaceKind::Solo) => {}
+        (SpaceTemplate::Direct | SpaceTemplate::Solo | SpaceTemplate::Paste, _)
         | (_, SpaceKind::Direct { .. } | SpaceKind::Solo) => {
             return Err(SdkError::Outcome(Outcome::PolicyDenied));
         }
@@ -3109,7 +3218,8 @@ pub(crate) fn plan_edited_space(
     let space = SpaceId::from_bytes(ctx.random());
     let main_thread = ThreadId::from_bytes(ctx.random());
     let (capability_root, sealed_seed) = fresh_issuer(ctx, space)?;
-    let (mut policy, mut group) = initial_policy(template, kind, me, capability_root, auditor)?;
+    let (mut policy, mut group) =
+        initial_policy(template, kind, me, capability_root, auditor, &ctx.bounds()?)?;
     policy.succession = crate::pair_service::initial(ctx, space, &policy.kind)?;
     let pins = &ctx.inner.trust.kt.witnesses;
     pin_witnesses(&mut policy, &mut group, pins)?;
@@ -3190,6 +3300,7 @@ pub(crate) fn materialize(ctx: &mut Ctx<'_>, planned: ProposedSpace) -> Result<S
         acknowledged_devices: BTreeSet::from([ctx.inner.device]),
         grown_at: None,
         erasure_pending: false,
+        leaf_renewed_at: None,
         invitation: None,
         opened_at: ctx.now,
         paired_at: None,
@@ -3211,6 +3322,13 @@ pub(crate) fn materialize(ctx: &mut Ctx<'_>, planned: ProposedSpace) -> Result<S
 }
 
 impl Endpoint {
+    /// Whether the release this program is part of was verified here, with the signatures of its
+    /// release signers. The built-in templates are as good as that (§6.15, §7.8).
+    pub async fn release_verified(&self) -> Result<bool> {
+        self.run(|ctx| crate::conformance::release_verified(ctx.tx))
+            .await
+    }
+
     /// Check the publisher before displaying a document. An external publisher's
     /// document may be inspected even when the reader may not apply it (§6.15).
     pub async fn check_template_publisher(&self, template: TemplateDocument) -> Result<()> {
@@ -3249,11 +3367,12 @@ pub(crate) fn verify_template(ctx: &Ctx<'_>, template: &TemplateDocument) -> Res
 fn verify_publisher(ctx: &Ctx<'_>, template: &TemplateDocument) -> Result<()> {
     crate::withdrawal::require_named(ctx.tx, template.template.id())?;
     match template.publisher {
+        TemplatePublisher::Release if template.is_builtin() => {
+            template.validate()?;
+            Ok(())
+        }
         TemplatePublisher::Release => {
-            let verified = ctx
-                .inner
-                .trust
-                .release_signers
+            let verified = crate::withdrawal::release_signers(ctx)?
                 .iter()
                 .any(|key| template.load(key, ctx.now).is_ok());
             if verified {
@@ -3346,35 +3465,48 @@ fn describe(ctx: &mut Ctx<'_>, space: SpaceId, strict: bool) -> Result<SpaceInfo
     };
     let inventories = crate::label_state::inventories(ctx, space)?;
     let label = &inventories.current;
-    let (shown_label, label_text) = match bridged_label(&record.group.membership) {
-        Some((shown, mut text)) => {
+    let lines = label.render_lines(
+        &inventories.history,
+        &inventories.plaintext,
+        &inventories.exported,
+    );
+    let shown = match bridged_label(&record.group.membership) {
+        Some((best, mut text)) if label.label == best => {
             label.append_device_disclosures(&mut text);
             label.append_operator_statements(&mut text);
-            (shown, text)
+            text
         }
-        None => {
-            let lines = label.render_lines(
-                &inventories.history,
-                &inventories.plaintext,
-                &inventories.exported,
-            );
-            let mut shown = lines.label;
-            if crate::transparent::is_public(&record.policy) {
-                shown = format!("{shown} {}", rtk_labels::labels::PUBLIC_TEXT);
-            }
-            let label_text = [
-                shown,
-                lines.declared_destinations,
-                lines.history,
-                lines.exported_objects,
-            ]
-            .join("\n");
-            (label.label, label_text)
+        Some((_, text)) => format!("{text}\n{}", lines.label),
+        None if crate::transparent::is_public(&record.policy) => {
+            format!("{} {}", lines.label, rtk_labels::labels::PUBLIC_TEXT)
         }
+        None => lines.label,
     };
-    let mut label_text = format!("{label_text}\n{}", record.policy.reporting_label());
+    let shown_label = label.label;
+    let mut label_text = [
+        shown,
+        lines.declared_destinations,
+        lines.history,
+        lines.exported_objects,
+        record.policy.reporting_label(),
+    ]
+    .join("\n");
     label_text.push('\n');
     label_text.push_str(rtk_labels::catalog::SEQUENCER_ASSURANCE);
+    // The host reads a transparent space, whatever it is encrypted under.
+    if record.policy.policy.confidentiality != Confidentiality::Transparent {
+        label_text.push('\n');
+        label_text.push_str(&inventories.history.render_profiles());
+        label_text.push(' ');
+        label_text.push_str(rtk_labels::catalog::KEY_RENEWAL);
+        let missing = ctx.inner.profiles.missing(record.group.profile);
+        if !missing.is_empty() {
+            label_text.push_str(&format!(
+                " Unproven in this build: its suite has no recorded {}.",
+                missing.join(" and no recorded ")
+            ));
+        }
+    }
     if !record.policy.default_burn.triggers.is_none() {
         let policy = &record.policy;
         let ceiling = policy
@@ -3437,12 +3569,14 @@ fn describe(ctx: &mut Ctx<'_>, space: SpaceId, strict: bool) -> Result<SpaceInfo
             .collect::<Result<_>>()?,
         name: record.shown_name(),
         space,
+        creator: record.policy.creator,
         kind: record.policy.kind,
         template: record.policy.template,
         template_policy: record.policy.policy.clone(),
         label: shown_label,
         discoverability: record.policy.policy.discoverability,
         confidentiality: record.policy.policy.confidentiality,
+        profile: record.group.profile,
         state: record.state,
         epoch,
         members: roster.iter().map(|m| m.principal).collect(),
@@ -4123,7 +4257,7 @@ pub(crate) fn consent_withdrawn(
     record: &SpaceRecord,
     readmitter: PrincipalId,
 ) -> Result<bool> {
-    let (manifest, _) = crate::ops::consent_config(ctx.tx)?;
+    let manifest = crate::consent::for_decision(ctx)?.manifest;
     let (action, world) = admission_world(
         ctx,
         record.space,
@@ -5559,7 +5693,10 @@ pub(crate) fn link_grant(
         ctx.tx,
         (ctx.now, ctx.now),
         &ctx.inner.trust,
-        (&staged.record, staged.current),
+        (
+            &crate::operational::admitting(ctx.tx, &staged.record)?,
+            staged.current,
+        ),
         &policy,
         &offer.certificate.statement,
         offer.consent.statement.key_package_ref,
@@ -5623,6 +5760,13 @@ pub(crate) fn admit_device(
         introduced,
         until,
     } = stage(ctx, &offer, readmission)?;
+    if let Some(redemption) = &admission.redemption {
+        crate::derivation::projection_guest(
+            ctx,
+            redemption.statement.link,
+            Some(&admission.certificate.statement),
+        )?;
+    }
     admission.bridge = bridge;
     let replaces = readmission.then_some(offer.certificate.statement.device);
     let space = record.space;
@@ -5646,7 +5790,7 @@ pub(crate) fn admit_device(
     let now = ctx.now;
     let inner = ctx.inner;
     let data_for_check = admission.clone();
-    let record_for_check = record.clone();
+    let record_for_check = crate::operational::admitting(ctx.tx, &record)?;
     let me_for_check = me.clone();
     let messages = crate::endpoint::with_space_mls(ctx, space, |p, v| {
         let kp = KeyPackage::decode(&offer.key_package, p, v)?;
@@ -6101,10 +6245,20 @@ fn accept_welcome_by(ctx: &mut Ctx<'_>, mut welcome: Welcome, asked: Asked) -> R
         acknowledged_devices,
         grown_at,
         erasure_pending: false,
+        leaf_renewed_at: None,
         policy_statement: invitation.statement.policy_statement.clone(),
         invitation: Some(invitation),
         opened_at: ctx.now,
         paired_at: None,
+    };
+    let confirmed_return = if !rejoined {
+        false
+    } else if pending.accepted_in_ceremony {
+        true
+    } else if let Some(fork) = crate::contradiction::fork(ctx, space)? {
+        crate::contradiction::acknowledged(ctx.tx, space, fork.evidence)?
+    } else {
+        false
     };
     store(ctx.tx, &record)?;
     if joins_again {
@@ -6121,7 +6275,7 @@ fn accept_welcome_by(ctx: &mut Ctx<'_>, mut welcome: Welcome, asked: Asked) -> R
         (statement.inviter_device, statement.inviter),
         &inviter_key,
         (&welcome.state, &welcome.checkpoint.statement.chain_heads),
-        behind.as_ref(),
+        (behind.as_ref(), confirmed_return),
     );
     ctx.now = local_now;
     let labels = accepted?;
@@ -6220,11 +6374,21 @@ pub(crate) fn commit_accepted(
     };
     let held_growth = record.membership_generation > record.acknowledged_generation;
     let at = annotation.statement.delivered_at;
-    crate::endpoint::with_space_mls(ctx, space, |p, v| {
-        // The consent stood when the commit was sequenced, however late that is learned here.
-        let v = rtk_mls::Validation { now: at, ..*v };
-        Ok(Group::from_space(space).merge_pending(p, signer, &consents, &v, |_| Ok(()))?)
-    })?;
+    if crate::rejoin::external_pending(&record) {
+        if record.pending_commit != Some(entry.id) || !matches!(&**purpose, CommitPurpose::Update) {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        // OpenMLS already finalized the new group. Only its own sequenced commit opens it.
+        record.state = SpaceState::Active;
+        crate::rejoin::readmitted(ctx.tx, space)?;
+        crate::dispatch::returned(ctx, space)?;
+    } else {
+        crate::endpoint::with_space_mls(ctx, space, |p, v| {
+            // The consent stood when the commit was sequenced, however late that is learned here.
+            let v = rtk_mls::Validation { now: at, ..*v };
+            Ok(Group::from_space(space).merge_pending(p, signer, &consents, &v, |_| Ok(()))?)
+        })?;
+    }
     record.pending_commit = None;
     record.cursor = record.cursor.max(seq);
     // The committer acknowledges only its own change. Maintenance must not silently
@@ -6319,8 +6483,11 @@ pub(crate) fn commit_accepted(
                 crate::links::left(ctx, space)?;
             }
         }
-        CommitPurpose::Update => {}
-        CommitPurpose::Rotate(_) => crate::device_rotation::rotated(ctx.tx, space)?,
+        CommitPurpose::Update => record.leaf_renewed_at = Some(ctx.now),
+        CommitPurpose::Rotate(_) => {
+            record.leaf_renewed_at = Some(ctx.now);
+            crate::device_rotation::rotated(ctx.tx, space)?;
+        }
     }
     let actual_group = crate::endpoint::with_space_mls(ctx, space, |p, v| {
         Ok(Group::from_space(space).info(p, v)?.policy)
@@ -6392,6 +6559,26 @@ pub(crate) fn commit_accepted(
         crate::blocks::pass_on(ctx, space)?;
         crate::reputation::pass_on(ctx, space)?;
         crate::availability::pass_on(ctx, space)?;
+        if let CommitPurpose::Add { invitation, .. } = &**purpose
+            && let Some(link) = invitation.statement.link
+        {
+            // The Add has already committed. A source burn or consent withdrawal racing
+            // admission must stop the copy without rolling back membership or its Welcome.
+            ctx.tx.raw().execute_batch("SAVEPOINT projection_seed")?;
+            let seeded = crate::derivation::projection_guest(ctx, link, None);
+            if seeded.is_err() {
+                ctx.tx.raw().execute_batch("ROLLBACK TO projection_seed")?;
+            }
+            ctx.tx.raw().execute_batch("RELEASE projection_seed")?;
+            if let Err(outcome) = crate::receive::verdict(seeded)? {
+                rtk_env::log::note!(
+                    Refused,
+                    rtk_env::log::Step::Disclosure,
+                    "projection no longer permitted at guest admission",
+                    outcome = outcome
+                );
+            }
+        }
     }
     Ok(joined)
 }
@@ -6401,6 +6588,9 @@ pub(crate) fn commit_refused(ctx: &mut Ctx<'_>, entry: &outbox::OutboxEntry) -> 
     let mut record = load(ctx.tx, entry.space)?;
     let space = entry.space;
     crate::endpoint::with_space_mls(ctx, space, |p, _| {
+        if crate::rejoin::external_pending(&record) {
+            return Ok(Group::from_space(space).retire(p)?);
+        }
         Ok(Group::from_space(space).discard_pending(p)?)
     })?;
     crate::identity_card::take_held(ctx, entry.id)?;
@@ -6664,12 +6854,18 @@ pub(crate) fn contradict_after(
     evidence: &str,
     last: OutboxId,
 ) -> Result<()> {
+    suspend(ctx, space, evidence)?;
+    tracing::warn!(target: "rtk_sdk", evidence = ?last, "space contradicted; only the evidence is sent");
+    Ok(())
+}
+
+/// Move a space to `contradicted` while the group keeps following commits, so that this device is
+/// not behind when the space may go on.
+pub(crate) fn suspend(ctx: &mut Ctx<'_>, space: SpaceId, evidence: &str) -> Result<()> {
     note_contradiction(ctx, space, evidence)?;
     let mut record = load(ctx.tx, space)?;
     record.state = SpaceState::Contradicted;
-    store(ctx.tx, &record)?;
-    tracing::warn!(target: "rtk_sdk", evidence = ?last, "space contradicted; only the evidence is sent");
-    Ok(())
+    store(ctx.tx, &record)
 }
 
 fn note_contradiction(ctx: &Ctx<'_>, space: SpaceId, evidence: &str) -> Result<()> {
@@ -6945,8 +7141,14 @@ fn recovery_policy(
 ) -> Result<(SpacePolicy, GroupPolicy)> {
     let source = load(ctx.tx, recovery.source)?.policy;
     let (kind, auditor) = recovery_kind(&source, &template, &recovery.participants, creator);
-    let (mut policy, mut group) =
-        initial_policy(template, kind, creator, capability_root, auditor)?;
+    let (mut policy, mut group) = initial_policy(
+        template,
+        kind,
+        creator,
+        capability_root,
+        auditor,
+        &Default::default(),
+    )?;
     let founding = crate::partner::log_of_principal(ctx.tx, &ctx.inner.trust, creator)?;
     let previous = crate::partner::log_of_principal(ctx.tx, &ctx.inner.trust, source.creator)?;
     if founding.partner() == previous.partner() {

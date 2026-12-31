@@ -29,6 +29,7 @@ pub struct BrokerConfig {
     /// The primary store.
     pub store: StoreConfig,
     /// The authority and execution-evidence journals.
+    #[serde(default)]
     pub journal: JournalConfig,
     /// The sequencer lease coordinator.
     #[serde(default)]
@@ -36,6 +37,11 @@ pub struct BrokerConfig {
     /// Bounded operational limits.
     #[serde(default)]
     pub limits: Limits,
+    /// The security bounds this server is held to where they differ from the shipped ones (§3.9),
+    /// written as in a daemon's configuration: `kt-max-staleness` for the logs of partners' orgs and
+    /// `dedup-retention` for the events of webhooks it takes in for members.
+    #[serde(default)]
+    pub bounds: std::collections::BTreeMap<rtk_types::Param, String>,
     /// Rate limits and abuse controls (§13.3).
     #[serde(default)]
     pub rate: RateLimits,
@@ -100,8 +106,30 @@ impl BrokerConfig {
         Ok(config)
     }
 
+    /// The security bounds that `[bounds]` states. One that this server follows nothing of is refused,
+    /// so that no setting is without effect.
+    pub fn security_bounds(&self) -> BrokerResult<rtk_types::SecurityBounds> {
+        use rtk_types::Param;
+        let mut chosen = rtk_types::SecurityBounds::default();
+        for (parameter, text) in &self.bounds {
+            if !matches!(parameter, Param::KtMaxStaleness | Param::DedupRetention) {
+                return Err(BrokerError::Config(format!(
+                    "bounds.{parameter}: the server follows no setting of this bound; remove it"
+                )));
+            }
+            let value = parameter.read(text).ok_or_else(|| {
+                BrokerError::Config(format!("bounds.{parameter} is no value with a unit"))
+            })?;
+            chosen
+                .set(*parameter, value)
+                .map_err(|outcome| BrokerError::Config(format!("bounds: {outcome}")))?;
+        }
+        Ok(chosen)
+    }
+
     fn validate(&self) -> BrokerResult<()> {
         self.limits.validate()?;
+        self.security_bounds()?;
         if self
             .operator
             .backup_retention_days
@@ -118,6 +146,25 @@ impl BrokerConfig {
         {
             return Err(BrokerError::Config(
                 "the OHTTP gateway role must be declared".into(),
+            ));
+        }
+        let JournalConfig {
+            authority,
+            evidence,
+            object_store,
+            ..
+        } = &self.journal;
+        if matches!(self.store, StoreConfig::Postgres { .. })
+            && authority.is_none()
+            && evidence.is_none()
+            && object_store.is_none()
+        {
+            return Err(BrokerError::Config(
+                "a broker on PostgreSQL keeps its journals in a second PostgreSQL cluster that \
+                 shares nothing with the first: name one database there in [journal.authority] and \
+                 another in [journal.evidence]. An object store in [journal.object_store] is the \
+                 alternative"
+                    .into(),
             ));
         }
         match self.journal.targets()? {
@@ -203,7 +250,8 @@ fn refuse_password(conninfo: &str) -> BrokerResult<()> {
     let lowered = conninfo.to_ascii_lowercase();
     if lowered.contains("password") || lowered.contains(":@") || lowered.contains("passfile") {
         return Err(BrokerError::Config(
-            "a database connection string must not carry a password; use TLS client certificates"
+            "a database connection string must not carry a password. Name a TLS client certificate \
+             beside it: client = { tls_cert = \"broker.pem\", tls_key = \"broker.key\" }"
                 .into(),
         ));
     }
@@ -293,6 +341,9 @@ pub struct StateConfig {
     pub embedded: bool,
     /// Optional root outside personal server backups (§19).
     pub progress_dir: Option<PathBuf>,
+    /// Set for one start by [`crate::accept_loss`], and by no configuration file.
+    #[serde(skip)]
+    pub(crate) acceptance: Option<crate::journal::Acceptance>,
 }
 
 /// How one hot space is stored apart from the others (§15.2).
@@ -315,6 +366,17 @@ fn default_weight() -> std::num::NonZeroU16 {
     std::num::NonZeroU16::MIN
 }
 
+/// The TLS certificate a PostgreSQL server knows the broker by, in place of a password. Both files
+/// are read for each connection, so they can be renewed in place.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClientCertificate {
+    /// The certificate chain (PEM).
+    pub tls_cert: PathBuf,
+    /// The owner-only PKCS#8 private key (PEM).
+    pub tls_key: PathBuf,
+}
+
 /// The primary store.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(tag = "backend", rename_all = "kebab-case", deny_unknown_fields)]
@@ -333,6 +395,9 @@ pub enum StoreConfig {
         conninfo: String,
         /// The CA certificate (PEM) the server's certificate must chain to.
         ca: PathBuf,
+        /// The certificate the broker shows that server.
+        #[serde(default)]
+        client: Option<ClientCertificate>,
         /// Relative shares of sequenced writer admission (§15.2).
         #[serde(default)]
         spaces: Vec<SpaceStore>,
@@ -340,7 +405,7 @@ pub enum StoreConfig {
 }
 
 /// The two journals: either both in one object store, or each in the store named for it.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct JournalConfig {
     /// The authority journal (§19), unless an object store holds both.
@@ -447,6 +512,9 @@ pub enum JournalTarget {
         conninfo: String,
         /// The CA certificate (PEM).
         ca: PathBuf,
+        /// The certificate the broker shows that server.
+        #[serde(default)]
+        client: Option<ClientCertificate>,
     },
 }
 
@@ -468,6 +536,10 @@ pub enum LeaseConfig {
     Raft {
         /// Hex broker IDs (SHA-256 of each member's broker signing key), including this broker.
         members: Vec<String>,
+        /// Hex broker IDs of members that are gone for good, whose places `members` gives to
+        /// others. The majority of the rest takes them out; they are never listened to again.
+        #[serde(default)]
+        former: Vec<String>,
         /// Local durable Raft state; never shared between members.
         path: PathBuf,
         /// Lease duration; renewals require the Raft majority.
@@ -480,6 +552,9 @@ pub enum LeaseConfig {
         conninfo: String,
         /// The CA certificate (PEM).
         ca: PathBuf,
+        /// The certificate the broker shows that server.
+        #[serde(default)]
+        client: Option<ClientCertificate>,
         /// How long an unrenewed lease stays valid.
         #[serde(default = "default_lease_ttl")]
         ttl_ms: u64,
@@ -920,6 +995,27 @@ transparency_report_cadence = "yearly"
         assert_eq!(config.lease, LeaseConfig::Single);
         assert_eq!(config.limits, Limits::default());
         assert!(config.state.bootstrap_kt.is_empty());
+    }
+
+    /// PRD §3.9: a server may be stricter, never looser, and says of no bound that it follows it
+    /// where it does not.
+    #[test]
+    fn takes_the_security_bounds_that_it_follows() {
+        let with = |line: &str| BrokerConfig::parse(&format!("{BASE}\n[bounds]\n{line}"));
+        let bounds = with("kt-max-staleness = \"30m\"\ndedup-retention = \"60d\"")
+            .unwrap()
+            .security_bounds()
+            .unwrap();
+        assert_eq!(bounds.kt_max_staleness(), DurationMs::from_mins(30));
+        assert_eq!(bounds.dedup_retention(), DurationMs::from_days(60));
+        for refused in [
+            "kt-max-staleness = \"25h\"",
+            "dedup-retention = \"8d\"",
+            "dedup-retention = \"60\"",
+            "consent-freshness = \"10m\"",
+        ] {
+            assert!(with(refused).is_err(), "{refused}");
+        }
     }
 
     #[test]

@@ -525,6 +525,13 @@ impl AgentDirectory {
     pub(crate) async fn run(&self, token: TokenId) -> Option<RunBinding> {
         self.0.lock().await.runs.get(&token).cloned()
     }
+    /// Serve an endpoint that is open already as one of the local agents, without a credential.
+    #[doc(hidden)]
+    pub async fn adopt(&self, endpoint: Arc<crate::endpoint::EndpointRuntime>, state_dir: PathBuf) {
+        let mut state = self.0.lock().await;
+        let principal = endpoint.principal();
+        state.agents.insert(principal, (None, endpoint, state_dir));
+    }
     /// The endpoint and state directory of every local agent.
     pub(crate) async fn bindings(&self) -> Vec<(Arc<crate::endpoint::EndpointRuntime>, PathBuf)> {
         self.0
@@ -706,6 +713,37 @@ impl AgentDirectory {
             if let Err(error) = configured {
                 rtk_env::log::failure(rtk_env::log::Step::Agent, &error.outcome());
             }
+        }
+        Ok(())
+    }
+    /// Hold every endpoint identity to the deployment's security bounds (PRD §3.9). One that cannot
+    /// take them would go on under looser ones, so the start fails.
+    pub async fn configure_security_bounds(&self, bounds: rtk_types::SecurityBounds) -> Result<()> {
+        for endpoint in self.endpoints().await {
+            endpoint
+                .endpoint()
+                .configure_security_bounds(bounds)
+                .await
+                .map_err(crate::ops::domain)?;
+            // The founder's own credential states the objection window; without the root it does so
+            // when it is renewed next.
+            if let Err(error) = crate::renewal::renew_own(&endpoint).await {
+                rtk_env::log::failure(rtk_env::log::Step::Enrollment, &error.outcome());
+            }
+        }
+        Ok(())
+    }
+    /// Tell every endpoint identity whose withdrawals of a broken mechanism count (PRD §23.4).
+    pub async fn configure_release_signers(
+        &self,
+        signers: &[rtk_crypto::VerifyingKey],
+    ) -> Result<()> {
+        for endpoint in self.endpoints().await {
+            endpoint
+                .endpoint()
+                .configure_release_signers(signers.to_vec())
+                .await
+                .map_err(crate::ops::domain)?;
         }
         Ok(())
     }
@@ -945,6 +983,16 @@ impl AgentDirectory {
         endpoint
             .endpoint()
             .configure_operational_defaults(context.config.active_operational().clone())
+            .await
+            .map_err(crate::ops::domain)?;
+        endpoint
+            .endpoint()
+            .configure_security_bounds(context.config.active_bounds())
+            .await
+            .map_err(crate::ops::domain)?;
+        endpoint
+            .endpoint()
+            .configure_release_signers(context.config.active_release_signers().to_vec())
             .await
             .map_err(crate::ops::domain)?;
         crate::consent::apply(&endpoint, owner, context.config.active_consent()).await?;
@@ -1919,7 +1967,12 @@ async fn connection<
     } else {
         client_routes(router)
     };
+    let guard = state.guard.clone();
     let router = router.with_state(state);
+    let router = match guard {
+        Some(guard) => router.layer(axum::middleware::from_fn_with_state(guard, allow_origin)),
+        None => router,
+    };
     let mut builder = hyper::server::conn::http1::Builder::new();
     builder
         .timer(TokioTimer::new())
@@ -1937,6 +1990,46 @@ async fn connection<
             let _ = tokio::time::timeout(Duration::from_secs(2), &mut served).await;
         }
     }
+}
+
+/// A browser shows a page of another origin an answer, and sends it a token at all, only where the
+/// server says that it may (PRD §17.5: the Origin allowlist is for frontends). Every other origin
+/// and Host goes on to the refusal of [`authorize`], without such a word.
+async fn allow_origin(
+    State(guard): State<Arc<LoopbackHttpGuard>>,
+    request: Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let headers = request.headers();
+    let origin = match (one_header(headers, "host"), one_header(headers, "origin")) {
+        (Ok(host), Ok(Some(origin))) if guard.check_source(host, Some(origin)).is_ok() => {
+            headers.get(header::ORIGIN).cloned()
+        }
+        _ => None,
+    };
+    let Some(origin) = origin else {
+        return next.run(request).await;
+    };
+    let asks = request.method() == http::Method::OPTIONS
+        && request
+            .headers()
+            .contains_key(header::ACCESS_CONTROL_REQUEST_METHOD);
+    let mut response = if asks {
+        let allowed = [
+            (header::ACCESS_CONTROL_ALLOW_METHODS, "GET, POST"),
+            (
+                header::ACCESS_CONTROL_ALLOW_HEADERS,
+                "authorization, content-type, accept",
+            ),
+        ];
+        (StatusCode::NO_CONTENT, allowed).into_response()
+    } else {
+        next.run(request).await
+    };
+    let headers = response.headers_mut();
+    headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
+    headers.append(header::VARY, http::HeaderValue::from_static("origin"));
+    response
 }
 
 /// What only the daemon's clients reach.

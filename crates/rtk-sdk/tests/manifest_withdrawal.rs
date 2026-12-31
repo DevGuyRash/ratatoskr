@@ -167,6 +167,7 @@ async fn export_under_published_allow(withdraw: bool, seed: u64) {
     let export = alice
         .endpoint
         .export_system(ExportSelection {
+            separate_export: false,
             sources: vec![message],
             destination,
             thread,

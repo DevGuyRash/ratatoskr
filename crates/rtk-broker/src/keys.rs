@@ -311,6 +311,15 @@ impl BrokerKeys {
         )?))
     }
 
+    /// Where this broker keeps the webhooks of its members in `space`, which a partner sequences. No
+    /// space can be made under this name, because nobody else can tell it.
+    pub(crate) fn hook_scope(&self, space: rtk_types::SpaceId) -> BrokerResult<rtk_types::SpaceId> {
+        let key = derive(&self.member_journal, b"hook-scope")?;
+        let mut id = [0; 16];
+        id.copy_from_slice(&hmac_sha256(key.as_slice(), space.as_bytes())[..16]);
+        Ok(rtk_types::SpaceId::from_bytes(id))
+    }
+
     /// The broker's own side of the secrets it shares for `registration`.
     pub(crate) fn webhook_macs(&self, registration: rtk_types::RegistrationId) -> WebhookMacs<'_> {
         WebhookMacs {
@@ -385,9 +394,9 @@ impl rtk_webhooks::signing::MacAdapter for WebhookMacs<'_> {
         use rtk_webhooks::signing::MacInput;
         let generation = Self::generation(handle);
         let content = input.signed_bytes()?;
-        // GitHub keys its MAC with the text it was given; Standard Webhooks with what it encodes.
+        // Standard Webhooks keys its MAC with what the secret encodes, every other with its text.
         Ok(match input {
-            MacInput::Github { .. } => {
+            MacInput::Body { .. } => {
                 let secret = self
                     .keys
                     .webhook_secret(self.registration, generation)
@@ -400,6 +409,14 @@ impl rtk_webhooks::signing::MacAdapter for WebhookMacs<'_> {
                     .webhook_mac_key(self.registration, generation)
                     .map_err(mac_failed)?;
                 rtk_crypto::verify_hmac_sha256(key.as_ref(), &content, tag).is_ok()
+            }
+            // No sender whose events a broker takes in signs so: a bridge judges Slack's, and Stripe
+            // takes no secret that a broker made.
+            MacInput::Slack { .. } | MacInput::Stripe { .. } => {
+                return Err(rtk_webhooks::Error::new(
+                    rtk_types::Outcome::CapabilityAbsent,
+                    "this signature at a broker",
+                ));
             }
         })
     }

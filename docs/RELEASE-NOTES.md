@@ -1,5 +1,13 @@
 # Release notes
 
+## Calls and conversations
+
+Visible calls use a separate epoch-encrypted VP8 track through `call.video_write` and `call.video_read`. Supply 640 × 360 I420 in padded base64. Endpoints require separately installed FFmpeg with libvpx. Upgrade the forwarder too and replace old grants with freshly signed metadata statements. Hidden calls still refuse pictures. For hosted speech, declare the provider with `egress.publish` before draining audio for it through `call.speech_read`. See [the component guide](../crates/rtk-calls/README.md).
+
+On an enrolled device, `rtk dm PRINCIPAL --notify PLATFORM TARGET HANDLE` opens the conversation and then registers updates using your destination and credential handle. If consent is pending, repeat after admission. The command prints a separate result for the registration. From an existing bridged space, `rtk dm --from-bridged SPACE` invites the linked person to a fresh direct space. The original remains separate.
+
+Cross-posts follow source expiry and burn by default. Setting `separate_export` to true in `message.cross-post` requests an explicit exception under the destination's retention policy. Approvers are warned that the copy can survive indefinitely. The source's policy, the author's consent and audience-scoped declassification authority still apply before release. Projections always retain their source limits.
+
 ## 0.1.0, development version of 26 December 2026
 
 **In one sentence:** people and agents can exchange end-to-end encrypted messages, on one computer or through a server you run yourself, and you should try it with things you can afford to lose.
@@ -130,7 +138,7 @@ Do not rely on these.
 - **A custodian between two real machines,** and on macOS and Windows, where it is the only way to keep secrets from your agents.
 - **A bridge to anything but Slack on a system install,** the only kind of installation on Linux that can run one. Slack's bridge and its notices ran there by themselves, against a stand-in. The other bridges were run by the test.
 - **Taking part in a call by telephone.** Its four tests pass against a stand-in for Telnyx. Nobody has run it on a system install, the only kind of installation on Linux that can run it, and the installer leaves out a program that it needs, `rtk-calls-media` ([where to put it](../crates/rtkd-core/README.md#telephone-calls)).
-- **The speed targets.** Neither how many messages a large space carries (W2) nor how long a use of a secret takes (W8) has been measured on this version. The target that a use of a secret costs less than 5 milliseconds cannot be reached the way it is built now.
+- **The speed targets.** Neither how many messages a large space carries (W2) nor how long a use of a secret takes (W8) has been measured on this version. Before the call, a use of a secret now waits only until the server has stored its attempt. Whether that meets the target of 5 milliseconds has not been measured.
 
 ### Known faults
 

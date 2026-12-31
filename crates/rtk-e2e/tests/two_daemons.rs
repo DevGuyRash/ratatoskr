@@ -236,33 +236,9 @@ impl Pair {
     }
 }
 
-/// One 20 ms capture frame of a clearly audible 400 Hz tone.
-fn tone() -> Vec<i16> {
-    (0..960)
-        .map(|i| (12000.0 * (std::f64::consts::TAU * 400.0 * f64::from(i) / 48000.0).sin()) as i16)
-        .collect()
-}
-fn audible(frames: &[CallAudioFrame], from: DeviceId) -> bool {
-    let energy = |frame: &CallAudioFrame| -> i64 {
-        let squares = frame.samples.iter().map(|s| i64::from(*s).pow(2));
-        squares.sum()
-    };
-    frames
-        .iter()
-        .any(|frame| frame.sender == from && energy(frame) > 960 * 1_000_000)
-}
-async fn heard(speaker: &Daemon, from: DeviceId, listener: &Daemon, call: &CallRequest) {
-    until("the voice is heard", || async {
-        let capture = CallAudioInput {
-            announcement: call.announcement,
-            samples: tone().repeat(2),
-        };
-        speaker.call::<ops::CallAudioWrite>(&capture).await;
-        let played = listener.call::<ops::CallAudioRead>(call).await.reply;
-        matches!(played, Reply::Completed { result } if audible(&result.frames, from))
-    })
-    .await;
-}
+#[path = "support/live_voice.rs"]
+mod live_voice;
+use live_voice::heard;
 
 /// A daemon that nobody used for longer than its authority lasts is as ready as one that was just
 /// started (§5.1), also while its transparency log cannot be checked, as here: these daemons pin the
@@ -473,10 +449,19 @@ async fn a_call_is_forwarded_by_somebody_who_is_not_in_it() {
         ..Default::default()
     };
     let threads = completed(pair.alice.call::<ops::ThreadList>(&page).await);
+    completed(
+        pair.alice
+            .call::<ops::CallSetSpeakingMode>(&SpeakingModeRequest {
+                space: pair.space,
+                if_generation: rtk_types::Generation(0),
+                hidden_speaking: false,
+            })
+            .await,
+    );
     let start = CallStartRequest {
         space: pair.space,
         thread: threads.items[0].thread,
-        hidden_speaking: true,
+        hidden_speaking: false,
         wake: Default::default(),
         wake_targets: vec![],
     };
@@ -504,12 +489,38 @@ async fn a_call_is_forwarded_by_somebody_who_is_not_in_it() {
     until("Bob is told who forwards it", || async {
         let (_, inbox) = pair.bob.cli(&["inbox"], None).await;
         inbox.to_string().contains(&told)
+            && inbox.to_string().contains("video stream sizes and times")
     })
     .await;
     completed(pair.alice.call::<ops::CallJoin>(&call).await);
     completed(pair.bob.call::<ops::CallJoin>(&call).await);
     heard(&pair.alice, alice_device, &pair.bob, &call).await;
     heard(&pair.bob, bob_device, &pair.alice, &call).await;
+    // No GUI or physical camera is needed to supply and render raw planes.
+    for (camera, viewer, device, luma) in [
+        (&pair.alice, &pair.bob, alice_device, 48u8),
+        (&pair.bob, &pair.alice, bob_device, 196u8),
+    ] {
+        let mut input = CallVideoInput {
+            announcement: call.announcement,
+            pixels: vec![128; 345_600],
+        };
+        input.pixels[..640 * 360].fill(luma);
+        until("the other camera is visible", || async {
+            completed(camera.call::<ops::CallVideoWrite>(&input).await);
+            let pictures = completed(viewer.call::<ops::CallVideoRead>(&call).await);
+            pictures.frames.iter().any(|frame| {
+                frame.sender == device
+                    && frame.pixels.len() == 345_600
+                    && frame.pixels[640 * 180].abs_diff(luma) < 10
+                    && frame.pixels[300_000].abs_diff(128) < 10
+            })
+        })
+        .await;
+        input.pixels.clear();
+        completed(camera.call::<ops::CallVideoWrite>(&input).await);
+    }
+    heard(&pair.alice, alice_device, &pair.bob, &call).await;
     // Nobody else forwards it: it ends with that program.
     service.end();
     for daemon in [&pair.alice, &pair.bob] {
@@ -805,7 +816,7 @@ async fn custodian_ledger(
         },
         cells: rtk_custodian::CellBackend::Unavailable,
         rng: Box::new(rand_core::OsRng),
-        gate_minted_lifetime: rtk_custodian::CustodianConfig::DEFAULT_GATE_MINTED_LIFETIME,
+        bounds: Default::default(),
         designations: Default::default(),
         reviewed_adapters: Default::default(),
     })

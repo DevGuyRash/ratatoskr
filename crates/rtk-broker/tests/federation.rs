@@ -19,8 +19,8 @@ use rtk_broker::federation::{MAX_HOPS, Origin, Peer, PeerMessage, Route};
 use rtk_broker::wire::{
     Accepted, AuthorityAck, ChildSend, IdentityLog, IdentityLogRead, IdentityReceipt,
     IdentitySubmit, JoinCardRead, JoinEvidence, KtPublication, KtPublish, KtPublished,
-    OrgRootSubmit, ParentProof, PeerDirectoryRead, PeerDirectoryResult, PostModeration,
-    RevokeSubmit, SecretRevocationAck,
+    OrgRootSubmit, ParentProof, PeerDirectoryRead, PeerDirectoryResult, PolicyChange,
+    PostModeration, RevokeSubmit, SecretRevocationAck, WebhookDeclare,
 };
 use rtk_crypto::{KeyClass, OsRng, SigningKey, VerifyingKey};
 use rtk_proto::{
@@ -28,7 +28,7 @@ use rtk_proto::{
     Frame, Overloaded, Refused, RevocationId, RevocationTarget, Scope, SendAccepted, SessionId,
     SessionResume, Signed, SignedControllerStatement,
 };
-use rtk_types::{EffectClass, Generation, OrgId, Outcome, Seq, SpaceId};
+use rtk_types::{EffectClass, Generation, OrgId, Outcome, RegistrationId, Seq, SpaceId};
 
 on_both! {
     peered_brokers_carry_a_cross_org_space_both_ways => cross_org_space;
@@ -50,6 +50,7 @@ on_both! {
     the_dialer_retries_when_the_peer_withholds_hello => dial_hello_deadline;
     a_peer_upgrade_timeout_releases_its_socket_and_admission => peer_upgrade_deadline;
     a_question_a_peer_leaves_unanswered_ends_with_its_link => unanswered_question;
+    the_end_of_a_replaced_link_ends_no_question_on_the_new_one => question_after_replacement;
     a_revocation_that_cannot_be_queued_resets_the_link_and_is_replayed => priority_lane_full;
     a_peers_revocation_applies_with_an_expired_credential => expired_credential;
     a_member_homed_at_a_peer_reads_a_principals_journal_at_the_spaces_sequencer => member_journal_reads;
@@ -82,6 +83,8 @@ on_both! {
     journals_a_peer_does_not_send_leave_room_to_look_for_a_space => room_beside_journals;
     a_member_reads_a_journal_that_a_slow_partner_keeps => slow_partner_journal;
     a_real_partner_tells_no_private_space_from_a_missing_one => real_partner;
+    a_partners_member_declares_the_webhooks_its_own_endpoint_serves => partner_declares;
+    a_members_own_broker_runs_its_webhooks_of_a_partners_space => partner_hooks;
     the_next_answer_tells_no_private_space_from_a_missing_one => next_answer;
     a_removed_device_goes_on_at_once => removed_goes_on;
     answers_that_wait_for_a_device_are_bounded => answers_bounded;
@@ -1580,6 +1583,248 @@ async fn real_partner(env: Env) {
     outsider.close().await;
     pair.a.stop().await;
     pair.b.stop().await;
+}
+
+/// A member's own endpoint serves an egress or ingest webhook, also in a space of a partner. The
+/// partner's server records that it exists and whose it is (§17.3, §18.7).
+async fn partner_declares(env: Env) {
+    let pair = Pair::new(&env).await;
+    let mut alice = Client::connect(pair.a.addr, &env.ca, &env.org.identity()).await;
+    let mut bob = Client::connect(pair.b.addr, &env.ca, &pair.b_org.identity()).await;
+    let (space, _) = space_with(&mut alice, &mut [&mut bob]).await;
+    let declared = |ingest| WebhookDeclare {
+        space,
+        registration: RegistrationId::from_bytes(random16()),
+        ingest,
+    };
+    let answer = bob.call(&declared(false)).await;
+    assert_eq!(refused(&answer), Outcome::PolicyDenied, "without the right");
+    let mut policy = rtk_broker::SpacePolicy::new_private(alice.id.principal);
+    policy.generation = Generation(2);
+    for role in policy.roles.values_mut() {
+        for right in [
+            rtk_broker::policy::rights::WEBHOOK_EGRESS,
+            rtk_broker::policy::rights::WEBHOOK_INGEST,
+            rtk_broker::policy::rights::WEBHOOK_PING,
+        ] {
+            role.insert(rtk_policy::Right::new(right).unwrap());
+        }
+    }
+    let changed = alice.call(&PolicyChange { space, policy }).await;
+    assert!(!changed.is::<Refused>(), "{:?}", changed.open::<Refused>());
+    for ingest in [false, true] {
+        let answer = bob.call(&declared(ingest)).await;
+        assert!(!answer.is::<Refused>(), "{:?}", answer.open::<Refused>());
+    }
+    alice.close().await;
+    bob.close().await;
+    pair.a.stop().await;
+    pair.b.stop().await;
+}
+
+/// Pings, member delivery and hosted ingest for a space that a partner sequences are run by the member's
+/// own broker, also after its restart. The sequencer learns that they exist and never where they go
+/// (§17.3, §18.7). What it refuses or records ends them here.
+async fn partner_hooks(env: Env) {
+    use rtk_broker::wire::{
+        IngestHook, IngestHookAction, IngestHookStatus, MemberHook, MemberHookAction,
+        MemberHookStatus, OwnPings, OwnPingsResult, PingHook, PingHookAction, PingHookStatus,
+        WebhookRemove, WebhookRemoved,
+    };
+    use rtk_webhooks::registration::State;
+    let sink = rtk_testkit::WebhookSink::start(&env.ca).await;
+    let network = rtk_net::Network::https(
+        &[sink.url()],
+        &[env.ca.cert_der().to_vec()],
+        &[(
+            sink.url().trim_end_matches("/hook").to_owned(),
+            vec!["127.0.0.1".parse().unwrap()],
+        )],
+        std::sync::Arc::new(rtk_env::SystemClock),
+    )
+    .unwrap();
+    let Pair {
+        ca,
+        a_site,
+        b_site,
+        b_org,
+        a,
+        b,
+    } = Pair::new(&env).await;
+    b.stop().await;
+    let start_b = async || {
+        let options = Start {
+            member_network: Some(network.clone()),
+            ..Pair::options(&env, &b_org)
+        };
+        let b = b_site.start(&env, vec![a_site.as_peer(&ca)], options).await;
+        wait_peered(&a, b_site.id()).await;
+        wait_peered(&b, a_site.id()).await;
+        b
+    };
+    let b = start_b().await;
+    let bob_id = b_org.identity();
+    let mut alice = Client::connect(a.addr, &env.ca, &env.org.identity()).await;
+    let mut bob = Client::connect(b.addr, &env.ca, &bob_id).await;
+    let (space, _) = space_with(&mut alice, &mut [&mut bob]).await;
+    let expires = now().saturating_add(rtk_types::DurationMs::from_hours(1));
+    let ping = RegistrationId::from_bytes(random16());
+    let ask_ping = |action| PingHook { space, action };
+    let declare_ping = |registration| {
+        ask_ping(PingHookAction::Declare {
+            registration,
+            sink_url: sink.url(),
+            expires,
+            signing: Default::default(),
+            kind: true,
+            wake_granted: false,
+        })
+    };
+    assert_eq!(
+        refused(&bob.call(&declare_ping(ping)).await),
+        Outcome::PolicyDenied,
+        "the sequencer says that the right is missing"
+    );
+    let mut policy = rtk_broker::SpacePolicy::new_private(alice.id.principal);
+    policy.generation = Generation(2);
+    for role in policy.roles.values_mut() {
+        for right in [
+            rtk_broker::policy::rights::WEBHOOK_INGEST,
+            rtk_broker::policy::rights::WEBHOOK_PING,
+        ] {
+            role.insert(rtk_policy::Right::new(right).unwrap());
+        }
+    }
+    let changed = alice.call(&PolicyChange { space, policy }).await;
+    assert!(!changed.is::<Refused>(), "{:?}", changed.open::<Refused>());
+
+    let declared: PingHookStatus = open_or_refusal(&bob.call(&declare_ping(ping)).await).unwrap();
+    let proof = declared.challenge.unwrap();
+    sink.install_challenge(format!("/.well-known/ratatoskr-sink/{ping}"), proof.token);
+    let verified: PingHookStatus =
+        open_or_refusal(&bob.call(&ask_ping(PingHookAction::Verify(ping))).await).unwrap();
+    assert_eq!(verified.state, State::Verified);
+    let own: OwnPingsResult = open_or_refusal(&bob.call(&OwnPings { space }).await).unwrap();
+    assert_eq!(own.registrations, [ping]);
+
+    let ingest = RegistrationId::from_bytes(random16());
+    let ask_ingest = |action| IngestHook { space, action };
+    let hosted: IngestHookStatus = open_or_refusal(
+        &bob.call(&ask_ingest(IngestHookAction::Declare {
+            registration: ingest,
+            published: None,
+            sender: rtk_webhooks::ingest::Sender::from_capability(
+                "rtk.cap.webhook.ingest.standard-webhooks-v1/1",
+            )
+            .unwrap(),
+            origin: "https://localhost".into(),
+            key: None,
+            expires,
+        }))
+        .await,
+    )
+    .unwrap();
+    let key = data_encoding::BASE64
+        .decode(&hosted.secret.unwrap().as_bytes()[6..])
+        .unwrap();
+    bob.close().await;
+    b.stop().await;
+    let b = start_b().await;
+
+    // The ping speaks of what was said while this member's broker was away.
+    let sent = send_text(&mut alice, space, 1, b"heard of from afar").await;
+    let told = sink.wait_for(1, Duration::from_secs(60)).await;
+    let body: serde_json::Value = serde_json::from_slice(&told[0].body).unwrap();
+    let seq = sent.annotation.statement.seq.0;
+    assert_eq!(body["data"]["cursor"], seq, "{body}");
+
+    let at = (now().as_millis() / 1000).to_string();
+    let event = "the pump stopped";
+    let tag = rtk_crypto::hmac_sha256(&key, format!("evt-1.{at}.{event}").as_bytes());
+    let headers = [
+        ("webhook-id", "evt-1".to_owned()),
+        ("webhook-timestamp", at),
+        (
+            "webhook-signature",
+            format!("v1,{}", data_encoding::BASE64.encode(&tag)),
+        ),
+    ];
+    let https = Https::new(b.addr, &env.ca);
+    let path = format!("/ratatoskr-ingest/{ingest}");
+    let taken = https
+        .request("POST", &path, event.as_bytes().to_vec(), &headers)
+        .await;
+    assert_eq!(taken.status, 200);
+    let mut bob = Client::connect(b.addr, &env.ca, &bob_id).await;
+    let waiting: IngestHookStatus =
+        open_or_refusal(&bob.call(&ask_ingest(IngestHookAction::Take(ingest))).await).unwrap();
+    assert_eq!(waiting.event.unwrap().body, event.as_bytes());
+
+    // Once removed at the sequencer, it is over here.
+    let remove = WebhookRemove {
+        space,
+        registration: ping,
+    };
+    open_or_refusal::<WebhookRemoved>(&bob.call(&remove).await).unwrap();
+    let ended: PingHookStatus =
+        open_or_refusal(&bob.call(&ask_ping(PingHookAction::Inspect(ping))).await).unwrap();
+    assert_eq!(ended.state, State::Removed);
+    let own: OwnPingsResult = open_or_refusal(&bob.call(&OwnPings { space }).await).unwrap();
+    assert_eq!(own.registrations, []);
+
+    let ask_member = |action| MemberHook { space, action };
+    let status: MemberHookStatus = open_or_refusal(
+        &bob.call(&ask_member(MemberHookAction::Declare {
+            sink_url: sink.url(),
+            expires,
+        }))
+        .await,
+    )
+    .unwrap();
+    let id = status.registration;
+    sink.install_challenge(
+        format!("/.well-known/ratatoskr-sink/{id}"),
+        status.challenge.unwrap().token,
+    );
+    let verified: MemberHookStatus =
+        open_or_refusal(&bob.call(&ask_member(MemberHookAction::Verify(id))).await).unwrap();
+    assert_eq!(verified.state, State::Verified);
+    let before = sink.deliveries().len();
+    bob.close().await;
+    let sent = send_text(&mut alice, space, 1, b"brought to the sink").await;
+    let wanted = sent.annotation.statement.seq.0;
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let mut count = before;
+        loop {
+            count += 1;
+            let all = sink.wait_for(count, Duration::from_secs(60)).await;
+            let batch: rtk_proto::FrameBatch = rtk_codec::from_slice(&all[count - 1].body).unwrap();
+            let items = batch.frames.iter().filter_map(Item::from_frame);
+            for item in items {
+                if item.seq() == wanted {
+                    assert_eq!(item.body().unwrap(), b"brought to the sink");
+                    return;
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    alice.close().await;
+    a.stop().await;
+    b.stop().await;
+    if env.backend == Backend::Sqlite {
+        let place = sink.url();
+        let holds = |name: &str| {
+            let bytes = std::fs::read(env.dir.path().join(name)).unwrap();
+            bytes
+                .windows(place.len())
+                .any(|part| part == place.as_bytes())
+        };
+        assert!(!holds(&a_site.stores.primary), "the sequencer has the sink");
+        assert!(holds(&b_site.stores.primary), "the member's broker has it");
+    }
 }
 
 /// How soon the server turns to the next request tells no more of a private space than of a missing one,
@@ -3907,6 +4152,60 @@ async fn unanswered_question(env: Env) {
     a.stop().await;
 }
 
+/// A peer that links again replaces its old link. The old one ends later, and a question that was
+/// asked over the new one meanwhile is still answered.
+async fn question_after_replacement(env: Env) {
+    let ca = PeerCa::new();
+    let site = Site::main(&env, &ca, "a.peers.test", env.org.id, "a.example");
+    let org = Org::new(false);
+    let key = FakePeer::key_below(site.id());
+    let cert = ca.issue("f.peers.test");
+    let pin = Peer {
+        key: key.verifying_key(),
+        name: "f.peers.test".into(),
+        address: std::net::SocketAddr::from(([127, 0, 0, 1], rtk_testkit::free_port())),
+        roots: vec![ca.root()],
+        orgs: [org.id].into(),
+        kt: peer_kt([org.id]),
+        handle_domains: ["f.example".to_owned()].into(),
+    };
+    let options = Start {
+        trust: Some(vec![env.org.anchor.clone(), org.anchor.clone()]),
+        ..Start::default()
+    };
+    let broker = site.start(&env, vec![pin], options).await;
+    let old = FakePeer::connect(&site, &ca, &cert, key.clone(), None).await;
+    wait_peered(&broker, old.id).await;
+    let mut new = FakePeer::connect(&site, &ca, &cert, key, None).await;
+    wait_peered(&broker, new.id).await;
+    let https = Https::new(broker.addr, &env.ca);
+    let asked = tokio::spawn(async move {
+        let name = rtk_kt::LookupIdentifier::Handle("eve@f.example".into());
+        let body = rtk_codec::to_vec(&name).unwrap();
+        https.request("POST", "/v1/kt/lookup", body, &[]).await
+    });
+    let id = loop {
+        match new
+            .recv(WAIT)
+            .await
+            .expect("the new link gets the question")
+        {
+            PeerMessage::Lookup { id, .. } => break id,
+            _ => continue,
+        }
+    };
+    drop(old);
+    // Long enough for the broker to see that socket close.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(!asked.is_finished(), "the question outlives the old link");
+    new.send(&PeerMessage::Found { id, response: None }).await;
+    // An answer was taken: a link that ends gives 503 instead.
+    let reply = tokio::time::timeout(WAIT, asked).await.unwrap().unwrap();
+    assert_eq!(reply.status, 404);
+    drop(new);
+    broker.stop().await;
+}
+
 /// No revocation is lost on a link that stays up (§18.6): with the link backed up by a peer that
 /// stopped reading, more revocations than the priority lane holds are committed; the one that
 /// finds the lane full resets the link, and when the peer links up again every revocation of
@@ -4174,6 +4473,7 @@ fn revoke_device(principal: &Identity, device: &Identity) -> RevokeSubmit {
 /// `signer`'s record in its principal's journal that `device` is removed.
 fn remove_device(signer: &Identity, device: rtk_types::DeviceId) -> IdentitySubmit {
     let removal = rtk_identity::DeviceSetRemoval {
+        ground: None,
         principal: signer.principal,
         device,
         removed_at: now(),

@@ -96,8 +96,8 @@ pub(crate) async fn require_member(
         })
 }
 
+#[derive(Clone)]
 struct Cell {
-    #[cfg_attr(not(feature = "notify"), expect(dead_code))]
     id: rtk_secrets::CellId,
     key: SigningKey,
     attestation: Vec<u8>,
@@ -108,8 +108,9 @@ struct Cell {
 /// handed the custodian. It holds nothing of the daemon, which every call is given.
 #[derive(Default)]
 pub(crate) struct BoundUses {
-    /// A cell is registered for one principal, whose uses alone it performs.
-    cells: tokio::sync::Mutex<BTreeMap<rtk_types::PrincipalId, Cell>>,
+    /// A cell is registered for one principal, whose uses alone it performs, and apart for its confined
+    /// agents and for everybody else.
+    cells: tokio::sync::Mutex<BTreeMap<(rtk_types::PrincipalId, bool), Cell>>,
     /// The cells of single uses whose answers nobody certified (CI-2).
     apart: tokio::sync::Mutex<Vec<Cell>>,
     /// The generations the custodian was handed in this process; it keeps them across restarts.
@@ -124,6 +125,7 @@ impl BoundUses {
     /// uses and again after a restart.
     async fn hold(
         &self,
+        context: &DispatchContext,
         gate: &impl UseGate,
         handle: SecretHandleId,
         record: &secret_state::Usable,
@@ -137,6 +139,15 @@ impl BoundUses {
             .payload
             .clone()
             .ok_or_else(|| Error::refused(Outcome::CeremonyRequired, "credential activation"))?;
+        if let (Some(_), Some(peer)) = (context.confined(), &context.custodian) {
+            // An ordinary install takes S2 only for a cell of a confined agent.
+            let now = context.endpoint()?.endpoint().now();
+            let cell = self.cell(context, gate, now, false).await?;
+            peer.accept_in_cell(payload, record.facts.clone(), cell.id)
+                .await?;
+            held.insert(generation);
+            return Ok(());
+        }
         match gate
             .ask(GateCall::Accept {
                 payload,
@@ -156,8 +167,8 @@ impl BoundUses {
     }
 
     /// The endpoint's execution cell, registered with the custodian and renewed before it
-    /// lapses. An unconfined endpoint is not an isolated cell: the custodian rates its
-    /// custody accordingly (PRD §17.5).
+    /// lapses. The custodian rates it by who asks (PRD §17.5): one for an agent that the launcher
+    /// confined is isolated, and one for any other program is not.
     ///
     /// An answer nobody certified gets a cell of its own: kept in the shared one, it would price
     /// every byte a later use supplies (CI-1′, CI-2).
@@ -167,35 +178,48 @@ impl BoundUses {
         gate: &impl UseGate,
         now: Timestamp,
         uncertified: bool,
-    ) -> Result<(SigningKey, Vec<u8>)> {
-        let principal = context.endpoint()?.principal();
+    ) -> Result<Cell> {
+        let whose = (
+            context.endpoint()?.principal(),
+            context.confined().is_some(),
+        );
         if uncertified {
-            let cell = Self::register(gate, principal, now).await?;
-            let used = (cell.key.clone(), cell.attestation.clone());
+            let cell = Self::register(context, gate, now).await?;
             let mut apart = self.apart.lock().await;
             apart.retain(|cell| now < cell.valid_until);
-            apart.push(cell);
-            return Ok(used);
+            apart.push(cell.clone());
+            return Ok(cell);
         }
         let mut cells = self.cells.lock().await;
-        if let Some(cell) = cells.get(&principal)
+        if let Some(cell) = cells.get(&whose)
             && now.saturating_add(DurationMs::from_mins(1)) < cell.valid_until
         {
-            return Ok((cell.key.clone(), cell.attestation.clone()));
+            return Ok(cell.clone());
         }
-        let cell = Self::register(gate, principal, now).await?;
-        let used = (cell.key.clone(), cell.attestation.clone());
-        cells.insert(principal, cell);
-        Ok(used)
+        let cell = Self::register(context, gate, now).await?;
+        cells.insert(whose, cell.clone());
+        Ok(cell)
     }
 
     async fn register(
+        context: &DispatchContext,
         gate: &impl UseGate,
-        principal: rtk_types::PrincipalId,
         now: Timestamp,
     ) -> Result<Cell> {
+        let principal = context.endpoint()?.principal();
         let key = SigningKey::generate(&mut OsRng, KeyClass::Session);
         let valid_until = now.saturating_add(CELL_LIFETIME);
+        if let (Some(confined), Some(peer)) = (context.confined(), &context.custodian) {
+            let (id, attestation) = peer
+                .isolated_cell(confined, principal, key.verifying_key(), valid_until, 0)
+                .await?;
+            return Ok(Cell {
+                id,
+                key,
+                attestation,
+                valid_until,
+            });
+        }
         let answer = gate
             .ask(GateCall::RegisterCell {
                 kind: CellKind::Execution,
@@ -248,7 +272,7 @@ impl BoundUses {
     ) -> Result<()> {
         let runtime = context.endpoint()?;
         let handle = record.policy.handle;
-        self.hold(gate, handle, record).await?;
+        self.hold(context, gate, handle, record).await?;
         rtk_sdk::secret_driver::bound::record_denial(
             runtime.endpoint(),
             &crate::secret_register::Transport(gate),
@@ -307,7 +331,7 @@ impl BoundUses {
             context.classes.enforcement,
         )
         .await?;
-        self.hold(gate, handle, &record).await?;
+        self.hold(context, gate, handle, &record).await?;
         let carried = crate::secret_reception::carry_feed(
             &runtime,
             gate,
@@ -332,7 +356,9 @@ impl BoundUses {
             .await
             .map_err(|error| Error::refused(error.outcome(), "credential gate facts"))?;
         let now = endpoint.now();
-        let (key, attestation) = self
+        let Cell {
+            key, attestation, ..
+        } = self
             .cell(
                 context,
                 gate,
@@ -366,7 +392,17 @@ impl BoundUses {
             runtime.principal(),
             key.verifying_key().to_bytes(),
             now,
+            runtime
+                .endpoint()
+                .security_bounds()
+                .await
+                .map_err(crate::ops::domain)?
+                .longest_token(true),
         )?;
+        let attempt = endpoint
+            .attempt_proof(&request)
+            .await
+            .map_err(crate::ops::domain)?;
         let call = rtk_sdk::secret_driver::bound::signed_call(
             &key,
             request,
@@ -376,6 +412,7 @@ impl BoundUses {
             record.grant(&clause.name).cloned(),
             token,
             content,
+            attempt,
         )
         .map_err(crate::ops::domain)?;
         Ok((call, record))
@@ -633,8 +670,8 @@ mod tests {
         let (gate, uses) = (Registry::default(), BoundUses::default());
         let mut cells = Vec::new();
         for uncertified in [false, true, false, true] {
-            let (key, attestation) = uses.cell(&context, &gate, now, uncertified).await.unwrap();
-            cells.push((key.verifying_key().to_bytes(), attestation));
+            let cell = uses.cell(&context, &gate, now, uncertified).await.unwrap();
+            cells.push((cell.key.verifying_key().to_bytes(), cell.attestation));
         }
         assert_eq!(cells[0], cells[2], "certified answers share one");
         assert_ne!(cells[1], cells[0]);

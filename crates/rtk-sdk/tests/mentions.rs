@@ -422,6 +422,7 @@ where
 async fn an_agents_controllers_let_a_mention_pull_it_in() {
     let pki = common::system_pki();
     let broker = pki.sqlite_broker();
+    broker.serve_journal_pages(common::broker::JournalPage::Kept);
     let alice = Member::enroll(&pki, 4811, PrincipalKind::Human).await;
     let agent = Member::enroll(&pki, 4812, PrincipalKind::Agent).await;
     introduce(&alice, &agent).await;
@@ -493,6 +494,48 @@ async fn an_agents_controllers_let_a_mention_pull_it_in() {
     let again = agent.endpoint.accept_mention_pull(decision).await;
     assert_eq!(again.unwrap_err().outcome(), Outcome::PolicyInputStale);
     mentions("agent, still", false).await;
+
+    // A new allowance cannot survive the loss of a required signer.
+    let body = agent
+        .endpoint
+        .mention_pull_statement(space, alice.principal)
+        .await
+        .unwrap();
+    agent
+        .endpoint
+        .accept_mention_pull(sign(&body, &keys))
+        .await
+        .unwrap();
+    assert_eq!(
+        agent
+            .endpoint
+            .mention_pull_allowances()
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    let old = rtk_proto::KeyMaterial::Ed25519(keys[1].verifying_key());
+    let new =
+        rtk_crypto::SigningKey::generate(&mut rtk_crypto::OsRng, rtk_crypto::KeyClass::Controller);
+    let change = rtk_proto::ControllerStatementBody::ControllerChange {
+        base_version: 1,
+        proposed_at: pki.now(),
+        change: rtk_proto::ControllerSetChange::ReplaceKey {
+            old: old.id().unwrap(),
+            new: rtk_proto::KeyMaterial::Ed25519(new.verifying_key()),
+        },
+    };
+    common::consent::submits(&agent, &b, sign(&change, &keys)).await;
+    assert!(
+        agent
+            .endpoint
+            .mention_pull_allowances()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    mentions("agent, after key change", false).await;
     a.close().await;
     b.close().await;
 }

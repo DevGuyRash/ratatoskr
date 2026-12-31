@@ -496,6 +496,7 @@ impl Mirrors {
                 value: rtk_proto::DerivativeValue::Allow,
                 bridge_attachments: self.mirrors.iter().map(|r| r.config().id).collect(),
                 published_at: pki.now(),
+                bridge_threads: Default::default(),
             })
             .unwrap();
         let text = "author approved mirror".to_owned();
@@ -538,10 +539,12 @@ impl Mirrors {
                         files: vec![],
                     },
                     locator: registrations::locator(),
+                    thread: rtk_types::ThreadId::from_bytes([7; 16]),
                 },
                 registrations::bridge_auth(),
                 &projections,
                 pki.now(),
+                rtk_types::defaults::CONSENT_FRESHNESS,
             )
             .unwrap();
             let op = dispatch.operation(Platform::Slack);

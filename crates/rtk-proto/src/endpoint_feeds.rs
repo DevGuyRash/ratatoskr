@@ -15,7 +15,8 @@ pub struct FeedCursor {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct FeedQuery {
-    /// Custody's private replay cursor. A normal endpoint asks for no custody evidence.
+    /// Custody's private replay cursor: a control that an earlier page named last, or `u64::MAX` for those
+    /// after the signed grants. A normal endpoint asks for no custody evidence.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub control_after: Option<Seq>,
     pub nonce: [u8; 32],

@@ -202,7 +202,15 @@ impl Agent {
     pub async fn controller(&self, statement: &ControllerStatement) -> Result<ControllerSignature> {
         let class = statement.statement_class();
         let closed = statement.closed();
-        let bytes = rtk_crypto::signed_bytes(class, &*closed).map_err(domain)?;
+        self.detached(class, &*closed).await
+    }
+
+    pub(crate) async fn detached<T: serde::Serialize>(
+        &self,
+        class: rtk_crypto::StatementClass,
+        value: &T,
+    ) -> Result<ControllerSignature> {
+        let bytes = rtk_crypto::signed_bytes(class, value).map_err(domain)?;
         if let Selection::Pkcs11 {
             object, public_key, ..
         } = &self.source
@@ -212,7 +220,7 @@ impl Agent {
                 .sign(&bytes)
                 .map_err(domain)?;
             public_key
-                .verify(class, &*closed, &signature)
+                .verify(class, value, &signature)
                 .map_err(domain)?;
             return Ok(ControllerSignature::Ed25519(signature));
         }
@@ -224,7 +232,7 @@ impl Agent {
                     &key,
                     rtk_crypto::SSHSIG_CONTROLLER_NAMESPACE,
                     class,
-                    &*closed,
+                    value,
                     &armor,
                     false,
                 )
@@ -237,7 +245,7 @@ impl Agent {
                     self.certificate.as_deref().ok_or_else(unavailable)?,
                 )
                 .map_err(domain)?;
-                rtk_crypto::verify_openpgp_detached(&cert, fingerprint, class, &*closed, &armor)
+                rtk_crypto::verify_openpgp_detached(&cert, fingerprint, class, value, &armor)
                     .map_err(domain)?;
                 Ok(ControllerSignature::OpenPgp(armor.into_bytes()))
             }

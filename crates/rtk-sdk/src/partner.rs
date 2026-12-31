@@ -225,13 +225,21 @@ impl OrgLog {
         ctx: &Ctx<'_>,
         proof: &'a crate::KtProof,
     ) -> Result<&'a rtk_kt::KtEntry> {
+        Ok(self.lookup_with_head(ctx, proof)?.0)
+    }
+
+    pub(crate) fn lookup_with_head<'a>(
+        &self,
+        ctx: &Ctx<'_>,
+        proof: &'a crate::KtProof,
+    ) -> Result<(&'a rtk_kt::KtEntry, rtk_kt::FreshHead)> {
         let freshness = rtk_kt::evaluate_freshness(
             &proof.checkpoint,
             None,
             &[],
             &self.kt.witnesses,
             ctx.now,
-            rtk_types::defaults::KT_MAX_STALENESS,
+            ctx.bounds()?.kt_max_staleness(),
             &self.kt.origin,
             &self.kt.log_key,
         )?;
@@ -290,7 +298,7 @@ impl OrgLog {
             }
             return Err(Outcome::HandleRetired.into());
         }
-        Ok(entry)
+        Ok((entry, freshness.require_fresh(ctx.now)?.clone()))
     }
 
     /// Where a value kept once for each log is.

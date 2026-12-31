@@ -306,6 +306,9 @@ fn take(
             child(ctx.tx, space, parent, request)?;
         }
         ctx.tx.put(PARTIES, &key, &RequestParties::new(author))?;
+        if let Some(timeline) = RequestTimeline::submitted(statement.claimed_state_change) {
+            ctx.tx.put(TIMELINE, &key, &timeline)?;
+        }
     }
     let (Some(change), Some(mut parties)) = (statement.claimed_state_change, parties) else {
         return Ok(());

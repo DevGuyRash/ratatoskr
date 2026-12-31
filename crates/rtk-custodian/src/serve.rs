@@ -318,8 +318,9 @@ pub async fn answer_gate(custodian: &Custodian, call: GateCall) -> GateAnswer {
             handle,
             snapshot,
             admission,
+            openings,
         } => custodian
-            .apply_feed(handle, snapshot, admission)
+            .apply_feed(handle, snapshot, admission, openings)
             .await
             .unwrap_or_else(refused),
         GateCall::Redeliver { id, next, proof } => custodian
@@ -373,6 +374,17 @@ pub async fn answer_gate(custodian: &Custodian, call: GateCall) -> GateAnswer {
                 cell,
                 attestation,
             }),
+        #[cfg(feature = "adapter-platform")]
+        GateCall::StageBody {
+            digest,
+            size,
+            offset,
+            part,
+        } => custodian
+            .stage(digest, size, offset, &part)
+            .map_or_else(refused, |()| GateAnswer::Done),
+        #[cfg(not(feature = "adapter-platform"))]
+        GateCall::StageBody { .. } => GateAnswer::Refused(Outcome::CapabilityAbsent),
         GateCall::DestroyCell { cell } => custodian
             .destroy_cell(cell)
             .await

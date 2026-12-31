@@ -319,6 +319,11 @@ pub(super) async fn create(
             &record.policy,
             &crate::secret_state::issuer(endpoint.policy_keys(false).await?.as_ref(), record)?,
             endpoint.endpoint().now(),
+            endpoint
+                .endpoint()
+                .security_bounds()
+                .await
+                .map_err(domain)?,
         )?,
         recipients: record.recipients.clone(),
         value_len: 0,
@@ -926,7 +931,12 @@ async fn exchange(
                 let issuer =
                     secret_state::issuer(endpoint.policy_keys(false).await?.as_ref(), record)?;
                 Some(Box::new(IngestRequest {
-                    policy: secret_state::policy_bundle(other, &issuer, sdk.now())?,
+                    policy: secret_state::policy_bundle(
+                        other,
+                        &issuer,
+                        sdk.now(),
+                        sdk.security_bounds().await.map_err(domain)?,
+                    )?,
                     ..request.clone()
                 }))
             } else {

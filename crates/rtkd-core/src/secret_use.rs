@@ -97,8 +97,7 @@ enum Given {
 struct Named {
     given: Given,
     budget: Option<rtk_delivery::BudgetId>,
-    /// The journaled arguments: the handle, the use and its parameters, a document or a request by
-    /// digest.
+    /// The handle, the use and its parameters, a document or a request by digest.
     arguments: Vec<u8>,
     /// Which call this is: another one may not take its request.
     intent: [u8; 32],
@@ -349,6 +348,13 @@ impl Asked {
                 Destination::Executable { .. } if kept => "custodian:cell".to_owned(),
                 _ => return Err(outside("the use's destination")),
             };
+            // A request is journaled as the custodian gets it, so that it can compare the two.
+            let arguments = if clause.form.is_veiled() || built.is_some() {
+                arguments
+            } else {
+                rtk_codec::to_vec(&(input.handle, &input.use_name, wanted.parameters()))
+                    .map_err(domain)?
+            };
             Some(Call {
                 generation: record.policy.generation,
                 intent,
@@ -539,6 +545,21 @@ pub(crate) async fn use_secret(
         .map_err(|_| unknown("the use was performed, and its output does not fit an answer"))
     };
     let custodian = Arc::new(custodian);
+    let provisioned = crate::ops::secret::network_directory(&context, &endpoint).await;
+    // The custodian answers with an outcome alone. Where its operator has not opened the port, the
+    // person is told the line that does.
+    let refusal = |outcome: Outcome| {
+        if matches!(
+            outcome,
+            Outcome::PolicyDenied | Outcome::SecretUseDenied { .. }
+        ) && !custodian.names_own_network()
+            && let Ok(Some(closed)) =
+                crate::custody::closed_ports(&provisioned, crate::ops::secret::sent_to(&clause))
+        {
+            return closed.refusal();
+        }
+        custodian.refusal(outcome)
+    };
     let custody = SecretUse::new(context.clone(), custodian.clone()).on_behalf_of(behalf.clone());
     let release = async |ended: rtk_sdk::EffectOutcome| {
         // Recheck only a successful result. Loss of authority must not
@@ -552,7 +573,7 @@ pub(crate) async fn use_secret(
                 ),
                 Outcome::OutcomeUnknown { .. } => Error::refused(outcome,
                     "the use began, but no verified output is available; check its recorded outcome"),
-                _ => custodian.refusal(outcome),
+                _ => refusal(outcome),
             })?;
         // A new generation can have the same handle and clause name. It
         // cannot authorize reading the previous generation's private result.
@@ -625,7 +646,7 @@ pub(crate) async fn use_secret(
     let Some(call) = journaled else {
         return match custody.perform_once(handle, wanted, None).await.used {
             Used::Done(output) => answer(output, None),
-            Used::Refused(outcome) => Err(custodian.refusal(outcome)),
+            Used::Refused(outcome) => Err(refusal(outcome)),
             Used::Unknown => Err(unknown("the custodian's answer was lost")),
         };
     };
@@ -854,6 +875,9 @@ impl ExternalSystem for Journaled<'_> {
     }
     fn private(&self) -> bool {
         true
+    }
+    async fn uses(&self, _: Option<rtk_proto::LedgerId>, _: &str, _: &[u8]) -> Option<[u8; 32]> {
+        self.wanted.digest(self.handle)
     }
     async fn call(&self, permit: &EffectPermit, op: &str, args: &[u8]) -> CallResult {
         if op != OPERATION || args != self.arguments {

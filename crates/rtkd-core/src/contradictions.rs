@@ -30,7 +30,9 @@ enum Relayed {
 pub(crate) async fn tell(runtime: &EndpointRuntime, founder: &EndpointRuntime) -> Result<()> {
     let owners = runtime
         .endpoint()
-        .tell_owners_of_contradictions(runtime.release_template(rtk_policy::SpaceTemplate::Direct)?)
+        .tell_owners_of_contradictions(rtk_policy::TemplateDocument::builtin(
+            rtk_policy::SpaceTemplate::Direct,
+        ))
         .await
         .map_err(domain);
     owners.and(tell_operator(runtime, founder).await)

@@ -17,6 +17,7 @@
 //! A block needs no controller. Lifting one does (§12.9 `consent:loosen`), so what is said there of a
 //! lifted block only points to the controllers' statement: each device goes by its own copy of the
 //! identity journal, and keeps the block until it has read there that the statement took effect.
+use rtk_env::log::{Step, note};
 use rtk_identity::{IdentityState, StatementState};
 use rtk_proto::{
     ConsentAction, ConsentDecision, ConsentManifest, ConsentRule, ConsentSubject, ControlPayload,
@@ -30,8 +31,227 @@ use crate::endpoint::Ctx;
 use crate::space::{SpaceKind, SpaceRecord};
 use crate::{Endpoint, Result};
 
+/// The actions covered by a personal block (§12.9).
+pub const BLOCK_ACTIONS: [ConsentAction; 7] = [
+    ConsentAction::Contact,
+    ConsentAction::Admission,
+    ConsentAction::Dispatch,
+    ConsentAction::Secrets,
+    ConsentAction::Wake,
+    ConsentAction::Mention,
+    ConsentAction::ReplyNotification,
+];
+
+/// A new device can lack even the knowledge that there was a block.
+/// Keep this separate from the signed manifest so neither a default
+/// nor replay of a pre-loss allowance can silently lift the restriction.
+const RECOVERED: &str = "blocks-after-recovery";
+
+pub(crate) fn installed(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<()> {
+    let facts = crate::facts::load(ctx.tx, principal)?.ok_or(rtk_types::Outcome::NotAdmitted)?;
+    let set = facts.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
+    if let Some(device) = set.recovered_through(ctx.inner.device) {
+        ctx.tx
+            .put(RECOVERED, principal.as_bytes(), &(device, true))?;
+        rtk_env::log::note!(
+            Info,
+            rtk_env::log::Step::Consent,
+            "recovered device waits for a controller reset before reopening contact",
+            principal,
+            device
+        );
+    }
+    Ok(())
+}
+
+fn reconcile_recovery(ctx: &Ctx<'_>, state: &IdentityState) -> Result<()> {
+    let principal = ctx.principal()?;
+    let Some((device, held)) = ctx
+        .tx
+        .get::<(DeviceId, bool)>(RECOVERED, principal.as_bytes())?
+    else {
+        return Ok(());
+    };
+    let (reset, _) = crate::identity_journal::resets(ctx, state)?;
+    let waiting = !state.recoveries.iter().any(|record| {
+        record.position < reset
+            && record.announcement.statement.device == Some(device)
+            && record.announcement.statement.kind
+                == rtk_identity::RecoveryEventKind::RecoveredWithRecoveryKey
+            && record.event.is_some()
+    });
+    if waiting != held {
+        crate::consent::changing(ctx)?;
+        ctx.tx
+            .put(RECOVERED, principal.as_bytes(), &(device, waiting))?;
+        rtk_env::log::note!(
+            Change,
+            rtk_env::log::Step::Consent,
+            "rechecked controller reset after device recovery",
+            from = held,
+            to = waiting,
+            principal,
+            device
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn restrict_recovery(
+    ctx: &Ctx<'_>,
+    manifest: &mut Option<ConsentManifest>,
+) -> Result<()> {
+    let principal = ctx.principal()?;
+    if !matches!(
+        ctx.tx
+            .get::<(DeviceId, bool)>(RECOVERED, principal.as_bytes())?,
+        Some((_, true))
+    ) {
+        return Ok(());
+    }
+    let rules = &mut manifest
+        .get_or_insert_with(|| ConsentManifest {
+            principal,
+            version: 0,
+            base_version: None,
+            rules: Vec::new(),
+            issued_at: ctx.now,
+        })
+        .rules;
+    for action in BLOCK_ACTIONS {
+        let rule = ConsentRule::new(
+            ConsentSubject::Anyone,
+            action,
+            ConsentDecision::Deny,
+            None,
+            rtk_proto::ConsentScope::Global,
+            None,
+            false,
+            None,
+            None,
+        )?;
+        if !rules.contains(&rule) {
+            rules.push(rule);
+        }
+    }
+    Ok(())
+}
+
 /// The control that carries this principal's blocks between its own devices.
 pub(crate) const CONTROL: &str = "rtk-sdk.blocks/1";
+pub(crate) const CHANGES_CONTROL: &str = "rtk-sdk.private-consent";
+const EDITS: &str = "consent-narrowings";
+const APPLIED: &str = "consent-narrowings-applied";
+
+#[derive(Serialize, Deserialize)]
+enum Change {
+    Edit(ConsentManifest, ConsentManifest),
+    Reissue(Box<rtk_proto::SignedControllerStatement>),
+    Stop(SpaceId, PrincipalId, DeviceId, u64),
+    Hours(crate::quiet_hours::SharedHours),
+}
+
+pub(crate) fn reissued(
+    ctx: &mut Ctx<'_>,
+    statement: &rtk_proto::SignedControllerStatement,
+) -> Result<()> {
+    if statement
+        .statement
+        .body
+        .next_manifest()
+        .is_none_or(|m| m.base_version.is_none())
+    {
+        return Ok(());
+    }
+    let change = Change::Reissue(Box::new(statement.clone()));
+    let id = rtk_proto::tagged_digest("ratatoskr.sdk.consent-edit", &change)?;
+    ctx.tx.put(EDITS, &id, &change)?;
+    ctx.tx.put(APPLIED, &id, &())?;
+    tell(ctx, None)
+}
+
+/// Keep replacements of existing rules as a pair for the policy engine. Additional
+/// denies already have their own per-device counters, including their explicit lifts.
+pub(crate) fn edited(
+    ctx: &Ctx<'_>,
+    before: &ConsentManifest,
+    after: &ConsentManifest,
+) -> Result<()> {
+    if before.rules.iter().all(|rule| after.rules.contains(rule)) {
+        return Ok(());
+    }
+    let edit = Change::Edit(before.clone(), after.clone());
+    let id = rtk_proto::tagged_digest("ratatoskr.sdk.consent-edit", &edit)?;
+    ctx.tx.put(EDITS, &id, &edit)?;
+    ctx.tx.put(APPLIED, &id, &())
+}
+
+/// A newly linked device can get the restriction before the signed base. Apply
+/// only once, and only through the same narrowing checks as a local device.
+fn apply_edits(ctx: &Ctx<'_>, state: Option<&IdentityState>) -> Result<()> {
+    let mut pending = Vec::new();
+    for (id, edit) in ctx.tx.scan::<Change>(EDITS, &[])? {
+        if !ctx.tx.exists(APPLIED, &id)? {
+            let version = match &edit {
+                Change::Edit(base, _) => base.version,
+                Change::Reissue(statement) => statement
+                    .statement
+                    .body
+                    .next_manifest()
+                    .and_then(|m| m.base_version)
+                    .unwrap_or(0),
+                _ => continue,
+            };
+            pending.push((version, id, edit));
+        }
+    }
+    pending.sort_by_key(|(version, _, edit)| (*version, matches!(edit, Change::Reissue(_))));
+    for (_, id, edit) in pending {
+        if let Change::Reissue(statement) = &edit {
+            if let Some(set) = state.and_then(|state| state.controller_set.as_ref())
+                && let Ok(true) = crate::receive::verdict(crate::consent_review::repeat_issue(
+                    ctx, set, statement,
+                ))?
+            {
+                ctx.tx.put(APPLIED, &id, &())?;
+            }
+            continue;
+        }
+        let Change::Edit(mut base, next) = edit else {
+            continue;
+        };
+        let Some(held) = crate::ops::consent_config(ctx.tx)?.0 else {
+            break;
+        };
+        crate::consent_review::align_expiries(&mut base, &held);
+        let mut local = held.clone();
+        local.base_version = Some(base.version);
+        local.version = base.version.saturating_add(1);
+        let Ok(mut merged) = rtk_policy::merge_narrowings(&base, &local, &next) else {
+            continue;
+        };
+        if held.rules != merged.rules {
+            merged.base_version = Some(held.version);
+            merged.version = held
+                .version
+                .checked_add(1)
+                .ok_or(rtk_types::Outcome::CasConflict)?;
+            merged.issued_at = ctx.now;
+            rtk_policy::validate_narrowing(&held, &merged)?;
+            crate::consent_review::install_edit(ctx, &held, &merged)?;
+            note!(
+                Change,
+                Step::Consent,
+                "merged a device narrowing with local restrictions",
+                from = held.version,
+                to = merged.version
+            );
+        }
+        ctx.tx.put(APPLIED, &id, &())?;
+    }
+    Ok(())
+}
+
 const BLOCKS: &str = "consent-blocks";
 /// How many go into one message.
 const IN_ONE: usize = 64;
@@ -90,10 +310,20 @@ impl Block {
             self.lifted.contains(&record.digest)
                 && record.position > self.after
                 && matches!(record.state, StatementState::Applied { .. })
-                && (record.statement.statement.body.next_manifest())
-                    .is_some_and(|version| !version.rules.contains(&self.rule))
+                && removes(&record.statement.statement.body, &self.rule)
         })
     }
+}
+
+fn removes(body: &ControllerStatementBody, rule: &ConsentRule) -> bool {
+    body.next_manifest()
+        .is_some_and(|next| !next.rules.contains(rule))
+        || matches!(body.opened(), ControllerStatementBody::BridgeOptIn { target, space, .. }
+            if rule.bridge() == Some(target) && crate::consent_review::answers_withdrawal(rule, *space))
+}
+
+fn refusal(rule: &ConsentRule) -> bool {
+    rule.decision() == ConsentDecision::Deny
 }
 
 /// Whether `rule` refuses one principal something. What others may derive is decided in each space
@@ -114,7 +344,7 @@ fn all(ctx: &Ctx<'_>) -> Result<BTreeMap<Vec<u8>, Vec<Block>>> {
         known.entry(rule).or_default().push(block);
     }
     for rule in crate::consent_review::denials(ctx)? {
-        if is_block(&rule) {
+        if refusal(&rule) {
             known
                 .entry(rtk_codec::to_vec(&rule)?)
                 .or_insert_with(|| vec![Block::new(rule, None)]);
@@ -159,12 +389,12 @@ pub(crate) fn restore(
     let mut uncertain: Vec<_> = manifest
         .rules
         .iter()
-        .filter(|rule| is_block(rule) && current.rules.contains(rule))
+        .filter(|rule| refusal(rule) && current.rules.contains(rule))
         .cloned()
         .collect();
     let mut changed = false;
     for refusal in saved {
-        if !is_block(&refusal.rule)
+        if !self::refusal(&refusal.rule)
             || !manifest.rules.contains(&refusal.rule)
             || !current.rules.contains(&refusal.rule)
         {
@@ -199,7 +429,7 @@ fn remember(ctx: &Ctx<'_>, heard: Block) -> Result<bool> {
 /// This device decided to refuse what `rules` say, for the first time or once more.
 pub(crate) fn decided(ctx: &Ctx<'_>, rules: &[ConsentRule]) -> Result<()> {
     let after = crate::identity_journal::last_position(ctx)?;
-    for rule in rules.iter().filter(|rule| is_block(rule)) {
+    for rule in rules.iter().filter(|rule| refusal(rule)) {
         let mut block = Block::new(rule.clone(), Some(ctx.inner.device));
         let key = block.key()?;
         if let Some(held) = ctx.tx.get::<Block>(BLOCKS, &key)? {
@@ -230,15 +460,16 @@ pub(crate) fn lifts(
     digest: [u8; 32],
     body: &ControllerStatementBody,
 ) -> Result<()> {
-    let Some(next) = body.next_manifest() else {
-        return Ok(());
-    };
+    let next = body.next_manifest();
     let denied = crate::consent_review::denials(ctx)?;
     let mut changed = false;
     for mut block in all(ctx)?.into_values().flatten() {
         if denied.contains(&block.rule)
-            && !next.rules.contains(&block.rule)
-            && seen(ctx, next, &block.rule)?
+            && removes(body, &block.rule)
+            && match next {
+                Some(next) => seen(ctx, next, &block.rule)?,
+                None => true,
+            }
             && block.lifted.insert(digest)
         {
             ctx.tx.put(BLOCKS, &block.key()?, &block)?;
@@ -287,7 +518,12 @@ pub(crate) fn settle(ctx: &Ctx<'_>, state: Option<&IdentityState>) -> Result<()>
         Some(state) if !lifted.is_empty() => crate::identity_journal::signed_manifest(ctx, state)?,
         _ => None,
     };
-    crate::consent_review::take_blocks(ctx, &standing, &lifted, signed)
+    apply_edits(ctx, state)?;
+    crate::consent_review::take_blocks(ctx, &standing, &lifted, signed)?;
+    if let Some(state) = state {
+        reconcile_recovery(ctx, state)?;
+    }
+    Ok(())
 }
 
 /// Whether `record` is a note-to-self that another device of this principal is in as well. A paste is
@@ -318,6 +554,33 @@ pub(crate) fn pass_on(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
     if !is_shared(ctx, &record)? {
         return Ok(());
     }
+    let mut changes: Vec<_> = ctx
+        .tx
+        .scan::<Change>(EDITS, &[])?
+        .into_iter()
+        .map(|(_, v)| v)
+        .collect();
+    for (target, sender, device, count) in crate::mention::stops(ctx)? {
+        changes.push(Change::Stop(target, sender, device, count));
+    }
+    changes.extend(crate::quiet_hours::shared(ctx)?.map(Change::Hours));
+    for change in changes {
+        let payload = Payload::Control(ControlPayload::Domain {
+            name: CHANGES_CONTROL.into(),
+            body: rtk_codec::to_vec(&change)?,
+        });
+        let queued =
+            crate::outbox::queue(ctx, crate::Compose::new(space, record.main_thread, payload));
+        if let Err(outcome) = crate::receive::verdict(queued)? {
+            note!(
+                Warn,
+                Step::Consent,
+                "could not queue a private device update",
+                space,
+                outcome
+            );
+        }
+    }
     let blocks: Vec<_> = all(ctx)?.into_values().flatten().collect();
     for blocks in blocks.chunks(IN_ONE) {
         let said = crate::outbox::queue(
@@ -343,6 +606,7 @@ pub(crate) fn receive(
     ctx: &mut Ctx<'_>,
     record: &SpaceRecord,
     sender: PrincipalId,
+    name: &str,
     bytes: &[u8],
 ) -> Result<()> {
     let me = ctx.principal()?;
@@ -350,11 +614,47 @@ pub(crate) fn receive(
         return Err(rtk_types::Outcome::PolicyDenied.into());
     }
     let mut news = false;
-    for heard in rtk_codec::from_slice::<Vec<Block>>(bytes)? {
-        if !is_block(&heard.rule) || *heard.rule.subject() == ConsentSubject::Principal(me) {
-            continue;
+    if name == CHANGES_CONTROL {
+        let change: Change = rtk_codec::from_slice(bytes)?;
+        news = match &change {
+            Change::Hours(hours) => crate::quiet_hours::hear(ctx, *hours)?,
+            Change::Stop(space, sender, device, count) => {
+                crate::mention::hear_stop(ctx, *space, *sender, *device, *count)?
+            }
+            Change::Reissue(statement) => {
+                let id = rtk_proto::tagged_digest("ratatoskr.sdk.consent-edit", &change)?;
+                if ctx.tx.exists(EDITS, &id)? {
+                    return Ok(());
+                }
+                if statement.statement.principal != me
+                    || !matches!(statement.statement.body.opened(), ControllerStatementBody::ConsentReplace(next) if next.principal == me && next.base_version.is_some())
+                {
+                    return Err(rtk_types::Outcome::PolicyDenied.into());
+                }
+                crate::governance::require_use_threshold(ctx, statement)?;
+                ctx.tx.put(EDITS, &id, &change)?;
+                true
+            }
+            Change::Edit(base, next) => {
+                if base.principal != me {
+                    return Err(rtk_types::Outcome::PolicyDenied.into());
+                }
+                let id = rtk_proto::tagged_digest("ratatoskr.sdk.consent-edit", &change)?;
+                if ctx.tx.exists(EDITS, &id)? {
+                    return Ok(());
+                }
+                rtk_policy::validate_narrowing(base, next)?;
+                ctx.tx.put(EDITS, &id, &change)?;
+                true
+            }
+        };
+    } else {
+        for heard in rtk_codec::from_slice::<Vec<Block>>(bytes)? {
+            if !refusal(&heard.rule) {
+                continue;
+            }
+            news |= remember(ctx, heard)?;
         }
-        news |= remember(ctx, heard)?;
     }
     if !news {
         return Ok(());

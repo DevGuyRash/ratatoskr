@@ -26,12 +26,11 @@ pub struct ExportGrant {
     pub expiry: Timestamp,
 }
 impl ExportGrant {
-    fn validate(&self, now: Timestamp) -> Result<()> {
+    fn validate(&self, now: Timestamp, longest: rtk_types::DurationMs) -> Result<()> {
         if !matches!(self.right.as_str(), "project" | "declassify")
             || self.issued_at > now.saturating_add(crate::governance::CLOCK_SKEW)
             || self.expiry <= self.issued_at
-            || self.expiry.saturating_since(self.issued_at)
-                > rtk_types::defaults::CAPABILITY_TOKEN_LIFETIME
+            || self.expiry.saturating_since(self.issued_at) > longest
             || self.audience.is_empty()
             || self.audience.len() > 1024
         {
@@ -135,7 +134,7 @@ impl Statement for AuthoritySnapshot {
         StatementClass::new("ratatoskr.sdk.authority", KeyClass::Device)
     }
 }
-pub(crate) const CONTROL: &str = "rtk-sdk.authority/2";
+pub(crate) use rtk_proto::custody::AUTHORITY_CONTROL as CONTROL;
 
 pub(crate) fn verify(
     ctx: &Ctx<'_>,
@@ -167,7 +166,11 @@ fn check(ctx: &Ctx<'_>, space: SpaceId, value: &AuthoritySnapshot) -> Result<()>
         return Err(SdkError::Outcome(Outcome::PolicyDenied));
     }
     for grant in &value.rules.export_grants {
-        grant.validate(value.at)?;
+        // Every member judges the space's rules alike, so by the registry's bound.
+        grant.validate(
+            value.at,
+            rtk_types::SecurityBounds::default().longest_token(true),
+        )?;
     }
     Ok(())
 }
@@ -212,7 +215,7 @@ fn validate_rules(
         granted.insert(grant.right.clone());
     }
     for grant in &rules.export_grants {
-        grant.validate(ctx.now)?;
+        grant.validate(ctx.now, ctx.bounds()?.longest_token(true))?;
         granted.insert(grant.right.clone());
     }
     if rules.revoked {
@@ -423,7 +426,7 @@ pub(crate) fn wake_limits(
             };
             for grant in &issuance.grants {
                 if !matches!(grant.target, rtk_policy::GrantTarget::Space(_))
-                    || grant.issued_at > now
+                    || grant.issued_at.is_ahead_of(now)
                     || now > grant.expiry
                     || !names.iter().any(|name| {
                         policy.permitted(principal, name)
@@ -991,6 +994,16 @@ impl Endpoint {
         self.run(|ctx| {
             crate::recovery_evidence::require_ready(ctx)?;
             crate::facts::require_fresh_authority(ctx.tx, ctx.now)
+        })
+        .await
+    }
+
+    /// [`Self::require_fresh_authority`] for something that starts in `space`, whose own server's
+    /// word has to be current too where a partner sequences it (§5.1, §18.1).
+    pub async fn require_fresh_authority_in(&self, space: SpaceId) -> Result<()> {
+        self.run(move |ctx| {
+            crate::recovery_evidence::require_ready(ctx)?;
+            crate::facts::require_fresh_in(ctx, space)
         })
         .await
     }

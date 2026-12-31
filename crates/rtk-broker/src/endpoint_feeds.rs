@@ -152,8 +152,10 @@ where
     }
     visibility.established().await;
     for space in &query.spaces {
-        let reader = (query.control_after.is_some() && query.spaces.len() == 1)
-            .then_some((caller.address(), caller.key));
+        let reader = query
+            .control_after
+            .filter(|_| query.spaces.len() == 1)
+            .map(|after| ((caller.address(), caller.key), after));
         let observed = crate::space::observe(shared, *space, at, reader).await?;
         custody = observed.custody;
         if let Some(through) = observed.through {

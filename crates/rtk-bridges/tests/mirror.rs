@@ -392,6 +392,56 @@ async fn burning_a_mirrored_message_requests_deletion_with_the_platforms_own_pos
     );
 }
 
+/// PRD §8 with §17.6: the platform took a post and its answer was lost, so nothing names the copy.
+/// Whoever burns the message is told that one may stay, before and after somebody gives up on it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_burn_says_that_a_post_without_an_answer_may_stay() {
+    use rtk_bridges::outbound::{CopyFiles, CopyState};
+    let _serial = SERIAL.lock().await;
+    for given_up in [false, true] {
+        let s = Scenario::new().await;
+        let registration = s.adopted().await;
+        s.opts_in(&s.alice, &s.a).await;
+        let message = s.says(&s.alice, &s.a, "sent once").await;
+        s.fake.lose_next_reply();
+        let sent = s.bridge.mirror_pass(&registration).await.unwrap();
+        assert!(
+            matches!(
+                sent.deferred,
+                Some(rtk_types::Outcome::OutcomeUnknown { .. })
+            ),
+            "{sent:?}"
+        );
+        assert_eq!(s.fake.count(), 1);
+        if given_up {
+            let unknown = s.member.endpoint.unknown_effects(Some(s.carrier)).await;
+            rtk_sdk::EffectRunner::new(s.member.endpoint.clone())
+                .reconcile(
+                    &s.m,
+                    s.carrier,
+                    unknown.unwrap().effects[0].request,
+                    rtk_proto::Resolution::Abandoned,
+                    "nobody can tell".into(),
+                )
+                .await
+                .unwrap();
+            s.bridge.mirror_pass(&registration).await.unwrap();
+        }
+        let request = s.alice.endpoint.request_burn(message).await.unwrap();
+        s.a.burn(request).await.unwrap();
+        let bridge = s.member.principal;
+        let told = world::until(&s.alice.endpoint, || async {
+            s.bridge.mirror_pass(&registration).await.unwrap();
+            rtk_bridges::principal::burned_copy(&s.alice.endpoint, bridge, s.id, message)
+                .await
+                .unwrap()
+        })
+        .await;
+        assert_eq!((told.1, told.2), (CopyState::Unconfirmed, CopyFiles::None));
+        assert_eq!(s.fake.count(), 1, "and it is not sent again");
+    }
+}
+
 /// PRD §8 with §17.6: the bridge's own copy of a mirrored message, the request in its carrier
 /// that took the words to the platform, burns when the message burns.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -533,7 +583,7 @@ async fn a_burn_is_still_watched_after_more_posts_than_a_pass_looks_at() {
 async fn a_bridge_detached_before_it_was_admitted_stays_out() {
     let _serial = SERIAL.lock().await;
     let s = Scenario::invited(Arc::new(rtk_env::SystemClock)).await;
-    let answered = s.bridge.serve_handoffs(s.space).await.unwrap().answered;
+    let answered = s.bridge.serve_handoffs(&s.served()).await.unwrap().answered;
     assert_eq!(answered, [s.id]);
     let read = rtk_broker::wire::BridgeHandoffRead { space: s.space };
     let held: rtk_broker::wire::BridgeHandoffs = s.a.request(&read, sdk::WAIT).await.unwrap();
@@ -816,12 +866,12 @@ async fn a_delegate_holding_only_the_attach_right_declares_without_administering
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn relay_sealed_mode_needs_the_attachers_certificate_and_is_absent_without_openpgp() {
+async fn relay_sealed_mode_needs_the_attachers_certificate_and_is_absent_without_encryption() {
     let _serial = SERIAL.lock().await;
     let s = Scenario::new().await;
-    // Without the OpenPGP build relay-sealed mail does not exist; with it, a plan that names no
+    // Without a build that can encrypt it, relay-sealed mail does not exist; with it, a plan that names no
     // certificate for the attacher's bound key is malformed.
-    let expected = if cfg!(feature = "openpgp") {
+    let expected = if cfg!(any(feature = "openpgp", feature = "smime")) {
         rtk_types::Outcome::Malformed
     } else {
         rtk_types::Outcome::CapabilityAbsent
@@ -1048,6 +1098,7 @@ async fn a_message_right_after_an_opt_in_dated_ahead_reaches_the_platform() {
         value: DerivativeValue::WithinSpace,
         bridge_attachments: [s.id].into(),
         published_at: s.world.pki.now().saturating_add(DurationMs::from_mins(4)),
+        bridge_threads: Default::default(),
     };
     let info = s.bob.endpoint.space_info(s.space).await.unwrap();
     let control = rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
@@ -1115,6 +1166,7 @@ async fn exports(
             decide(
                 DerivativeKind::Bridge {
                     platform: "slack".into(),
+                    thread: None,
                 },
                 Some(s.id),
             ),
@@ -1206,7 +1258,11 @@ async fn a_bridge_opt_in_never_widens_the_general_derivative_decision_and_withdr
     assert!(derived.derivative_policy.bridge_platforms.is_empty());
     assert_eq!(derived.derivative_policy.cross_post, DerivativeValue::Deny);
     // What he writes himself says both: closed to everything else, and open to that bridge.
-    let policy = s.bob.endpoint.default_derivative_policy(s.space).await;
+    let policy = s
+        .bob
+        .endpoint
+        .default_derivative_policy(s.space, None)
+        .await;
     let policy = policy.unwrap();
     assert!(policy.bridge_platforms.contains(s.platform.name()));
     assert_eq!(policy.cross_post, DerivativeValue::WithinSpace);

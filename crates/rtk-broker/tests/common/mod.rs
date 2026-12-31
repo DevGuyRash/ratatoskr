@@ -261,6 +261,7 @@ impl Org {
     ) -> Signed<PrincipalCredential> {
         Signed::sign(
             PrincipalCredential {
+                recovery_receipts: Vec::new(),
                 external_roles: Vec::new(),
                 enrollment_passkey: None,
                 reissued: false,
@@ -270,6 +271,7 @@ impl Org {
                 org: self.id,
                 handle: None,
                 controller_set: None,
+                objection_windows: Default::default(),
                 issued_at: Timestamp::UNIX_EPOCH,
                 expiry: FAR,
             },
@@ -287,6 +289,7 @@ impl Org {
     ) -> Signed<PrincipalCredential> {
         Signed::sign(
             PrincipalCredential {
+                recovery_receipts: Vec::new(),
                 external_roles: Vec::new(),
                 enrollment_passkey: None,
                 reissued: false,
@@ -296,6 +299,7 @@ impl Org {
                 org: self.id,
                 handle: None,
                 controller_set: None,
+                objection_windows: Default::default(),
                 issued_at,
                 expiry,
             },
@@ -403,6 +407,7 @@ impl PgEnv {
         rtk_broker::pg::pool_with_roots(
             &self.conninfo(db),
             vec![rustls::pki_types::CertificateDer::from(self.root.clone())],
+            None,
             size,
         )
         .unwrap()
@@ -421,7 +426,21 @@ impl PgEnv {
 
 /// Start a cluster and turn on TLS 1.3 (the stores refuse plaintext TCP sessions).
 pub async fn pg_with_tls(ca: &TestCa) -> Option<PgEnv> {
-    let mut cluster = match PgCluster::start().await {
+    pg_env(PgCluster::start().await, &["primary"], ca).await
+}
+
+/// Another cluster, whose commits wait for one of two standbys: an independent journal store.
+pub async fn replicated_pg_with_tls(ca: &TestCa) -> Option<PgEnv> {
+    let nodes = ["primary", "s1", "s2"];
+    pg_env(PgCluster::start_replicated().await, &nodes, ca).await
+}
+
+async fn pg_env(
+    started: Result<PgCluster, rtk_testkit::Skip>,
+    nodes: &[&str],
+    ca: &TestCa,
+) -> Option<PgEnv> {
+    let mut cluster = match started {
         Ok(cluster) => cluster,
         Err(skip) => {
             skip.report();
@@ -429,21 +448,25 @@ pub async fn pg_with_tls(ca: &TestCa) -> Option<PgEnv> {
         }
     };
     let cert = ca.issue_localhost();
-    let dir = cluster.primary().data_dir().to_owned();
-    cluster.stop("primary").await;
-    std::fs::write(dir.join("server.crt"), cert.cert_pem()).unwrap();
-    #[cfg(not(windows))]
-    private_file(&dir.join("server.key"), cert.key_pem().as_bytes());
-    // initdb owns this separate cluster directory and its permissions.
-    #[cfg(windows)]
-    std::fs::write(dir.join("server.key"), cert.key_pem().as_bytes()).unwrap();
-    std::fs::OpenOptions::new()
-        .append(true)
-        .open(dir.join("postgresql.conf"))
-        .unwrap()
-        .write_all(b"\nssl=on\nssl_min_protocol_version='TLSv1.3'\nmax_connections=400\n")
-        .unwrap();
-    cluster.restart("primary").await;
+    for name in nodes.iter().rev() {
+        let dir = cluster.node(name).data_dir().to_owned();
+        cluster.stop(name).await;
+        std::fs::write(dir.join("server.crt"), cert.cert_pem()).unwrap();
+        #[cfg(not(windows))]
+        private_file(&dir.join("server.key"), cert.key_pem().as_bytes());
+        // initdb owns this separate cluster directory and its permissions.
+        #[cfg(windows)]
+        std::fs::write(dir.join("server.key"), cert.key_pem().as_bytes()).unwrap();
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(dir.join("postgresql.conf"))
+            .unwrap()
+            .write_all(b"\nssl=on\nssl_min_protocol_version='TLSv1.3'\nmax_connections=400\n")
+            .unwrap();
+    }
+    for name in nodes {
+        cluster.restart(name).await;
+    }
     let primary = cluster.create_database().await;
     let authority = cluster.create_database().await;
     let evidence = cluster.create_database().await;
@@ -2171,6 +2194,19 @@ pub fn mls_private(
     out
 }
 
+/// Public RFC 9420 framing of an external commit. As with `mls_private`,
+/// the body is opaque to the delivery service.
+pub fn external_commit(commit: &mut MembershipCommit, epoch: u64) {
+    let mut out = vec![0, 1, 0, 1];
+    vector(&mut out, commit.header.statement.space.as_bytes());
+    out.extend_from_slice(&epoch.to_be_bytes());
+    out.push(4); // new_member_commit
+    vector(&mut out, &commit.header.aad().unwrap());
+    out.push(3); // commit
+    out.extend_from_slice(b"commit");
+    commit.mls = out;
+}
+
 /// The payload [`mls_private`] framed.
 pub fn mls_payload(mls: &[u8]) -> Vec<u8> {
     fn take(rest: &mut &[u8]) -> Vec<u8> {
@@ -3195,8 +3231,20 @@ pub async fn feeds(
     spaces: &[SpaceId],
     cursors: &[rtk_broker::endpoint_feeds::FeedCursor],
 ) -> Result<rtk_broker::endpoint_feeds::FeedSnapshot, Outcome> {
+    feeds_with(client, broker, spaces, cursors, None).await
+}
+
+/// [`feeds`] as a custodian asks it (§7.11): with the space's signed grants and every control after
+/// them and `control_after`.
+pub async fn feeds_with(
+    client: &mut Client,
+    broker: &rtk_crypto::VerifyingKey,
+    spaces: &[SpaceId],
+    cursors: &[rtk_broker::endpoint_feeds::FeedCursor],
+    control_after: Option<rtk_types::Seq>,
+) -> Result<rtk_broker::endpoint_feeds::FeedSnapshot, Outcome> {
     let query = rtk_broker::endpoint_feeds::FeedQuery {
-        control_after: None,
+        control_after,
         nonce: [random16(), random16()].concat().try_into().unwrap(),
         device: client.id.device,
         spaces: spaces.to_vec(),
@@ -3379,6 +3427,13 @@ impl Process {
     /// Run `rtk-broker` on `config` expecting it to refuse to start: its exit status and
     /// everything it wrote to standard error.
     pub async fn refused(config: &Path) -> (std::process::ExitStatus, String) {
+        Self::refused_with(config, None).await
+    }
+    /// The same with `failpoints`.
+    pub async fn refused_with(
+        config: &Path,
+        failpoints: Option<&str>,
+    ) -> (std::process::ExitStatus, String) {
         let output = tokio::time::timeout(
             Duration::from_secs(120),
             tokio::process::Command::new(
@@ -3388,7 +3443,7 @@ impl Process {
             )
             .arg(config)
             .env("RUST_LOG", "warn")
-            .env_remove("RTK_FAILPOINTS")
+            .env("RTK_FAILPOINTS", failpoints.unwrap_or_default())
             .kill_on_drop(true)
             .output(),
         )

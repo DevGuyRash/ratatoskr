@@ -198,8 +198,14 @@ impl Held {
                 continue;
             };
             match &event {
-                IdentityEvent::Record(IdentityRecord::Posture { declaration, .. }) => {
-                    if let Ok(signed) = rtk_codec::from_slice::<Signed<MemberPosture>>(declaration)
+                IdentityEvent::Record(IdentityRecord::Posture {
+                    declaration,
+                    status,
+                    ..
+                }) => {
+                    if status.is_some()
+                        && let Ok(signed) =
+                            rtk_codec::from_slice::<Signed<MemberPosture>>(declaration)
                         && signed.statement.principal == principal
                         && signed.verify(authority).is_ok()
                     {
@@ -283,8 +289,19 @@ async fn judged<P: JournalApplier, J: JournalStore>(
             ) else {
                 continue;
             };
+            let status = posture
+                .controller_status(&standing.custody)
+                .map_err(super::super::domain)?;
+            let status = service.sign_declaration(principal, status).await?;
+            rtk_env::log::note!(
+                Info,
+                rtk_env::log::Step::Admission,
+                "certified public controller status",
+                principal
+            );
             let signed = super::sign_posture(service, posture, keys).await?;
             declarations.push(IdentityRecord::Posture {
+                status: Some(Box::new(status)),
                 principal,
                 declaration: rtk_codec::to_vec(&signed).map_err(super::super::domain)?,
             });

@@ -46,12 +46,12 @@ use rtk_secrets::policy::UseClause;
 use rtk_types::{PrincipalId, Timestamp};
 
 pub use registry::{
-    AdapterEvidence, AdapterStatus, QUEUE, built, observed_capabilities, review_identity,
+    AdapterEvidence, AdapterStatus, QUEUE, built, observed_capabilities, protocols, review_identity,
 };
 pub use schema::{
     AdapterKind, AdapterManifest, AuthorityListing, Charset, CredentialPlacement, FieldRuleSpec,
     FieldSpec, FieldType, HttpOperation, OperationManifest, ParamMap, ParamSpec, ParamType,
-    PredicateSpec, ProjectedValue, Projection, ReviewState,
+    PredicateSpec, ProjectedValue, Projection, ReviewState, use_digest,
 };
 
 /// A JWT over `header` and `claims`, signed with RS256: how an adapter proves to a provider that it
@@ -180,6 +180,8 @@ pub enum Plan {
         message: Vec<u8>,
         /// The candidate tags.
         tags: Vec<Vec<u8>>,
+        /// Whether the secret's own text is the key, not what a Standard Webhooks secret encodes.
+        text: bool,
     },
     /// Decrypt an adapter-validated ciphertext with the key.
     Decrypt(Vec<u8>),
@@ -397,15 +399,17 @@ pub(crate) fn sign(
     ))
 }
 
-/// Whether one of `tags` is a full MAC of `message` under the key.
+/// Whether one of `tags` is a full MAC of `message` under the key, which is the secret's own `text`
+/// or what it encodes.
 #[cfg_attr(not(feature = "adapter-crypto"), allow(unused_variables))]
 pub(crate) fn verify_mac(
     value: &crate::value::SecretValue,
     message: &[u8],
     tags: &[Vec<u8>],
+    text: bool,
 ) -> bool {
     #[cfg(feature = "adapter-crypto")]
-    return crypto::verify_mac(value, message, tags);
+    return crypto::verify_mac(value, message, tags, text);
     #[cfg(not(feature = "adapter-crypto"))]
     false
 }

@@ -24,6 +24,14 @@ pub(crate) struct Progress {
     log: Seq,
     read: Option<Timestamp>,
     complete: bool,
+    /// Who may do what in the space, and what is stopped, as far as it was read (§7.11 step 3).
+    #[serde(default)]
+    evidence: crate::evidence::Step,
+}
+impl Progress {
+    pub(crate) fn authority(&self) -> Option<&crate::evidence::Authority> {
+        self.evidence.authority.as_ref().filter(|_| self.complete)
+    }
 }
 
 /// Only the maker can advance this clock. The exact policy names the
@@ -189,7 +197,7 @@ impl Custodian {
         let Some(key) = self.feed_key()? else {
             return Ok(GateAnswer::Done);
         };
-        self.transact(|txn, _| {
+        self.transact(|txn, durable| {
             let record = txn.handle(&handle).ok_or(Outcome::NotFound)?;
             if record
                 .bundle
@@ -221,8 +229,20 @@ impl Custodian {
                 }
                 return Ok(GateAnswer::Feed(progress.next.clone()));
             }
+            // What was seen of the space for another of its secrets holds for this one.
+            let watch = durable
+                .state
+                .handles
+                .values()
+                .filter(|other| other.space == record.space)
+                .filter_map(|other| other.feed.as_ref())
+                .filter(|progress| progress.key == key)
+                .filter_map(|progress| progress.evidence.watch.as_ref())
+                .max_by_key(|watch| watch.through)
+                .cloned();
+            let evidence = crate::evidence::Step::new(watch);
             let next = FeedQuery {
-                control_after: Some(Seq(0)),
+                control_after: Some(evidence.after),
                 device: envelope.device,
                 spaces: vec![record.space],
                 nonce: self.random(),
@@ -239,6 +259,7 @@ impl Custodian {
                 log,
                 read: None,
                 complete: false,
+                evidence,
             });
             Ok(GateAnswer::Feed(next))
         })
@@ -250,9 +271,10 @@ impl Custodian {
         handle: SecretHandleId,
         bytes: Vec<u8>,
         admission: Option<Box<Signed<rtk_proto::admission::AdmissionReceipt>>>,
+        openings: Option<Box<rtk_proto::custody::Openings>>,
     ) -> Result<GateAnswer> {
         let home = self.feed_key()?.ok_or(Outcome::PolicyInputStale)?;
-        let (key, query, recipient) = self
+        let (key, query, recipient, before) = self
             .read(|state, _| {
                 let record = state.handles.get(&handle).ok_or(Outcome::NotFound)?;
                 let key = self.reader_key(record, home)?;
@@ -266,11 +288,17 @@ impl Custodian {
                     .keys
                     .local_recipient(&record.bundle.policy)?
                     .principal;
-                Ok((key, progress.next.clone(), recipient))
+                Ok((
+                    key,
+                    progress.next.clone(),
+                    recipient,
+                    progress.evidence.clone(),
+                ))
             })
             .await?;
         let org = self.inner.partners.get().map(|p| p.home);
-        let page = self
+        let at = self.now();
+        let (page, evidence) = self
             .compute(move || -> Result<_> {
                 if key != home {
                     let receipt = admission.as_ref().ok_or(Outcome::NotAdmitted)?;
@@ -316,7 +344,35 @@ impl Custodian {
                         return Err(Outcome::SignatureInvalid.into());
                     }
                 }
-                Ok(signed.statement)
+                let page = signed.statement;
+                // Without it no use is admitted. Revocations on the same page count all the same.
+                let kept = before.clone().unproven();
+                let evidence = match (&page.custody, openings, page.spaces.first()) {
+                    (Some(head), Some(shown), Some(space)) if page.feeds.is_some() => {
+                        match crate::evidence::Authority::read(
+                            *space,
+                            query.device,
+                            head,
+                            *shown,
+                            before,
+                            query.control_after.unwrap_or_default(),
+                            at,
+                        ) {
+                            Ok(evidence) => evidence,
+                            Err(error) => {
+                                rtk_env::log::note!(
+                                    Refused,
+                                    rtk_env::log::Step::Custodian,
+                                    "the space's signed grants and stops do not hold; its secrets wait",
+                                    outcome = error.outcome
+                                );
+                                kept
+                            }
+                        }
+                    }
+                    _ => kept,
+                };
+                Ok((page, evidence))
             })
             .await??;
         let read = page
@@ -345,7 +401,9 @@ impl Custodian {
                     progress.read = Some(at.min(now));
                     progress.log = log;
                 }
-                progress.complete = read.is_some();
+                progress.complete = read.is_some() && !evidence.more;
+                progress.next.control_after = Some(evidence.after);
+                progress.evidence.clone_from(&evidence);
                 progress.next.nonce = self.random();
                 progress.next.cursors.clone_from(&page.cursors);
                 let mut end = None;

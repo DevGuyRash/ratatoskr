@@ -18,12 +18,15 @@ use crate::registration::{Mode, Registration};
 use crate::store::{key, put, scan_after};
 use crate::{Error, Result};
 use rtk_delivery::{BridgeAuthorization, OutboundKind};
+use rtk_env::log::{Step, note};
 use rtk_policy::{DerivativeExportDecision, DerivativeKind, evaluate_derivative_export_kind};
 use rtk_sdk::{BrokerClient, EffectOutcome, EffectRunner, Endpoint, MessageFacts};
 use rtk_types::{
-    HasOutcome, Kind, MessageRef, Outcome, PrincipalId, RegistrationId, RequestId, Seq, Timestamp,
+    HasOutcome, Kind, MessageRef, Outcome, PrincipalId, RegistrationId, RequestId, Seq, ThreadId,
+    Timestamp,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 /// Most message rows one pass reads; the cursor resumes where it stopped.
@@ -103,7 +106,7 @@ impl BoundaryChecks for MirrorBoundary {
         }
         let config = registration.config();
         self.endpoint
-            .require_fresh_authority()
+            .require_fresh_authority_in(config.space)
             .await
             .map_err(mapped)?;
         if self
@@ -154,6 +157,12 @@ impl BoundaryChecks for MirrorBoundary {
             .consent_projections(config.space, [message_view.facts.author].into())
             .await
             .map_err(mapped)?;
+        let freshness = self
+            .endpoint
+            .security_bounds()
+            .await
+            .map_err(mapped)?
+            .consent_freshness();
         match evaluate_derivative_export_kind(
             self.endpoint.now(),
             message_view.facts.author,
@@ -162,9 +171,10 @@ impl BoundaryChecks for MirrorBoundary {
             &projections,
             DerivativeKind::Bridge {
                 platform: config.platform.name().into(),
+                thread: Some(message_view.facts.thread),
             },
             Some(config.id),
-            rtk_types::defaults::CONSENT_FRESHNESS,
+            freshness,
         ) {
             Ok(DerivativeExportDecision::Allowed) => Ok(()),
             Ok(_) => Err(Outcome::PolicyDenied.into()),
@@ -184,9 +194,9 @@ fn uncarried() -> File {
 }
 
 /// The key relay-sealed mail is encrypted to on one pass.
-#[cfg(feature = "openpgp")]
+#[cfg(any(feature = "openpgp", feature = "smime"))]
 type RelayKey = crate::email::BoundEncryptionKey;
-#[cfg(not(feature = "openpgp"))]
+#[cfg(not(any(feature = "openpgp", feature = "smime")))]
 type RelayKey = std::convert::Infallible;
 
 impl<T: PlatformTransport> Bridge<T> {
@@ -198,11 +208,11 @@ impl<T: PlatformTransport> Bridge<T> {
         if config.matrix_relay() || !matches!(config.mode, Mode::RelaySealed) {
             return Ok(None);
         }
-        #[cfg(not(feature = "openpgp"))]
+        #[cfg(not(any(feature = "openpgp", feature = "smime")))]
         {
             Err(Outcome::CapabilityAbsent.into())
         }
-        #[cfg(feature = "openpgp")]
+        #[cfg(any(feature = "openpgp", feature = "smime"))]
         {
             let certificate: String = self
                 .store
@@ -219,43 +229,135 @@ impl<T: PlatformTransport> Bridge<T> {
         }
     }
 
-    /// A relay-sealed delivery's mail, encrypted to `relay`; any other delivery unchanged.
-    fn sealed(
+    /// The mail a delivery becomes, encrypted to `relay` where it is relay-sealed: in the mail thread
+    /// of its own thread, whose title is the subject. A delivery to another platform is unchanged.
+    #[cfg_attr(not(feature = "email"), allow(clippy::unused_async))]
+    async fn sealed(
         &self,
         registration: &Registration,
+        row: &MessageFacts,
         delivery: Delivery,
         relay: Option<&RelayKey>,
         now: Timestamp,
     ) -> Result<Delivery> {
-        let Some(key) = relay else {
-            #[cfg(feature = "email")]
-            if registration.config().platform == crate::Platform::Email {
-                return delivery.fit_plain_email(
-                    &self.provision.local.namespace,
-                    &registration.config().target,
-                );
-            }
-            return Ok(delivery);
-        };
-        #[cfg(not(feature = "openpgp"))]
+        #[cfg(not(feature = "email"))]
         {
-            let _ = (registration, now);
-            match *key {}
-        }
-        #[cfg(feature = "openpgp")]
-        {
-            let (delivery, _) = delivery.protect_email(
-                registration,
-                &self.provision.local.namespace,
-                &crate::email::date(now),
-                crate::email::MIRROR_SUBJECT,
-                key,
-                now,
-                &mut rtk_crypto::OsRng,
-                None,
-            )?;
+            let _ = (registration, row, relay, now);
             Ok(delivery)
         }
+        #[cfg(feature = "email")]
+        {
+            #[cfg(not(any(feature = "openpgp", feature = "smime")))]
+            let _ = now;
+            let config = registration.config();
+            if config.platform != crate::Platform::Email {
+                return Ok(delivery);
+            }
+            let kept = key("mail-thread", &(config.id, row.thread))?;
+            let parent: Option<crate::email::MailThread> = self.store.get(kept.clone()).await?;
+            let subject = self.mail_subject(registration, row).await?;
+            let from = &self.provision.local.namespace;
+            let (delivery, thread) = match relay {
+                None => {
+                    let thread = crate::email::MailThread::following(
+                        parent.as_ref(),
+                        &mut rtk_crypto::OsRng,
+                    );
+                    let head = crate::email::MailHead {
+                        subject,
+                        thread: thread.clone(),
+                    };
+                    let delivery = delivery.fit_plain_email(from, &config.target, head)?;
+                    (delivery, thread)
+                }
+                #[cfg(not(any(feature = "openpgp", feature = "smime")))]
+                Some(key) => match *key {},
+                #[cfg(any(feature = "openpgp", feature = "smime"))]
+                Some(key) => delivery.protect_email(
+                    registration,
+                    from,
+                    &crate::email::date(now),
+                    &subject,
+                    key,
+                    now,
+                    &mut rtk_crypto::OsRng,
+                    parent.as_ref(),
+                )?,
+            };
+            // An answer names the first mail of the thread, and comes back into this one.
+            let root = key("mail-root", &(config.id, thread.root()))?;
+            self.store.put(root, row.thread).await?;
+            self.store.put(kept, thread).await?;
+            Ok(delivery)
+        }
+    }
+
+    /// The title of `row`'s thread. Its author's opt-in lets it cross as it does their messages (PRD
+    /// §12.9); without one, and in the main thread, which has none, the subject says what the mail is.
+    #[cfg(feature = "email")]
+    async fn mail_subject(
+        &self,
+        registration: &Registration,
+        row: &MessageFacts,
+    ) -> Result<String> {
+        let space = registration.config().space;
+        let title = self.endpoint.thread_title(space, row.thread).await;
+        let title = title.map_err(mapped)?.unwrap_or_default();
+        if !title.trim().is_empty()
+            && let Ok(source) = self.endpoint.thread_announcement(space, row.thread).await
+            && let Ok(facts) = self.endpoint.message_facts(source).await
+        {
+            let authors = [facts.author].into();
+            let opted = self.opted_in(registration, authors, Some(row.thread));
+            if !opted.await?.is_empty() {
+                return Ok(crate::email::subject(&title));
+            }
+        }
+        Ok(crate::email::MIRROR_SUBJECT.into())
+    }
+
+    /// Those of `authors` who opt in to this attachment now, in `thread` or else in the space (PRD
+    /// §12.9, §17.6 "each author opts in per platform"). Of a message its own policy counts besides.
+    #[cfg_attr(not(any(feature = "email", feature = "voice")), allow(dead_code))]
+    pub(crate) async fn opted_in(
+        &self,
+        registration: &Registration,
+        authors: BTreeSet<PrincipalId>,
+        thread: Option<ThreadId>,
+    ) -> Result<BTreeSet<PrincipalId>> {
+        let config = registration.config();
+        let projections = self
+            .endpoint
+            .consent_projections(config.space, authors.clone())
+            .await
+            .map_err(mapped)?;
+        let policy = rtk_proto::DerivativePolicy {
+            cross_post: rtk_proto::DerivativeValue::Allow,
+            bridge_platforms: [config.platform.name().to_owned()].into(),
+            ..Default::default()
+        };
+        let freshness = self
+            .endpoint
+            .security_bounds()
+            .await
+            .map_err(mapped)?
+            .consent_freshness();
+        let may = |author: &PrincipalId| {
+            evaluate_derivative_export_kind(
+                self.endpoint.now(),
+                *author,
+                config.space,
+                &policy,
+                &projections,
+                DerivativeKind::Bridge {
+                    platform: config.platform.name().into(),
+                    thread,
+                },
+                Some(config.id),
+                freshness,
+            ) == Ok(DerivativeExportDecision::Allowed)
+        };
+        Ok(authors.into_iter().filter(may).collect())
     }
 
     /// One outbound pass for one attachment. Errors are for this attachment only.
@@ -328,10 +430,25 @@ impl<T: PlatformTransport> Bridge<T> {
                 return Ok(report);
             }
         };
+        if pending.is_some()
+            && let Err(error) = self.still_private(registration).await
+        {
+            report.deferred = Some(error.0);
+            return Ok(report);
+        }
         if let Some(flight) = pending {
             match self.resume(registration, flight, &mut report).await {
                 Ok(true) => {}
-                Ok(false) => return Ok(report),
+                Ok(false) => {
+                    if matches!(report.deferred, Some(Outcome::OutcomeUnknown { .. }))
+                        && !flight.deletion
+                        && self.burned(flight.message).await
+                    {
+                        self.tell_copy(registration, flight.message, CopyState::Unconfirmed)
+                            .await?;
+                    }
+                    return Ok(report);
+                }
                 Err(error) => {
                     report.deferred = Some(error.0);
                     return Ok(report);
@@ -365,13 +482,29 @@ impl<T: PlatformTransport> Bridge<T> {
             .deliverable_after(space, cursor, SCAN_LIMIT)
             .await
             .map_err(mapped)?;
+        // What waits here is posted once the repository is private again.
+        if rows.iter().any(|row| self.bridged(row, me))
+            && let Err(error) = self.still_private(registration).await
+        {
+            report.deferred = Some(error.0);
+            return Ok(report);
+        }
         for row in rows {
-            if !self.bridged(&row, me, info.main_thread) {
+            let thread = if row.thread == info.main_thread {
+                None
+            } else {
+                crate::threads::native(&self.store, id, row.thread).await?
+            };
+            // A mailbox has threads of its own for every thread of the space.
+            let carried = row.thread == info.main_thread
+                || thread.is_some()
+                || registration.config().platform == crate::Platform::Email;
+            if !carried || !self.bridged(&row, me) {
                 self.set_cursor(id, row.message.seq).await?;
                 continue;
             }
             if let Err(error) = self
-                .deliver(registration, &row, relay.as_ref(), &mut report)
+                .deliver(registration, &row, thread, relay.as_ref(), &mut report)
                 .await
             {
                 // A transient fault, or an effect left unresolved, stops the pass here so
@@ -386,12 +519,31 @@ impl<T: PlatformTransport> Bridge<T> {
         Ok(report)
     }
 
-    /// Only the bridged thread's content from other members crosses: never what this bridge
+    /// GitHub mirrors only into private repositories (PRD §25 E3). The operator attested it when
+    /// they set the bridge up, and anybody who runs the repository can change it since.
+    async fn still_private(&self, registration: &Registration) -> Result<()> {
+        let config = registration.config();
+        if config.platform != crate::Platform::Github {
+            return Ok(());
+        }
+        let credential = config.credential.ok_or(Error(Outcome::PolicyDenied))?;
+        if self.transport.private(credential).await? {
+            return Ok(());
+        }
+        note!(
+            Refused,
+            Step::Bridge,
+            "nothing is posted to a repository that is public",
+            registration = config.id
+        );
+        Err(Outcome::PolicyDenied.into())
+    }
+
+    /// Only content from other members crosses: never what this bridge
     /// sealed itself (the loop guard on the space side, PRD §11.5), and never protocol rows.
-    fn bridged(&self, row: &MessageFacts, me: PrincipalId, main: rtk_types::ThreadId) -> bool {
+    pub(crate) fn bridged(&self, row: &MessageFacts, me: PrincipalId) -> bool {
         !row.commit
             && row.author != me
-            && row.thread == main
             && matches!(
                 row.kind,
                 Kind::Text | Kind::Secret | Kind::ApprovalRequest | Kind::Request | Kind::External
@@ -402,6 +554,7 @@ impl<T: PlatformTransport> Bridge<T> {
         &self,
         registration: &Registration,
         row: &MessageFacts,
+        thread: Option<String>,
         relay: Option<&RelayKey>,
         report: &mut MirrorReport,
     ) -> Result<()> {
@@ -409,8 +562,20 @@ impl<T: PlatformTransport> Bridge<T> {
         let Some(delivery) = self.plan(registration, row).await? else {
             return self.set_cursor(config.id, row.message.seq).await;
         };
+        if config.platform == crate::Platform::Discord
+            && let Some(channel) = &thread
+        {
+            // A burn has to find the post there.
+            self.store
+                .put(
+                    crate::outbound::posted_in(config.id, row.message)?,
+                    channel.clone(),
+                )
+                .await?;
+        }
+        let delivery = delivery.in_thread(thread);
         let now = self.clock.now();
-        let delivery = self.sealed(registration, delivery, relay, now)?;
+        let delivery = self.sealed(registration, row, delivery, relay, now).await?;
         // One message of the approval's reach, however often this one is retried.
         registration.spend(row.message).await?;
         let delivery = self.host_media(registration, row.message, delivery).await?;
@@ -437,6 +602,13 @@ impl<T: PlatformTransport> Bridge<T> {
                 now,
             )
             .await?;
+        if delivery.carries_content() {
+            // Kept from before the first upload: a burn has to say what no answer named.
+            let sent = (now, delivery.files().len() as u64);
+            self.store
+                .put(attempt_key(config.id, row.message)?, sent)
+                .await?;
+        }
         let outcome = self.run(registration, &delivery, request).await;
         self.settle(
             registration,
@@ -521,7 +693,7 @@ impl<T: PlatformTransport> Bridge<T> {
                 .map_err(|error| error.outcome()),
             authority: match self
                 .endpoint
-                .require_fresh_authority()
+                .require_fresh_authority_in(config.space)
                 .await
                 .map_err(mapped)
             {
@@ -545,7 +717,12 @@ impl<T: PlatformTransport> Bridge<T> {
             .consent_projections(config.space, [row.author].into())
             .await
             .map_err(mapped)?;
-        let freshness = rtk_types::defaults::CONSENT_FRESHNESS;
+        let freshness = self
+            .endpoint
+            .security_bounds()
+            .await
+            .map_err(mapped)?
+            .consent_freshness();
         let counts = projections.fresh(row.author, config.space, self.clock.now(), freshness);
         let ran_out =
             counts.is_none() && projections.highest_cg(row.author, config.space).is_some();
@@ -556,6 +733,7 @@ impl<T: PlatformTransport> Bridge<T> {
             registration,
             MirrorInput {
                 message: row.message,
+                thread: row.thread,
                 author: row.author,
                 policy,
                 per_principal_burn: row.view_limited,
@@ -568,6 +746,7 @@ impl<T: PlatformTransport> Bridge<T> {
             // Read after the opt-in: one that arrived during this pass is dated after its start,
             // and would count as none.
             self.clock.now(),
+            freshness,
         ) {
             Ok(delivery) => Ok(Some(delivery.carried_in(self.carrier))),
             // "Not bridged": nothing about it reaches the platform, not even a placeholder.
@@ -719,6 +898,9 @@ impl<T: PlatformTransport> Bridge<T> {
                     .await
             }
             Ok(EffectOutcome::FailedDefinite { response, .. }) => {
+                if !flight.deletion {
+                    self.not_posted(id, message).await?;
+                }
                 self.set_flight(id, None).await?;
                 let outcome = std::str::from_utf8(&response.body)
                     .ok()
@@ -774,6 +956,7 @@ impl<T: PlatformTransport> Bridge<T> {
                 })
                 .await?;
                 crate::bridge::boundary("bridge.mirror.erased_unsent")?;
+                self.store.delete(attempt_key(id, flight.message)?).await?;
             }
             self.set_flight(id, None).await?;
             return Ok(None);
@@ -895,10 +1078,17 @@ impl<T: PlatformTransport> Bridge<T> {
     ) -> Result<Option<String>> {
         let config = registration.config();
         let store = &registration.store;
-        let Some((_, posted_at)) = store.post_for(config.id, message).await? else {
-            return Ok(None);
+        let (state, posted_at, files) = match store.post_for(config.id, message).await? {
+            Some((_, at)) => (state, at, store.post_files(config.id, message).await?),
+            None => match store
+                .get::<(Timestamp, u64)>(attempt_key(config.id, message)?)
+                .await?
+            {
+                Some((at, files)) => (CopyState::Unconfirmed, at, Some(files)),
+                None => return Ok(None),
+            },
         };
-        let files = CopyFiles::of(config.platform, store.post_files(config.id, message).await?);
+        let files = CopyFiles::of(config.platform, files);
         let said = key("copy-told", &(config.id, message))?;
         if registration.is_live(self.clock.now()).await
             && store.get::<CopyState>(said.clone()).await? != Some(state)
@@ -939,10 +1129,7 @@ impl<T: PlatformTransport> Bridge<T> {
                     .await
                     .map_err(mapped)?
             } else {
-                matches!(
-                    self.endpoint.message_facts(posted.message).await,
-                    Err(rtk_sdk::SdkError::Outcome(Outcome::TargetBurned))
-                )
+                self.burned(posted.message).await
             };
             if !burned {
                 continue;
@@ -956,8 +1143,10 @@ impl<T: PlatformTransport> Bridge<T> {
             }
             let delivery = match Delivery::burn_delete(registration, posted.message, now).await {
                 Ok(delivery) => delivery.carried_in(self.carrier),
-                // Posted as a placeholder or never recorded by the platform: nothing to delete.
+                // Posted as a placeholder, or no answer names it: nothing to delete.
                 Err(Error(Outcome::NotFound)) => {
+                    self.tell_copy(registration, posted.message, CopyState::Unconfirmed)
+                        .await?;
                     self.retire(id, posted.message).await?;
                     continue;
                 }
@@ -1006,6 +1195,21 @@ impl<T: PlatformTransport> Bridge<T> {
             }
         }
         Ok(())
+    }
+
+    async fn burned(&self, message: MessageRef) -> bool {
+        matches!(
+            self.endpoint.message_facts(message).await,
+            Err(rtk_sdk::SdkError::Outcome(Outcome::TargetBurned))
+        )
+    }
+    /// The platform refused this post. Files are uploaded before it, so one of them may be there.
+    async fn not_posted(&self, id: RegistrationId, message: MessageRef) -> Result<()> {
+        let attempt = attempt_key(id, message)?;
+        match self.store.get::<(Timestamp, u64)>(attempt.clone()).await? {
+            Some((_, 0)) => self.store.delete(attempt).await,
+            _ => Ok(()),
+        }
     }
 
     async fn cursor(&self, id: RegistrationId) -> Result<Seq> {
@@ -1098,6 +1302,10 @@ impl<T: PlatformTransport> Bridge<T> {
     }
     /// The deletion obligation of this post is met: it leaves the burn watch.
     async fn retire(&self, id: RegistrationId, message: MessageRef) -> Result<()> {
+        self.store.delete(attempt_key(id, message)?).await?;
+        self.store
+            .delete(crate::outbound::posted_in(id, message)?)
+            .await?;
         let key = watch_key(id, message);
         self.store
             .transaction(move |tx| {
@@ -1107,6 +1315,11 @@ impl<T: PlatformTransport> Bridge<T> {
             })
             .await
     }
+}
+
+/// When a post was sent and with how many files, while its message can still burn.
+fn attempt_key(id: RegistrationId, message: MessageRef) -> Result<Vec<u8>> {
+    key("mirror-attempt", &(id, message))
 }
 
 pub(crate) fn fresh_request() -> RequestId {

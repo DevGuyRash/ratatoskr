@@ -4363,6 +4363,16 @@ async fn member_transport(env: Env) {
     assert_eq!(verified.state, State::Verified);
     let burned = send_text(&mut alice, space, 1, b"must not reach transport").await;
     open_or_refusal::<AuthorityAck>(&alice.call(&burn_of(&owner, space, &burned)).await).unwrap();
+    // A message for somebody else comes as its header, and keeps nothing behind it back.
+    let aside = altered_header(&owner, space, &Spec::text(), b"not for Bob", |h| {
+        h.audience = rtk_proto::Audience::Principals([owner.principal].into());
+    });
+    let aside: SendAccepted = open_or_refusal(
+        &alice
+            .call(&message_with(aside, space, 1, b"not for Bob"))
+            .await,
+    )
+    .unwrap();
     let change = add_members(&mut alice, space, 1, &[&env.org.identity()]).await;
     let latest = send_text(&mut alice, space, 2, b"after membership change").await;
     broker.stop().await;
@@ -4385,6 +4395,10 @@ async fn member_transport(env: Env) {
                 {
                     seen.push("burn");
                 }
+                if item.seq() == aside.annotation.statement.seq.0 {
+                    assert!(frame.open::<rtk_proto::Deliver>().unwrap().mls.is_empty());
+                    seen.push("header");
+                }
                 if item.seq() == change {
                     seen.push("commit");
                 }
@@ -4398,7 +4412,7 @@ async fn member_transport(env: Env) {
     })
     .await
     .unwrap();
-    assert_eq!(seen, ["burn", "commit"]);
+    assert_eq!(seen, ["burn", "header", "commit"]);
     let mut bob = Client::connect(broker.addr, &env.ca, &member).await;
     open_or_refusal::<WebhookRemoved>(
         &bob.call(&WebhookRemove {

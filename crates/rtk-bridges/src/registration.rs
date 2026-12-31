@@ -113,6 +113,28 @@ pub fn attachment_of(
     rtk_sdk::attachment_of(declaration, bridge, reach_bound).map_err(mapped)
 }
 impl Config {
+    /// The conversations it mirrors, the one of the space's main thread first. A Discord server is
+    /// divided into channels, so an operator may name several there, separated by commas; each of
+    /// the others is a thread of the space (PRD §17.6).
+    pub(crate) fn channels(&self) -> impl Iterator<Item = &str> {
+        let several = self.platform == Platform::Discord;
+        self.target.split(move |c| several && c == ',')
+    }
+    /// Where what is said in the main thread is posted.
+    pub(crate) fn place(&self) -> &str {
+        self.channels().next().unwrap_or(&self.target)
+    }
+    fn check_target(&self) -> Result<()> {
+        check_id(&self.target)?;
+        let mut named = std::collections::BTreeSet::new();
+        if self
+            .channels()
+            .any(|channel| channel.is_empty() || !named.insert(channel))
+        {
+            return Err(Outcome::Malformed.into());
+        }
+        Ok(())
+    }
     pub fn matrix_relay(&self) -> bool {
         self.platform == Platform::Matrix && matches!(self.mode, Mode::RelaySealed)
     }
@@ -133,14 +155,18 @@ impl Config {
         }
     }
 }
-/// OpenPGP mail needs the email bridge. Matrix requires a separate independent
-/// composition review. Refuse at the ceremony and again at adoption (§22.3).
+/// Whether relay-sealed mode can run for `platform` in this build: OpenPGP or S/MIME mail to
+/// the key the recipient's live mail-encryption binding names (PRD §17.6, §4.11), which needs the
+/// email bridge and one of the two features. An encrypted Matrix room needs a separate independent
+/// review of its composition besides. Elsewhere the exact refusal is `capability-absent` (§22.3,
+/// §22.8), at the ceremony and again at the attachment, so no destination grows for a bridge that
+/// cannot send.
 pub fn relay_sealed_built(platform: Platform) -> bool {
     #[cfg(feature = "matrix")]
     if platform == Platform::Matrix {
         return rtk_custodian::adapter::platform::matrix_reviewed();
     }
-    cfg!(feature = "openpgp") && platform == Platform::Email
+    cfg!(any(feature = "openpgp", feature = "smime")) && platform == Platform::Email
 }
 /// Domain decisions from the SDK/policy projection, freshly evaluated at attachment time.
 pub struct RegistrationChecks {
@@ -240,7 +266,7 @@ impl Registration {
         checks.authority.map_err(Error)?;
         checks.space_policy.map_err(Error)?;
         check_id(&config.namespace)?;
-        check_id(&config.target)?;
+        config.check_target()?;
         check_id(&config.destination_name)?;
         if config.expires <= now {
             return Err(Outcome::PolicyInputStale.into());
@@ -356,7 +382,7 @@ impl Registration {
         };
         platform.require(config.credential)?;
         check_id(&config.namespace)?;
-        check_id(&config.target)?;
+        config.check_target()?;
         if declaration.approval_text != config.approval_text()
             || declaration.destination != Self::destination_of(&config)?
         {
@@ -382,7 +408,7 @@ impl Registration {
         }
         config.platform.require(config.credential)?;
         check_id(&config.namespace)?;
-        check_id(&config.target)?;
+        config.check_target()?;
         store
             .put(key("pair-registration", &config.id)?, true)
             .await?;
@@ -417,6 +443,14 @@ impl Registration {
             .get::<bool>(key("pair-registration", &self.config.id)?)
             .await?
             .unwrap_or(false))
+    }
+    /// The registration `config` that a space may have been told of before it was kept here, so that
+    /// it can be removed.
+    pub async fn resume(config: Config, store: BridgeStore) -> Result<Self> {
+        if !matches!(config.mode, Mode::Notify { .. }) {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        Self::persisted(config, store).await
     }
     async fn persisted(config: Config, store: BridgeStore) -> Result<Self> {
         let reg = Self {

@@ -37,7 +37,7 @@ impl Endpoint {
             if r.maximum == 0
                 || r.ledger.is_empty()
                 || r.ledger.len() > 128
-                || r.reserved_at > ctx.now
+                || r.reserved_at.is_ahead_of(ctx.now)
                 || r.expires <= ctx.now
                 || r.expires <= r.reserved_at
             {

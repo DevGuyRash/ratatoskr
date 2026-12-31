@@ -84,7 +84,7 @@ pub(super) async fn draft(
     compose.derivative_policy = match derivative_policy {
         Some(stated) => stated,
         None => endpoint
-            .default_derivative_policy(space)
+            .default_derivative_policy(space, Some(compose.thread))
             .await
             .map_err(domain)?,
     };
@@ -944,6 +944,7 @@ async fn cross_post_endpoint(
         .await
         .map_err(domain)?;
     let selection = rtk_sdk::ExportSelection {
+        separate_export: input.separate_export,
         sources: input.sources,
         destination: input.destination,
         thread: input.thread.unwrap_or(destination.main_thread),
@@ -1253,6 +1254,24 @@ async fn read_for_view(
         }
         result => result,
     }
+}
+
+/// Messages from an archive or a restored backup. One of a conversation through a bridge says who
+/// else read it, as a live one does (PRD §6.11).
+pub(super) async fn archived<M: Into<rtk_sdk::HistoricalMessage>>(
+    endpoint: &rtk_sdk::Endpoint,
+    held: Vec<M>,
+) -> Result<Vec<rtk_api::dto::MessageView>> {
+    let mut views = Vec::with_capacity(held.len());
+    for message in held {
+        let mut view = endpoint.archived_view(message.into()).map_err(domain)?;
+        view.conversation = endpoint
+            .bridged_statement(view.message.space)
+            .await
+            .map_err(domain)?;
+        views.push(view);
+    }
+    Ok(views)
 }
 
 pub(super) async fn read(

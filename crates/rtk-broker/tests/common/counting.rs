@@ -108,7 +108,7 @@ pub struct Counting<S> {
     index_gate: Arc<tokio::sync::RwLock<()>>,
     standing_reads: Arc<Mutex<std::collections::BTreeMap<Scope, StandingReads>>>,
     standing_stall: Arc<Mutex<Option<ScopeStall>>>,
-    head_stall: Arc<Mutex<Option<ScopeStall>>>,
+    head_stall: Arc<Mutex<Vec<ScopeStall>>>,
     appended_stall: Arc<Mutex<Option<ScopeStall>>>,
     read_stall: Arc<Mutex<Option<ScopeStall>>>,
     generation_task: Arc<Mutex<Option<tokio::task::Id>>>,
@@ -259,7 +259,13 @@ impl<S> Counting<S> {
         tokio::sync::oneshot::Receiver<()>,
         tokio::sync::oneshot::Sender<()>,
     ) {
-        hold_scope(&self.head_stall, scope)
+        let one = Mutex::new(None);
+        let held = hold_scope(&one, scope);
+        self.head_stall
+            .lock()
+            .unwrap()
+            .extend(one.into_inner().unwrap());
+        held
     }
 
     pub fn take_lookups(&self) -> Vec<Scope> {
@@ -967,11 +973,11 @@ impl<S: JournalStore> JournalStore for Counting<S> {
 
     async fn head(&self, scope: Scope) -> StoreResult<JournalHead> {
         self.heads.lock().unwrap().push(scope);
-        let stall = self
-            .head_stall
-            .lock()
-            .unwrap()
-            .take_if(|pending| pending.scope == scope);
+        let stall = {
+            let mut stalls = self.head_stall.lock().unwrap();
+            let next = stalls.iter().position(|pending| pending.scope == scope);
+            next.map(|index| stalls.remove(index))
+        };
         if let Some(stall) = stall {
             let _ = stall.observed.send(());
             let _ = stall.released.await;

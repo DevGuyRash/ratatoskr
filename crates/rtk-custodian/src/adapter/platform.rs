@@ -26,6 +26,7 @@ pub fn matrix_reviewed() -> bool {
 
 pub(crate) mod minted;
 mod socket;
+pub mod staged;
 mod telegram;
 pub use telegram::telegram_text;
 mod transfer;
@@ -180,6 +181,9 @@ pub enum Request {
         target: String,
         text: String,
         files: Vec<File>,
+        /// The thread of `target` it answers in, named by its first message. Slack alone.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thread: Option<String>,
     },
     /// MMS APIs also accept URLs from an operator-declared media host. Uploading that
     /// plaintext is a separate journaled bound use; no token or file-serving key belongs here.
@@ -215,9 +219,30 @@ pub enum Request {
         #[serde(with = "serde_bytes")]
         body: Vec<u8>,
     },
+    /// The same for a delivery that was staged before ([`staged`]), named by its SHA-256.
+    VerifyStagedGithub {
+        signature: String,
+        body: [u8; 32],
+    },
+    /// Verify a request of Slack's HTTP mode (PRD §25 E4): the credential is the app's signing
+    /// secret, a handle of its own, and only the verdict leaves custody.
+    VerifySlack {
+        /// The `X-Slack-Request-Timestamp` header, as received.
+        timestamp: String,
+        /// The `X-Slack-Signature` header, as received.
+        signature: String,
+        #[serde(with = "serde_bytes")]
+        body: Vec<u8>,
+    },
     /// Read one Twilio message for authenticated inbound creation-time checks.
     TwilioMessage {
         sid: String,
+    },
+    /// Whether the GitHub repository the creator fixed is private now (PRD §25 E3).
+    Repository,
+    /// What Discord says of one channel: its name, its kind and the channel it belongs to.
+    Channel {
+        channel: String,
     },
     Phone(PhoneCommand),
     MatrixRelay {
@@ -237,9 +262,16 @@ pub enum Relay {
     Post {
         text: String,
         files: Vec<File>,
+        /// Refused unless this person is alone in the room with the bridge.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        only: Option<String>,
     },
     File {
         event: String,
+    },
+    /// The device keys pinned for this person, who has to be alone in the room with the bridge.
+    Keys {
+        user: String,
     },
     End,
 }
@@ -257,6 +289,9 @@ pub enum PhoneCommand {
     Speak {
         call: String,
         text: String,
+        /// Twilio starts a new bidirectional stream after speaking.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resume: Option<String>,
     },
     /// Turn an incoming call away before it is answered.
     Reject {
@@ -289,7 +324,13 @@ impl Request {
             Self::MatrixRelay { room, action, .. } => {
                 atom(room, 256)?;
                 match action {
-                    Relay::Post { text, files } => validate_post(text, files)?,
+                    Relay::Post { text, files, only } => {
+                        if let Some(user) = only {
+                            atom(user, 256)?;
+                        }
+                        validate_post(text, files)?;
+                    }
+                    Relay::Keys { user } => atom(user, 256)?,
                     Relay::File { event } => atom(event, 256)?,
                     Relay::Read { since, from, late } => {
                         if late.len() > 128 {
@@ -326,8 +367,12 @@ impl Request {
                 target,
                 text,
                 files,
+                thread,
             } => {
                 atom(target, 256)?;
+                if let Some(thread) = thread {
+                    atom(thread, 64)?;
+                }
                 validate_post(text, files)?;
             }
             Self::Upload { target, file } => {
@@ -379,11 +424,27 @@ impl Request {
             Self::TwilioMessage { sid } => {
                 atom(sid, 128)?;
             }
+            Self::Repository => {}
+            Self::Channel { channel } => atom(channel, 32)?,
             Self::TelegramFile { file_id } => {
                 atom(file_id, 256)?;
             }
             Self::VerifyGithub { signature, body } => {
                 if signature.len() > 128 || body.len() > MAX_FILE {
+                    return Err(outside());
+                }
+            }
+            Self::VerifySlack {
+                timestamp,
+                signature,
+                body,
+            } => {
+                if timestamp.len() > 20 || signature.len() > 128 || body.len() > MAX_FILE {
+                    return Err(outside());
+                }
+            }
+            Self::VerifyStagedGithub { signature, .. } => {
+                if signature.len() > 128 {
                     return Err(outside());
                 }
             }
@@ -408,7 +469,10 @@ impl Request {
                         return Err(outside());
                     }
                 }
-                PhoneCommand::Speak { call, text } => {
+                PhoneCommand::Speak { call, text, resume } => {
+                    if resume.as_ref().is_some_and(|url| url.len() > 2048) {
+                        return Err(outside());
+                    }
                     atom(call, 256)?;
                     if text.is_empty() || text.len() > 1024 || text.chars().any(char::is_control) {
                         return Err(outside());
@@ -424,7 +488,7 @@ impl Request {
             Self::MatrixRelay { action, .. } => match action {
                 Relay::Post { .. } => "send",
                 Relay::File { .. } => "download",
-                Relay::Read { .. } | Relay::End => "receive",
+                Relay::Read { .. } | Relay::Keys { .. } | Relay::End => "receive",
             },
             Self::Notify { .. } => "notify",
             Self::Mail { .. }
@@ -435,12 +499,17 @@ impl Request {
             Self::Mailbox { .. }
             | Self::Socket { .. }
             | Self::Poll { .. }
-            | Self::Messages { .. } => "receive",
+            | Self::Messages { .. }
+            | Self::Channel { .. } => "receive",
             Self::Upload { .. } => "upload",
-            Self::Download { .. } | Self::TelegramFile { .. } | Self::TwilioMessage { .. } => {
-                "download"
-            }
-            Self::VerifyTwilio { .. } | Self::VerifyGithub { .. } => "verify",
+            Self::Download { .. }
+            | Self::TelegramFile { .. }
+            | Self::TwilioMessage { .. }
+            | Self::Repository => "download",
+            Self::VerifyTwilio { .. }
+            | Self::VerifyGithub { .. }
+            | Self::VerifySlack { .. }
+            | Self::VerifyStagedGithub { .. } => "verify",
         }
     }
 }
@@ -500,10 +569,17 @@ impl PlatformPlan {
     pub(crate) fn uses_network(&self) -> bool {
         !matches!(
             self.request,
-            Request::VerifyTwilio { .. } | Request::VerifyGithub { .. }
+            Request::VerifyTwilio { .. }
+                | Request::VerifyGithub { .. }
+                | Request::VerifySlack { .. }
+                | Request::VerifyStagedGithub { .. }
         )
     }
 }
+/// What a person who used a command or a button on a platform is told, at once and alone. It is
+/// true whatever becomes of the event: whoever answers knows neither the conversations a bridge
+/// serves nor whose account it is.
+pub const PROPOSED: &str = "If this conversation is bridged to a Ratatoskr space, this is now a proposal there. Nothing has run. It runs only if someone confirms it on a device of their own: the member your account is linked to or, if it is linked to nobody, someone the space names to approve such requests. If nobody confirms it, it lapses.";
 pub(crate) struct Adapter;
 impl BoundAdapter for Adapter {
     fn manifest(&self) -> &'static AdapterManifest {
@@ -541,8 +617,7 @@ impl BoundAdapter for Adapter {
         }
         let allowed = match request {
             Request::PostMedia { .. } => matches!(platform.as_str(), "sms" | "twilio"),
-            // A telephone has no notice: SMS carries them.
-            Request::Notify { .. } => platform != "voice",
+            Request::Notify { .. } => true,
             Request::Mail { .. } | Request::Mailbox { .. } => platform == "email",
             Request::Socket { .. } => matches!(platform.as_str(), "slack" | "discord"),
             Request::MatrixRelay { .. } if !matrix_reviewed() => {
@@ -553,9 +628,16 @@ impl BoundAdapter for Adapter {
             }
             Request::MatrixRelay { .. } | Request::Messages { .. } => platform == "matrix",
             Request::Poll { .. } => matches!(platform.as_str(), "matrix" | "telegram"),
-            Request::VerifyTwilio { .. } | Request::TwilioMessage { .. } => platform == "twilio",
+            Request::VerifyTwilio { .. } => {
+                platform == "twilio" || (platform == "voice" && account.starts_with("AC"))
+            }
+            Request::TwilioMessage { .. } => platform == "twilio",
             Request::TelegramFile { .. } => platform == "telegram",
-            Request::VerifyGithub { .. } => platform == "github",
+            Request::VerifySlack { .. } => platform == "slack",
+            Request::VerifyGithub { .. }
+            | Request::VerifyStagedGithub { .. }
+            | Request::Repository => platform == "github",
+            Request::Channel { .. } => platform == "discord",
             Request::Phone(_) => platform == "voice",
             _ => !matches!(platform.as_str(), "email" | "voice"),
         };
@@ -712,6 +794,21 @@ impl Sessions {
         Ok(())
     }
 }
+/// GitHub signs the raw body: `sha256=` and the lowercase hex HMAC-SHA-256.
+fn hmac_verdict(
+    value: &SecretValue,
+    tag: Option<&str>,
+    signed: &[u8],
+) -> Result<(u16, Zeroizing<Vec<u8>>)> {
+    let tag: Option<[u8; 32]> = tag
+        .and_then(|hex| data_encoding::HEXLOWER.decode(hex.as_bytes()).ok())
+        .and_then(|tag| tag.try_into().ok());
+    let valid =
+        tag.is_some_and(|tag| rtk_crypto::verify_hmac_sha256(value.expose(), signed, &tag).is_ok());
+    let verdict =
+        serde_json::to_vec(&serde_json::json!({"valid":valid})).map_err(|_| fixed_error())?;
+    Ok((200, Zeroizing::new(verdict)))
+}
 impl Custodian {
     pub(crate) async fn execute_platform(
         &self,
@@ -782,6 +879,7 @@ impl Custodian {
                     target: target.clone(),
                     text: std::str::from_utf8(notice).map_err(|_| outside())?.into(),
                     files: vec![],
+                    thread: None,
                 };
                 self.platform_transfer(&post, destination, value, received)
                     .await?
@@ -836,7 +934,18 @@ impl Custodian {
                 signature,
             } => {
                 use hmac::{Hmac, KeyInit, Mac};
-                if url != &plan.gateway {
+                let permitted = if plan.platform == "voice" {
+                    let prefix = format!("{}/media/", plan.gateway.trim_end_matches('/'));
+                    let token = url.strip_prefix(&prefix);
+                    (!form.is_empty() && url == &plan.gateway)
+                        || (form.is_empty()
+                            && token.is_some_and(|s| {
+                                s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+                            }))
+                } else {
+                    url == &plan.gateway
+                };
+                if !permitted {
                     return Err(outside());
                 }
                 let mut fields: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -871,21 +980,21 @@ impl Custodian {
                 )
             }
             Request::VerifyGithub { signature, body } => {
-                // GitHub signs the raw body: `sha256=` and the lowercase hex HMAC-SHA-256.
-                let tag: Option<[u8; 32]> = signature
-                    .strip_prefix("sha256=")
-                    .and_then(|hex| data_encoding::HEXLOWER.decode(hex.as_bytes()).ok())
-                    .and_then(|tag| tag.try_into().ok());
-                let valid = tag.is_some_and(|tag| {
-                    rtk_crypto::verify_hmac_sha256(value.expose(), body, &tag).is_ok()
-                });
-                (
-                    200,
-                    Zeroizing::new(
-                        serde_json::to_vec(&serde_json::json!({"valid":valid}))
-                            .map_err(|_| fixed_error())?,
-                    ),
-                )
+                hmac_verdict(value, signature.strip_prefix("sha256="), body)?
+            }
+            Request::VerifyStagedGithub { signature, body } => hmac_verdict(
+                value,
+                signature.strip_prefix("sha256="),
+                &self.staged(body)?,
+            )?,
+            Request::VerifySlack {
+                timestamp,
+                signature,
+                body,
+            } => {
+                let mut signed = Zeroizing::new(format!("v0:{timestamp}:").into_bytes());
+                signed.extend_from_slice(body);
+                hmac_verdict(value, signature.strip_prefix("v0="), &signed)?
             }
             #[cfg(not(feature = "adapter-platform-twilio"))]
             Request::VerifyTwilio { .. } => return Err(Outcome::CapabilityAbsent.into()),

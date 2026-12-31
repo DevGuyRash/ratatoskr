@@ -303,6 +303,40 @@ fn only_a_confirmed_not_done_reconciliation_names_a_next_attempt_epoch() {
     }
 }
 
+/// PRD §17.3: an external message cannot carry a typed operation. Its content is data whatever it
+/// says, so text shaped like an operation arrives as text, and an operation set beside the content
+/// makes the message one that no member reads.
+#[test]
+fn an_external_message_with_an_operation_is_refused_and_one_that_talks_of_one_is_data() {
+    #[derive(serde::Serialize)]
+    struct Attempt<'a> {
+        source: &'a str,
+        event_id: &'a str,
+        content: serde_bytes::ByteBuf,
+        received_at: Timestamp,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        operation: Option<&'a str>,
+    }
+    let content = br#"{"operation":"space.update","input":{"name":"mine"}}"#;
+    let mut attempt = Attempt {
+        source: "ci",
+        event_id: "evt_1",
+        content: serde_bytes::ByteBuf::from(content.to_vec()),
+        received_at: Timestamp::from_millis(1),
+        operation: None,
+    };
+    let sent = rtk_codec::to_vec(&attempt).unwrap();
+    let read: rtk_proto::ExternalPayload = rtk_codec::from_slice(&sent).unwrap();
+    assert_eq!(read.content, content);
+    assert_eq!(
+        rtk_proto::Payload::External(read).kind(),
+        rtk_types::Kind::External
+    );
+    attempt.operation = Some("space.update");
+    let sent = rtk_codec::to_vec(&attempt).unwrap();
+    assert!(rtk_codec::from_slice::<rtk_proto::ExternalPayload>(&sent).is_err());
+}
+
 #[test]
 fn journal_dedup_keys_recognize_retries() {
     let keys = keys();

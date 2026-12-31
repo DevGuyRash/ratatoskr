@@ -682,6 +682,7 @@ async fn copies(
         .await
         .unwrap();
     let selection = rtk_sdk::ExportSelection {
+        separate_export: false,
         sources: vec![original],
         destination,
         thread: by.space_info(destination).await.unwrap().main_thread,
@@ -1248,7 +1249,20 @@ async fn interrupted_removal(before_loss: bool) {
         (order, id)
     };
     assert_eq!(order.len(), 2);
-    e.commit_native_change(&client, id).await.unwrap();
+    // The appointment ends the former history. Each removal now has its own
+    // authority entry and ends enrollment tickets for exactly the stay it removed.
+    let scope = Scope::Space(space);
+    let installed_at = world.authority.head(scope).await.unwrap().position;
+    assert_eq!(installed_at, proposal.authority.position + 1);
+    let removed = e.commit_native_change(&client, id).await.unwrap();
+    assert_eq!(
+        world
+            .primary
+            .read_register(space, rtk_links::tickets::departure_key(order[0].0))
+            .await
+            .unwrap(),
+        Some(rtk_codec::to_vec(&removed).unwrap())
+    );
     assert_eq!(e.space_info(space).await.unwrap().devices.len(), 2);
     // A wrong connection must not prepare, consume or lock the next order.
     let before_retry = e.device_state().await.unwrap().statement;
@@ -1268,6 +1282,10 @@ async fn interrupted_removal(before_loss: bool) {
             .unwrap()
     );
     assert_eq!(e.space_info(space).await.unwrap().epoch, after.epoch);
+    assert_eq!(
+        world.authority.head(scope).await.unwrap().position,
+        installed_at + 2
+    );
     client.close().await;
     second.shutdown().await;
     if !before_loss {

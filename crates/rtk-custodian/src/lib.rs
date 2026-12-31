@@ -70,6 +70,7 @@ pub mod adapter;
 mod authority;
 mod authorize;
 pub mod backup;
+mod bridge;
 #[cfg(all(feature = "cell-hypervisor", target_os = "linux"))]
 pub mod cell_guest;
 pub mod cells;
@@ -83,6 +84,7 @@ pub use designations::Designations;
 mod entropy;
 mod envelope;
 mod error;
+mod evidence;
 mod feed;
 mod grant;
 #[cfg(all(feature = "cell-hypervisor", target_os = "linux"))]
@@ -120,6 +122,7 @@ mod usepath;
 mod value;
 pub mod verifier;
 
+pub use bridge::ServedBridge;
 pub use cells::{CellBackend, TCellStatus};
 pub use conformance::{ConformanceInput, ConformanceStatement};
 pub use custodian::{Custodian, CustodianConfig};
@@ -127,7 +130,7 @@ pub use envelope::{LeakGrant, PolicyBundle};
 pub use error::{Error, Result};
 pub use lifecycle::Explanation;
 pub use named::{KeyEvidence, KeyPins};
-pub use net::NetworkConfig;
+pub use net::{NetworkConfig, note_closed_port};
 pub use rotation::KeyRotation;
 pub use state::{CellAttestationRecord, CellKind, LedgerEvent, LedgerScope, UseLedgerEntry};
 pub use store::StoreConfig;

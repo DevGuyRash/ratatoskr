@@ -296,7 +296,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             || c.class != proposal.class
             || c.decision != CeremonyDecision::Confirm
             || c.confirmed_at < proposal.created_at
-            || c.confirmed_at > self.clock.now()
+            || c.confirmed_at.is_ahead_of(self.clock.now())
             || c.confirmed_at >= proposal.expiry
             || !matches!(
                 c.channel,
@@ -318,7 +318,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         // mutable input after the writer fence before consuming this approval exactly once.
         if encode(memory)? != snapshot
             || proposal.expiry <= self.clock.now()
-            || c.confirmed_at > self.clock.now()
+            || c.confirmed_at.is_ahead_of(self.clock.now())
         {
             return Err(ceremony_error());
         }

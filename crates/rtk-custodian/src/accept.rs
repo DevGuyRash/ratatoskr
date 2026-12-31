@@ -15,7 +15,7 @@ use rtk_secrets::ledger::LeakageLedger;
 use rtk_secrets::machine::UseState;
 use rtk_secrets::policy::{PolicyCredential, UseForm, UsePolicy};
 use rtk_secrets::registry::{Fingerprint, Registration};
-use rtk_types::{Outcome, SecretHandle, defaults};
+use rtk_types::{Outcome, SecretHandle};
 use std::collections::BTreeSet;
 
 /// Apply the creator's signed ceiling to the anchored lineage. The lowest of all handles of a value
@@ -543,6 +543,7 @@ impl Custodian {
                         others,
                         &targets,
                         inventory.clone(),
+                        self.inner.bounds.orp_monitor_cadence(),
                         now,
                     )?;
                     let existing = txn.handle(&policy.handle).cloned();
@@ -653,16 +654,12 @@ impl Custodian {
                     let slice = leak_slice(lineage, keys.ledger_owner());
                     let holders = u32::try_from(custodians.len()).unwrap_or(u32::MAX).max(1);
                     // The lineage's ledger: joined if this custodian already holds it.
+                    let new = txn.registry_mut().ledger(lineage, entropy, policy.q_l);
                     let ledgers = txn.registry_mut().ledgers_mut();
                     if let std::collections::btree_map::Entry::Vacant(entry) =
                         ledgers.entry(lineage)
                     {
-                        entry.insert(LeakageLedger::new(
-                            lineage,
-                            entropy,
-                            defaults::RESIDUAL_SECURITY_MARGIN_BITS,
-                            policy.q_l,
-                        )?);
+                        entry.insert(new?);
                     }
                     let ledger = ledgers
                         .get_mut(&lineage)

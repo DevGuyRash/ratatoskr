@@ -62,6 +62,7 @@ where
         .await
         .unwrap();
     let plan = ExportSelection {
+        separate_export: false,
         sources: vec![original],
         destination: dest,
         thread: alice.endpoint.space_info(dest).await.unwrap().main_thread,

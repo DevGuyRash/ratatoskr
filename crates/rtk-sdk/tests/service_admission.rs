@@ -303,7 +303,12 @@ async fn renewal(withdraw: bool) {
     let broker = pki.sqlite_broker();
     let client = BrokerClient::start(endpoint.clone(), broker.connector());
     client.connected(WAIT).await.unwrap();
-    let standing = async || endpoint.default_derivative_policy(space).await.unwrap();
+    let standing = async || {
+        endpoint
+            .default_derivative_policy(space, None)
+            .await
+            .unwrap()
+    };
     let renew = async || endpoint.renew_derivative_consent(&client).await.unwrap();
     assert_eq!(standing().await, DerivativePolicy::default());
     assert!(!renew().await, "nothing was decided");
@@ -434,7 +439,7 @@ async fn both_the_floor_and_a_later_earned_label_keep_host_served_devices_out() 
     );
     // The signed minimum is only Sealed. Earn the stronger label after
     // the invitation, then check the live decision before the Add.
-    let template = pki.template(SpaceTemplate::Paste);
+    let template = pki.unlisted();
     assert_eq!(
         template.policy.min_label,
         rtk_types::ConfidentialityLabel::Sealed

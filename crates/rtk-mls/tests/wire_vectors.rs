@@ -8,6 +8,7 @@ fn fixtures() -> (GroupPolicy, ProfileRegistry, ReplacementLink) {
     let signer = DeviceSigner::from_seed(zeroize::Zeroizing::new([7; 32]));
     (
         GroupPolicy {
+            external_rejoin: false,
             profile: Profile::Standard,
             required_proven: BTreeSet::new(),
             membership: MembershipLock::Pair(

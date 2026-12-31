@@ -1,36 +1,77 @@
 //! PostgreSQL connection pools over TLS 1.3 (`rtk-store-pg` refuses any TCP session that is not
-//! TLS 1.3). The server certificate must chain to the configured CA; nothing else is trusted.
+//! TLS 1.3). The server certificate must chain to the configured CA; nothing else is trusted. The
+//! broker has no password to give and shows a client certificate instead.
 
+use std::error::Error as _;
 use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
-use deadpool_postgres::{Manager, Pool, Runtime};
+use deadpool_postgres::{ConfigConnectImpl, Manager, ManagerConfig, Pool, PoolError, Runtime};
+use rtk_env::log::{Step, note};
+use rtk_net::tls::TlsIdentity;
 use rustls::pki_types::CertificateDer;
-use rustls::pki_types::pem::PemObject;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio_postgres::tls::{ChannelBinding, MakeTlsConnect, TlsConnect, TlsStream};
 use tokio_postgres::{Config, Socket};
 
+use crate::config::ClientCertificate;
 use crate::error::{BrokerError, BrokerResult};
+use crate::launch::{certificates, read};
 
-/// A pool of `size` connections for `conninfo`, verifying the server against the CA in `ca`.
-pub fn pool(conninfo: &str, ca: &Path, size: usize) -> BrokerResult<Pool> {
-    let pem = std::fs::read(ca)
-        .map_err(|e| BrokerError::Config(format!("cannot read {}: {e}", ca.display())))?;
-    let mut roots = Vec::new();
-    for cert in CertificateDer::pem_slice_iter(&pem) {
-        roots.push(cert.map_err(|_| BrokerError::Config("malformed CA certificate".into()))?);
+/// A pool of `size` connections, once the server has let the broker in. Relative paths start at
+/// `directory`. A server that cannot be reached is the
+/// caller's to judge, but one that turns the broker away needs its operator.
+pub async fn open(
+    directory: &Path,
+    conninfo: &str,
+    ca: &Path,
+    client: Option<&ClientCertificate>,
+    size: usize,
+) -> BrokerResult<Pool> {
+    let roots = certificates(&read(&directory.join(ca))?, "CA certificate")?;
+    let client = client.map(|client| ClientCertificate {
+        tls_cert: directory.join(&client.tls_cert),
+        tls_key: directory.join(&client.tls_key),
+    });
+    let advice = match &client {
+        None => "Name a certificate and its key beside conninfo: \
+                 client = { tls_cert = \"broker.pem\", tls_key = \"broker.key\" }"
+            .to_owned(),
+        Some(client) => format!(
+            "The broker shows it {}. The server's ssl_ca_file must hold the issuer of that \
+             certificate, and its common name must be the database user or be mapped to it in \
+             pg_ident.conf",
+            client.tls_cert.display()
+        ),
+    };
+    let pool = build(conninfo, roots, client, size)?;
+    if let Err(PoolError::Backend(error)) = pool.get().await
+        && let Some(reason) = refusal(&error)
+    {
+        return Err(BrokerError::Config(format!(
+            "the PostgreSQL server of \"{conninfo}\" does not let this broker in: {reason}. {advice}"
+        )));
     }
-    pool_with_roots(conninfo, roots, size)
+    Ok(pool)
 }
 
-/// A pool trusting exactly `roots`.
+/// A pool trusting exactly `roots`, with an optional client certificate.
 pub fn pool_with_roots(
     conninfo: &str,
     roots: Vec<CertificateDer<'static>>,
+    client: Option<&ClientCertificate>,
+    size: usize,
+) -> BrokerResult<Pool> {
+    build(conninfo, roots, client.cloned(), size)
+}
+
+fn build(
+    conninfo: &str,
+    roots: Vec<CertificateDer<'static>>,
+    client: Option<ClientCertificate>,
     size: usize,
 ) -> BrokerResult<Pool> {
     let mut config: Config = conninfo
@@ -53,15 +94,96 @@ pub fn pool_with_roots(
     .map_err(|_| BrokerError::Config("TLS 1.3 unavailable".into()))?
     .with_root_certificates(store)
     .with_no_client_auth();
-    Pool::builder(Manager::new(config, Connector(Arc::new(tls))))
+    let connector = Connector {
+        tls: Arc::new(tls),
+        client,
+    };
+    connector.config().map_err(|e| {
+        BrokerError::Config(format!("unusable client certificate for PostgreSQL: {e}"))
+    })?;
+    let manager = Manager::from_connect(
+        config,
+        Login(ConfigConnectImpl { tls: connector }),
+        ManagerConfig::default(),
+    );
+    Pool::builder(manager)
         .max_size(size)
         .runtime(Runtime::Tokio1)
         .build()
         .map_err(|_| BrokerError::Config("cannot build PostgreSQL pool".into()))
 }
 
+/// Why the server turned this broker away, if it did. Anything else, such as a server that is
+/// starting or out of reach, may pass by itself.
+fn refusal(error: &tokio_postgres::Error) -> Option<String> {
+    if let Some(answer) = error.as_db_error() {
+        // Class 28: invalid authorization specification.
+        return answer
+            .code()
+            .code()
+            .starts_with("28")
+            .then(|| answer.message().to_owned());
+    }
+    let source = error.source()?;
+    if let Some(error) = source.downcast_ref::<std::io::Error>() {
+        // TLS 1.3 lets the client finish first, so this arrives with the first answer.
+        return match error.get_ref()?.downcast_ref()? {
+            rustls::Error::AlertReceived(alert) => {
+                Some(format!("it ended the TLS session with {alert:?}"))
+            }
+            _ => None,
+        };
+    }
+    (source.to_string() == "password missing").then(|| "it asks for a password".into())
+}
+
+/// Every connection of a pool begins here, so a certificate that runs out while the broker serves
+/// is named in its log.
+struct Login(ConfigConnectImpl<Connector>);
+
+impl deadpool_postgres::Connect for Login {
+    fn connect(
+        &self,
+        config: &Config,
+    ) -> Pin<Box<dyn Future<Output = Result<Session, tokio_postgres::Error>> + Send + '_>> {
+        let connecting = self.0.connect(config);
+        Box::pin(async move {
+            connecting.await.inspect_err(|error| {
+                if refusal(error).is_some() {
+                    note!(
+                        Refused,
+                        Step::Connect,
+                        "the PostgreSQL server does not accept this broker's certificate or role",
+                        certificate = self.0.tls.client.is_some()
+                    );
+                }
+            })
+        })
+    }
+}
+
+type Session = (tokio_postgres::Client, tokio::task::JoinHandle<()>);
+
 #[derive(Clone)]
-struct Connector(Arc<rustls::ClientConfig>);
+struct Connector {
+    tls: Arc<rustls::ClientConfig>,
+    client: Option<ClientCertificate>,
+}
+
+impl Connector {
+    /// The settings for one connection, with the certificate as its files hold it now.
+    fn config(&self) -> std::io::Result<Arc<rustls::ClientConfig>> {
+        let Some(client) = &self.client else {
+            return Ok(self.tls.clone());
+        };
+        let identity = TlsIdentity::from_files(&client.tls_cert, &client.tls_key)?
+            .certified()
+            .map_err(std::io::Error::other)?;
+        let mut config = (*self.tls).clone();
+        config.client_auth_cert_resolver = Arc::new(rustls::sign::SingleCertAndKey::from(identity));
+        Ok(Arc::new(config))
+    }
+}
 
 struct Connect {
     config: Arc<rustls::ClientConfig>,
@@ -77,7 +199,14 @@ impl MakeTlsConnect<Socket> for Connector {
     type Error = std::io::Error;
     fn make_tls_connect(&mut self, domain: &str) -> Result<Connect, Self::Error> {
         Ok(Connect {
-            config: self.0.clone(),
+            config: self.config().inspect_err(|_| {
+                note!(
+                    Refused,
+                    Step::Connect,
+                    "the client certificate for PostgreSQL or its key can no longer be read",
+                    certificate = true
+                );
+            })?,
             name: domain
                 .to_owned()
                 .try_into()

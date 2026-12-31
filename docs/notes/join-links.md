@@ -195,3 +195,9 @@ A guest opens the public box using the exact origin, certificate authority and a
 The creator’s server checks the device and reserves the ticket in the same store used for local guests. The creator compares the code and decides under the same rules. Invitation, consent, offer and Welcome use the space’s existing exchange. The creator’s server accounts for every use, expiry and revocation. This route is only for guest admissions. Device enrollment retains its own flow.
 
 When a guest joins across servers, the issuing server sees the network address and redemption. The guest’s own server sees their identity card and the ticket in cleartext. With `--no-approval` anyone with the ticket can take an available place, including that server’s operator. Keep approval enabled and compare the code independently to check who is joining.
+
+### Reading the selection (§7.9, §13.5)
+
+For a projection link the creator reopens the selected copy, verifies its signed manifest against the link digest and checks source policy before admitting the redeemer. The source must grant the projector both `project` and `declassify` for the exact resulting audience and destination. Grant them for the source thread or the whole source space before approving the redemption. The original single-person fork grant cannot authorize a guest.
+
+The Add transaction queues a fresh projection in the new epoch with the current audience, re-keyed attachments and inherited burn limits. A concurrent withdrawal can still prevent release. Admission then stands, but the guest receives no withdrawn selection. No old epoch key is shared. A guest can read subsequent messages throughout that projection group, including later selections for that audience.

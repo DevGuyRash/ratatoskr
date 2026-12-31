@@ -280,9 +280,7 @@ async fn solo_bootstrap_does_not_reuse_an_unrelated_direct_space() {
     let group = runtime
         .endpoint()
         .create_space(
-            runtime
-                .release_template(rtk_policy::SpaceTemplate::Direct)
-                .unwrap(),
+            rtk_policy::TemplateDocument::builtin(rtk_policy::SpaceTemplate::Direct),
             rtk_sdk::SpaceKind::Direct {
                 peer: rtk_types::PrincipalId::from_bytes([96; 16]),
             },

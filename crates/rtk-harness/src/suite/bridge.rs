@@ -180,10 +180,12 @@ pub(super) async fn run(
             origin: MessageOrigin::Native,
             content: Content::Secret,
             locator: locator.clone(),
+            thread: rtk_types::ThreadId::from_bytes([7; 16]),
         },
         gates.clone(),
         &Default::default(),
         now,
+        rtk_types::defaults::CONSENT_FRESHNESS,
     )?;
     let decode = |delivery: &Delivery| {
         Request::decode(&delivery.bound_request(&mirror, "team")?.body)
@@ -275,7 +277,7 @@ pub(super) async fn run(
         )?)
     };
     let (link, code) = ids
-        .challenge(incoming.account.clone(), p(1), now, rng)
+        .challenge(incoming.account.clone(), Default::default(), p(1), now, rng)
         .await?;
     ids.confirm_link(
         link.id,
@@ -300,6 +302,7 @@ pub(super) async fn run(
         value: rtk_proto::DerivativeValue::Allow,
         bridge_attachments: [id].into(),
         published_at,
+        bridge_threads: Default::default(),
     };
     projections.accept(project(linked.principal, linked.linked_at))?;
     let target = MessageRef {
@@ -326,6 +329,7 @@ pub(super) async fn run(
             projections,
             rtk_policy::DerivativeKind::Bridge {
                 platform: "slack".into(),
+                thread: None,
             },
             Some(id),
             rtk_types::defaults::CONSENT_FRESHNESS,
@@ -348,10 +352,12 @@ pub(super) async fn run(
                     files: Vec::new(),
                 },
                 locator: locator.clone(),
+                thread: rtk_types::ThreadId::from_bytes([7; 16]),
             },
             checks,
             projections,
             later,
+            rtk_types::defaults::CONSENT_FRESHNESS,
         )?;
         let Request::Post { text, files, .. } = decode(&delivery)? else {
             return Err(Error::Malformed);

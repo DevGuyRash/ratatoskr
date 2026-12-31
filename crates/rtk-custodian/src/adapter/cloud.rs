@@ -353,7 +353,7 @@ impl Custodian {
         let targets = self
             .creation_targets(creator, child, approval.as_ref())
             .await?;
-        let bound = self.inner.gate_minted_lifetime;
+        let bound = self.inner.bounds.gate_minted_authority_lifetime();
         let lifetime = bound
             .min(ASSERTION)
             .min(record.bundle.policy.expires.saturating_since(now));

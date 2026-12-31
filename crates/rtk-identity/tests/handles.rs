@@ -74,6 +74,7 @@ fn identity(seed: u8, domain: &str) -> (Principal, SigningKey, OrgRoot) {
     )
     .unwrap();
     let credential = PrincipalCredential {
+        recovery_receipts: Vec::new(),
         external_roles: Vec::new(),
         enrollment_passkey: None,
         reissued: false,
@@ -83,6 +84,7 @@ fn identity(seed: u8, domain: &str) -> (Principal, SigningKey, OrgRoot) {
         kind: PrincipalKind::Human,
         handle: Some(format!("alice@{domain}")),
         controller_set: Some(set),
+        objection_windows: Default::default(),
         issued_at: at(1),
         expiry: at(10_000_000_000),
     };
@@ -228,6 +230,61 @@ fn successor_is_two_way_informational_and_forward_deadlines_cannot_be_replayed_l
         )
     };
     let verified = verify(&signed, 3).unwrap();
+    let mut partial = signed.clone();
+    let mut old = from.credential().clone();
+    let external = SigningKey::generate(&mut SeededRng::from_u64(155), KeyClass::Controller);
+    let key = KeyMaterial::ExternalEd25519(external.verifying_key());
+    old.controller_set = Some(
+        ControllerSet::new(
+            1,
+            vec![
+                KeyMaterial::Ed25519(old_controller.verifying_key()),
+                key.clone(),
+            ],
+            2,
+            2,
+        )
+        .unwrap(),
+    );
+    let complete = |proof: &SignedSuccessorAttestation, live| {
+        proof.complete_at_heads(
+            &old,
+            to.credential(),
+            at(3),
+            |p, id| live && p == from.id() && id == key.id().unwrap(),
+            None,
+        )
+    };
+    assert!(!complete(&partial, true).unwrap());
+    assert_eq!(
+        partial.signing_bytes(from.id()).unwrap(),
+        rtk_crypto::signed_bytes(SUCCESSOR_FROM, &signed.statement).unwrap()
+    );
+    for _ in 0..2 {
+        partial
+            .contribute(
+                from.id(),
+                &key,
+                rtk_proto::ControllerSignature::Ed25519(
+                    external.sign(SUCCESSOR_FROM, &signed.statement).unwrap(),
+                ),
+                None,
+            )
+            .unwrap();
+        assert!(complete(&partial, true).unwrap());
+        assert!(complete(&partial, false).is_err());
+    }
+    partial
+        .contribute(
+            from.id(),
+            &key,
+            rtk_proto::ControllerSignature::Ed25519(
+                external.sign(SUCCESSOR_TO, &signed.statement).unwrap(),
+            ),
+            None,
+        )
+        .unwrap();
+    assert!(complete(&partial, true).is_err());
     let mut one_direction = signed.clone();
     one_direction.to_signatures.clear();
     assert_eq!(verify(&one_direction, 3), Err(IdentityError::PolicyDenied));

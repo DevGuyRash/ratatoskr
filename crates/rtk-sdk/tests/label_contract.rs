@@ -189,8 +189,9 @@ async fn an_operator_cannot_raise_a_label_by_omitting_a_previously_declared_host
                 .unwrap()
                 .operator_statements
                 .iter()
-                .any(|statement| statement.contains("unlogged")),
-            "a signature is not release-log inclusion"
+                .any(|statement| statement.contains("unlogged")
+                    && statement.contains("Call metadata retention: \"none\"")),
+            "show signed retention without claiming release-log inclusion"
         );
     }
     let mut destination = rtk_labels::inventory::Destination {
@@ -277,6 +278,13 @@ async fn the_endpoint_label_tracks_witnessed_kt_and_current_host_export_policy()
         alice.endpoint.space_info(space).await.unwrap().label,
         ConfidentialityLabel::HostConfidential
     );
+    // Neither does the server get to go back behind its own word because the witnesses are not
+    // that far yet (§7.6).
+    let mut behind = pki.feeds(1_000).statement;
+    behind.kt_head.as_mut().unwrap().tree_size = 999;
+    let behind = rtk_proto::Signed::sign(behind, &pki.broker).unwrap();
+    let refused = alice.endpoint.apply_feeds(behind).await.unwrap_err();
+    assert_eq!(refused.outcome(), Outcome::PolicyInputStale);
     let inventory_space = alice
         .endpoint
         .create_space(pki.template(SpaceTemplate::Solo), SpaceKind::Solo)
@@ -1065,6 +1073,49 @@ async fn retired_operator_join(legacy: bool) {
         .await
         .unwrap_err();
     assert_eq!(refused.outcome(), Outcome::SignatureInvalid);
+    a.close().await;
+    b.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_first_shared_direct_epoch_earns_host_confidential_on_both_devices() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 7691, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 7692, PrincipalKind::Human).await;
+    common::introduce(&alice, &bob).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    for person in [&alice, &bob] {
+        person
+            .endpoint
+            .verify_client_release(
+                common::release::reviewed(1),
+                common::release::update(1, pki.now(), &[1, 2]),
+                0,
+            )
+            .await
+            .unwrap();
+        person
+            .endpoint
+            .apply_kt_checkpoint(pki.kt_current(person.principal).checkpoint, vec![])
+            .await
+            .unwrap();
+    }
+    let space = common::direct_space(&pki, &alice, &a, &bob).await;
+    for person in [&alice, &bob] {
+        let info = person.endpoint.space_info(space).await.unwrap();
+        assert_eq!(info.members, [alice.principal, bob.principal].into());
+        assert_eq!(info.epoch, 1);
+        assert_eq!(
+            info.label,
+            ConfidentialityLabel::HostConfidential,
+            "{}",
+            info.label_text
+        );
+    }
     a.close().await;
     b.close().await;
 }

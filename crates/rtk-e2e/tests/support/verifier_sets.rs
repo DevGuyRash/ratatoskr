@@ -510,7 +510,7 @@ async fn recover_provision(outage: bool) {
         },
         cells: rtk_custodian::CellBackend::Unavailable,
         rng: Box::new(OsRng),
-        gate_minted_lifetime: CustodianConfig::DEFAULT_GATE_MINTED_LIFETIME,
+        bounds: Default::default(),
         designations: Default::default(),
         reviewed_adapters: Default::default(),
     };

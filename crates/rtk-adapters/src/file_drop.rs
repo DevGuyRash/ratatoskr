@@ -94,6 +94,8 @@ pub struct Shown {
     pub origin: Option<String>,
     /// Whether the host of the space can read it.
     pub host_readable: Option<bool>,
+    /// How far the endpoint trusts it. Without it, what the message states of itself is written.
+    pub trust: Option<Trust>,
 }
 
 /// Confirmation of a local file write, not an agent receipt. Only an explicit agent
@@ -249,7 +251,9 @@ impl FileDrop {
             on_behalf_of: shown.on_behalf_of,
             shared: shown.shared,
             kind: message.message().header().statement.kind.clone(),
-            trust: message.message().body().lineage.trust_floor.into(),
+            trust: shown
+                .trust
+                .unwrap_or_else(|| message.message().body().lineage.trust_floor.into()),
             origin: shown.origin.map(|mut origin| {
                 origin.truncate(origin.floor_char_boundary(MAX_ORIGIN_BYTES));
                 origin

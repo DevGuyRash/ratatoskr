@@ -482,9 +482,11 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
         TypedDecision::Identity(
             decision @ crate::identity_ops::IdentityDecision::RemoveDevice { .. },
         ) => {
-            return decision.render(proposal.principal);
+            return decision.render(proposal.principal, proposal.expiry);
         }
-        TypedDecision::Identity(decision) => text.push_str(&decision.render(proposal.principal)?),
+        TypedDecision::Identity(decision) => {
+            text.push_str(&decision.render(proposal.principal, proposal.expiry)?)
+        }
         TypedDecision::RecoverySetup(RecoverySetupDecision { key, recipient }) => {
             text.push_str(&format!("Save the recovery code for principal {} on your separated device. Recovery verifier: {}. {} The code is a bearer secret: anyone holding it can recover the identity, and a malicious client or social engineering can phish it, so enter it only into a native client. ", proposal.principal, hex(&key.to_bytes()), rtk_labels::ux::recovery_loss("this code")));
             text.push_str(&match recipient {
@@ -786,9 +788,11 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
                 hex(&contradiction.digest)
             ));
             text.push_str(&render_disputed(&contradiction.disputed));
-            text.push_str(
-                "Sending and agent automation there stay stopped. Acknowledge the contradiction?\n",
-            );
+            text.push_str(if contradiction.evidence == crate::contradiction::EVIDENCE_CONFLICT {
+                "The server's record of the work with outside effects in this space is not the one this device read before. It was restored from an older state, or replaced the record. Ask whoever runs it, outside this server.\nTake the present record and go on in this space? Work that only the former record showed becomes outcome-unknown: evidence-gap and is not run again. Otherwise leave this open: the space stays stopped.\n"
+            } else {
+                "Sending and agent automation there stay stopped. Acknowledge the contradiction?\n"
+            });
         }
         TypedDecision::AcknowledgeRegression(lost) => {
             let since = "The broker was restored from an older state, or withholds part of its record. Since this was found, this device started no work with outside effects through it";
@@ -942,12 +946,29 @@ pub fn complete(
     separation: Separation,
     now: Timestamp,
 ) -> Result<CeremonyLabel> {
+    complete_with(proposal, confirmation, devices, separation, now, None)
+}
+
+fn complete_with(
+    proposal: &Proposal,
+    confirmation: &Signed<CeremonyConfirmation>,
+    devices: &DeviceSet,
+    separation: Separation,
+    now: Timestamp,
+    local: Option<&Ctx<'_>>,
+) -> Result<CeremonyLabel> {
     let confirmed = &confirmation.statement;
     let device = devices
         .device(confirmed.device)
         .filter(|device| device.is_active())
         .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
-    confirmation.verify(&device.current_key())?;
+    let key = match local {
+        Some(ctx) if confirmed.device == ctx.inner.device => {
+            crate::device_rotation::confirming_key(ctx, device.current_key())?
+        }
+        _ => device.current_key(),
+    };
+    confirmation.verify(&key)?;
     if devices.principal() != proposal.principal {
         return Err(SdkError::Outcome(Outcome::PolicyDenied));
     }
@@ -1017,7 +1038,14 @@ pub(crate) fn complete_own(
     let devices = crate::facts::load(ctx.tx, principal)?
         .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?
         .device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
-    let label = complete(proposal, confirmation, &devices, separation, ctx.now)?;
+    let label = complete_with(
+        proposal,
+        confirmation,
+        &devices,
+        separation,
+        ctx.now,
+        Some(ctx),
+    )?;
     if label == CeremonyLabel::Separated {
         separated_device(ctx, principal, confirmation.statement.device)?;
     }
@@ -1182,8 +1210,16 @@ pub(crate) fn render_arguments(value: &HumanApprovalDecision) -> Result<String> 
         }
         "fork" | "cross-post" => {
             let plan: crate::ExportSelection = rtk_codec::from_slice(&value.args)?;
+            if plan.separate_export && (plan.projection || value.approval.op_id != "cross-post") {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            let warning = if plan.separate_export {
+                "Approve a separate export under destination retention. It may outlive the source indefinitely. Burning the source will not erase this copy.\n"
+            } else {
+                ""
+            };
             Ok(format!(
-                "Sources:\n{}Destination space: {}; thread: {}\nAudience: {}\nSeparately keyed projection: {}. The projector is a declassification authority; recipients cannot detect leaks of excluded source content.\n",
+                "{warning}Sources:\n{}Destination space: {}; thread: {}\nAudience: {}\nSeparately keyed projection: {}. The projector is a declassification authority; recipients cannot detect leaks of excluded source content.\n",
                 render_sources(&plan.sources),
                 plan.destination,
                 plan.thread,
@@ -1338,6 +1374,13 @@ pub(crate) fn check_separation(ctx: &Ctx<'_>, posture: &crate::MemberPosture) ->
         let set = crate::declaration::set_of(ctx.tx, &facts, posture)?.ok_or_else(refused)?;
         let (records, active) = crate::identity_journal::custody(ctx, principal)?;
         if !records.decides(device, &set, &active) {
+            rtk_env::log::note!(
+                Refused,
+                rtk_env::log::Step::Enrollment,
+                "confirming device lacks an active separate controller key",
+                principal,
+                device
+            );
             return Err(refused());
         }
     }

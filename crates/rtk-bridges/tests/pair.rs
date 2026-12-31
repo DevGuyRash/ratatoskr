@@ -110,11 +110,18 @@ async fn a_platform_user_who_starts_talking_gets_a_locked_bridged_pair_never_cal
     assert_eq!(info.label, ConfidentialityLabel::Sealed);
     assert!(
         info.label_text
-            .contains("The bridge operator and slack read everything here."),
+            .contains("The bridge operator and Slack read everything here."),
         "{}",
         info.label_text
     );
     assert!(!info.label_text.to_lowercase().contains("direct"));
+    // The special words come beside what every sealed label says (PRD §3.5), not in its place.
+    for line in [
+        "Members declare that content in this space reaches:",
+        "Objects shared outside this space:",
+    ] {
+        assert!(info.label_text.contains(line), "{}", info.label_text);
+    }
     // Locked: no one else is admitted, and an unlinked user has no direct space to move to.
     assert_eq!(
         s.member
@@ -172,6 +179,17 @@ async fn a_platform_user_who_starts_talking_gets_a_locked_bridged_pair_never_cal
     })
     .await;
     writes_to_dan(&s, &pair_registration, "hello Dan").await;
+    // Everything said there names both readers, the counterpart's own words too, and nothing said
+    // in the mirrored space does.
+    for row in s.bob.endpoint.history(pair).await.unwrap() {
+        let view = s.bob.endpoint.message_view(row.message).await.unwrap();
+        let told = view.conversation.expect("the pair's readers");
+        assert!(told.contains("bridge operator and Slack read"), "{told}");
+    }
+    for row in s.bob.endpoint.history(s.space).await.unwrap() {
+        let view = s.bob.endpoint.message_view(row.message).await.unwrap();
+        assert_eq!(view.conversation, None);
+    }
     let report = until(&s.member.endpoint, || async {
         let report = s.bridge.mirror_pass(&pair_registration).await.unwrap();
         (report.posted > 0).then_some(report)

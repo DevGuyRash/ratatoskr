@@ -48,6 +48,7 @@ const AUTHORITY: &str = "authority.der";
 const SERVER: [&str; 2] = ["server", "server-next"];
 const RELEASE_TRUST: &str = "release-trust.rce";
 const CONFORMANCE: &str = "conformance.rce";
+const BRIDGE: &str = "bridge.rce";
 
 /// Where the custodian is served, as its operator set it up.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -367,6 +368,7 @@ pub fn status(state: &Path) -> Result<()> {
     let digest = crate::process::file_digest(std::fs::File::open(crate::process::program()?)?)?;
     let record = record(&files, digest);
     print(&serde_json::json!({
+        "bridge": served_bridge(&files)?,
         "url": host.url,
         "key_source": host.key_source.name(),
         "basis": "declared",
@@ -619,6 +621,41 @@ pub fn trust(state: &Path, connection: &Path, fingerprint: &str) -> Result<()> {
     )
 }
 
+fn served_bridge(files: &Path) -> Result<Option<rtk_custodian::ServedBridge>> {
+    let path = files.join(BRIDGE);
+    path.try_exists()?
+        .then(|| load(&path, "the bridge it serves"))
+        .transpose()
+}
+
+/// Keep the credentials of this one bridge and nobody else's (§17.5, §17.6). The bridge's machine
+/// proposes each credential's policy, so where it may go is named here, by the custodian's operator.
+pub fn bridge(
+    state: &Path,
+    platform: crate::process::BridgePlatform,
+    principal: rtk_types::PrincipalId,
+    accounts: Vec<String>,
+    destinations: Vec<String>,
+) -> Result<()> {
+    let files = directory(state);
+    load::<Host>(&files.join(HOST), "remote custodian")?;
+    let bridge =
+        rtk_custodian::ServedBridge::new(principal, platform.as_str(), accounts, destinations)
+            .map_err(domain)?;
+    if served_bridge(&files)?.is_some_and(|served| {
+        served.principal != bridge.principal || served.platform != bridge.platform
+    }) {
+        return Err(Error::denied(
+            "this custodian keeps another bridge's credentials; give this bridge a custodian of its own",
+        ));
+    }
+    write(
+        &files.join(BRIDGE),
+        &rtk_codec::to_vec(&bridge).map_err(domain)?,
+    )?;
+    print(&serde_json::json!({"bridge":bridge,"restart_required":true}))
+}
+
 /// Replace the entire list, including with a signed empty list.
 pub fn partners(state: &Path, file: &Path) -> Result<()> {
     let files = directory(state);
@@ -780,6 +817,9 @@ async fn serve_on(
         return Err(Error::denied(
             "the store does not belong to this remote custodian",
         ));
+    }
+    if let Some(bridge) = served_bridge(&files)? {
+        custodian.serve_only(bridge);
     }
     let path = files.join("recipients.toml");
     if path.try_exists()? {

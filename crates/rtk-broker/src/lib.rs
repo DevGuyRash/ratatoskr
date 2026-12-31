@@ -78,6 +78,7 @@ pub mod identity_admission;
 mod ingest_hook;
 mod introduction;
 mod journal;
+mod journal_move;
 mod keys;
 mod kt;
 mod lanes;
@@ -88,12 +89,14 @@ mod limits;
 #[cfg(feature = "gateway-links")]
 mod links;
 mod member_hook;
+mod membership;
 pub mod metadata;
 pub mod mirror;
 pub mod mls;
 mod object_store;
 mod operator;
 mod org_root;
+mod partner_hook;
 mod partner_return;
 mod peer_trust;
 #[cfg(feature = "postgres")]
@@ -124,25 +127,26 @@ mod tenure;
 mod unproven;
 pub mod wire;
 
-pub use broker::{Broker, BrokerBuilder, OperatorInclusion};
+pub use broker::{Broker, BrokerBuilder, OperatorEntry, OperatorInclusion};
 pub use config::BrokerConfig;
 pub use context::Caller;
 /// Device identifiers are local to the enrolling principal (§4.4).
 pub type DeviceAddress = (rtk_types::PrincipalId, rtk_types::DeviceId);
 pub use directory::Directory;
 pub use error::{BrokerError, BrokerResult};
-pub use journal::{RestoreReport, SPACE_CLOSED, ServingMode, WitnessedHeads};
+pub use journal::{Acceptance, RestoreReport, SPACE_CLOSED, ServingMode, WitnessedHeads};
+pub use journal_move::move_journals;
 pub use keys::{BrokerKeys, export_journal_key};
 pub use kt::{KtLog, logged_principals};
 pub use launch::{
-    KT_KEY_NAME, KT_ORIGIN, accept_fresh_agreements, check_fresh_appointment, launch,
+    KT_KEY_NAME, KT_ORIGIN, accept_fresh_agreements, accept_loss, check_fresh_appointment, launch,
     launch_with_enrollment, launch_with_metadata, open_successor, operator_statement, retire_vote,
     selected_succession, succession_offer, succession_status, take_over,
 };
 pub use lease::Leases;
 pub use metadata::MetadataExtension;
 pub use object_store::object_store_credentials;
-pub use operator::OperatorRelease;
+pub use operator::{OperatorRelease, earlier_entries};
 pub use peer_trust::{LogSource, PeerKt};
 pub use policy::SpacePolicy;
 pub use pool::PoolClass;

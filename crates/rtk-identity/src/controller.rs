@@ -62,6 +62,8 @@ impl Statement for IdentityAuthorityVeto {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceControllerVeto {
+    /// The exact device key to check, including on a historical appeal.
+    pub signer: VerifyingKey,
     /// Principal whose pending change is vetoed.
     pub principal: PrincipalId,
     /// Digest of the change.
@@ -76,6 +78,8 @@ impl Statement for DeviceControllerVeto {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecoveryControllerVeto {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<Box<crate::RecoveryRoleUse>>,
     /// Principal whose pending change is vetoed.
     pub principal: PrincipalId,
     /// Digest of the change.
@@ -300,6 +304,27 @@ pub(crate) fn verify_controller_material<T: serde::Serialize>(
     {
         return Ok(false);
     }
+    verify_material_signature(
+        key,
+        signature,
+        class,
+        value,
+        binding.and_then(|b| b.openpgp_certificate.as_deref()),
+        verifier,
+    )
+}
+
+/// Caller has established the role and liveness of this exact key.
+pub(crate) fn verify_material_signature<T: serde::Serialize>(
+    key: &KeyMaterial,
+    signature: &ControllerSignature,
+    class: rtk_crypto::StatementClass,
+    value: &T,
+    certificate: Option<&str>,
+    verifier: Option<&dyn crate::WebAuthnVerifier>,
+) -> Result<bool, IdentityError> {
+    #[cfg(not(feature = "openpgp"))]
+    let _ = certificate;
     match (key, signature) {
         (
             KeyMaterial::Ed25519(key)
@@ -332,8 +357,7 @@ pub(crate) fn verify_controller_material<T: serde::Serialize>(
             },
             ControllerSignature::OpenPgp(bytes),
         ) => {
-            let Some(armored) = binding.and_then(|binding| binding.openpgp_certificate.as_ref())
-            else {
+            let Some(armored) = certificate else {
                 return Err(IdentityError::PolicyInputStale);
             };
             let cert = crate::OpenPgpCert::from_armored(armored)
@@ -642,6 +666,17 @@ fn has_controller_veto(
     Ok(false)
 }
 
+fn objection_interval(sequenced: JournalPoint, end: Timestamp) -> Range<Timestamp> {
+    // Replay already excludes earlier journal positions. The broker may have
+    // corrected its clock between the proposal and the objection.
+    let start = if sequenced.position == u64::MAX {
+        sequenced.at
+    } else {
+        Timestamp::UNIX_EPOCH
+    };
+    start..end
+}
+
 fn has_authority_veto(
     principal: PrincipalId,
     change_digest: [u8; 32],
@@ -701,20 +736,15 @@ pub(crate) fn first_device_veto(
             && signed.statement.principal == principal
             && signed.statement.change == change_digest
             && {
-                let keys: Vec<_> = device_set.active_device_keys_at(*veto_at).collect();
-                crate::known::verify_any(signed, &keys)
+                let key = &signed.statement.signer;
+                device_set
+                    .active_device_keys_at(*veto_at)
+                    .any(|k| k == *key)
+                    && crate::known::verify(signed, key).is_ok()
             }
     });
     first.map(|(_, veto_at)| *veto_at)
 }
-
-/// How many signatures are checked to find out whether anybody objected to a recovery. An objection does
-/// not say whose it is, so each is checked with every key that could have signed it. Whoever may write to
-/// the journal could keep everybody busy with objections that nobody signed. After so many checks the
-/// recovery counts as objected to since the first of them: to ignore the rest would let whoever holds a
-/// stolen code drown the one objection that counts. Somebody with ten devices is that far after 800
-/// objections that none of them signed.
-pub(crate) const OBJECTION_CHECKS: usize = 8_192;
 
 /// Where the first of `vetoes` is, which are in journal order, that objects to the recovery `digest`. The
 /// journal holds that first at `announced`, and it brought the device `recovered` (§4.6). Whoever was in
@@ -739,24 +769,30 @@ pub(crate) fn first_objection(
             && signed.statement.change == digest
     });
     let mut named = named.peekable();
-    let first = named.peek()?.1;
+    named.peek()?;
     let devices = device_set.members_before(announced);
     let keys: Vec<_> = devices
         .flat_map(|device| objects_with(device_set, device, announced, recovered))
         .collect();
-    let mut checks = 0;
     for (signed, veto_at) in named {
-        let keys = keys.iter().filter(|key| device_set.held_by(key, *veto_at));
-        let keys: Vec<_> = keys.map(|key| key.key).collect();
-        if crate::known::verify_any(signed, &keys) {
+        if eligible_objection(device_set, signed, *veto_at, &keys) {
             return Some(*veto_at);
-        }
-        checks += keys.len();
-        if checks > OBJECTION_CHECKS {
-            return Some(first);
         }
     }
     None
+}
+
+/// A claimed key costs at most one signature check in either replay.
+pub(crate) fn eligible_objection(
+    set: &DeviceSet,
+    veto: &Signed<DeviceControllerVeto>,
+    at: JournalPoint,
+    keys: &[KeySince],
+) -> bool {
+    let signer = &veto.statement.signer;
+    keys.iter()
+        .any(|key| key.key == *signer && set.held_by(key, at))
+        && crate::known::verify(veto, signer).is_ok()
 }
 
 /// The keys `device` can object with to the recovery that brought `recovered`, which the journal holds at
@@ -789,6 +825,18 @@ fn has_recovery_veto(
     first_recovery_veto(principal, change_digest, vetoes, device_set, now, window).is_some()
 }
 
+pub(crate) fn recovery_objection(
+    set: &DeviceSet,
+    signed: &Signed<RecoveryControllerVeto>,
+    at: JournalPoint,
+    code: Option<VerifyingKey>,
+) -> bool {
+    if signed.statement.role.is_some() {
+        return set.role_vetoes.get(&at.position) == Some(&signed.signature.to_bytes());
+    }
+    code.is_some_and(|key| crate::known::verify(signed, &key).is_ok())
+}
+
 /// Where the first of them is, as [`has_recovery_veto`] says.
 pub(crate) fn first_recovery_veto(
     principal: PrincipalId,
@@ -804,9 +852,12 @@ pub(crate) fn first_recovery_veto(
             && veto_at.at <= now
             && signed.statement.principal == principal
             && signed.statement.change == change_digest
-            && device_set
-                .recovery_key_at(*veto_at)
-                .is_some_and(|key| crate::known::verify(signed, &key).is_ok())
+            && recovery_objection(
+                device_set,
+                signed,
+                *veto_at,
+                device_set.recovery_key_at(*veto_at),
+            )
     });
     first.map(|(_, veto_at)| *veto_at)
 }
@@ -850,8 +901,8 @@ pub fn evaluate_controller_change(
     let sequenced_at = sequenced.at;
     if statement.statement.principal != owner
         || *base_version != set.version()
-        || *proposed_at > sequenced_at
-        || statement.statement.signed_at > sequenced_at
+        || proposed_at.is_ahead_of(sequenced_at)
+        || statement.statement.signed_at.is_ahead_of(sequenced_at)
     {
         return Err(IdentityError::PolicyDenied);
     }
@@ -896,7 +947,7 @@ pub fn evaluate_controller_change(
         return Err(IdentityError::PolicyDenied);
     }
     let window_ends = objection_window_end(sequenced_at, objection_window)?;
-    let window = sequenced_at..window_ends;
+    let window = objection_interval(sequenced, window_ends);
     let current_veto = if set.is_single_key() {
         has_authority_veto(owner, change_digest, authority_veto, now, &window)
     } else {
@@ -1025,7 +1076,9 @@ pub fn evaluate_high_risk_statement(
     }
     let sequenced = sequenced_at.into();
     let sequenced_at = sequenced.at;
-    if statement.statement.principal != owner || statement.statement.signed_at > sequenced_at {
+    if statement.statement.principal != owner
+        || statement.statement.signed_at.is_ahead_of(sequenced_at)
+    {
         return Err(IdentityError::PolicyDenied);
     }
     let signer_ids = valid_controller_signers(
@@ -1060,7 +1113,7 @@ pub fn evaluate_high_risk_statement(
         return Err(IdentityError::PolicyDenied);
     }
     let window_ends = objection_window_end(sequenced_at, objection_window)?;
-    let window = sequenced_at..window_ends;
+    let window = objection_interval(sequenced, window_ends);
     let vetoed = if set.is_single_key() {
         has_authority_veto(owner, digest, authority_veto, now, &window)
     } else {

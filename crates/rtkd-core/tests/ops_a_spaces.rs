@@ -33,6 +33,21 @@ async fn templates_spaces_and_supported_creation_round_trip_and_survive_restart(
             break;
         }
     }
+    // §6.6: whoever chooses this template reads what many readers cost, and what serves them better.
+    let announce = templates
+        .iter()
+        .find(|template| template.id.as_str() == "template.announce")
+        .unwrap();
+    for said in [
+        "MLS cost grows with the number of readers",
+        "listed transparent space with a feed",
+    ] {
+        assert!(
+            announce.description.contains(said),
+            "{}",
+            announce.description
+        );
+    }
     let ids = templates
         .iter()
         .map(|template| template.id.as_str())
@@ -288,6 +303,7 @@ async fn incident_evidence_cannot_start_with_a_zero_floor() {
     let daemon = Daemon::start().await;
     daemon.up().await;
     let mut incident = SpaceCreateRequest {
+        external_rejoin: false,
         template: "template.incident".parse().unwrap(),
         name: "incident evidence".into(),
         retention: rtk_types::RetentionClass::new(rtk_types::DurationMs::ZERO, None),

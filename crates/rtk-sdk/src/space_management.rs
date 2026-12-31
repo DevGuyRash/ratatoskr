@@ -13,7 +13,7 @@ use rtk_types::{
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub(crate) const CONTROL: &str = "rtk-sdk.space-policy";
+pub(crate) use rtk_proto::custody::POLICY_CONTROL as CONTROL;
 const PENDING: &str = "space-policy-pending";
 const THREAD_BURN: &str = "thread-default-burn";
 const THREAD_RETENTION: &str = "thread-retention-policy";
@@ -37,12 +37,12 @@ struct NativeCommit {
 }
 
 /// What became of revoked devices in the spaces they were in ([`Endpoint::take_out_revoked`]).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TakenOut {
     /// The last commit that removed one.
     pub at: Option<Seq>,
-    /// How many spaces still have one of them as a member.
-    pub left: usize,
+    /// Spaces where at least one removal is still unconfirmed.
+    pub left: BTreeSet<SpaceId>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -140,7 +140,7 @@ const MAX_RESTRICTED_REGISTERS: usize = 256;
 /// join it.
 pub(crate) fn policy_shape(ctx: &Ctx<'_>, policy: &SpacePolicy, group: &GroupPolicy) -> Result<()> {
     // PC-13 also applies before a fork can request approval or a policy can be queued.
-    group.profile.ciphersuite()?;
+    rtk_mls::suite_of(group.profile)?;
     if policy.tightenings.iter().any(|r| !r.valid()) {
         return Err(Outcome::PolicyDenied.into());
     }
@@ -367,6 +367,7 @@ fn plan_named(
     if let Some(default) = options.default_burn {
         planned.policy.default_burn = default;
     }
+    planned.group.external_rejoin = options.group.external_rejoin;
     planned.group.profile = options.group.profile;
     planned.group.history = options.group.history;
     planned.group.required.extend(options.group.required);
@@ -526,21 +527,23 @@ impl Endpoint {
             )?
             .label;
             let audience = BTreeSet::from([ctx.principal()?]);
-            let mut weaker = crate::derivation::requires_declassification(
-                ctx,
-                &sources,
-                &planned.policy,
-                planned.space,
-                destination_label,
-                &audience,
-            )?;
+            let mut weaker = false;
             for source in &sources {
                 let record = space::load(ctx.tx, source.space)?;
                 space::require_sendable(&record)?;
                 if !record.policy.holds_at(ctx.principal()?, "project", ctx.now) {
                     return Err(Outcome::PolicyDenied.into());
                 }
-                if destination_label > space::info(ctx, source.space)?.label {
+                let source_weaker = crate::derivation::requires_declassification(
+                    ctx,
+                    &[*source],
+                    &planned.policy,
+                    planned.space,
+                    destination_label,
+                    &audience,
+                )?;
+                crate::derivation::export_floor(ctx, &record, true, source_weaker)?;
+                if source_weaker {
                     weaker = true;
                     if !record
                         .policy
@@ -1109,6 +1112,7 @@ impl Endpoint {
                 policy.webhooks = record.policy.policy.webhooks_allowed;
                 policy.succession = record.policy.succession.clone();
                 let mut policy = crate::local_broker::project_rights(ctx, &record, &policy)?;
+                crate::custody_evidence::anchor(ctx, &record, &mut policy)?;
                 crate::join::apply_listing(ctx, &record, Some(&stored), &mut policy)?;
                 if snapshot.retention == Some(retention) && stored == policy {
                     ctx.tx.put(SETTLED, space.as_bytes(), &revision)?;
@@ -1450,6 +1454,12 @@ fn raised_floor(
         .then_some(rtk_proto::StateChange::RaiseRetentionFloor(floor)))
 }
 
+/// The policy that the change `body` makes of `current`.
+pub(crate) fn after(current: &SpacePolicy, body: &[u8]) -> Result<SpacePolicy> {
+    let change: Change = rtk_codec::from_slice(body)?;
+    Ok(keep_governance(current, change.policy))
+}
+
 pub(crate) fn apply(
     ctx: &mut Ctx<'_>,
     space: SpaceId,
@@ -1604,6 +1614,7 @@ fn keep_governance(
     next.departed = current.departed.clone();
     next.issuers = current.issuers.clone();
     next.reporting = current.reporting.clone();
+    next.changes = current.changes.clone();
     next
 }
 pub(crate) fn check_commit(
@@ -1998,8 +2009,15 @@ impl Endpoint {
                     Ok(members.iter().any(|member| member.device == device))
                 });
                 if inside.await.unwrap_or(true) {
-                    tracing::warn!(target: "rtk_service", %space, %device, %outcome, "a revoked device is still in a space");
-                    taken.left = 1;
+                    rtk_env::log::note!(
+                        Warn,
+                        rtk_env::log::Step::Admission,
+                        "revoked device still awaits space removal",
+                        space,
+                        device,
+                        outcome
+                    );
+                    taken.left.insert(space);
                 }
             }
             taken
@@ -2007,7 +2025,7 @@ impl Endpoint {
         let spaces = futures::future::join_all(spaces).await;
         TakenOut {
             at: spaces.iter().filter_map(|taken| taken.at).next_back(),
-            left: spaces.iter().map(|taken| taken.left).sum(),
+            left: spaces.into_iter().flat_map(|taken| taken.left).collect(),
         }
     }
     async fn send_native_change(

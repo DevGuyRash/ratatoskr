@@ -933,19 +933,7 @@ pub struct DecidedRemoval {
     pub removal: Option<Signed<rtk_identity::DeviceSetRemoval>>,
 }
 
-/// Who decided that a device is removed.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum RemovalGround {
-    /// Its person, on that device itself.
-    Confirmed(Box<Signed<rtk_proto::CeremonyConfirmation>>),
-    /// The administrator of an installed service, on the word of that service: the device whose
-    /// statement of itself is the first in the principal's identity journal.
-    Administrator,
-    /// A device that no recovery brought, together with the recovery code: the settlement that says
-    /// so is in the principal's identity journal (§4.6).
-    RecoveryCode,
-}
+pub use rtk_identity::RemovalGround;
 
 pub use rtk_identity::PrincipalStatus;
 
@@ -1529,6 +1517,9 @@ pub enum IngestHookAction {
         origin: String,
         key: Option<[u8; 32]>,
         expires: Timestamp,
+        /// What the sender published of itself, where it is another deployment.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        published: Option<rtk_webhooks::ingest::Published>,
     },
     Inspect(rtk_types::RegistrationId),
     /// Accept a new key beside the current one: the sender's next public key, or a new secret.
@@ -1538,6 +1529,12 @@ pub enum IngestHookAction {
     },
     /// The oldest event waiting to be sealed. It stays until it is reported sealed.
     Take(rtk_types::RegistrationId),
+    /// More of that event's body, from `offset` on.
+    TakeMore {
+        registration: rtk_types::RegistrationId,
+        event: rtk_proto::DedupKey,
+        offset: u32,
+    },
     Sealed {
         registration: rtk_types::RegistrationId,
         event: rtk_proto::DedupKey,
@@ -1563,6 +1560,9 @@ pub struct HostVerified {
     pub received_at: Timestamp,
     #[serde(with = "serde_bytes")]
     pub body: Vec<u8>,
+    /// The size of the whole body where `body` is a part of it, as no frame holds it all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u32>,
 }
 frame_body!(IngestHook, AUTHORITY_CAP, ops::INGEST_HOOK);
 frame_body!(IngestHookStatus, AUTHORITY_CAP, ops::INGEST_HOOK_STATUS);

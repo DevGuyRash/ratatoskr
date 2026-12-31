@@ -945,6 +945,7 @@ async fn first_seen_automatic_burns_survive_sender_retirement_and_prejoin_target
         .record_device_removal(
             Signed::sign(
                 rtk_identity::DeviceSetRemoval {
+                    ground: None,
                     principal: bob.principal,
                     device: bob.device,
                     removed_at: pki.now(),
@@ -1224,6 +1225,7 @@ async fn verified_burn_after_authority_change(retire_sender: bool, pre_upgrade: 
             .unwrap();
         let removal = Signed::sign(
             rtk_identity::DeviceSetRemoval {
+                ground: None,
                 principal: bob.principal,
                 device: bob.device,
                 removed_at: pki.now(),

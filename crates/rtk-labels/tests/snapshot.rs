@@ -65,6 +65,7 @@ fn a_peer_cannot_regress_observed_positions_or_discharge_an_epoch_barrier() {
         member_embedded_sequencer: false,
         operator: Default::default(),
         violated_bounds: Default::default(),
+        profile: Default::default(),
     };
     let epoch = rtk_labels::Epoch(0);
     let mut local = LabelHistory::new();
@@ -134,12 +135,10 @@ fn a_peer_cannot_regress_observed_positions_or_discharge_an_epoch_barrier() {
     }
 }
 
-/// PRD §3.5: imported, coalesced ranges must still cover content beyond the local cursor.
-#[test]
-fn a_peers_coalesced_range_continues_after_the_known_local_prefix() {
+fn sealed_input() -> rtk_labels::LabelInputs {
     use rtk_labels::labels::{AdmissionPolicy, KtStatus, LabelInputs};
-    use rtk_types::{ConfidentialityLabel, DurationMs, Seq};
-    let input = LabelInputs {
+    use rtk_types::DurationMs;
+    LabelInputs {
         broker_readable: false,
         admission: AdmissionPolicy::HostIndependent,
         join_links: vec![],
@@ -158,7 +157,15 @@ fn a_peers_coalesced_range_continues_after_the_known_local_prefix() {
         member_embedded_sequencer: false,
         operator: Default::default(),
         violated_bounds: Default::default(),
-    };
+        profile: Default::default(),
+    }
+}
+
+/// PRD §3.5: imported, coalesced ranges must still cover content beyond the local cursor.
+#[test]
+fn a_peers_coalesced_range_continues_after_the_known_local_prefix() {
+    use rtk_types::{ConfidentialityLabel, Seq};
+    let input = sealed_input();
     let mut local = LabelHistory::new();
     for (epoch, seq, generation) in [(0, 1, 1), (1, 3, 2)] {
         local
@@ -236,4 +243,41 @@ fn a_peers_coalesced_range_continues_after_the_known_local_prefix() {
             rtk_types::Outcome::Fenced
         );
     }
+}
+
+/// PRD §7.2: the history shows which profile each range used, and a later one improves nothing
+/// that was encrypted before.
+#[test]
+fn a_change_of_the_profile_starts_a_range_that_names_it() {
+    use rtk_types::CryptoProfile;
+    let position = |epoch, seq| Position {
+        epoch: rtk_labels::Epoch(epoch),
+        seq: rtk_types::Seq(seq),
+    };
+    let mut input = sealed_input();
+    let mut history = LabelHistory::new();
+    let advance = |history: &mut LabelHistory, input: &_, epoch, seq| {
+        history
+            .advance(
+                position(epoch, seq),
+                Generation(seq),
+                input,
+                Timestamp::from_millis(seq),
+            )
+            .unwrap();
+    };
+    advance(&mut history, &input, 1, 1);
+    assert!(history.render_profiles().starts_with(
+        "Encryption profile: `standard`. It protects against the computers of today."
+    ));
+    input.profile = CryptoProfile::LongTermConfidential;
+    advance(&mut history, &input, 5, 2);
+    let profiles: Vec<_> = history.ranges().iter().map(|range| range.profile).collect();
+    assert_eq!(
+        profiles,
+        [CryptoProfile::Standard, CryptoProfile::LongTermConfidential]
+    );
+    assert!(history.render_profiles().starts_with(
+        "Encryption profile in epochs 1 to 4: `standard`. Encryption profile since epoch 5: `long-term-confidential`."
+    ));
 }

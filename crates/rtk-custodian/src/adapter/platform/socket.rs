@@ -190,10 +190,6 @@ async fn open_discord(
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     Ok(interval)
 }
-/// What a person who used a Discord command or button is told, at once and alone. It is true
-/// whatever becomes of the event: this session knows neither the conversations a bridge serves nor
-/// whose account it is.
-const PROPOSED: &str = "If this conversation is bridged to a Ratatoskr space, this is now a proposal there. Nothing has run. It runs only if someone confirms it on a device of their own: the member your account is linked to or, if it is linked to nobody, someone the space names to approve such requests. If nobody confirms it, it lapses.";
 /// Discord shows a command as failed unless it is answered within three seconds, over its API and
 /// not its gateway. The interaction's own short-lived token authorizes the answer, so the bot's
 /// credential takes no part. It carries fixed words about the sender's own action and nothing of a

@@ -315,6 +315,7 @@ async fn canonical(backend: super::common::Backend) {
             broker: broker_key,
             anchor: bootstrap.anchor.clone(),
             addresses: vec![address.ip()],
+            behind_proxy: false,
         });
     }
     a.restart().await;
@@ -360,6 +361,7 @@ async fn canonical(backend: super::common::Backend) {
     assert_eq!(up_results.len(), 3);
     let space = completed(
         a.call::<ops::SpaceCreate>(&SpaceCreateRequest {
+            external_rejoin: false,
             name: "template.solo".into(),
             template: "template.solo".parse().unwrap(),
             confidentiality: rtk_types::Confidentiality::Sealed,

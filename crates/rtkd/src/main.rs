@@ -212,6 +212,23 @@ enum RecoveryStep {
         #[arg(long)]
         next_signer: Option<PathBuf>,
     },
+    /// Sign an identity veto for the full hexadecimal digest of a pending decision.
+    Veto {
+        #[arg(long)]
+        signer: PathBuf,
+        #[arg(long)]
+        principal: rtk_types::PrincipalId,
+        #[arg(long)]
+        digest: String,
+    },
+    /// Replace a lost code on the separate device holding the controller threshold.
+    ChangeByControllers {
+        #[arg(long)]
+        state_dir: PathBuf,
+        /// Local SSH, OpenPGP or PKCS#11 agent selection, once per external controller.
+        #[arg(long)]
+        controller: Vec<PathBuf>,
+    },
     /// Agree with the code to the removal of a device: the text of `rtk enroll --remove-with-code`
     /// comes on the input, with the code typed after it. Shows the code that replaces it.
     Settle {
@@ -628,6 +645,25 @@ enum RemoteStep {
         #[arg(long)]
         fingerprint: String,
     },
+    /// On the custodian's machine: keep the credentials of this one bridge and nobody else's, for
+    /// bound uses alone. Restart to apply. The same bridge may be given again with other accounts
+    /// and destinations.
+    Bridge {
+        #[arg(long)]
+        state_dir: PathBuf,
+        /// Its platform, such as slack.
+        #[arg(long)]
+        platform: String,
+        /// The bridge's own principal, which `rtk up` printed on its machine.
+        #[arg(long)]
+        principal: rtk_types::PrincipalId,
+        /// Each account its credentials act as, as in their policy.
+        #[arg(long = "account", required = true)]
+        accounts: Vec<String>,
+        /// Each origin and gateway URL its credentials may go to, as in their policy.
+        #[arg(long = "destination", required = true)]
+        destinations: Vec<String>,
+    },
     /// On the custodian machine, replace the signed partner list and restart to apply.
     Partners {
         #[arg(long)]
@@ -832,11 +868,19 @@ enum Command {
         config: Option<PathBuf>,
         #[arg(long)]
         restored: bool,
+        /// Say what a restored copy may miss, or accept it by the code shown before, and exit.
+        #[arg(long, value_name = "CODE", num_args = 0..=1, default_missing_value = "")]
+        accept_loss: Option<String>,
         /// Announce over mDNS that a sequencer is present on this network and how to reach it.
         #[arg(long)]
         announce_lan: bool,
+        /// Start nothing. Print the version and settings of every PostgreSQL server the
+        /// configuration names, as it runs now, for the deployment's records.
+        #[cfg(feature = "postgres")]
+        #[arg(long, requires = "config", conflicts_with_all = ["restored", "accept_loss", "announce_lan"])]
+        describe_postgres: bool,
         /// Internal authenticated enrollment broker role.
-        #[arg(long, hide = true, conflicts_with_all = ["config", "restored", "announce_lan"])]
+        #[arg(long, hide = true, conflicts_with_all = ["config", "restored", "accept_loss", "announce_lan"])]
         enrollment_child: bool,
         /// Internal lifetime binding for the daemon's embedded broker child.
         #[cfg(target_os = "linux")]
@@ -1430,6 +1474,8 @@ fn execute(cli: Cli) -> Result<()> {
                 RecoveryStep::Object { state_dir, remove } => {
                     rtkd_core::appeal::object_here(&state_dir, remove).await
                 }
+                RecoveryStep::Veto {signer,principal,digest} => rtkd_core::recovery::veto_with_signer(&signer,principal,&digest).await,
+                RecoveryStep::ChangeByControllers {state_dir,controller} => rtkd_core::recovery::change_by_controllers(&state_dir,&controller).await,
                 RecoveryStep::Change {
                     sealed,
                     next_signer,
@@ -2039,7 +2085,10 @@ fn execute(cli: Cli) -> Result<()> {
         Command::Broker {
             config: Some(config),
             restored,
+            accept_loss,
             announce_lan,
+            #[cfg(feature = "postgres")]
+            describe_postgres,
             parent_stdin,
             ..
         } => {
@@ -2057,6 +2106,22 @@ fn execute(cli: Cli) -> Result<()> {
                         service_error(error)
                     };
                     let config = rtk_broker::BrokerConfig::load(&config).map_err(failed)?;
+                    #[cfg(feature = "postgres")]
+                    if describe_postgres {
+                        let servers = config.describe_postgres().await.map_err(service_error)?;
+                        let record = serde_json::json!({
+                            "at": rtk_env::Clock::now(&rtk_env::SystemClock),
+                            "rtkd": env!("CARGO_PKG_VERSION"),
+                            "postgres": servers,
+                        });
+                        println!("{record:#}");
+                        return Ok(());
+                    }
+                    if let Some(code) = accept_loss {
+                        return server::accept_loss(&config, restored, &code)
+                            .await
+                            .map_err(failed);
+                    }
                     if announce_lan && config.server.client_ca.is_none() {
                         // §5.1: a sequencer found on a local network is reached over mutual TLS.
                         return Err(Error::refused(
@@ -2101,7 +2166,7 @@ fn execute(cli: Cli) -> Result<()> {
             }
             #[cfg(not(feature = "broker"))]
             {
-                let _ = (config, restored, announce_lan, parent_stdin);
+                let _ = (config, restored, accept_loss, announce_lan, parent_stdin);
                 Err(Error::refused(
                     Outcome::CapabilityAbsent,
                     "broker feature is disabled",
@@ -2555,6 +2620,19 @@ async fn remote_custodian(step: RemoteStep) -> Result<()> {
             key_file,
         } => remote_host::restore(&state_dir, &backup, &key_file),
         RemoteStep::Disconnect { state_dir } => remote_host::disconnect(&state_dir),
+        RemoteStep::Bridge {
+            state_dir,
+            platform,
+            principal,
+            accounts,
+            destinations,
+        } => {
+            let ProcessRole::Bridge(platform) = ProcessRole::parse(&["bridge".into(), platform])?
+            else {
+                unreachable!("parsed bridge")
+            };
+            remote_host::bridge(&state_dir, platform, principal, accounts, destinations)
+        }
         RemoteStep::Partners {
             state_dir,
             partner_orgs,
@@ -2972,6 +3050,16 @@ async fn run(
             .configure_operational_defaults(config.operational().clone())
             .await
             .map_err(service_error)?;
+        endpoint
+            .endpoint()
+            .configure_security_bounds(config.security_bounds()?)
+            .await
+            .map_err(service_error)?;
+        endpoint
+            .endpoint()
+            .configure_release_signers(config.release_signers().to_vec())
+            .await
+            .map_err(service_error)?;
         rtkd_core::consent::apply(&endpoint, &endpoint, config.consent()).await?;
         // As its org's identity authority, the daemon verifies a human's passkey assertions for
         // its configured WebAuthn relying party (§4.2); without one it enrolls no human.
@@ -3005,6 +3093,12 @@ async fn run(
         .await?;
         agents
             .configure_operational_defaults(config.operational())
+            .await?;
+        agents
+            .configure_security_bounds(config.security_bounds()?)
+            .await?;
+        agents
+            .configure_release_signers(config.release_signers())
             .await?;
         let delegates = rtkd_core::delegates::Delegates::default();
         delegates.open(&state_dir, &endpoint, &agents).await?;
@@ -3079,8 +3173,9 @@ async fn run(
         // space (PRD §6.11, §17.6). Every other daemon delivers its own notify registrations and
         // runs the attaching principal's side of its bridges.
         #[cfg(feature = "notify")]
-        let (notify, bridges, webhooks, bridge_service) = match bridge {
+        let (notify, bridges, webhooks, for_agents, bridge_service) = match bridge {
             Some(role) => (
+                None,
                 None,
                 None,
                 None,
@@ -3099,6 +3194,10 @@ async fn run(
                     context.clone(),
                 )),
                 Some(rtkd_core::webhooks::WebhookWorker::start(
+                    context.clone(),
+                    custodian_peer.clone(),
+                )),
+                Some(rtkd_core::agent_services::AgentServices::start(
                     context.clone(),
                     custodian_peer,
                 )),
@@ -3362,6 +3461,9 @@ async fn run(
         }
         #[cfg(feature = "notify")]
         {
+            if let Some(for_agents) = for_agents {
+                for_agents.shutdown().await;
+            }
             if let Some(notify) = notify {
                 notify.shutdown().await;
             }

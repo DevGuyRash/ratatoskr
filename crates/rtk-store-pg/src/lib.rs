@@ -122,6 +122,55 @@ impl Drop for TransactionClient {
     }
 }
 
+/// What a running server says of itself, for the inventory of a deployment (§22.2).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct ServerDescription {
+    /// `server_version`, with the distributor's suffix.
+    pub version: String,
+    /// Every setting this role may read, as the server runs it. One that can carry a credential
+    /// is named without its value.
+    pub settings: std::collections::BTreeMap<String, String>,
+}
+
+/// Stands for the value of a setting that can carry a credential.
+pub const WITHHELD: &str = "withheld";
+
+/// Whether the value may hold a password: connection strings, commands, and what an extension
+/// this program does not know keeps there.
+fn may_hold_a_credential(name: &str) -> bool {
+    name.contains("conninfo") || name.ends_with("_command") || name.contains('.')
+}
+
+/// Ask the server behind `pool` for its version and settings.
+pub async fn describe_server(pool: &Pool) -> StoreResult<ServerDescription> {
+    let client = checked_client(pool).await?;
+    // `reset_val`: this session has changed some for itself.
+    let rows = client
+        .query(
+            "SELECT name, COALESCE(reset_val, setting, '') FROM pg_settings",
+            &[],
+        )
+        .await
+        .map_err(pg_error)?;
+    let settings = rows
+        .iter()
+        .map(|row| {
+            let (name, value) = (row.get::<_, String>(0), row.get::<_, String>(1));
+            let value = if may_hold_a_credential(&name) && !value.is_empty() {
+                WITHHELD.to_owned()
+            } else {
+                value
+            };
+            (name, value)
+        })
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let version = settings
+        .get("server_version")
+        .cloned()
+        .ok_or_else(|| StoreError::Invalid("PostgreSQL did not say its version".into()))?;
+    Ok(ServerDescription { version, settings })
+}
+
 /// A topology observation used during startup checks.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Topology {
@@ -2072,7 +2121,12 @@ async fn checked_client(pool: &Pool) -> StoreResult<Pooled> {
     }
     client
         .batch_execute(
-            "SET synchronous_commit=on; SET default_transaction_isolation='read committed'",
+            // §25 C3: a stuck transaction holds its space's row lock. The role's own limit counts;
+            // where it has none, this one does. An older server has no such setting and is refused
+            // for its version.
+            "SET synchronous_commit=on; SET default_transaction_isolation='read committed';
+             SELECT set_config('transaction_timeout', '10min', false)
+             WHERE current_setting('transaction_timeout', true) = '0'",
         )
         .await
         .map_err(pg_error)?;

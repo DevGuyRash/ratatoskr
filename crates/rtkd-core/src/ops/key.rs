@@ -20,15 +20,11 @@ pub(super) async fn dispatch(
             ) {
                 return Err(Error::malformed("key binding statement"));
             }
-            // It would say that this key recovers the principal, and none but the code does.
-            if matches!(
-                &statement.statement.body,
-                rtk_proto::ControllerStatementBody::RoleBinding(binding)
-                    if binding.role == rtk_proto::BindingRole::RecoverySigner
-            ) {
-                return Err(Error::refused(
-                    Outcome::CapabilityAbsent,
-                    "An independent recovery role is unavailable. Use rtkd recovery change --next-signer for an Ed25519 PKCS#11 signer or rtkd recovery seal for a FIDO2 key.",
+            if matches!(&statement.statement.body, rtk_proto::ControllerStatementBody::RoleBinding(binding)
+                if binding.role == rtk_proto::BindingRole::RecoverySigner && !matches!(binding.key, rtk_proto::KeyMaterial::OpenPgp{..} | rtk_proto::KeyMaterial::ExternalEd25519(_) | rtk_proto::KeyMaterial::CloudKms{..}))
+            {
+                return Err(Error::denied(
+                    "choose OpenPGP or a hardware signing key for the recovery role",
                 ));
             }
             let evidence = input
@@ -89,6 +85,11 @@ pub(super) async fn views(
     Option<rtk_authority::ExternalStatus>,
 )> {
     let endpoint = runtime.endpoint();
+    let polling = endpoint
+        .security_bounds()
+        .await
+        .map_err(domain)?
+        .external_key_status_polling();
     let remote = if principal == runtime.principal() {
         None
     } else {
@@ -219,7 +220,7 @@ pub(super) async fn views(
             forges: Vec::new(),
             passkey: binding.attestation().passkey_kind(),
             checked_at: binding.status_high_water(),
-            polling: rtk_types::defaults::EXTERNAL_KEY_STATUS_POLLING,
+            polling,
         });
     }
     let now = endpoint.now();

@@ -16,18 +16,33 @@ pub const LINK_GUIDE: &str = "ratatoskr-link";
 
 pub const DIRECT_FETCH_DISCLOSURE: &str = "The host sees the fetch IP.";
 
+/// The same for a read through a relay somebody entered by hand (§25 A4). It hides nothing that
+/// anybody vouches for, and whoever reads this can tell it from a read without a relay.
+pub const USER_SET_DISCLOSURE: &str = "The host sees the fetch IP. Relay: user-set. It was entered by hand and is on no signed list, so nobody vouches that it hides you.";
+
 pub struct DirectFetchNotice {
     origin: Origin,
+    text: &'static str,
 }
 pub struct DirectFetchPermit {
     pub(crate) origin: Origin,
 }
 impl DirectFetchNotice {
     pub fn new(origin: Origin) -> Self {
-        Self { origin }
+        Self {
+            origin,
+            text: DIRECT_FETCH_DISCLOSURE,
+        }
+    }
+    #[cfg(feature = "ohttp")]
+    fn through_a_relay_of_the_user(origin: Origin) -> Self {
+        Self {
+            origin,
+            text: USER_SET_DISCLOSURE,
+        }
     }
     pub fn text(&self) -> &'static str {
-        DIRECT_FETCH_DISCLOSURE
+        self.text
     }
     /// Call only after the CLI/UI has displayed this notice, or the local API caller
     /// has acknowledged a response containing it.
@@ -152,7 +167,13 @@ impl UnauthenticatedClient {
                     protection: FetchProtection::ObliviousConditional,
                 });
             }
-            let permit = disclose(DirectFetchNotice::new(request.destination.origin().clone()))?;
+            let origin = request.destination.origin().clone();
+            let user_set = relay.protection() == RelayProtection::UserSet;
+            let permit = disclose(if user_set {
+                DirectFetchNotice::through_a_relay_of_the_user(origin)
+            } else {
+                DirectFetchNotice::new(origin)
+            })?;
             if &permit.origin != request.destination.origin() {
                 return Err(Error::new(ErrorKind::DirectFetchDisclosureRequired));
             }
@@ -169,7 +190,7 @@ impl UnauthenticatedClient {
                 .await?;
             return Ok(FetchResponse {
                 response,
-                protection: if relay.protection() == RelayProtection::UserSet {
+                protection: if user_set {
                     FetchProtection::UserSet
                 } else {
                     FetchProtection::Direct

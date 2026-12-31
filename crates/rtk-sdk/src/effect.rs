@@ -34,6 +34,7 @@ use rtk_delivery::{
     LookupResult, ReconcilerDecision, RecoveryAction, SignerBinding, classify_operation,
 };
 use rtk_net::{Destination, HttpRequest, Limits, Network, SendProgress};
+use rtk_proto::custody::bound_target;
 use rtk_proto::{
     ApprovalDigest, AttemptEvent, AttemptRecord, ControlPayload, DisclosedObject, DisclosureIntent,
     DisclosurePath, EvidenceEvent, ExtKey, LedgerId, OutcomeRecord, OutcomeStatus, Payload,
@@ -56,6 +57,7 @@ use crate::store::kind;
 
 pub(crate) mod replay;
 mod settlement;
+pub(crate) mod steps;
 pub(crate) use settlement::EXTENSION_TARGET_CONTROL;
 pub(crate) mod source;
 pub use settlement::Shown;
@@ -219,6 +221,18 @@ pub trait ExternalSystem: Send + Sync {
         _args: &[u8],
     ) -> Result<Option<rtk_proto::WebhookEvidence>> {
         Ok(None)
+    }
+    /// The exact use of a secret the call will make, by the digest its custodian computes
+    /// ([`crate::secret_driver::bound::uses`]). The attempt commits to it before the call, and the
+    /// custodian admits no other use under that attempt (§7.11 step 4). `ledger` is the disclosure
+    /// this attempt is to make.
+    fn uses(
+        &self,
+        _ledger: Option<LedgerId>,
+        _op: &str,
+        _args: &[u8],
+    ) -> impl Future<Output = Option<[u8; 32]>> + Send {
+        async { None }
     }
     /// Signed lookup prefix for a public extension result that the daemon must finish
     /// even after the invocation ends (§16.4). Other adapters own their own completion.
@@ -450,6 +464,12 @@ struct AttemptLog {
     record_position: Option<Seq>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     commit: Option<rtk_crypto::Signature>,
+    /// The target the attempt's commitment names: the custodian opens it (§7.11).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    target: Option<String>,
+    /// The exact use of a secret the current attempt committed to with that target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    uses: Option<[u8; 32]>,
     /// Every attempt ID used, in order.
     attempts: Vec<AttemptId>,
     /// The attempt whose one external call was started (the permit is taken once).
@@ -597,6 +617,7 @@ fn attempt_round(
     machine: &mut EffectMachine,
     for_attempt: Option<AttemptId>,
 ) -> Result<u64> {
+    let effect = machine.effect();
     // A decision can arrive both with its receipt and on a later replay,
     // after the signer lost authority. It advanced the key exactly once.
     let prefix = log_key(space, request);
@@ -609,7 +630,10 @@ fn attempt_round(
     );
     let mut epochs = Vec::new();
     for (_, record) in records {
-        if record.statement.resolution != Resolution::ConfirmedNotDone {
+        // A decision about one step says nothing of another.
+        if record.statement.resolution != Resolution::ConfirmedNotDone
+            || record.statement.effect_id != effect
+        {
             continue;
         }
         let device = record.statement.reconciler;
@@ -683,8 +707,13 @@ pub(crate) fn verify_local_permit(
     let mut machine = EffectMachine::new(permit.effect, permit.request, classify_operation(None)?)?;
     attempt_round(ctx, permit.space, permit.request, &mut machine, None)?;
     if machine.external_key(&secret) != permit.ext_key
-        || rtk_crypto::args_commitment(&secret, op, args, target, &permit.effect)?
-            != record.statement.args_commitment.0
+        || rtk_crypto::args_commitment(
+            &secret,
+            op,
+            args,
+            &bound_target(target, log.uses.as_ref()),
+            &permit.effect,
+        )? != record.statement.args_commitment.0
     {
         return Err(Outcome::PolicyDenied.into());
     }
@@ -753,6 +782,45 @@ pub(crate) fn local_attempt_event(
         AttemptEvent::new(record, log.disclosure, log.approvals)?,
         position,
     ))
+}
+
+/// The journal's receipt for one attempt of this device, and what its commitment was made with.
+#[derive(Clone)]
+pub(crate) struct JournaledAttempt {
+    pub event: AttemptEvent,
+    pub position: u64,
+    pub commit: rtk_crypto::Signature,
+    pub epoch: u64,
+    pub target: String,
+    pub uses: Option<[u8; 32]>,
+}
+pub(crate) fn receipt_of(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    request: RequestId,
+    attempt: AttemptId,
+) -> Result<Option<JournaledAttempt>> {
+    let Some(log) = read_log(ctx, &log_key(space, request))? else {
+        return Ok(None);
+    };
+    let (Some(record), Some(position), Some(commit), Some(target)) =
+        (log.record, log.record_position, log.commit, log.target)
+    else {
+        return Ok(None);
+    };
+    if !log.record_acked || record.statement.attempt_id != attempt {
+        return Ok(None);
+    }
+    let mut machine = EffectMachine::new(log.effect, request, classify_operation(None)?)?;
+    let epoch = attempt_round(ctx, space, request, &mut machine, Some(attempt))?;
+    Ok(Some(JournaledAttempt {
+        event: AttemptEvent::new(record, log.disclosure, log.approvals)?,
+        position: position.0,
+        commit,
+        epoch,
+        target,
+        uses: log.uses,
+    }))
 }
 
 const EFFECT_RECEIPT: &str = "effect-receipt";
@@ -1058,6 +1126,8 @@ impl EffectRunner {
                         record_acked: false,
                         record_position: None,
                         commit: None,
+                        target: None,
+                        uses: None,
                         attempts: Vec::new(),
                         call_started: None,
                         not_sent: None,
@@ -1165,6 +1235,10 @@ impl EffectRunner {
     /// history-only import), its burn state under the retention gate, the automation pause, the
     /// claim fence and lease, the deadline, the restore and regression state.
     async fn checks(&self, held: &RequestRecord, log: &AttemptLog) -> Result<EffectChecks> {
+        self.checks_of(held, log.evidence_gap).await
+    }
+
+    async fn checks_of(&self, held: &RequestRecord, gap: bool) -> Result<EffectChecks> {
         let message = held.message();
         let request_id = held.request_id();
         let decided = self
@@ -1219,7 +1293,7 @@ impl EffectRunner {
             claim_generation: claim.generation,
             lease_expires: claim.expires(),
             deadline: held.deadline,
-            evidence_complete: !resync && !log.evidence_gap,
+            evidence_complete: !resync && !gap,
             broker_regressed: self.endpoint.broker_regressed(),
         })
     }
@@ -1559,41 +1633,55 @@ impl EffectRunner {
         let target = extension
             .as_ref()
             .map_or_else(|| system.target().to_owned(), |contract| contract.target());
+        // A copy outside the journal counts only for this exact operation (§10.3).
+        // Recompute its use with its own disclosure, even when another executor made it.
+        let mut copies = self.attempt_copies(log.effect, request, complete).await?;
+        if !complete && !copies.is_empty() {
+            let args = self.args(space, request).await?;
+            let mut matching = Vec::new();
+            for record in copies {
+                let uses = system
+                    .uses(record.statement.disclosure_ref, &held.op, args.as_slice())
+                    .await;
+                let expected = rtk_crypto::args_commitment(
+                    &effect_key,
+                    &held.op,
+                    args.as_slice(),
+                    &*bound_target(&target, uses.as_ref()),
+                    &log.effect,
+                )?;
+                if record.statement.args_commitment.0 == expected {
+                    matching.push(record);
+                }
+            }
+            copies = matching;
+        }
         // Neither an older record of this device nor a resolution for an earlier attempt says
         // anything about what another device attempted since. A log with neither is recovered from
         // the known attempts below.
         if log.record.is_some() || !log.resolutions.is_empty() {
-            let args = self.args(space, request).await?;
-            let expected = rtk_crypto::args_commitment(
-                &effect_key,
-                &held.op,
-                args.as_slice(),
-                target.as_str(),
-                &log.effect,
-            )?;
-            let mut known = self.attempt_copies(log.effect, request, complete).await?;
-            // As below: a copy that is not in the journal counts only for this very operation.
-            known.retain(|record| complete || record.statement.args_commitment.0 == expected);
-            let mut held_log = log.clone();
-            log = self
+            (log, copies) = self
                 .endpoint
                 .run(move |ctx| {
-                    if take_over_latest(ctx, &mut held_log, &known)? {
-                        held_log.evidence_gap = !complete;
-                        persist_log(ctx, &mut held_log)?;
+                    if take_over_latest(ctx, &mut log, &copies)? {
+                        log.evidence_gap = !complete;
+                        persist_log(ctx, &mut log)?;
                     }
-                    Ok(held_log)
+                    Ok((log, copies))
                 })
                 .await?;
         }
         if let Some(record) = &log.record {
             let args = self.args(space, request).await?;
+            log.uses = system
+                .uses(record.statement.disclosure_ref, &held.op, args.as_slice())
+                .await;
             if record.statement.args_commitment.0
                 != rtk_crypto::args_commitment(
                     &effect_key,
                     &held.op,
                     args.as_slice(),
-                    target.as_str(),
+                    &*bound_target(&target, log.uses.as_ref()),
                     &log.effect,
                 )?
             {
@@ -1725,7 +1813,7 @@ impl EffectRunner {
                     &signer,
                     &run.held.op,
                     args.as_slice(),
-                    target.as_str(),
+                    &*bound_target(&target, log.uses.as_ref()),
                     evidence_complete,
                     &run.effect_key,
                 )?;
@@ -1734,21 +1822,6 @@ impl EffectRunner {
 
             // Nothing journaled by this executor: another executor's sealed attempt copies, or no
             // evidence at all.
-            let mut copies = self.attempt_copies(log.effect, request, complete).await?;
-            if !complete {
-                // Copies are a fallback, not evidence of journal equivocation (§10.3).
-                // A member can sign arbitrary bytes, even while holding a claim. Only a
-                // commitment to this actual operation can inform recovery of its effect.
-                let args = self.args(space, request).await?;
-                let expected = rtk_crypto::args_commitment(
-                    &run.effect_key,
-                    &run.held.op,
-                    args.as_slice(),
-                    target.as_str(),
-                    &log.effect,
-                )?;
-                copies.retain(|record| record.statement.args_commitment.0 == expected);
-            }
             if !copies.is_empty() {
                 let copies = self
                     .endpoint
@@ -1772,6 +1845,13 @@ impl EffectRunner {
                 }
                 for record in &copies {
                     let signer = self.binding(record.statement.executor, record).await?;
+                    log.uses = system
+                        .uses(
+                            record.statement.disclosure_ref,
+                            &run.held.op,
+                            args.as_slice(),
+                        )
+                        .await;
                     // Only the authenticated complete replay can establish completeness.
                     action = machine.recover(
                         record.clone(),
@@ -1779,7 +1859,7 @@ impl EffectRunner {
                         &signer,
                         &run.held.op,
                         args.as_slice(),
-                        target.as_str(),
+                        &*bound_target(&target, log.uses.as_ref()),
                         complete,
                         &run.effect_key,
                     )?;
@@ -2294,6 +2374,7 @@ impl EffectRunner {
                 records.push(record);
             }
         }
+        records.extend(steps::attempts(ctx, space, request)?);
         let mut positions = Vec::with_capacity(records.len());
         for record in records {
             let position = ctx.tx.get::<Seq>(
@@ -2542,9 +2623,10 @@ impl EffectRunner {
                 .and_then(|log| log.record),
         );
         self.endpoint
-            .run(move |ctx| {
-                Ok(latest_of(ctx, space, request, &prior)?
-                    .map(|record| record.statement.attempt_id))
+            .run(move |ctx| match latest_of(ctx, space, request, &prior)? {
+                Some(record) => Ok(Some(record.statement.attempt_id)),
+                // A request carried out in steps has none of its own.
+                None => steps::open(ctx, space, request),
             })
             .await
     }
@@ -2564,11 +2646,19 @@ impl EffectRunner {
     ) -> Result<()> {
         let held = self.request_record(space, request).await?;
         let me = self.endpoint.device();
+        let attempt_id = attempt.unwrap_or(NO_ATTEMPT);
         let effect = self
             .endpoint
-            .run(move |ctx| crate::outbound::effect_id(ctx.tx, space, request))
+            .run(move |ctx| {
+                let step = steps::attempts(ctx, space, request)?
+                    .into_iter()
+                    .find(|record| record.statement.attempt_id == attempt_id);
+                match step {
+                    Some(record) => Ok(record.statement.effect_id),
+                    None => crate::outbound::effect_id(ctx.tx, space, request),
+                }
+            })
             .await?;
-        let attempt_id = attempt.unwrap_or(NO_ATTEMPT);
         // The machine checks the record against the effect it resolves.
         let descriptor = self.endpoint.inner.registry.resolve(&held.op);
         let settings = self.endpoint.operational_defaults().await?;
@@ -2852,6 +2942,7 @@ fn contradicts(
         earlier.attempt_id == attempt
             || earlier.attempt_id == NO_ATTEMPT
             || earlier.resolution != Resolution::ConfirmedNotDone
+                && !steps::is_step(space, request, earlier.attempt_id, earlier.effect_id)
     }))
 }
 
@@ -2943,7 +3034,13 @@ pub(crate) fn apply_reconciliation(
     }
     let decision = &record.statement;
     if crate::request::load(ctx.tx, space, decision.request_id)?.is_some()
-        && decision.effect_id != crate::outbound::effect_id(ctx.tx, space, decision.request_id)?
+        && !steps::belongs(
+            ctx,
+            space,
+            decision.request_id,
+            decision.attempt_id,
+            decision.effect_id,
+        )?
     {
         return Err(Outcome::PolicyDenied.into());
     }
@@ -2987,12 +3084,19 @@ pub(crate) fn apply_reconciliation(
     {
         return Err(Outcome::PolicyDenied.into());
     }
-    crate::coordination::reconciled(
-        ctx,
+    if !steps::is_step(
         space,
-        record.statement.request_id,
-        record.statement.resolution,
-    )?;
+        decision.request_id,
+        decision.attempt_id,
+        decision.effect_id,
+    ) {
+        crate::coordination::reconciled(
+            ctx,
+            space,
+            record.statement.request_id,
+            record.statement.resolution,
+        )?;
+    }
     replay::changed(ctx.tx, space, decision.request_id);
     ctx.tx.put(kind::RECONCILIATION, &storage, record)?;
     crate::label_state::record_event(ctx, space, &EvidenceEvent::Reconciliation(record.clone()))
@@ -3017,7 +3121,13 @@ pub(crate) fn receive_attempt_copy(
 ) -> Result<()> {
     let record = &attempt.statement;
     if record.executor != sender
-        || record.effect_id != crate::outbound::effect_id(ctx.tx, space, record.request_id)?
+        || !steps::belongs(
+            ctx,
+            space,
+            record.request_id,
+            record.attempt_id,
+            record.effect_id,
+        )?
     {
         return Ok(());
     }
@@ -3573,11 +3683,20 @@ impl<S: ExternalSystem> Run<'_, S> {
                 .system
                 .webhook_evidence(intent.ledger_id, args.as_slice())?;
         }
+        let uses = self
+            .system
+            .uses(
+                disclosure.as_ref().map(|d| d.ledger_id),
+                &self.held.op,
+                args.as_slice(),
+            )
+            .await;
+        let target = bound_target(self.target, uses.as_ref());
         let args_commitment = rtk_proto::ArgsCommitment(rtk_crypto::args_commitment(
             &self.effect_key,
             &self.held.op,
             args.as_slice(),
-            self.target,
+            &target,
             &log.effect,
         )?);
         let record = AttemptRecord {
@@ -3603,7 +3722,7 @@ impl<S: ExternalSystem> Run<'_, S> {
             &self.effect_key,
             &self.held.op,
             args.as_slice(),
-            self.target,
+            &*target,
             &checks,
             now,
         )?;
@@ -3639,6 +3758,8 @@ impl<S: ExternalSystem> Run<'_, S> {
         log.disclosure = disclosure;
         log.approvals = approvals;
         log.commit = None;
+        log.target = Some(self.target.to_owned());
+        log.uses = uses;
         log.record_acked = false;
         log.call_started = None;
         log.goes_on();
@@ -3673,7 +3794,7 @@ impl<S: ExternalSystem> Run<'_, S> {
             &self.effect_key,
             &self.held.op,
             args.as_slice(),
-            self.target,
+            &*bound_target(self.target, log.uses.as_ref()),
             &checks,
             self.endpoint().now(),
         )?;
@@ -4081,7 +4202,7 @@ impl<S: ExternalSystem> Run<'_, S> {
             &signer,
             &self.held.op,
             args.as_slice(),
-            self.target,
+            &*bound_target(self.target, log.uses.as_ref()),
             evidence_complete,
             &self.effect_key,
         )?;
@@ -4803,6 +4924,12 @@ impl Endpoint {
                 let of_effect = records
                     .iter()
                     .filter(|record| record.statement.effect_id == effect);
+                // No step takes the place of another, so each is a question of its own.
+                let steps = records.iter().filter(|record| {
+                    let attempt = &record.statement;
+                    held.op == steps::STEPPED
+                        && steps::is_step(id, *request, attempt.attempt_id, attempt.effect_id)
+                });
                 let gap = replayed && missing_attempt(ctx, id, *request, effect)?;
                 let mut ordered = Vec::new();
                 let mut candidates = Vec::new();
@@ -4824,6 +4951,7 @@ impl Endpoint {
                     }
                 }
                 candidates.extend(latest_of(ctx, id, *request, ordered)?);
+                candidates.extend(steps);
                 let settled = resolutions(ctx, id, *request)?;
                 for candidate in candidates {
                     let attempt = &candidate.statement;
@@ -4855,10 +4983,15 @@ impl Endpoint {
                     }
                     if !gap
                         && outcome.is_none()
-                        && held.claim.as_ref().is_some_and(|claim| {
-                            claim.generation == attempt.claim_generation
-                                && claim.expires() > ctx.now
-                        })
+                        // Of its own steps this device knows whether they still go on.
+                        && if attempt.effect_id != effect && attempt.executor == ctx.inner.device {
+                            steps::under_way(ctx, attempt.attempt_id)
+                        } else {
+                            held.claim.as_ref().is_some_and(|claim| {
+                                claim.generation == attempt.claim_generation
+                                    && claim.expires() > ctx.now
+                            })
+                        }
                     {
                         inbox.in_progress += 1;
                         continue;
@@ -5148,6 +5281,11 @@ fn attempts_of(
             }
         }
     }
+    attempts.extend(
+        steps::attempts(ctx, space, request)?
+            .iter()
+            .map(|record| record.statement.attempt_id),
+    );
     attempts.extend(
         local
             .filter(|log| log.record_acked)

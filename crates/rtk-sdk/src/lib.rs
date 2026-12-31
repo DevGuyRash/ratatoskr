@@ -106,6 +106,7 @@ pub use availability::{Availability, MemberAvailability, QuietHoursShown};
 mod authority;
 mod backup;
 mod blocks;
+pub use blocks::BLOCK_ACTIONS;
 mod bridge_approval;
 mod bridge_support;
 mod budget;
@@ -135,6 +136,7 @@ mod contradiction_notice;
 mod coordination;
 mod credential_renewal;
 mod custodian_kt;
+mod custody_evidence;
 mod declaration;
 mod delegate;
 mod departure;
@@ -214,7 +216,7 @@ mod link_refusal;
 pub mod links;
 mod org_handles;
 pub use label_state::{LabelStateSnapshot, SpaceInventories};
-pub use org_handles::HandleChange;
+pub use org_handles::{HandleChange, SuccessorIdentity};
 pub mod local_broker;
 mod local_delegate;
 mod mention;
@@ -343,8 +345,9 @@ pub use client::{
     SessionStep,
 };
 pub use conformance::{ReleaseTrust, VerifiedRelease};
-pub use contradiction::{Acknowledge, Fork, Regression, Trouble};
+pub use contradiction::{Acknowledge, EVIDENCE_CONFLICT, Fork, Regression, Trouble};
 pub use contradiction_notice::{ContradictionNotice, StoppedSpace};
+pub use custody_evidence::AuthorityChanges;
 pub use declaration::{DeviceKeys, IssuedPosture};
 pub use delegate::{
     DelegateAttribution, DelegateContext, DelegateRequestInfo, DelegatedEndpoint, GATEWAY_READ,
@@ -354,6 +357,7 @@ pub use derivation::{
     DerivedContent, ExportSelection, ExportSystem, ProjectionCopy, ProjectionManifest,
 };
 pub use dispatch::{Dispatched, InboxEntry, InboxState, SealedBodyView, WakeLimits};
+pub use effect::steps::{Step, Steps, Unsettled};
 pub use effect::{
     CLAIM_LEASE, CallResult, Disclosure, DisclosureEvidence, EffectOutcome, EffectPermit,
     EffectRunner, EffectStanding, EffectTarget, ExternalDeclaration, ExternalResponse,

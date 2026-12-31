@@ -1001,6 +1001,10 @@ async fn wakes(env: Env) {
         let spec = Spec::text().wake(WakeLevel::Urgent, [reader_id.principal]);
         let accepted: SendAccepted =
             open_or_refusal(&send(&mut owner, space, &spec, &[i]).await).unwrap();
+        assert_eq!(
+            accepted.annotation.statement.wake_granted,
+            WakeLevel::Urgent
+        );
         outcomes.push(accepted.wake.clone());
         last = accepted.annotation.statement.seq.0;
     }
@@ -1716,6 +1720,28 @@ async fn quorums(env: Env) {
     open_or_refusal::<SendAccepted>(&send(&mut owner, space, &request, b"work").await).unwrap();
     let claimed = watch(3, QuorumTarget::Request(request.request), 1);
     let unclaimed = watch(4, QuorumTarget::Request(request.request), 2);
+    let siblings = watch(5, QuorumTarget::Children(request.request), 2);
+    let mut first = Client::connect(broker.addr, &env.ca, &ids[1]).await;
+    let mut arrived = BTreeSet::new();
+    for client in [&mut first, &mut second] {
+        let mut child = Spec::request(EffectClass::E1);
+        child.parent = Some((
+            request.request,
+            rtk_proto::AncestryDigest::root(&space, &request.request),
+            0,
+        ));
+        open_or_refusal::<SendAccepted>(&send(&mut owner, space, &child, b"part").await).unwrap();
+        let take = Spec::claim(child.request, StateChange::Claim, Generation(1));
+        open_or_refusal::<SendAccepted>(&send(client, space, &take, b"mine").await).unwrap();
+        arrived.insert(client.id.principal);
+        assert_eq!(state(&mut owner, &siblings).await.unwrap().arrived, arrived);
+    }
+    // Both child leases are still live. Neither one counts as a claim of the parent.
+    assert_eq!(
+        state(&mut owner, &siblings).await.unwrap().decision,
+        QuorumDecision::Fired
+    );
+    first.close().await;
     for watch in [&claimed, &unclaimed] {
         assert_eq!(
             state(&mut second, watch).await.unwrap().decision,
@@ -2470,6 +2496,29 @@ async fn delivery_service(env: Env) {
     let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
     let (space, _) = space_with(&mut alice, &mut [&mut bob]).await;
 
+    // A public external commit has exactly one permitted use at the sequencer (§4.6).
+    let mut disabled = commit(&alice_id, space, 1, Generation(1), &[], &[]);
+    external_commit(&mut disabled, 1);
+    assert_eq!(refused(&alice.call(&disabled).await), Outcome::PolicyDenied);
+    let enabled = SpaceId::from_bytes(random16());
+    let mut policy = SpacePolicy::new_private(alice_id.principal);
+    policy.external_rejoin = true;
+    let made = alice
+        .call(&SpaceCreate {
+            space: enabled,
+            epoch: 0,
+            policy,
+            retention: None,
+        })
+        .await;
+    open_or_refusal::<SpaceCreated>(&made).unwrap();
+    let mut adding = commit(&alice_id, enabled, 0, Generation(1), &[&bob_id], &[]);
+    external_commit(&mut adding, 0);
+    assert_eq!(refused(&alice.call(&adding).await), Outcome::PolicyDenied);
+    let mut returned = commit(&alice_id, enabled, 0, Generation(1), &[], &[]);
+    external_commit(&mut returned, 0);
+    open_or_refusal::<SendAccepted>(&alice.call(&returned).await).unwrap();
+
     // Two members commit in the same epoch (path updates, which need no right): the broker
     // sequences one, and the other was framed in an epoch that has ended.
     let by_alice = commit(&alice_id, space, 1, Generation(1), &[], &[]);
@@ -3030,6 +3079,7 @@ async fn ingest_in(env: Env, closed: bool) {
             origin: "https://localhost".into(),
             key: None,
             expires: now().saturating_add(DurationMs::from_hours(1)),
+            published: None,
         })
     };
     let declare = declaration(id);

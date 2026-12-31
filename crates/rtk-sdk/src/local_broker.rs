@@ -72,6 +72,57 @@ pub fn independent_journals(directory: &Path) -> bool {
     directory.join(JOURNAL).is_file()
 }
 
+/// The identity the broker serves with, and the one its clients already accept in its place (§4.9).
+const TLS: &str = "tls";
+const NEXT_TLS: &str = "tls-next";
+/// The files of an identity. The private key the broker reads comes last: while it is missing, the
+/// identity is not finished.
+const TLS_FILES: [&str; 4] = [".der", ".pem", "-key.der", "-key.pem"];
+
+/// Keep two TLS identities in the directory. Removing `tls-key.pem` retires the first: the second
+/// takes its place at the next start, and another is made to follow it.
+fn tls_identities(directory: &Path) -> Result<()> {
+    let present = |name: String| directory.join(name).try_exists().map_err(io);
+    if !present(format!("{TLS}-key.pem"))? {
+        if present(format!("{NEXT_TLS}-key.pem"))? {
+            for file in TLS_FILES {
+                let next = directory.join(format!("{NEXT_TLS}{file}"));
+                // Moved already, where the last start ended in between.
+                if next.try_exists().map_err(io)? {
+                    std::fs::rename(next, directory.join(format!("{TLS}{file}"))).map_err(io)?;
+                }
+            }
+        } else {
+            new_identity(directory, TLS)?;
+        }
+    }
+    if !present(format!("{TLS}.der"))? || !present(format!("{TLS}.pem"))? {
+        return Err(Outcome::TargetUnavailable.into());
+    }
+    if !present(format!("{NEXT_TLS}-key.pem"))? {
+        new_identity(directory, NEXT_TLS)?;
+    }
+    Ok(())
+}
+
+fn new_identity(directory: &Path, name: &str) -> Result<()> {
+    let generated = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()])
+        .map_err(|_| SdkError::Outcome(Outcome::Failed))?;
+    let pem_key = zeroize::Zeroizing::new(generated.signing_key.serialize_pem());
+    let der_key = zeroize::Zeroizing::new(generated.signing_key.serialize_der());
+    let [der, pem, key_der, key_pem] =
+        TLS_FILES.map(|file| directory.join(format!("{name}{file}")));
+    std::fs::write(der, generated.cert.der()).map_err(io)?;
+    std::fs::write(pem, generated.cert.pem()).map_err(io)?;
+    // Left by a start that ended before the identity was finished.
+    match std::fs::remove_file(&key_der) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(io(error)),
+        _ => {}
+    }
+    private_write(&key_der, &der_key)?;
+    private_write(&key_pem, pem_key.as_bytes())
+}
+
 /// Prepare a private, persistent TLS identity and the ordinary broker configuration. The
 /// caller launches the existing broker binary/role; no service logic is duplicated here.
 pub fn prepare(directory: &Path, anchor: TrustAnchor, port: u16) -> Result<()> {
@@ -79,22 +130,7 @@ pub fn prepare(directory: &Path, anchor: TrustAnchor, port: u16) -> Result<()> {
         return Err(Outcome::Malformed.into());
     }
     key(directory)?;
-    let cert = directory.join("tls.der");
-    let pem = directory.join("tls.pem");
-    let private = directory.join("tls-key.pem");
-    if !cert.try_exists().map_err(io)? {
-        let generated = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()])
-            .map_err(|_| SdkError::Outcome(Outcome::Failed))?;
-        let pem_key = zeroize::Zeroizing::new(generated.signing_key.serialize_pem());
-        let der_key = zeroize::Zeroizing::new(generated.signing_key.serialize_der());
-        private_write(&private, pem_key.as_bytes())?;
-        private_write(&directory.join("tls-key.der"), &der_key)?;
-        std::fs::write(&pem, generated.cert.pem()).map_err(io)?;
-        std::fs::write(&cert, generated.cert.der()).map_err(io)?;
-    }
-    if !private.try_exists().map_err(io)? || !pem.try_exists().map_err(io)? {
-        return Err(Outcome::TargetUnavailable.into());
-    }
+    tls_identities(directory)?;
     std::fs::write(directory.join("trust.rce"), rtk_codec::to_vec(&anchor)?).map_err(io)?;
     let path = toml::Value::String(
         directory
@@ -279,7 +315,7 @@ fn private_write(path: &Path, bytes: &[u8]) -> Result<()> {
     file.sync_all().map_err(io)
 }
 
-/// Dial only this locally provisioned broker, with its private certificate trust and an
+/// Dial only this locally provisioned broker, pinned to its key and the one that follows it, and an
 /// exact internal-destination allowlist. No public-CA fallback or redirect is possible.
 pub fn connector(directory: &Path, port: u16, clock: Arc<dyn Clock>) -> Result<WssConnector> {
     let destination = rtk_net::Destination::parse(&format!("wss://127.0.0.1:{port}/v1/ws"))?;
@@ -296,10 +332,16 @@ pub fn connector(directory: &Path, port: u16, clock: Arc<dyn Clock>) -> Result<W
                 addresses: [std::net::Ipv4Addr::LOCALHOST.into()].into(),
             });
     }
-    let certificate = std::fs::read(directory.join("tls.der")).map_err(io)?;
+    let [active, next] = [TLS, NEXT_TLS]
+        .map(|name| std::fs::read(directory.join(format!("{name}{}", TLS_FILES[0]))).map_err(io));
+    let (active, next) = (active?, next?);
+    let pins = rtk_net::tls::SpkiPins::new(
+        rtk_net::tls::SpkiPin::from_certificate(&active)?,
+        vec![rtk_net::tls::SpkiPin::from_certificate(&next)?],
+    )?;
     let tls = rtk_net::tls::ClientTls::new(
-        rtk_net::tls::TrustRoots::Private(vec![certificate.into()]),
-        None,
+        rtk_net::tls::TrustRoots::Private(vec![active.into(), next.into()]),
+        Some(pins),
         None,
         clock,
     )?;
@@ -460,6 +502,7 @@ pub(crate) fn initial_policy(
         .extend(broker_rights(&crate::space::rights(
             &crate::space::LINK_RIGHTS,
         )));
+    policy.external_rejoin = record.group.external_rejoin;
     policy.lock = crate::space::admission_lock(&record.group);
     let mut policy = project_rights(ctx, record, &policy)?;
     // The initial notice precedes the first sealed admission-key distribution.
@@ -607,10 +650,24 @@ pub(crate) fn project_rights(
         }
     }
     let mut policy = base.with_departures(&departures);
+    if !policy.budgets.is_empty() {
+        let applied = ctx
+            .tx
+            .get::<rtk_types::Seq>(SPENDING_CHANGE, record.space.as_bytes())?;
+        if applied > policy.spend_through {
+            if crate::missed::lacks_a_withdrawal(ctx.tx, record.space)? {
+                return Err(Outcome::PolicyInputStale.into());
+            }
+            policy.spend_through = applied;
+        }
+    }
     policy.expires = expires;
     policy.wake_limits = wake_limits;
     Ok(policy)
 }
+
+/// High-water mark for a projection, never the cursor of an unrelated later message.
+pub(crate) const SPENDING_CHANGE: &str = "spending-authority-change";
 
 impl Endpoint {
     /// Bring the rights the space's sequencer enforces from the header in line with what the
@@ -630,6 +687,7 @@ impl Endpoint {
                     return Err(Outcome::PolicyInputStale.into());
                 };
                 let mut policy = project_rights(ctx, &record, &held)?;
+                crate::custody_evidence::anchor(ctx, &record, &mut policy)?;
                 if policy == held {
                     return Ok((None, false));
                 }

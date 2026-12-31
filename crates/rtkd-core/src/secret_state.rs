@@ -5,7 +5,7 @@ use rtk_crypto::{FileKeyStore, HpkeEnvelope, KeyStore, OsRng, X25519Secret};
 use rtk_custodian::protocol::{AcceptFacts, CreatorContext, GrantFacts};
 use rtk_proto::{CeremonyConfirmation, Proposal, SecretEnvelope, SecretPayload, Signed};
 use rtk_secrets::policy::{PolicyCredential, UsePolicy};
-use rtk_types::{HasOutcome, Outcome, SecretHandleId, Timestamp};
+use rtk_types::{DurationMs, HasOutcome, Outcome, SecretHandleId, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -204,6 +204,9 @@ const RECORDS: &str = "secret-policies";
 const RECEIVED: &str = "secret-received";
 /// The ends of this principal's own secrets, by handle ([`End`]).
 const ENDS: &str = "secret-ends";
+/// What the space of each secret has yet to be told of the signatures refused under it.
+#[cfg(feature = "notify")]
+const REJECTED: &str = "secret-rejected";
 /// Rotations awaiting their activation (§7.11 "rotate"): the active generation's record stays
 /// in place until the next one activates.
 const ROTATIONS: &str = "secret-rotations";
@@ -231,10 +234,36 @@ pub(crate) fn briefing_policy(state: &Path, handle: SecretHandleId) -> Result<Us
 pub(crate) fn save_received(state: &Path, received: &Received) -> Result<()> {
     save_in(state, RECEIVED, received.policy.handle, received)
 }
+#[cfg(feature = "notify")]
+pub(crate) fn rejected(state: &Path) -> impl Iterator<Item = Result<SecretHandleId>> {
+    handles(state, REJECTED)
+}
+#[cfg(feature = "notify")]
+pub(crate) fn load_rejected(
+    state: &Path,
+    handle: SecretHandleId,
+) -> Result<Option<crate::notify_worker::Rejections>> {
+    load_from(state, REJECTED, handle)
+}
+#[cfg(feature = "notify")]
+pub(crate) fn save_rejected(
+    state: &Path,
+    handle: SecretHandleId,
+    rejections: &crate::notify_worker::Rejections,
+) -> Result<()> {
+    save_in(state, REJECTED, handle, rejections)
+}
+#[cfg(feature = "notify")]
+pub(crate) fn remove_rejected(state: &Path, handle: SecretHandleId) -> Result<()> {
+    remove_from(state, REJECTED, handle)
+}
 pub(crate) fn remove_received(state: &Path, handle: SecretHandleId) -> Result<()> {
+    remove_from(state, RECEIVED, handle)
+}
+fn remove_from(state: &Path, directory: &str, handle: SecretHandleId) -> Result<()> {
     match std::fs::remove_file(
         state
-            .join(RECEIVED)
+            .join(directory)
             .join(format!("{}.rce", handle.to_bare_string())),
     ) {
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(Error::Io(error)),
@@ -697,22 +726,21 @@ fn token(
     issuer: &rtk_policy::CapabilityIssuer,
     holder: [u8; 32],
     now: Timestamp,
+    longest: DurationMs,
 ) -> Result<Vec<u8>> {
     let credential = PolicyCredential::mint(
         policy.clone(),
         issuer,
         holder,
         now,
-        token_expiry(policy, now),
+        token_expiry(policy, now, longest),
         &mut OsRng,
     )
     .map_err(super::custody::domain)?;
     Ok(credential.token().to_bytes())
 }
-fn token_expiry(policy: &UsePolicy, now: Timestamp) -> Timestamp {
-    policy
-        .expires
-        .min(now.saturating_add(rtk_types::defaults::CAPABILITY_TOKEN_LIFETIME))
+fn token_expiry(policy: &UsePolicy, now: Timestamp, longest: DurationMs) -> Timestamp {
+    policy.expires.min(now.saturating_add(longest))
 }
 /// Refuse a use whose form is not `bound` where `who` is a bridge: a bridge uses its credentials
 /// "through the custodian's bound adapters" (§17.5, "Processes on an endpoint host"), and no
@@ -846,15 +874,23 @@ impl Usable {
         me: rtk_types::PrincipalId,
         holder: [u8; 32],
         now: Timestamp,
+        longest: DurationMs,
     ) -> Result<Vec<u8>> {
         let handle = self.policy.handle;
         let Some(root) = self.facts.recipient_root else {
             let issuer = open_issuer(keys, handle, &self.issuer, self.facts.creator_root)?;
-            return token(&self.policy, &issuer, holder, now);
+            return token(&self.policy, &issuer, holder, now, longest);
         };
         let issuer = open_issuer(keys, handle, &self.issuer, root)?;
-        rtk_sdk::secret_driver::bound::received_token(&self.policy, me, &issuer, holder, now)
-            .map_err(crate::ops::domain)
+        rtk_sdk::secret_driver::bound::received_token(
+            &self.policy,
+            me,
+            &issuer,
+            holder,
+            now,
+            longest,
+        )
+        .map_err(crate::ops::domain)
     }
 
     /// The pass-through grant of the clause `name`, if its creator's controllers gave one.
@@ -903,6 +939,7 @@ pub(crate) fn policy_bundle(
     policy: &UsePolicy,
     issuer: &rtk_policy::CapabilityIssuer,
     now: Timestamp,
+    bounds: rtk_types::SecurityBounds,
 ) -> Result<Vec<u8>> {
     let mut holder = [0u8; 32];
     rand_core::RngCore::fill_bytes(&mut OsRng, &mut holder);
@@ -911,7 +948,7 @@ pub(crate) fn policy_bundle(
         policy: policy.clone(),
         root: None,
         relays: Vec::new(),
-        token: token(policy, issuer, holder, now)?,
+        token: token(policy, issuer, holder, now, bounds.longest_token(true))?,
         grant: None,
         activation: None,
         grants: Vec::new(),

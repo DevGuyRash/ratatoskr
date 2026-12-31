@@ -361,8 +361,8 @@ async fn a_closed_space_deletes(backend: Backend) {
     broker.stop().await;
 }
 
-/// A message sent after the backup and deleted again: the journal accounts for every position, as
-/// long as the space does without the commit that otherwise follows a deletion. The
+/// A message sent after the backup and deleted again: the journal accounts for every position, that
+/// of the key change which follows a deletion included. The
 /// device that has the notice of the deletion meets the same one again, the one that was away has
 /// nothing to report, and the conversation goes on.
 async fn a_deletion_accounts_for_the_loss(backend: Backend) {
@@ -370,16 +370,6 @@ async fn a_deletion_accounts_for_the_loss(backend: Backend) {
         return;
     };
     let (owner, guest) = (&world.owner, &world.guest);
-    let without_commit = PolicyChange {
-        retention_options: Some(RetentionOptions {
-            allowed_triggers: Default::default(),
-            compact_tombstones: false,
-            force_mls_update: false,
-            reporting: true,
-        }),
-        ..Default::default()
-    };
-    world.owner_changes(&author, without_commit).await;
     let kept = world.owner_said(&author, "stays").await;
     holds(guest, kept).await;
     reader.close().await;
@@ -390,10 +380,12 @@ async fn a_deletion_accounts_for_the_loss(backend: Backend) {
     let broker = world.runs(&Stores::main(&world.env)).await;
     let author = world.returns(owner).await;
     let deleted = world.owner_said(&author, "sent and deleted").await;
+    let epoch = owner.endpoint.space_info(world.space).await.unwrap().epoch;
     world.owner_deletes(&author, deleted).await;
-    // The device has the notice too, which stands behind the message.
+    // The device has the notice too, which stands behind the message, and changed the keys.
     sdk::eventually(&owner.endpoint, || async {
-        owner.endpoint.space_info(world.space).await.unwrap().cursor > deleted.seq
+        let now = owner.endpoint.space_info(world.space).await.unwrap();
+        now.cursor > deleted.seq && now.epoch > epoch
     })
     .await;
     author.close().await;
@@ -752,6 +744,97 @@ async fn decisions_come_back_as_they_were_with_a_secret_last_sqlite() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn decisions_come_back_as_they_were_with_a_secret_last_postgres() {
     decisions_come_back_as_they_were(Backend::Postgres, true).await;
+}
+
+/// PRD §4.6, §19: a device that came back from a backup of its own meets a server that did too. Its
+/// request to be let back in would take the position of a message that the others hold, so it waits
+/// until the record is whole, learns that by itself, and is let in then.
+async fn a_returning_device_waits_for_the_record(backend: Backend) {
+    let Some((mut world, broker, [author, reader])) = World::new(backend).await else {
+        return;
+    };
+    let space = world.space;
+    author.close().await;
+    reader.close().await;
+    broker.stop().await;
+    let older = common::older_primary(&world.env).await;
+
+    let complete = Stores::main(&world.env);
+    let broker = world.runs(&complete).await;
+    let author = world.returns(&world.owner).await;
+    let reader = world.returns(&world.guest).await;
+    let kept = world.owner_said(&author, "after the backup").await;
+    holds(&world.guest, kept).await;
+    reader.synchronize_burns().await.unwrap();
+    let snapshot = world.guest.snapshot();
+    let last = world
+        .says(&world.guest, space, "newer than the device")
+        .await;
+    reader.wait_accepted(last, WAIT).await.unwrap();
+    author.flush();
+    reader.close().await;
+    author.close().await;
+    world.guest.restore(&world.pki, &snapshot).await;
+    // It learns here that it was restored, and nobody answers it.
+    let reader = world.connects(&world.guest).await;
+    sdk::eventually(&world.guest.endpoint, || async {
+        world.guest.endpoint.space_info(space).await.unwrap().state
+            == rtk_sdk::SpaceState::Rejoining
+    })
+    .await;
+    reader.close().await;
+    broker.stop().await;
+
+    let broker = world.runs(&older).await;
+    let reader = world.connects(&world.guest).await;
+    for _ in 0..2 {
+        world.guest.endpoint.drive_rejoin(&reader).await.unwrap();
+    }
+    let trouble = world.trouble(&world.guest).await;
+    assert!(
+        trouble
+            .regressions
+            .iter()
+            .any(|(loss, _)| loss.space == Some(space) && loss.held > loss.broker),
+        "{trouble:?}"
+    );
+    let author = world.returns(&world.owner).await;
+    sdk::eventually(&world.owner.endpoint, || async {
+        !world.trouble(&world.owner).await.regressions.is_empty()
+    })
+    .await;
+    let trouble = world.trouble(&world.owner).await;
+    assert!(
+        trouble.contradiction.is_none(),
+        "nothing took the position of a message the owner holds: {trouble:?}"
+    );
+    author.close().await;
+    reader.close().await;
+    broker.stop().await;
+
+    let broker = world.runs(&complete).await;
+    let author = world.returns(&world.owner).await;
+    let reader = world.connects(&world.guest).await;
+    sdk::eventually(&world.guest.endpoint, || async {
+        let _ = world.guest.endpoint.drive_rejoin(&reader).await;
+        let _ = world.owner.endpoint.drive_readmissions(&author).await;
+        world.guest.endpoint.space_info(space).await.unwrap().state == rtk_sdk::SpaceState::Active
+    })
+    .await;
+    let trouble = world.trouble(&world.guest).await;
+    assert!(trouble.regressions.is_empty(), "{trouble:?}");
+    author.close().await;
+    reader.close().await;
+    broker.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_returning_device_waits_for_the_record_sqlite() {
+    a_returning_device_waits_for_the_record(Backend::Sqlite).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_returning_device_waits_for_the_record_postgres() {
+    a_returning_device_waits_for_the_record(Backend::Postgres).await;
 }
 
 async fn read_credit(backend: Backend) {

@@ -43,7 +43,9 @@ pub mod capabilities;
 mod classes;
 pub mod defaults;
 pub mod operational;
-pub use operational::{OperationalDefaults, RateLimit};
+pub use operational::{ClosingWindows, OperationalDefaults, RateLimit};
+pub mod security_bounds;
+pub use security_bounds::{CUSTODIAN_BOUNDS, SecurityBounds};
 mod error;
 mod ids;
 mod model;
@@ -54,9 +56,9 @@ mod time;
 
 pub use capabilities::{CapabilityId, CapabilityKind};
 pub use classes::{
-    ClientClass, ConfidentialityLabel, ControllerSeparation, CustodianClass, DelegateClass,
-    EnforcementClass, EvidenceStatus, KeyCustody, LinkLevel, MraClass, OperatingParty, ReachClass,
-    SecretKind, UseClass, WakeTier,
+    ClientClass, ConfidentialityLabel, ControllerSeparation, CryptoProfile, CustodianClass,
+    DelegateClass, EnforcementClass, EvidenceStatus, KeyCustody, LinkLevel, MraClass,
+    OperatingParty, ReachClass, SecretKind, UseClass, WakeTier,
 };
 pub use defaults::Param;
 pub use error::ParseError;

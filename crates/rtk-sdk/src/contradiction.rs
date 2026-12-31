@@ -18,7 +18,10 @@
 //!   that must not end it for the others. Only what everybody who goes on held alike before the
 //!   space stopped carries over.
 //! * **What an acknowledgment does.** It records that the human knows. A contradicted space stays
-//!   stopped, and a request whose evidence has a gap is not run again. Only a broker's lost
+//!   stopped, and a request whose evidence has a gap is not run again. One contradiction can be an
+//!   honest restore: the broker shows another record of attempts than the one this device read.
+//!   Where nothing else stopped the space, the human who acknowledges that takes the present record,
+//!   and the space goes on ([`accept_evidence`]). Only a broker's lost
 //!   record is different: this device starts no work with outside effects through that broker
 //!   until its human takes the loss as it is, or the broker has the record again. Nothing goes out
 //!   in the space the loss is in, acknowledged or not, because the broker would give it a position
@@ -26,10 +29,14 @@
 //!   of this device itself: until that is acknowledged nothing goes out anywhere.
 use crate::ceremony::{CeremonyLabel, ContradictionDecision, EvidenceGapDecision, TypedDecision};
 use crate::endpoint::{Ctx, Endpoint};
+use crate::evidence::EvidenceHead;
 use crate::store::{Tx, kind};
 use crate::{Result, SdkError, SpaceState, space};
+use rtk_env::log::{Step, note};
 use rtk_kt::{Attribution, ForkResponse, VerificationState};
-use rtk_proto::{CeremonyConfirmation, Checkpoint, Signed, SignedAnnotation, SignedHeader};
+use rtk_proto::{
+    CeremonyConfirmation, Checkpoint, EntryHash, Signed, SignedAnnotation, SignedHeader,
+};
 use rtk_types::{Outcome, PrincipalId, ProposalId, RequestId, Seq, SpaceId, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -40,6 +47,10 @@ const REJECTED: &str = "rejected-commit";
 const FORK_POINT: &str = "fork-point";
 /// Whose statement or act this device disagreed with when a space stopped, by space.
 const CONCERNS: &str = "contradiction-concerns";
+/// The other evidence journal that the broker showed, by space.
+const OTHER_EVIDENCE: &str = "evidence-journal-replaced";
+/// What a space that stopped over [`OTHER_EVIDENCE`] is contradicted for.
+pub const EVIDENCE_CONFLICT: &str = "evidence-journal-conflict";
 /// The evidence of a contradiction the human acknowledged, and when, by space.
 const CONTRADICTION_SEEN: &str = "contradiction-acknowledged";
 /// When the human acknowledged a request's evidence gap, by space and request.
@@ -70,6 +81,80 @@ struct ForkPoint {
     state: Option<Checkpoint>,
     /// Whether a member was found at fault there.
     named: bool,
+}
+
+/// Both ends of a space's evidence journal that the broker signed, the second without what the
+/// first covers (§4.6, §7.7).
+#[derive(Serialize, Deserialize)]
+struct OtherEvidence {
+    known: Signed<EvidenceHead>,
+    shown: Signed<EvidenceHead>,
+    /// The hash of the present entry at the position of `known`. A shorter journal has none.
+    instead: Option<EntryHash>,
+    /// What the space goes back to.
+    state: SpaceState,
+}
+
+/// The broker showed an evidence journal of `space` that is not the one this device read. Nothing
+/// goes out there until a human takes it for an honest restore, or for good. A broker that said
+/// itself that it lost messages of the space has explained that, and [`lost`] holds the space.
+pub(crate) fn other_evidence(
+    ctx: &mut Ctx<'_>,
+    known: Signed<EvidenceHead>,
+    shown: Signed<EvidenceHead>,
+    instead: Option<EntryHash>,
+) -> Result<()> {
+    let space = shown.statement.space;
+    let state = space::load(ctx.tx, space)?.state;
+    if !matches!(state, SpaceState::Active | SpaceState::Rejoining) || lost(ctx.tx, space)? {
+        return Ok(());
+    }
+    note!(
+        Refused,
+        Step::Journal,
+        "the broker's record of attempts is not the one this device read",
+        space,
+        read = known.statement.head.position,
+        shown = shown.statement.head.position,
+        shorter = instead.is_none()
+    );
+    let evidence = OtherEvidence {
+        known,
+        shown,
+        instead,
+        state,
+    };
+    ctx.tx.put(OTHER_EVIDENCE, space.as_bytes(), &evidence)?;
+    space::suspend(ctx, space, EVIDENCE_CONFLICT)
+}
+/// The other evidence journal, where nothing else stopped `space`.
+fn only_other_evidence(tx: &Tx<'_>, space: SpaceId) -> Result<Option<OtherEvidence>> {
+    let reasons = tx.scan::<String>(kind::CONTRADICTION, space.as_bytes())?;
+    if reasons
+        .iter()
+        .any(|(_, reason)| reason != EVIDENCE_CONFLICT)
+    {
+        return Ok(None);
+    }
+    tx.get(OTHER_EVIDENCE, space.as_bytes())
+}
+/// A human took the broker's present record of attempts in `space`. What the lost one held and this
+/// one does not is unknown from now on, and no longer the end this device compares with.
+fn accept_evidence(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
+    let evidence = only_other_evidence(ctx.tx, space)?.ok_or(Outcome::PolicyInputStale)?;
+    note!(
+        Change,
+        Step::Journal,
+        "a human took the broker's present record of attempts",
+        from = evidence.known.statement.head.position,
+        to = evidence.shown.statement.head.position,
+        space
+    );
+    crate::evidence::replaced(ctx.tx, &evidence.known, &evidence.shown)?;
+    settled(ctx.tx, space)?;
+    let mut record = space::load(ctx.tx, space)?;
+    record.state = evidence.state;
+    space::store(ctx.tx, &record)
 }
 
 /// A commit of `space` was rejected. Its committer is disputed. It is named only when the commit
@@ -143,7 +228,7 @@ pub(crate) fn confirmed_by(tx: &Tx<'_>, space: SpaceId, principal: PrincipalId) 
 /// Nothing is left of what stopped `space` here.
 pub(crate) fn settled(tx: &Tx<'_>, space: SpaceId) -> Result<()> {
     tx.delete_prefix(kind::CONTRADICTION, space.as_bytes())?;
-    for of in [FORK_POINT, CONCERNS, CONTRADICTION_SEEN] {
+    for of in [FORK_POINT, CONCERNS, CONTRADICTION_SEEN, OTHER_EVIDENCE] {
         tx.delete(of, space.as_bytes())?;
     }
     crate::contradiction_notice::settled(tx, space)
@@ -354,6 +439,21 @@ pub(crate) fn fork(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Option<Fork>> {
             evidence: conflict.digest()?,
         }));
     }
+    if let Some(other) = only_other_evidence(ctx.tx, space)? {
+        let broker = crate::sequencer::key(ctx, space)?;
+        return Ok(Some(Fork {
+            kind: EVIDENCE_CONFLICT.into(),
+            response: Some(ForkResponse::BrokerSuccession {
+                broker,
+                generation: other.shown.statement.head.generation,
+                checkpoint: before(ctx.tx, space)?.unwrap_or(Seq(0)),
+            }),
+            evidence: rtk_proto::tagged_digest(
+                "ratatoskr.sdk.other-evidence",
+                &(&other.known, &other.shown, other.instead),
+            )?,
+        }));
+    }
     let kind = recorded(ctx.tx, space)?.unwrap_or_else(|| "unrecorded".into());
     let evidence = rtk_proto::tagged_digest("ratatoskr.sdk.contradiction", &(space, &kind))?;
     Ok(Some(Fork {
@@ -400,6 +500,52 @@ pub(crate) fn short(tx: &Tx<'_>, space: SpaceId) -> Result<bool> {
         .get::<Regressed>(REGRESSION, &regression_key(Some(space)))?
         .is_some_and(|regressed| !regressed.of.only_told()))
 }
+/// Whether a loss of the broker's record concerns this device in the space: one that is in it, or
+/// that waits to be let back in and would take a position with its request (§4.6).
+fn affects(ctx: &Ctx<'_>, record: &space::SpaceRecord) -> Result<bool> {
+    Ok(record.state == SpaceState::Active || space::returns(ctx.tx, record)?)
+}
+/// Compare the record of `space` with what this device knows of it, before it asks to be let back
+/// in. `signed` is how long the broker says now that the log is, if it does. Whether the record is
+/// whole, so that a request takes a position nobody holds yet. The device reads no messages while
+/// it waits, so it cannot tell a record of the right length from another one: the members can, and
+/// it starts from their state.
+pub(crate) fn compared(ctx: &Ctx<'_>, space: SpaceId, signed: Option<Seq>) -> Result<bool> {
+    let known = ctx
+        .tx
+        .get::<Regressed>(REGRESSION, &regression_key(Some(space)))?;
+    let held = crate::burn_sync::signed_length(ctx.tx, space)?
+        .max(space::load(ctx.tx, space)?.cursor)
+        .0
+        .max(known.map_or(0, |known| known.of.held));
+    match signed {
+        Some(broker) if broker.0 >= held => {
+            if known.is_some() {
+                loss_over(ctx, space)?;
+            }
+            Ok(true)
+        }
+        Some(broker) => {
+            let of = Regression {
+                space: Some(space),
+                held,
+                broker: broker.0,
+            };
+            regressed(ctx, of)?;
+            Ok(false)
+        }
+        None => {
+            told(ctx, space)?;
+            Ok(false)
+        }
+    }
+}
+/// Nothing is left of a loss in `space`: its record is whole, or this device gave the space up.
+pub(crate) fn loss_over(ctx: &Ctx<'_>, space: SpaceId) -> Result<()> {
+    caught_up(ctx, Some(space))?;
+    ctx.regression_change.set(Some(held(ctx.tx)?));
+    Ok(())
+}
 /// The broker says itself that it lost messages of `space` and takes nothing new there. That is no
 /// contradiction, and this device may have nothing the broker lacks: what the broker still has is
 /// read on. Returns the report that holds this device's work, if any.
@@ -409,7 +555,7 @@ pub(crate) fn told(ctx: &Ctx<'_>, space: SpaceId) -> Result<Option<Regression>> 
         return Ok(known.acknowledged.is_none().then_some(known.of));
     }
     let record = space::load(ctx.tx, space)?;
-    if record.state != SpaceState::Active {
+    if !affects(ctx, &record)? {
         return Ok(None);
     }
     let held = crate::burn_sync::signed_length(ctx.tx, space)?.max(record.cursor);
@@ -432,8 +578,7 @@ pub(crate) fn told(ctx: &Ctx<'_>, space: SpaceId) -> Result<Option<Regression>> 
 /// The broker signs a length of `space` again, so what it only [`told`] is over.
 pub(crate) fn reopened(ctx: &Ctx<'_>, space: SpaceId) -> Result<()> {
     if lost(ctx.tx, space)? && !short(ctx.tx, space)? {
-        caught_up(ctx, Some(space))?;
-        ctx.regression_change.set(Some(held(ctx.tx)?));
+        loss_over(ctx, space)?;
     }
     Ok(())
 }
@@ -477,7 +622,7 @@ pub(crate) fn regressed(ctx: &Ctx<'_>, mut of: Regression) -> Result<Option<Regr
     let key = regression_key(of.space);
     if let Some(space) = of.space {
         let record = space::load(ctx.tx, space)?;
-        if record.state != SpaceState::Active {
+        if !affects(ctx, &record)? {
             return Ok(None);
         }
         of.held = of.held.max(record.cursor.0);
@@ -716,7 +861,12 @@ impl Endpoint {
             let (what, separation) = match &shown {
                 TypedDecision::AcknowledgeContradiction(d) => (
                     Some(Acknowledge::Contradiction(d.space)),
-                    separation(ctx, Some(d.space))?,
+                    // This one lets work with outside effects start again.
+                    if d.evidence == EVIDENCE_CONFLICT {
+                        crate::Separation::Required
+                    } else {
+                        separation(ctx, Some(d.space))?
+                    },
                 ),
                 TypedDecision::AcknowledgeEvidenceGap(d) => (
                     Some(Acknowledge::EvidenceGap(d.space, d.request)),
@@ -738,6 +888,9 @@ impl Endpoint {
                 return Err(Outcome::PolicyInputStale.into());
             }
             match shown {
+                TypedDecision::AcknowledgeContradiction(d) if d.evidence == EVIDENCE_CONFLICT => {
+                    accept_evidence(ctx, d.space)?;
+                }
                 TypedDecision::AcknowledgeContradiction(d) => {
                     ctx.tx
                         .put(CONTRADICTION_SEEN, d.space.as_bytes(), &(d.digest, ctx.now))?;

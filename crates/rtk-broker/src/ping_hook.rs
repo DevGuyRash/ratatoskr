@@ -9,11 +9,12 @@ use crate::{
     BrokerError, BrokerResult,
     context::{Caller, Shared, authority},
     keys::WebhookMacs,
-    member_hook::{Operation, denied, mapped},
-    wire::{self, PingHook, PingHookAction, PingHookStatus},
+    member_hook::{Operation, mapped},
+    partner_hook::{self, Ask, HookFacts, Place},
+    wire::{self, PingHookAction, PingHookStatus},
 };
 use rtk_crypto::OsRng;
-use rtk_proto::{DedupKey, RegistrationKind, Scope};
+use rtk_proto::{DedupKey, Scope};
 use rtk_store::{JournalApplier, JournalStore, PrimaryStore};
 use rtk_types::{
     Generation, HasOutcome, Kind as MessageKind, Outcome, PrincipalId, RegistrationId, Seq,
@@ -38,6 +39,7 @@ const DEAD_LETTERS: usize = 32;
 const PAGE: usize = 64;
 /// How long a round waits before it looks again.
 const ROUND: Duration = Duration::from_secs(5);
+const LONGEST_ROUND: Duration = Duration::from_secs(60);
 
 /// Live registrations of one space: who holds each, and until when.
 pub(crate) type Index = BTreeMap<RegistrationId, (PrincipalId, Timestamp)>;
@@ -197,6 +199,7 @@ impl Hook {
     async fn save<P, J>(
         &self,
         shared: &Arc<Shared<P, J>>,
+        place: Place,
         prior: Option<Vec<u8>>,
         declare: bool,
     ) -> BrokerResult<Vec<u8>>
@@ -215,7 +218,7 @@ impl Hook {
                 .then_some(config.expires),
             declare,
         }
-        .submit(shared, config.space, config.device)
+        .submit(shared, place, config.device)
         .await?;
         Ok(updated)
     }
@@ -232,6 +235,17 @@ impl Hook {
                 Ok(WebhookSigner::CompatHmac(WebhookMacs::handle(generation)))
             }
         }
+    }
+    /// Ask the origin to prove itself with a token that names the key which signs now.
+    fn challenge<P, J>(&mut self, shared: &Arc<Shared<P, J>>, now: Timestamp) -> BrokerResult<()> {
+        let key = match self.signer(shared, self.generation)? {
+            WebhookSigner::Ed25519(key) => Some(key.verifying_key().to_bytes()),
+            WebhookSigner::CompatHmac(_) => None,
+        };
+        self.registration
+            .challenge(shared.keys.signing(), key, &mut OsRng, now)
+            .map(drop)
+            .map_err(mapped)
     }
     /// The status that answers a new key: the one time its shared secret is shown.
     fn revealed<P, J>(&self, shared: &Arc<Shared<P, J>>) -> BrokerResult<PingHookStatus>
@@ -290,58 +304,32 @@ impl Hook {
     }
 }
 
-/// The registration is still its owner's, in the journal and by their current rights.
-async fn live<P, J>(shared: &Arc<Shared<P, J>>, hook: &Hook) -> BrokerResult<()>
-where
-    P: PrimaryStore + JournalApplier + Clone + 'static,
-    J: JournalStore + Clone + 'static,
-{
-    shared.journals.require_not_fail_closed()?;
-    let config = hook.registration.config();
-    let authority = authority(shared);
-    if authority
-        .registration_owner(config.space, config.id)
-        .await?
-        != Some((config.registrant, RegistrationKind::Webhook))
-        || authority
-            .registration_removed(config.space, config.id)
-            .await?
-            .is_some()
-        || shared.is_revoked(config.registrant, config.device).await?
-    {
-        return Err(denied());
-    }
-    allowed(shared, &hook.owner, config.space).await
-}
-
-async fn allowed<P, J>(
+async fn live<P, J>(
     shared: &Arc<Shared<P, J>>,
-    caller: &Caller,
-    space: SpaceId,
-) -> BrokerResult<()>
+    place: Place,
+    hook: &Hook,
+    ask: Ask,
+) -> BrokerResult<HookFacts>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
-    let rights = crate::session::member_of(shared, caller, space).await?;
-    if crate::policy::holds(&rights, Kind::Ping.right()) {
-        Ok(())
-    } else {
-        Err(denied())
-    }
+    let id = hook.registration.config().id;
+    partner_hook::live(shared, place, id, Kind::Ping, &hook.owner, ask).await
 }
 
 pub(crate) async fn request<P, J>(
     shared: &Arc<Shared<P, J>>,
     caller: &Caller,
-    input: PingHook,
+    place: Place,
+    action: PingHookAction,
 ) -> BrokerResult<PingHookStatus>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
     shared.journals.require_not_fail_closed()?;
-    let PingHook { space, action } = input;
+    let Place { space, kept } = place;
     let network = || shared.member_hooks.network(shared.clock.clone());
     let now = shared.now();
     let id = match action {
@@ -353,7 +341,7 @@ where
             kind,
             wake_granted,
         } => {
-            allowed(shared, caller, space).await?;
+            partner_hook::allowed(shared, place, Kind::Ping, caller).await?;
             let config = Config {
                 id,
                 kind: Kind::Ping,
@@ -386,24 +374,26 @@ where
                 .await
                 .map_err(mapped)?;
             registration.bind_ping(caller.device, now).map_err(mapped)?;
-            registration
-                .challenge(shared.keys.signing(), &mut OsRng, now)
-                .map_err(mapped)?;
-            let head = tail(shared, space, Seq(0)).await?;
-            let hook = Hook {
+            partner_hook::declare(shared, place, id, Kind::Ping, caller).await?;
+            let mut hook = Hook {
                 registration,
                 owner: caller.clone(),
                 generation: Generation(1),
                 retired: Vec::new(),
-                cursor: head,
+                cursor: Seq(0),
                 pending: None,
                 dead: Vec::new(),
                 last_delivery: None,
                 kind,
                 wake_granted,
             };
-            hook.save(shared, None, true).await?;
-            activate(shared, space, id);
+            hook.challenge(shared, now)?;
+            hook.cursor = match place.is_abroad() {
+                true => live(shared, place, &hook, Ask::Tail).await?.seq,
+                false => tail(shared, space, Seq(0)).await?,
+            };
+            hook.save(shared, place, None, true).await?;
+            activate(shared, kept, id);
             return hook.revealed(shared);
         }
         PingHookAction::Inspect(id) | PingHookAction::Verify(id) | PingHookAction::Rotate(id) => id,
@@ -411,7 +401,7 @@ where
     let bytes = shared
         .journals
         .primary
-        .read_register(space, key(id))
+        .read_register(kept, key(id))
         .await?
         .ok_or_else(BrokerError::not_found)?;
     let mut hook: Hook = wire::decode(&bytes)?;
@@ -422,7 +412,7 @@ where
     if matches!(action, PingHookAction::Inspect(_)) {
         let mut status = hook.status(shared)?;
         if authority(shared)
-            .registration_removed(space, id)
+            .registration_removed(kept, id)
             .await?
             .is_some()
         {
@@ -431,7 +421,7 @@ where
         }
         return Ok(status);
     }
-    live(shared, &hook).await?;
+    live(shared, place, &hook, Ask::Standing).await?;
     let rotated = matches!(action, PingHookAction::Rotate(_));
     if rotated {
         // The replaced key keeps signing beside the new one until the sink has proven the origin
@@ -442,9 +432,7 @@ where
         hook.retired.push((hook.generation, now));
         hook.generation = Generation(hook.generation.0 + 1);
         hook.registration.signing_key_rotated();
-        hook.registration
-            .challenge(shared.keys.signing(), &mut OsRng, now)
-            .map_err(mapped)?;
+        hook.challenge(shared, now)?;
     } else if hook.registration.pending_challenge(now).is_some() {
         hook.registration
             .verify_challenge(
@@ -455,13 +443,11 @@ where
             .await
             .map_err(mapped)?;
     } else if hook.registration.challenge_due(now) {
-        hook.registration
-            .challenge(shared.keys.signing(), &mut OsRng, now)
-            .map_err(mapped)?;
+        hook.challenge(shared, now)?;
     }
-    live(shared, &hook).await?;
-    hook.save(shared, Some(bytes), false).await?;
-    activate(shared, space, id);
+    live(shared, place, &hook, Ask::Standing).await?;
+    hook.save(shared, place, Some(bytes), false).await?;
+    activate(shared, kept, id);
     if rotated {
         hook.revealed(shared)
     } else {
@@ -469,14 +455,14 @@ where
     }
 }
 
-async fn indexed<P, J>(shared: &Arc<Shared<P, J>>, space: SpaceId) -> BrokerResult<Index>
+async fn indexed<P, J>(shared: &Arc<Shared<P, J>>, kept: SpaceId) -> BrokerResult<Index>
 where
     P: PrimaryStore,
 {
     Ok(shared
         .journals
         .primary
-        .read_register(space, index())
+        .read_register(kept, index())
         .await?
         .as_deref()
         .map(wire::decode)
@@ -489,7 +475,7 @@ where
 pub(crate) async fn own_pings<P, J>(
     shared: &Arc<Shared<P, J>>,
     caller: &Caller,
-    space: SpaceId,
+    place: Place,
 ) -> BrokerResult<wire::OwnPingsResult>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
@@ -498,10 +484,13 @@ where
     shared.journals.require_not_fail_closed()?;
     let authority = authority(shared);
     let mut registrations = Vec::new();
-    for (id, (owner, until)) in indexed(shared, space).await? {
+    for (id, (owner, until)) in indexed(shared, place.kept).await? {
         if owner == caller.principal
             && shared.now() < until
-            && authority.registration_removed(space, id).await?.is_none()
+            && authority
+                .registration_removed(place.kept, id)
+                .await?
+                .is_none()
         {
             registrations.push(id);
         }
@@ -509,55 +498,60 @@ where
     Ok(wire::OwnPingsResult { registrations })
 }
 
-pub(crate) async fn recover<P, J>(shared: &Arc<Shared<P, J>>, space: SpaceId) -> BrokerResult<()>
+pub(crate) async fn recover<P, J>(shared: &Arc<Shared<P, J>>, kept: SpaceId) -> BrokerResult<()>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
-    for (id, (_, until)) in indexed(shared, space).await? {
+    for (id, (_, until)) in indexed(shared, kept).await? {
         if shared.now() < until {
-            activate(shared, space, id);
+            activate(shared, kept, id);
         }
     }
     Ok(())
 }
 
 /// Start the one worker of a registration, unless it runs. A failing sink holds only its own.
-fn activate<P, J>(shared: &Arc<Shared<P, J>>, space: SpaceId, id: RegistrationId)
+fn activate<P, J>(shared: &Arc<Shared<P, J>>, kept: SpaceId, id: RegistrationId)
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
-    if !shared.member_hooks.begin_ping(space, id) {
+    if !shared.member_hooks.begin_ping(kept, id) {
         return;
     }
     let broker = shared.clone();
     shared.tracker.spawn(async move {
+        let mut wait = ROUND;
         loop {
-            match round(&broker, space, id).await {
+            let result = round(&broker, kept, id).await;
+            // A partner that cannot be reached is asked less often.
+            let away = |error: &BrokerError| error.outcome() == Outcome::TargetUnavailable;
+            wait = match result.as_ref().is_err_and(away) {
+                true => (wait * 2).min(LONGEST_ROUND),
+                false => ROUND,
+            };
+            match result {
                 Ok(true) => {}
                 Ok(false) => break,
                 Err(error)
-                    if matches!(
-                        error.outcome(),
-                        Outcome::NotFound | Outcome::PolicyDenied | Outcome::NotAdmitted
-                    ) =>
+                    if matches!(error.outcome(), Outcome::NotFound | Outcome::PolicyDenied)
+                        || broker.member_hooks.not_admitted(kept, &error.outcome()) =>
                 {
-                    tracing::debug!(%space, "ping registration no longer authorized");
+                    tracing::debug!(space = %kept, "ping registration no longer authorized");
                     break;
                 }
-                Err(error) => tracing::warn!(%space, %error, "retrying ping round"),
+                Err(error) => tracing::warn!(space = %kept, %error, "retrying ping round"),
             }
             tokio::select! {
                 () = broker.cancel.cancelled() => break,
-                () = tokio::time::sleep(ROUND) => {}
+                () = tokio::time::sleep(wait) => {}
             }
         }
-        broker.member_hooks.end_ping(space, id);
+        broker.member_hooks.end_ping(kept, id);
     });
 }
 
-/// The end of what there is to ping about after `after`.
 /// The last sequence number of `space`, looked for from `after` on.
 pub(crate) async fn tail<P, J>(
     shared: &Arc<Shared<P, J>>,
@@ -583,7 +577,8 @@ where
 }
 
 /// What a page of the log is, for a sink.
-struct Activity {
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Activity {
     /// The kind of the last thing anyone said, if anyone said anything.
     said: Option<MessageKind>,
     /// Whether any of it is burn-classed.
@@ -594,7 +589,7 @@ struct Activity {
     last: Seq,
 }
 /// Read a page of the log after `after`.
-async fn activity<P, J>(
+pub(crate) async fn activity<P, J>(
     shared: &Arc<Shared<P, J>>,
     space: SpaceId,
     after: Seq,
@@ -637,35 +632,53 @@ where
     Ok(activity)
 }
 
+/// What happened after what `hook` has told, as the space's sequencer has it.
+async fn activity_of<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    place: Place,
+    hook: &Hook,
+    through: Option<Seq>,
+) -> BrokerResult<Activity>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let after = hook.cursor;
+    if !place.is_abroad() {
+        return activity(shared, place.space, after, through).await;
+    }
+    live(shared, place, hook, Ask::Activity { after, through })
+        .await?
+        .activity
+        .ok_or(BrokerError::Failed("ping activity"))
+}
+
 async fn round<P, J>(
     shared: &Arc<Shared<P, J>>,
-    space: SpaceId,
+    kept: SpaceId,
     id: RegistrationId,
 ) -> BrokerResult<bool>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
-    let Some(bytes) = shared
-        .journals
-        .primary
-        .read_register(space, key(id))
-        .await?
-    else {
+    let Some(bytes) = shared.journals.primary.read_register(kept, key(id)).await? else {
         return Ok(false);
     };
     let mut hook: Hook = wire::decode(&bytes)?;
-    live(shared, &hook).await?;
+    let place = Place {
+        space: hook.registration.config().space,
+        kept,
+    };
+    live(shared, place, &hook, Ask::Standing).await?;
     let now = shared.now();
     let mut changed = false;
     if hook.registration.challenge_due(now) && hook.registration.pending_challenge(now).is_none() {
         // The owner sees the new token when they look; deliveries go on until the proof lapses.
-        hook.registration
-            .challenge(shared.keys.signing(), &mut OsRng, now)
-            .map_err(mapped)?;
+        hook.challenge(shared, now)?;
         changed = true;
     }
-    if hook.registration.pending_challenge(now).is_none() && !hook.retired.is_empty() {
+    if !hook.registration.rotation_pending() && !hook.retired.is_empty() {
         let pending = hook.pending.as_ref().map(|ping| ping.created);
         let before = hook.retired.len();
         hook.retired.retain(|(_, retired)| {
@@ -680,7 +693,7 @@ where
         // Paused until the origin is proven. What is sequenced meanwhile is pinged about after.
         _ => {
             if changed {
-                hook.save(shared, Some(bytes), false).await?;
+                hook.save(shared, place, Some(bytes), false).await?;
             }
             return Ok(true);
         }
@@ -688,7 +701,7 @@ where
     let mut stored = bytes;
     let recovered = hook.pending.is_some();
     if !recovered {
-        let activity = activity(shared, space, hook.cursor, None).await?;
+        let activity = activity_of(shared, place, &hook, None).await?;
         if activity.last == hook.cursor && !changed {
             return Ok(true);
         }
@@ -698,16 +711,16 @@ where
             hook.cursor = activity.last;
         }
         // Stored before it is sent: a restart sends these bytes under this ID, or none.
-        stored = hook.save(shared, Some(stored), false).await?;
+        stored = hook.save(shared, place, Some(stored), false).await?;
     } else if changed {
-        stored = hook.save(shared, Some(stored), false).await?;
+        stored = hook.save(shared, place, Some(stored), false).await?;
     }
-    let Some(pending) = hook.pending.as_mut().filter(|ping| ping.due <= now) else {
+    let Some(pending) = hook.pending.as_ref().filter(|ping| ping.due <= now) else {
         return Ok(true);
     };
-    let through = pending.through;
+    let (through, created, failures) = (pending.through, pending.created, pending.failures);
     let event = FrozenEvent::restore(&pending.event, pending.digest).map_err(mapped)?;
-    let scope = Scope::Space(space);
+    let scope = Scope::Space(kept);
     let previous = shared
         .journals
         .primary
@@ -722,37 +735,36 @@ where
     {
         // Recover the receipt even if the activity has since burned.
         hook.delivered(prior, shared.broker_id(), shared.keys.signing())?;
-        hook.save(shared, Some(stored), false).await?;
+        hook.save(shared, place, Some(stored), false).await?;
         return Ok(true);
     }
     // §8.5. The worker can stop after the first POST before saving its failure.
     // Check the frozen range on every recovery, even with zero saved failures.
     if recovered
-        && activity(shared, space, hook.cursor, Some(through))
+        && activity_of(shared, place, &hook, Some(through))
             .await?
             .said
             .is_none()
     {
         hook.cursor = through;
         hook.pending = None;
-        hook.save(shared, Some(stored), false).await?;
+        hook.save(shared, place, Some(stored), false).await?;
         return Ok(true);
     }
     let duplicates = previous
         .filter(|prior| &prior.event == event.id())
-        .map_or(u64::from(pending.failures), |prior| {
+        .map_or(u64::from(failures), |prior| {
             prior.possible_duplicates.saturating_add(1)
         });
-    let created = pending.created;
     if now >= created.saturating_add(defaults::RETRY_HORIZON) {
         hook.dead_letter(id, &event, now, duplicates.saturating_sub(1), through);
-        hook.save(shared, Some(stored), false).await?;
+        hook.save(shared, place, Some(stored), false).await?;
         return Ok(true);
     }
     // A recovered pending ping may be the first write since startup. Acquire
     // through the space actor, just like the initial freeze.
     if shared.leases.held(scope).is_none() {
-        stored = hook.save(shared, Some(stored), false).await?;
+        stored = hook.save(shared, place, Some(stored), false).await?;
     }
     let lease = shared
         .leases
@@ -761,7 +773,7 @@ where
     let effect =
         rtk_types::EffectId::from_bytes(rtk_crypto::sha256(event.id().as_str().as_bytes()));
     let mut evidence = Evidence {
-        space,
+        space: kept,
         registration: id,
         event: event.id().clone(),
         through,
@@ -791,7 +803,7 @@ where
         .journals
         .commit_ping(lease, sign(evidence.clone()).await?, Some(stored.clone()))
         .await?;
-    let status = send(shared, &hook, &event).await;
+    let status = send(shared, place, &hook, &event).await;
     rtk_env::failpoint!("broker.after_ping_send")
         .map_err(|_| BrokerError::refused(Outcome::OutcomeUnknown { reason: None }))?;
     let now = shared.now();
@@ -831,7 +843,7 @@ where
             }
         }
     }
-    hook.save(shared, Some(stored), false).await?;
+    hook.save(shared, place, Some(stored), false).await?;
     Ok(true)
 }
 
@@ -883,6 +895,7 @@ fn ping<P, J>(
 
 async fn send<P, J>(
     shared: &Arc<Shared<P, J>>,
+    place: Place,
     hook: &Hook,
     event: &FrozenEvent,
 ) -> BrokerResult<u16>
@@ -913,8 +926,9 @@ where
         &signers.iter().collect::<Vec<_>>(),
         &progress,
         async {
-            live(shared, hook)
+            live(shared, place, hook, Ask::Standing)
                 .await
+                .map(drop)
                 .map_err(|error| rtk_webhooks::Error::new(error.outcome(), "ping authority"))
         },
     )

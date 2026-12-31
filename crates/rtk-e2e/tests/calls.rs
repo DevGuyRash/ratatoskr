@@ -64,6 +64,7 @@ async fn world(measured: bool) -> World {
     let space = completed(
         daemon
             .call::<ops::SpaceCreate>(&SpaceCreateRequest {
+                external_rejoin: false,
                 name: "calls".into(),
                 template: "template.team".parse().unwrap(),
                 confidentiality: rtk_types::Confidentiality::Sealed,
@@ -267,6 +268,14 @@ async fn shipped_daemon_serves_a_call_and_withdraws_a_dead_media_process() {
     );
     assert!(text.contains("\"assurance\": \"unreviewed\""));
 
+    let (code, text) = daemon
+        .cli_human(&["call", "list", "--args", r#"{"limit":10}"#])
+        .await;
+    assert!(code.success());
+    assert!(
+        text.starts_with("call media is unproven in this build\n"),
+        "{text}"
+    );
     let (code, listed) = daemon
         .cli(&["call", "list", "--args", r#"{"limit":10}"#], None)
         .await;

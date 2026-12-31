@@ -158,7 +158,7 @@ pub struct RecoveryAnnouncement {
     /// The controller set the identity authority re-establishes after a contested change, or the
     /// one a recovery brings (§12.9).
     pub controller_set: Option<ControllerSet>,
-    /// When the signer proposed it; displayed only, never used for the window.
+    /// A signer up to a minute ahead can delay the deadline by that amount.
     pub proposed_at: Timestamp,
 }
 
@@ -454,6 +454,9 @@ pub enum IdentityRecord {
     Posture {
         /// The principal.
         principal: PrincipalId,
+        /// A separately verifiable public decision, independent of the declaration.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        status: Option<Box<Signed<crate::ControllerStatus>>>,
         /// The signed declaration.
         #[serde(with = "serde_bytes")]
         declaration: Vec<u8>,
@@ -492,6 +495,15 @@ impl SpentCode {
         let rotation = &self.rotation.statement;
         if rotation.principal != device.principal
             || device.admitted_by != Admitter::RecoverySigner(device.principal)
+        {
+            return Err(IdentityError::PolicyDenied);
+        }
+        if rotation.controllers.is_some()
+            || rotation.role.as_ref().is_some_and(|role| {
+                role.mandate.delegate != self.signer
+                    || !matches!(&role.mandate.action, crate::RecoveryAction::Admit(cert) if cert.as_ref() == device)
+                    || role.mandate.next != Some(rotation.new_key)
+            })
         {
             return Err(IdentityError::PolicyDenied);
         }
@@ -857,8 +869,8 @@ pub struct IdentityContext<'a> {
     pub kt_head_at: Timestamp,
     /// The freshness bound for that head.
     pub kt_max_staleness: DurationMs,
-    /// The objection window (bound-checked by the evaluators).
-    pub window: DurationMs,
+    /// The objection windows (bound-checked by the evaluators).
+    pub windows: &'a rtk_proto::ObjectionWindows,
     /// Controller keys with a declared `compromised-since` time (§4.11).
     pub suspect: &'a [(ControllerKeyId, Timestamp)],
     /// The journal positions of the binding revocations recorded here: each was decided against
@@ -867,6 +879,30 @@ pub struct IdentityContext<'a> {
     pub recorded: &'a [u64],
     /// The adopted WebAuthn verifier, for passkey controller signatures.
     pub verifier: Option<&'a dyn crate::WebAuthnVerifier>,
+}
+
+impl<'a> IdentityContext<'a> {
+    /// Replay a supplied device history at the receipt preceding a decision.
+    pub(crate) fn for_history(
+        device_set: &'a DeviceSet,
+        initial_set: &'a ControllerSet,
+        root: Option<&'a OrgRoot>,
+        at: Timestamp,
+    ) -> Self {
+        Self {
+            owner: device_set.principal(),
+            device_set,
+            initial_set,
+            root,
+            bindings: &[],
+            kt_head_at: at,
+            kt_max_staleness: rtk_types::defaults::KT_MAX_STALENESS,
+            windows: &device_set.objection_windows,
+            suspect: &[],
+            recorded: &[],
+            verifier: None,
+        }
+    }
 }
 
 /// Where a journaled controller statement stands.
@@ -962,7 +998,7 @@ pub struct RecoveryContest {
 impl RecoveryContest {
     /// Whether it stands at `point`.
     fn stands(&self, point: JournalPoint) -> bool {
-        self.since < point && self.settled.is_none_or(|settled| settled >= point)
+        self.since.precedes(point) && self.settled.is_none_or(|settled| !settled.precedes(point))
     }
 }
 
@@ -997,6 +1033,10 @@ pub struct BindingRevocationRecord {
 /// The principal's identity state at one instant, derived from its journal.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IdentityState {
+    /// The issuer's latest independently verifiable statement of the set in force.
+    pub controller_status: Option<Box<Signed<crate::ControllerStatus>>>,
+    /// Verified bindings used by this replay, including their revocations.
+    pub bindings: Vec<ExternalRoleBinding>,
     /// The controller set in force; `None` for a principal whose credential carries none (§4.1
     /// attaches one for agents and services), whose journal only recovery events, their vetoes
     /// and device-set changes affect.
@@ -1038,7 +1078,7 @@ impl IdentityState {
             .statements
             .iter()
             .filter(|record| record.state == StatementState::Deadlocked)
-            .map(|record| record.sequenced_at)
+            .map(|record| record.position)
             .max();
         let resolved = self
             .recoveries
@@ -1047,7 +1087,7 @@ impl IdentityState {
                 record.announcement.statement.kind == RecoveryEventKind::ControllerSetReestablished
                     && matches!(record.state, RecoveryState::Applied { .. })
             })
-            .map(|record| record.sequenced_at)
+            .map(|record| record.position)
             .max();
         deadlocked.is_some_and(|deadlocked| resolved.is_none_or(|resolved| resolved < deadlocked))
     }
@@ -1082,36 +1122,36 @@ struct Vetoes {
     authority: Vec<(
         Signed<IdentityAuthorityVeto>,
         IdentityAuthorityKeyCertificate,
-        Timestamp,
+        JournalPoint,
     )>,
 }
 
 impl Vetoes {
-    /// The vetoes sequenced strictly before `t`, for deciding what was still open then.
-    fn before(&self, t: Timestamp) -> Self {
+    /// The vetoes sequenced strictly before `position`, for deciding what was still open then.
+    fn before(&self, position: u64) -> Self {
         Self {
             controller: self
                 .controller
                 .iter()
-                .filter(|(_, at)| at.at < t)
+                .filter(|(_, at)| at.position < position)
                 .cloned()
                 .collect(),
             device: self
                 .device
                 .iter()
-                .filter(|(_, at)| at.at < t)
+                .filter(|(_, at)| at.position < position)
                 .cloned()
                 .collect(),
             recovery: self
                 .recovery
                 .iter()
-                .filter(|(_, at)| at.at < t)
+                .filter(|(_, at)| at.position < position)
                 .cloned()
                 .collect(),
             authority: self
                 .authority
                 .iter()
-                .filter(|(_, _, at)| *at < t)
+                .filter(|(_, _, at)| at.position < position)
                 .cloned()
                 .collect(),
         }
@@ -1141,6 +1181,15 @@ fn evaluate(
     let digest = statement
         .digest()
         .map_err(|_| IdentityError::Invalid("statement digest"))?;
+    let controller = &vetoes.controller[vetoes
+        .controller
+        .partition_point(|(_, p)| p.position <= sequenced.position)..];
+    let devices = &vetoes.device[vetoes
+        .device
+        .partition_point(|(_, p)| p.position <= sequenced.position)..];
+    let codes = &vetoes.recovery[vetoes
+        .recovery
+        .partition_point(|(_, p)| p.position <= sequenced.position)..];
     let candidates = cx
         .root
         .into_iter()
@@ -1148,8 +1197,10 @@ fn evaluate(
             vetoes
                 .authority
                 .iter()
-                .filter(move |(veto, _, _)| veto.statement.change == digest)
-                .map(move |(veto, certificate, at)| Some((veto, certificate, root, *at)))
+                .filter(move |(veto, _, p)| {
+                    p.position > sequenced.position && veto.statement.change == digest
+                })
+                .map(move |(veto, certificate, at)| Some((veto, certificate, root, at.at)))
         })
         .chain(std::iter::once(None));
     let mut last = None;
@@ -1164,11 +1215,11 @@ fn evaluate(
                 cx.owner,
                 now,
                 sequenced,
-                cx.window,
-                &vetoes.controller,
+                cx.windows.at(sequenced.at),
+                controller,
                 authority,
-                &vetoes.device,
-                &vetoes.recovery,
+                devices,
+                codes,
                 cx.device_set,
                 pending,
                 bindings,
@@ -1188,11 +1239,11 @@ fn evaluate(
                 cx.owner,
                 now,
                 sequenced,
-                cx.window,
-                &vetoes.controller,
+                cx.windows.at(sequenced.at),
+                controller,
                 authority,
-                &vetoes.device,
-                &vetoes.recovery,
+                devices,
+                codes,
                 cx.device_set,
                 pending,
                 bindings,
@@ -1244,14 +1295,13 @@ struct Replay<'a, 'b> {
     /// The position of the last entry replayed.
     through: u64,
     contests: Vec<RecoveryContest>,
-    /// The time at each entry, by its position.
-    clock: BTreeMap<u64, Timestamp>,
     /// Every change of the recovery code so far: the device that agreed to it and the next signer.
     codes: Vec<(Option<DeviceId>, rtk_crypto::VerifyingKey)>,
     void_codes: Vec<rtk_crypto::VerifyingKey>,
     /// Since where the one in force is void. Each code hands over to the next one alone, so from there on
     /// none counts.
-    void_since: Option<u64>,
+    void_active: bool,
+    voids: Vec<u64>,
     /// What each device last stated of the controller keys it holds.
     holding: std::collections::BTreeMap<DeviceId, DeviceStanding>,
     /// The principal's role bindings as the journal stands at the entry being replayed: those
@@ -1270,31 +1320,28 @@ impl Replay<'_, '_> {
     /// unresolved at `at`: two changes vetoed one another and no identity-authority
     /// re-establishment of the set has taken effect since. Until one does, no other change of
     /// the set takes effect either.
-    fn contested(&self, began_by: Timestamp, at: Timestamp) -> bool {
+    fn contested(&self, began_by: u64, at: Timestamp) -> bool {
         self.statements
             .iter()
             .filter(|record| {
-                record.state == StatementState::Deadlocked && record.sequenced_at <= began_by
+                record.state == StatementState::Deadlocked && record.position <= began_by
             })
             .any(|deadlocked| {
                 !self.recoveries.iter().any(|record| {
                     record.announcement.statement.kind
                         == RecoveryEventKind::ControllerSetReestablished
                         && matches!(record.state, RecoveryState::Applied { at: applied }
-                            if applied > deadlocked.sequenced_at && applied <= at)
+                            if record.position > deadlocked.position && applied <= at)
                 })
             })
     }
 
     /// The pending change of each open statement that no veto sequenced before `t` stopped.
-    fn open_at(&self, t: Timestamp) -> Result<Vec<PendingChange>, IdentityError> {
-        let earlier = self.vetoes.before(t);
+    fn open_at(&self, position: u64) -> Result<Vec<PendingChange>, IdentityError> {
+        let earlier = self.vetoes.before(position);
         let mut open = Vec::new();
         for item in self.open.iter().filter(|item| !item.recovery) {
             let record = &self.statements[item.index];
-            if record.sequenced_at > t || item.ends <= t {
-                continue;
-            }
             match evaluate(
                 self.cx,
                 &self.bindings,
@@ -1377,7 +1424,7 @@ impl Replay<'_, '_> {
                 continue;
             }
             let record = &self.statements[item.index];
-            let contested = self.contested(record.sequenced_at, item.ends);
+            let contested = self.contested(record.position, item.ends);
             let state = match evaluate(
                 self.cx,
                 &self.bindings,
@@ -1510,7 +1557,7 @@ impl Replay<'_, '_> {
         if matches!(
             statement.statement.body,
             ControllerStatementBody::ControllerChange { .. }
-        ) && self.contested(sequenced_at, sequenced_at)
+        ) && self.contested(position, sequenced_at)
         {
             self.statements[index].state = StatementState::Refused(IdentityError::PolicyDenied);
             return Ok(());
@@ -1554,10 +1601,10 @@ impl Replay<'_, '_> {
             }
         };
         self.statements[index].verified_signers = signers.clone();
-        let snapshot = self.open_at(sequenced_at)?;
+        let snapshot = self.open_at(position)?;
         let immediate =
             effective_without_window(&self.set, &statement.statement.body, signers.len());
-        let ends = match objection_window_end(sequenced_at, self.cx.window) {
+        let ends = match objection_window_end(sequenced_at, self.cx.windows.at(sequenced_at)) {
             Ok(ends) => ends,
             Err(error) => {
                 self.statements[index].state = StatementState::Refused(error);
@@ -1715,7 +1762,7 @@ impl Replay<'_, '_> {
         let Some(set) = record.controllers.as_ref().filter(|_| {
             present
                 && !managed
-                && !self.contested(ends, ends)
+                && !self.contested(self.through, ends)
                 && !self.contests.iter().any(|contest| contest.stands(closed))
         }) else {
             return Ok(None);
@@ -1756,10 +1803,7 @@ impl Replay<'_, '_> {
         {
             self.contests.push(RecoveryContest {
                 device,
-                since: JournalPoint {
-                    at: self.clock.get(&since.position).copied().unwrap_or(since.at),
-                    ..since
-                },
+                since,
                 settled: None,
             });
         }
@@ -1808,8 +1852,9 @@ impl Replay<'_, '_> {
                     |(by, _): &&(Option<DeviceId>, _)| by.and_then(through) == Some(device);
                 let codes = self.codes.iter().filter(brought).map(|(_, code)| *code);
                 self.void_codes.extend(codes);
-                if self.codes.last().is_some_and(|last| brought(&last)) {
-                    self.void_since = self.void_since.or(Some(point.position));
+                if !self.void_active && self.codes.last().is_some_and(|last| brought(&last)) {
+                    self.voids.push(point.position);
+                    self.void_active = true;
                 }
                 return;
             }
@@ -1827,7 +1872,12 @@ impl Replay<'_, '_> {
             DeviceSetEntryKind::RecoveryKeyRotation { recovery, .. } => {
                 let next = recovery.statement.new_key;
                 self.codes.push((by, next));
-                if self.void_since.is_some() {
+                if recovery.statement.controllers.is_some() || recovery.statement.role.is_some() {
+                    self.void_active = false;
+                    if settles {
+                        self.settle(point);
+                    }
+                } else if self.void_active {
                     self.void_codes.push(next);
                 } else if settles {
                     self.settle(point);
@@ -1847,7 +1897,7 @@ impl Replay<'_, '_> {
 struct RecoveryInputs<'a> {
     device_set: &'a DeviceSet,
     root: Option<&'a OrgRoot>,
-    window: DurationMs,
+    windows: &'a rtk_proto::ObjectionWindows,
     now: Timestamp,
 }
 
@@ -2022,7 +2072,7 @@ fn recovery_record(
         shown,
         point,
         inputs.device_set,
-        inputs.window,
+        inputs.windows.at(point.at),
     );
     let objected = |event: &RecoveryEvent| {
         objection_to(
@@ -2089,34 +2139,11 @@ fn in_order<'a>(
     Ok(ordered)
 }
 
-/// The entries in effect at `now`, in journal-position order: what was sequenced by then, and what
-/// only states something, whatever its time ([`JournaledIdentity::states`]). A journal in which the
-/// times of the other entries run backwards is refused.
-fn in_effect(
-    entries: &[JournaledIdentity],
-    now: Timestamp,
-) -> Result<Vec<&JournaledIdentity>, IdentityError> {
-    let by_now = |entry: &&JournaledIdentity| entry.states() || entry.sequenced_at <= now;
-    let ordered = in_order(entries.iter().filter(by_now))?;
-    let sequenced = ordered.iter().filter(|entry| !entry.states());
-    if !sequenced.is_sorted_by_key(|entry| entry.sequenced_at) {
-        return Err(IdentityError::Invalid("identity journal order"));
-    }
-    Ok(ordered)
-}
-
 /// Every veto in `owner`'s journal, with the time `at` it.
-fn vetoes_of(
-    ordered: &[&JournaledIdentity],
-    owner: PrincipalId,
-    at: impl Fn(&JournaledIdentity) -> Timestamp,
-) -> Vetoes {
+fn vetoes_of(ordered: &[&JournaledIdentity], owner: PrincipalId) -> Vetoes {
     let mut vetoes = Vetoes::default();
     for entry in ordered {
-        let point = JournalPoint {
-            at: at(entry),
-            position: entry.position,
-        };
+        let point = entry.point();
         if entry.event.principal() != owner {
             continue;
         }
@@ -2133,7 +2160,7 @@ fn vetoes_of(
             IdentityEvent::Record(IdentityRecord::AuthorityVeto { veto, authority }) => {
                 vetoes
                     .authority
-                    .push((veto.clone(), authority.clone(), point.at));
+                    .push((veto.clone(), authority.clone(), point));
             }
             IdentityEvent::Statement(_)
             | IdentityEvent::Record(
@@ -2163,10 +2190,10 @@ pub fn replay_custody(
     owner: PrincipalId,
     device_set: &DeviceSet,
     root: Option<&OrgRoot>,
-    window: DurationMs,
+    windows: impl Into<rtk_proto::ObjectionWindows>,
     now: Timestamp,
 ) -> Result<CustodyRecords, IdentityError> {
-    let recoveries = replay_recoveries(entries, owner, device_set, root, window, now)?;
+    let recoveries = replay_recoveries(entries, owner, device_set, root, windows, now)?;
     // What an objection met says nothing about where the person's keys are, and names no custodian
     // to seal their secrets to.
     let objected = |device: DeviceId| {
@@ -2177,7 +2204,7 @@ pub fn replay_custody(
             })
         })
     };
-    let ordered = in_effect(entries, now)?;
+    let ordered = in_order(entries.iter())?;
     let index = JournalIndex::of(ordered.iter().copied());
     let sequenced = index.sequenced(device_set, &index.counted(device_set));
     let mut records = CustodyRecords::default();
@@ -2240,18 +2267,18 @@ pub fn replay_recoveries(
     owner: PrincipalId,
     device_set: &DeviceSet,
     root: Option<&OrgRoot>,
-    window: DurationMs,
+    windows: impl Into<rtk_proto::ObjectionWindows>,
     now: Timestamp,
 ) -> Result<Vec<RecoveryRecord>, IdentityError> {
     if device_set.principal() != owner {
         return Err(IdentityError::NotAdmitted);
     }
-    let ordered = in_effect(entries, now)?;
+    let ordered = in_order(entries.iter())?;
     let index = JournalIndex::of(ordered.iter().copied());
     let inputs = RecoveryInputs {
         device_set: &index.sequenced(device_set, &index.counted(device_set)),
         root,
-        window,
+        windows: &windows.into(),
         now,
     };
     Ok(recoveries_in(&ordered, &inputs))
@@ -2263,7 +2290,7 @@ fn recoveries_in(
     inputs: &RecoveryInputs<'_>,
 ) -> Vec<RecoveryRecord> {
     let owner = inputs.device_set.principal();
-    let vetoes = vetoes_of(ordered, owner, |entry| entry.sequenced_at);
+    let vetoes = vetoes_of(ordered, owner);
     let mut announced = BTreeSet::new();
     let mut records: Vec<_> = ordered
         .iter()
@@ -2293,9 +2320,8 @@ fn recoveries_in(
 
 /// Replay a principal's identity journal at `now` (§4.5, §4.6, §12.9, F1).
 ///
-/// Entries are taken in journal-position order; entries sequenced after `now` are not yet in
-/// effect and are ignored, except those that only state something. Entries about another principal
-/// are refused, never applied.
+/// Positions order the supplied prefix, even after clock corrections. Receipt times determine
+/// deadlines. Supply only the prefix already known at the decision being replayed.
 pub fn replay_identity(
     entries: &[JournaledIdentity],
     cx: &IdentityContext<'_>,
@@ -2315,57 +2341,71 @@ pub fn replay_observed_identity(
     if cx.device_set.principal() != cx.owner {
         return Err(IdentityError::NotAdmitted);
     }
-    let ordered = in_effect(entries, now)?;
-    let clock = |entry: &JournaledIdentity| (entry.position, entry.sequenced_at);
-    let clock = ordered.iter().map(|entry| clock(entry)).collect();
-    replay(&ordered, clock, cx, now, read).map(|(state, _)| state)
+    let ordered = in_order(entries.iter())?;
+    replay(&ordered, cx, now, read, true).map(|(state, _)| state)
 }
 
-/// Since which position of `entries`, the whole journal that `cx.device_set` was read from, the
-/// recovery code of the principal is void, if it is.
+/// Positions where the current recovery code became void, including before a later replacement.
 ///
 /// Members decide with this which devices a person has, so no time in the journal stops it. A server's
 /// clock can have been ahead and set back since. So each entry is taken as no later than any behind it:
 /// nothing that waits for a time comes before the entries that were journaled before that time.
-pub(crate) fn code_void_since(
+pub(crate) fn code_voids(
     entries: &[JournaledIdentity],
     cx: &IdentityContext<'_>,
-) -> Result<Option<u64>, IdentityError> {
+) -> Result<Vec<u64>, IdentityError> {
     let ordered = in_order(entries.iter())?;
-    let mut clock = BTreeMap::new();
-    let mut next = None;
-    for entry in ordered.iter().rev().filter(|entry| !entry.states()) {
-        let at = next.map_or(entry.sequenced_at, |next| entry.sequenced_at.min(next));
-        clock.insert(entry.position, at);
-        next = Some(at);
-    }
     let last = ordered.iter().map(|entry| entry.sequenced_at).max();
     let Some(now) = last else {
-        return Ok(None);
+        return Ok(Vec::new());
     };
     let cx = IdentityContext {
         kt_head_at: now,
         ..*cx
     };
-    replay(&ordered, clock, &cx, now, now.into()).map(|(_, void_since)| void_since)
+    replay(&ordered, &cx, now, now.into(), true).map(|(_, voids)| voids)
 }
 
-/// Replay the entries in `ordered` at `now`, where `clock` has the time at each. Beside the state it
-/// returns since where the recovery code is void.
+/// The prefix already has its recovery objections checked in order. Do not
+/// recursively revalidate them while deciding whether a grant itself took effect.
+pub(crate) fn grant_applied(
+    prefix: &[&JournaledIdentity],
+    cx: &IdentityContext<'_>,
+    at: Timestamp,
+    position: u64,
+) -> bool {
+    replay(prefix, cx, at, at.into(), false).is_ok_and(|(state, _)| {
+        state.statements.iter().any(|record| {
+            record.position == position && matches!(record.state, StatementState::Applied { .. })
+        })
+    })
+}
+
+/// Replay the supplied prefix. An unrelated receipt can neither open a window earlier nor extend it.
+/// Only advance pending decisions as far as every remaining decision and the reader's clock allow.
 fn replay(
     ordered: &[&JournaledIdentity],
-    clock: BTreeMap<u64, Timestamp>,
     cx: &IdentityContext<'_>,
     now: Timestamp,
     read: JournalPoint,
-) -> Result<(IdentityState, Option<u64>), IdentityError> {
-    let at = |entry: &JournaledIdentity| {
-        (clock.get(&entry.position).copied()).unwrap_or(entry.sequenced_at)
-    };
-    let vetoes = vetoes_of(ordered, cx.owner, at);
+    verify_roles: bool,
+) -> Result<(IdentityState, Vec<u64>), IdentityError> {
+    let mut through = now;
+    let mut maturity = Vec::with_capacity(ordered.len());
+    for entry in ordered.iter().rev() {
+        if !entry.states() {
+            through = through.min(entry.sequenced_at);
+        }
+        maturity.push(through);
+    }
+    let vetoes = vetoes_of(ordered, cx.owner);
     let index = JournalIndex::of(ordered.iter().copied());
     let counted = index.counted(cx.device_set);
-    let device_set = index.sequenced(cx.device_set, &counted);
+    let device_set = if verify_roles {
+        index.sequenced(cx.device_set, &counted)
+    } else {
+        index.sequenced_devices(cx.device_set, &counted)
+    };
     let cx = &IdentityContext {
         device_set: &device_set,
         ..*cx
@@ -2373,7 +2413,7 @@ fn replay(
     let inputs = RecoveryInputs {
         device_set: &device_set,
         root: cx.root,
-        window: cx.window,
+        windows: cx.windows,
         now,
     };
     let recoveries = recoveries_in(ordered, &inputs).into_iter();
@@ -2394,10 +2434,10 @@ fn replay(
         managed: Vec::new(),
         through: 0,
         contests: Vec::new(),
-        clock: clock.clone(),
         codes: Vec::new(),
         void_codes: Vec::new(),
-        void_since: None,
+        void_active: false,
+        voids: Vec::new(),
         holding: Default::default(),
         bindings: cx.bindings.to_vec(),
         set: cx.initial_set.clone(),
@@ -2411,13 +2451,10 @@ fn replay(
         revocations: Vec::new(),
         open: Vec::new(),
     };
-    for entry in ordered {
-        let point = JournalPoint {
-            at: at(entry),
-            position: entry.position,
-        };
+    for (entry, upto) in ordered.iter().zip(maturity.into_iter().rev()) {
+        let point = entry.point();
         if !entry.states() {
-            replay.mature(point.at)?;
+            replay.mature(upto)?;
         }
         match &entry.event {
             IdentityEvent::Statement(statement) => {
@@ -2464,7 +2501,23 @@ fn replay(
         replay.through = entry.position;
     }
     replay.mature(now)?;
+    let controller_status = ordered.iter().rev().find_map(|entry| {
+        let IdentityEvent::Record(IdentityRecord::Posture {
+            status: Some(status),
+            ..
+        }) = &entry.event
+        else {
+            return None;
+        };
+        if status.statement.set != replay.set || entry.position > read.position {
+            return None;
+        }
+        crate::ControllerStatus::verify(status, cx.owner, cx.root?, entry.sequenced_at).ok()?;
+        Some(status.clone())
+    });
     let state = IdentityState {
+        controller_status,
+        bindings: replay.bindings,
         controller_set: Some(replay.set),
         history: replay.history,
         statements: replay.statements,
@@ -2473,5 +2526,5 @@ fn replay(
         contests: replay.contests,
         void_codes: replay.void_codes,
     };
-    Ok((state, replay.void_since))
+    Ok((state, replay.voids))
 }

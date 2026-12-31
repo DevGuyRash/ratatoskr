@@ -84,9 +84,10 @@ impl Who {
             }
             None => None,
         };
+        let bound = ctx.bounds()?.kt_max_staleness();
         let logged = known
             .as_ref()
-            .and_then(|facts| facts.logged_handle(ctx.now, log.as_ref().map(|log| &log.kt)))
+            .and_then(|facts| facts.logged_handle(ctx.now, bound, log.as_ref().map(|log| &log.kt)))
             .and_then(|(raw, at)| Some((handle(raw)?, at)));
         let same_org = credential
             .zip(own.as_ref())

@@ -1016,7 +1016,7 @@ impl Custodian {
         let default_custody = self.custody();
         let withheld = self.conformance_withheld();
         let veiled_available = self.inner.cells.veiled_available();
-        let gate_minted = self.inner.gate_minted_lifetime;
+        let gate_minted = self.inner.bounds.gate_minted_authority_lifetime();
         let keys = &self.inner.keys;
         let passport_key = passport_id(request)?;
         let passport_digest = reserve_passport_digest(&call.passport)?;
@@ -1223,6 +1223,17 @@ impl Custodian {
                         rtk_types::SecretKind::SigningKey
                     });
             }
+            // Checked here once and by nobody else: the caller's right, the stops, the approvals
+            // and the attempt's place in the journal (`evidence.rs`).
+            self.admit_caller(
+                &record,
+                crate::evidence::Needed::Use,
+                cell.principal,
+                &call.facts,
+                now,
+            )?;
+            let resumed = bound(request).is_some_and(|effect| txn.attempt(&effect.key).is_some());
+            let journaled = self.journaled(&record, call, cell.principal, resumed, now)?;
             let context = UseContext {
                 observed_capabilities: &observed_capabilities,
                 operation_effect,
@@ -1244,10 +1255,10 @@ impl Custodian {
                     }
                 },
                 decryption: prepared.decryption,
-                authority_allowed: call.facts.authority_allowed,
-                approvals_satisfied: call.facts.approvals_satisfied,
-                andon_clear: call.facts.andon_clear,
-                journal_acknowledged: matches!(request.effect, UseEffect::Journaled { .. }),
+                authority_allowed: true,
+                approvals_satisfied: true,
+                andon_clear: true,
+                journal_acknowledged: journaled,
                 revocation_as_of: call.facts.revocation_as_of,
                 grant: grant.as_ref(),
                 veiled_cell_available: veiled_available,
@@ -2094,11 +2105,15 @@ impl Custodian {
                         .await??;
                     adapter.finish(&input, StepResult::Signature(&signature))?
                 }
-                Plan::VerifyMac { message, tags } => {
+                Plan::VerifyMac {
+                    message,
+                    tags,
+                    text,
+                } => {
                     let value = SecretValue::new(zeroize::Zeroizing::new(value.expose().to_vec()));
-                    let (message, tags) = (message.clone(), tags.clone());
+                    let (message, tags, text) = (message.clone(), tags.clone(), *text);
                     let verdict = self
-                        .compute(move || crate::adapter::verify_mac(&value, &message, &tags))
+                        .compute(move || crate::adapter::verify_mac(&value, &message, &tags, text))
                         .await?;
                     adapter.finish(&input, StepResult::MacVerdict(verdict))?
                 }
@@ -2494,10 +2509,19 @@ impl Custodian {
         let Ok(destination) = rtk_net::Destination::parse(origin) else {
             return false;
         };
-        network
+        let (protocol, port) = (destination.protocol(), destination.port());
+        match network
             .validate(destination, rtk_net::Limits::default())
             .await
-            .is_ok()
+        {
+            Ok(_) => true,
+            Err(error) => {
+                if error.kind == rtk_net::ErrorKind::PortDenied {
+                    crate::net::note_closed_port(rtk_env::log::Step::Custodian, protocol, port);
+                }
+                false
+            }
+        }
     }
 }
 

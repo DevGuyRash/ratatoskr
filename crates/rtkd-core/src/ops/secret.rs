@@ -703,6 +703,9 @@ async fn prepare_put(
     let remote_entry = input.source == SecretInputSource::Custodian;
     if remote_entry {
         check_entry(&context, &input, principal)?;
+        if matches!(endpoint.enrolls_as(), crate::endpoint::EnrollAs::Bridge(_)) {
+            peer(&context)?.require_bridge(principal).await?;
+        }
     }
     let mut metadata = input.metadata;
     let mut named = metadata.recipients.clone();
@@ -1238,6 +1241,12 @@ async fn plan_record(
         .map_err(domain)?
         .retention_ceiling;
     let created_at = endpoint.endpoint().now();
+    let revocation_freshness = endpoint
+        .endpoint()
+        .security_bounds()
+        .await
+        .map_err(domain)?
+        .revocation_feed_freshness();
     let mut policy = policy_from_input(
         metadata,
         principal,
@@ -1246,6 +1255,7 @@ async fn plan_record(
         slot,
         // Whether another host builds the cell is for its custodian to say at the use.
         !local || !matches!(info.t_cell, rtk_custodian::TCellStatus::Unavailable { .. }),
+        revocation_freshness,
         custodian,
     )
     .await?;
@@ -1317,14 +1327,20 @@ async fn plan_record(
     }
     // Every agent of the installation uses its custodian, whose destinations the operator pinned
     // in the installation's own directory.
-    let installation = context.agents.installation_of(endpoint).await;
-    let provisioned = installation
-        .as_ref()
-        .map_or(context.state_dir.as_path(), |owner| owner.state_directory());
+    let provisioned = &network_directory(context, endpoint).await;
+    if *local
+        && !matches!(&context.custodian, Some(peer) if peer.names_own_network())
+        && let Some(closed) =
+            crate::custody::closed_ports(provisioned, policy.uses.iter().filter_map(sent_to))?
+    {
+        for (protocol, port) in &closed.missing {
+            rtk_custodian::note_closed_port(rtk_env::log::Step::Custodian, *protocol, *port);
+        }
+        return Err(closed.refusal());
+    }
     if let Some(provision) = crate::custody::network_provision(provisioned)? {
         for clause in &mut policy.uses {
-            // A verdict is given where the key is, and nothing is sent.
-            if clause.name == "bound:webhook-verify:verify" {
+            if sent_to(clause).is_none() {
                 continue;
             }
             if let Destination::Origin {
@@ -1350,7 +1366,7 @@ async fn plan_record(
                     None if *local => {
                         return Err(Error::refused(
                             Outcome::PolicyDenied,
-                            "secret destination is not operator-pinned",
+                            "the custodian's network file (`rtk operator show custodian-network`) names its destinations, and this secret's is not among them",
                         ));
                     }
                     None => {}
@@ -1396,7 +1412,16 @@ async fn plan_record(
         )
         .await
         .map_err(domain)?;
-    let bundle = crate::secret_state::policy_bundle(&policy, &issuer, endpoint.endpoint().now())?;
+    let bundle = crate::secret_state::policy_bundle(
+        &policy,
+        &issuer,
+        endpoint.endpoint().now(),
+        endpoint
+            .endpoint()
+            .security_bounds()
+            .await
+            .map_err(domain)?,
+    )?;
     let request = IngestRequest {
         space: metadata.space,
         display_name: metadata.display_name.clone(),
@@ -1532,6 +1557,11 @@ pub(crate) async fn plan_deposit(
                 &held.policy,
                 &crate::secret_state::issuer(keys.as_ref(), &held)?,
                 endpoint.endpoint().now(),
+                endpoint
+                    .endpoint()
+                    .security_bounds()
+                    .await
+                    .map_err(domain)?,
             )?;
             record = held;
         }
@@ -1784,6 +1814,7 @@ pub(super) async fn classify(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn policy_from_input(
     input: &rtk_api::dto::SecretMetadataInput,
     principal: rtk_types::PrincipalId,
@@ -1791,6 +1822,7 @@ async fn policy_from_input(
     previous: Option<&UsePolicy>,
     slot: &Slot,
     t_cell: bool,
+    revocation_freshness: rtk_types::DurationMs,
     custodian: &crate::custody::CustodianPeer,
 ) -> Result<UsePolicy> {
     // Veiled execution needs the T-CELL hardware cell (§7.11). Creating a secret that can never
@@ -1906,7 +1938,7 @@ async fn policy_from_input(
         require_attested: input.policy.require_attested,
         q_l: input.policy.q_l,
         carry_key: None,
-        revocation_freshness: rtk_types::defaults::REVOCATION_FEED_FRESHNESS,
+        revocation_freshness,
     })
 }
 
@@ -1937,6 +1969,27 @@ fn veiled_clause(index: usize, input: &rtk_api::dto::VeiledUseInput) -> Result<U
         rate: None,
         twin: None,
     })
+}
+
+/// Where the network file of the custodian that `endpoint` uses is: its installation's directory.
+pub(crate) async fn network_directory(
+    context: &DispatchContext,
+    endpoint: &crate::endpoint::EndpointRuntime,
+) -> std::path::PathBuf {
+    match context.agents.installation_of(endpoint).await {
+        Some(owner) => owner.state_directory().to_owned(),
+        None => context.state_dir.clone(),
+    }
+}
+
+/// The origin a use sends to. A webhook's verdict is given where the key is, and nothing is sent.
+pub(crate) fn sent_to(clause: &UseClause) -> Option<&str> {
+    match &clause.destination {
+        Destination::Origin { origin, .. } if !clause.name.starts_with("bound:webhook-verify:") => {
+            Some(origin)
+        }
+        _ => None,
+    }
 }
 
 /// A bound use of an adapter built into this binary (§7.11 "Bound uses"): its operation, effect
@@ -1995,8 +2048,10 @@ fn bound_clause(
         && matches!(input.parameters.get("hosting"),
         Some(rtk_api::dto::SecretParameterRule::Enumeration {values})
         if values.len() == 1 && values.iter().any(|mode| mode == "shared-operator"));
+    // The host key of an SSH server, whose operator may pin it instead (§7.11).
+    let pinned = shared || (manifest.id == "ssh" && input.parameters.contains_key("identity_pin"));
     let mut identity_pin = [0; 32];
-    if shared {
+    if pinned {
         let Some(rtk_api::dto::SecretParameterRule::Enumeration { values }) =
             input.parameters.get("identity_pin")
         else {
@@ -2016,7 +2071,7 @@ fn bound_clause(
         }
     }
     if input.parameters.keys().any(|name| {
-        !(shared && name == "identity_pin" || operation.params.iter().any(|spec| spec.name == name))
+        !(pinned && name == "identity_pin" || operation.params.iter().any(|spec| spec.name == name))
     }) {
         return Err(outside());
     }
@@ -2105,17 +2160,38 @@ fn bound_clause(
             }),
             kind,
         ) if matches!(kind, AdapterKind::Http | AdapterKind::Protocol)
+            // An SSH key signs one session with the server it names.
+            || manifest.id == "ssh"
             // A MAC goes nowhere but the sink its gate sends to, or the verdict it gives (§7.11
             // "Where the output goes"), and a signed assertion nowhere but the issuer.
             || operation.output == Some(rtk_secrets::custody::CryptoOutput::Mac)
             || issues =>
         {
-            let normalized = rtk_net::Origin::parse(origin).map_err(domain)?;
-            if !origin.starts_with("https://") || normalized.as_str() != origin {
-                return Err(Error::malformed("exact HTTPS secret origin"));
+            let target = rtk_net::Destination::parse(origin).map_err(domain)?;
+            let platform = match parameters.get("platform") {
+                Some(ParameterRule::Enumeration(values)) if values.len() == 1 => {
+                    values.first().map(String::as_str)
+                }
+                _ => None,
+            };
+            let protocols =
+                rtk_custodian::adapter::protocols(manifest.id, operation.name, platform);
+            if !protocols.contains(&target.protocol()) {
+                rtk_env::log::note!(
+                    Refused,
+                    rtk_env::log::Step::Custodian,
+                    "the secret's destination names another protocol than its use speaks",
+                    port = target.port()
+                );
+                return Err(Error::malformed(
+                    "a secret origin of its use's protocol: smtps or imaps for mail, ssh, postgresql, https otherwise",
+                ));
+            }
+            if target.origin().as_str() != origin {
+                return Err(Error::malformed("exact secret origin"));
             }
             Destination::Origin {
-                origin: normalized.as_str().to_owned(),
+                origin: origin.clone(),
                 identity_pin,
             }
         }
@@ -2558,7 +2634,7 @@ pub fn render_activation(
         let _ = writeln!(
             text,
             "Whoever else has it stops within {} minutes after you take it back on the device you share it from. A server that hides this from them on purpose can keep them going for up to {} hours. They also have to stop when that device was off for that long.",
-            rtk_types::defaults::REVOCATION_FEED_FRESHNESS.as_millis() / 60_000,
+            policy.revocation_freshness.as_millis() / 60_000,
             rtk_sdk::SECRET_WORD_LASTS.as_millis() / 3_600_000,
         );
     }
@@ -3621,6 +3697,12 @@ async fn confirm_reveal(
         decision.recipient,
         holder,
         now,
+        endpoint
+            .endpoint()
+            .security_bounds()
+            .await
+            .map_err(domain)?
+            .longest_token(true),
     )?;
     let evidence = if peer(context)?.stands_apart() {
         let found = recipients::evidence(&endpoint, decision.recipient, confirmed.device).await?;

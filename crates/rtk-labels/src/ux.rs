@@ -253,6 +253,8 @@ impl Visibility {
     }
 }
 
+/// The `path` of an egress webhook's delivery.
+const WEBHOOK: &str = "webhook";
 /// What an endpoint declared it sent out of the group, and what the broker saw of it (§7.10).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct DisclosureLine {
@@ -283,6 +285,16 @@ impl DisclosureAnswer {
     pub fn summary(&self) -> String {
         let mut lines = Vec::new();
         for line in self.declared.iter().filter(|line| line.left()) {
+            if line.path == WEBHOOK {
+                lines.push(format!(
+                    "{}: Emitted to {} at {}. Not recallable. ({})",
+                    line.object,
+                    line.recipient_class,
+                    when(line.at),
+                    line.state
+                ));
+                continue;
+            }
             lines.push(format!(
                 "{} via {} to {} at {} ({}).",
                 line.object,
@@ -369,7 +381,7 @@ impl DisclosureLine {
                 rtk_proto::DisclosurePath::Link(level) => format!("link {level}"),
                 rtk_proto::DisclosurePath::HostEnlistment(service) => format!("host service enrollment ({service:?})"),
                 rtk_proto::DisclosurePath::HostIngest => "host-terminated inbound event".into(),
-                rtk_proto::DisclosurePath::Webhook => "webhook".into(),
+                rtk_proto::DisclosurePath::Webhook => WEBHOOK.into(),
                 rtk_proto::DisclosurePath::Bridge(mode) => format!("bridge ({mode})"),
                 rtk_proto::DisclosurePath::Notify(event) => format!("notify notice ({event})"),
                 rtk_proto::DisclosurePath::Projection => "projection".into(),
@@ -545,11 +557,40 @@ pub struct ConsentLine {
     /// For a live allowance; `null` when its beginning is not known here.
     pub older_than_30_days: Option<bool>,
 }
+impl ConsentLine {
+    pub fn text(&self) -> String {
+        format!(
+            "{} {} for {} {}{}{}{}",
+            self.decision,
+            self.what,
+            self.who,
+            self.scope,
+            match self.expiry {
+                Some(expiry) if self.expired => format!(" (expired {})", when(expiry)),
+                Some(expiry) => format!(" (until {})", when(expiry)),
+                None => " (no expiry)".into(),
+            },
+            if self.grows_with_membership {
+                " (grows with membership)"
+            } else {
+                ""
+            },
+            if self.disclosed_to_host {
+                " (disclosed to host)"
+            } else {
+                ""
+            },
+        )
+    }
+}
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ConsentAnswer {
     /// Whether a manifest is in force; without one only the built-in defaults decide.
     pub manifest_version: Option<u64>,
     pub rules: Vec<ConsentLine>,
+    /// Rules the host was given and that the manifest no longer has, in words: the host still
+    /// knows them.
+    pub told_before: Vec<String>,
     pub bridge_opt_ins: Vec<String>,
     #[schemars(with = "Option<String>")]
     pub controller_separation: Option<ControllerSeparation>,
@@ -1039,33 +1080,14 @@ impl SecurityAnswer {
             answer
                 .rules
                 .iter()
-                .map(|rule| {
-                    format!(
-                        "{} {} for {} {}{}{}{}",
-                        rule.decision,
-                        rule.what,
-                        rule.who,
-                        rule.scope,
-                        match rule.expiry {
-                            Some(expiry) if rule.expired => format!(" (expired {})", when(expiry)),
-                            Some(expiry) => format!(" (until {})", when(expiry)),
-                            None => " (no expiry)".into(),
-                        },
-                        if rule.grows_with_membership {
-                            " (grows with membership)"
-                        } else {
-                            ""
-                        },
-                        if rule.disclosed_to_host {
-                            " (disclosed to host)"
-                        } else {
-                            ""
-                        },
-                    )
-                })
+                .map(ConsentLine::text)
                 .collect::<Vec<_>>()
                 .join("\n")
         };
+        if !answer.told_before.is_empty() {
+            text.push_str("\nThe host still knows these rules, which you have changed since: ");
+            text.push_str(&answer.told_before.join("; "));
+        }
         text.push_str("\nYour messages may cross: ");
         text.push_str(&if answer.bridge_opt_ins.is_empty() {
             "no bridge.".to_owned()

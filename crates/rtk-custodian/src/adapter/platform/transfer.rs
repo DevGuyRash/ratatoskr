@@ -271,8 +271,13 @@ impl Custodian {
             && matches!(plan.request, Request::Download { .. })
             && rtk_net::Destination::parse(&plan.gateway)
                 .is_ok_and(|media| media.origin() == request.destination.origin());
-        let auth = if plan.platform == "twilio" {
-            let mut login = Zeroizing::new(plan.account.as_bytes().to_vec());
+        let auth = if plan.platform == "twilio" || twilio_voice(plan) {
+            let account = if twilio_voice(plan) {
+                voice_account(plan)?.0
+            } else {
+                plan.account.as_str()
+            };
+            let mut login = Zeroizing::new(account.as_bytes().to_vec());
             login.push(b':');
             login.extend(value.expose());
             Zeroizing::new(format!("Basic {}", data_encoding::BASE64.encode(&login)))
@@ -543,6 +548,42 @@ impl Custodian {
             .await;
         }
         match &plan.request {
+            Request::Phone(command) if twilio_voice(plan) => {
+                let (path, body) = twilio_call(plan, command)?;
+                if matches!(command, PhoneCommand::Reject { .. }) {
+                    // The provider signs no timestamp. A replay cannot ring the
+                    // person back after the incoming leg has ended.
+                    let (code, body) = self
+                        .platform_http(
+                            plan,
+                            dest,
+                            value,
+                            received,
+                            "GET",
+                            &path,
+                            "application/json",
+                            vec![],
+                        )
+                        .await?;
+                    let call = object(code, &body)?;
+                    if call["direction"] != "inbound"
+                        || !matches!(call["status"].as_str(), Some("in-progress" | "ringing"))
+                    {
+                        return Err(outside());
+                    }
+                }
+                self.platform_http(
+                    plan,
+                    dest,
+                    value,
+                    received,
+                    "POST",
+                    &path,
+                    "application/x-www-form-urlencoded",
+                    body,
+                )
+                .await
+            }
             Request::Phone(command) => {
                 let (path, body) = phone(plan, command)?;
                 self.platform_http(
@@ -686,6 +727,55 @@ impl Custodian {
                 )
                 .await
             }
+            // https://docs.github.com/en/rest/repos/repos#get-a-repository (read 30 Dec 2026). A
+            // token needs the permission "metadata" for it; one without it is refused, and then
+            // nothing is posted.
+            Request::Repository => {
+                let path = format!("/repos/{}", repo(&plan.account)?);
+                let (status, body) = self
+                    .platform_http(
+                        plan,
+                        dest,
+                        value,
+                        received,
+                        "GET",
+                        &path,
+                        "application/json",
+                        vec![],
+                    )
+                    .await?;
+                let private = object(status, &body)?
+                    .get("private")
+                    .and_then(Value::as_bool)
+                    .ok_or_else(fixed_error)?;
+                Ok((
+                    status,
+                    Zeroizing::new(json_bytes(&json!({"private": private}))?),
+                ))
+            }
+            Request::Channel { channel } => {
+                let (status, body) = self
+                    .platform_http(
+                        plan,
+                        dest,
+                        value,
+                        received,
+                        "GET",
+                        &format!("/api/v10/channels/{}", segment(channel)),
+                        "application/json",
+                        vec![],
+                    )
+                    .await?;
+                if status != 200 {
+                    return Ok((status, Zeroizing::new(json_bytes(&json!({}))?)));
+                }
+                let whole = object(status, &body)?;
+                let told: serde_json::Map<_, _> = ["name", "type", "parent_id"]
+                    .into_iter()
+                    .filter_map(|name| Some((name.to_owned(), whole.get(name)?.clone())))
+                    .collect();
+                Ok((status, Zeroizing::new(json_bytes(&told.into())?)))
+            }
             Request::Download { url } => {
                 let Destination::Origin { origin, .. } = dest else {
                     return Err(outside());
@@ -729,7 +819,7 @@ impl Custodian {
             }
             Request::Upload { target, file } => {
                 let uploaded = self
-                    .upload_file(plan, dest, value, received, target, file)
+                    .upload_file(plan, dest, value, received, target, None, file)
                     .await?;
                 Ok((200, Zeroizing::new(json_bytes(&uploaded)?)))
             }
@@ -737,7 +827,12 @@ impl Custodian {
                 target,
                 text,
                 files,
+                thread,
             } => {
+                if thread.is_some() && plan.platform != "slack" {
+                    return Err(outside());
+                }
+                let thread = thread.as_deref();
                 if plan.platform == "matrix" {
                     return self
                         .matrix_post(plan, dest, value, received, target, text, files)
@@ -778,7 +873,7 @@ impl Custodian {
                     // Any failed later step follows a potentially visible upload. E3 owns the
                     // ambiguity; this adapter never retries a partial multi-call publication.
                     uploads.push(
-                        self.upload_file(plan, dest, value, received, target, file)
+                        self.upload_file(plan, dest, value, received, target, thread, file)
                             .await
                             .map_err(|_| Error::unknown("platform transfer incomplete"))?,
                     );
@@ -798,11 +893,13 @@ impl Custodian {
                                 )
                             }
                         })?;
+                        let mut post = json!({"channel":target,"text":text,"unfurl_links":false,"unfurl_media":false,"parse":"none","link_names":false,"mrkdwn":false});
+                        if let Some(thread) = thread {
+                            post["thread_ts"] = thread.into();
+                        }
                         (
                             "/api/chat.postMessage".into(),
-                            json_bytes(
-                                &json!({"channel":target,"text":text,"unfurl_links":false,"unfurl_media":false,"parse":"none","link_names":false,"mrkdwn":false}),
-                            )?,
+                            json_bytes(&post)?,
                             "application/json",
                         )
                     }
@@ -836,6 +933,7 @@ impl Custodian {
                         json_bytes(&json!({"type":"message","text":text,"attachments":uploads}))?,
                         "application/json",
                     ),
+                    "voice" => voice_notice(plan, target, &text)?,
                     "sms" => {
                         let urls = uploads
                             .iter()
@@ -1044,6 +1142,7 @@ impl Custodian {
         }
         Ok((status, body))
     }
+    #[allow(clippy::too_many_arguments)]
     async fn upload_file(
         &self,
         plan: &PlatformPlan,
@@ -1051,6 +1150,7 @@ impl Custodian {
         value: &SecretValue,
         received: &crate::usepath::Received,
         target: &str,
+        thread: Option<&str>,
         file: &File,
     ) -> Result<Value> {
         match plan.platform.as_str() {
@@ -1130,9 +1230,11 @@ impl Custodian {
                     return Err(Error::unknown("file upload ambiguous"));
                 }
                 let id = field(&metadata, "/file_id")?;
-                let payload = json_bytes(
-                    &json!({"files":[{"id":id,"title":file.name}],"channel_id":target}),
-                )?;
+                let mut share = json!({"files":[{"id":id,"title":file.name}],"channel_id":target});
+                if let Some(thread) = thread {
+                    share["thread_ts"] = thread.into();
+                }
+                let payload = json_bytes(&share)?;
                 let (status, body) = self
                     .platform_http(
                         plan,
@@ -1285,6 +1387,111 @@ fn addressed(plan: &PlatformPlan, conversation: String) -> Result<PlatformPlan> 
     Ok(opened)
 }
 
+fn twilio_voice(plan: &PlatformPlan) -> bool {
+    plan.platform == "voice" && plan.account.starts_with("AC")
+}
+
+fn voice_account(plan: &PlatformPlan) -> Result<(&str, &str)> {
+    let (account, number) = plan.account.split_once('/').ok_or_else(outside)?;
+    if twilio_voice(plan)
+        && (account.len() != 34 || !account[2..].bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return Err(outside());
+    }
+    Ok((account, number))
+}
+
+fn xml(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+/// A voice notice only reaches this branch through the validated closed schema.
+fn voice_notice(
+    plan: &PlatformPlan,
+    to: &str,
+    notice: &str,
+) -> Result<(String, Vec<u8>, &'static str)> {
+    let digits = to.strip_prefix('+').ok_or_else(outside)?;
+    if !(7..=15).contains(&digits.len()) || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(outside());
+    }
+    let (account, from) = voice_account(plan)?;
+    let spoken = rtk_links::notify::spoken(notice.as_bytes()).map_err(|_| outside())?;
+    let instructions = format!("<Response><Say>{}</Say><Hangup/></Response>", xml(&spoken));
+    rtk_env::log::note!(
+        Info,
+        rtk_env::log::Step::Bridge,
+        "sending a fixed-schema spoken notice",
+        twilio = twilio_voice(plan)
+    );
+    if twilio_voice(plan) {
+        let mut form = url::form_urlencoded::Serializer::new(String::new());
+        form.append_pair("To", to)
+            .append_pair("From", from)
+            .append_pair("Twiml", &instructions);
+        Ok((
+            format!("/2010-04-01/Accounts/{account}/Calls.json"),
+            form.finish().into_bytes(),
+            "application/x-www-form-urlencoded",
+        ))
+    } else {
+        Ok((
+            format!("/v2/texml/calls/{}", segment(account)),
+            json_bytes(&json!({"From":from,"To":to,"Texml":instructions}))?,
+            "application/json",
+        ))
+    }
+}
+
+/// Twilio Call Resource and bidirectional Media Streams (§17.6, §25 E3).
+fn twilio_call(plan: &PlatformPlan, command: &PhoneCommand) -> Result<(String, Vec<u8>)> {
+    let (account, from) = voice_account(plan)?;
+    let base = format!("/2010-04-01/Accounts/{account}/Calls");
+    let mut form = url::form_urlencoded::Serializer::new(String::new());
+    let connect = |url: &str, say: &str| {
+        let callback = plan.gateway.strip_prefix("https://").ok_or_else(outside)?;
+        let prefix = format!("wss://{}/media/", callback.trim_end_matches('/'));
+        if !url
+            .strip_prefix(&prefix)
+            .is_some_and(|token| token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            return Err(outside());
+        }
+        Ok(format!(
+            "<Response>{say}<Connect><Stream url=\"{}\"/></Connect></Response>",
+            xml(url)
+        ))
+    };
+    let path = match command {
+        PhoneCommand::Dial { to, stream_url } => {
+            form.append_pair("To", to)
+                .append_pair("From", from)
+                .append_pair("StatusCallback", &plan.gateway)
+                .append_pair("Timeout", "30")
+                .append_pair("TimeLimit", &LONGEST_CALL_SECS.to_string())
+                .append_pair("Twiml", &connect(stream_url, "")?);
+            format!("{base}.json")
+        }
+        PhoneCommand::Speak { call, text, resume } => {
+            let say = format!("<Say>{}</Say>", xml(text));
+            form.append_pair(
+                "Twiml",
+                &connect(resume.as_deref().ok_or_else(outside)?, &say)?,
+            );
+            format!("{base}/{}.json", segment(call))
+        }
+        PhoneCommand::Reject { call } | PhoneCommand::Hangup { call } => {
+            form.append_pair("Status", "completed");
+            format!("{base}/{}.json", segment(call))
+        }
+    };
+    Ok((path, form.finish().into_bytes()))
+}
+
 /// The voice of [`PhoneCommand::Speak`]: the provider's own, so that no other speech service takes
 /// part in a call.
 const VOICE: &str = "Telnyx.KokoroTTS.af";
@@ -1322,7 +1529,7 @@ fn phone(plan: &PlatformPlan, command: &PhoneCommand) -> Result<(String, Value)>
                 }),
             )
         }
-        PhoneCommand::Speak { call, text } => (
+        PhoneCommand::Speak { call, text, .. } => (
             action(call, "speak"),
             json!({"payload": text, "payload_type": "text", "voice": VOICE, "language": "en-US",
                    "command_id": command_id}),

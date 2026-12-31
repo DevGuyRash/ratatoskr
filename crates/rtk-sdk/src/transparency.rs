@@ -30,7 +30,10 @@ fn expected_entry(ctx: &crate::endpoint::Ctx<'_>) -> Result<KtEntry> {
     crate::identity_kt::include_enrollment(ctx, expected.principal, &mut expected.attributes)?;
     // This device knows its own certificate, whichever key rotation it is on.
     let identity = ctx.identity()?;
-    crate::identity_kt::include_credential_signature(&mut expected, identity.credential.signature);
+    expected.credential_proof(
+        identity.credential.signature,
+        rtk_codec::to_vec(&identity.authority)?,
+    );
     let own = identity.certificate.statement;
     if !expected.devices.contains(&own) {
         expected.devices.push(own);
@@ -66,9 +69,10 @@ fn expect(ctx: &crate::endpoint::Ctx<'_>, expected: &KtEntry) -> Result<()> {
             MonitorAlert::UnexpectedRecoveryKey { key, .. } => !accepted.contains(key),
         });
         if status.state == MonitorState::Alert && status.alerts.is_empty() {
+            let bound = ctx.bounds()?.kt_max_staleness();
             let fresh = crate::facts::marks(ctx.tx)?
                 .kt_at
-                .is_some_and(|at| at.is_fresh(ctx.now, rtk_types::defaults::KT_MAX_STALENESS));
+                .is_some_and(|at| at.is_fresh(ctx.now, bound));
             status.state = if fresh {
                 MonitorState::Fresh
             } else {
@@ -213,6 +217,19 @@ pub struct TransparencyStatus {
     /// Both log signatures remain inspectable after selecting a witnessed branch.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub forks: Vec<LogFork>,
+    /// Where the broker's log grew while this device was away, and the broker did not show what it
+    /// said there.
+    #[serde(default)]
+    pub operator_gaps: Vec<OperatorGap>,
+}
+
+/// Entries of an operator's log, `from` through `to`, that the broker shows no statement for.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OperatorGap {
+    pub origin: String,
+    pub from: u64,
+    pub to: u64,
+    pub observed_at: Timestamp,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -301,7 +318,7 @@ fn resolve(
         &trust.witnesses,
         Some(&votes),
         ctx.now,
-        rtk_types::defaults::KT_MAX_STALENESS,
+        ctx.bounds()?.kt_max_staleness(),
         &trust.origin,
         &trust.log_key,
     )?;
@@ -370,6 +387,9 @@ pub struct OperatorObservation {
     pub statement: SignedOperatorStatement,
     pub inclusion: rtk_broker::OperatorInclusion,
     pub consistency: Vec<u8>,
+    /// The entries between the statement this device saw last and this one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub earlier: Vec<rtk_broker::OperatorEntry>,
     pub trust: rtk_kt::ReleaseTrust,
     /// The public URL displayed on the label, never a code/update URL.
     pub reference: String,
@@ -407,6 +427,12 @@ pub(crate) fn operator_history(ctx: &crate::endpoint::Ctx<'_>) -> Result<Vec<Str
             if previous.is_null() { "" } else { " changed" },
         ));
         previous = current;
+    }
+    for gap in status(ctx)?.operator_gaps {
+        lines.push(format!(
+            "Entries {} to {} of {} were added while this device was away. The server shows no statement of its own there. Noticed at {} ms UTC.",
+            gap.from, gap.to, gap.origin, gap.observed_at.as_millis(),
+        ));
     }
     Ok(lines)
 }
@@ -468,7 +494,7 @@ pub(crate) fn judge_checkpoint(
             consistency,
             &log.kt.witnesses,
             ctx.now,
-            rtk_types::defaults::KT_MAX_STALENESS,
+            ctx.bounds()?.kt_max_staleness(),
             &log.kt.origin,
             &log.kt.log_key,
         )?,
@@ -509,6 +535,7 @@ fn halt(ctx: &mut crate::endpoint::Ctx<'_>, partner: Option<OrgId>) -> Result<()
             alerts: Vec::new(),
             operator_changes: Vec::new(),
             forks: Vec::new(),
+            operator_gaps: Vec::new(),
         });
     status.state = MonitorState::Contradicted;
     status.at = ctx.now;
@@ -560,6 +587,7 @@ fn status(ctx: &crate::endpoint::Ctx<'_>) -> Result<TransparencyStatus> {
             alerts: Vec::new(),
             operator_changes: Vec::new(),
             forks: Vec::new(),
+            operator_gaps: Vec::new(),
         }))
 }
 
@@ -735,6 +763,14 @@ impl Endpoint {
                         .get::<OperatorObservation>(OPERATORS, &ctx.inner.trust.broker.to_bytes())
                 })
                 .await?;
+            let seen = previous
+                .as_ref()
+                .filter(|previous| previous.trust.origin == inclusion.checkpoint.head().origin)
+                .map(|previous| previous.inclusion.log_index);
+            let earlier = match seen {
+                Some(seen) => earlier_statements(network, broker, seen, inclusion.log_index).await,
+                None => Vec::new(),
+            };
             let consistency = match previous {
                 Some(previous)
                     if previous.trust.origin == inclusion.checkpoint.head().origin
@@ -759,6 +795,7 @@ impl Endpoint {
                     statement,
                     inclusion,
                     consistency,
+                    earlier,
                     trust,
                     reference: format!("{broker}/v1/operator-statement"),
                 },
@@ -871,7 +908,8 @@ impl Endpoint {
                 source.network.clone(),
                 state.to_owned(),
                 self.inner.clock.clone(),
-            )?;
+            )?
+            .held_to(self.security_bounds().await?);
             Reader::Public(&fetcher)
         } else {
             Reader::Monitor(&source.network)
@@ -1065,6 +1103,16 @@ impl Endpoint {
                             }
                         }
                     }
+                    // A contact may share no space. Use the same rate-limited KT
+                    // reader only when their credential needs renewal.
+                    if !grown {
+                        for (_, facts) in ctx.tx.scan::<crate::PrincipalFacts>(kind::PEER, &[])? {
+                            let held = &facts.credential.statement;
+                            if rtk_identity::to_renew(held.issued_at,held.expiry,now) {
+                                members.insert(facts.principal());
+                            }
+                        }
+                    }
                     members.remove(&me);
                     let mut due = Vec::new();
                     for member in members {
@@ -1241,7 +1289,7 @@ impl Endpoint {
                 &trust.witnesses,
                 Some(&direct),
                 ctx.now,
-                rtk_types::defaults::KT_MAX_STALENESS,
+                ctx.bounds()?.kt_max_staleness(),
                 &trust.origin,
                 &trust.log_key,
             )?;
@@ -1264,6 +1312,7 @@ impl Endpoint {
                         alerts: Vec::new(),
                         operator_changes: Vec::new(),
                         forks: Vec::new(),
+                        operator_gaps: Vec::new(),
                     });
             for alert in alerts {
                 if !status.alerts.contains(&alert) {
@@ -1296,7 +1345,7 @@ impl Endpoint {
                 fresh
                     .expires_at()
                     .as_millis()
-                    .saturating_sub(rtk_types::defaults::KT_MAX_STALENESS.as_millis()),
+                    .saturating_sub(ctx.bounds()?.kt_max_staleness().as_millis()),
             ));
             marks.kt_witnesses = fresh.counted() as u64;
             marks.observed = fresh.observations().to_vec();
@@ -1370,11 +1419,22 @@ impl Endpoint {
             }) {
                 return Err(Outcome::PolicyInputStale.into());
             }
+            let missed = missed(&observation, old.as_ref(), &key)?;
             let statement = &observation.statement.statement;
-            if old
-                .as_ref()
-                .is_none_or(|old| old.statement.statement != *statement)
+            let mut last = old.as_ref().map(|old| &old.statement.statement);
+            let mut said = Vec::new();
+            for (index, next) in missed
+                .statements
+                .iter()
+                .map(|(index, next)| (*index, *next))
+                .chain([(inclusion.log_index, statement)])
             {
+                if last != Some(next) {
+                    said.push((index, next));
+                }
+                last = Some(next);
+            }
+            if !said.is_empty() || !missed.gaps.is_empty() {
                 let mut status = status(ctx)?;
                 // A conservative upper bound from the actual timely signatures on
                 // this checkpoint. Never use the time of the last KT poll.
@@ -1389,21 +1449,107 @@ impl Endpoint {
                     .map(|sig| Timestamp::from_millis(sig.timestamp.saturating_mul(1000)))
                     .max()
                     .ok_or(Outcome::PolicyInputStale)?;
-                status.operator_changes.push(OperatorChange {
-                    origin: trust.origin.clone(),
-                    log_index: inclusion.log_index,
-                    witnessed_by,
-                    observed_at: ctx.now,
-                    digest: statement.digest()?,
-                    statement: statement.clone(),
-                });
+                for (log_index, statement) in said {
+                    status.operator_changes.push(OperatorChange {
+                        origin: trust.origin.clone(),
+                        log_index,
+                        witnessed_by,
+                        observed_at: ctx.now,
+                        digest: statement.digest()?,
+                        statement: statement.clone(),
+                    });
+                }
+                for (from, to) in missed.gaps {
+                    status.operator_gaps.push(OperatorGap {
+                        origin: trust.origin.clone(),
+                        from,
+                        to,
+                        observed_at: ctx.now,
+                    });
+                }
                 ctx.tx.put(kind::SINGLETON, STATUS, &status)?;
             }
             crate::operator_labels::remember_storage(ctx, &observation.statement.statement)?;
+            // What was in between is in the status now.
+            observation.earlier.clear();
             ctx.tx.put(OPERATORS, &id, &observation)
         })
         .await
     }
+}
+
+/// What the operator's log gained between two observations of it.
+struct Missed<'a> {
+    statements: Vec<(u64, &'a rtk_kt::OperatorStatement)>,
+    /// Entries nobody explained, first and last.
+    gaps: Vec<(u64, u64)>,
+}
+
+/// Go through the entries between `old` and `observation`, whose head was verified. An entry counts
+/// only with its proof under that head and, as a statement, with the broker's signature.
+fn missed<'a>(
+    observation: &'a OperatorObservation,
+    old: Option<&OperatorObservation>,
+    key: &rtk_crypto::VerifyingKey,
+) -> Result<Missed<'a>> {
+    let mut found = Missed {
+        statements: Vec::new(),
+        gaps: Vec::new(),
+    };
+    let Some(old) = old.filter(|old| old.trust.origin == observation.trust.origin) else {
+        return Ok(found);
+    };
+    let head = observation.inclusion.checkpoint.head();
+    let mut next = old.inclusion.log_index + 1;
+    for entry in &observation.earlier {
+        let Some(signed) = &entry.statement else {
+            continue;
+        };
+        if entry.log_index < next || entry.log_index >= observation.inclusion.log_index {
+            continue;
+        }
+        signed.verify(key)?;
+        if signed.statement.digest()?.as_slice() != entry.leaf {
+            return Err(Outcome::SignatureInvalid.into());
+        }
+        rtk_kt::verify_inclusion(head, entry.log_index, &entry.leaf, &entry.inclusion_proof)?;
+        if entry.log_index > next {
+            found.gaps.push((next, entry.log_index - 1));
+        }
+        found.statements.push((entry.log_index, &signed.statement));
+        next = entry.log_index + 1;
+    }
+    if next < observation.inclusion.log_index {
+        found.gaps.push((next, observation.inclusion.log_index - 1));
+    }
+    Ok(found)
+}
+
+/// Read what the broker says of the entries after `seen` and before `now`. What it does not answer
+/// is a gap, which is shown, and holds up nothing else.
+async fn earlier_statements(
+    network: &rtk_net::Network,
+    broker: &str,
+    seen: u64,
+    now: u64,
+) -> Vec<rtk_broker::OperatorEntry> {
+    let mut entries: Vec<rtk_broker::OperatorEntry> = Vec::new();
+    let mut after = seen;
+    while after + 1 < now && entries.len() < rtk_broker::OperatorRelease::EARLIER {
+        let url = format!("{broker}/v1/operator-statement/earlier?after={after}");
+        let page = match fetch(network, &url, Vec::new()).await {
+            Ok(bytes) => {
+                rtk_codec::from_slice::<Vec<rtk_broker::OperatorEntry>>(&bytes).unwrap_or_default()
+            }
+            Err(_) => Vec::new(),
+        };
+        match page.last() {
+            Some(last) if last.log_index > after => after = last.log_index,
+            _ => break,
+        }
+        entries.extend(page);
+    }
+    entries
 }
 
 /// `principal`'s current lookup with the checkpoint it was answered at, neither verified yet.

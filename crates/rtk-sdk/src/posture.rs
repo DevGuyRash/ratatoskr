@@ -248,7 +248,7 @@ pub(crate) fn keep(ctx: &Ctx<'_>, signed: Signed<MemberPosture>) -> Result<()> {
         value.principal,
         value.device,
     )?;
-    if value.at > ctx.now
+    if value.at.is_ahead_of(ctx.now)
         || value.expires <= ctx.now
         || value.expires <= value.at
         || value.controllers.len() > 64

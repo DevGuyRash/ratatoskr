@@ -54,7 +54,7 @@ impl BoundaryChecks for NoticeBoundary {
         }
         let config = registration.config();
         self.endpoint
-            .require_fresh_authority()
+            .require_fresh_authority_in(config.space)
             .await
             .map_err(mapped)?;
         self.endpoint

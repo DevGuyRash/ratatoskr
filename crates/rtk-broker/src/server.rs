@@ -1192,6 +1192,18 @@ where
                 )
             }
         }
+        // What it said before (§3.8), for a monitor that was away.
+        (Method::GET, "/v1/operator-statement/earlier") => {
+            let Some(after) =
+                query_value(request.uri(), "after").and_then(|v| v.parse::<u64>().ok())
+            else {
+                return not_found();
+            };
+            match rtk_codec::to_vec(server.shared.operator.earlier(after)) {
+                Ok(body) => respond(StatusCode::OK, "application/octet-stream", body.into()),
+                Err(_) => not_found(),
+            }
+        }
         (Method::GET, "/v1/operator-statement/consistency") => {
             kt_consistency(server, request).await
         }
@@ -1444,18 +1456,38 @@ where
         return closing(overloaded(StatusCode::TOO_MANY_REQUESTS, later));
     }
     let (parts, body) = request.into_parts();
-    // What one sealed message still holds beside the event's own provenance.
-    let limit = shared
-        .limits
-        .max_body_bytes
-        .min(rtk_proto::MAX_FRAME_LEN / 2 - 1024);
+    // A sender that declares large events says how long this one is, and only a few of them are held
+    // at once. Any other body keeps to what every request may bring.
+    let usual = shared.limits.max_body_bytes;
+    let length = parts
+        .headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|length| length.to_str().ok()?.parse().ok())
+        .unwrap_or(usual);
+    let mut large = None;
+    let limit = if length <= usual {
+        usual
+    } else {
+        match crate::ingest_hook::largest(shared, id).await {
+            Ok(most) if length as u64 <= most => {}
+            Ok(_) => return closing(BodyRefused::TooLarge.response()),
+            Err(_) => return closing(not_found()),
+        }
+        large = shared.member_hooks.large_events.try_acquire().ok();
+        if large.is_none() {
+            return closing(overloaded(StatusCode::SERVICE_UNAVAILABLE, later));
+        }
+        length
+    };
     let mut event = zeroize::Zeroizing::new(Vec::new());
     if let Err(refused) =
         read_parts(shared, body, limit, |data| event.extend_from_slice(&data)).await
     {
         return refused.response();
     }
-    match crate::ingest_hook::receive(shared, id, &parts.headers, event).await {
+    let received = crate::ingest_hook::receive(shared, id, &parts.headers, event).await;
+    drop(large);
+    match received {
         Ok(()) => respond(
             StatusCode::OK,
             "text/plain",

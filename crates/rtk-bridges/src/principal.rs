@@ -130,6 +130,13 @@ pub async fn operation_proposals(
     let me = principal(endpoint).await?;
     let records = read_all(endpoint, space, Seq(0)).await?;
     let unread = endpoint.unreadable_controls(space).await.map_err(mapped)?;
+    // What it proposed for an attachment that ended ended with it, also when it is attached again.
+    let attached = endpoint.bridge_attachments(space).await.map_err(mapped)?;
+    let since = attached
+        .iter()
+        .filter(|held| held.attachment.bridge == bridge)
+        .map(|held| held.begun)
+        .min();
     // The bridge says whom the policy names; this member's own view of the policy decides.
     let named = endpoint
         .approvers(space, vec![bridge])
@@ -141,6 +148,7 @@ pub async fn operation_proposals(
         let Some(proposal) = dialogue
             .as_ref()
             .filter(|_| only_bridge(record.sender, bridge).is_ok())
+            .filter(|_| since.is_none_or(|since| record.message.seq > since))
             .and_then(|dialogue| dialogue.operation_for(me))
         else {
             continue;
@@ -615,6 +623,17 @@ pub async fn serve_pairs(
                             },
                         )
                         .await?;
+                        // The platform user is told only that nobody is reached, whatever the
+                        // reason. Whose rule it was reads it here, on their own device.
+                        rtk_env::log::note!(
+                            Refused,
+                            rtk_env::log::Step::Bridge,
+                            "your own contact consent declined a conversation from a platform",
+                            registration = registration,
+                            space = space,
+                            bridge = bridge,
+                            outcome = Outcome::DeclinedByRecipientPolicy
+                        );
                         report.declined.push(registration);
                         Considered::Closed
                     }

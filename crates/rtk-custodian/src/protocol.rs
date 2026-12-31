@@ -20,7 +20,7 @@ use rtk_types::{
 use serde::{Deserialize, Serialize};
 
 /// Largest call frame either socket accepts (the value itself streams separately).
-pub const MAX_CALL_BYTES: usize = 1024 * 1024;
+pub const MAX_CALL_BYTES: usize = rtk_ipc::MAX_FRAME_SIZE;
 
 /// Largest stdout and stderr of one confined tool run that its pass-through session collects,
 /// scrubs and returns (§7.11 advisory scrubbing). Scrubbed, it stays within twice this, so the
@@ -51,6 +51,9 @@ pub struct EntryPreview {
     pub expires: Timestamp,
     pub policy: UsePolicy,
     pub value_len: u64,
+    /// The one bridge this custodian's operator set it up for, if they did (§17.6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bridge: Option<crate::ServedBridge>,
 }
 
 /// The local creator's authenticated context on the ingest socket.
@@ -434,6 +437,13 @@ pub struct UseCall {
     pub facts: GateFacts,
     /// The document a crypto adapter operation consumes (bound by `content_sha256`).
     pub content: Option<serde_bytes::ByteBuf>,
+    /// The journal's receipt for the attempt an E2 or E3 use names, with what opens it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<Box<rtk_proto::custody::AttemptProof>>,
+    /// Which of a confined tool's requests this is for. The custodian's own session sets it from
+    /// what it took in; no gate can.
+    #[serde(skip)]
+    pub taken_in: Option<[u8; 32]>,
     /// Always `None` for a use: a sequenced use's winner is the one this custodian proved by
     /// replaying the creating space itself (`ReplayReserve`); any supplied winner is refused.
     pub register: Option<Signed<RegisterWin>>,
@@ -711,6 +721,8 @@ pub enum GateCall {
         handle: SecretHandleId,
         #[serde(with = "serde_bytes")]
         snapshot: Vec<u8>,
+        /// What the page commits to and does not show. Without it no use is admitted.
+        openings: Option<Box<rtk_proto::custody::Openings>>,
     },
     RelayCopy {
         principal: PrincipalId,
@@ -765,6 +777,15 @@ pub enum GateCall {
         valid_until: Timestamp,
         /// Its declared release need in bits (`cell-would-seal`).
         need_bits: u32,
+    },
+    /// One part of a body that a platform signed and no single call holds, before the use that asks
+    /// for the signature's verdict names it by its digest. The parts come in order.
+    StageBody {
+        digest: [u8; 32],
+        size: u32,
+        offset: u32,
+        #[serde(with = "serde_bytes")]
+        part: Vec<u8>,
     },
     /// Destroy a cell at the end of its run budget (CI-2).
     DestroyCell {
@@ -908,6 +929,7 @@ impl GateCall {
                 | Self::Retire { .. }
                 | Self::FinishImport { .. }
                 | Self::DestroyCell { .. }
+                | Self::StageBody { .. }
         )
     }
 }

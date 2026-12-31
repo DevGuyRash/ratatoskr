@@ -897,7 +897,9 @@ async fn budget_repeat_checks_the_stored_signature_and_preserves_valid_conflicts
                 .await
                 .unwrap()
                 .policy_generation,
-            reserved_at: pki.now(),
+            reserved_at: pki
+                .now()
+                .saturating_add(rtk_types::DurationMs::from_millis(500)),
             expires: pki
                 .now()
                 .saturating_add(rtk_types::DurationMs::from_mins(10)),
@@ -1295,6 +1297,7 @@ async fn narrowing_export_gate_checks_the_stored_signature() {
     client.wait_accepted(id, WAIT).await.unwrap();
     client.close().await;
     let selection = rtk_sdk::ExportSelection {
+        separate_export: false,
         sources: vec![source],
         destination,
         thread: member

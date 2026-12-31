@@ -485,6 +485,50 @@ async fn a_community_newcomer_slot_opens_on_sequenced_role_assignment() {
     c.close().await;
 }
 
+/// PRD §6.15, §7.8: a built-in template is part of the program its release signers signed. It needs
+/// no key made on this machine, and nothing else may go under the release's name.
+#[tokio::test]
+async fn a_built_in_template_stands_for_itself_and_an_edited_one_does_not() {
+    let pki = common::system_pki();
+    let alice = Member::enroll(&pki, 735, PrincipalKind::Human).await;
+    let built_in = rtk_policy::TemplateDocument::builtin(SpaceTemplate::Team);
+    alice
+        .endpoint
+        .create_space(built_in.clone(), SpaceKind::Group)
+        .await
+        .unwrap();
+    let mut edited = built_in;
+    edited.policy.webhooks_allowed = !edited.policy.webhooks_allowed;
+    let refused = alice
+        .endpoint
+        .create_space(edited, SpaceKind::Group)
+        .await
+        .unwrap_err();
+    assert_eq!(refused.outcome(), Outcome::SignatureInvalid);
+}
+
+/// PRD §6.15, §13.10: a paste is a note to oneself. Its template makes no group others could join.
+#[tokio::test]
+async fn the_paste_template_makes_a_space_for_its_creator_alone() {
+    let pki = common::system_pki();
+    let alice = Member::enroll(&pki, 736, PrincipalKind::Human).await;
+    let paste = pki.template(SpaceTemplate::Paste);
+    let refused = alice
+        .endpoint
+        .create_space(paste.clone(), SpaceKind::Group)
+        .await
+        .unwrap_err();
+    assert_eq!(refused.outcome(), Outcome::PolicyDenied);
+    let space = alice
+        .endpoint
+        .create_space(paste, SpaceKind::Solo)
+        .await
+        .unwrap();
+    let info = alice.endpoint.space_info(space).await.unwrap();
+    assert_eq!(info.kind, SpaceKind::Solo);
+    assert_eq!(info.discoverability, rtk_types::Discoverability::Private);
+}
+
 #[tokio::test]
 async fn a_partner_template_requires_the_home_orgs_grant_for_this_person_and_publisher() {
     use rtk_policy::{GrantTarget, Right, ScopedGrant, TemplateDocument, TemplatePublisher};

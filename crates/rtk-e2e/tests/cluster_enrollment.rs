@@ -42,6 +42,7 @@ impl Node {
             anchor: founder.public_bootstrap().anchor,
             ca: env.ca.cert_der().to_vec(),
             addresses: vec![std::net::Ipv4Addr::LOCALHOST.into()],
+            behind_proxy: false,
         };
         let config = rtkd_core::config::DaemonConfig::default()
             .with_broker_endpoint(&endpoint)

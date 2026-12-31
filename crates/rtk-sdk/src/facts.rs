@@ -7,6 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use rtk_crypto::{KeyClass, StatementClass, VerifyingKey};
+use rtk_env::log::{Step, note};
 pub use rtk_identity::RecoveryBinding;
 use rtk_identity::{
     CommitterAdmission, DeviceSet, DeviceSetChange, IdentityAuthorityKeyCertificate,
@@ -16,7 +17,9 @@ use rtk_proto::{
     BurnNotice, DeviceCertificate, FeedHead, KeyPackageRef, KtTreeHead, PrincipalCredential,
     Signed, Statement, Tombstone,
 };
-use rtk_types::{DeviceId, Generation, Outcome, PrincipalId, Seq, SpaceId, Timestamp};
+use rtk_types::{
+    DeviceId, Generation, Outcome, PrincipalId, SecurityBounds, Seq, SpaceId, Timestamp,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::device_changes::{ByCertificate, KeysOfRemoved};
@@ -438,6 +441,7 @@ impl PrincipalFacts {
         now: Timestamp,
         trust: &TrustAnchors,
     ) -> Result<bool> {
+        let bound = crate::operational::bounds(tx)?.kt_max_staleness();
         let log = crate::partner::log_of(tx, trust, self.credential.statement.org);
         let Ok(log) = crate::receive::verdict(log)? else {
             return Ok(false);
@@ -445,7 +449,7 @@ impl PrincipalFacts {
         Ok(self
             .newest_lookup()
             .and_then(|proof| proof.witnessed_at(&log.kt, now))
-            .is_some_and(|at| now.saturating_since(at) <= rtk_types::defaults::KT_MAX_STALENESS))
+            .is_some_and(|at| now.saturating_since(at) <= bound))
     }
 
     /// Whether the newest lookup stays fresh for half of what admissions allow, and shows every
@@ -456,7 +460,10 @@ impl PrincipalFacts {
         now: Timestamp,
         trust: &TrustAnchors,
     ) -> Result<bool> {
-        let half = rtk_types::defaults::KT_MAX_STALENESS.as_millis() / 2;
+        let half = crate::operational::bounds(tx)?
+            .kt_max_staleness()
+            .as_millis()
+            / 2;
         let log = crate::partner::log_of(tx, trust, self.credential.statement.org);
         let Ok(log) = crate::receive::verdict(log)? else {
             return Ok(false);
@@ -629,6 +636,7 @@ impl PrincipalFacts {
         if first.proof != rtk_identity::DeviceProof::Enrollment {
             return Err(Outcome::NotAdmitted.into());
         }
+        let history_root = root.as_ref().ok().cloned();
         // A set its own first device began needs no org's root.
         let mut set = if matches!(
             first.certificate.statement.admitted_by,
@@ -671,6 +679,10 @@ impl PrincipalFacts {
         } else {
             DeviceSet::from_initial(first.certificate.clone(), &first.signer, self.recovery_key)?
         };
+        set = set.with_enrolled_controllers(&self.credential.statement)?;
+        if let Some(root) = history_root {
+            set = set.with_history_root(&root);
+        }
         let positions = (self.recovery_changes.iter().map(|r| r.after_certificates))
             .chain(self.rotations.iter().map(|r| r.after_certificates));
         if positions
@@ -749,15 +761,6 @@ impl PrincipalFacts {
                     .iter()
                     .filter(|entry| entry.rotation.statement.rotated_at <= at)
                     .map(|entry| entry.after_certificates),
-            )
-            .chain(
-                self.rotations
-                    .iter()
-                    .enumerate()
-                    .filter(|(index, entry)| {
-                        entry.rotation.rotated_at <= at || names(*index, entry)
-                    })
-                    .map(|(_, entry)| entry.after_certificates),
             );
         let known = changed.fold(admitted, usize::max);
         self.chain.truncate(known);
@@ -767,22 +770,35 @@ impl PrincipalFacts {
         self.recovery_changes.retain(|entry| {
             entry.after_certificates < known || entry.rotation.statement.rotated_at <= at
         });
-        // A new key is no later than what it signed.
-        let mut signers: Vec<_> = (self.removals.iter().map(|entry| entry.signer))
+        // A rotation in a space precedes its journal entry. The reader's
+        // certificate count when it arrived says nothing about unrelated
+        // admissions or removals. Place it in the prefix of its own device,
+        // including each predecessor required by a signature in this prefix.
+        let devices: BTreeSet<_> = self
+            .chain
+            .iter()
+            .map(|entry| entry.certificate.statement.device)
+            .collect();
+        let mut signers: std::collections::HashSet<_> = self
+            .chain
+            .iter()
+            .map(|entry| entry.signer)
+            .chain(self.removals.iter().map(|entry| entry.signer))
             .chain(self.recovery_changes.iter().map(|entry| entry.signer))
             .collect();
-        let mut signed = BTreeSet::new();
         for (index, entry) in self.rotations.iter().enumerate().rev() {
-            if signers.contains(&entry.rotation.new_key) {
-                signed.insert(index);
-                signers.push(entry.rotation.old_key);
+            let rotation = &entry.rotation;
+            if names(index, entry)
+                || rotation.rotated_at <= at
+                || signers.contains(&rotation.new_key)
+            {
+                signers.insert(rotation.new_key);
+                signers.insert(rotation.old_key);
             }
         }
-        let mut index = 0;
-        self.rotations.retain(|entry| {
-            let named = names(index, entry) || signed.contains(&index);
-            index += 1;
-            named || entry.after_certificates < known || entry.rotation.rotated_at <= at
+        self.rotations.retain_mut(|entry| {
+            entry.after_certificates = entry.after_certificates.min(known);
+            devices.contains(&entry.rotation.device) && signers.contains(&entry.rotation.new_key)
         });
         Ok(self)
     }
@@ -821,6 +837,7 @@ impl PrincipalFacts {
             removals: self.removals.clone(),
             recovery_changes: self.recovery_changes.clone(),
             rotations: self.rotations.clone(),
+            objection_windows: self.credential.statement.objection_windows.clone(),
         }
     }
 
@@ -907,12 +924,13 @@ impl PrincipalFacts {
     pub(crate) fn logged_handle(
         &self,
         now: Timestamp,
+        bound: rtk_types::DurationMs,
         log: Option<&KtTrust>,
     ) -> Option<(&str, Option<Timestamp>)> {
         let newest = self.kt.iter().max_by_key(|proof| proof.lookup.head.size)?;
         let at = log
             .and_then(|log| newest.witnessed_at(log, now))
-            .filter(|at| now.saturating_since(*at) <= rtk_types::defaults::KT_MAX_STALENESS);
+            .filter(|at| now.saturating_since(*at) <= bound);
         Some((handles_of(&newest.lookup.entry).next()?, at))
     }
 
@@ -1114,6 +1132,9 @@ pub(crate) struct Marks {
     pub kt_witnesses: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub observed: Vec<([u8; 32], Timestamp)>,
+    /// The furthest head the broker itself stated. `kt` can be behind it, because witnesses follow.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kt_stated: Option<KtTreeHead>,
 }
 
 /// The highest sequencer generation seen in a verified annotation of `space`: generations
@@ -1178,7 +1199,7 @@ pub(crate) fn apply_appointed_feeds(
     }
     if !revocation
         .1
-        .is_fresh(ctx.now, rtk_types::defaults::REVOCATION_FEED_FRESHNESS)
+        .is_fresh(ctx.now, ctx.bounds()?.revocation_feed_freshness())
     {
         return Err(SdkError::ClocksApart);
     }
@@ -1905,11 +1926,25 @@ pub(crate) fn apply_scoped_feeds(
     })
 }
 
+impl Marks {
+    pub(crate) fn check_heads(&self, kt: KtTreeHead) -> Result<()> {
+        check_log_head(self.kt, kt)?;
+        check_log_head(self.kt_stated, kt)
+    }
+}
+
 pub(crate) fn check_log_head(previous: Option<KtTreeHead>, kt: KtTreeHead) -> Result<()> {
     if let Some(old) = previous
         && (kt.tree_size < old.tree_size
             || (kt.tree_size == old.tree_size && kt.root_hash != old.root_hash))
     {
+        note!(
+            Refused,
+            Step::Journal,
+            "the server's log of keys went back behind a head it had stated",
+            stated = old.tree_size,
+            now = kt.tree_size
+        );
         return Err(SdkError::Outcome(Outcome::PolicyInputStale));
     }
     Ok(())
@@ -1977,12 +2012,13 @@ fn apply_heads(
         return Err(SdkError::Outcome(Outcome::Malformed));
     }
     if let Some(kt) = feeds.kt_head {
-        check_log_head(marks.kt, kt)?;
+        marks.check_heads(kt)?;
+        marks.kt_stated = Some(kt);
         // The broker alone states this head. It does not take the place of one that independent
         // witnesses cosigned while that one counts: the label of a space rests on them (§7.6), and
         // it would fall at every regular read of these feeds.
         let witnessed = marks.kt_witnesses > 0
-            && within(marks.kt_at, ctx.now, rtk_types::defaults::KT_MAX_STALENESS);
+            && within(marks.kt_at, ctx.now, ctx.bounds()?.kt_max_staleness());
         if !witnessed {
             marks.kt = Some(kt);
             // A replay proves only the original observation; receiving it again adds no freshness.
@@ -2033,29 +2069,34 @@ pub(crate) fn require_fresh_authority(tx: &Tx<'_>, now: Timestamp) -> Result<()>
 /// checked, and the broker's own word on it is in the same feeds.
 pub(crate) fn authority_due(tx: &Tx<'_>, now: Timestamp) -> Result<bool> {
     let marks = marks(tx)?;
-    Ok(feeds_due(&marks, now) || !within(marks.kt_at, now, rtk_types::defaults::KT_MAX_STALENESS))
+    let bounds = crate::operational::bounds(tx)?;
+    Ok(feeds_due(&marks, now, &bounds) || !within(marks.kt_at, now, bounds.kt_max_staleness()))
 }
 
 /// [`authority_due`] for what the partner's broker `at` says about its spaces.
 pub(crate) fn partner_due(tx: &Tx<'_>, now: Timestamp, at: &Partner) -> Result<bool> {
-    Ok(feeds_due(&partner_marks(tx, at)?, now))
+    Ok(feeds_due(
+        &partner_marks(tx, at)?,
+        now,
+        &crate::operational::bounds(tx)?,
+    ))
 }
 
 fn within(at: Option<Timestamp>, now: Timestamp, bound: rtk_types::DurationMs) -> bool {
     at.is_some_and(|at| at.is_fresh(now, bound))
 }
 
-fn feeds_due(marks: &Marks, now: Timestamp) -> bool {
+fn feeds_due(marks: &Marks, now: Timestamp, bounds: &SecurityBounds) -> bool {
     let half =
         |bound: rtk_types::DurationMs| rtk_types::DurationMs::from_millis(bound.as_millis() / 2);
     !within(
         marks.revocation.map(|(_, at)| at),
         now,
-        half(rtk_types::defaults::REVOCATION_FEED_FRESHNESS),
+        half(bounds.revocation_feed_freshness()),
     ) || !within(
         marks.burn.map(|(_, at)| at),
         now,
-        half(rtk_types::defaults::BURN_SYNC_MAX_STALENESS),
+        half(bounds.burn_sync_max_staleness()),
     )
 }
 
@@ -2076,7 +2117,7 @@ pub(crate) fn fresh_marks_in(ctx: &Ctx<'_>, space: SpaceId) -> Result<Marks> {
     }
     if !crate::sequencer::followed(ctx, space)?
         || crate::rejoin::resync_held(ctx.tx, space)?
-        || !feeds_fresh(&marks, ctx.now)
+        || !feeds_fresh(&marks, ctx.now, &ctx.bounds()?)
     {
         return Err(SdkError::Outcome(Outcome::PolicyInputStale));
     }
@@ -2084,21 +2125,21 @@ pub(crate) fn fresh_marks_in(ctx: &Ctx<'_>, space: SpaceId) -> Result<Marks> {
 }
 
 /// Whether what a broker's feeds say of revocations and burns is recent enough to act on.
-fn feeds_fresh(marks: &Marks, now: Timestamp) -> bool {
+fn feeds_fresh(marks: &Marks, now: Timestamp, bounds: &SecurityBounds) -> bool {
     within(
         marks.revocation.map(|(_, at)| at),
         now,
-        rtk_types::defaults::REVOCATION_FEED_FRESHNESS,
+        bounds.revocation_feed_freshness(),
     ) && within(
         marks.burn.map(|(_, at)| at),
         now,
-        rtk_types::defaults::BURN_SYNC_MAX_STALENESS,
+        bounds.burn_sync_max_staleness(),
     )
 }
 
 /// Whether what the own broker's feeds said when they were read just now is too old to act on already.
 pub(crate) fn read_too_old(ctx: &Ctx<'_>) -> Result<bool> {
-    Ok(!feeds_fresh(&marks(ctx.tx)?, ctx.now))
+    Ok(!feeds_fresh(&marks(ctx.tx)?, ctx.now, &ctx.bounds()?))
 }
 
 pub(crate) fn fresh_authority_marks(tx: &Tx<'_>, now: Timestamp) -> Result<Marks> {
@@ -2118,7 +2159,7 @@ pub(crate) fn require_appointed_feeds(ctx: &Ctx<'_>, space: SpaceId) -> Result<(
     }
     if crate::rejoin::restore_unresolved(ctx.tx, space)?
         || !crate::sequencer::followed(ctx, space)?
-        || !feeds_fresh(&marks_in(ctx, space)?, ctx.now)
+        || !feeds_fresh(&marks_in(ctx, space)?, ctx.now, &ctx.bounds()?)
         || crate::burn_sync::pending(ctx, space)?
     {
         return Err(Outcome::PolicyInputStale.into());
@@ -2133,8 +2174,9 @@ fn current_home_feeds(tx: &Tx<'_>, now: Timestamp) -> Result<Marks> {
         return Err(SdkError::Outcome(Outcome::PolicyDenied));
     }
     let marks = marks(tx)?;
+    let bounds = crate::operational::bounds(tx)?;
     let fresh =
-        feeds_fresh(&marks, now) && within(marks.kt_at, now, rtk_types::defaults::KT_MAX_STALENESS);
+        feeds_fresh(&marks, now, &bounds) && within(marks.kt_at, now, bounds.kt_max_staleness());
     if !fresh {
         tracing::info!(target: "rtk_sdk", "refused an effect-starting action under stale authority");
         return Err(SdkError::Outcome(Outcome::PolicyInputStale));

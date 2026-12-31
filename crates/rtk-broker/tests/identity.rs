@@ -969,6 +969,7 @@ async fn removed_device(env: Env) {
     let space = create_space(&mut owner).await;
     let removal = Signed::sign(
         rtk_identity::DeviceSetRemoval {
+            ground: None,
             principal: guest.id.principal,
             device: guest.id.device,
             removed_at: rtk_types::Timestamp::from_millis(1),

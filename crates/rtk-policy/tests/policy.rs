@@ -1938,6 +1938,7 @@ fn unpublished_consent_is_unknown_and_projection_rollbacks_fail() {
             value: rtk_proto::DerivativeValue::Allow,
             bridge_attachments: BTreeSet::new(),
             published_at: Timestamp::UNIX_EPOCH,
+            bridge_threads: Default::default(),
         })
         .unwrap();
     assert!(matches!(
@@ -1948,6 +1949,7 @@ fn unpublished_consent_is_unknown_and_projection_rollbacks_fail() {
             value: rtk_proto::DerivativeValue::Allow,
             bridge_attachments: BTreeSet::new(),
             published_at: Timestamp::UNIX_EPOCH,
+            bridge_threads: Default::default(),
         }),
         Err(PolicyError::ProjectionRegressed)
     ));
@@ -1959,6 +1961,7 @@ fn unpublished_consent_is_unknown_and_projection_rollbacks_fail() {
             value: rtk_proto::DerivativeValue::Deny,
             bridge_attachments: BTreeSet::new(),
             published_at: Timestamp::UNIX_EPOCH,
+            bridge_threads: Default::default(),
         }),
         Err(PolicyError::ProjectionRegressed)
     ));
@@ -2434,6 +2437,7 @@ fn an_unbound_mirror_is_withheld_even_if_an_attachment_has_the_zero_id() {
             published_at: Timestamp::UNIX_EPOCH,
             value: rtk_proto::DerivativeValue::Allow,
             bridge_attachments: [zero].into(),
+            bridge_threads: Default::default(),
         })
         .unwrap();
     let policy = rtk_proto::DerivativePolicy {
@@ -2450,6 +2454,7 @@ fn an_unbound_mirror_is_withheld_even_if_an_attachment_has_the_zero_id() {
             &store,
             DerivativeKind::Bridge {
                 platform: "chat".into(),
+                thread: None,
             },
             id,
             rtk_types::DurationMs::from_hours(1),
@@ -2495,6 +2500,7 @@ fn a_decision_dated_ahead_counts_at_once_and_a_later_one_takes_its_place() {
         published_at,
         value,
         bridge_attachments: BTreeSet::new(),
+        bridge_threads: Default::default(),
     };
     use rtk_proto::DerivativeValue::{Allow, Deny};
     let mut store = ProjectionStore::default();
@@ -2535,6 +2541,7 @@ fn a_platform_a_message_names_opens_that_bridge_and_no_other_way_out() {
             published_at: Timestamp::UNIX_EPOCH,
             value: Allow,
             bridge_attachments: [attachment].into(),
+            bridge_threads: Default::default(),
         })
         .unwrap();
     let decide = |cross_post, named: &[&str], kind| {
@@ -2556,6 +2563,7 @@ fn a_platform_a_message_names_opens_that_bridge_and_no_other_way_out() {
     };
     let bridge = || DerivativeKind::Bridge {
         platform: "chat".into(),
+        thread: None,
     };
     use DerivativeExportDecision::{Allowed, Denied, Withheld};
     assert_eq!(decide(WithinSpace, &["chat"], bridge()), Allowed);

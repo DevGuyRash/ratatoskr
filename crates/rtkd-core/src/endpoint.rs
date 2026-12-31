@@ -15,8 +15,8 @@ use rtk_env::{
 use rtk_identity::{
     EnrollmentMode, EnrollmentTicket, IdentityAuthorityKeyCertificate, OrgRoot, TicketIssuer,
 };
-use rtk_mls::{ApprovedProfiles, ProfileRegistry, SuiteApproval};
-use rtk_policy::{OperationRegistry, SpaceTemplate, TemplateDocument};
+use rtk_mls::ApprovedProfiles;
+use rtk_policy::{OperationRegistry, SpaceTemplate};
 use rtk_proto::{PrincipalCredential, PrincipalKind, Signed};
 use rtk_sdk::{Endpoint, EndpointConfig, Identity, SpaceInfo, SpaceKind, TrustAnchors};
 use rtk_store::EndpointStore;
@@ -53,6 +53,7 @@ pub struct EndpointRuntime {
     /// What this device asks to be when it enrolls.
     enrolls_as: EnrollAs,
     // The live adapter view also supplies the signed member declaration (§17.1).
+    pub(crate) handover: Arc<std::sync::Mutex<Option<crate::device_handover::Pages>>>,
     pub(crate) adapters: Arc<std::sync::Mutex<Option<Arc<crate::agent::Adapters>>>>,
     device: DeviceId,
     release: SigningKey,
@@ -145,6 +146,7 @@ struct RemoteRoute {
     /// Where it answers: the operator's addresses, or the one found on the LAN (§5.1). Empty: the
     /// public addresses its name resolves to.
     addresses: Vec<IpAddr>,
+    behind_proxy: bool,
     identity: Option<Arc<rtk_net::tls::TlsIdentity>>,
 }
 struct Discovery {
@@ -198,6 +200,7 @@ async fn provisioned_route(
         endpoint: provision.endpoint,
         ca: provision.ca,
         addresses: provision.addresses,
+        behind_proxy: provision.behind_proxy,
         identity: lan.and_then(crate::lan::Lan::identity),
     };
     // One found on the LAN is known by the operator's own authority alone.
@@ -757,7 +760,8 @@ impl EndpointRuntime {
             }],
             broker: rtk_sdk::local_broker::key(&broker)
                 .map_err(|error| assembly(error, BROKER_KEYS))?,
-            release_signers: vec![release.verifying_key()],
+            // The deployment names them (`trust.release_signers`). A key made here vouches for nothing.
+            release_signers: Vec::new(),
         };
         let remote = load_remote_provision(state_dir)?;
         let pins = state_dir.join("kt-trust.rce");
@@ -795,15 +799,8 @@ impl EndpointRuntime {
         if let Some(catalog) = &catalog {
             catalog.register_operations(&mut operations)?;
         }
-        let endpoint = open_endpoint(
-            state_dir,
-            &keystore,
-            &release,
-            trust.clone(),
-            operations,
-            clock,
-        )
-        .await?;
+        let endpoint =
+            open_endpoint(state_dir, &keystore, trust.clone(), operations, clock).await?;
         let who = match endpoint.identity().await {
             Ok(identity) => EnrollAs::standing(asked, &identity)?,
             // Nobody yet. Any other fault leaves open whose state this is.
@@ -903,6 +900,7 @@ impl EndpointRuntime {
                 .collect::<Result<Vec<_>>>()?;
             let credential = Signed::sign(
                 PrincipalCredential {
+                    recovery_receipts: Vec::new(),
                     external_roles: Vec::new(),
                     enrollment_passkey: None,
                     reissued: false,
@@ -915,6 +913,7 @@ impl EndpointRuntime {
                         rtk_proto::ControllerSet::new(1, controllers, 1, 2)
                             .map_err(first_identity)?,
                     ),
+                    objection_windows: Default::default(),
                     issued_at: Timestamp::from_millis(
                         now.as_millis()
                             .saturating_sub(DurationMs::from_secs(1).as_millis()),
@@ -1036,6 +1035,7 @@ impl EndpointRuntime {
             endpoint: provision.endpoint,
             ca: provision.ca,
             addresses: provision.addresses,
+            behind_proxy: provision.behind_proxy,
             identity: None,
         });
         let session = client.map(|client| {
@@ -1047,6 +1047,7 @@ impl EndpointRuntime {
             enrollment: None,
             enrolls_as: EnrollAs::Agent,
             adapters: Default::default(),
+            handover: Default::default(),
             device: endpoint.device(),
             endpoint,
             release,
@@ -1101,6 +1102,7 @@ impl EndpointRuntime {
             broker: self.agent_trust()?.broker,
             anchor: self.broker_anchor().await?,
             addresses: route.addresses,
+            behind_proxy: route.behind_proxy,
         })
     }
 
@@ -1335,6 +1337,50 @@ impl EndpointRuntime {
 
     pub(crate) fn provisioned_operations(&self) -> BTreeSet<String> {
         self.provisioned_operations.clone()
+    }
+
+    /// Contribute each local controller in the current set to the same successor statement.
+    pub(crate) fn sign_successor(
+        &self,
+        set: &rtk_proto::ControllerSet,
+        proof: &mut rtk_identity::SignedSuccessorAttestation,
+    ) -> Result<()> {
+        let keys = self
+            .keystore
+            .as_ref()
+            .ok_or_else(|| Error::denied("controller required"))?;
+        let principal = self.principal();
+        let class = if principal == proof.statement.from_principal {
+            rtk_identity::SUCCESSOR_FROM
+        } else {
+            rtk_identity::SUCCESSOR_TO
+        };
+        let mut signed = false;
+        for name in crate::second_device::CONTROLLER_KEYS {
+            let Some(key) = keys.signing_key(name).map_err(domain)? else {
+                continue;
+            };
+            let material = rtk_proto::KeyMaterial::Ed25519(key.verifying_key());
+            if set.keys().contains(&material) {
+                let signature = key.sign(class, &proof.statement).map_err(domain)?;
+                proof
+                    .contribute(
+                        principal,
+                        &material,
+                        rtk_proto::ControllerSignature::Ed25519(signature),
+                        None,
+                    )
+                    .map_err(domain)?;
+                signed = true;
+                if set.use_threshold() == 1 {
+                    break;
+                }
+            }
+        }
+        if !signed {
+            return Err(Error::denied("use prepare for an external controller"));
+        }
+        Ok(())
     }
 
     /// The controller key this installation holds in `set`, when one key may use it.
@@ -1587,6 +1633,7 @@ impl EndpointRuntime {
                     endpoint: local.origin(),
                     ca: tokio::fs::read(local.directory.join("tls.der")).await?,
                     addresses: vec![std::net::Ipv4Addr::LOCALHOST.into()],
+                    behind_proxy: false,
                     identity: None,
                 },
             ));
@@ -1897,11 +1944,6 @@ impl EndpointRuntime {
         }
         Ok(())
     }
-    pub fn release_template(&self, template: SpaceTemplate) -> Result<TemplateDocument> {
-        TemplateDocument::builtin(template)
-            .sign(&self.release)
-            .map_err(domain)
-    }
 
     /// Reconnect a CLI-owned session to the local installation selected by an earlier up.
     pub async fn resume_embedded_broker(&self) -> Result<bool> {
@@ -2149,7 +2191,7 @@ impl EndpointRuntime {
             (false, _) => rtk_net::tls::TrustRoots::Private(roots),
         };
         // A private line uses the log key and independent witnesses pinned at
-        // attachment. The local template signer grants no update authority here.
+        // attachment. The key made here only fills the place of the release signers: it signs nothing.
         let release = if connection.kt.witnesses.is_member_operated() {
             None
         } else {
@@ -2160,7 +2202,12 @@ impl EndpointRuntime {
                     origin: rtk_broker::OperatorRelease::private_origin(&connection.broker.broker),
                     witnesses: connection.kt.witnesses.clone(),
                     log_key: connection.kt.log_key.clone(),
-                    max_staleness: rtk_types::defaults::KT_MAX_STALENESS,
+                    max_staleness: self
+                        .endpoint
+                        .security_bounds()
+                        .await
+                        .map_err(domain)?
+                        .kt_max_staleness(),
                 },
                 format!("{}/v1/operator-statement", connection.broker.origin()),
             ))
@@ -2256,7 +2303,6 @@ impl EndpointRuntime {
         open_endpoint(
             state_dir,
             keystore,
-            &self.release,
             trust,
             builtin_operations()?,
             self.endpoint.clock(),
@@ -2652,7 +2698,7 @@ impl EndpointRuntime {
                 let space = self
                     .endpoint
                     .create_space(
-                        self.release_template(SpaceTemplate::Team)?,
+                        rtk_policy::TemplateDocument::builtin(SpaceTemplate::Team),
                         SpaceKind::Group,
                     )
                     .await
@@ -2772,7 +2818,10 @@ impl EndpointRuntime {
         }
         let space = self
             .endpoint
-            .create_space(self.release_template(SpaceTemplate::Solo)?, SpaceKind::Solo)
+            .create_space(
+                rtk_policy::TemplateDocument::builtin(SpaceTemplate::Solo),
+                SpaceKind::Solo,
+            )
             .await
             .map_err(|error| assembly(error, "solo space creation"))?;
         let info = self
@@ -2797,6 +2846,7 @@ pub fn remote_connector(
         endpoint: endpoint.to_owned(),
         ca,
         addresses,
+        behind_proxy: false,
         identity: None,
     })
 }
@@ -2822,7 +2872,8 @@ fn routed_connector(route: &RemoteRoute) -> Result<rtk_sdk::WssConnector> {
             response_bytes: rtk_proto::MAX_FRAME_LEN,
             ..Default::default()
         },
-    ))
+    )
+    .behind_proxy(route.behind_proxy))
 }
 
 fn dial_network(
@@ -3106,7 +3157,6 @@ pub(crate) fn open_keystore(state_dir: &Path) -> Result<Arc<FileKeyStore>> {
 async fn open_endpoint(
     state_dir: &Path,
     keystore: &Arc<FileKeyStore>,
-    release: &SigningKey,
     trust: TrustAnchors,
     operations: OperationRegistry,
     clock: Arc<dyn Clock>,
@@ -3123,7 +3173,7 @@ async fn open_endpoint(
             clock,
             rng: Box::new(OsRng),
             pool: Arc::new(pool),
-            profiles: approved_profiles(release)?,
+            profiles: ApprovedProfiles::of_this_build(),
             trust,
             operations,
             wake: rtk_sdk::WakeLimits::default(),
@@ -3172,22 +3222,4 @@ fn load_org(path: &Path) -> Result<OrgId> {
     file.write_all(org.as_bytes())?;
     file.sync_all()?;
     Ok(org)
-}
-
-/// Bootstrap profile approval under the deployment's pinned release key.
-pub fn approved_profiles(release: &SigningKey) -> Result<ApprovedProfiles> {
-    let record = Signed::sign(
-        ProfileRegistry {
-            generation: rtk_types::Generation(1),
-            suites: vec![SuiteApproval {
-                suite: 1,
-                published_specification: "RFC 9420".into(),
-                independent_interop: "daemon bootstrap".into(),
-                review_record: "daemon bootstrap".into(),
-            }],
-        },
-        release,
-    )
-    .map_err(domain)?;
-    ApprovedProfiles::verify(&[record], &[release.verifying_key()], 1, None).map_err(domain)
 }

@@ -115,12 +115,16 @@ impl Custodian {
             {
                 return Err(Error::new(Outcome::UnsupportedForRecipient, BEYOND));
             }
+            // Whether the repository is still private is read under "metadata". GitHub does not say
+            // that a narrowed token keeps it, so it is asked for by name.
+            let metadata = permissions.remove_entry("metadata");
             permissions.retain(|name, _| NEEDED.contains(&name.as_str()));
             if permissions.is_empty() {
                 return Err(Error::denied(
                     "the GitHub App has no permission for issues in this repository",
                 ));
             }
+            permissions.extend(metadata);
             let (_, name) = repository.split_once('/').ok_or_else(outside)?;
             let path = format!("/app/installations/{id}/access_tokens");
             let only = serde_json::json!({ "repositories": [name], "permissions": permissions });

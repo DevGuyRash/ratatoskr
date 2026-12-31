@@ -40,7 +40,6 @@ async fn preflight_covers_every_action_without_committing_or_consuming_state() {
     let mut bridge: BridgeAttachRequest = fixture("bridge.attach");
     bridge.space = space;
     let mut notify: NotifyAddRequest = fixture("notify.add");
-    // Voice has no notices: no notify-egress evidence is recorded for it.
     notify.platform = Platform::Voice;
     notify.destinations = vec![NotifySpace {
         space,
@@ -204,7 +203,7 @@ async fn preflight_covers_every_action_without_committing_or_consuming_state() {
                         .any(|guarantee| guarantee.outcome == Outcome::PolicyDenied)
                 );
             }
-            PreflightAction::Notify(_) => assert!(matches!(
+            PreflightAction::Notify(_) if !cfg!(feature = "voice") => assert!(matches!(
                 response.reply,
                 Reply::Reported {
                     outcome: Outcome::CapabilityAbsent,
@@ -247,6 +246,12 @@ async fn preflight_covers_every_action_without_committing_or_consuming_state() {
                             Some(RegistrationKind::Webhook(WebhookKind::MemberDelivery))
                         );
                         assert_eq!(registration.readers, vec![runtime.principal()]);
+                    }
+                    PreflightAction::Notify(_) => {
+                        assert!(matches!(
+                            result.registration.unwrap().kind,
+                            Some(RegistrationKind::Notify)
+                        ));
                     }
                     PreflightAction::Secret(_) => {
                         assert!(
@@ -662,6 +667,7 @@ async fn link_and_revocation_explanations_read_the_brokers_own_lifecycle_records
                 member_embedded_sequencer: false,
                 operator: Default::default(),
                 violated_bounds: Default::default(),
+                profile: Default::default(),
             },
             clock.now(),
         )

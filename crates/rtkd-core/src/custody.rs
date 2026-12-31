@@ -501,6 +501,70 @@ mod refusals {
     }
 }
 
+#[cfg(all(test, feature = "postgres"))]
+mod shared_database {
+    use super::*;
+
+    /// A database on another machine is reached over TLS 1.3 with the custodian's certificate, or
+    /// not at all.
+    #[tokio::test]
+    async fn a_remote_database_is_reached_with_the_custodians_certificate_alone() {
+        let mut cluster = match rtk_testkit::PgCluster::start().await {
+            Ok(cluster) => cluster,
+            Err(skip) => return skip.report(),
+        };
+        let (servers, clients) = (rtk_testkit::TestCa::new(), rtk_testkit::TestCa::new());
+        cluster
+            .require_certificates(&servers.issue_localhost(), &clients)
+            .await;
+        let database = cluster.create_database().await;
+        let dir = tempfile::tempdir().unwrap();
+        let shown = clients.issue_client("postgres");
+        let client = rtk_broker::config::ClientCertificate {
+            tls_cert: dir.path().join("client.pem"),
+            tls_key: dir.path().join("client-key.pem"),
+        };
+        std::fs::write(&client.tls_cert, shown.cert_pem()).unwrap();
+        use std::io::Write;
+        rtk_crypto::private_fs::create(&client.tls_key)
+            .unwrap()
+            .write_all(shown.key_pem().as_bytes())
+            .unwrap();
+        let session = async |client| {
+            let provision = NetworkProvision {
+                ca: servers.cert_der().to_vec(),
+                destinations: vec![],
+                postgres: Some(CustodianDatabase {
+                    connection: format!(
+                        "host=localhost hostaddr=127.0.0.1 port={} user=postgres dbname={database} connect_timeout=10",
+                        cluster.primary().port()
+                    ),
+                    ca: None,
+                    client,
+                }),
+                ports: Vec::new(),
+                bounds: Default::default(),
+            };
+            let Some(StoreConfig::Postgres(pool)) = provision.store().unwrap() else {
+                panic!("the custodian keeps its state in PostgreSQL");
+            };
+            let row = pool
+                .get()
+                .await
+                .ok()?
+                .query_one(
+                    "SELECT version FROM pg_stat_ssl WHERE pid = pg_backend_pid()",
+                    &[],
+                )
+                .await
+                .unwrap();
+            row.get::<_, Option<String>>(0)
+        };
+        assert_eq!(session(Some(client)).await.as_deref(), Some("TLSv1.3"));
+        assert_eq!(session(None).await, None);
+    }
+}
+
 #[cfg(test)]
 mod restore_steps {
     use super::*;
@@ -573,11 +637,37 @@ mod restore_steps {
 
 /// Operator-selected destinations and private CA for a custodian deployment. Values and
 /// passwords are forbidden here. The endpoint may use these public pins when signing policy.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct NetworkProvision {
+    /// The CA of `destinations`, and empty without them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ca: Vec<u8>,
+    /// The only servers the custodian reaches, where there are any.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub destinations: Vec<PinnedDestination>,
-    pub postgres: Option<String>,
+    /// What the operator opens beside HTTPS on 443 at public servers, each as `smtps:465` (PRD
+    /// §17.3). A port is open to the protocol it is named with only. Not beside `destinations`,
+    /// which open their own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ports: Vec<String>,
+    pub postgres: Option<CustodianDatabase>,
+    /// The security bounds that this custodian is held to where they differ from the shipped ones
+    /// (§3.9): durations in milliseconds.
+    #[serde(default)]
+    pub bounds: rtk_types::SecurityBounds,
+}
+/// The custodians' shared PostgreSQL database. A server on another machine is reached over TLS 1.3
+/// alone.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CustodianDatabase {
+    pub connection: String,
+    /// The CA certificate the server's must chain to, where it isn't [`NetworkProvision::ca`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca: Option<Vec<u8>>,
+    /// The certificate and key the server knows the custodian by, with absolute paths.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client: Option<rtk_broker::config::ClientCertificate>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PinnedDestination {
@@ -587,10 +677,80 @@ pub struct PinnedDestination {
 }
 pub(crate) const NETWORK_FILE: &str = "custodian-network.rce";
 
+/// The most destinations, and the most ports, a [`NETWORK_FILE`] names.
+const MAX_NETWORK: usize = 32;
+
+/// What the custodian whose [`NETWORK_FILE`] is in `state` cannot reach of `origins` until its
+/// operator opens the port (PRD §17.3).
+pub(crate) fn closed_ports<'a>(
+    state: &Path,
+    origins: impl IntoIterator<Item = &'a str>,
+) -> Result<Option<ClosedPorts>> {
+    let provision = network_provision(state)?.unwrap_or_default();
+    if !provision.destinations.is_empty() {
+        return Ok(None);
+    }
+    let open = provision.open_ports()?.allowed_ports;
+    let mut missing = Vec::new();
+    for origin in origins {
+        let target = rtk_net::Destination::parse(origin).map_err(domain)?;
+        let port = (target.protocol(), target.port());
+        if !open.contains(&port) && !missing.contains(&port) {
+            missing.push(port);
+        }
+    }
+    let closed = !missing.is_empty();
+    Ok(closed.then_some(ClosedPorts {
+        ports: provision.ports,
+        missing,
+    }))
+}
+
+/// The ports a custodian's operator has not opened, and the ones they have.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ClosedPorts {
+    ports: Vec<String>,
+    pub(crate) missing: Vec<(rtk_net::Protocol, u16)>,
+}
+impl ClosedPorts {
+    /// The refusal, with the line the file needs.
+    pub(crate) fn refusal(&self) -> Error {
+        let named = |(protocol, port): &(rtk_net::Protocol, u16)| {
+            format!("\"{}:{port}\"", protocol.scheme())
+        };
+        let line: Vec<_> = self
+            .ports
+            .iter()
+            .map(|port| format!("\"{port}\""))
+            .chain(self.missing.iter().map(named))
+            .collect();
+        Error::Explained {
+            outcome: Outcome::PolicyDenied,
+            reason: format!(
+                "the custodian reaches port 443 alone until its operator opens others. Its network file ({NETWORK_FILE}, see `rtk operator show custodian-network`) needs the line \"ports\": [{}]; then restart the custodian",
+                line.join(", ")
+            ),
+        }
+    }
+}
+
 impl NetworkProvision {
     /// The destinations the custodian may reach and the only CA it trusts for them.
     fn policy(&self) -> Result<(rtk_net::NetworkPolicy, rtk_net::tls::TrustRoots)> {
-        if self.destinations.is_empty() || self.destinations.len() > 32 {
+        if self.destinations.is_empty() && !self.ports.is_empty() {
+            if !self.ca.is_empty() {
+                return Err(Error::malformed(
+                    "a custodian's own CA is for `destinations`, and its network file has none",
+                ));
+            }
+            return Ok((self.open_ports()?, rtk_net::tls::TrustRoots::Public));
+        }
+        if !self.ports.is_empty() {
+            return Err(Error::malformed(
+                "a custodian's network file has `destinations`, which open their own ports, or `ports`, not both",
+            ));
+        }
+        if self.destinations.is_empty() || self.destinations.len() > MAX_NETWORK {
             return Err(Error::malformed("custodian destination bounds"));
         }
         let mut policy = rtk_net::NetworkPolicy::default();
@@ -612,14 +772,34 @@ impl NetworkProvision {
         Ok((policy, roots))
     }
 
+    /// Public servers on 443, and on the ports the operator opened.
+    fn open_ports(&self) -> Result<rtk_net::NetworkPolicy> {
+        if self.ports.len() > MAX_NETWORK {
+            return Err(Error::malformed("custodian port bounds"));
+        }
+        let mut policy = rtk_net::NetworkPolicy::default();
+        for named in &self.ports {
+            let port = named.split_once(':').and_then(|(scheme, port)| {
+                let number: u16 = port.parse().ok().filter(|number| *number != 0)?;
+                (number.to_string() == port)
+                    .then_some((rtk_net::Protocol::from_scheme(scheme)?, number))
+            });
+            policy.allowed_ports.insert(port.ok_or_else(|| {
+                Error::malformed("a custodian's `ports` are named like `smtps:465`")
+            })?);
+        }
+        Ok(policy)
+    }
+
     /// Its PostgreSQL store, when it names one.
     pub(crate) fn store(&self) -> Result<Option<StoreConfig>> {
-        let Some(dsn) = &self.postgres else {
+        let Some(database) = &self.postgres else {
             return Ok(None);
         };
         #[cfg(feature = "postgres")]
         {
-            let config: tokio_postgres::Config = dsn
+            let config: tokio_postgres::Config = database
+                .connection
                 .parse()
                 .map_err(|_| Error::malformed("custodian PostgreSQL configuration"))?;
             if config.get_password().is_some() {
@@ -627,6 +807,22 @@ impl NetworkProvision {
                     "custodian configuration cannot hold a password",
                 ));
             }
+            let local = |host: &tokio_postgres::config::Host| match host {
+                tokio_postgres::config::Host::Tcp(_) => false,
+                #[cfg(unix)]
+                tokio_postgres::config::Host::Unix(_) => true,
+            };
+            if !config.get_hostaddrs().is_empty() || !config.get_hosts().iter().all(local) {
+                return rtk_broker::pg::pool_with_roots(
+                    &database.connection,
+                    vec![database.ca.as_ref().unwrap_or(&self.ca).clone().into()],
+                    database.client.as_ref(),
+                    8,
+                )
+                .map(|pool| Some(StoreConfig::Postgres(pool)))
+                .map_err(domain);
+            }
+            // A socket on this machine carries no TLS.
             let manager = deadpool_postgres::Manager::new(config, tokio_postgres::NoTls);
             deadpool_postgres::Pool::builder(manager)
                 .max_size(8)
@@ -636,7 +832,7 @@ impl NetworkProvision {
         }
         #[cfg(not(feature = "postgres"))]
         {
-            let _ = dsn;
+            let _ = database;
             Err(Error::absent("PostgreSQL custodian store is not built"))
         }
     }
@@ -920,6 +1116,35 @@ impl CustodianPeer {
             (_, outcome) => Error::refused(outcome, "custodian refused the secret use"),
         }
     }
+    /// Whether this custodian has a network file of its own that this daemon cannot read. An
+    /// installed one takes the same copy as its daemon.
+    pub(crate) fn names_own_network(&self) -> bool {
+        match self {
+            Self::Local(_) => false,
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            Self::Service(_) => false,
+            #[cfg(feature = "remote-custodian")]
+            Self::Remote(_) => true,
+        }
+    }
+    /// Refuse a custodian on another machine whose operator did not set it up for this bridge: it
+    /// would take credentials for any use (§17.5). One on this host was started as a bridge's.
+    pub(crate) async fn require_bridge(&self, principal: PrincipalId) -> Result<()> {
+        #[cfg(feature = "remote-custodian")]
+        if let Self::Remote(remote) = self
+            && remote.standing().bridge != Some(principal)
+        {
+            remote.describe().await?;
+            if remote.standing().bridge != Some(principal) {
+                return Err(Error::denied(
+                    "run rtkd remote-custodian bridge for this bridge on the custodian's machine and restart it",
+                ));
+            }
+        }
+        #[cfg(not(feature = "remote-custodian"))]
+        let _ = principal;
+        Ok(())
+    }
     /// Whether this custodian stands apart from this daemon and so takes no key on its word
     /// (`Custodian::takes_named_keys`).
     pub(crate) fn stands_apart(&self) -> bool {
@@ -1189,7 +1414,7 @@ impl CustodianPeer {
     }
     pub async fn isolated_cell(
         &self,
-        _confined: &crate::sandbox::SandboxEvidence,
+        _confined: impl Into<Confined>,
         principal: PrincipalId,
         key: rtk_crypto::VerifyingKey,
         valid_until: rtk_types::Timestamp,
@@ -1617,6 +1842,24 @@ pub async fn connect_entry(state: &Path) -> Result<rtk_ipc::AuthenticatedStream>
     Ok(rtk_ipc::connect_local(socket, &token).await?)
 }
 
+/// The launcher confined whom a cell acts for: it reaches neither this custodian nor the daemon,
+/// although both run as the same user (§17.5 "Linux, user install").
+#[derive(Clone, Copy, Debug)]
+pub struct Confined(());
+impl From<&crate::sandbox::SandboxEvidence> for Confined {
+    fn from(_: &crate::sandbox::SandboxEvidence) -> Self {
+        Self(())
+    }
+}
+impl Confined {
+    /// From the class that the launcher measured for whoever asks.
+    pub(crate) fn of(asker: &rtk_api::dto::ClassReport) -> Option<Self> {
+        (asker.enforcement == rtk_types::EnforcementClass::X2
+            && asker.custodian == CustodianClass::Sc2)
+            .then_some(Self(()))
+    }
+}
+
 /// A custodian that a stronger class than SC-3 is claimed for. The class is in force only once
 /// this device's principal publishes the custodian's statement in KT (§25 F2), so each identity
 /// maintenance round certifies it and reads the entry back.
@@ -1709,6 +1952,8 @@ pub struct RemoteCustodian {
 #[cfg(feature = "remote-custodian")]
 struct Standing {
     checks_keys: bool,
+    /// The bridge it serves alone, as its last answer said.
+    bridge: Option<PrincipalId>,
     /// The digest of the statement that earns SC-1 from here, or why there is none.
     accepted: std::result::Result<[u8; 32], &'static str>,
     /// The digest this device certified last for the principal's KT entry.
@@ -1740,6 +1985,7 @@ impl RemoteCustodian {
             client: Default::default(),
             standing: std::sync::Mutex::new(Standing {
                 checks_keys: false,
+                bridge: None,
                 accepted: Err("the remote custodian has not answered with its own keys yet"),
                 certified: None,
                 published: None,
@@ -1791,6 +2037,7 @@ impl RemoteCustodian {
         let mut standing = self.standing();
         standing.accepted = accepted;
         standing.checks_keys = seen.checks_keys;
+        standing.bridge = seen.bridge;
         standing.clocks_apart = seen.clocks_apart;
         drop(standing);
         Ok((answer, seen))
@@ -2061,7 +2308,10 @@ async fn open_role(
             conformance,
             cells: installed.unwrap_or_else(|| cells(&directory)),
             rng: Box::new(rand_core::OsRng),
-            gate_minted_lifetime: CustodianConfig::DEFAULT_GATE_MINTED_LIFETIME,
+            bounds: provision
+                .as_ref()
+                .map(|provision| provision.bounds)
+                .unwrap_or_default(),
             designations: rtk_custodian::Designations::load(&directory).map_err(domain)?,
             reviewed_adapters: Default::default(),
         },

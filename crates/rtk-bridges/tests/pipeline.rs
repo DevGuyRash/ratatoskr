@@ -222,6 +222,7 @@ impl BoundaryChecks for StaleConsent {
                 value: rtk_proto::DerivativeValue::Allow,
                 bridge_attachments: [registration.config().id].into(),
                 published_at: Timestamp::from_millis(0),
+                bridge_threads: Default::default(),
             })
             .unwrap();
         let decision = rtk_policy::evaluate_derivative_export_kind(
@@ -236,6 +237,7 @@ impl BoundaryChecks for StaleConsent {
             &projections,
             rtk_policy::DerivativeKind::Bridge {
                 platform: registration.config().platform.name().into(),
+                thread: None,
             },
             Some(registration.config().id),
             rtk_types::defaults::CONSENT_FRESHNESS,
@@ -398,6 +400,7 @@ async fn registrations_digests_withholding_and_removal_survive_reopen() {
         origin: MessageOrigin::Native,
         content,
         locator: locator(),
+        thread: rtk_types::ThreadId::from_bytes([7; 16]),
     };
     let canary = "only an opted-in author can disclose this text";
     let hidden = Delivery::mirror(
@@ -409,6 +412,7 @@ async fn registrations_digests_withholding_and_removal_survive_reopen() {
         bridge_auth(),
         &projections,
         now,
+        rtk_types::defaults::CONSENT_FRESHNESS,
     )
     .unwrap();
     let rendered = String::from_utf8(slack_request(&hidden, &mirror).unwrap().body).unwrap();
@@ -422,6 +426,7 @@ async fn registrations_digests_withholding_and_removal_survive_reopen() {
             value: rtk_proto::DerivativeValue::Allow,
             bridge_attachments: BTreeSet::from([mirror.config().id]),
             published_at: now,
+            bridge_threads: Default::default(),
         })
         .unwrap();
     let visible = Delivery::mirror(
@@ -433,6 +438,7 @@ async fn registrations_digests_withholding_and_removal_survive_reopen() {
         bridge_auth(),
         &projections,
         now,
+        rtk_types::defaults::CONSENT_FRESHNESS,
     )
     .unwrap();
     store
@@ -472,6 +478,7 @@ async fn registrations_digests_withholding_and_removal_survive_reopen() {
         bridge_auth(),
         &projections,
         now,
+        rtk_types::defaults::CONSENT_FRESHNESS,
     )
     .unwrap();
     let bounded_body = String::from_utf8(slack_request(&bounded, &mirror).unwrap().body).unwrap();
@@ -485,8 +492,15 @@ async fn registrations_digests_withholding_and_removal_survive_reopen() {
         incoming.origin = MessageOrigin::BridgeAsserted {
             registration: origin,
         };
-        let delivery =
-            Delivery::mirror(&mirror, incoming, bridge_auth(), &projections, now).unwrap();
+        let delivery = Delivery::mirror(
+            &mirror,
+            incoming,
+            bridge_auth(),
+            &projections,
+            now,
+            rtk_types::defaults::CONSENT_FRESHNESS,
+        )
+        .unwrap();
         let request = slack_request(&delivery, &mirror).unwrap();
         assert_eq!(
             String::from_utf8_lossy(&request.body).contains(canary),
@@ -500,6 +514,7 @@ async fn registrations_digests_withholding_and_removal_survive_reopen() {
         bridge_auth(),
         &projections,
         now,
+        rtk_types::defaults::CONSENT_FRESHNESS,
     )
     .unwrap();
     assert!(
@@ -522,6 +537,7 @@ async fn registrations_digests_withholding_and_removal_survive_reopen() {
             authorization,
             &projections,
             now,
+            rtk_types::defaults::CONSENT_FRESHNESS,
         )
         .unwrap();
         for request in [
@@ -549,6 +565,7 @@ async fn registrations_digests_withholding_and_removal_survive_reopen() {
         bridge_auth(),
         &projections,
         now.saturating_add(DurationMs::from_hours(2)),
+        rtk_types::defaults::CONSENT_FRESHNESS,
     )
     .unwrap();
     assert!(
@@ -1267,7 +1284,13 @@ where
     };
     let (proposal, code) = ingest
         .identities
-        .challenge(linked_account, bob.principal, pki.now(), &mut link_rng)
+        .challenge(
+            linked_account,
+            Default::default(),
+            bob.principal,
+            pki.now(),
+            &mut link_rng,
+        )
         .await
         .unwrap();
     let confirmation = rtk_proto::Signed::sign(
@@ -1746,7 +1769,7 @@ where
     assert_eq!(info.label, ConfidentialityLabel::Sealed);
     assert!(
         info.label_text
-            .contains("bridge operator and slack read everything here")
+            .contains("bridge operator and Slack read everything here")
     );
     assert!(!info.label_text.contains("direct"));
     assert_eq!(
@@ -2524,6 +2547,7 @@ async fn platform_bounds_and_mms_urls_preserve_filtered_content() {
                 value: rtk_proto::DerivativeValue::Allow,
                 bridge_attachments: [registration.config().id].into(),
                 published_at: now,
+                bridge_threads: Default::default(),
             })
             .unwrap();
         let policy = rtk_proto::DerivativePolicy {
@@ -2556,10 +2580,12 @@ async fn platform_bounds_and_mms_urls_preserve_filtered_content() {
                         }
                     },
                     locator: locator(),
+                    thread: rtk_types::ThreadId::from_bytes([7; 16]),
                 },
                 bridge_auth(),
                 &consent,
                 now,
+                rtk_types::defaults::CONSENT_FRESHNESS,
             )
             .unwrap()
         };
@@ -2683,10 +2709,12 @@ async fn platform_bounds_and_mms_urls_preserve_filtered_content() {
                     }],
                 },
                 locator: locator(),
+                thread: rtk_types::ThreadId::from_bytes([7; 16]),
             },
             bridge_auth(),
             &consent,
             now,
+            rtk_types::defaults::CONSENT_FRESHNESS,
         )
         .unwrap()
         .bound_request(&registration, "sender")
@@ -2699,6 +2727,13 @@ async fn platform_bounds_and_mms_urls_preserve_filtered_content() {
         assert!(text.contains("text survives invalid attachment metadata"));
         assert!(text.contains(WITHHELD_PLACEHOLDER));
         assert!(files.is_empty());
+        if platform == Platform::Telegram {
+            // Each name gains one character on the way, and Telegram takes 4,096.
+            let whole = |text: String| delivery(text, vec![], false).carries_content();
+            assert!(whole("@ann ".repeat(682)));
+            assert!(!whole("@ann ".repeat(683)));
+            assert!(whole("anna ".repeat(819)));
+        }
         if platform == Platform::Sms {
             let files_only = delivery("x".repeat(1531), vec![3], false);
             assert!(files_only.carries_content());

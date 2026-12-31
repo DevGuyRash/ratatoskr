@@ -20,6 +20,8 @@ pub(super) struct Matrix {
     left: Vec<String>,
     /// Rooms whose server does not answer when the bridge joins.
     silent: Vec<String>,
+    /// How often a join is still refused for now, whatever the room.
+    busy: usize,
     retry_join: Vec<String>,
     unavailable_state: Vec<String>,
     direct: Value,
@@ -209,6 +211,10 @@ impl ProviderFake {
         matrix.silent.push(silent.clone());
         (traps, silent)
     }
+    /// The next `times` joins are refused for now.
+    pub fn matrix_is_busy(&self, times: usize) {
+        lock(&self.state).matrix.busy = times;
+    }
     /// Fail one join per invitation, as a temporarily unavailable homeserver would.
     pub fn matrix_busy_invitations(&self, count: usize) -> Vec<String> {
         let mut locked = lock(&self.state);
@@ -383,8 +389,14 @@ impl Inner {
                     return Some(error(503, "M_UNKNOWN"));
                 }
                 if self.matrix.silent.iter().any(|silent| silent == room) {
-                    self.faults.push_front(Fault::LostAnswer);
                     return None;
+                }
+                if self.matrix.busy > 0 {
+                    self.matrix.busy -= 1;
+                    return Some(error(429, "M_LIMIT_EXCEEDED"));
+                }
+                if self.matrix.joined.contains_key(*room) {
+                    return Some(json_reply(200, json!({"room_id": room})));
                 }
                 if self.matrix.invited.remove(*room).is_none() {
                     return Some(error(403, "M_FORBIDDEN"));
@@ -461,6 +473,7 @@ impl Inner {
                     text: String::new(),
                     files: 0,
                     deleted: false,
+                    thread: None,
                 });
                 json_reply(200, json!({"event_id":id}))
             }
@@ -496,6 +509,7 @@ impl Inner {
                     text: json["body"].as_str().unwrap_or("").into(),
                     files: usize::from(json["msgtype"] == "m.file"),
                     deleted: false,
+                    thread: None,
                 });
                 json_reply(200, json!({"event_id": event}))
             }

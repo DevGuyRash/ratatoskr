@@ -358,7 +358,7 @@ fn consents(ctx: &Ctx<'_>, space: SpaceId, depositor: Option<PrincipalId>) -> Re
             },
         }
     };
-    let (manifest, _) = crate::ops::consent_config(ctx.tx)?;
+    let manifest = crate::consent::for_decision(ctx)?.manifest;
     let refused = |action| {
         manifest
             .as_ref()

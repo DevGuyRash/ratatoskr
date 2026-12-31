@@ -166,6 +166,9 @@ pub fn responses() -> BTreeMap<String, Value> {
     for (name, result) in [
         ("call.audio_write", json!({"voice":{"state":"muted"}})),
         ("call.audio_read", json!({"frames":[]})),
+        ("call.video_write", json!({"voice":{"state":"muted"}})),
+        ("call.video_read", json!({"frames":[]})),
+        ("call.speech_read", json!({"frames":[]})),
         (
             "call.media_status",
             json!({"call":rows["call.join"]["reply"]["result"],"connected":false,"held":"ceremony-required",
@@ -209,7 +212,15 @@ pub fn requests() -> BTreeMap<String, Value> {
         "call.audio_write".into(),
         json!({"announcement":example_message(),"samples":vec![0;960]}),
     );
-    for name in ["call.audio_read", "call.media_status"] {
+    requests.insert(
+        "call.video_write".into(),
+        json!({"announcement":example_message(),"pixels":""}),
+    );
+    requests.insert(
+        "call.speech_read".into(),
+        json!({"announcement":example_message(),"provider":"speech"}),
+    );
+    for name in ["call.audio_read", "call.video_read", "call.media_status"] {
         requests.insert(name.into(), json!({"announcement":example_message()}));
     }
     requests.get_mut("grant.revoke").unwrap()["capability_ref"] =

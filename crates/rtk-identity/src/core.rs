@@ -35,10 +35,76 @@ pub const RECOVERY_SIGNER_KEY_ROTATION: StatementClass = StatementClass::new(
     KeyClass::RecoverySigner,
 );
 
+/// Who decided that a device is removed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RemovalGround {
+    /// Its person, on that device itself.
+    Confirmed {
+        confirmation: Box<Signed<rtk_proto::CeremonyConfirmation>>,
+        /// Included in the text the device signed.
+        expiry: Timestamp,
+    },
+    /// The administrator of an installed service, on the word of that service: the device whose
+    /// statement of itself is the first in the principal's identity journal.
+    Administrator,
+    /// A device that no recovery brought, together with the recovery code: the settlement that says
+    /// so is in the principal's identity journal (§4.6).
+    RecoveryCode,
+}
+
+impl RemovalGround {
+    /// The same signed rendering and deadline are checked on receipt and during replay.
+    pub fn confirms(
+        &self,
+        principal: PrincipalId,
+        device: DeviceId,
+        key: &VerifyingKey,
+        now: Timestamp,
+    ) -> bool {
+        let Self::Confirmed {
+            confirmation,
+            expiry,
+        } = self
+        else {
+            return false;
+        };
+        let said = &confirmation.statement;
+        let shown = rtk_proto::rendered_digest(
+            &rtk_proto::Proposal {
+                id: said.proposal,
+                class: said.class,
+                principal,
+                decision: Vec::new(),
+                created_at: said.confirmed_at,
+                expiry: *expiry,
+            },
+            &crate::render_device_removal(principal, device, *expiry),
+        );
+
+        now < *expiry
+            && said.confirmed_at < *expiry
+            && !said.confirmed_at.is_ahead_of(now)
+            && *expiry
+                <= said
+                    .confirmed_at
+                    .saturating_add(rtk_types::DurationMs::from_days(1))
+            && said.class == rtk_proto::CeremonyClass::DeviceLinking
+            && said.device == device
+            && said.decision == rtk_proto::CeremonyDecision::Confirm
+            && said.channel == rtk_proto::CeremonyChannel::SeparateDevice
+            && shown.is_ok_and(|shown| shown == said.rendered)
+            && confirmation.verify(key).is_ok()
+    }
+}
+
 /// A removal from a device set.  Device sets remain append-only: the record is retained with an
 /// inactive flag rather than deleting the historical entry.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceSetRemoval {
+    /// The approval travels under the removing device's signature.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ground: Option<RemovalGround>,
     /// Principal whose set is changed.
     pub principal: PrincipalId,
     /// Device being removed.
@@ -57,6 +123,8 @@ impl Statement for DeviceSetRemoval {
 /// recovery key can never be mistaken for a device signature.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceSetRecoveryRemoval {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<Box<crate::RecoveryRoleUse>>,
     /// Principal whose set is changed.
     pub principal: PrincipalId,
     /// Device being removed.
@@ -92,6 +160,11 @@ impl Statement for RecoveryBinding {
 /// Authenticated replacement of the recovery verifier in the device-set chain.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecoveryKeyRotation {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<Box<crate::RecoveryRoleUse>>,
+    /// Instead of the old signer, the enrolled controllers authorize the new signer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub controllers: Option<Box<crate::ControllerHandover>>,
     /// Principal whose verifier changes.
     pub principal: PrincipalId,
     /// New recovery public key.
@@ -242,6 +315,12 @@ pub struct DeviceSet {
     /// Lifetime ownership, including historical rotations learned after removal.
     keys: HashMap<VerifyingKey, DeviceId>,
     pub(crate) codes: crate::history::CodeHistory,
+    pub(crate) objection_windows: rtk_proto::ObjectionWindows,
+    pub(crate) history_root: Option<crate::OrgRoot>,
+    pub(crate) enrolled_controllers: Option<rtk_proto::ControllerSet>,
+    pub(crate) recovery_receipts: Vec<[u8; 32]>,
+    pub(crate) certified_roles: Vec<rtk_proto::CredentialRole>,
+    pub(crate) role_vetoes: BTreeMap<u64, [u8; 64]>,
     /// The removals of devices that are not there yet, each with the device that signed it.
     ahead: BTreeMap<DeviceId, (Signed<DeviceSetRemoval>, Admitter)>,
     org_enrollment_key: Option<VerifyingKey>,
@@ -271,6 +350,16 @@ pub struct JournalPoint {
 }
 
 impl JournalPoint {
+    /// Two real journal entries are ordered solely by position. An instant with no
+    /// position (a deadline, or an observation outside the journal) still needs time.
+    pub(crate) fn precedes(self, other: Self) -> bool {
+        if matches!(self.position, 0 | u64::MAX) || matches!(other.position, 0 | u64::MAX) {
+            self < other
+        } else {
+            self.position < other.position
+        }
+    }
+
     /// The first point at `at`, before everything the journal sequenced then: where a binding
     /// revocation known only by its time takes effect, so it holds for all of them.
     pub fn first_at(at: Timestamp) -> Self {
@@ -368,6 +457,12 @@ impl DeviceSet {
             devices: BTreeMap::new(),
             keys: HashMap::new(),
             codes: crate::history::CodeHistory::new(recovery_key),
+            objection_windows: Default::default(),
+            history_root: None,
+            enrolled_controllers: None,
+            recovery_receipts: Vec::new(),
+            certified_roles: Vec::new(),
+            role_vetoes: BTreeMap::new(),
             ahead: BTreeMap::new(),
             org_enrollment_key: None,
             enrollment_org: None,
@@ -682,9 +777,41 @@ impl DeviceSet {
         if certificate.principal != self.principal {
             return Err(IdentityError::Invalid("device certificate principal"));
         }
+        if let crate::DeviceProof::ExternalRecovery(_, role) = proof {
+            if role.mandate.delegate != *signer {
+                return Err(IdentityError::NotAdmitted);
+            }
+            self.role_for(
+                role,
+                &crate::RecoveryAction::Admit(Box::new(certificate.clone())),
+                certificate.issued_at,
+            )?;
+            proof.verify(&signed, signer)?;
+            let id = certificate.device;
+            self.append_certificate(signed, certificate)?;
+            self.devices
+                .get_mut(&id)
+                .ok_or(IdentityError::NotAdmitted)?
+                .code = Some(*signer);
+            return Ok(());
+        }
         self.validate_admitter(&certificate, signer, now)?;
         proof.verify(&signed, signer)?;
         self.append_certificate(signed, certificate)
+    }
+
+    pub(crate) fn role_for(
+        &self,
+        role: &crate::RecoveryRoleUse,
+        action: &crate::RecoveryAction,
+        at: Timestamp,
+    ) -> Result<VerifyingKey, IdentityError> {
+        let set = self
+            .enrolled_controllers
+            .as_ref()
+            .ok_or(IdentityError::NotAdmitted)?;
+        role.verify(self.principal, action, at, set)?;
+        Ok(role.mandate.delegate)
     }
 
     fn validate_admitter(
@@ -884,9 +1011,34 @@ impl DeviceSet {
         signed: Signed<DeviceSetRecoveryRemoval>,
         signer: &VerifyingKey,
     ) -> Result<(), IdentityError> {
+        if signed.statement.role.is_some() {
+            return Err(IdentityError::PolicyInputStale);
+        }
+        let at = signed.statement.removed_at;
+        self.remove_by_recovery_at(signed, signer, at, &[], at)
+    }
+
+    /// Apply a role-authorized removal only at its actual sequencing time.
+    pub fn remove_by_recovery_at(
+        &mut self,
+        signed: Signed<DeviceSetRecoveryRemoval>,
+        signer: &VerifyingKey,
+        at: Timestamp,
+        bindings: &[crate::ExternalRoleBinding],
+        head: Timestamp,
+    ) -> Result<(), IdentityError> {
         crate::known::verify(&signed, signer)?;
         let removal = signed.statement.clone();
-        if removal.principal != self.principal || self.codes.current() != Some(*signer) {
+        if let Some(role) = &removal.role {
+            role.live(bindings, at, head, &rtk_types::SecurityBounds::default())?;
+        }
+        let expected = match &removal.role {
+            Some(role) => {
+                Some(self.role_for(role, &crate::RecoveryAction::Remove(removal.device), at)?)
+            }
+            None => self.codes.current(),
+        };
+        if removal.principal != self.principal || expected != Some(*signer) {
             return Err(IdentityError::AdmissionRejected {
                 check: crate::error::AdmissionCheck::CertificateChain,
             });
@@ -940,7 +1092,32 @@ impl DeviceSet {
         Ok(())
     }
 
-    /// Rotates the principal's recovery signer with both its old key and an active device.
+    /// Start a standalone chain at the controller set from the authenticated credential.
+    pub fn with_enrolled_controllers(
+        mut self,
+        credential: &PrincipalCredential,
+    ) -> Result<Self, IdentityError> {
+        if credential.principal_id != self.principal || self.entries.len() != 1 {
+            return Err(IdentityError::NotAdmitted);
+        }
+        self.objection_windows
+            .clone_from(&credential.objection_windows);
+        self.recovery_receipts
+            .clone_from(&credential.recovery_receipts);
+        self.certified_roles.clone_from(&credential.external_roles);
+        self.enrolled_controllers
+            .clone_from(&credential.controller_set);
+        Ok(self)
+    }
+
+    /// A standalone chain uses the same pinned org root as a journal reader
+    /// to authenticate a settled controller set (§4.6).
+    pub fn with_history_root(mut self, root: &crate::OrgRoot) -> Self {
+        self.history_root = Some(root.clone());
+        self
+    }
+
+    /// Require an active device and either the predecessor or the controller change threshold.
     pub fn rotate_recovery_key(
         &mut self,
         signed: Signed<RecoveryKeyRotation>,
@@ -968,7 +1145,30 @@ impl DeviceSet {
         if rotation.old_key.is_some_and(|old| old != recovery_key) {
             return Err(IdentityError::NotAdmitted);
         }
-        crate::known::verify(&signed, &recovery_key)?;
+        if let Some(role) = &rotation.role {
+            if role.mandate.next != Some(rotation.new_key)
+                || rotation.controllers.is_some()
+                || matches!(role.mandate.action, crate::RecoveryAction::Object(_))
+            {
+                return Err(IdentityError::PolicyDenied);
+            }
+            let delegate = self.role_for(role, &role.mandate.action, rotation.rotated_at)?;
+            crate::known::verify(&signed, &delegate)?;
+        } else if let Some(proof) = &rotation.controllers {
+            let enrolled = self
+                .enrolled_controllers
+                .as_ref()
+                .ok_or(IdentityError::NotAdmitted)?;
+            proof.verify(
+                rotation,
+                enrolled,
+                self.history_root.as_ref(),
+                &self.active_device_keys().collect::<Vec<_>>(),
+            )?;
+            crate::known::verify(&signed, &rotation.new_key)?;
+        } else {
+            crate::known::verify(&signed, &recovery_key)?;
+        }
         crate::known::signed(
             signer,
             DEVICE_SET_RECOVERY_KEY_ROTATION,
@@ -987,8 +1187,7 @@ impl DeviceSet {
         Ok(())
     }
 
-    /// Whether `rotation` is dated after every change of the recovery signer before it, and to a
-    /// signer that was never in force. What may not follow now never may.
+    /// Whether `rotation` follows the current signer and names a previously unused key.
     pub fn code_may_follow(&self, rotation: &RecoveryKeyRotation) -> bool {
         self.codes.may_follow(rotation)
     }
@@ -1201,6 +1400,7 @@ pub fn verify_principal_credential(
         || now < credential.issued_at
         || now >= credential.expiry
         || credential.expiry <= credential.issued_at
+        || !credential.objection_windows.is_valid()
     {
         return Err(IdentityError::NotAdmitted);
     }

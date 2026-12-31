@@ -30,6 +30,7 @@ pub async fn open(dir: &Path) -> EndpointRuntime {
         broker: rtk_sdk::local_broker::key(&dir.join("broker")).unwrap(),
         anchor: bootstrap.anchor,
         addresses: vec![std::net::Ipv4Addr::LOCALHOST.into()],
+        behind_proxy: false,
     };
     std::fs::write(
         dir.join("remote-broker.rce"),

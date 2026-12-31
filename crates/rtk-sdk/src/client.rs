@@ -572,6 +572,7 @@ impl BrokerClient {
             tokio::select! {
                 () = driver => {}
                 () = reader.refresh_quotes() => {}
+                () = reader.keep_grants() => {}
             }
             drop(reader);
             drop(status_tx);
@@ -659,6 +660,7 @@ impl BrokerClient {
         tokio::time::timeout(PARTNER_LIMIT, self.listen_to(partner))
             .await
             .unwrap_or(Err(Outcome::TimedOut.into()))?;
+        rtk_env::failpoints::rendezvous("partner.feeds_read").await;
         let mut failure = None;
         let round = self
             .endpoint
@@ -1977,6 +1979,8 @@ struct Inflight {
     reader: Arc<()>,
     sends: BTreeMap<u64, Admission>,
     file_keys: Window<SpaceId>,
+    merged: Window<u64>,
+    rejoin_points: Window<(SpaceId, u64)>,
     sent_through: Option<SpaceId>,
     ids: BTreeSet<OutboxId>,
     evidence: BTreeMap<u64, oneshot::Sender<Result<AttemptAck>>>,
@@ -2414,7 +2418,8 @@ async fn run_session<T: FrameTransport>(
             }
             due = steps
                 .take(SessionStep::Reports, async {
-                    let more = flush_reports(endpoint, &mut session, inflight).await?;
+                    let more =
+                        flush_reports(endpoint, &mut session, inflight, native && *sending).await?;
                     read_quorums(endpoint, &mut session, inflight).await?;
                     Ok(more)
                 })
@@ -2657,13 +2662,14 @@ async fn resume<T: FrameTransport>(
             let principal = ctx.principal()?;
             for record in space::all(ctx.tx)? {
                 if !route.serves(record.space)
-                    || !matches!(
-                        record.state,
-                        SpaceState::Active
-                            | SpaceState::Contradicted
-                            | SpaceState::Leaving
-                            | SpaceState::Closed
-                    )
+                    || (!crate::rejoin::external_pending(&record)
+                        && !matches!(
+                            record.state,
+                            SpaceState::Active
+                                | SpaceState::Contradicted
+                                | SpaceState::Leaving
+                                | SpaceState::Closed
+                        ))
                     || subscribed.get(&record.space) == Some(&record.joined_at)
                     || later.contains(&record.space)
                     || !crate::sequencer::followed(ctx, record.space)?
@@ -2976,6 +2982,14 @@ async fn read_quorums<T: FrameTransport>(
     Ok(())
 }
 
+fn registration_op(route: &Route) -> &'static str {
+    if route.space.is_some() {
+        rtk_broker::endpoint_state::OBSERVE_SPACE
+    } else {
+        "endpoint.register"
+    }
+}
+
 /// Report queued receipts and typed denials, each frame about one space, so that a space that can't be
 /// reached keeps none about another. They stay in the store until the broker answers for them. A session
 /// lost before that reports them again on the next one. Returns whether more may wait.
@@ -2983,18 +2997,37 @@ async fn flush_reports<T: FrameTransport>(
     endpoint: &Endpoint,
     session: &mut Session<T>,
     inflight: &mut Inflight,
+    register: bool,
 ) -> Result<bool> {
     const PAGE: usize = 64;
     let busy = inflight.unreported();
     let route = inflight.route.clone();
-    let (receipts, denials) = endpoint
+    inflight.rejoin_points.expired(endpoint.now());
+    let publish = register && inflight.rejoin_points.values().next().is_none();
+    inflight.merged.expired(endpoint.now());
+    let register = register && inflight.merged.values().next().is_none();
+    let ((receipts, denials), pending, point) = endpoint
         .run(move |ctx| {
-            crate::dispatch::pending_reports(ctx.tx, PAGE, |space| {
+            let reports = crate::dispatch::pending_reports(ctx.tx, PAGE, |space| {
                 !busy.contains(&space) && space.map_or(route.space.is_none(), |id| route.serves(id))
-            })
+            })?;
+            let mut pending = None;
+            if register && let Some(state) = crate::recovery_evidence::pending(ctx, &route)? {
+                let cap = caps::SIGNATURE_BINDING
+                    .parse()
+                    .map_err(|_| SdkError::Invalid("capability"))?;
+                let op = registration_op(&route);
+                pending = Some((state.generation, domain_frame(ctx, cap, op.into(), state)?));
+            }
+            let point = if publish {
+                crate::rejoin::publication(ctx, &route)?
+            } else {
+                None
+            };
+            Ok((reports, pending, point))
         })
         .await?;
-    if receipts.is_empty() && denials.is_empty() {
+    if receipts.is_empty() && denials.is_empty() && pending.is_none() && point.is_none() {
         return Ok(false);
     }
     let more = receipts.len() == PAGE || denials.len() == PAGE;
@@ -3006,6 +3039,20 @@ async fn flush_reports<T: FrameTransport>(
         receipts.push(receipt);
     }
     let mut frames = Vec::new();
+    if let Some((space, epoch, mut frame)) = point {
+        frame.corr = session.corr();
+        inflight
+            .rejoin_points
+            .insert(frame.corr, (space, epoch), endpoint.now());
+        frames.push(frame);
+    }
+    if let Some((generation, mut frame)) = pending {
+        frame.corr = session.corr();
+        inflight
+            .merged
+            .insert(frame.corr, generation, endpoint.now());
+        frames.push(frame);
+    }
     for (space, (keys, receipts)) in by_space {
         let corr = session.corr();
         frames.push(Frame::wrap(corr, &Receipts { receipts })?);
@@ -3067,6 +3114,47 @@ async fn handle_frame(
     frame: Frame,
     opening: Option<crate::opening::Opening>,
 ) -> Result<Option<SessionEnd>> {
+    if let Some((space, epoch)) = inflight.rejoin_points.remove(&frame.corr) {
+        if frame.op == rtk_broker::endpoint_state::REJOIN_POINT
+            && rtk_codec::from_slice::<()>(&frame.body).is_ok()
+        {
+            endpoint
+                .run(move |ctx| crate::rejoin::published(ctx.tx, space, epoch))
+                .await?;
+        } else {
+            rtk_env::log::note!(
+                Warn,
+                rtk_env::log::Step::Reception,
+                "public rejoin checkpoint was not acknowledged",
+                space,
+                epoch
+            );
+            inflight
+                .rejoin_points
+                .insert(frame.corr, (space, epoch), endpoint.now());
+        }
+        return Ok(None);
+    }
+    if let Some(generation) = inflight.merged.remove(&frame.corr) {
+        let route = inflight.route.clone();
+        let op = registration_op(&route);
+        if frame.op == op && rtk_codec::from_slice::<()>(&frame.body).is_ok() {
+            endpoint
+                .run(move |ctx| crate::recovery_evidence::registered(ctx, &route, generation))
+                .await?;
+        } else {
+            rtk_env::log::note!(
+                Warn,
+                rtk_env::log::Step::Reception,
+                "broker did not acknowledge received commits, retaining registration for retry",
+                generation
+            );
+            inflight
+                .merged
+                .insert(frame.corr, generation, endpoint.now());
+        }
+        return Ok(None);
+    }
     if let Some(space) = inflight.file_keys.remove(&frame.corr) {
         if frame.is::<rtk_broker::wire::Accepted>() {
             let reply = frame.open::<rtk_broker::wire::Accepted>()?;
@@ -3430,6 +3518,7 @@ async fn handle_frame(
         inflight.catching_up.remove(&space);
         if record.is_none_or(|record| {
             matches!(record.state, SpaceState::Removed | SpaceState::Rejoining)
+                && !crate::rejoin::external_pending(&record)
         }) {
             inflight.again.remove(&space);
             return Ok(None);
@@ -3702,7 +3791,7 @@ pub(crate) fn denial(
         None => None,
     };
     Ok(Some(match asked.filter(|held| held.message() == message) {
-        Some(held) => crate::request::became(ctx, &held, outcome),
+        Some(held) => crate::request::became(&held, outcome),
         None => outcome,
     }))
 }

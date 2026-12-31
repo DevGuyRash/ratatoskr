@@ -230,6 +230,7 @@ fn locally_enforced_declarations_require_org_binding_and_show_stale_and_missing_
         member_embedded_sequencer: false,
         operator: OperatorStatementEffects::default(),
         violated_bounds: BTreeSet::new(),
+        profile: Default::default(),
     };
     let decision = rtk_labels::labels::evaluate(&input, now);
     let mut history = LabelHistory::new();

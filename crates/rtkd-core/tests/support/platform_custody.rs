@@ -136,7 +136,7 @@ impl Custody {
             },
             cells,
             rng: Box::new(OsRng),
-            gate_minted_lifetime: CustodianConfig::DEFAULT_GATE_MINTED_LIFETIME,
+            bounds: Default::default(),
             // A platform credential's adapter is listed as reviewed, so its class is MRA-3. A
             // shipped custodian lists no review: its creator accepts each use as
             // reveal-equivalent instead, as the webhook secrets here do.

@@ -25,6 +25,7 @@ rtk-sdk.archive-request
 rtk-sdk.authority/2
 rtk-sdk.availability
 rtk-sdk.blocks/1
+rtk-sdk.bridged-pair-link
 rtk-sdk.call/1
 rtk-sdk.capability-issuer/1
 rtk-sdk.ceremony
@@ -34,6 +35,7 @@ rtk-sdk.consent-openings/1
 rtk-sdk.contact-consent
 rtk-sdk.coordination
 rtk-sdk.copy-provenance
+rtk-sdk.custody-grants/1
 rtk-sdk.departure
 rtk-sdk.derivative-consent
 rtk-sdk.derivative-narrowing
@@ -52,6 +54,7 @@ rtk-sdk.join-decision
 rtk-sdk.join-link-ended/1
 rtk-sdk.join-link/1
 rtk-sdk.leave-request
+rtk-sdk.lift-thread
 rtk-sdk.local-rename
 rtk-sdk.locator-key
 rtk-sdk.mention-result
@@ -60,6 +63,7 @@ rtk-sdk.missed-copy/1
 rtk-sdk.observation/1
 rtk-sdk.on-behalf-of
 rtk-sdk.org-root
+rtk-sdk.private-consent
 rtk-sdk.reconciliation
 rtk-sdk.reconciliation-note
 rtk-sdk.report-offer/1

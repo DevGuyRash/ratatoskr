@@ -58,7 +58,7 @@ pub struct TrustAnchors {
     pub org_roots: Vec<OrgRoot>,
     /// The home broker's key: it signs annotations, broker receipts and session challenges.
     pub broker: VerifyingKey,
-    /// Release signers for built-in space templates.
+    /// Release signers, beside those of [`Endpoint::configure_release_signers`].
     pub release_signers: Vec<VerifyingKey>,
 }
 
@@ -147,6 +147,8 @@ pub(crate) struct Inner {
     pub verified_egress: Mutex<VerifiedEgressCache>,
     /// One execution lock per effect, shared by every runner of this endpoint.
     pub effect_locks: crate::effect::EffectLocks,
+    /// The steps whose calls are under way.
+    pub step_receipts: crate::effect::steps::Receipts,
     /// A reader needs a burn head that covers a quoted reply (§6.7).
     pub quote_sync: tokio::sync::Notify,
     /// One complete evidence replay per space, shared by every endpoint client.
@@ -429,6 +431,7 @@ pub(crate) fn supported() -> BTreeSet<CapabilityId> {
         "template.team",
         "consent.manifest",
         "consent.bridge-opt-in",
+        rtk_types::capabilities::BRIDGE_PLATFORMS,
         "webhook.ping",
         "secret.s1",
         #[cfg(feature = "secret-driver")]
@@ -520,6 +523,7 @@ pub(crate) fn install(
         Some(_) if !sponsored => {}
         _ => facts::record(ctx.tx, &ctx.inner.trust, ctx.now, facts)?,
     }
+    crate::blocks::installed(ctx, credential.principal_id)?;
     ctx.tx.put(kind::SINGLETON, IDENTITY, identity)
 }
 
@@ -830,6 +834,7 @@ impl Endpoint {
                 session_key: Default::default(),
                 duplicate: std::sync::atomic::AtomicBool::new(false),
                 effect_locks: Default::default(),
+                step_receipts: Default::default(),
                 quote_sync: Default::default(),
                 evidence_locks: Default::default(),
                 openings: Default::default(),
@@ -1142,9 +1147,10 @@ impl Endpoint {
     /// chain from KT, with KT inclusion evidence for its devices). What they say beyond what is
     /// recorded counts behind the principal's identity journal, as far as it checks there. Facts that
     /// say only less are refused, and those with another first device or first recovery code.
-    pub async fn record_principal(&self, facts: PrincipalFacts) -> Result<()> {
+    pub async fn record_principal(&self, mut facts: PrincipalFacts) -> Result<()> {
         let org = facts.credential.statement.org;
         self.run_changed(move |ctx| {
+            crate::credential_renewal::from_lookup(ctx, &mut facts)?;
             match crate::device_history::take_card(ctx, facts, |facts| {
                 facts::record(ctx.tx, &ctx.inner.trust, ctx.now, facts)
             }) {
@@ -1222,7 +1228,7 @@ impl Endpoint {
     ) -> Result<()> {
         self.run_changed(move |ctx| {
             let log = crate::partner::OrgLog::own(&ctx.inner.trust);
-            let max_age = rtk_types::defaults::KT_MAX_STALENESS;
+            let max_age = ctx.bounds()?.kt_max_staleness();
             let Some(head) =
                 crate::transparency::judge_checkpoint(ctx, &log, &checkpoint, &consistency)?
             else {

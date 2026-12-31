@@ -401,6 +401,21 @@ pub struct TemplateRequest {
     pub template: CapabilityId,
 }
 
+/// Who vouches for a template (PRD §6.15).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "by", rename_all = "kebab-case")]
+pub enum TemplateSource {
+    /// Built into this program, whose release and its signers' signatures were verified here.
+    Release,
+    /// Built into this program, whose release was not verified here.
+    Program,
+    /// Signed by an organization's root key.
+    Organization {
+        #[schemars(with = "Via<OrgId>")]
+        org: OrgId,
+    },
+}
+
 /// Visible template parameters; additional policy remains signed in its own document.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct TemplateView {
@@ -412,6 +427,7 @@ pub struct TemplateView {
     #[schemars(with = "Via<CapabilityId>")]
     pub id: CapabilityId,
     pub description: String,
+    pub publisher: TemplateSource,
     #[schemars(with = "Via<Confidentiality>")]
     pub confidentiality: Confidentiality,
     #[schemars(with = "Via<Discoverability>")]
@@ -596,6 +612,8 @@ pub enum EnrollLink {
     /// On the daemon's machine: the text to carry to the person's second device
     /// (`rtkd device join`), which will hold the principal's controller keys (§12.9).
     InviteDevice,
+    /// Fetch the next page of the same handover using its opaque cursor.
+    HandoverPage { cursor: String },
     /// On the daemon's machine: link the second device that answered, change the controllers to
     /// the keys made on it and destroy the ones here. The result has the text to carry back.
     AdmitDevice {
@@ -910,9 +928,54 @@ pub struct EnrollmentResult {
     /// Text the person carries to the other device. It holds no private key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handover: Option<String>,
+    /// Fetch another page with this cursor and join the pages with dots before installation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handover_next: Option<String>,
     /// What this step left the principal's controllers at, in words.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+}
+
+/// Limits on the out-of-band text, independent of a single API reply (§4.3, §4.6).
+pub const HANDOVER_PAGE: usize = 512 * 1024;
+pub const HANDOVER_PAGES: usize = 128;
+
+impl EnrollmentResult {
+    /// Collect the rest of a linked or recovered device's handover before displaying it.
+    pub async fn collect_handover<E>(
+        &mut self,
+        mut fetch: impl AsyncFnMut(EnrollRequest) -> Result<Self, E>,
+        malformed: impl Fn() -> E,
+    ) -> Result<(), E> {
+        let mut pages = 1;
+        while let Some(cursor) = self.handover_next.take() {
+            let text = self.handover.as_mut().ok_or_else(&malformed)?;
+            if pages >= HANDOVER_PAGES || text.len() != pages * (HANDOVER_PAGE + 1) - 1 {
+                return Err(malformed());
+            }
+            let next = fetch(EnrollRequest {
+                new_device: false,
+                principal: None,
+                display_name: String::new(),
+                org: None,
+                link: Some(EnrollLink::HandoverPage { cursor }),
+            })
+            .await?;
+            let page = next.handover.ok_or_else(&malformed)?;
+            if next.device != self.device
+                || page.is_empty()
+                || page.len() > HANDOVER_PAGE
+                || page.contains('.')
+            {
+                return Err(malformed());
+            }
+            text.push('.');
+            text.push_str(&page);
+            self.handover_next = next.handover_next;
+            pages += 1;
+        }
+        Ok(())
+    }
 }
 
 /// Canonical signed device certificate.
@@ -1691,6 +1754,10 @@ pub struct DirectorySearchRequest {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct CardResult {
     pub name: String,
+    /// How this read hid the reader from the host: `direct-fetch`, `user-set` for a relay entered by
+    /// hand, or the condition under which a relay of a signed list does.
+    #[serde(default)]
+    pub fetch_protection: String,
     #[schemars(with = "Option<Via<PrincipalId>>")]
     pub principal: Option<PrincipalId>,
     pub declared_disclosure: Option<CardDisclosure>,

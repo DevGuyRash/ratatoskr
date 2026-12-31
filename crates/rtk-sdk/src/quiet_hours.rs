@@ -31,6 +31,48 @@ struct Choice {
     settled: bool,
 }
 
+/// The most recent device choice acknowledged by the broker, including an explicit clear.
+/// The broker cannot create this sealed note or choose its contents.
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub(crate) struct SharedHours {
+    at: Timestamp,
+    hours: Option<QuietHours>,
+}
+
+const SHARED: &[u8] = b"shared-quiet-hours";
+
+pub(crate) fn shared(ctx: &Ctx<'_>) -> Result<Option<SharedHours>> {
+    ctx.tx.get(kind::SINGLETON, SHARED)
+}
+
+pub(crate) fn hear(ctx: &mut Ctx<'_>, update: SharedHours) -> Result<bool> {
+    if update.hours.is_some_and(|hours| !hours.is_valid()) {
+        return Err(Outcome::Malformed.into());
+    }
+    if shared(ctx)?.is_some_and(|old| old.at >= update.at) {
+        return Ok(false);
+    }
+    ctx.tx.put(kind::SINGLETON, SHARED, &update)?;
+    if choice(ctx)?.is_none_or(|old| old.settled || old.at <= update.at || old.misdated) {
+        let next = Choice {
+            at: update.at,
+            hours: update.hours,
+            tighten: false,
+            seen: Some(update.at),
+            misdated: false,
+            settled: true,
+        };
+        ctx.tx.put(kind::SINGLETON, KEY, &next)?;
+        crate::availability::refresh(ctx)?;
+        rtk_env::log::note!(
+            Info,
+            rtk_env::log::Step::Consent,
+            "applied newer quiet hours from another device"
+        );
+    }
+    Ok(true)
+}
+
 /// Where the hours just chosen hold.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QuietHoursReach {
@@ -245,7 +287,32 @@ impl Endpoint {
                     _ => return Err(error),
                 },
             };
-            self.settle_quiet_hours(stored, open).await?;
+            if matches!(answer, Ok(Answer::Took)) {
+                self.run_changed(move |ctx| {
+                    let update = SharedHours {
+                        at: open.at,
+                        hours: open.hours,
+                    };
+                    if shared(ctx)?.is_none_or(|old| old.at < update.at) {
+                        ctx.tx.put(kind::SINGLETON, SHARED, &update)?;
+                        crate::blocks::tell(ctx, None)?;
+                    }
+                    if choice(ctx)? == Some(stored) {
+                        ctx.tx.put(
+                            kind::SINGLETON,
+                            KEY,
+                            &Choice {
+                                settled: true,
+                                ..open
+                            },
+                        )?;
+                    }
+                    Ok(())
+                })
+                .await?;
+            } else {
+                self.settle_quiet_hours(stored, open).await?;
+            }
             return answer;
         }
     }
@@ -255,7 +322,21 @@ impl Endpoint {
             settled: true,
             ..open
         };
-        self.replace_quiet_hours(stored, settled).await
+        self.run_changed(move |ctx| {
+            if choice(ctx)? == Some(stored) {
+                let mut next = settled;
+                if let Some(update) = shared(ctx)?
+                    && update.at >= next.at
+                {
+                    next.at = update.at;
+                    next.hours = update.hours;
+                }
+                ctx.tx.put(kind::SINGLETON, KEY, &next)?;
+                crate::availability::refresh(ctx)?;
+            }
+            Ok(())
+        })
+        .await
     }
 
     /// Record what became of the choice `stored`, unless another was made meanwhile: that one

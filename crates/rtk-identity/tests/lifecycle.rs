@@ -78,6 +78,7 @@ fn fixture() -> Fixture {
     let principal = Principal::from_verified(
         &Signed::sign(
             PrincipalCredential {
+                recovery_receipts: Vec::new(),
                 external_roles: Vec::new(),
                 enrollment_passkey: None,
                 reissued: false,
@@ -87,6 +88,7 @@ fn fixture() -> Fixture {
                 kind: PrincipalKind::Human,
                 handle: None,
                 controller_set: Some(controllers.clone()),
+                objection_windows: Default::default(),
                 issued_at: at(1),
                 expiry: at(1_000_000_000),
             },
@@ -1859,4 +1861,229 @@ fn openpgp_subkey_renewal_preserves_revocations_and_rejects_metadata_rollback() 
         ),
         Ok(BindingState::Revoked)
     );
+}
+
+fn recovery_grant(f: &Fixture, expiry: Timestamp) -> (SignedControllerStatement, BindingEvidence) {
+    let key = KeyMaterial::ExternalEd25519(f.external.verifying_key());
+    let evidence = IdentityAttestation::sign_ed25519(
+        principal_id(),
+        key.clone(),
+        at(1),
+        expiry,
+        &f.controller,
+        &f.external,
+        None,
+    )
+    .unwrap()
+    .evidence(None, None);
+    let authorization = SignedControllerStatement::sign_ed25519(
+        ControllerStatement {
+            principal: principal_id(),
+            signed_at: at(1),
+            body: ControllerStatementBody::RoleBinding(RoleBinding {
+                key,
+                role: BindingRole::RecoverySigner,
+                validity_start: at(1),
+                expiry,
+                status_sources: vec!["https://keys.example/status".into()],
+            }),
+        },
+        &[&f.controller, &f.cosigner],
+    )
+    .unwrap();
+    (authorization, evidence)
+}
+
+#[test]
+fn independent_recovery_role_can_remove_only_while_live_and_only_its_named_device() {
+    let f = fixture();
+    let expiry = at(900_000_000);
+    let (authorization, evidence) = recovery_grant(&f, expiry);
+    let device = DeviceId::from_bytes([3; 16]);
+    let mut rng = SeededRng::from_u64(914);
+    let delegate = SigningKey::generate(&mut rng, KeyClass::RecoverySigner);
+    let mandate = RecoveryMandate {
+        authorization,
+        evidence,
+        action: RecoveryAction::Remove(device),
+        delegate: delegate.verifying_key(),
+        next: Some(SigningKey::generate(&mut rng, KeyClass::RecoverySigner).verifying_key()),
+    };
+    let role = RecoveryRoleUse {
+        signature: rtk_proto::ControllerSignature::Ed25519(
+            f.external.sign(RECOVERY_MANDATE, &mandate).unwrap(),
+        ),
+        mandate,
+    };
+    let mut binding = role
+        .verify(
+            principal_id(),
+            &RecoveryAction::Remove(device),
+            at(2),
+            &f.controllers,
+        )
+        .unwrap();
+    assert!(
+        role.verify(
+            principal_id(),
+            &RecoveryAction::Remove(DeviceId::from_bytes([4; 16])),
+            at(2),
+            &f.controllers
+        )
+        .is_err()
+    );
+    let mut bounds = rtk_types::SecurityBounds::default();
+    bounds
+        .set(
+            rtk_types::Param::KtMaxStaleness,
+            rtk_types::defaults::Value::Duration(DurationMs::from_secs(1)),
+        )
+        .unwrap();
+    let bindings = std::slice::from_ref(&binding);
+    role.live(bindings, at(1002), at(2), &bounds).unwrap();
+    assert_eq!(
+        role.live(bindings, at(1003), at(2), &bounds),
+        Err(IdentityError::PolicyInputStale)
+    );
+    let removal = Signed::sign(
+        DeviceSetRecoveryRemoval {
+            principal: principal_id(),
+            device,
+            removed_at: at(2),
+            role: Some(Box::new(role)),
+        },
+        &delegate,
+    )
+    .unwrap();
+    let set = f
+        .principal
+        .devices()
+        .clone()
+        .with_enrolled_controllers(f.principal.credential())
+        .unwrap();
+    let attempt = |binding: &ExternalRoleBinding, now| {
+        let mut held = set.clone();
+        held.remove_by_recovery_at(
+            removal.clone(),
+            &delegate.verifying_key(),
+            now,
+            std::slice::from_ref(binding),
+            now,
+        )
+    };
+    attempt(&binding, at(3)).unwrap();
+    assert!(attempt(&binding, expiry).is_err());
+    let revoke = binding.revocation_statement(None).unwrap();
+    binding
+        .record_journaled_revocation(&revoke, at(4).into())
+        .unwrap();
+    assert!(attempt(&binding, at(5)).is_err());
+}
+
+#[test]
+fn recovery_role_objections_use_the_journal_position_even_when_read_after_expiry() {
+    let f = fixture();
+    let principal = principal_id();
+    let expiry = at(900_000_000);
+    let (authorization, evidence) = recovery_grant(&f, expiry);
+    let mut credential = f.principal.credential().clone();
+    let set = ControllerSet::new(1, f.controllers.keys().to_vec(), 1, 2).unwrap();
+    credential.controller_set = Some(set.clone());
+    let devices = f
+        .principal
+        .devices()
+        .clone()
+        .with_enrolled_controllers(&credential)
+        .unwrap();
+    let mut rng = SeededRng::from_u64(918);
+    let proposed_at = at(899_999_990);
+    let change = SignedControllerStatement::sign_ed25519(
+        ControllerStatement {
+            principal,
+            signed_at: proposed_at,
+            body: ControllerStatementBody::ControllerChange {
+                base_version: 1,
+                proposed_at,
+                change: ControllerSetChange::AddKey(KeyMaterial::Ed25519(
+                    SigningKey::generate(&mut rng, KeyClass::Controller).verifying_key(),
+                )),
+            },
+        },
+        &[&f.controller],
+    )
+    .unwrap();
+    let delegate = SigningKey::generate(&mut rng, KeyClass::RecoverySigner);
+    let digest = change.digest().unwrap();
+    let mandate = RecoveryMandate {
+        authorization: authorization.clone(),
+        evidence: evidence.clone(),
+        action: RecoveryAction::Object(digest),
+        delegate: delegate.verifying_key(),
+        next: None,
+    };
+    let role = RecoveryRoleUse {
+        signature: ControllerSignature::Ed25519(
+            f.external.sign(RECOVERY_MANDATE, &mandate).unwrap(),
+        ),
+        mandate,
+    };
+    let veto = Signed::sign(
+        RecoveryControllerVeto {
+            principal,
+            change: digest,
+            role: Some(Box::new(role)),
+        },
+        &delegate,
+    )
+    .unwrap();
+    let now = at(900_000_001);
+    let cx = IdentityContext {
+        owner: principal,
+        device_set: &devices,
+        initial_set: &set,
+        root: None,
+        bindings: &[],
+        kt_head_at: now,
+        kt_max_staleness: rtk_types::defaults::KT_MAX_STALENESS,
+        windows: &Default::default(),
+        suspect: &[],
+        recorded: &[],
+        verifier: None,
+    };
+    let entry = |position, sequenced_at, event| JournaledIdentity {
+        position,
+        sequenced_at,
+        event,
+    };
+    let mut entries = [
+        entry(
+            1,
+            at(1),
+            IdentityEvent::Record(IdentityRecord::BindingEvidence {
+                principal,
+                statement: authorization.digest().unwrap(),
+                evidence,
+            }),
+        ),
+        entry(2, at(2), IdentityEvent::Statement(authorization)),
+        entry(3, proposed_at, IdentityEvent::Statement(change)),
+        entry(
+            4,
+            at(899_999_999),
+            IdentityEvent::Record(IdentityRecord::RecoveryVeto(veto)),
+        ),
+    ];
+    let replay = |events: &[JournaledIdentity]| {
+        replay_identity(events, &cx, now)
+            .unwrap()
+            .statements
+            .last()
+            .unwrap()
+            .state
+            .clone()
+    };
+    assert_eq!(replay(&entries), StatementState::Vetoed);
+    assert!(matches!(replay(&entries[2..]), StatementState::Pending(_)));
+    entries[3].sequenced_at = expiry;
+    assert!(matches!(replay(&entries), StatementState::Pending(_)));
 }

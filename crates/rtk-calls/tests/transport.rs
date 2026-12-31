@@ -22,6 +22,9 @@ struct Harness {
     now: Instant,
     base: Instant,
     media: Vec<Vec<ReceivedFrame>>,
+    video: Vec<Vec<rtk_calls::video::Coded>>,
+    drop_large: bool,
+    lossy_downlink: Option<usize>,
     relayed: u64,
     trace: Vec<(u64, usize)>,
 }
@@ -157,6 +160,9 @@ impl Harness {
             queue,
             now,
             base: now,
+            video: (0..3).map(|_| Vec::new()).collect(),
+            drop_large: false,
+            lossy_downlink: None,
             media: (0..3).map(|_| Vec::new()).collect(),
             relayed: 0,
             trace: Vec::new(),
@@ -165,6 +171,7 @@ impl Harness {
     fn endpoint_output(&mut self, i: usize, out: EndpointOutput) {
         self.queue.extend(out.datagrams);
         self.media[i].extend(out.media);
+        self.video[i].extend(out.video);
     }
     fn forwarder_output(&mut self, out: ForwarderOutput) {
         assert!(out.disconnected.is_empty());
@@ -215,13 +222,27 @@ impl Harness {
         }
     }
     fn deliver(&mut self, i: usize, source: SocketAddr, bytes: &[u8]) {
+        if i == 1
+            && bytes.len() > 850
+            && let Some(n) = self.lossy_downlink.as_mut()
+        {
+            *n += 1;
+            if (*n).is_multiple_of(8) {
+                return;
+            }
+        }
         if i == 3 {
+            if self.drop_large && bytes.len() > 900 {
+                self.drop_large = false;
+                return;
+            }
+            let hidden = self.fixture.call.mode() == SpeakingMode::Hidden;
             // The SRTP header exposes packet size, not the SFrame payload.
-            if bytes[0] >> 6 == 2 && !(64..=95).contains(&(bytes[1] & 0x7f)) {
+            if hidden && bytes[0] >> 6 == 2 && !(64..=95).contains(&(bytes[1] & 0x7f)) {
                 assert!(bytes.len() >= ENCRYPTED_FRAME_BYTES + 12);
             }
             if source == self.sockets[0].local_addr().unwrap() && bytes[0] >> 6 == 2 {
-                if bytes[1] & 0x7f < 64 || bytes[1] & 0x7f > 95 {
+                if hidden && (bytes[1] & 0x7f < 64 || bytes[1] & 0x7f > 95) {
                     assert_eq!(bytes[1] & 0x80, 0, "hidden RTP marker");
                 }
                 self.trace.push((
@@ -401,19 +422,108 @@ fn three_endpoints_exchange_over_loopback_udp_without_forwarder_keys() {
 }
 
 #[test]
+fn visible_video_has_its_own_mid_and_hidden_calls_refuse_it() {
+    let mut f = CallFixture::with_mode(SpeakingMode::Visible);
+    let (_, offer, _) = Endpoint::new(
+        f.keys(0),
+        3,
+        SpeakingMode::Visible,
+        "127.0.0.1:45201".parse().unwrap(),
+        "127.0.0.1:45200".parse().unwrap(),
+        Instant::now(),
+    )
+    .unwrap();
+    assert_eq!(offer.matches("m=video ").count(), 3);
+    assert_eq!(offer.matches("m=audio ").count(), 3);
+    assert_eq!(offer.to_ascii_lowercase().matches("vp8/90000").count(), 3);
+    assert!(
+        validate_offer(
+            &offer.replace("VP8", "VP9").replace("vp8", "vp9"),
+            3,
+            SpeakingMode::Visible
+        )
+        .is_err()
+    );
+    assert!(matches!(
+        validate_offer(&offer, 3, SpeakingMode::Hidden),
+        Err(Error::VideoUnavailable)
+    ));
+    let profile = validate_offer(&offer, 3, SpeakingMode::Visible).unwrap();
+    assert!(profile.check(SpeakingMode::Hidden).is_err());
+}
+
+#[test]
+fn video_survives_fragment_loss_mute_and_staggered_epoch_without_silent_audio() {
+    let mut h = Harness::with_mode(SpeakingMode::Visible);
+    for _ in 0..1000 {
+        h.step(Voice::Silent, false);
+    }
+    let payload = vec![0x35; 6300];
+    assert!(h.endpoints[0].queue_video(&vec![0; 49153]).is_err());
+    h.endpoints[0].queue_video(&payload).unwrap();
+    h.drop_large = true;
+    for _ in 0..150 {
+        h.step(Voice::Silent, false);
+    }
+    assert!(!h.drop_large);
+    assert!(h.video[1].is_empty());
+    h.endpoints[0].queue_video(&payload).unwrap();
+    for _ in 0..150 {
+        h.step(Voice::Silent, false);
+    }
+    assert!(h.media.iter().all(Vec::is_empty));
+    assert_eq!(h.video[1].len(), 1);
+    assert_eq!(*h.video[1][0].bytes, payload);
+    assert_eq!(
+        h.video[1][0].sender,
+        h.fixture.devices[0].certificate.device
+    );
+    h.endpoints[0].queue_video(&payload).unwrap();
+    h.endpoints[0].set_muted(true);
+    h.endpoints[0].set_muted(false);
+    for _ in 0..150 {
+        h.step(Voice::Speaking, false);
+    }
+    assert_eq!(h.video[1].len(), 1);
+    assert!(!h.media[1].is_empty());
+    h.fixture.rotate();
+    h.endpoints[0].install_epoch(h.fixture.keys(0)).unwrap();
+    h.endpoints[0].queue_video(&payload).unwrap();
+    for _ in 0..150 {
+        h.step(Voice::Speaking, false);
+    }
+    assert_eq!(h.video[1].len(), 1);
+    h.endpoints[1].install_epoch(h.fixture.keys(1)).unwrap();
+    h.endpoints[0].queue_video(&[7; 20]).unwrap();
+    for _ in 0..150 {
+        h.step(Voice::Speaking, false);
+    }
+    assert_eq!(h.video[1].len(), 2);
+    assert_eq!(&**h.video[1][1].bytes, &[7; 20]);
+    assert_eq!(h.video[2].len(), 1);
+}
+
+#[test]
 fn hidden_speaking_and_silence_have_identical_forwarder_traces() {
-    let trace = |voice, muted| {
+    let trace = |voice, muted, camera| {
         let mut h = Harness::new();
         h.endpoints[0].set_muted(muted);
-        for _ in 0..12_000 {
+        for ms in 0..12_000 {
+            if camera && ms % 40 == 0 {
+                assert!(matches!(
+                    h.endpoints[0].queue_video(&[1; 60]),
+                    Err(Error::VideoUnavailable)
+                ));
+            }
             h.step(voice, false);
         }
         assert!(h.trace.len() > 600);
         h.trace
     };
-    let speaking = trace(Voice::Speaking, false);
-    assert_eq!(speaking, trace(Voice::Silent, false));
-    assert_eq!(speaking, trace(Voice::Speaking, true));
+    let speaking = trace(Voice::Speaking, false, false);
+    assert_eq!(speaking, trace(Voice::Silent, false, true));
+    assert_eq!(speaking, trace(Voice::Silent, false, false));
+    assert_eq!(speaking, trace(Voice::Speaking, true, true));
 }
 
 #[test]
@@ -600,6 +710,7 @@ proptest::proptest! {
     #[test]
     fn sdp_profile_parser_never_panics(sdp in ".{0,4096}", cap in 0usize..100) {
         let _=validate_offer(&sdp,cap,SpeakingMode::Hidden);
+        let _=validate_offer(&sdp,cap,SpeakingMode::Visible);
     }
 }
 
@@ -699,4 +810,23 @@ fn missed_capture_slots_discard_stale_audio_before_new_speech() {
         })
         .fold(-1.0_f64, f64::max);
     assert!(best > 0.95, "newest capture correlation {best}");
+}
+
+#[test]
+fn downstream_loss_reduces_the_senders_video_budget_while_audio_continues() {
+    let mut h = Harness::with_mode(SpeakingMode::Visible);
+    for _ in 0..1000 {
+        h.step(Voice::Silent, false);
+    }
+    assert_eq!(h.endpoints[0].video_target_bps(), 650_000);
+    h.lossy_downlink = Some(0);
+    for ms in 0..8000 {
+        if ms % 40 == 0 {
+            let _ = h.endpoints[0].queue_video(&[0x35; 950]);
+        }
+        h.step(Voice::Speaking, false);
+    }
+    assert!(h.lossy_downlink.unwrap() > 50);
+    assert!(h.endpoints[0].video_target_bps() <= 320_000);
+    assert!(h.media[1].len() > 350);
 }

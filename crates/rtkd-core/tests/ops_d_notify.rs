@@ -83,6 +83,18 @@ async fn a_human_registers_email_for_their_own_solo_space_without_an_operator_li
         completed(api.call::<ops::NotifyList>(&page).await).items,
         vec![added]
     );
+    #[cfg(feature = "voice")]
+    {
+        let mut spoken = email_notice(space);
+        spoken.platform = Platform::Voice;
+        spoken.target = "+15550100039".to_owned();
+        let recorded = completed(api.call::<ops::NotifyAdd>(&spoken).await);
+        assert!(
+            completed(api.call::<ops::NotifyList>(&page).await)
+                .items
+                .contains(&recorded)
+        );
+    }
     api.close().await;
     f.close().await;
 }
@@ -167,9 +179,7 @@ async fn email_notify_is_recipient_owned_policy_checked_declared_and_removed_dur
     let other = runtime
         .endpoint()
         .create_space(
-            runtime
-                .release_template(rtk_policy::SpaceTemplate::Solo)
-                .unwrap(),
+            rtk_policy::TemplateDocument::builtin(rtk_policy::SpaceTemplate::Solo),
             rtk_sdk::SpaceKind::Solo,
         )
         .await
@@ -217,6 +227,51 @@ async fn email_notify_is_recipient_owned_policy_checked_declared_and_removed_dur
                 .any(|item| item.contains(&format!("{destination:?}")))
         );
     }
+    // The second of these spaces is not at the broker, so it can't be told. The first was told by
+    // then, and that is undone: nothing is listed, and it names no such destination any more.
+    let unpublished = runtime
+        .endpoint()
+        .create_space(
+            rtk_policy::TemplateDocument::builtin(rtk_policy::SpaceTemplate::Solo),
+            rtk_sdk::SpaceKind::Solo,
+        )
+        .await
+        .unwrap();
+    let mut halfway = input.clone();
+    halfway.destinations.push(NotifySpace {
+        space: unpublished,
+        space_alias: "nowhere".into(),
+    });
+    let refused = api.call::<ops::NotifyAdd>(&halfway).await;
+    assert!(
+        !matches!(refused.reply, Reply::Completed { .. }),
+        "{refused:?}"
+    );
+    assert!(
+        completed(
+            api.call::<ops::NotifyList>(&PageRequest {
+                space: None,
+                cursor: None,
+                limit: 10,
+            })
+            .await
+        )
+        .items
+        .is_empty()
+    );
+    assert!(
+        runtime
+            .endpoint()
+            .gateway_inventories(space)
+            .await
+            .unwrap()
+            .iter()
+            .flat_map(|entry| &entry.declaration.statement.destinations)
+            .all(|destination| !matches!(
+                destination.kind,
+                rtk_labels::inventory::DestinationKind::Notify { .. }
+            ))
+    );
     let registration = completed(api.call::<ops::NotifyAdd>(&input).await);
     assert_eq!(registration.destinations, input.destinations);
     let explanation = completed(
@@ -478,7 +533,7 @@ async fn minimal_build_reports_notify_capability_absent_through_the_daemon_api()
             space,
             principal: runtime.principal(),
             platform: Platform::Email,
-            mode: rtk_proto::BridgeMode::Mirror,
+            mode: Some(rtk_proto::BridgeMode::Mirror),
             operator: "operator".into(),
             infrastructure: "infrastructure".into(),
             stance: rtk_types::E3Stance::AtMostOnce,
@@ -513,4 +568,70 @@ async fn minimal_build_reports_notify_capability_absent_through_the_daemon_api()
     api.close().await;
     drop(runtime);
     server.shutdown().await;
+}
+
+#[cfg(feature = "notify")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn direct_notify_from_the_cli_is_visible_to_the_other_person() {
+    let f = governance::Fixture::with_humans(2, &[0, 1]).await;
+    let (owner, peer) = (&f.members[0], &f.members[1]);
+    let space = owner
+        .endpoint()
+        .create_space(
+            rtk_policy::TemplateDocument::builtin(rtk_policy::SpaceTemplate::Direct),
+            rtk_sdk::SpaceKind::Direct {
+                peer: peer.principal(),
+            },
+        )
+        .await
+        .unwrap();
+    owner.publish_space(space).await.unwrap();
+    governance::admit(owner, peer, owner, space).await;
+    let api = Api::start(f.dirs[0].path(), owner.clone()).await;
+    let other = Api::start(f.dirs[1].path(), peer.clone()).await;
+    let credential = email_notice(space).credential.unwrap();
+    let token = api.context().tokens.mint(&mut rand_core::OsRng).unwrap();
+    let cli = tokio::task::spawn_blocking(|| rtk_testkit::bin_path("rtk-cli", "rtk"))
+        .await
+        .unwrap();
+    let output = tokio::process::Command::new(cli)
+        .current_dir(f.dirs[0].path())
+        .env("RTK_API_SOCKET", f.dirs[0].path().join("api.sock"))
+        .env("RTK_API_TOKEN", token.authorization_header().as_str())
+        .args([
+            "--json",
+            "dm",
+            &peer.principal().to_string(),
+            "--notify",
+            "email",
+            "owner@example.test",
+            &credential.to_string(),
+        ])
+        .kill_on_drop(true)
+        .output()
+        .await
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    governance::until(async || {
+        let inventory = completed(
+            other
+                .call::<ops::SpaceInventory>(&SpaceRequest { space })
+                .await,
+        );
+        inventory.declared_destinations.contains("Email")
+            && inventory.declared_destinations.contains("notify")
+    })
+    .await;
+    assert_eq!(
+        peer.endpoint()
+            .space_info(space)
+            .await
+            .unwrap()
+            .members
+            .len(),
+        2
+    );
+    api.close().await;
+    other.close().await;
+    f.close().await;
 }
