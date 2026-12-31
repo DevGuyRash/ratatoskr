@@ -72,7 +72,7 @@ fn whole(installation: &Installation, service: Service) -> Result<()> {
 /// T-CELL as this installation has it (§7.11): its init beside `rtkd`, exactly the one the
 /// conformance record says the construction was proved with, and the programs the administrator
 /// put beside them.
-fn cells(installation: &Installation) -> rtk_custodian::CellBackend {
+fn cells(installation: &Installation, service: Service) -> rtk_custodian::CellBackend {
     #[cfg(all(target_os = "linux", feature = "cell-hypervisor"))]
     {
         let named = installation
@@ -81,7 +81,7 @@ fn cells(installation: &Installation) -> rtk_custodian::CellBackend {
             .and_then(|record| record.conformance.cell_init);
         match named {
             Some(digest) => rtk_custodian::CellBackend::hypervisor_signed(
-                &crate::service::cell_init(),
+                &service.cell_init(),
                 &crate::service::veiled_programs(),
                 digest,
             ),
@@ -92,14 +92,14 @@ fn cells(installation: &Installation) -> rtk_custodian::CellBackend {
     }
     #[cfg(not(all(target_os = "linux", feature = "cell-hypervisor")))]
     {
-        let _ = installation;
+        let _ = (installation, service);
         rtk_custodian::CellBackend::Unavailable
     }
 }
 
 /// Run the custodian of `service` until `stop`, as its installed unit does.
 pub async fn run_service(service: Service, stop: impl Future<Output = ()>) -> Result<()> {
-    let installation = Arc::new(Installation::for_service()?);
+    let installation = Arc::new(Installation::for_service(service)?);
     if rtk_ipc::current_user_id() != installation.custodian_uid(service)? {
         return Err(Error::denied(
             "an installed custodian runs only as its own user",
@@ -116,7 +116,7 @@ pub async fn run_service(service: Service, stop: impl Future<Output = ()>) -> Re
         restores,
     } = open_role(
         &state,
-        Some(cells(&installation)),
+        Some(cells(&installation, service)),
         None,
         |build| {
             recorded(
@@ -332,7 +332,7 @@ pub struct ServicePeer {
 impl ServicePeer {
     /// The custodian installed for `service`, which this process runs as.
     pub fn open(service: Service) -> Result<Self> {
-        let installation = Installation::for_service()?;
+        let installation = Installation::for_service(service)?;
         if rtk_ipc::current_user_id() != installation.service_uid(service)? {
             return Err(Error::denied(
                 "an installed service runs only as its own user",
@@ -395,10 +395,10 @@ impl ServicePeer {
                     self.installation.verify_gateway_account()?;
                 }
                 #[cfg(unix)]
-                let observed = ServiceSeparation::observe_account(
+                let observed = ServiceSeparation::observe(
                     &stream,
                     &self.service.custody_root(),
-                    self.service.custody_account(),
+                    &self.service.custody_account(),
                 );
                 #[cfg(windows)]
                 let observed = ServiceSeparation::observe(&stream, &self.service.custody_root());

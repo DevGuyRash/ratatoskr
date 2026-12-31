@@ -88,7 +88,7 @@ mod machine {
 
     pub(super) fn confine(settings: &RunSettings, briefing: String) -> Result<Cell> {
         // §17.5 names no such construction for a user install of Windows.
-        let installed = crate::service::Installation::for_service()
+        let installed = crate::service::Installation::whole()
             .and_then(|installation| installation.verify_self())
             .is_ok();
         let install = if installed {

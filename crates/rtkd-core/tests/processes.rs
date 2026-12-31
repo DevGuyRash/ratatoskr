@@ -188,7 +188,7 @@ async fn child_body(mut context: RoleContext) -> Result<()> {
     }
     let key_store = tempfile::tempdir()?;
     assert_eq!(
-        ServiceSeparation::observe(&context.channel, key_store.path())
+        ServiceSeparation::observe(&context.channel, key_store.path(), "rtk-custodian-endpoint")
             .unwrap_err()
             .outcome(),
         Outcome::CapabilityAbsent,

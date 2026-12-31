@@ -1041,6 +1041,10 @@ struct InstallArgs {
     stage_executable: Option<PathBuf>,
     #[arg(long, conflicts_with = "stage")]
     uninstall: bool,
+    /// Remove this service with its state and keys, for example `bridge-slack`, once for each. The
+    /// others go on. Detach a bridge from its spaces first: afterwards nobody holds its keys.
+    #[arg(long, value_name = "SERVICE", conflicts_with_all = ["stage", "uninstall", "executable", "bridges"])]
+    remove: Vec<String>,
     /// The existing account that operates the services; required for a first installation.
     #[arg(long)]
     operator: Option<String>,
@@ -2471,6 +2475,14 @@ fn install(args: InstallArgs) -> Result<()> {
     {
         if args.uninstall {
             return rtkd_core::service::uninstall(&args.root);
+        }
+        if !args.remove.is_empty() {
+            let services = args
+                .remove
+                .iter()
+                .map(|name| Service::parse(name))
+                .collect::<Result<_>>()?;
+            return rtkd_core::service::remove_services(&args.root, &services);
         }
         rtkd_core::service::SystemInstaller {
             root: args.root,

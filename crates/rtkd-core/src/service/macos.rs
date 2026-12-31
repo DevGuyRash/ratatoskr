@@ -228,18 +228,16 @@ pub(super) fn retire(root: &Path, services: &BTreeSet<Service>) -> Result<()> {
     stop(root, services)
 }
 
-/// Start every service: the custodians, which act for nobody yet, and then each service in turn.
-/// One that does not come to serve fails here.
+/// Start every service, each after its custodian, which acts for nobody yet. One that does not come
+/// to serve fails here, after the others were started too.
 pub(super) fn start(_root: &Path, services: &BTreeSet<Service>) -> Result<()> {
-    for service in services {
+    super::each(services, |service| {
         begin(
             &service.custodian_launchd_label(),
             &service.custodian_socket(),
         )?;
-    }
-    for service in services {
-        begin(&service.launchd_label(), &ready_socket(*service))?;
-    }
+        begin(&service.launchd_label(), &ready_socket(service))
+    })?;
     if Path::new(SCRIPTS)
         .join(format!("{LAUNCHER}.plist"))
         .exists()

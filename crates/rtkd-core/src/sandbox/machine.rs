@@ -165,7 +165,7 @@ impl Runtime {
     /// service of a system install, and otherwise the runtime of its own account.
     #[cfg(any(target_os = "macos", target_os = "freebsd", windows))]
     pub fn of_daemon() -> Result<Self> {
-        match crate::service::Installation::for_service() {
+        match crate::service::Installation::whole() {
             Ok(installation) if installation.is_service(rtk_ipc::current_user_id()) => {
                 Self::service(&installation)
             }
@@ -187,7 +187,7 @@ impl Runtime {
     /// On FreeBSD only a service that root installed can make a jail, for whichever account.
     #[cfg(target_os = "freebsd")]
     pub fn installed() -> Result<Self> {
-        let installation = crate::service::Installation::for_service().map_err(|_| {
+        let installation = crate::service::Installation::whole().map_err(|_| {
             Error::absent(
                 "agent confinement needs a system install, whose launcher makes the jails: run `rtk install --system` as root",
             )

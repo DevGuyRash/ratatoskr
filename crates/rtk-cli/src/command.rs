@@ -795,7 +795,7 @@ pub struct InstallArgs {
     /// removes it. The options after it are those of `rtkd install --system`: `--operator`, `--executable`, `--release`,
     /// `--release-trust`, `--conformance`, `--cell-init`, `--bridge`, `--network`, `--broker`,
     /// `--gateway-executable`, `--gateway-release`, `--gateway-release-trust`,
-    /// `--kt-trust`, `--partner-orgs`, `--uninstall`.
+    /// `--kt-trust`, `--partner-orgs`, `--remove`, `--uninstall`.
     #[arg(long)]
     pub system: bool,
     /// Install the executable only, and register no service that starts at login.

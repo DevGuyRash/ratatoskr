@@ -547,7 +547,7 @@ async fn connect(held: &mut Held) -> Result<()> {
     if rtk_ipc::peer_credentials(&stream)?.uid != access.server_uid {
         return Err(Error::denied("another account answers for the service"));
     }
-    let installation = Installation::for_service()?;
+    let installation = Installation::whole()?;
     if held.build != Some(installation.build()) {
         if installation.verify_self().is_err() {
             return Err(Error::refused(

@@ -7,6 +7,7 @@
 use super::{
     InstallFile, Service,
     launchd::{handed, log},
+    program,
 };
 use crate::{Error, Result};
 use std::collections::BTreeSet;
@@ -41,7 +42,7 @@ struct Script<'a> {
     command: String,
 }
 impl Script<'_> {
-    fn file(&self) -> InstallFile {
+    fn file(&self, service: Option<Service>) -> InstallFile {
         let Self {
             name,
             description,
@@ -67,6 +68,7 @@ impl Script<'_> {
                 "#!/bin/sh\n#\n# PROVIDE: {name}\n# REQUIRE: NETWORKING{after}\n# KEYWORD: shutdown\n\n. /etc/rc.subr\n\nname=\"{name}\"\ndesc=\"Ratatoskr {description}\"\nrcvar=\"{name}_enable\"\n\nload_rc_config \"$name\"\n: ${{{name}_enable:=\"YES\"}}\n\n{environment}pidfile=\"/var/run/{name}.pid\"\ncommand=\"/usr/sbin/daemon\"\ncommand_args=\"-c -f -R 5 -P $pidfile -o {} -u {user} {command}\"\n\nrun_rc_command \"$1\"\n",
                 log(name).display()
             ),
+            service,
         }
     }
 }
@@ -92,7 +94,7 @@ pub(super) fn definitions(
             seeded: false,
             command: format!("{executable} sandbox-launcher"),
         }
-        .file(),
+        .file(None),
         Script {
             name: STARTER.into(),
             description: "starter of the agents that messages wake".into(),
@@ -101,21 +103,22 @@ pub(super) fn definitions(
             seeded: false,
             command: format!("{executable} agent-starter"),
         }
-        .file(),
+        .file(None),
     ];
     for service in services {
         let (name, user) = (service.name(), service.user());
         let account = service.custody_account();
+        let program = program(executable, *service);
         files.push(
             Script {
                 name: service.custodian_rcd_name(),
                 description: format!("custodian of the {name} service"),
                 after: None,
-                user: account,
+                user: &account,
                 seeded: true,
-                command: format!("{executable} custodian --service {name}"),
+                command: format!("{program} custodian --service {name}"),
             }
-            .file(),
+            .file(Some(*service)),
         );
         files.push(
             Script {
@@ -125,14 +128,14 @@ pub(super) fn definitions(
                 user: &user,
                 seeded: true,
                 command: match service {
-                    Service::Endpoint => format!("{executable} run --service"),
-                    Service::Gateway => format!("{executable} gateway-service"),
+                    Service::Endpoint => format!("{program} run --service"),
+                    Service::Gateway => format!("{program} gateway-service"),
                     Service::Bridge(platform) => {
-                        format!("{executable} bridge {} --service", platform.as_str())
+                        format!("{program} bridge {} --service", platform.as_str())
                     }
                 },
             }
-            .file(),
+            .file(Some(*service)),
         );
     }
     Ok(files)

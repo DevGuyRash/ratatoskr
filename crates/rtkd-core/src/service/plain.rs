@@ -158,18 +158,12 @@ pub(super) fn prepare_accounts(_root: &Path, services: &BTreeSet<Service>) -> Re
     directory(Path::new(LOGS), 0o755, root)?;
     for service in services {
         let custodian =
-            manager::create_account(service.custody_account(), &service.custody_root())?;
+            manager::create_account(&service.custody_account(), &service.custody_root())?;
         directory(&service.custody_root(), 0o700, custodian)?;
         directory(&runtime.join(service.custody_account()), 0o711, custodian)?;
         let user = manager::create_account(&service.user(), &service.state())?;
         directory(&service.state(), 0o700, user)?;
         directory(&runtime.join(service.user()), 0o711, user)?;
-        directory(&service.custodian_state(), 0o700, custodian)?;
-        directory(
-            &runtime.join(service.custody_account()).join(service.name()),
-            0o711,
-            custodian,
-        )?;
         create_log(&service.label(), user)?;
         create_log(&service.custodian_label(), custodian)?;
     }
@@ -231,7 +225,7 @@ fn jobs(service: Service) -> [(String, String, &'static [&'static str]); 2] {
         (service.label(), service.user(), service.credentials()),
         (
             service.custodian_label(),
-            service.custody_account().to_owned(),
+            service.custody_account(),
             &["link"],
         ),
     ]

@@ -177,7 +177,7 @@ pub(super) fn socket(service: Service) -> std::path::PathBuf {
 
 async fn ask(service: Service, request: Request, key: Option<&[u8]>) -> Result<Reply> {
     crate::second_device::require_root()?;
-    let installation = Installation::for_service()?;
+    let installation = Installation::for_service(service)?;
     installation.verify()?;
     let mut seed = Zeroizing::new([0; 32]);
     std::fs::File::open(crate::service::credential_file(service, "link"))?

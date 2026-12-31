@@ -40,7 +40,7 @@ mod install;
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
 mod installation;
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
-pub use install::{SystemInstaller, uninstall};
+pub use install::{SystemInstaller, remove_services, uninstall};
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
 use installation::configuration;
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
@@ -54,7 +54,7 @@ pub(crate) mod windows_acl;
 #[cfg(windows)]
 mod windows_install;
 #[cfg(all(target_os = "linux", feature = "cell-hypervisor"))]
-pub(crate) use installation::{cell_init, veiled_programs};
+pub(crate) use installation::veiled_programs;
 #[cfg(any(target_os = "macos", target_os = "freebsd"))]
 pub use plain::{await_custodian, notify_ready};
 #[cfg(target_os = "linux")]
@@ -71,7 +71,7 @@ pub use windows::{
 #[cfg(windows)]
 pub(crate) use windows::{agent_image, credential_file};
 #[cfg(windows)]
-pub use windows_install::{SystemInstaller, uninstall};
+pub use windows_install::{SystemInstaller, remove_services, uninstall};
 
 /// What to tell a person that whoever administers the computer has to do with the installed `rtkd`:
 /// who, what they do, the arguments, and what follows.
@@ -120,8 +120,8 @@ pub const CONFIGURATION: &str = "/etc/ratatoskr";
 /// The user unit of the starter (§17.5). It runs in the session of an account that enables it, as
 /// that account, and never by the installation's own doing.
 pub const STARTER_UNIT: &str = "rtkd-starter.service";
-/// The dedicated system user of endpoint and bridge custodians (§17.5). On Windows each has an account of its own
-/// whose name begins with this.
+/// What the name of every custodian's account begins with (§17.5). Each has one of its own, so that
+/// one that was taken over reaches nothing of another.
 pub const CUSTODIAN_USER: &str = "rtk-custodian";
 /// The §17.5 row a system install's custodian constructs, as `rtk_labels::platform` names it.
 pub const CONSTRUCTION: &str = if cfg!(windows) {
@@ -233,12 +233,30 @@ impl Service {
             _ => &["link", "api"],
         }
     }
-    /// The gateway's key store is private even from the other custodians.
-    pub fn custody_account(self) -> &'static str {
-        match self {
-            Self::Gateway => "rtk-gateway-custodian",
-            _ => CUSTODIAN_USER,
-        }
+    /// The dedicated system user of the custodian that serves it.
+    pub fn custody_account(self) -> String {
+        format!("{CUSTODIAN_USER}-{}", self.name())
+    }
+    /// What only this service runs: the program its units name, the init of its veiled cells and
+    /// the record of what the build earns. So one service can stay at the version before, or be
+    /// removed, while nothing of another changes.
+    #[cfg(not(windows))]
+    pub fn directory(self) -> PathBuf {
+        Path::new(PREFIX).join(self.name())
+    }
+    #[cfg(not(windows))]
+    pub fn program(self) -> PathBuf {
+        self.directory().join("rtkd")
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
+    fn conformance(self) -> PathBuf {
+        self.directory().join("conformance.rce")
+    }
+    /// T-CELL's init, beside the program that starts it (§7.11).
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
+    #[cfg_attr(not(feature = "cell-hypervisor"), allow(dead_code))]
+    pub(crate) fn cell_init(self) -> PathBuf {
+        self.directory().join(crate::ops::daemon::CELL_INIT)
     }
     /// The service's private state.
     #[cfg(not(windows))]
@@ -255,32 +273,34 @@ impl Service {
     pub fn starter_socket(self) -> PathBuf {
         Path::new(RUNTIME).join(self.user()).join("starter.sock")
     }
-    /// The directory the keys of the custodian that serves it are under ([`custody_root`]).
+    /// The directory the keys of the custodian that serves it are under: private to that
+    /// custodian's account, and what a client observes to verify that they are.
     #[cfg(not(windows))]
     pub fn custody_root(self) -> PathBuf {
         Path::new("/var/lib").join(self.custody_account())
     }
-    /// The state of the custodian that serves it, inside [`custody_root`].
+    /// The state of the custodian that serves it.
     #[cfg(not(windows))]
     pub fn custodian_state(self) -> PathBuf {
-        self.custody_root().join(self.name())
+        self.custody_root()
     }
     /// The one socket that custodian takes its client's calls on.
     #[cfg(not(windows))]
     pub fn custodian_socket(self) -> PathBuf {
         Path::new(RUNTIME)
             .join(self.custody_account())
-            .join(self.name())
             .join("control.sock")
+    }
+    /// Every service an installation can have.
+    fn all() -> impl Iterator<Item = Self> {
+        [Self::Endpoint, Self::Gateway]
+            .into_iter()
+            .chain(BridgePlatform::ALL.map(Self::Bridge))
     }
     /// The service whose private state `directory` is.
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
     pub(crate) fn of_state(directory: &Path) -> Option<Self> {
-        use BridgePlatform::*;
-        [Email, Slack, Github, Discord, Sms, Teams, Voice]
-            .map(Self::Bridge)
-            .into_iter()
-            .chain([Self::Endpoint, Self::Gateway])
+        Self::all()
             .find(|service| directory == service.state() || directory == service.custodian_state())
     }
     /// Its operator-provisioned files in [`CONFIGURATION`].
@@ -290,11 +310,57 @@ impl Service {
     }
 }
 
-/// The directory every custodian's keys are under: private to [`CUSTODIAN_USER`], and what a
-/// client observes to verify that they are (§17.5).
-#[cfg(not(windows))]
-pub fn custody_root() -> PathBuf {
-    Path::new("/var/lib").join(CUSTODIAN_USER)
+/// How a run ended that the program to be installed made. Its last line, `last`, says why it failed;
+/// one that ended well has to be what is `installed` now.
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    windows
+))]
+fn handed_back(
+    status: std::process::ExitStatus,
+    last: &str,
+    installed: impl FnOnce() -> Result<bool>,
+) -> Result<()> {
+    use rtk_types::Outcome;
+    let said = last
+        .split_once(": ")
+        .and_then(|(outcome, reason)| Some((outcome.parse::<Outcome>().ok()?, reason)));
+    if let (false, Some((outcome, reason))) = (status.success(), said) {
+        return Err(Error::Explained {
+            outcome,
+            reason: reason.to_owned(),
+        });
+    }
+    if !last.is_empty() {
+        eprintln!("{last}");
+    }
+    if !status.success() {
+        return Err(Error::refused(
+            Outcome::Failed,
+            "the program that was to be installed ended before it was done; run the installer again",
+        ));
+    }
+    if !installed()? {
+        return Err(Error::refused(
+            Outcome::Failed,
+            "the program that was to be installed did not install itself; the previous version is unchanged",
+        ));
+    }
+    Ok(())
+}
+
+/// Do `act` for each of `services`, whatever becomes of the others, and end with the first error.
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    windows
+))]
+fn each(services: &BTreeSet<Service>, act: impl Fn(Service) -> Result<()>) -> Result<()> {
+    let ends: Vec<_> = services.iter().map(|service| act(*service)).collect();
+    ends.into_iter().collect()
 }
 
 /// Only public trust history leaves the installer's private directory. The same installation
@@ -457,7 +523,8 @@ fn given_backup_key(printed: &[u8]) -> Result<Vec<u8>> {
 /// What generated units need to know.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SystemInstallRequest {
-    /// The absolute path the units run.
+    /// The absolute path of the installed program. Each service's units run the link to it in the
+    /// directory of that service beside it ([`Service::program`]).
     pub executable: PathBuf,
     /// The installed services; the endpoint is always one.
     pub services: BTreeSet<Service>,
@@ -472,6 +539,8 @@ pub struct SystemInstallRequest {
 pub struct InstallFile {
     pub relative_path: PathBuf,
     pub text: String,
+    /// The one service it is for.
+    pub service: Option<Service>,
 }
 /// The generated text: units, accounts and directories relative to `/etc`, launchd's definitions
 /// relative to `/Library`, or rc.d's scripts relative to `/usr/local/etc/rc.d`.
@@ -528,6 +597,12 @@ fn credential_line(name: &str, service: Service) -> String {
         "LoadCredential={name}:{CONFIGURATION}/credentials/{}.{name}\n",
         service.name()
     )
+}
+
+/// The program that the units of `service` run, beside the installed `executable`.
+fn program(executable: &str, service: Service) -> String {
+    let (directory, name) = executable.rsplit_once('/').unwrap_or(("", executable));
+    format!("{directory}/{}/{name}", service.name())
 }
 
 /// The executable's path, once `request` is one that can be installed.
@@ -600,41 +675,36 @@ impl SystemInstall {
             if request.cells { CELLS } else { NO_CELLS },
         ]
         .concat();
-        let mut users =
-            format!("u {CUSTODIAN_USER} - \"Ratatoskr custodian\" /var/lib/{CUSTODIAN_USER}\n");
-        let mut directories =
-            format!("d /var/lib/{CUSTODIAN_USER} 0700 {CUSTODIAN_USER} {CUSTODIAN_USER} -\n");
-        if request.cells {
-            // Most distributions make it; whoever is in it may open `/dev/kvm`.
-            users.push_str("g kvm -\n");
-        }
         for service in &request.services {
             let (name, user) = (service.name(), service.user());
             let account = service.custody_account();
-            if account != CUSTODIAN_USER {
-                users.push_str(&format!(
-                    "u {account} - \"Ratatoskr gateway custodian\" /var/lib/{account}\n"
-                ));
-                directories.push_str(&format!(
-                    "d /var/lib/{account} 0700 {account} {account} -\n"
-                ));
+            let program = program(executable, *service);
+            let mut users = format!(
+                "u {account} - \"Ratatoskr custodian of {name}\" /var/lib/{account}\nu {user} - \"Ratatoskr {name}\" /var/lib/{user}\n"
+            );
+            if request.cells {
+                // Most distributions make it; whoever is in it may open `/dev/kvm`.
+                users.push_str("g kvm -\n");
             }
-            users.push_str(&format!(
-                "u {user} - \"Ratatoskr {name}\" /var/lib/{user}\n"
-            ));
+            files.push(InstallFile {
+                relative_path: format!("sysusers.d/ratatoskr-{name}.conf").into(),
+                text: users,
+                service: Some(*service),
+            });
             files.push(InstallFile {
                 relative_path: Path::new("systemd/system").join(service.custodian_unit()),
                 text: Unit {
                     description: format!("custodian of the {name} service"),
                     dependencies: String::new(),
-                    user: account,
-                    command: format!("{executable} custodian --service {name}"),
-                    state: format!("{account}/{name}"),
-                    runtime: format!("{account}/{name}"),
+                    user: &account,
+                    command: format!("{program} custodian --service {name}"),
+                    state: account.clone(),
+                    runtime: account.clone(),
                     credentials: credential_line("link", *service),
                     hardening: &custodian_hardening,
                 }
                 .text(),
+                service: Some(*service),
             });
             let custodian = service.custodian_unit();
             files.push(InstallFile {
@@ -644,10 +714,10 @@ impl SystemInstall {
                     dependencies: format!("Requires={custodian}\nAfter={custodian}\n"),
                     user: &user,
                     command: match service {
-                        Service::Endpoint => format!("{executable} run --service"),
-                        Service::Gateway => format!("{executable} gateway-service"),
+                        Service::Endpoint => format!("{program} run --service"),
+                        Service::Gateway => format!("{program} gateway-service"),
                         Service::Bridge(platform) => {
-                            format!("{executable} bridge {} --service", platform.as_str())
+                            format!("{program} bridge {} --service", platform.as_str())
                         }
                     },
                     state: user.clone(),
@@ -660,6 +730,7 @@ impl SystemInstall {
                     hardening: "",
                 }
                 .text(),
+                service: Some(*service),
             });
         }
         files.push(InstallFile {
@@ -667,14 +738,7 @@ impl SystemInstall {
             text: format!(
                 "[Unit]\nDescription=Ratatoskr starter of the agents that messages wake\nConditionPathExists={executable}\nStartLimitIntervalSec=0\n\n[Service]\nExecStart={executable} agent-starter\nRestart=always\nRestartSec=2s\nTimeoutStopSec=20s\n\n[Install]\nWantedBy=default.target\n"
             ),
-        });
-        files.push(InstallFile {
-            relative_path: "sysusers.d/ratatoskr.conf".into(),
-            text: users,
-        });
-        files.push(InstallFile {
-            relative_path: "tmpfiles.d/ratatoskr.conf".into(),
-            text: directories,
+            service: None,
         });
         Ok(Self { files })
     }

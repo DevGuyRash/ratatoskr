@@ -1092,7 +1092,7 @@ After initialization, install `custody-policy.json` on each custodian that creat
 | Custodian | Policy file |
 |---|---|
 | User install | `STATE/custodian/custody-policy.json` under the local daemon's state directory |
-| Installed service on Linux or macOS | `/var/lib/rtk-custodian/SERVICE/custodian/custody-policy.json` |
+| Installed service on Linux or macOS | `/var/lib/rtk-custodian-SERVICE/custodian/custody-policy.json` |
 | Installed service on Windows | `%ProgramData%\Ratatoskr\services\rtk-custodian-SERVICE\state\custodian\custody-policy.json` |
 | Remote, including one serving a gateway | `STATE/custodian/custody-policy.json` on the custodian host, under the remote service's state directory |
 | Gateway with its bundled custodian | `STATE/custodian/custody-policy.json` under the gateway configuration's `state` directory |

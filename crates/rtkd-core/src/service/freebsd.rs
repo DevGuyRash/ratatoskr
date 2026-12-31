@@ -142,15 +142,13 @@ pub(super) fn retire(root: &Path, services: &BTreeSet<Service>) -> Result<()> {
     stop(root, services)
 }
 
-/// Start every service: the custodians, which act for nobody yet, then each service in turn, and
-/// the launcher. One that does not come to serve fails here.
+/// Start every service, each after its custodian, which acts for nobody yet, and then the launcher.
+/// One that does not come to serve fails here, after the others were started too.
 pub(super) fn start(_root: &Path, services: &BTreeSet<Service>) -> Result<()> {
-    for service in services {
+    super::each(services, |service| {
         begin(&service.custodian_rcd_name(), &service.custodian_socket())?;
-    }
-    for service in services {
-        begin(&service.rcd_name(), &ready_socket(*service))?;
-    }
+        begin(&service.rcd_name(), &ready_socket(service))
+    })?;
     begin(LAUNCHER, &super::launcher_socket())
 }
 

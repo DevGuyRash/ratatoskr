@@ -66,7 +66,7 @@ fn fixture() {
     let root = tempfile::tempdir().unwrap();
     fs::set_permissions(root.path(), fs::Permissions::from_mode(0o755)).unwrap();
     let passwd = root.path().join("passwd");
-    fs::write(&passwd, format!("root:x:0:0::/:/usr/bin/nologin\nrtk-custodian:x:{CUSTODIAN}:{CUSTODIAN}::/:/usr/bin/nologin\nrtk-endpoint:x:{ENDPOINT}:{ENDPOINT}::/:/usr/bin/nologin\nother-service:x:{OTHER}:{OTHER}::/:/usr/bin/nologin\n")).unwrap();
+    fs::write(&passwd, format!("root:x:0:0::/:/usr/bin/nologin\nrtk-custodian-endpoint:x:{CUSTODIAN}:{CUSTODIAN}::/:/usr/bin/nologin\nrtk-endpoint:x:{ENDPOINT}:{ENDPOINT}::/:/usr/bin/nologin\nother-service:x:{OTHER}:{OTHER}::/:/usr/bin/nologin\n")).unwrap();
     fs::set_permissions(&passwd, fs::Permissions::from_mode(0o644)).unwrap();
     mount(
         Some(passwd.as_path()),
@@ -156,7 +156,11 @@ async fn peer(args: &[String]) {
         .authenticate()
         .await
         .unwrap();
-    let result = ServiceSeparation::observe(&stream, Path::new(&args[2]));
+    let result = ServiceSeparation::observe(
+        &stream,
+        Path::new(&args[2]),
+        &rtkd_core::service::Service::Endpoint.custody_account(),
+    );
     if args[4] == "true" {
         let proof = result.unwrap();
         let mut host = HostProbe::unsupported(Platform::Linux);

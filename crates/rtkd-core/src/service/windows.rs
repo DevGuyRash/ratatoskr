@@ -32,7 +32,7 @@ use windows_service::{
 };
 use zeroize::Zeroizing;
 
-const RECEIPT_VERSION: u32 = 1;
+const RECEIPT_VERSION: u32 = 2;
 /// The largest executable an installation takes.
 pub(super) const MAX_EXECUTABLE: u64 = 2 * 1024 * 1024 * 1024;
 /// The largest configuration file or record.
@@ -93,8 +93,9 @@ pub(super) fn receipt() -> PathBuf {
 pub(super) fn release() -> PathBuf {
     data().join("release.rce")
 }
-pub(super) fn conformance() -> PathBuf {
-    data().join("conformance.rce")
+/// The program that is being installed, while it installs itself.
+pub(super) fn installer_program() -> PathBuf {
+    prefix().join("rtkd.installer.exe")
 }
 pub(crate) fn credential_file(service: Service, name: &str) -> PathBuf {
     data()
@@ -106,9 +107,12 @@ pub(super) fn operator_file(service: Service) -> PathBuf {
         .join("operator")
         .join(format!("{}.authorization", service.name()))
 }
-/// The administrators' own installer, once something is installed.
+/// The administrators' own installer, once something is installed: while an upgrade is not finished
+/// the one that began it.
 pub fn own_installer() -> Option<PathBuf> {
-    Some(executable()).filter(|path| path.exists())
+    [installer_program(), executable()]
+        .into_iter()
+        .find(|path| path.exists())
 }
 
 /// The directory of the Windows service `name`: its account's to use, and the administrators'.
@@ -135,9 +139,20 @@ pub(super) fn service_account(name: &str) -> Result<String> {
 }
 
 impl Service {
+    /// What only this service runs: the program its Windows services name and the record of what the
+    /// build earns, so that one service can stay at the version before or be removed alone.
+    pub fn directory(self) -> PathBuf {
+        prefix().join(self.name())
+    }
+    pub fn program(self) -> PathBuf {
+        self.directory().join("rtkd.exe")
+    }
+    pub(super) fn conformance(self) -> PathBuf {
+        self.directory().join("conformance.rce")
+    }
     /// The Windows service that is this service's custodian, and its account's name.
     pub fn custodian_user(self) -> String {
-        format!("{}-{}", super::CUSTODIAN_USER, self.name())
+        self.custody_account()
     }
     /// The service's private state. Its own first start makes it, so that it is its account's.
     pub fn state(self) -> PathBuf {
@@ -168,12 +183,6 @@ impl Service {
     pub fn custodian_socket(self) -> PathBuf {
         self.custody_root().join("run").join("control.sock")
     }
-    /// Every service an installation can have.
-    fn all() -> impl Iterator<Item = Self> {
-        [Self::Endpoint, Self::Gateway]
-            .into_iter()
-            .chain(crate::process::BridgePlatform::ALL.map(Self::Bridge))
-    }
     /// The service whose private state `directory` is.
     pub(crate) fn of_state(directory: &Path) -> Option<Self> {
         let same = |state: PathBuf| state.canonicalize().is_ok_and(|state| state == directory);
@@ -196,6 +205,26 @@ pub(super) enum Progress {
     Removing,
 }
 
+/// A Windows service of this installation: an installed service, or its custodian.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Unit {
+    pub name: String,
+    pub description: String,
+    pub program: PathBuf,
+    pub arguments: Vec<String>,
+    pub needs: Option<String>,
+}
+
+/// What one service alone has: files the installer put in place for it, and its Windows services
+/// as they were registered, the custodian first.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Owned {
+    pub files: BTreeSet<PathBuf>,
+    pub units: Vec<Unit>,
+}
+
 /// What the installer recorded: the administrators', readable by everyone, and without a secret.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -215,6 +244,10 @@ pub(super) struct Receipt {
     /// While installing: every digest an earlier version, or an attempt that was cut off, may have
     /// left at a path.
     pub previous: BTreeMap<PathBuf, BTreeSet<String>>,
+    /// Which of the files, and which Windows services, belong to one of the services alone.
+    pub owned: BTreeMap<String, Owned>,
+    /// Services that are being removed while the others go on.
+    pub removing: BTreeSet<String>,
     /// The run that made this installation ([`Installation::mark_serving`]).
     pub attempt: String,
 }
@@ -230,6 +263,8 @@ impl Receipt {
             release_signers,
             files: BTreeMap::new(),
             previous: BTreeMap::new(),
+            owned: BTreeMap::new(),
+            removing: BTreeSet::new(),
             attempt: format!(
                 "{:016x}",
                 rand_core::RngCore::next_u64(&mut rand_core::OsRng)
@@ -249,6 +284,35 @@ impl Receipt {
             .iter()
             .map(|name| Service::parse(name))
             .collect()
+    }
+    /// The files that are `service`'s alone.
+    pub fn files_of(&self, service: Service) -> BTreeSet<PathBuf> {
+        self.owned
+            .get(&service.name())
+            .map(|owned| owned.files.clone())
+            .unwrap_or_default()
+    }
+    /// Take `service` out of the record, with what is its alone.
+    pub fn forget(&mut self, service: Service) {
+        let name = service.name();
+        for path in self.files_of(service) {
+            self.files.remove(&path);
+            self.previous.remove(&path);
+        }
+        self.owned.remove(&name);
+        self.services.remove(&name);
+        self.removing.remove(&name);
+    }
+    /// What concerns `service`: all but what other services have alone. While that stays the same
+    /// another one may come, go or change.
+    pub fn concerning(&self, service: Option<Service>) -> Result<Self> {
+        let mut record = self.clone();
+        for other in self.services()? {
+            if Some(other) != service {
+                record.forget(other);
+            }
+        }
+        Ok(record)
     }
 }
 
@@ -283,14 +347,15 @@ fn served_mark(service: Service) -> PathBuf {
     service_directory(&service.user()).join("served")
 }
 
-/// Whether one of `services` began to act for someone under `attempt`.
-pub(super) fn served(services: &BTreeSet<Service>, attempt: &str) -> bool {
-    services.iter().any(|service| {
+/// Those of `services` that began to act for someone under `attempt`.
+pub(super) fn served(services: &BTreeSet<Service>, attempt: &str) -> BTreeSet<Service> {
+    let serves = |service: &Service| {
         let mut mark = String::new();
         File::open(served_mark(*service))
             .and_then(|file| file.take(64).read_to_string(&mut mark))
             .is_ok_and(|_| mark == attempt)
-    })
+    };
+    services.iter().copied().filter(serves).collect()
 }
 
 /// What identifies an unchanged file without reading it again: only an administrator could change
@@ -300,6 +365,8 @@ type Stamp = (u64, u64, u64);
 /// The installation this process belongs to.
 pub struct Installation {
     receipt: Receipt,
+    /// The service this process is, or whose custodian it is.
+    service: Option<Service>,
     operator: u32,
     build: [u8; 32],
     /// The files whose recorded digest was checked, and what they looked like then.
@@ -308,11 +375,14 @@ pub struct Installation {
 impl Installation {
     /// Read the installation this host has, without yet verifying it.
     pub fn load() -> Result<Self> {
+        Self::read(None)
+    }
+    fn read(service: Option<Service>) -> Result<Self> {
         let receipt = read_receipt()?
             .ok_or_else(|| Error::refused(Outcome::TargetUnavailable, "no system installation"))?;
         let build = receipt
             .files
-            .get(&executable())
+            .get(&service.map_or_else(executable, Service::program))
             .and_then(|digest| data_encoding::HEXLOWER.decode(digest.as_bytes()).ok())
             .and_then(|digest| digest.try_into().ok())
             .ok_or_else(|| Error::malformed("installation receipt executable"))?;
@@ -321,14 +391,28 @@ impl Installation {
             operator: rtk_ipc::account_id(&receipt.operator)?,
             build,
             receipt,
+            service,
             checked: Mutex::default(),
         })
     }
-    /// [`Self::load`] for a service that is about to start: nothing starts while a run of the
+    /// [`Self::load`] for a process that uses the installation without being one of its services.
+    pub fn whole() -> Result<Self> {
+        Self::read(None)?.finished()
+    }
+    /// [`Self::load`] for `service` or its custodian, which is about to start: nothing starts while a run of the
     /// installer is not finished, because files and stores may belong to different versions.
-    pub fn for_service() -> Result<Self> {
-        let installation = Self::load()?;
-        if installation.receipt.progress != Progress::Complete {
+    pub fn for_service(service: Service) -> Result<Self> {
+        let installation = Self::read(Some(service))?.finished()?;
+        if installation.receipt.removing.contains(&service.name()) {
+            return Err(Error::refused(
+                Outcome::TargetUnavailable,
+                "this service is being removed; run the installer again as an administrator to finish that",
+            ));
+        }
+        Ok(installation)
+    }
+    fn finished(self) -> Result<Self> {
+        if self.receipt.progress != Progress::Complete {
             eprintln!(
                 "rtkd: an installation or upgrade was cut off, and nothing starts until it is settled; run `rtkd install --system` again as an administrator"
             );
@@ -337,7 +421,7 @@ impl Installation {
                 "a run of the installer was cut off; run it again as an administrator",
             ));
         }
-        Ok(installation)
+        Ok(self)
     }
     /// Record that this installation begins to act for someone. From here on an upgrade cannot be
     /// taken back.
@@ -405,13 +489,13 @@ impl Installation {
         }
         Ok(path)
     }
-    /// SHA-256 of the installed executable.
+    /// SHA-256 of the program this service runs, or of the installed executable.
     pub fn build(&self) -> [u8; 32] {
         self.build
     }
 
-    /// Whether the installation is whole: the receipt is the one this process started under and
-    /// records a finished installation, the operator's programs cannot make themselves
+    /// Whether the installation is whole: what the receipt says of this service is what it started
+    /// under and records a finished installation, the operator's programs cannot make themselves
     /// administrators, and every listed file is present, unchanged and only the administrators'
     /// to change. Any defect is `capability-absent`: the construction is not there.
     pub fn verify(&self) -> Result<()> {
@@ -421,7 +505,8 @@ impl Installation {
                 damaged("the installation receipt cannot be read or is not the administrators'")
             })?
             .ok_or_else(|| damaged("the installation receipt is missing"))?;
-        if current != self.receipt {
+        let own = self.receipt.concerning(self.service)?;
+        if current.concerning(self.service)? != own {
             return Err(damaged(
                 "the installation changed since this service started; restart it",
             ));
@@ -434,7 +519,7 @@ impl Installation {
             return Err(damaged(super::windows_install::ADMINISTERING_OPERATOR));
         }
         let mut checked = self.checked.lock().unwrap_or_else(PoisonError::into_inner);
-        for (path, digest) in &self.receipt.files {
+        for (path, digest) in &own.files {
             let file = acl::open_administered(path).map_err(|_| {
                 damaged("an installed file is missing or another account can change it")
             })?;
@@ -458,7 +543,8 @@ impl Installation {
     /// Whether this process runs the installed executable, which only administrators can replace.
     pub fn verify_self(&self) -> Result<()> {
         let own = crate::process::program()?.canonicalize()?;
-        if own != executable().canonicalize()? || file_digest(File::open(own)?)? != self.build {
+        let installed = self.service.map_or_else(executable, Service::program);
+        if own != installed.canonicalize()? || file_digest(File::open(own)?)? != self.build {
             return Err(Error::absent(
                 "this process is not running the installed executable",
             ));
@@ -469,7 +555,10 @@ impl Installation {
     /// The release signers' record that the harness proved this construction with exactly the
     /// installed build (§25 F2).
     pub fn conformance(&self) -> Result<ConformanceRecord> {
-        let record: ConformanceRecord = acl::read_administered(&conformance(), MAX_FILE)
+        let service = self
+            .service
+            .ok_or_else(|| Error::absent("only an installed service has a class"))?;
+        let record: ConformanceRecord = acl::read_administered(&service.conformance(), MAX_FILE)
             .ok()
             .and_then(|bytes| rtk_codec::from_slice(&bytes).ok())
             .ok_or_else(|| {
@@ -496,7 +585,7 @@ impl Access {
     /// Read the operator's credential for `service`. Only the installed operator account, or an
     /// administrator, can.
     pub fn load(service: Service) -> Result<Self> {
-        let installation = Installation::for_service()?;
+        let installation = Installation::whole()?;
         let mut authorization = Zeroizing::new(String::new());
         File::open(operator_file(service))?
             .take(4096)
