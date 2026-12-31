@@ -557,7 +557,7 @@ fn a_key_bound_at_enrollment_ends_with_the_deployments_bound() {
     let (until, _) = rest.split_once(". ").unwrap();
     // Dates in this form sort as text.
     let latest = SystemClock.now().saturating_add(DurationMs::from_days(10));
-    let earliest = latest.saturating_sub(DurationMs::from_mins(10));
+    let earliest = latest.checked_sub(DurationMs::from_mins(10)).unwrap();
     assert!(
         *until > *earliest.rfc3339() && *until <= *latest.rfc3339(),
         "{rendered}"

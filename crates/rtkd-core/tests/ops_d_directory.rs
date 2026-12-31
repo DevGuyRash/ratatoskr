@@ -244,7 +244,7 @@ async fn a_pinned_directory_origin_cannot_supply_a_forged_owner_or_signature_or_
         http::StatusCode::OK,
         rtk_codec::to_vec(&vec![
             unresolved.clone(),
-            valid,
+            valid.clone(),
             Signed::sign(wrong_creator, &alice_key).unwrap(),
             Signed::sign(listed_card.clone(), &bob_key).unwrap(),
         ])
