@@ -496,7 +496,7 @@ async fn a_message_that_outwaited_its_recipients_yes_asks_again() {
         assert!(said[0].acceptance.is_some());
     };
     ask(&creators).await;
-    close_broker_client(creators).await;
+    close_broker_client(creators.into()).await;
     let message =
         || rtk_sdk::Compose::new(space, thread, rtk_proto::Payload::Secret(payload.clone()));
     let key = rtk_types::RequestId::from_bytes([61; 16]);
@@ -523,7 +523,7 @@ async fn a_message_that_outwaited_its_recipients_yes_asks_again() {
     assert_ne!(again, waited);
     creators.wait_accepted(again, WAIT).await.unwrap();
     for client in [creators, agents] {
-        close_broker_client(client).await;
+        close_broker_client(client.into()).await;
     }
 }
 
