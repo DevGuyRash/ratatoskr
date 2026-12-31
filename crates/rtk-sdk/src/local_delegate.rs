@@ -76,6 +76,8 @@ pub enum DelegateEnd {
     Revoked,
     /// The daemon that served it stopped.
     Stopped,
+    /// Work was stopped in its space, and the daemon ended its program (§14.5).
+    Halted,
 }
 
 /// A delegate of this endpoint. It is named after the key it signs with, so nobody can pass one

@@ -295,7 +295,7 @@ async fn locate_and_resolve_use_the_endpoint_locator_pipeline() {
             &AndonRequest {
                 space,
                 control: rtk_proto::AndonControl::PauseDispatch,
-                scope: rtk_proto::AndonScope::Space,
+                scope: AndonTarget::Space,
                 raised: true,
             },
             Duration::from_secs(15),

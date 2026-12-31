@@ -1107,8 +1107,8 @@ catalogue! {
     NoticePost: "notice.post", 4, NoticeRequest => SendResult, Send, false, "Post an expiring scoped notice.";
     NoticeCancel: "notice.cancel", 3, MessageRequest => SendResult, Send, false, "Cancel a notice, which unpins it; only its author or a space:admin holder may.";
     NoticeList: "notice.list", 9, PageRequest => Page<MessageView>, Read, false, "Read active notices for a briefing.";
-    Andon: "andon", 2, AndonRequest => Committed, Write, false, "Pause, resume or force-close a scope with canonical control data.";
-    AndonList: "andon.list", 1, SpaceRequest => AndonsInForce, Read, false, "List the andons in force in a space, with each scope's raised controls.";
+    Andon: "andon", 2, AndonRequest => AndonSent, Write, false, "Pause new work or stop work that runs, or lift that again, in a space, of several members or of whoever holds a role now.";
+    AndonList: "andon.list", 1, SpaceRequest => AndonsInForce, Read, false, "List the andons in force in a space, with each scope's raised controls, and who got a stopped role later and is not held.";
     Interrupt: "interrupt", 4, InterruptRequest => SendResult, Send, false, "Request a cooperative interrupt with its deadline.";
     BurnOwnCopy: "burn.own_copy", 2, BurnRequest => MessageRequest, Send, false, "Delete this endpoint's own copy of a message. Other members keep theirs.";
     Burn: "burn", 6, BurnRequest => BurnResult, Send, false, "Request an authorized burn without asserting third-party deletion.";

@@ -1235,6 +1235,8 @@ pub enum DelegateState {
     Revoked,
     /// The daemon that served it stopped.
     DaemonStopped,
+    /// Work was stopped in its space, and the daemon ended its program (§14.5).
+    WorkStopped,
 }
 
 /// A delegate's scope and state. Its credential is never here: only where to find it.

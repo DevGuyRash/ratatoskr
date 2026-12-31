@@ -155,6 +155,7 @@ fn view(
         Some((DelegateEnd::Expired, _)) => dto::DelegateState::Expired,
         Some((DelegateEnd::Revoked, _)) => dto::DelegateState::Revoked,
         Some((DelegateEnd::Stopped, _)) => dto::DelegateState::DaemonStopped,
+        Some((DelegateEnd::Halted, _)) => dto::DelegateState::WorkStopped,
     };
     dto::DelegateView {
         principal: delegate.principal,

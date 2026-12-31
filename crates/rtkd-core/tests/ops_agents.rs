@@ -660,6 +660,66 @@ async fn a_killed_or_stopped_daemon_takes_its_agent_along_and_the_wake_is_tried_
     assert_eq!(w.read("agents").lines().count(), 3);
 }
 
+/// PRD §14.5: stopping execution interrupts work that is already running, and pausing dispatch does
+/// not. The command here never asks the daemon anything, so no gate would ever reach it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_of_execution_ends_the_running_command_and_its_wake_waits_for_the_all_clear() {
+    use rtk_proto::AndonControl::{PauseDispatch, StopExecution};
+    let mut w = World::new().await;
+    let config = w.tier_d(
+        "echo $$ >> agents\n[ -e finish ] && exec cat > briefing\nexec sleep 600",
+        "confined = false",
+    );
+    w.start(&config, None).await;
+    w.send("work", WakeLevel::Normal).await;
+    until(async || w.read("agents").lines().count() == 1).await;
+    let agent = w.read("agents").trim().to_owned();
+    let raise = async |w: &World, control, raised| {
+        w.sender
+            .endpoint()
+            .andon(
+                w.space,
+                rtk_sdk::AndonScope::Principal(w.agent),
+                control,
+                raised,
+            )
+            .await
+            .unwrap();
+        let request = SpaceRequest { space: w.space };
+        until(async || {
+            let stops = completed(w.daemon().call::<ops::AndonList>(&request).await).andons;
+            stops.iter().any(|stop| match control {
+                PauseDispatch => stop.pause_dispatch,
+                StopExecution => stop.stop_execution,
+            }) == raised
+        })
+        .await;
+    };
+    raise(&w, PauseDispatch, true).await;
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    assert!(runs(&agent), "a pause leaves running work alone");
+
+    raise(&w, StopExecution, true).await;
+    until(async || !runs(&agent)).await;
+    until(async || w.last_run().await.is_some()).await;
+    let ended = w.last_run().await.unwrap();
+    assert_eq!(ended.outcome, Some(Outcome::Failed));
+    assert!(
+        ended.detail.starts_with("work was stopped"),
+        "{}",
+        ended.detail
+    );
+
+    // Nothing starts while either control is up. The wake is not lost with the run.
+    std::fs::write(w.file("finish"), "").unwrap();
+    raise(&w, StopExecution, false).await;
+    tokio::time::sleep(std::time::Duration::from_secs(8)).await;
+    assert_eq!(w.read("agents").lines().count(), 1);
+    raise(&w, PauseDispatch, false).await;
+    until(async || w.read("briefing").contains("  | work\n")).await;
+    assert_eq!(w.read("agents").lines().count(), 2);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_agent_that_fails_or_never_finishes_is_reported_and_tried_again() {
     let mut w = World::new().await;
@@ -1068,6 +1128,7 @@ async fn what_the_operator_refuses_or_the_build_lacks_starts_nothing() {
 /// A stand-in for an interactive harness: it draws its idle prompt, and after everything that is
 /// typed into it once more.
 const HARNESS: &str = "#!/bin/sh
+echo $$ >> harnesses
 stty raw -echo
 while :; do
   printf '\\033[?2004h\\033[2J\\033[HREADY'
@@ -1162,6 +1223,37 @@ async fn a_listed_harness_gets_its_wakes_in_its_terminal_and_a_changed_one_never
     assert!(!typed.contains("\u{1b}[2K"), "{typed:?}");
     assert!(!w.file("pwned").exists());
     assert!(!w.file("briefing").exists(), "no second activation");
+
+    // PRD §14.5: a stop of execution ends the harness that has the work, though it asks nothing.
+    let working = w.read("harnesses").lines().last().unwrap().to_owned();
+    assert!(runs(&working));
+    w.sender
+        .endpoint()
+        .andon(
+            w.space,
+            rtk_sdk::AndonScope::Principal(w.agent),
+            rtk_proto::AndonControl::StopExecution,
+            true,
+        )
+        .await
+        .unwrap();
+    until(async || !runs(&working)).await;
+    w.sender
+        .endpoint()
+        .andon(
+            w.space,
+            rtk_sdk::AndonScope::Principal(w.agent),
+            rtk_proto::AndonControl::StopExecution,
+            false,
+        )
+        .await
+        .unwrap();
+    let request = SpaceRequest { space: w.space };
+    until(async || {
+        let stops = completed(w.daemon().call::<ops::AndonList>(&request).await).andons;
+        !stops.iter().any(|stop| stop.stop_execution)
+    })
+    .await;
 
     // The harness is no longer the one that was tested.
     w.daemon.as_mut().unwrap().stop();

@@ -1021,6 +1021,70 @@ async fn revoke_then_run(backend: common::Backend, used_first: bool) {
     );
     fixture.stop().await;
 }
+
+/// §14.5: a tool that already runs with a secret ends once work is stopped in the secret's space,
+/// though it asks nothing that a gate could refuse, and no other starts.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_of_execution_ends_a_tool_that_runs_with_a_secret() {
+    let canary = Canary::generate(&mut rand_core::OsRng);
+    let mut fixture = secret::Fixture::new(common::Backend::Sqlite, &canary).await;
+    let space = fixture.up.solo.space;
+    fixture.grant_own_rights(space, &["andon"]).await;
+    let (handle, proposal) = fixture.import(&canary).await;
+    let confirmation = fixture.confirm(&proposal).await;
+    completed(fixture.daemon.call::<ops::Confirm>(&confirmation).await);
+    let mount = format!("CREDENTIAL={handle}@{}", fixture.api.origin());
+    let pinned = fixture.api.origin();
+    let tool = "curl --fail --silent --show-error -H \"Authorization: Bearer $CREDENTIAL\" \"$1/resource\"; sleep 90";
+    let arguments = [
+        "run",
+        "--secret",
+        &mount,
+        "--",
+        "/usr/bin/sh",
+        "-c",
+        tool,
+        "tool",
+        &pinned,
+    ];
+    let stop = async {
+        while fixture.api.authorized() == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let answer = fixture
+            .daemon
+            .call::<ops::Andon>(&AndonRequest {
+                space,
+                scope: AndonTarget::Space,
+                control: rtk_proto::AndonControl::StopExecution,
+                raised: true,
+            })
+            .await;
+        assert!(
+            matches!(
+                answer.reply,
+                Reply::Reported {
+                    outcome: rtk_types::Outcome::DurablyQueued,
+                    ..
+                }
+            ),
+            "{answer:?}"
+        );
+    };
+    let ((status, response), ()) =
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            tokio::join!(fixture.daemon.cli(&arguments, None), stop)
+        })
+        .await
+        .expect("the tool ends long before it is done");
+    assert!(!status.success());
+    assert_eq!(response["reply"]["outcome"], "policy-denied", "{response}");
+    let (status, _) = fixture.daemon.cli(&arguments, None).await;
+    assert!(!status.success());
+    assert_eq!(fixture.api.authorized(), 1, "no tool runs after the stop");
+    fixture.stop().await;
+}
 /// §7.11 scrubbing, §17.5 (the endpoint never receives a secret value): a pinned destination
 /// that reflects the credential transformed hands the confined tool a value it can recover and
 /// print. Its stdout and stderr go only to the custodian's session, so the endpoint process

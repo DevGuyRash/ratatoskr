@@ -386,8 +386,7 @@ pub enum ControlView {
         reason: String,
     },
     Andon {
-        #[schemars(with = "Via<rtk_proto::AndonScope>")]
-        scope: rtk_proto::AndonScope,
+        scope: AndonScope,
         #[schemars(with = "Via<rtk_proto::AndonControl>")]
         control: rtk_proto::AndonControl,
         raised: bool,
