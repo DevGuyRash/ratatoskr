@@ -7130,6 +7130,13 @@ pub(crate) fn record_thread(
     Ok(())
 }
 
+/// Only a continuing group can retain its explicit exception to separation (§25 F1).
+pub(crate) fn retains_exception(source: &SpacePolicy, survivors: &BTreeSet<PrincipalId>) -> bool {
+    source.kind == SpaceKind::Group
+        && survivors.len() > 1
+        && source.policy.floor.without_separation()
+}
+
 /// What the space the members of a contradicted one go on in is (§7.7): the template's policy
 /// under the old name, and where it came from. The members compute the same.
 fn recovery_policy(
@@ -7149,6 +7156,11 @@ fn recovery_policy(
         auditor,
         &Default::default(),
     )?;
+    // The signed template stays intact. The independent recovery agreement
+    // covers this exception, leaving the template's key count and rights intact.
+    if retains_exception(&source, &recovery.participants) {
+        policy.policy.floor.max_separation = rtk_types::ControllerSeparation::Cc3;
+    }
     let founding = crate::partner::log_of_principal(ctx.tx, &ctx.inner.trust, creator)?;
     let previous = crate::partner::log_of_principal(ctx.tx, &ctx.inner.trust, source.creator)?;
     if founding.partner() == previous.partner() {

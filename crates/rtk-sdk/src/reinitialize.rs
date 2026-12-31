@@ -62,6 +62,9 @@ pub struct ReinitializationPlan {
     pub survivors: BTreeSet<PrincipalId>,
     pub carry: Vec<MessageRef>,
     pub template: rtk_policy::TemplateDocument,
+    /// Explicitly included in each surviving member's signed agreement (§20.1, F1).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub without_separation: bool,
 }
 /// What the new space's policy says about where it came from.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -189,7 +192,8 @@ fn check(ctx: &mut Ctx<'_>, plan: &ReinitializationPlan) -> Result<Reinitializat
     space::verify_template(ctx, &plan.template)?;
     let source = space::load(ctx.tx, plan.source)?;
     let checkpoint = &plan.checkpoint.statement;
-    if plan.survivors.len() > MAX_SURVIVORS
+    if plan.without_separation != space::retains_exception(&source.policy, &plan.survivors)
+        || plan.survivors.len() > MAX_SURVIVORS
         || plan.carry.len() > MAX_CARRIED
         || !plan.survivors.contains(&ctx.principal()?)
         || !plan.excluded.is_disjoint(&plan.survivors)
@@ -294,6 +298,13 @@ pub(crate) fn agree(
     if check(ctx, &decision.plan)? != decision {
         return Err(Outcome::PolicyInputStale.into());
     }
+    rtk_env::log::note!(
+        Info,
+        rtk_env::log::Step::Consent,
+        "member confirmed the replacement group and its controller requirements",
+        space = decision.plan.destination,
+        without_separation = decision.plan.without_separation
+    );
     let signed = Signed::sign(
         RecoveryAgreement {
             plan: digest(&decision.plan)?,
@@ -455,6 +466,7 @@ impl Endpoint {
                 }
             }
             let plan = ReinitializationPlan {
+                without_separation: space::retains_exception(&record.policy, &survivors),
                 source,
                 destination: planned.space,
                 excluded,
