@@ -426,12 +426,17 @@ impl Endpoint {
         Ok(())
     }
 
-    /// Follow the home server's signed key changes, which it sends to whoever connects with an
-    /// older pin. The answer names the key it uses now, or refuses a line that doesn't lead there.
-    pub(crate) async fn follow_server_keys(&self, news: &[u8]) -> Result<VerifyingKey> {
+    /// Follow the signed key changes of the server that this endpoint knows by `pinned`, its home or
+    /// one that members appointed (§18.4). It sends them to whoever connects with an older pin.
+    /// The answer names the key it uses now, or refuses a line that doesn't lead there.
+    pub(crate) async fn follow_server_keys(
+        &self,
+        pinned: VerifyingKey,
+        news: &[u8],
+    ) -> Result<VerifyingKey> {
         let news = KeyNews::decode(news).map_err(|_| Outcome::SignatureInvalid)?;
         let trust = &self.inner.trust;
-        let (pinned, kt) = (trust.broker, trust.kt.clone());
+        let kt = trust.kt.clone();
         let steps = self
             .run_changed(move |ctx| {
                 let steps = news
@@ -467,7 +472,7 @@ impl Endpoint {
                 steps = steps.len()
             );
         }
-        Ok(self.inner.trust.broker)
+        Ok(steps.last().map_or(pinned, |step| step.verified().broker))
     }
 
     /// Take signed changes of any server that somebody brought as a file or in a list: this
@@ -572,11 +577,19 @@ impl crate::BrokerClient {
             .endpoint
             .run(|ctx| ctx.tx.scan::<(SpaceId, Seq)>(ASKED, &[]))
             .await?;
+        let only = self.successor_space;
         let mut spaces = std::collections::BTreeMap::<_, Vec<_>>::new();
         for (_, (space, seq)) in asked {
             spaces.entry(space).or_default().push(seq);
         }
         for (space, positions) in spaces {
+            // The server that goes on with the space answers, also for the ones before it.
+            if match only {
+                Some(only) => only != space,
+                None => self.endpoint.uses_space_session(space).await?,
+            } {
+                continue;
+            }
             let answered = positions.clone();
             match self.confirm_retired(space, positions).await {
                 Ok(()) => {}

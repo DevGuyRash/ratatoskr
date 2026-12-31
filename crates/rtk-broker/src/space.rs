@@ -1485,7 +1485,12 @@ where
                 || primary
                     .read_register(space, rtk_store::designated_broker())
                     .await?
-                    .is_some_and(|id| id.as_slice() != shared.broker_id().as_bytes())
+                    .is_some_and(|id| {
+                        // By an older key until the first start with the stores whole.
+                        !<[u8; 32]>::try_from(id.as_slice()).is_ok_and(|id| {
+                            shared.keys.is_own_id(&rtk_proto::BrokerId::from_bytes(id))
+                        })
+                    })
             {
                 return Err(BrokerError::refused(Outcome::Fenced));
             }

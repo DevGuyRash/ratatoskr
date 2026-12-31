@@ -2515,6 +2515,7 @@ impl AppointmentFixture {
             evidence: head,
             pages: Default::default(),
             history: vec![[9; 32]; 9],
+            changes: Vec::new(),
         };
         let mut decision = proposal.statement(policy, &devices).unwrap();
         if let Some(hash) = hash {

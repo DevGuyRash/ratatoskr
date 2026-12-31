@@ -681,7 +681,8 @@ pub async fn change_keys(
     cluster: Option<&std::path::Path>,
     _held: &place::Held,
 ) -> BrokerResult<crate::ServerKeyRotation> {
-    if config.state.successor.is_some() {
+    if config.state.successor.is_some() && cluster.is_some() {
+        // An appointed server runs alone.
         return Err(BrokerError::refused(rtk_types::Outcome::CapabilityAbsent));
     }
     config.check_primary_layout().await?;
@@ -1157,7 +1158,14 @@ where
     let recovery = crate::partner_return::Start::read(&primary, &evidence).await?;
     recovery.require_finished(Some(&config.state.dir))?;
     if let Job::ChangeKeys(cluster) = job {
-        let keys = BrokerKeys::load_or_create(&config.state.dir, KT_KEY_NAME)?;
+        let directory = config.signing_directory();
+        let keys = BrokerKeys::load_or_create(&directory, KT_KEY_NAME)?;
+        let former = crate::blob::succession::Files::new(
+            &config.state.dir,
+            config.state.former_seed.as_deref(),
+            &keys,
+        )?
+        .former_keys()?;
         let journals = crate::journal::Journals::new(
             primary,
             authority,
@@ -1167,7 +1175,8 @@ where
                 std::num::NonZeroUsize::MIN,
             )?),
             tokio_util::task::TaskTracker::new(),
-        );
+        )
+        .with_former(former);
         let now = SystemClock.now();
         let (report, pending) = journals
             .restore(false, false, None, &recovery, None, now)
@@ -1181,14 +1190,30 @@ where
             .as_ref()
             .map(|path| self::witnessing(&config.state_path(path)))
             .transpose()?;
-        let cut = everything_vouched(&journals, &keys).await?;
-        let change = keys.rotate(
+        let mut audit = crate::audit::AuditStore::open(crate::witnessing::audit_database(
+            witnessing.as_ref(),
             &config.state.dir,
+        )?)?;
+        keys.audit_history(&mut audit);
+        let mut appointed = Vec::new();
+        if config.state.successor.is_some() {
+            crate::succession::audit_terms(&journals, &keys, &mut audit).await?;
+            appointed = crate::succession::own_keys::before_change(&journals, &keys).await?;
+            if appointed.is_empty() {
+                return Err(BrokerError::refused(rtk_types::Outcome::Fenced));
+            }
+        }
+        let cut = everything_vouched(&journals, &keys).await?;
+        let change = keys.rotate_beside(
+            &directory,
             cluster.as_deref(),
             witnessing.as_ref(),
+            audit,
             &cut,
             now,
         )?;
+        let new = change.verify()?.broker;
+        crate::succession::own_keys::after_change(&journals, &keys, new, appointed).await?;
         return Ok(Opened::Changed(Box::new(change)));
     }
     let mut keys = BrokerKeys::load_or_create(&config.signing_directory(), KT_KEY_NAME)?;

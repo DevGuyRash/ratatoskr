@@ -40,6 +40,25 @@ enum Fence {
     Frozen(Appointment),
 }
 
+/// The files of the space stay with this server when it replaced its keys. Whether they were held
+/// under an older one.
+pub(crate) async fn follow_keys(tx: &mut impl ApplyTxn, keys: &BrokerKeys) -> BrokerResult<bool> {
+    let Some(bytes) = tx.get_sequenced(TABLE, fence_key()).await? else {
+        return Ok(false);
+    };
+    match decode(&bytes)? {
+        Fence::Active(lease)
+            if lease.holder != keys.broker_id() && keys.is_own_id(&lease.holder) =>
+        {
+            let lease = SequencerLease::new(lease.generation, keys.broker_id());
+            tx.put_sequenced(TABLE, fence_key(), encode(&Fence::Active(lease))?)
+                .await?;
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
 pub(super) fn check(value: Option<Vec<u8>>, broker: BrokerId) -> BrokerResult<()> {
     if let Some(bytes) = value
         && !matches!(decode::<Fence>(&bytes)?,Fence::Active(lease) if lease.holder==broker)

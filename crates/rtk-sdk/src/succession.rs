@@ -816,6 +816,8 @@ impl Endpoint {
                 return Err(Outcome::Fenced.into());
             }
             retirement::remember(ctx.tx, decision.votes.iter())?;
+            // The comparison was with the server as it is now, under a later key perhaps.
+            let present = crate::server_keys::newest(ctx.tx, proposal.successor)?;
             let approved = ctx.tx.get::<Proposal>(APPROVED, space.as_bytes())?;
             if approved.as_ref() != Some(&proposal) {
                 return Err(Outcome::PolicyDenied.into());
@@ -832,12 +834,12 @@ impl Endpoint {
                 }
             }
             if crate::recovery_evidence::require_ready(ctx).is_err()
-                && !compared(ctx, space, proposal.successor)
+                && !compared(ctx, space, present)
             {
                 return Err(Outcome::PolicyInputStale.into());
             }
             if space::load(ctx.tx, space)?.cursor < statement.anchor.seq {
-                if !compared(ctx, space, proposal.successor)
+                if !compared(ctx, space, present)
                     || crate::rejoin::restore_unresolved(ctx.tx, space)?
                 {
                     return Err(Outcome::PolicyInputStale.into());
@@ -1320,7 +1322,11 @@ pub(crate) async fn pending(endpoint: &Endpoint, space: SpaceId) -> Result<Optio
             if crate::contradiction::has_broker_evidence(ctx.tx, space)? {
                 return Ok(None);
             }
-            Ok(proposal.filter(|p| Some(p.successor) != current))
+            let Some(proposal) = proposal else {
+                return Ok(None);
+            };
+            let successor = crate::server_keys::newest(ctx.tx, proposal.successor)?;
+            Ok((Some(successor) != current).then_some(proposal))
         })
         .await
 }

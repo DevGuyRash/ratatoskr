@@ -66,6 +66,36 @@ pub(crate) async fn hand_over(
     Ok(())
 }
 
+/// [`hand_over`], from a server to itself under the key that replaced `old`.
+pub(crate) async fn renew(
+    tx: &mut impl rtk_store::ApplyTxn,
+    old: &BrokerKeys,
+    space: SpaceId,
+    successor: VerifyingKey,
+    generation: Generation,
+) -> BrokerResult<()> {
+    let table = StateTable::Registers;
+    let mut kept: Vec<Signed<SequencerHandover>> = tx
+        .get_sequenced(table, handovers_key())
+        .await?
+        .as_deref()
+        .map(decode)
+        .transpose()?
+        .unwrap_or_default();
+    kept.push(Signed::sign(
+        SequencerHandover {
+            source: SequencerHandover::source(space)?,
+            former: old.verifying_key(),
+            successor,
+            generation,
+        },
+        old.signing(),
+    )?);
+    tx.put_sequenced(table, handovers_key(), encode(&kept)?)
+        .await?;
+    Ok(())
+}
+
 /// This server's own answer, or `None` where it does not sequence the space of the originals.
 pub(crate) async fn answer<P, J>(
     shared: &Shared<P, J>,

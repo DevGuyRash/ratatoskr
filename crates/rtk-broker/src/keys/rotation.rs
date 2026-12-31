@@ -593,6 +593,22 @@ impl BrokerKeys {
         cut: &Cut,
         now: rtk_types::Timestamp,
     ) -> BrokerResult<ServerKeyRotation> {
+        let mut audit =
+            crate::audit::AuditStore::open(crate::witnessing::audit_database(witnessing, dir)?)?;
+        self.audit_history(&mut audit);
+        self.rotate_beside(dir, cluster, witnessing, audit, cut, now)
+    }
+
+    /// [`Self::rotate`], where the audit log is another directory's, as for an appointed server.
+    pub(crate) fn rotate_beside(
+        &self,
+        dir: &Path,
+        cluster: Option<&Path>,
+        witnessing: Option<&crate::witnessing::JournalWitnessing>,
+        audit: crate::audit::AuditStore,
+        cut: &Cut,
+        now: rtk_types::Timestamp,
+    ) -> BrokerResult<ServerKeyRotation> {
         let mut material = Material::read(&dir.join(SEED_FILE))?;
         let held = shared(&dir.join(CLUSTER_FILE))?;
         if held.is_some() != self.cluster
@@ -605,9 +621,6 @@ impl BrokerKeys {
         {
             return Err(BrokerError::refused(Outcome::Fenced));
         }
-        let mut audit =
-            crate::audit::AuditStore::open(crate::witnessing::audit_database(witnessing, dir)?)?;
-        self.audit_history(&mut audit);
         crate::witnessing::verify_audit(&audit, witnessing, self, now)?;
         let mut retained = None;
         let mut audit_file = None;
@@ -789,6 +802,17 @@ impl Former {
                 authority: None,
             })
             .collect()
+    }
+
+    /// Every change of these servers whose list of what the old key vouched for is still there.
+    pub(super) fn cuts(&self) -> impl Iterator<Item = (KeyChange, Cut)> + '_ {
+        self.lines.iter().flatten().filter_map(|step| {
+            let change = step.rotation.verified();
+            self.dirs
+                .iter()
+                .find_map(|dir| Cut::read(dir, change).ok())
+                .map(|cut| (change.clone(), cut))
+        })
     }
 
     /// What the replaced keys of `key`'s server had vouched for in `space`.

@@ -1773,18 +1773,16 @@ async fn handshake<T: FrameTransport>(
     let frame = recv_within(&mut transport, HANDSHAKE_DEADLINE).await?;
     let challenge: Signed<BrokerChallenge> = frame.open()?;
     let key_changes = challenge.statement.key_changes.clone();
-    // The home server replaced the key this endpoint pins. Only the signed changes it shows lead
+    // The server replaced the key this endpoint knows it by. Only the signed changes it shows lead
     // to the new one; without them the check below refuses it as before.
-    let broker_key = if broker_key == endpoint.inner.trust.broker
-        && !challenge.statement.key_changes.is_empty()
-        && challenge.verify(&broker_key).is_err()
-    {
-        endpoint
-            .follow_server_keys(&challenge.statement.key_changes)
-            .await?
-    } else {
-        broker_key
-    };
+    let broker_key =
+        if !challenge.statement.key_changes.is_empty() && challenge.verify(&broker_key).is_err() {
+            endpoint
+                .follow_server_keys(broker_key, &challenge.statement.key_changes)
+                .await?
+        } else {
+            broker_key
+        };
     let (statement, transcript) = endpoint
         .pool
         .submit(move || -> Result<_> {
@@ -2289,7 +2287,12 @@ async fn run_session<T: FrameTransport>(
             .await?;
         }
         if let Some(proposal) = pending {
-            if proposal.successor != broker_key {
+            // It may have replaced the key that this device voted for.
+            let successor = proposal.successor;
+            let present = endpoint
+                .run(move |ctx| crate::server_keys::newest(ctx.tx, successor))
+                .await?;
+            if present != broker_key {
                 return Err(Outcome::Fenced.into());
             }
             let query = Frame {

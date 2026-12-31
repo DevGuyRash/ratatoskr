@@ -218,14 +218,24 @@ impl Cut {
     pub(crate) fn paths(
         dir: &Path,
         keys: &BrokerKeys,
+        former: &super::Former,
         query: &CutQuery,
     ) -> BrokerResult<Vec<CutProof>> {
         if query.positions.len() > PATHS {
             return Err(BrokerError::refused(Outcome::Malformed));
         }
         let mut paths = Vec::new();
+        let mut cuts = Vec::new();
         for change in keys.retired() {
-            let cut = Self::read(dir, change)?;
+            cuts.push((change.clone(), Self::read(dir, change)?));
+        }
+        // An appointed server answers for the ones before it, which may be gone (§18.4).
+        for (change, cut) in former.cuts() {
+            if !keys.is_own(&change.previous) {
+                cuts.push((change, cut));
+            }
+        }
+        for (change, cut) in cuts {
             let wanted: Vec<_> = cut
                 .vouched
                 .iter()
@@ -293,8 +303,10 @@ where
         return Err(BrokerError::not_found());
     }
     let (state, keys) = (shared.state_directory.clone(), shared.keys.clone());
+    let former = shared.journals.former.clone();
     let paths =
-        crate::space::run_compute(shared, move || Cut::paths(&state, &keys, &query)).await?;
+        crate::space::run_compute(shared, move || Cut::paths(&state, &keys, &former, &query))
+            .await?;
     Ok(Frame {
         body: rtk_codec::to_vec(&paths)?,
         ..frame.clone()

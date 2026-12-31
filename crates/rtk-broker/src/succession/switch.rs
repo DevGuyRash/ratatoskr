@@ -30,13 +30,63 @@ pub(super) struct Cut {
 }
 
 impl Cut {
-    fn lease(&self) -> SequencerLease {
+    pub(super) fn lease(&self) -> SequencerLease {
         self.maintenance.unwrap_or_else(|| {
             SequencerLease::new(
                 self.plan.statement.generation,
                 self.plan.statement.new_broker,
             )
         })
+    }
+
+    /// What the server tells the members of the group that they opened with the appointment.
+    pub(super) fn receipt(
+        self,
+        at: Timestamp,
+        signing: &rtk_crypto::SigningKey,
+    ) -> BrokerResult<Signed<fresh::Receipt>> {
+        let receipt = fresh::Receipt {
+            remaining: self.header.budgets,
+            opening: self.opening,
+            destination: self.plan.destination,
+            generation: self.plan.statement.generation,
+            at,
+            installed: Signed::sign(
+                Installed(self.plan.statement, at, signing.verifying_key()),
+                signing,
+            )?,
+        };
+        Ok(Signed::sign(receipt, signing)?)
+    }
+
+    /// Whether the group that goes on from the archive has its first records.
+    pub(super) async fn opened<P: PrimaryStore>(&self, primary: &P) -> BrokerResult<bool> {
+        Ok(primary
+            .read_register(self.plan.destination, origin_key())
+            .await?
+            .is_some())
+    }
+
+    /// Hold the archive under the present key of `keys`' server. Whether that changed anything.
+    pub(super) async fn renew<T: ApplyTxn>(
+        &mut self,
+        tx: &mut T,
+        keys: &crate::BrokerKeys,
+    ) -> BrokerResult<bool> {
+        let lease = self.lease();
+        if lease.holder == keys.broker_id() {
+            return Ok(false);
+        }
+        if !keys.is_own_id(&lease.holder) {
+            return Err(fenced());
+        }
+        self.maintenance = Some(SequencerLease::new(
+            lease.generation.next().ok_or_else(fenced)?,
+            keys.broker_id(),
+        ));
+        tx.put_sequenced(StateTable::Registers, cut_key(), encode(self)?)
+            .await?;
+        Ok(true)
     }
 
     pub(super) async fn verify_origin<P: PrimaryStore>(
@@ -243,28 +293,19 @@ where
     {
         return Err(fenced());
     }
+    // The members hold it against the key they voted for, which this server may have replaced.
+    if let Some(kept) = own_keys::receipt(&journals.primary, source).await? {
+        return Ok(kept);
+    }
     let at = tenures(journals, source)
         .await?
         .decided_at
         .ok_or_else(fenced)?;
     let signing = keys.signing().clone();
-    Ok(journals
+    journals
         .compute()
-        .submit(move || {
-            let receipt = fresh::Receipt {
-                remaining: cut.header.budgets,
-                opening: cut.opening,
-                destination: cut.plan.destination,
-                generation: cut.plan.statement.generation,
-                at,
-                installed: Signed::sign(
-                    Installed(cut.plan.statement, at, signing.verifying_key()),
-                    &signing,
-                )?,
-            };
-            Signed::sign(receipt, &signing)
-        })?
-        .await??)
+        .submit(move || cut.receipt(at, &signing))?
+        .await?
 }
 
 /// Replay only missing steps. A completed destination may have advanced its
@@ -290,7 +331,7 @@ where
     )?;
     let lease = current.lease();
     if current.statement != plan.statement
-        || lease.holder != keys.broker_id()
+        || !keys.is_own_id(&lease.holder)
         || journals
             .primary
             .read_register(source, pending_transfer())
@@ -302,7 +343,10 @@ where
     let id = encode(&plan.agreement_id()?)?;
     if let Some(existing) = journals.primary.read_register(dest, origin_key()).await? {
         if existing != id
-            || tenures(journals, dest).await?.current != Some(keys.verifying_key())
+            || !tenures(journals, dest)
+                .await?
+                .current
+                .is_some_and(|key| keys.is_own(&key))
             || journals
                 .authority_state(scope, policy_key())
                 .await?
@@ -745,13 +789,16 @@ where
     )?;
     if retirement.statement != cut.plan.statement
         || group.statement.space != installed
-        || group.statement.new_broker != keys.broker_id()
+        || !keys.is_own_id(&group.statement.new_broker)
         || primary
             .read_register(installed, pending_transfer())
             .await?
             .is_some()
     {
         return Err(fenced());
+    }
+    if keys.is_own_id(&cut.lease().holder) {
+        own_keys::follow(journals, keys, space, Some(&mut cut)).await?;
     }
     let former = cut.lease();
     let through = cut.plan.statement.anchor.seq;

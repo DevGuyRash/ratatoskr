@@ -4,6 +4,7 @@
 
 pub(crate) mod burns;
 pub mod fresh;
+pub(crate) mod own_keys;
 pub(crate) mod switch;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -1654,9 +1655,9 @@ where
             .await?
             .map(|bytes| decode::<Appointment>(&bytes))
             .transpose()?;
-        let cut = switch::held(&journals.primary, space).await?;
+        let mut cut = switch::held(&journals.primary, space).await?;
         if let Some(saved) = &cut
-            && saved.plan.statement.new_broker != broker
+            && !keys.is_own_id(&saved.plan.statement.new_broker)
         {
             if request.is_some() || saved.plan.statement.space != space {
                 return Err(fenced());
@@ -1706,7 +1707,10 @@ where
             let history = tenures(journals, space).await?;
             if pending.is_none()
                 && current.is_some()
-                && (history.current.as_ref().map(BrokerId::from_key) != owner
+                && (history
+                    .current
+                    .map(|key| BrokerId::from_key(&journals.former.newest(key)))
+                    != owner
                     || history.devices.is_empty()
                     || history.past.is_empty())
             {
@@ -1755,11 +1759,13 @@ where
         // Before anything serves or moves the lease on. The files of an
         // archive stay with it, whatever the destination does.
         if appointed.contains(&space) {
+            own_keys::follow(journals, keys, space, cut.as_mut()).await?;
             files.settle(journals, space, clock.now()).await?;
         }
         if let Some(cut) = cut {
             switch::finish(journals, keys, &cut).await?;
             let opened = cut.plan.destination;
+            own_keys::follow(journals, keys, opened, None).await?;
             // The group that goes on has files of its own once its organizer created it.
             if journals
                 .authority_state(Scope::Space(opened), policy_key())
@@ -1774,7 +1780,7 @@ where
                 space,
                 group: opened,
                 through: cut.plan.statement.anchor.seq,
-                lease: SequencerLease::new(cut.plan.statement.generation, broker),
+                lease: cut.lease(),
             });
         }
     }
@@ -2280,7 +2286,9 @@ impl Terms {
             let Scope::Space(space) = scope else { continue };
             let history = tenures(journals, space).await?;
             terms.past.extend(history.past);
-            terms.serving.extend(history.current);
+            terms
+                .serving
+                .extend(history.current.map(|key| journals.former.newest(key)));
         }
         // A later server continued the log, so its heads cover more entries.
         terms.past.sort_by_key(|term| {
@@ -2313,6 +2321,17 @@ impl Terms {
             .chain(self.former.tenures(key))
             .collect()
     }
+}
+
+/// Everybody who signed the audit log of these stores before `keys` do.
+pub(crate) async fn audit_terms<P: JournalApplier, J: JournalStore>(
+    journals: &Journals<P, J>,
+    keys: &crate::BrokerKeys,
+    audit: &mut crate::audit::AuditStore,
+) -> BrokerResult<()> {
+    let terms = Terms::load(journals).await?;
+    audit.past = terms.signed_until(&keys.verifying_key()).into();
+    Ok(())
 }
 
 async fn tenures<P: JournalApplier, J>(
@@ -2411,7 +2430,7 @@ pub(crate) async fn proof<
     let appointment: Appointment = decode(&record)?;
     if shared.journals.mode() != ServingMode::Serving
         || !shared.appointed.contains(&space)
-        || appointment.statement.new_broker != shared.broker_id()
+        || !shared.keys.is_own_id(&appointment.statement.new_broker)
         || shared
             .journals
             .primary
@@ -2420,6 +2439,13 @@ pub(crate) async fn proof<
             .is_some()
     {
         return Err(fenced());
+    }
+    if let Some(signed) = own_keys::installed(&shared.journals.primary, space).await? {
+        // From before this server replaced the key that the members appointed.
+        if signed.statement.0 != appointment.statement {
+            return Err(fenced());
+        }
+        return Ok((appointment, signed));
     }
     let keys = shared.keys.clone();
     let statement = appointment.statement.clone();
