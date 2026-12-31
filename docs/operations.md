@@ -973,6 +973,8 @@ Whoever you expelled stays out, and you do not repeat it. A thief can have expel
 
 Expulsions count only while the organization's root certifies the key that signed them. If you gave up the authority key in another way than with `rtkd org-root replace`, repeat `rtk enroll --expel` for whoever is still in a space.
 
+A member who already followed a rotation ignores later declarations by the retired root. If the compromise declaration arrives first, the member follows a threshold-signed rotation dated before the declared start. If the declaration covers the rotation, admissions stay stale. A retired key holder can backdate a declaration and force a returning member to check the replacement fingerprint independently and run `rtkd org-root repin`. They cannot choose the replacement.
+
 **Planned rotation.** While the root is healthy, each signer first runs `rtkd org-root create --key-dir SIGNER --signer` on their own machine. Stop the server. With `DIR` set to `/srv/ratatoskr/server/operator`, run `rtkd org-root certify --state-dir DIR --signer HEX --threshold N` once, repeating `--signer` for each public key. Give existing members the `pin` and `member_steps`. Have them check the fingerprint by a separate channel and follow those steps to pin the signers. Restart the server.
 
 To rotate, stop the server and run `rtkd org-root rotate --state-dir DIR`. Pass the `rotation` from signer to signer. Each runs `rtkd org-root sign --key-dir SIGNER` with it on standard input. Once enough have signed, give the signed `rotation` to `rtkd org-root install --state-dir DIR` on standard input and restart the server.

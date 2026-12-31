@@ -506,7 +506,15 @@ async fn a_root_rotates_with_its_signers_and_a_stolen_one_is_given_up_and_pinned
     learns(&publisher, "the compromise", compromised).await;
     // Even with its signers' agreement, no root follows a stolen one by itself.
     let stolen = offline.rotate("next", "thief", &["first", "second"]);
-    assert_eq!(publisher.apply(&stolen[1])["outcome"], "policy-denied");
+    let blocked = publisher.apply(&stolen[1]);
+    assert_eq!(blocked["outcome"], "policy-denied");
+    for detail in [
+        "compromise declaration",
+        "signed rotation",
+        "org-root repin",
+    ] {
+        assert!(blocked.to_string().contains(detail), "{blocked}");
+    }
     // Nobody new is admitted in the org's name.
     let late = Member::new(&provision, &kt);
     late.enroll(&mut org, &running, 5).await;

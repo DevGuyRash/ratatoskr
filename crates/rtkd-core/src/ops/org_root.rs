@@ -88,6 +88,33 @@ pub(super) async fn dispatch(
                 .decode()
                 .map_err(|_| Error::malformed("org root statement"))?;
             let org = statement.org();
+            if let rtk_identity::OrgRootStatement::Rotation { rotation } = &statement {
+                let current = endpoint.org_root(org).await.map_err(domain)?;
+                let step = &rotation.rotation;
+                if let Some(since) = current.compromised_since()
+                    && current.generation().checked_add(1) == Some(step.generation)
+                    && step.issued_at >= since
+                    && rotation.verify(&current).is_ok()
+                {
+                    use rtk_env::log::{Step, note};
+                    note!(
+                        Warn,
+                        Step::Api,
+                        "root compromise covers the proposed rotation, independent pin required",
+                        org,
+                        outcome = Outcome::PolicyDenied
+                    );
+                    return Err(Error::Explained {
+                        outcome: Outcome::PolicyDenied,
+                        reason: format!(
+                            "The root compromise declaration for {org} begins at {} and covers the signed rotation to generation {} dated {}. Admissions stay stale. Compare the replacement fingerprint with the operator separately and run rtkd org-root repin.",
+                            since.rfc3339(),
+                            step.generation,
+                            step.issued_at.rfc3339()
+                        ),
+                    });
+                }
+            }
             endpoint
                 .publish_org_root(&*runtime.sequencer().await?, statement)
                 .await
