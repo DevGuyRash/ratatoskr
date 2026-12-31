@@ -63,7 +63,7 @@ const LOG_PAGE: usize = 128;
 /// How far this broker's clock may have been set back for the journal's times to go on from the
 /// last entry. A last entry later than that was dated by a clock that was wrong, and going on from
 /// it would date everything until then in the future.
-const SET_BACK: rtk_types::DurationMs = rtk_types::DurationMs::from_hours(1);
+const SET_BACK: rtk_types::DurationMs = rtk_types::defaults::CLOCK_LEAD;
 /// The devices of a principal whose admission evidence one peer journal read carries, and that
 /// the principal's home broker checks.
 const EVIDENCE: usize = 8;
@@ -1026,9 +1026,7 @@ where
         Some((_, binding, alone)) => alone.then_some(binding.statement.key),
         None => first_spend,
     };
-    let now = entries
-        .last()
-        .map_or(shared.now(), |last| last.sequenced_at.max(shared.now()));
+    let now = shared.now();
     let applied = rtk_identity::history::listed_changes(principal, &base, code, &entries, now)
         .map_err(|error| BrokerError::from_outcome(&error))?;
     let mut applied = applied.into_iter().peekable();

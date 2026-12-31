@@ -1568,9 +1568,17 @@ fn replay(
     let mut entries = entries(ctx.tx, principal, own)?;
     if let Some(event) = extra {
         let last = entries.last();
+        if last.is_some_and(|entry| entry.sequenced_at.is_ahead_of(ctx.now)) {
+            rtk_env::log::note!(
+                Debug,
+                rtk_env::log::Step::Journal,
+                "trial follows the last journal position without adopting its future date",
+                principal
+            );
+        }
         entries.push(JournaledIdentity {
             position: last.map_or(1, |entry| entry.position.saturating_add(1)),
-            sequenced_at: last.map_or(ctx.now, |entry| entry.sequenced_at.max(ctx.now)),
+            sequenced_at: present(&entries, ctx.now),
             event: event.clone(),
         });
     }

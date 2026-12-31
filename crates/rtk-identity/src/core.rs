@@ -271,6 +271,16 @@ pub struct JournalPoint {
 }
 
 impl JournalPoint {
+    /// Two real journal entries are ordered solely by position. An instant with no
+    /// position (a deadline, or an observation outside the journal) still needs time.
+    pub(crate) fn precedes(self, other: Self) -> bool {
+        if matches!(self.position, 0 | u64::MAX) || matches!(other.position, 0 | u64::MAX) {
+            self < other
+        } else {
+            self.position < other.position
+        }
+    }
+
     /// The first point at `at`, before everything the journal sequenced then: where a binding
     /// revocation known only by its time takes effect, so it holds for all of them.
     pub fn first_at(at: Timestamp) -> Self {

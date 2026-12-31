@@ -1580,8 +1580,8 @@ impl ExternalRoleBinding {
         }
         let revoked_at = self
             .revoked
-            .filter(|revoked| sequenced >= *revoked)
-            .map(|revoked| revoked.at);
+            .filter(|revoked| !sequenced.precedes(*revoked))
+            .map(|_| sequenced_at);
         let state = match crate::rotation::classify_statement(
             sequenced_at,
             self.expiry,
@@ -1597,7 +1597,9 @@ impl ExternalRoleBinding {
             crate::rotation::StatementStatus::Valid
                 if sequenced_at < self.initial_validity_start
                     || now < self.initial_validity_start
-                    || self.granted.is_some_and(|granted| sequenced <= granted) =>
+                    || self
+                        .granted
+                        .is_some_and(|granted| !granted.precedes(sequenced)) =>
             {
                 BindingState::Expired
             }

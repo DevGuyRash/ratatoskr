@@ -2647,29 +2647,18 @@ fn what_is_only_stated_counts_by_its_place_whatever_its_date() {
     }
 }
 
-/// The times of everything else still have to run forward: windows are counted by them.
 #[test]
-fn a_journal_whose_deciding_entries_run_backwards_is_refused() {
+fn an_objection_after_a_clock_correction_counts_by_position() {
     let p = Principal::new();
     let change = p.change(1, &[&p.controllers[0]], 20);
     let entries = [
         (500 * HOUR, IdentityEvent::Statement(change.clone())),
         (20 * HOUR, p.veto(&change, &p.controllers[1])),
     ];
-    let journaled: Vec<_> = (1..)
-        .zip(entries)
-        .map(|(position, (sequenced_at, event))| JournaledIdentity {
-            position,
-            sequenced_at: at(sequenced_at),
-            event,
-        })
-        .collect();
-    let read = |now: u64| {
-        let root = Some(&p.root);
-        replay_recoveries(&journaled, p.id, &p.devices, root, WINDOW, at(now * HOUR))
-    };
-    assert!(read(40).is_ok());
-    assert!(read(600).is_err());
+    for now in [40, 600] {
+        let replay = p.replay(&p.set(2), &entries, &[], now * HOUR);
+        assert_eq!(state(&replay, &change), StatementState::Vetoed);
+    }
 }
 
 /// Who was in the set immediately before a recovery may object to it until the window ends, also

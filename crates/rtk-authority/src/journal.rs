@@ -324,10 +324,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         let Some(initial) = self.initial_set(&held, first_code).await? else {
             return Ok(None);
         };
-        // The broker dates an entry after the one before it, and may be a little ahead.
-        let now = entries.last().map_or(self.clock.now(), |last| {
-            last.sequenced_at.max(self.clock.now())
-        });
+        let now = self.clock.now();
         let window = rtk_types::defaults::CONTROLLER_OBJECTION_WINDOW;
         let others = self.devices_of_others(principal, entries).await?;
         let walked = walk(initial, &held, entries, &others, &self.root, now)?;

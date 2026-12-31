@@ -644,6 +644,17 @@ fn has_controller_veto(
     Ok(false)
 }
 
+fn objection_interval(sequenced: JournalPoint, end: Timestamp) -> Range<Timestamp> {
+    // Replay already excludes earlier journal positions. The broker may have
+    // corrected its clock between the proposal and the objection.
+    let start = if sequenced.position == u64::MAX {
+        sequenced.at
+    } else {
+        Timestamp::UNIX_EPOCH
+    };
+    start..end
+}
+
 fn has_authority_veto(
     principal: PrincipalId,
     change_digest: [u8; 32],
@@ -899,7 +910,7 @@ pub fn evaluate_controller_change(
         return Err(IdentityError::PolicyDenied);
     }
     let window_ends = objection_window_end(sequenced_at, objection_window)?;
-    let window = sequenced_at..window_ends;
+    let window = objection_interval(sequenced, window_ends);
     let current_veto = if set.is_single_key() {
         has_authority_veto(owner, change_digest, authority_veto, now, &window)
     } else {
@@ -1065,7 +1076,7 @@ pub fn evaluate_high_risk_statement(
         return Err(IdentityError::PolicyDenied);
     }
     let window_ends = objection_window_end(sequenced_at, objection_window)?;
-    let window = sequenced_at..window_ends;
+    let window = objection_interval(sequenced, window_ends);
     let vetoed = if set.is_single_key() {
         has_authority_veto(owner, digest, authority_veto, now, &window)
     } else {
