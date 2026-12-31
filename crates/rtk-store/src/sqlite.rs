@@ -699,7 +699,12 @@ fn medium(error: &rusqlite::Error) -> Option<Medium> {
     let code = error.sqlite_error().map_or(0, |e| e.extended_code.get());
     let fault = match error.sqlite_error_code()? {
         ErrorCode::DiskFull => {
-            rtk_env::note!(Error, Step::Storage, "the disk or quota of a database is full", code);
+            rtk_env::note!(
+                Error,
+                Step::Storage,
+                "the disk or quota of a database is full",
+                code
+            );
             Medium::Full
         }
         ErrorCode::ReadOnly => {
@@ -707,7 +712,12 @@ fn medium(error: &rusqlite::Error) -> Option<Medium> {
             Medium::ReadOnly
         }
         ErrorCode::SystemIoFailure => {
-            rtk_env::note!(Error, Step::Storage, "the disk of a database reported a fault", code);
+            rtk_env::note!(
+                Error,
+                Step::Storage,
+                "the disk of a database reported a fault",
+                code
+            );
             Medium::Failing
         }
         ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase => {

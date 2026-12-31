@@ -34,6 +34,8 @@ async fn startup_observes_durability_and_refuses_cleartext_or_same_cluster_indep
         .unwrap();
     assert_eq!(primary.durability(), Durability::Standalone);
     primary.ensure_e1_available().await.unwrap();
+    // The disposable cluster runs without fsync, and the broker can say so.
+    assert!(!primary.inspect_topology().await.unwrap().flushes);
     // An offline physical standby still counts. Removing the slot afterwards
     // must not make a restart silently advertise a standalone deployment.
     let admin = cluster.connect(&db).await;
@@ -120,7 +122,8 @@ async fn startup_observes_durability_and_refuses_cleartext_or_same_cluster_indep
         Topology {
             server_major: 16,
             synchronous_commit: "on".into(),
-            synchronous_standby_names: "ANY 1 (s1,s2)".into()
+            synchronous_standby_names: "ANY 1 (s1,s2)".into(),
+            flushes: true,
         }
         .durability(),
         Durability::AsyncOnly

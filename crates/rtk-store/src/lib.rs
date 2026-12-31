@@ -209,11 +209,17 @@ impl HasOutcome for StoreError {
 pub enum Medium {
     #[error("The disk with this data is full, or its quota is used up. Free some space first.")]
     Full,
-    #[error("This data cannot be written. Check its owner, and whether the disk is mounted read-only: some systems do that after a fault.")]
+    #[error(
+        "This data cannot be written. Check its owner, and whether the disk is mounted read-only: some systems do that after a fault."
+    )]
     ReadOnly,
-    #[error("The disk reported a fault while this data was read or written. Check the disk and the system's log before you go on.")]
+    #[error(
+        "The disk reported a fault while this data was read or written. Check the disk and the system's log before you go on."
+    )]
     Failing,
-    #[error("The file with this data is damaged. Keep it as it is, check the disk, and restore a backup.")]
+    #[error(
+        "The file with this data is damaged. Keep it as it is, check the disk, and restore a backup."
+    )]
     Damaged,
 }
 
