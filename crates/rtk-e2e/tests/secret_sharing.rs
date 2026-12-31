@@ -1526,8 +1526,9 @@ async fn revoked_at_its_issuer() {
         let request = SecretRequest { handle };
         match agent.daemon.call::<ops::SecretGet>(&request).await.reply {
             Reply::Completed { result } => {
-                let labels = result.handle.decode().unwrap().labels();
-                labels
+                let shown = result.handle.decode().unwrap();
+                shown
+                    .labels()
                     .iter()
                     .any(|label| label == rtk_secrets::labels::ISSUER_CONFIRMED)
             }

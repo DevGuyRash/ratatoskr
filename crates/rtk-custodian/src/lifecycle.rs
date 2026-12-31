@@ -412,7 +412,6 @@ impl Custodian {
                 Some(format!("{}: adapter {}", clause.name, review_label(review)))
             })
             .collect();
-        labels.extend(rtk_secrets::labels::readable(policy.reveal));
         labels.extend(authority_ceiling(policy, state.issuer_scopes.get(&version)));
         labels.extend(crate::adapter::slack_sockets::labels(&policy.uses));
         let low = |ledger: &rtk_secrets::ledger::LeakageLedger| {
