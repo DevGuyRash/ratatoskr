@@ -1853,6 +1853,7 @@ fn feed_page(
             prev_hash: entry.prev_hash(),
             notice: Some(notice),
             proof,
+            compacted: None,
         })],
     }
 }
@@ -2535,6 +2536,33 @@ async fn nothing_passes_a_hidden_message_that_left_already() {
     let sent = common::exported_messages(&ahead.bob, ahead.space).await;
     assert!(sent.is_empty());
     ahead.a.close().await;
+}
+
+/// Bob deletes something for himself while a burn ahead of the log holds back what he wrote. The keys
+/// that sealed what he deleted are renewed at once (§8.1), whether or not the text was sealed already,
+/// and the text keeps waiting. It would otherwise hold the renewal up for as long as a day.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn keys_are_renewed_ahead_of_a_hidden_message() {
+    for (seed, sealed) in [(232, true), (234, false)] {
+        let ahead = Ahead::new(seed).await;
+        let endpoint = &ahead.bob.endpoint;
+        let made = ahead.write("made of it", true, false).await;
+        if sealed {
+            ahead.seal().await;
+        }
+        ahead.burn().await;
+        assert!(endpoint.outbox_batch(16).await.unwrap().is_empty());
+        endpoint.burn_local(ahead.own).await.unwrap();
+        endpoint.outbox_batch(16).await.unwrap();
+        let exported = common::exported_items(&ahead.bob, ahead.space).await;
+        assert!(matches!(
+            &exported[..],
+            [rtk_proto::BundleItem::SignedCommit(_)]
+        ));
+        let status = endpoint.outbox_status(made).await.unwrap();
+        assert_eq!(status, rtk_sdk::OutboxStatus::Queued);
+        ahead.a.close().await;
+    }
 }
 
 /// Bob quotes a message and then closes the space, while a burn of that message is ahead of the log. The

@@ -1124,6 +1124,24 @@ impl ApplyTxn for SqliteApplyTxn {
     async fn ciphertext(&mut self, seq: Seq) -> StoreResult<Option<Vec<u8>>> {
         read_ciphertext(&mut self.session, space_scope(self.head.scope)?, seq).await
     }
+    async fn replace_ciphertext(&mut self, seq: Seq, item: Vec<u8>) -> StoreResult<()> {
+        let scope = self.head.scope;
+        self.session
+            .call(move |db| {
+                db.execute(
+                    "UPDATE space_log SET ciphertext=?3 WHERE space_id=?1 AND seq=?2 AND burned=0",
+                    params![
+                        space_scope(scope)?.as_bytes(),
+                        u64_i64(seq.0, "log sequence")?,
+                        item
+                    ],
+                )
+                .map(drop)
+                .map_err(sqlite_error)
+            })
+            .await
+    }
+
     async fn burn_ciphertext(&mut self, seq: Seq) -> StoreResult<()> {
         let scope = self.head.scope;
         self.session

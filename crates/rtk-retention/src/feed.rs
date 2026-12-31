@@ -45,7 +45,11 @@ pub struct BurnFeedRecord {
     pub head: JournalHead,
     pub prev_hash: rtk_proto::EntryHash,
     pub notice: Option<rtk_proto::BurnNotice>,
+    /// What shows that the burn was authorized. None once its tombstone was reduced.
     pub proof: Option<(Signed<rtk_proto::Tombstone>, rtk_proto::SignedAnnotation)>,
+    /// The tombstones of a range were reduced here, on the word of every device of the space (§8.6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compacted: Option<Box<(rtk_proto::Compaction, Vec<rtk_proto::CompactSigner>)>>,
 }
 impl Statement for BurnFeedRecord {
     fn statement_class(&self) -> StatementClass {

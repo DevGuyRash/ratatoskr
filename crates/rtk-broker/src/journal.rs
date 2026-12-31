@@ -73,12 +73,12 @@ pub(crate) struct AuthorityData {
     pub(crate) card: Option<crate::authority::StoredCard>,
     pub(crate) credential: Option<rtk_proto::Signed<rtk_proto::PrincipalCredential>>,
     pub(crate) delivery: Option<crate::delivery_outcome::DeliveryHistory>,
-    pub(crate) burn_proof: Option<
-        Box<(
-            rtk_proto::Signed<rtk_proto::Tombstone>,
-            rtk_proto::SignedAnnotation,
-        )>,
-    >,
+    /// The proof of a burn. New entries hold only what [`Burned`] keeps of it; the rest lies beside
+    /// them until the space needs it no more (§8.6), and [`Journals::prove`] puts it here.
+    pub(crate) burn_proof: Option<BurnProof>,
+    pub(crate) burned: Option<crate::compact::Burned>,
+    /// With a compaction: the journal positions of the burns it reduced.
+    pub(crate) reduced: Option<Vec<u64>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -111,6 +111,8 @@ impl Serialize for AuthorityData {
         let legacy = self.legacy_encoding
             && self.appointment.is_none()
             && self.burn_proof.is_none()
+            && self.burned.is_none()
+            && self.reduced.is_none()
             && self.retention.is_none()
             && self.acknowledgments.is_none()
             && self.notice.is_none()
@@ -127,6 +129,8 @@ impl Serialize for AuthorityData {
                 4 + usize::from(self.appointment.is_some())
                     + usize::from(self.retention.is_some())
                     + usize::from(self.acknowledgments.is_some())
+                    + usize::from(self.burned.is_some())
+                    + usize::from(self.reduced.is_some())
                     + usize::from(self.notice.is_some())
                     + usize::from(!self.earlier.is_empty())
                     + usize::from(self.present.is_some())
@@ -148,6 +152,12 @@ impl Serialize for AuthorityData {
         fields.serialize_field("delivery", &self.delivery)?;
         if !legacy {
             fields.serialize_field("burn_proof", &self.burn_proof)?;
+        }
+        if self.burned.is_some() {
+            fields.serialize_field("burned", &self.burned)?;
+        }
+        if self.reduced.is_some() {
+            fields.serialize_field("reduced", &self.reduced)?;
         }
         if !self.earlier.is_empty() {
             fields.serialize_field("earlier", &self.earlier)?;
@@ -187,6 +197,8 @@ impl<'de> Deserialize<'de> for AuthorityData {
                 let mut credential = None;
                 let mut delivery = None;
                 let mut burn_proof = None;
+                let mut burned = None;
+                let mut reduced = None;
                 let mut retention = None;
                 let mut sequenced_at = None;
                 let mut present = None;
@@ -240,6 +252,8 @@ impl<'de> Deserialize<'de> for AuthorityData {
                         "credential" => credential = Some(map.next_value()?),
                         "delivery" => delivery = Some(map.next_value()?),
                         "burn_proof" => burn_proof = Some(map.next_value()?),
+                        "burned" => burned = Some(map.next_value::<Option<_>>()?),
+                        "reduced" => reduced = Some(map.next_value::<Option<_>>()?),
                         "retention" => {
                             let value = map.next_value::<Option<rtk_types::RetentionClass>>()?;
                             if value.is_none() {
@@ -258,9 +272,11 @@ impl<'de> Deserialize<'de> for AuthorityData {
                                     "credential",
                                     "delivery",
                                     "burn_proof",
+                                    "burned",
                                     "earlier",
                                     "notice",
                                     "present",
+                                    "reduced",
                                     "retention",
                                     "sequenced_at",
                                 ],
@@ -268,7 +284,12 @@ impl<'de> Deserialize<'de> for AuthorityData {
                         }
                     }
                 }
+                if matches!(burned, Some(None)) || matches!(reduced, Some(None)) {
+                    return Err(serde::de::Error::custom("empty burn extension"));
+                }
                 Ok(AuthorityData {
+                    burned: burned.flatten(),
+                    reduced: reduced.flatten(),
                     appointment,
                     creator,
                     sequenced_at,
@@ -295,6 +316,13 @@ impl<'de> Deserialize<'de> for AuthorityData {
 struct AuthorityRecord {
     event: AuthorityEvent,
     data: AuthorityData,
+}
+
+pub(crate) fn authority_body(event: &AuthorityEvent, data: AuthorityData) -> BrokerResult<Vec<u8>> {
+    encode(&AuthorityRecord {
+        event: event.clone(),
+        data,
+    })
 }
 
 pub(crate) fn authority_record(body: &[u8]) -> BrokerResult<(AuthorityEvent, AuthorityData)> {
@@ -761,6 +789,63 @@ where
             .await
     }
 
+    /// Commit a burn. Its proof goes beside the entry, so that it can go when every device of the
+    /// space agreed (§8.6). Without `link`, for a message sequenced before links were kept, it stays
+    /// in the entry.
+    pub(crate) async fn commit_burn<V>(
+        &self,
+        lease: SequencerLease,
+        event: &AuthorityEvent,
+        mut data: AuthorityData,
+        link: Option<rtk_proto::ChainLink>,
+        validate: V,
+    ) -> BrokerResult<AppendOutcome>
+    where
+        V: for<'a> FnOnce(&'a mut P::ApplyTxn) -> ApplyFuture<'a> + Send + 'static,
+    {
+        let entry = event.dedup_key()?;
+        let AuthorityEvent::Burn(notice) = event else {
+            return Err(BrokerError::refused(Outcome::Malformed));
+        };
+        // Whatever it burned by, the log told of its receipts if it had got them all.
+        let mut receipts = None;
+        if let Some((published, at, said)) =
+            self.published_receipts(notice.space, notice.seq).await?
+        {
+            data.earlier.push(Placed {
+                decision: None,
+                slot: NoticeSlot {
+                    seq: published.seq,
+                    at,
+                },
+            });
+            data.acknowledgments = Some(said);
+            receipts = Some(published);
+        }
+        if let Some(link) = link
+            && let Some(proof) = data.burn_proof.take()
+        {
+            let proof = crate::compact::Proof {
+                tombstone: proof.0,
+                annotation: proof.1,
+                acknowledgments: data.acknowledgments.take(),
+            };
+            let (bytes, burned) = proof.split(link, receipts)?;
+            let name = rtk_store::Beside {
+                entry,
+                digest: burned.proof,
+            };
+            self.require_serving()?;
+            self.authority
+                .put_beside(event.scope(), name, bytes)
+                .await
+                .map_err(journal_error)?;
+            data.burned = Some(burned);
+        }
+        self.commit_authority_data(lease, event, entry, data, validate)
+            .await
+    }
+
     pub(crate) async fn commit_authority_data<V>(
         &self,
         lease: SequencerLease,
@@ -772,10 +857,7 @@ where
     where
         V: for<'a> FnOnce(&'a mut P::ApplyTxn) -> ApplyFuture<'a> + Send + 'static,
     {
-        let body = encode(&AuthorityRecord {
-            event: event.clone(),
-            data,
-        })?;
+        let body = authority_body(event, data)?;
         self.commit_authority_body(lease, event.scope(), key, body, validate)
             .await
     }
@@ -1674,7 +1756,7 @@ where
         space: SpaceId,
     ) -> rtk_store::StoreResult<()> {
         let scope = Scope::Space(space);
-        let mut slots = ReplaySlots::new();
+        let mut slots = ReplaySlots::default();
         let state = self
             .primary
             .read_register(space, space_state_key())
@@ -1709,6 +1791,9 @@ where
             while cursor.position < end.position {
                 let entries = journal.read_from(scope, cursor.position + 1, 128).await?;
                 let before = cursor.position;
+                if kind == JournalKind::Authority {
+                    crate::compact::collect(journal, scope, &entries, &mut slots.proofs).await?;
+                }
                 for entry in entries
                     .iter()
                     .take_while(|entry| entry.position() <= end.position)
@@ -1744,7 +1829,7 @@ where
                             // Two servers wrote beside each other: a decision that the backup
                             // still had to announce was given this place too.
                             Some(slot) => {
-                                if let Some(held) = slots.get_mut(&slot.seq) {
+                                if let Some(held) = slots.at.get_mut(&slot.seq) {
                                     *held = ReplaySlot::Contested;
                                 }
                             }
@@ -1763,12 +1848,24 @@ where
                     }
                     let (seq, slot) = match kind {
                         JournalKind::Authority => {
-                            let (AuthorityEvent::Burn(notice), data) =
-                                authority_record(entry.body()).map_err(store_invalid)?
-                            else {
-                                continue;
-                            };
-                            let Some(proof) = data.burn_proof else {
+                            let (notice, data) =
+                                match authority_record(entry.body()).map_err(store_invalid)? {
+                                    (AuthorityEvent::Burn(notice), data) => (notice, data),
+                                    (AuthorityEvent::TombstonesCompacted { compaction, .. }, _) => {
+                                        slots.covered = Some(compaction);
+                                        continue;
+                                    }
+                                    _ => continue,
+                                };
+                            let proof = data.burn_proof.or_else(|| {
+                                slots.proofs.get(&notice.seq).map(|proof| {
+                                    Box::new((proof.tombstone.clone(), proof.annotation.clone()))
+                                })
+                            });
+                            let Some(proof) = proof else {
+                                if data.burned.is_some() {
+                                    claim(&mut slots, notice.seq, ReplaySlot::Reduced);
+                                }
                                 continue;
                             };
                             check_burn(scope, &notice, &proof)?;
@@ -2511,6 +2608,8 @@ pub(crate) async fn notice_state(
 /// What the unapplied journal entries say of positions the primary lacks.
 pub(crate) enum ReplaySlot {
     Burn(u64, Box<rtk_proto::SignedHeader>),
+    /// A burn whose tombstone was reduced, so that only the range it lies in accounts for it.
+    Reduced,
     /// The notice of the decision in this entry.
     Notice(Box<JournalEntry>, NoticeSlot),
     /// The receipts that the burn in this entry follows from.
@@ -2520,10 +2619,27 @@ pub(crate) enum ReplaySlot {
     Contested,
 }
 
-pub(crate) type ReplaySlots = BTreeMap<rtk_types::Seq, ReplaySlot>;
+#[derive(Default)]
+pub(crate) struct ReplaySlots {
+    at: BTreeMap<rtk_types::Seq, ReplaySlot>,
+    /// The proofs that still lie beside the burns, by the message they burned.
+    proofs: BTreeMap<rtk_types::Seq, crate::compact::Proof>,
+    /// The last range whose tombstones were reduced. Its sender chains rest on these heads.
+    covered: Option<Box<rtk_proto::Compaction>>,
+}
+
+impl ReplaySlots {
+    pub(crate) fn covered(&self) -> Option<&rtk_proto::Compaction> {
+        self.covered.as_deref()
+    }
+    fn get(&self, seq: &rtk_types::Seq) -> Option<&ReplaySlot> {
+        self.at.get(seq)
+    }
+}
 
 fn claim(slots: &mut ReplaySlots, seq: rtk_types::Seq, slot: ReplaySlot) {
     slots
+        .at
         .entry(seq)
         .and_modify(|held| *held = ReplaySlot::Contested)
         .or_insert(slot);
@@ -2570,7 +2686,9 @@ pub(crate) async fn replay_state(
         return Err(StoreError::EvidenceGap);
     }
     while state.gap.is_none() && state.next_seq < seq {
+        let covered = crate::compact::rest_on_heads(tx, state.next_seq, slots).await?;
         match slots.map(|slots| slots.get(&state.next_seq)) {
+            Some(Some(ReplaySlot::Burn(..) | ReplaySlot::Reduced)) if covered => {}
             Some(Some(ReplaySlot::Burn(epoch, header))) if *epoch == state.epoch => {
                 replay_sender(tx, header, &mut state, slots).await?;
                 if state.gap.is_some() {
@@ -2582,10 +2700,10 @@ pub(crate) async fn replay_state(
                 let said = notice_of(entry.scope(), event, &data)
                     .map_err(store_invalid)?
                     .ok_or(StoreError::EvidenceGap)?;
-                publish_replayed(tx, entry, &mut state, said, data.burn_proof, *slot).await?;
+                publish_replayed(tx, entry, &mut state, said, &data, *slot, slots).await?;
             }
             Some(Some(ReplaySlot::Receipts(entry, slot))) => {
-                publish_receipts(tx, entry, &mut state, *slot).await?;
+                publish_receipts(tx, entry, &mut state, *slot, slots).await?;
             }
             Some(Some(ReplaySlot::Settlement)) => {}
             _ => {
@@ -2706,19 +2824,48 @@ pub(crate) async fn close_at_conflict(
     Ok(())
 }
 
+type Receipts = Vec<rtk_proto::Signed<rtk_proto::Receipt>>;
+type BurnProof = Box<(
+    rtk_proto::Signed<rtk_proto::Tombstone>,
+    rtk_proto::SignedAnnotation,
+)>;
+
+/// What the entry of the burn of `seq` says with its proof, wherever that lies, and the receipts it
+/// follows from. Neither is there any more once the members agreed to do without (§8.6). What lies
+/// beside the journal is read only with the slots.
+fn replayed_proof(
+    seq: rtk_types::Seq,
+    data: &AuthorityData,
+    slots: Option<&ReplaySlots>,
+) -> rtk_store::StoreResult<(Option<BurnProof>, Option<Receipts>)> {
+    if data.burned.is_none() {
+        return Ok((data.burn_proof.clone(), data.acknowledgments.clone()));
+    }
+    let proofs = &slots.ok_or(StoreError::EvidenceGap)?.proofs;
+    Ok(proofs.get(&seq).map_or((None, None), |proof| {
+        (
+            Some(Box::new((
+                proof.tombstone.clone(),
+                proof.annotation.clone(),
+            ))),
+            proof.acknowledgments.clone(),
+        )
+    }))
+}
+
 async fn publish_replayed(
     tx: &mut impl ApplyTxn,
     entry: &JournalEntry,
     state: &mut SpaceState,
     notice: crate::wire::Notice,
-    burn_proof: Option<
-        Box<(
-            rtk_proto::Signed<rtk_proto::Tombstone>,
-            rtk_proto::SignedAnnotation,
-        )>,
-    >,
+    data: &AuthorityData,
     slot: NoticeSlot,
+    slots: Option<&ReplaySlots>,
 ) -> rtk_store::StoreResult<()> {
+    let burn_proof = match &notice {
+        crate::wire::Notice::Burn(burn) => replayed_proof(burn.seq, data, slots)?.0,
+        _ => None,
+    };
     let record = crate::wire::NoticeRecord {
         legacy_encoding: false,
         accepted_at: slot.at,
@@ -2738,12 +2885,23 @@ async fn publish_receipts(
     entry: &JournalEntry,
     state: &mut SpaceState,
     slot: NoticeSlot,
+    slots: Option<&ReplaySlots>,
 ) -> rtk_store::StoreResult<()> {
-    let (_, data) = authority_record(entry.body()).map_err(store_invalid)?;
-    let (Some(proof), Some(acknowledgments)) = (&data.burn_proof, data.acknowledgments) else {
+    let (event, data) = authority_record(entry.body()).map_err(store_invalid)?;
+    let AuthorityEvent::Burn(burn) = event else {
         return Err(StoreError::EvidenceGap);
     };
+    let (Some(proof), Some(acknowledgments)) = replayed_proof(burn.seq, &data, slots)? else {
+        // Everybody has read them and agreed to do without, so their place stays empty. The entry
+        // accounts for it at a change of server.
+        return match data.burned {
+            Some(_) => Ok(()),
+            None => Err(StoreError::EvidenceGap),
+        };
+    };
     let target = proof.0.statement.message_ref().map_err(store_invalid)?;
+    let published = data.burned.and_then(|burned| burned.receipts);
+    let generation = published.map_or(entry.generation(), |published| published.generation);
     let record = crate::wire::NoticeRecord {
         legacy_encoding: false,
         accepted_at: slot.at,
@@ -2755,7 +2913,7 @@ async fn publish_receipts(
         burn_proof: None,
     };
     let key = crate::acknowledgment::notice_key(target).map_err(store_invalid)?;
-    crate::space::replay_notice(tx, entry.generation(), key, state.next_seq, record).await?;
+    crate::space::replay_notice(tx, generation, key, state.next_seq, record).await?;
     state.stamp(slot.at);
     Ok(())
 }
@@ -2793,7 +2951,7 @@ fn apply_replayed<'a, T: ApplyTxn>(
         let digest = said.digest().map_err(store_invalid)?;
         close_at_conflict(tx, &mut state, notice.seq, digest).await?;
         if state.gap.is_none() && state.next_seq == notice.seq {
-            publish_replayed(tx, entry, &mut state, said, data.burn_proof, notice).await?;
+            publish_replayed(tx, entry, &mut state, said, &data, notice, slots.as_deref()).await?;
             state.next_seq.0 = notice.seq.0.checked_add(1).ok_or(StoreError::EvidenceGap)?;
         }
         tx.put_sequenced(
@@ -3046,14 +3204,6 @@ fn apply_with_slots<'a, T: ApplyTxn>(
                 {
                     return Err(StoreError::Refused(Outcome::Malformed));
                 }
-                let digest = rtk_proto::tagged_digest("ratatoskr.broker.receipt", receipt.as_ref())
-                    .map_err(store_invalid)?;
-                tx.put_sequenced(
-                    StateTable::Receipts,
-                    rtk_proto::DedupKey(digest),
-                    store_encode(receipt.as_ref())?,
-                )
-                .await?;
                 crate::reports::keep_burn(tx, *sender, receipt).await
             }
             AuthorityEvent::ViewConsumed { space, counter } => {
@@ -3071,8 +3221,18 @@ fn apply_with_slots<'a, T: ApplyTxn>(
                 // A backup can predate the message itself. Only the next missing
                 // slot can be restored, and only from its matching signed header.
                 // Older targets already contributed to the sender's chain.
-                if state.gap.is_none() && notice.seq == state.next_seq {
-                    match &data.burn_proof {
+                let proof = data.burn_proof.as_deref().cloned().or_else(|| {
+                    let proof = slots.as_ref()?.proofs.get(&notice.seq)?;
+                    Some((proof.tombstone.clone(), proof.annotation.clone()))
+                });
+                if state.gap.is_none()
+                    && notice.seq == state.next_seq
+                    && crate::compact::rest_on_heads(tx, notice.seq, slots.as_deref()).await?
+                {
+                    state.next_seq.0 =
+                        notice.seq.0.checked_add(1).ok_or(StoreError::EvidenceGap)?;
+                } else if state.gap.is_none() && notice.seq == state.next_seq {
+                    match &proof {
                         Some(proof) if proof.1.statement.epoch == state.epoch => {
                             check_burn(tx.head().scope, notice, proof)?;
                             replay_sender(
@@ -3090,8 +3250,13 @@ fn apply_with_slots<'a, T: ApplyTxn>(
                         _ => state.missing(slots.as_deref())?,
                     }
                 }
-                if let Some(proof) = &data.burn_proof {
-                    state.stamp(proof.0.statement.time);
+                let ended = data
+                    .burned
+                    .as_ref()
+                    .map(|burned| burned.time)
+                    .or(data.burn_proof.as_ref().map(|proof| proof.0.statement.time));
+                if let Some(ended) = ended {
+                    state.stamp(ended);
                 }
                 tx.put_sequenced(
                     StateTable::Registers,
@@ -3099,21 +3264,28 @@ fn apply_with_slots<'a, T: ApplyTxn>(
                     store_encode(&state)?,
                 )
                 .await?;
-                let ended = data
-                    .burn_proof
-                    .as_ref()
-                    .map(|proof| proof.0.statement.time)
-                    .or(data.sequenced_at)
-                    .unwrap_or_default();
+                if let Some(burned) = &data.burned {
+                    crate::compact::burned(tx, notice.seq, entry.dedup_key(), burned).await?;
+                }
+                let ended = ended.or(data.sequenced_at).unwrap_or_default();
                 tx.put_sequenced(
                     StateTable::Registers,
                     crate::blob::burned_at(notice.seq),
                     store_encode(&ended)?,
                 )
                 .await?;
+                for key in [
+                    crate::acknowledgment::key(notice.seq),
+                    crate::compact::receipts_key(notice.seq),
+                ] {
+                    tx.delete_sequenced(StateTable::Registers, key).await?;
+                }
                 tx.burn_ciphertext(notice.seq).await?;
                 crate::posts::burned(tx, notice.seq).await?;
                 tx.put(burn_key(notice.seq), store_encode(notice)?).await
+            }
+            AuthorityEvent::TombstonesCompacted { compaction, .. } => {
+                crate::compact::apply(tx, compaction).await
             }
             AuthorityEvent::PolicyGeneration {
                 generation, policy, ..

@@ -1146,12 +1146,12 @@ async fn a_message_in_the_place_of_a_burn_notice_names_the_broker() {
     broker.stop().await;
 }
 
-/// PRD §8.6. A stopped endpoint keeps the header until the operator supplies its signed proof.
+/// PRD §8.6. A daemon reduces what burned to its place and link, where the space chose that.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn monitoring_compact_tombstones_requires_a_covering_checkpoint() {
+async fn a_daemon_compacts_what_burned_in_a_space_that_chose_it() {
     use rtk_sdk::space_management::{PolicyChange, RetentionOptions};
-    let binary = rtk_testkit::bin_path("rtkd", "rtkd");
-    let mut f = Fixture::with_members(2).await;
+    use rtk_types::HasOutcome;
+    let f = Fixture::with_members(2).await;
     let runtime = &f.members[0];
     let (space, info) = runtime.own_space().await.unwrap();
     let owner = runtime.endpoint();
@@ -1192,48 +1192,36 @@ async fn monitoring_compact_tombstones_requires_a_covering_checkpoint() {
         .await
         .unwrap();
     client.synchronize_burns().await.unwrap();
-    let checkpoint = owner.chain_checkpoint(space).await.unwrap();
-    drop(client);
-    for member in f.members.drain(..) {
-        stop(std::sync::Arc::into_inner(member).unwrap()).await;
-    }
-    let state = f.dirs[0].path();
-    let path = state.join("checkpoints.rce");
-    let compact = |proofs: Vec<Signed<rtk_proto::Checkpoint>>| {
-        std::fs::write(&path, rtk_codec::to_vec(&proofs).unwrap()).unwrap();
-        std::process::Command::new(&binary)
-            .args(["compact-tombstones", "--state-dir"])
-            .arg(state)
-            .args(["--space", &space.to_string(), "--checkpoints"])
-            .arg(&path)
-            .output()
+    // The daemon's round does the rest: the owner is the only member, so its own checkpoint covers it.
+    tokio::time::timeout(WAIT, async {
+        while owner.history_entry(target).await.unwrap().is_some() {
+            rtkd_core::identity::maintain(runtime).await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        owner.body(target).await.unwrap_err().outcome(),
+        rtk_types::Outcome::TargetBurned
+    );
+    // The same round tells the server that this device needs no proof any more.
+    let journal = f.dirs[0].path().join("broker").join("authority.db");
+    let beside = || -> i64 {
+        rusqlite::Connection::open(&journal)
+            .unwrap()
+            .query_row("SELECT count(*) FROM journal_beside", [], |row| row.get(0))
             .unwrap()
     };
-    let refused = compact(vec![]);
-    assert!(!refused.status.success(), "{refused:?}");
-    let before = team::open_runtime(state).await;
-    assert!(
-        before
-            .endpoint()
-            .history_entry(target)
-            .await
-            .unwrap()
-            .is_some()
-    );
-    stop(before).await;
-    let done = compact(vec![checkpoint]);
-    assert!(done.status.success(), "{done:?}");
-    assert_eq!(serde_json::from_slice::<usize>(&done.stdout).unwrap(), 1);
-    let after = team::open_runtime(state).await;
-    assert!(
-        after
-            .endpoint()
-            .history_entry(target)
-            .await
-            .unwrap()
-            .is_none()
-    );
-    stop(after).await;
+    tokio::time::timeout(WAIT, async {
+        while beside() != 0 {
+            rtkd_core::identity::maintain(runtime).await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
+    drop(client);
     f.close().await;
 }
 

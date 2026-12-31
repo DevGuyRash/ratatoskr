@@ -2,7 +2,7 @@
 //! store, or for a server on PostgreSQL a second cluster.
 //!
 //! The entries keep their generations, order and hashes, so the heads that witnesses signed before
-//! still name them. The caller switches the configuration afterwards: until then the server's own
+//! still name them. The proofs that lie beside the deletions go along (§8.6). The caller switches the configuration afterwards: until then the server's own
 //! journals are the ones in use, and a move that was interrupted is repeated.
 use crate::{
     BrokerConfig, BrokerError, BrokerResult,
@@ -10,12 +10,13 @@ use crate::{
     place::{self, Standing},
 };
 use rtk_env::log::{Step, note};
-use rtk_proto::BrokerId;
+use rtk_proto::{BrokerId, JournalEntry, Scope};
 use rtk_store::{
-    AppendOutcome, JournalHead, JournalStore, Recovery, SequencerLease, StoreError, inspect_journal,
+    AppendOutcome, Beside, JournalHead, JournalStore, Recovery, SequencerLease, StoreError,
+    inspect_journal,
 };
 use rtk_types::Outcome;
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
 /// How much is read at once.
 const PAGE: (usize, usize) = (256, 1024 * 1024);
@@ -142,11 +143,13 @@ async fn copy_all(
         for scope in old.scopes().await? {
             let head = old.head(scope).await?;
             if !inspect_journal(old, scope, 0, Some(head)).await.complete() {
-                return Err(BrokerError::Config(
-                    "this server's own journals are damaged. Nothing was moved".into(),
-                ));
+                return Err(damaged());
             }
+            let reduced = reduced(old, head).await?;
             copy(old, new, head, holder).await?;
+            if !reduced.is_empty() {
+                new.forget_beside(scope, reduced).await?;
+            }
             *count += head.position;
         }
     }
@@ -161,6 +164,65 @@ async fn copy_all(
         evidence = counts[1]
     );
     Ok(counts)
+}
+
+fn damaged() -> BrokerError {
+    BrokerError::Config("this server's own journals are damaged. Nothing was moved".into())
+}
+
+/// The burns of one scope beside which nothing lies any more, because the members agreed to do
+/// without (§8.6). An earlier attempt may have brought them. A proof that is missing for no such
+/// reason is damage: whoever still needs it could not check that deletion.
+async fn reduced(journal: &impl JournalStore, end: JournalHead) -> BrokerResult<Vec<Beside>> {
+    let mut missing = BTreeMap::new();
+    let mut reduced = Vec::new();
+    let mut from = 1;
+    while from <= end.position {
+        let page = journal.read_page(end.scope, from, PAGE.0, PAGE.1).await?;
+        for (at, name, bytes) in beside(journal, end.scope, &page).await? {
+            match bytes {
+                Some(bytes) if rtk_crypto::sha256(&bytes) != name.digest => return Err(damaged()),
+                Some(_) => {}
+                None => {
+                    missing.insert(at, name);
+                }
+            }
+        }
+        for at in page.iter().flat_map(crate::compact::reduced_by) {
+            reduced.extend(missing.remove(&at));
+        }
+        let Some(last) = page.last() else {
+            return Err(damaged());
+        };
+        from = last.position() + 1;
+    }
+    match missing.is_empty() {
+        true => Ok(reduced),
+        false => Err(damaged()),
+    }
+}
+
+/// What lies beside the burns among `entries`, each with the position of its entry.
+async fn beside(
+    journal: &impl JournalStore,
+    scope: Scope,
+    entries: &[JournalEntry],
+) -> BrokerResult<Vec<(u64, Beside, Option<Vec<u8>>)>> {
+    let names: Vec<_> = entries
+        .iter()
+        .filter_map(|entry| Some((entry.position(), crate::compact::name_of(entry)?)))
+        .collect();
+    if names.is_empty() {
+        return Ok(Vec::new());
+    }
+    let found = journal
+        .beside(scope, names.iter().map(|(_, name)| *name).collect())
+        .await?;
+    Ok(names
+        .into_iter()
+        .zip(found)
+        .map(|((at, name), bytes)| (at, name, bytes))
+        .collect())
 }
 
 fn foreign() -> BrokerError {
@@ -195,6 +257,12 @@ async fn copy(
             .await?;
         if page.is_empty() {
             return Err(changed());
+        }
+        // Before the entries, as they were written first.
+        for (_, name, bytes) in beside(old, end.scope, &page).await? {
+            if let Some(bytes) = bytes {
+                new.put_beside(end.scope, name, bytes).await?;
+            }
         }
         for entry in page {
             let lease = SequencerLease::new(entry.generation(), holder);

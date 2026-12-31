@@ -156,6 +156,9 @@ pub mod ops {
     pub const SEND_CHILD: &str = "send.child";
     /// [`RelayedSend`](super::RelayedSend).
     pub const SEND_RELAYED: &str = "send.relayed";
+    /// Submit a membership commit from a bundle for the member that made it:
+    /// [`RelayedCommit`](super::RelayedCommit).
+    pub const COMMIT_RELAYED: &str = "commit.relayed";
     /// [`SpaceSearch`](super::SpaceSearch).
     pub const SPACE_SEARCH: &str = "space.search";
     /// [`SpaceSearchResults`](super::SpaceSearchResults).
@@ -172,8 +175,6 @@ pub mod ops {
     pub const BLOB_CHUNK: &str = "blob.chunk";
     /// [`BlobDelete`](crate::blob::BlobDelete).
     pub const BLOB_DELETE: &str = "blob.delete";
-    /// [`BlobExpire`](crate::blob::BlobExpire).
-    pub const BLOB_EXPIRE: &str = "blob.expire";
     pub const NOTIFY_DECLARE: &str = "authority.notify-declare";
     pub const MEMBER_HOOK: &str = "authority.member-hook";
     pub const MEMBER_HOOK_STATUS: &str = "authority.member-hook-status";
@@ -796,6 +797,24 @@ pub struct RelayedSend {
     pub credential: Signed<rtk_proto::PrincipalCredential>,
 }
 
+/// A membership commit another member made while offline and put in a bundle (§5.1), as
+/// [`RelayedSend`] brings a send. Its admission is checked as if its committer had sent it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayedCommit {
+    /// The commit with whom it adds and removes, as the committer wrote and signed it.
+    pub commit: Signed<MembershipCommit>,
+    /// The committer device's certificate.
+    pub certificate: Signed<rtk_proto::DeviceCertificate>,
+    /// The committer principal's credential.
+    pub credential: Signed<rtk_proto::PrincipalCredential>,
+}
+
+impl rtk_proto::Statement for MembershipCommit {
+    fn statement_class(&self) -> rtk_crypto::StatementClass {
+        rtk_crypto::StatementClass::new("ratatoskr.bundle.commit", rtk_crypto::KeyClass::Device)
+    }
+}
+
 /// Search the posts of a transparent space at the broker (§6.10, §13.1). The broker reads the
 /// query. A sealed space answers as one that does not exist.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1413,6 +1432,7 @@ frame_body!(Readmitters, caps::SIGNATURE_BINDING, ops::READMITTERS);
 frame_body!(SpaceLeave, caps::SIGNATURE_BINDING, ops::LEAVE);
 frame_body!(ChildSend, caps::SIGNATURE_BINDING, ops::SEND_CHILD);
 frame_body!(RelayedSend, caps::SIGNATURE_BINDING, ops::SEND_RELAYED);
+frame_body!(RelayedCommit, caps::SIGNATURE_BINDING, ops::COMMIT_RELAYED);
 frame_body!(
     SpaceSearchResults,
     caps::SIGNATURE_BINDING,
@@ -2335,6 +2355,9 @@ pub struct MessageRecord {
     pub wake: Option<Outcome>,
     /// Always absent. It stays so that stored records keep their encoding.
     pub post: Option<()>,
+    /// The link of its sender's chain after it, which outlives its header (§8.6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<rtk_proto::ChainLink>,
 }
 
 /// A sequenced MLS commit.

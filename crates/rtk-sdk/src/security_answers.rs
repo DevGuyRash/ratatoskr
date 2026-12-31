@@ -241,8 +241,23 @@ impl Endpoint {
     /// Every readable ledger entry that took the message out of the group: the
     /// message itself, a range of its thread that includes it, or the whole space (§7.10).
     pub async fn message_disclosures(&self, message: MessageRef) -> Result<DisclosureAnswer> {
-        self.run(move |ctx| Self::message_disclosures_in(ctx, message))
-            .await
+        use crate::receive::Erasure;
+        self.run(move |ctx| {
+            let mut answer = Self::message_disclosures_in(ctx, message)?;
+            let held = crate::receive::held(ctx.tx, message)?;
+            let erased = match crate::receive::erasure_of(ctx, &held)? {
+                Erasure::Held => None,
+                Erasure::Burned => Some(rtk_retention::limits::EPOCH_CURRENT),
+                Erasure::Erased => Some(rtk_retention::limits::EPOCH_OVER),
+            };
+            let provisions = rtk_retention::limits::BurnProvision::ALL;
+            answer
+                .limits
+                .extend(provisions.map(|provision| provision.line()));
+            answer.limits.extend(erased.map(str::to_owned));
+            Ok(answer)
+        })
+        .await
     }
 
     pub(crate) fn message_disclosures_in(

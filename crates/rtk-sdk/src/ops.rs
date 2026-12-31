@@ -178,26 +178,62 @@ impl Drop for StandingNotice {
     }
 }
 
-fn plain_notice(header: &rtk_proto::PublicHeader, body: &SealedBody) -> bool {
+/// Whether a notice can be handed to somebody who comes later. What it names beside its text goes
+/// along: other messages by their references, which open nothing, and files by their keys, whose bytes
+/// the server gives only to whoever was there. A quote would show what was said before, and the key of
+/// a file with an end of its own would outlast that end (§7.9).
+fn can_be_handed(header: &rtk_proto::PublicHeader, body: &SealedBody) -> bool {
     header.kind == Kind::Notice
-        && header.audience == rtk_proto::Audience::ThreadSubscribers
         && matches!(body.payload, Payload::Notice(_))
-        && body.mentions.is_empty()
-        && body.attachments.is_empty()
         && body.quote.is_none()
         && body.effect_key.is_none()
-        && body.refs.is_empty()
-        && body.reply_to.is_none()
-        && body.lineage.derived_from.is_empty()
+        && !body.has_timed_attachments()
 }
 
-pub(crate) fn standing_notices(ctx: &Ctx<'_>, space: SpaceId) -> Result<Vec<StandingNotice>> {
+fn is_addressed(header: &rtk_proto::PublicHeader, to: PrincipalId) -> bool {
+    match &header.audience {
+        rtk_proto::Audience::ThreadSubscribers => true,
+        rtk_proto::Audience::Principals(named) => named.contains(&to),
+    }
+}
+
+/// How many notices that are in force a newcomer was not given, and until when the last one is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct LeftOut {
+    count: u32,
+    until: Timestamp,
+}
+
+/// [`LeftOut`] of this device, by space.
+const LEFT_OUT: &str = "standing-notices-left-out";
+
+/// The notices in force that `to` is addressed by, and what of them cannot be handed over.
+pub(crate) fn standing_notices(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    to: PrincipalId,
+) -> Result<(Vec<StandingNotice>, Option<LeftOut>)> {
     let mut notices = Vec::new();
+    let mut left_out: Option<LeftOut> = None;
     for notice in active_notices(ctx, space)? {
         let held = receive::held(ctx.tx, notice.message)?;
         let plaintext = receive::held_plaintext(ctx.tx, &held)?;
         let body = crate::store::stored_body(&plaintext)?;
-        if plain_notice(&held.header.statement, &body) {
+        if !is_addressed(&held.header.statement, to) {
+            continue;
+        }
+        if crate::burn::redacted(ctx.tx, notice.message)?
+            || !can_be_handed(&held.header.statement, &body)
+        {
+            let before = left_out.unwrap_or(LeftOut {
+                count: 0,
+                until: notice.expiry,
+            });
+            left_out = Some(LeftOut {
+                count: before.count.saturating_add(1),
+                until: before.until.max(notice.expiry),
+            });
+        } else {
             notices.push(StandingNotice {
                 author: held.sender,
                 header: held.header,
@@ -206,7 +242,24 @@ pub(crate) fn standing_notices(ctx: &Ctx<'_>, space: SpaceId) -> Result<Vec<Stan
             });
         }
     }
-    Ok(notices)
+    Ok((notices, left_out))
+}
+
+/// Keep how many notices this device was not given, to say so (§14.7).
+pub(crate) fn keep_left_out(tx: &Tx<'_>, space: SpaceId, left_out: Option<LeftOut>) -> Result<()> {
+    match left_out {
+        Some(left_out) => {
+            rtk_env::log::note!(
+                Info,
+                rtk_env::log::Step::Admission,
+                "some standing notices were not handed to this device",
+                space,
+                count = u64::from(left_out.count)
+            );
+            tx.put(LEFT_OUT, space.as_bytes(), &left_out)
+        }
+        None => tx.delete(LEFT_OUT, space.as_bytes()),
+    }
 }
 
 pub(crate) fn install_notices(
@@ -215,6 +268,7 @@ pub(crate) fn install_notices(
     commit: Seq,
     notices: &[StandingNotice],
 ) -> Result<()> {
+    let me = ctx.principal()?;
     let mut active = BTreeSet::new();
     for notice in notices {
         let at = crate::sequencer::verify_item(ctx, &notice.annotation)?;
@@ -226,7 +280,8 @@ pub(crate) fn install_notices(
             || at.seq >= commit
             || !active.insert(message)
             || notice.header.digest()? != at.header_digest
-            || !plain_notice(header, &body)
+            || !can_be_handed(header, &body)
+            || !is_addressed(header, me)
             || !crate::facts::load(ctx.tx, notice.author)?.is_some_and(|facts| {
                 facts
                     .keys_of(header.sender_device)
@@ -853,6 +908,7 @@ pub(crate) fn apply_sequenced(
     crate::mention::track(ctx.tx, record.space, header.statement.thread, sender)?;
     crate::custody_evidence::listed(ctx, record.space, message.seq, &body.payload)?;
     crate::derivation::record(ctx, message, sender, body)?;
+    crate::lineage::record(ctx, message, at, &header.statement, body)?;
     if own && !history_only {
         // The copy is sequenced whatever becomes of the note about it, and has to be known here
         // for as long as it is held anywhere.
@@ -3308,10 +3364,20 @@ impl Endpoint {
     /// Burn this endpoint's own copy of a message because its user chose to (§8.2). Everybody else
     /// keeps theirs. Inside the retention floor the copy has to stay
     /// (`burn-conflicts-retention-floor`), or is only hidden until then when its sender chose
-    /// `hide-until-floor` (§8.3).
-    pub async fn burn_own_copy(&self, message: MessageRef) -> Result<()> {
+    /// `hide-until-floor` (§8.3). Returns until when it stays hidden, if it is not gone yet.
+    pub async fn burn_own_copy(&self, message: MessageRef) -> Result<Option<Timestamp>> {
         self.run_changed(move |ctx| {
-            crate::dispatch::retire_local(ctx, message, crate::dispatch::LocalBurn::Own)
+            crate::dispatch::retire_local(ctx, message, crate::dispatch::LocalBurn::Own)?;
+            let held = crate::receive::held(ctx.tx, message)?;
+            if !held.has_content() {
+                return Ok(None);
+            }
+            let record = crate::space::load(ctx.tx, message.space)?;
+            let header = &held.header.statement;
+            let envelope = crate::space_management::message_envelope(ctx.tx, &record, header)?;
+            Ok(Some(
+                envelope.floor_at(held.annotation.statement.delivered_at)?,
+            ))
         })
         .await
     }
@@ -3319,7 +3385,7 @@ impl Endpoint {
     /// Burn this endpoint's own copy of a message (§8.2): its plaintext, flags and index
     /// entries go here and nowhere else.
     pub async fn burn_local(&self, message: MessageRef) -> Result<()> {
-        self.burn_own_copy(message).await
+        self.burn_own_copy(message).await.map(drop)
     }
 
     /// Create a locator for a held message (§6.12): `AEAD(locator_key, {space, kind, seq,
@@ -3584,6 +3650,18 @@ impl Endpoint {
                     }),
                 ),
             )
+        })
+        .await
+    }
+
+    /// How many notices in force in `space` this device was not given when it came, because they quote
+    /// what was said before or have a file that ends by itself. Whoever posted one can post it again.
+    pub async fn notices_left_out(&self, space: SpaceId) -> Result<u32> {
+        self.run(move |ctx| {
+            let left_out = ctx.tx.get::<LeftOut>(LEFT_OUT, space.as_bytes())?;
+            Ok(left_out
+                .filter(|left_out| left_out.until > ctx.now)
+                .map_or(0, |left_out| left_out.count))
         })
         .await
     }
@@ -4135,10 +4213,13 @@ pub(crate) fn reply_state(ctx: &Ctx<'_>, reply: MessageRef) -> Result<ReplyState
         _ => None,
     };
     let sequencer = crate::sequencer::key_at(ctx, target.space, target.seq)?;
-    let relaxed = match &target_held {
-        Some(source) => crate::derivation::relaxed(ctx, target, source.sender, Some(reply.seq))?
-            .map(|policy| policy.quote),
-        None => None,
+    let relaxed = match (&target_held, &target_body) {
+        (Some(source), Some(body)) => {
+            let author = crate::reshare::decides(body, source.sender)?;
+            crate::derivation::relaxed(ctx, target, author, Some(reply.seq))?
+                .map(|policy| policy.quote)
+        }
+        _ => None,
     };
     let rendering = rtk_retention::derivatives::render_quote_with_relaxation(
         rtk_retention::derivatives::QuoteContext {
@@ -4171,9 +4252,9 @@ pub(crate) fn reply_state(ctx: &Ctx<'_>, reply: MessageRef) -> Result<ReplyState
         Ok(rtk_retention::derivatives::QuoteRendering::Hidden(Outcome::TargetBurned)) => {
             ReplyState::TargetBurned
         }
-        Ok(rtk_retention::derivatives::QuoteRendering::Hidden(Outcome::TargetMismatch)) => {
-            ReplyState::TargetMismatch
-        }
+        // A reply that names a later message than itself is refused by the check, not hidden.
+        Ok(rtk_retention::derivatives::QuoteRendering::Hidden(Outcome::TargetMismatch))
+        | Err(rtk_retention::Error::Refused(Outcome::TargetMismatch)) => ReplyState::TargetMismatch,
         Ok(rtk_retention::derivatives::QuoteRendering::Hidden(Outcome::TargetUnavailable)) => {
             ReplyState::TargetUnavailable(None)
         }

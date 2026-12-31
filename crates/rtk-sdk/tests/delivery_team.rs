@@ -2914,7 +2914,7 @@ async fn a_never_uploaded_fork_copy_is_bounded_and_releases_later_sends() {
     assert!(
         team.alice
             .endpoint
-            .complete_fork_attachments(destination, 1, &blobs)
+            .complete_held_files(destination, 1, &blobs)
             .await
             .is_err()
     );
@@ -2922,7 +2922,7 @@ async fn a_never_uploaded_fork_copy_is_bounded_and_releases_later_sends() {
     assert!(
         team.alice
             .endpoint
-            .complete_fork_attachments(destination, 1, &blobs)
+            .complete_held_files(destination, 1, &blobs)
             .await
             .is_err()
     );
@@ -5085,14 +5085,7 @@ async fn delete_forks(case: ForkCase) {
             .global_burn(&team.broker, &team.alice, copy, 2)
             .await;
         endpoint.apply_feeds(feed).await.unwrap();
-        let proof = endpoint.chain_checkpoint(copy.space).await.unwrap();
-        assert_eq!(
-            endpoint
-                .compact_tombstones(copy.space, vec![proof])
-                .await
-                .unwrap(),
-            1
-        );
+        assert_eq!(endpoint.compact_tombstones().await.unwrap(), 1);
         assert!(endpoint.history_entry(copy).await.unwrap().is_none());
     }
     let requested = Arc::new(std::sync::Mutex::new(Vec::new()));

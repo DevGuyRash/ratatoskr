@@ -321,6 +321,19 @@ pub async fn serve_s3(
                                 "200 OK"
                             }
                         }
+                        // Only the one version there is, by its number, and only without a lock.
+                        "DELETE" => {
+                            let (path, version) = path.split_once("?versionId=").unwrap_or((&path, ""));
+                            let named = objects.get(path).is_some_and(|(_, tag)| {
+                                version.is_empty() || version == tag.trim_matches('"')
+                            });
+                            if state.retention.lock().unwrap().contains_key(path) || !named {
+                                "403 Forbidden"
+                            } else {
+                                objects.remove(path);
+                                "204 No Content"
+                            }
+                        }
                         _ => "405 Method Not Allowed",
                     };
                     (status, response_body, tag)

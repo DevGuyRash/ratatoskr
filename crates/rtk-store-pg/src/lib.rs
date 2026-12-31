@@ -1034,7 +1034,7 @@ impl PostgresJournalStore {
             .batch_execute("SELECT pg_advisory_xact_lock(hashtext('rtk-store-pg-schema'))")
             .await
             .map_err(journal_error)?;
-        client.batch_execute("CREATE TABLE IF NOT EXISTS journal_recovery(id INTEGER PRIMARY KEY CHECK(id=1),record BYTEA NOT NULL); CREATE TABLE IF NOT EXISTS journal_pending(scope BYTEA PRIMARY KEY,position BIGINT NOT NULL); CREATE TABLE IF NOT EXISTS journal_heads(scope BYTEA PRIMARY KEY,position BIGINT NOT NULL,generation BIGINT NOT NULL,hash BYTEA NOT NULL,holder_id BYTEA); CREATE TABLE IF NOT EXISTS journal_entries(scope BYTEA NOT NULL,position BIGINT NOT NULL,generation BIGINT NOT NULL,prev_hash BYTEA NOT NULL,dedup_key BYTEA NOT NULL,body BYTEA NOT NULL,hash BYTEA NOT NULL,PRIMARY KEY(scope,position),UNIQUE(scope,dedup_key));").await.map_err(journal_error)?;
+        client.batch_execute("CREATE TABLE IF NOT EXISTS journal_recovery(id INTEGER PRIMARY KEY CHECK(id=1),record BYTEA NOT NULL); CREATE TABLE IF NOT EXISTS journal_pending(scope BYTEA PRIMARY KEY,position BIGINT NOT NULL); CREATE TABLE IF NOT EXISTS journal_heads(scope BYTEA PRIMARY KEY,position BIGINT NOT NULL,generation BIGINT NOT NULL,hash BYTEA NOT NULL,holder_id BYTEA); CREATE TABLE IF NOT EXISTS journal_entries(scope BYTEA NOT NULL,position BIGINT NOT NULL,generation BIGINT NOT NULL,prev_hash BYTEA NOT NULL,dedup_key BYTEA NOT NULL,body BYTEA NOT NULL,hash BYTEA NOT NULL,PRIMARY KEY(scope,position),UNIQUE(scope,dedup_key)); CREATE TABLE IF NOT EXISTS journal_beside(scope BYTEA NOT NULL,dedup_key BYTEA NOT NULL,digest BYTEA NOT NULL,body BYTEA NOT NULL,PRIMARY KEY(scope,dedup_key,digest));").await.map_err(journal_error)?;
         client.commit().await.map_err(journal_failure)
     }
     async fn client(&self) -> StoreResult<Pooled> {
@@ -1073,6 +1073,13 @@ impl PostgresJournalStore {
         })
         .unwrap_or_else(|| Ok(JournalHead::genesis(scope)))
     }
+}
+
+fn beside_names(names: &[rtk_store::Beside]) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
+    names
+        .iter()
+        .map(|name| (name.entry.0.to_vec(), name.digest.to_vec()))
+        .unzip()
 }
 
 impl JournalStore for PostgresJournalStore {
@@ -1345,6 +1352,61 @@ impl JournalStore for PostgresJournalStore {
             ON CONFLICT(scope) DO UPDATE SET position=excluded.position", &[&key,&u64_i64(position, "storage integer")?,&u64_i64(generation.0, "storage integer")?,&entry.hash().0.as_slice()]).await.map_err(journal_error)?;
         client.commit().await.map_err(journal_failure)?;
         Ok(AppendOutcome::Committed(entry.head()))
+    }
+    async fn put_beside(
+        &self,
+        scope: Scope,
+        name: rtk_store::Beside,
+        bytes: Vec<u8>,
+    ) -> StoreResult<()> {
+        self.client()
+            .await?
+            .execute(
+                "INSERT INTO journal_beside VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING",
+                &[
+                    &scope_bytes(scope)?,
+                    &name.entry.0.as_slice(),
+                    &name.digest.as_slice(),
+                    &bytes,
+                ],
+            )
+            .await
+            .map(drop)
+            .map_err(journal_error)
+    }
+    async fn beside(
+        &self,
+        scope: Scope,
+        names: Vec<rtk_store::Beside>,
+    ) -> StoreResult<Vec<Option<Vec<u8>>>> {
+        let (entries, digests) = beside_names(&names);
+        Ok(self
+            .client()
+            .await?
+            .query(
+                "SELECT b.body FROM unnest($2::bytea[],$3::bytea[]) WITH ORDINALITY AS n(entry,digest,at)
+                 LEFT JOIN journal_beside b ON b.scope=$1 AND b.dedup_key=n.entry AND b.digest=n.digest
+                 ORDER BY n.at",
+                &[&scope_bytes(scope)?, &entries, &digests],
+            )
+            .await
+            .map_err(journal_error)?
+            .into_iter()
+            .map(|row| row.get(0))
+            .collect())
+    }
+    async fn forget_beside(&self, scope: Scope, names: Vec<rtk_store::Beside>) -> StoreResult<()> {
+        let (entries, digests) = beside_names(&names);
+        self.client()
+            .await?
+            .execute(
+                "DELETE FROM journal_beside b USING unnest($2::bytea[],$3::bytea[]) AS n(entry,digest)
+                 WHERE b.scope=$1 AND b.dedup_key=n.entry AND b.digest=n.digest",
+                &[&scope_bytes(scope)?, &entries, &digests],
+            )
+            .await
+            .map(drop)
+            .map_err(journal_error)
     }
     fn qualification(&self) -> Qualification {
         self.qualification
@@ -1898,6 +1960,25 @@ impl ApplyTxn for PgApplyTxn {
     }
     async fn ciphertext(&mut self, seq: Seq) -> StoreResult<Option<Vec<u8>>> {
         read_ciphertext(&mut self.client, space_scope(self.head.scope)?, seq).await
+    }
+    async fn replace_ciphertext(&mut self, seq: Seq, item: Vec<u8>) -> StoreResult<()> {
+        let client = self.client.take().ok_or(StoreError::Backend(
+            "primary transaction unavailable".into(),
+        ))?;
+        let result = async {
+            let space = space_scope(self.head.scope)?;
+            let seq = u64_i64(seq.0, "log sequence")?;
+            client
+                .execute(
+                    "UPDATE space_log SET ciphertext=$3 WHERE space_id=$1 AND seq=$2 AND NOT burned",
+                    &[&space_bytes(space), &seq, &item],
+                )
+                .await
+                .map(drop)
+                .map_err(pg_error)
+        }
+        .await;
+        client.finish(&mut self.client, result)
     }
     async fn burn_ciphertext(&mut self, seq: Seq) -> StoreResult<()> {
         let client = self.client.take().ok_or(StoreError::Backend(

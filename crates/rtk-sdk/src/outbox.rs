@@ -411,6 +411,7 @@ pub(crate) fn store(tx: &Tx<'_>, entry: &OutboxEntry) -> Result<()> {
         if matches!(entry.state, EntryState::Accepted { .. }) {
             tx.delete(UPLOADED_TO, &entry.id.0)?;
         }
+        crate::attachment::forget_unsent(tx, entry.space, entry.id)?;
         if entry.meta.kind == Kind::Approval {
             tx.delete(crate::approval::REQUIRED_PROOF, &entry.id.0)?;
         }
@@ -499,6 +500,15 @@ pub(crate) fn forget_body(tx: &Tx<'_>, key: rtk_proto::IdempotencyKey) -> Result
 const LOST_QUOTE: &str = "outbox-lost-quote";
 /// The sequencer that holds the files a waiting message uploaded.
 const UPLOADED_TO: &str = "outbox-uploaded-to";
+
+/// The files the queued message `id` waited with are at the space's server now.
+pub(crate) fn uploaded(ctx: &Ctx<'_>, space: SpaceId, id: OutboxId) -> Result<()> {
+    if ctx.tx.exists(UPLOADED_TO, &id.0)? {
+        return Ok(());
+    }
+    let server = crate::sequencer::key(ctx, space)?;
+    ctx.tx.put(UPLOADED_TO, &id.0, &server)
+}
 
 /// What `entry` quoted, if `header`, which was sequenced, was signed for its body with the excerpt that
 /// `body` does not have any more (§6.7). One that was signed again since says what `body` says.
@@ -1468,9 +1478,12 @@ pub(crate) fn queue_checked(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<O
     // A file of this space that is only shared again moves with it. Any other lies as an upload
     // where this device sent it, and an upload stays behind when the space moves (§18.4).
     let uploads = compose.attachments.iter().any(|file| {
-        file.source
-            .is_none_or(|source| source.space != compose.space)
+        file.unsent.is_none()
+            && file
+                .source
+                .is_none_or(|source| source.space != compose.space)
     });
+    let mut unsent = Vec::new();
     for prepared in compose.attachments {
         if prepared.space != compose.space {
             return Err(Outcome::HeaderMismatch.into());
@@ -1486,6 +1499,9 @@ pub(crate) fn queue_checked(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<O
                 ctx.now,
                 burn_class.hide_until_floor,
             )?;
+        }
+        if let Some(file) = prepared.unsent {
+            unsent.push((prepared.attachment.sealed.ciphertext_hash, file));
         }
         body.attachments.push(prepared.attachment);
     }
@@ -1612,6 +1628,9 @@ pub(crate) fn queue_checked(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<O
     if uploads {
         let server = crate::sequencer::key(ctx, compose.space)?;
         ctx.tx.put(UPLOADED_TO, &id.0, &server)?;
+    }
+    for (hash, file) in &unsent {
+        crate::attachment::keep_unsent(ctx.tx, compose.space, id, hash, file)?;
     }
     let entry = OutboxEntry {
         id,
@@ -2270,6 +2289,32 @@ fn defer_held_prepared(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
     Ok(())
 }
 
+/// The key update after a burn does not wait for what [`source_hidden`] holds back, up to a day: a text
+/// that was sealed and is not at the broker is sealed again behind the update (§8.1).
+fn defer_hidden(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
+    if let Some(entry) = first_hidden(ctx, space)?
+        && matches!(entry.state, EntryState::Prepared { .. })
+        && crate::transmission::can_recall(ctx, &entry)?
+        && !crate::transparent::went_public(ctx, space)?
+    {
+        queue_again(ctx, entry)?;
+    }
+    Ok(())
+}
+
+/// The first open message of `space`, if it waits for a burn that is ahead of the log.
+fn first_hidden(ctx: &Ctx<'_>, space: SpaceId) -> Result<Option<OutboxEntry>> {
+    if !crate::burn_sync::any_waiting(ctx.tx)? {
+        return Ok(None);
+    }
+    Ok(match first_open(ctx, space)? {
+        Some(entry) if matches!(entry.kind, EntryKind::Message) && source_hidden(ctx, &entry)? => {
+            Some(entry)
+        }
+        _ => None,
+    })
+}
+
 pub(crate) fn prepare_entry(
     ctx: &mut Ctx<'_>,
     record: &mut SpaceRecord,
@@ -2329,8 +2374,8 @@ fn prepare_in_order(
         }
     }
     if ctx.tx.exists(
-        crate::derivation::FORK_ATTACHMENTS,
-        &crate::derivation::fork_attachment_key(space, entry.id),
+        crate::derivation::HELD_FILES,
+        &crate::derivation::held_files_key(space, entry.id),
     )? {
         return Ok(false);
     }
@@ -3080,17 +3125,25 @@ fn erase(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
         return Ok(());
     }
     defer_held_prepared(ctx, space)?;
+    defer_hidden(ctx, space)?;
     // Drain earlier sends through the bounded send window before linking the update. Bulk
     // preparation here would encrypt the whole offline backlog inside one send transaction.
     if let Some(entry) = first_open(ctx, space)?
         && (!matches!(entry.state, EntryState::Queued)
-            || !matches!(
-                entry_gate(ctx, &entry)?,
-                SendGate::Paused(_) | SendGate::Waiting(_)
-            ))
+            || !(source_hidden(ctx, &entry)?
+                || matches!(
+                    entry_gate(ctx, &entry)?,
+                    SendGate::Paused(_) | SendGate::Waiting(_)
+                )))
     {
         return Ok(());
     }
+    rtk_env::log::note!(
+        Info,
+        rtk_env::log::Step::Client,
+        "the keys that sealed a burned message are renewed",
+        space
+    );
     let mut record = space::load(ctx.tx, space)?;
     record.erasure_pending = false;
     let header = commit_header(ctx, &mut record)?;
@@ -3280,6 +3333,15 @@ fn sendable<T>(
         }
         if closed(ctx)? {
             continue;
+        }
+        // What waits for a burn is not tried again, so only this read shows that its last try did not
+        // arrive, and that others may go ahead of it.
+        if before_read.is_some()
+            && let Some(entry) = first_hidden(ctx, space.space)?
+            && !session.is_some_and(|reading| reading.reserved.contains(&entry.id))
+            && !crate::transmission::settling(ctx.tx, entry.id)?
+        {
+            crate::transmission::absent(ctx, &entry, before_read)?;
         }
         hold_unsent(ctx, space.space)?;
         // A device-key rotation goes first; a space whose leaf already took the new key waits

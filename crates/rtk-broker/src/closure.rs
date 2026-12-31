@@ -166,7 +166,9 @@ pub(crate) async fn apply(
                 rtk_types::Outcome::Malformed,
             ));
         };
-        crate::journal::replay_sender(tx, &message.header, &mut before, slots).await?;
+        if !crate::compact::rest_on_heads(tx, seq, slots).await? {
+            crate::journal::replay_sender(tx, &message.header, &mut before, slots).await?;
+        }
     }
     if before.gap.is_some() {
         // The close still stands. Its record would lie behind the gap, where no reader gets.

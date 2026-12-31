@@ -278,6 +278,15 @@ fn scope_page(
         .collect()
 }
 
+/// The name of something that lies beside a journal entry and can go while the entry stays (§8.6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct Beside {
+    /// The entry's deduplication key.
+    pub entry: DedupKey,
+    /// The SHA-256 of the content.
+    pub digest: [u8; 32],
+}
+
 /// A storage implementation for an authority or execution-evidence journal.
 ///
 /// Implementations must make `append_cas` durable before returning `Committed`. The caller can
@@ -402,6 +411,34 @@ pub trait JournalStore: Send + Sync {
         dedup_key: DedupKey,
         body: Vec<u8>,
     ) -> impl Future<Output = StoreResult<AppendOutcome>> + Send;
+    /// Keep `bytes` beside the entry they belong to, durable before this returns. Write them before
+    /// the entry, which holds their digest: the chain says what they were, and stays whole when
+    /// they go. Bytes whose entry never came lie there unread.
+    fn put_beside(
+        &self,
+        _scope: Scope,
+        _name: Beside,
+        _bytes: Vec<u8>,
+    ) -> impl Future<Output = StoreResult<()>> + Send {
+        async { Err(StoreError::Refused(Outcome::CapabilityAbsent)) }
+    }
+    /// What lies beside these entries, in this order. None: it is gone, or never came.
+    fn beside(
+        &self,
+        _scope: Scope,
+        _names: Vec<Beside>,
+    ) -> impl Future<Output = StoreResult<Vec<Option<Vec<u8>>>>> + Send {
+        async { Err(StoreError::Refused(Outcome::CapabilityAbsent)) }
+    }
+    /// Remove what lies beside these entries. Safe to repeat, and an error says that some may
+    /// still be there.
+    fn forget_beside(
+        &self,
+        _scope: Scope,
+        _names: Vec<Beside>,
+    ) -> impl Future<Output = StoreResult<()>> + Send {
+        async { Err(StoreError::Refused(Outcome::CapabilityAbsent)) }
+    }
     /// States whether the journal is independent for restore purposes.
     fn qualification(&self) -> Qualification;
 }

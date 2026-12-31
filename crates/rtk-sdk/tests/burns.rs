@@ -888,6 +888,7 @@ async fn never_held_quote_burn(native: Option<bool>) {
                                 prev_hash: entry.prev_hash(),
                                 notice: Some(notice),
                                 proof: None,
+                                compacted: None,
                             },
                             &pki.broker,
                         )

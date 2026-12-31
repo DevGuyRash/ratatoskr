@@ -4,9 +4,13 @@ use std::collections::BTreeSet;
 use crate::endpoint::Ctx;
 use crate::receive::MessageRecord;
 use crate::space::SpaceRecord;
-use crate::store::Tx;
+use crate::store::{Tx, seq_key};
 use crate::{Compose, Result, SdkError};
-use rtk_proto::{HeaderBurnClass, MessageLineage, Payload, SealedBody, TrustFloor};
+use rtk_env::log::{Step, note};
+use rtk_proto::{
+    BurnTriggerClass, HeaderBurnClass, MessageLineage, Payload, PublicHeader, SealedBody,
+    TrustFloor,
+};
 use rtk_types::{BurnClass, BurnTrigger, MessageRef, Outcome, RetentionClass, Timestamp};
 
 /// What `compose` is made of itself. The lineage names the sources of these as well. The target of a
@@ -272,4 +276,199 @@ pub(crate) fn check(
         )?;
     }
     Ok(())
+}
+
+/// The messages that a held one was made of, by the held one.
+const MADE_OF: &str = "made-of";
+/// What was made of a message, by that message and then by what was made.
+const MADE: &str = "made-from";
+
+fn made_key(source: MessageRef, made: MessageRef) -> Vec<u8> {
+    let mut key = seq_key(source.space, source.seq);
+    key.extend_from_slice(&seq_key(made.space, made.seq));
+    key
+}
+
+/// The messages whose content went into `body`. It names two others without taking them in: the
+/// target of a quote, which takes only its excerpt along when it ends (§6.7), and the parent of a
+/// request. What those were made of is named with them. Where the quoted message is not here, nobody
+/// can tell its sources from the rest, and the reply keeps the end in its header.
+fn taken_in(tx: &Tx<'_>, header: &PublicHeader, body: &SealedBody) -> Result<BTreeSet<MessageRef>> {
+    let mut sources = body.lineage.derived_from.clone();
+    if sources.is_empty() || crate::state_control::lasts(&body.payload) {
+        return Ok(BTreeSet::new());
+    }
+    let quoted = body.quote.as_ref().and(body.reply_to);
+    let parent = match header.parent_request {
+        Some(parent) => crate::request::load(tx, header.space, parent)?.map(|held| held.message()),
+        None => None,
+    };
+    for named in [quoted, parent].into_iter().flatten() {
+        if !sources.remove(&named) {
+            continue;
+        }
+        match held(tx, named)?.filter(MessageRecord::has_content) {
+            Some(held) => {
+                for source in crate::receive::held_body(tx, &held)?.lineage.derived_from {
+                    sources.remove(&source);
+                }
+            }
+            None if quoted == Some(named) => return Ok(BTreeSet::new()),
+            None => {}
+        }
+    }
+    Ok(sources)
+}
+
+/// Whether `made` can name `source`, which had ended by then, only because something else that it is
+/// made of once did: a reply that lost its excerpt goes on, and what is made of it holds nothing of the
+/// quoted message. What is not here any more cannot tell.
+fn only_named(tx: &Tx<'_>, sources: &BTreeSet<MessageRef>, source: MessageRef) -> Result<bool> {
+    for other in sources.iter().filter(|other| **other != source) {
+        let Some(held) = held(tx, *other)?.filter(MessageRecord::has_content) else {
+            return Ok(true);
+        };
+        let names = crate::receive::held_body(tx, &held)?.lineage.derived_from;
+        let key = seq_key(other.space, other.seq);
+        if names.contains(&source)
+            && !tx
+                .get::<BTreeSet<MessageRef>>(MADE_OF, &key)?
+                .is_some_and(|taken| taken.contains(&source))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Keep of what `message` was made, so that it ends with that here (§8.8). Its own header can name a
+/// later end where a ceiling came or fell after it was sequenced. Summaries and copies are told of
+/// their sources in their own way ([`crate::derivation`]).
+pub(crate) fn record(
+    ctx: &Ctx<'_>,
+    message: MessageRef,
+    at: Timestamp,
+    header: &PublicHeader,
+    body: &SealedBody,
+) -> Result<()> {
+    if matches!(body.payload, Payload::External(_)) {
+        return Ok(());
+    }
+    let named = taken_in(ctx.tx, header, body)?;
+    let mut sources = BTreeSet::new();
+    let mut over = false;
+    for source in named.iter().copied().filter(|source| *source != message) {
+        // The log is applied in order, so a burn that is known here came before `message`.
+        let ended = ended(ctx.tx, source, &header.kind, at)?;
+        if ended && only_named(ctx.tx, &named, source)? {
+            continue;
+        }
+        over |= ended;
+        sources.insert(source);
+        ctx.tx.put(MADE, &made_key(source, message), &message)?;
+    }
+    if sources.is_empty() {
+        return Ok(());
+    }
+    ctx.tx
+        .put(MADE_OF, &seq_key(message.space, message.seq), &sources)?;
+    if over {
+        crate::dispatch::retire_later(ctx.tx, message)?;
+    }
+    Ok(())
+}
+
+/// Drop what was kept of a message whose content is gone.
+pub(crate) fn forget(tx: &Tx<'_>, message: MessageRef) -> Result<()> {
+    let key = seq_key(message.space, message.seq);
+    let Some(sources) = tx.get::<BTreeSet<MessageRef>>(MADE_OF, &key)? else {
+        return Ok(());
+    };
+    for source in sources {
+        tx.delete(MADE, &made_key(source, message))?;
+    }
+    tx.delete(MADE_OF, &key)
+}
+
+/// Whether something that `message` was made of has ended.
+pub(crate) fn outlived(ctx: &Ctx<'_>, message: MessageRef) -> Result<bool> {
+    let key = seq_key(message.space, message.seq);
+    let Some(sources) = ctx.tx.get::<BTreeSet<MessageRef>>(MADE_OF, &key)? else {
+        return Ok(false);
+    };
+    let Some(held) = held(ctx.tx, message)? else {
+        return Ok(false);
+    };
+    for source in sources {
+        if ended(ctx.tx, source, &held.header.statement.kind, ctx.now)? {
+            note!(
+                Info,
+                Step::Client,
+                "a message ends with what it was made of",
+                space = message.space,
+                seq = message.seq
+            );
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether `source` has ended by `at` for what was made of it, a message of `kind`: by its time, its
+/// ceiling or an explicit burn for everybody. An event that burned the source is no end here: what
+/// was made of it carries that trigger itself, and the event is another one for it. A request goes on
+/// after an explicit burn of what it was made of, because its cancellation closes it.
+fn ended(tx: &Tx<'_>, source: MessageRef, kind: &rtk_types::Kind, at: Timestamp) -> Result<bool> {
+    let notice = crate::facts::burn_notice(tx, source.space, source.seq)?
+        .filter(|notice| notice.header_digest == source.header_digest);
+    Ok(match notice.map(|notice| notice.trigger_class) {
+        Some(BurnTriggerClass::TimeBased | BurnTriggerClass::Ceiling) => true,
+        Some(BurnTriggerClass::Explicit) if *kind != rtk_types::Kind::Request => true,
+        _ => end_of(tx, source)?.is_some_and(|end| end <= at),
+    })
+}
+
+/// When `source` ends by time under the rules that hold now, if it was ever held here.
+fn end_of(tx: &Tx<'_>, source: MessageRef) -> Result<Option<Timestamp>> {
+    let (Some(held), Some(from)) = (held(tx, source)?, crate::space::find(tx, source.space)?)
+    else {
+        return Ok(None);
+    };
+    let class = crate::space_management::source_class(tx, &from, &held)?;
+    let ceiling = class.retention.ceiling();
+    let timed = class.burn.triggers.triggers().iter();
+    Ok(timed
+        .filter_map(|trigger| match trigger {
+            BurnTrigger::AtTime { at } => Some(*at),
+            BurnTrigger::AfterDuration { after } => Some(class.sequenced_at.saturating_add(*after)),
+            _ => None,
+        })
+        .chain(ceiling.map(|ceiling| class.sequenced_at.saturating_add(ceiling)))
+        .min())
+}
+
+/// `source` ended here. Retire what was made of it and has to end with it, and pass each on.
+pub(crate) fn end_with(
+    ctx: &Ctx<'_>,
+    source: MessageRef,
+    mut ended: impl FnMut(MessageRef) -> Result<()>,
+) -> Result<()> {
+    let prefix = seq_key(source.space, source.seq);
+    let mut after = None;
+    loop {
+        let rows = ctx
+            .tx
+            .scan_after::<MessageRef>(MADE, &prefix, after.as_deref(), 64)?;
+        if rows.is_empty() {
+            return Ok(());
+        }
+        for (key, made) in rows {
+            if outlived(ctx, made)?
+                && crate::dispatch::retire_one(ctx, made, crate::dispatch::LocalBurn::Source)?
+            {
+                ended(made)?;
+            }
+            after = Some(key);
+        }
+    }
 }

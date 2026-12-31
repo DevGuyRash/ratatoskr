@@ -115,7 +115,9 @@ pub(crate) async fn apply(
         if before.next_seq != seq {
             return Err(StoreError::EvidenceGap);
         }
-        replay_sender(tx, &commit.header, &mut before, slots).await?;
+        if !crate::compact::rest_on_heads(tx, seq, slots).await? {
+            replay_sender(tx, &commit.header, &mut before, slots).await?;
+        }
     }
     let mut roster: Roster = tx
         .get_sequenced(Registers, roster_key())

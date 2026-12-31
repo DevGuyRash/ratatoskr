@@ -51,6 +51,12 @@ pub(crate) fn waits(tx: &Tx<'_>, target: MessageRef) -> Result<bool> {
     tx.exists(EVIDENCE, &seq_key(target.space, target.seq))
 }
 
+/// Of the burned message at `key` only its number and link stay (§8.6): its receipts go too.
+pub(crate) fn forget(tx: &Tx<'_>, key: &[u8]) -> Result<()> {
+    tx.delete(EVIDENCE, key)?;
+    tx.delete(ACKNOWLEDGED, key)
+}
+
 fn member_key(space: SpaceId, device: DeviceId) -> Vec<u8> {
     [space.as_bytes().as_slice(), device.as_bytes()].concat()
 }

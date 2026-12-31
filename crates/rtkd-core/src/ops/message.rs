@@ -118,7 +118,12 @@ pub(super) async fn draft(
 
     let has_attachments = !attachments.is_empty();
     let blobs = if !preview && has_attachments {
-        Some(runtime.sequencer_for(input.space).await?)
+        match runtime.sequencer_for(input.space).await {
+            Ok(client) => Some(client),
+            // Local files wait on this device until it is back (§5.1).
+            Err(error) if error.outcome() == Outcome::TargetUnavailable => None,
+            Err(error) => return Err(error),
+        }
     } else {
         None
     };
@@ -140,25 +145,27 @@ pub(super) async fn draft(
             source @ (rtk_api::dto::AttachmentSource::Inline { .. }
             | rtk_api::dto::AttachmentSource::Staged { .. }) => {
                 let reader = super::transfer::reader(context, source, MAX_ATTACHMENT_BYTES).await?;
-                let Some(blobs) = blobs.as_deref() else {
+                if preview {
                     continue;
-                };
+                }
                 endpoint
-                    .prepare_attachment(
+                    .prepare_or_queue_attachment(
                         space,
                         reader,
                         attachment.name,
                         attachment.media_type,
                         MAX_ATTACHMENT_BYTES,
-                        blobs,
+                        blobs.as_deref(),
                     )
                     .await
             }
             rtk_api::dto::AttachmentSource::Stored { message, index } => {
-                let Some(blobs) = blobs.as_deref() else {
+                if preview {
                     copies.push((message, index as usize));
                     continue;
-                };
+                }
+                // Its bytes have to come from the server first.
+                let blobs = runtime.sequencer_for(space).await?;
                 endpoint
                     .copy_stored_attachment(
                         message,
@@ -167,7 +174,7 @@ pub(super) async fn draft(
                         attachment.name,
                         attachment.media_type,
                         MAX_ATTACHMENT_BYTES,
-                        blobs,
+                        blobs.as_ref(),
                     )
                     .await
             }
@@ -401,7 +408,7 @@ pub(super) async fn dispatch(
             {
                 return Ok(answer);
             }
-            endpoint
+            let hidden = endpoint
                 .endpoint()
                 .burn_own_copy(input.message)
                 .await
@@ -409,6 +416,18 @@ pub(super) async fn dispatch(
             context
                 .changes
                 .send_modify(|value| *value = value.wrapping_add(1));
+            // Hidden is not deleted, and the answer may not claim it is (§8.1).
+            if let Some(until) = hidden {
+                return crate::api::reported(
+                    operation,
+                    Outcome::DurablyQueued,
+                    None,
+                    Some(&format!(
+                        "This copy is hidden from now on, and not deleted yet: the space keeps messages until {}. It is deleted then.",
+                        until.rfc3339()
+                    )),
+                );
+            }
             crate::api::completed(
                 operation,
                 rtk_api::dto::MessageRequest {

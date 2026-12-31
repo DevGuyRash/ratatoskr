@@ -926,17 +926,6 @@ enum Command {
         web_session_state: Option<PathBuf>,
     },
     ExtHost,
-    /// Compact burned headers after every current member has signed the same checkpoint.
-    /// The server and any journal partners retain deleted headers without message text.
-    #[cfg(any(unix, windows))]
-    CompactTombstones {
-        #[arg(long)]
-        state_dir: PathBuf,
-        #[arg(long)]
-        space: rtk_types::SpaceId,
-        #[arg(long)]
-        checkpoints: PathBuf,
-    },
     /// Read the signed metadata-only audit stream from operator-owned broker state.
     AuditLog {
         #[arg(long)]
@@ -1719,27 +1708,6 @@ fn execute(cli: Cli) -> Result<()> {
             .await;
             let stopped = supervisor.shutdown().await;
             result.and(stopped)
-        }),
-        #[cfg(any(unix, windows))]
-        Command::CompactTombstones {
-            state_dir,
-            space,
-            checkpoints,
-        } => runtime()?.block_on(async {
-            if std::fs::metadata(&checkpoints)?.len() > rtk_proto::MAX_FRAME_LEN as u64 {
-                return Err(Error::refused(Outcome::Malformed, "checkpoint input size"));
-            }
-            let checkpoints = rtk_codec::from_slice(&std::fs::read(checkpoints)?)
-                .map_err(|_| Error::refused(Outcome::Malformed, "covering checkpoints"))?;
-            let endpoint = rtkd_core::endpoint::EndpointRuntime::open(&state_dir).await?;
-            let count = endpoint
-                .endpoint()
-                .compact_tombstones(space, checkpoints)
-                .await
-                .map_err(|e| Error::refused(e.outcome(), "tombstone compaction"));
-            endpoint.stop_monitoring().await;
-            serde_json::to_writer(std::io::stdout().lock(), &count?)
-                .map_err(|_| Error::refused(Outcome::Failed, "compaction output"))
         }),
         Command::AuditLog {
             database,

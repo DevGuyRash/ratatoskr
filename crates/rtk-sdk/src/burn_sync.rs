@@ -830,7 +830,17 @@ impl BrokerClient {
                         } else if let Some(notice) = &record.notice {
                             // Legacy proof-less burns and messages never held are notices,
                             // never deletion authority. They cannot stall the ordered pass.
-                            crate::facts::record_burn_notice_only(ctx, notice)?;
+                            if proof.is_some() || !crate::compaction::wait_for_word(ctx, notice)? {
+                                crate::facts::record_burn_notice_only(ctx, notice)?;
+                            }
+                        }
+                        if let Some(compacted) = &record.compacted {
+                            let (compaction, signers) = compacted.as_ref();
+                            if let Err(outcome) =
+                                crate::compaction::settle(ctx, space, compaction, signers)?
+                            {
+                                return Ok(Err(outcome));
+                            }
                         }
                     }
                     if coverage == Coverage::Closed

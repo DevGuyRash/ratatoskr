@@ -505,8 +505,11 @@ pub(crate) async fn handle(
             .await
             .map_err(domain)?;
     }
-    if event.old.is_some() {
-        share_renames(runtime, &authority).await?;
+    // The name is changed. What the spaces do not hear now, they hear with the next upkeep.
+    if event.old.is_some()
+        && let Err(error) = share_renames(runtime, &authority).await
+    {
+        tracing::warn!(target: "rtk_service", %error, "local rename notices await publication");
     }
     event
         .new

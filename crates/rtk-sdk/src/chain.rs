@@ -105,6 +105,11 @@ pub(crate) fn heads(tx: &Tx<'_>, space: SpaceId) -> Result<Vec<ChainHead>> {
     Ok(heads)
 }
 
+/// The position this device's chains of `space` start at: it holds what came after.
+pub(crate) fn began_at(tx: &Tx<'_>, space: SpaceId) -> Result<Seq> {
+    Ok(tx.get(START, space.as_bytes())?.unwrap_or(Seq(0)))
+}
+
 /// The chain heads of a space after everything up to `position` and nothing later, or `None` when
 /// this device was not there or no longer remembers.
 pub(crate) fn heads_at(
@@ -113,7 +118,7 @@ pub(crate) fn heads_at(
     position: Seq,
 ) -> Result<Option<Vec<ChainHead>>> {
     let cursor = crate::space::load(tx, space)?.cursor;
-    let start = tx.get::<Seq>(START, space.as_bytes())?.unwrap_or(Seq(0));
+    let start = began_at(tx, space)?;
     if position > cursor || position < start {
         return Ok(None);
     }

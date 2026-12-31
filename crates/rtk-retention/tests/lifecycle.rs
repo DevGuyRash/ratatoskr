@@ -269,6 +269,7 @@ fn member_burn_projection_refuses_a_generation_rollback_at_the_next_position() {
         prev_hash: EntryHash::GENESIS,
         notice: None,
         proof: None,
+        compacted: None,
     };
     let mut feed = BurnFeed::new(space());
     feed.apply_record(
@@ -288,6 +289,7 @@ fn member_burn_projection_refuses_a_generation_rollback_at_the_next_position() {
         prev_hash: first.head.hash,
         notice: None,
         proof: None,
+        compacted: None,
     };
     assert!(
         feed.apply_record(
@@ -337,6 +339,7 @@ fn member_burn_projection_authenticates_links_and_never_turns_a_notice_into_dele
             prev_hash: entry.prev_hash(),
             notice: Some(notice),
             proof: Some((tombstone, f.annotation.clone())),
+            compacted: None,
         },
         &f.broker,
     )

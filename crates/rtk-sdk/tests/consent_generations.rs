@@ -1029,9 +1029,18 @@ async fn words_sent_under_a_refusal_stay_closed_after_a_widening() {
         &bob,
         rtk_proto::ControllerStatementBody::DerivativeRelax {
             target: closed[0],
-            policy: Default::default(),
+            policy: rtk_proto::DerivativePolicy {
+                webhook: DerivativeValue::Allow,
+                ..Default::default()
+            },
         },
     );
+    let delivers = async |message| {
+        let consent = alice.endpoint.webhook_consent(message).await;
+        consent.map_err(|error| error.outcome())
+    };
+    let denied = Err(rtk_types::Outcome::PolicyDenied);
+    assert_eq!(delivers(closed[0]).await, denied);
     common::consent::submits(&bob, &b, exception).await;
     // An unreadable decision sorts before the valid exception. Keep it for repair.
     let db = rusqlite::Connection::open(&bob.db).unwrap();
@@ -1051,6 +1060,9 @@ async fn words_sent_under_a_refusal_stay_closed_after_a_widening() {
     assert!(kept);
     says("after the exception").await;
     assert_eq!(quotes(closed[0], excerpt).await, Ok(()));
+    // Each delivery to a webhook asks the same decision (§8.8).
+    assert_eq!(delivers(closed[0]).await, Ok(()));
+    assert_eq!(delivers(closed[1]).await, denied);
     assert_eq!(
         quotes(closed[1], excerpt).await,
         Err(rtk_types::Outcome::QuoteDeniedByAuthor)

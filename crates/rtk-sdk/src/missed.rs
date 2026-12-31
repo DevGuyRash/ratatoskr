@@ -1583,12 +1583,14 @@ pub(crate) fn given(
         let requests = crate::request_close::since(ctx.tx, space)?;
         return crate::derivation::repairing(ctx, space, |ctx| {
             crate::newcomer::restore(ctx, space, &cut)?;
+            space::sealed_policy_since(ctx.tx, space, Seq(from.0.saturating_sub(1)))?;
             shared_from(ctx.tx, space, from)?;
             judge_again(ctx, space, from.0..seq.0, &requests)?;
             if !receive::take_copy(ctx, copy)? {
                 // This device cannot judge it now either. What was there stays.
                 return Err(Outcome::PolicyInputStale.into());
             }
+            space::sealed_policy_since(ctx.tx, space, seq)?;
             if let Some(step) = requests.get(&seq) {
                 crate::request_close::again(ctx, space, seq, step)?;
             }
@@ -1667,6 +1669,7 @@ fn judge_position(ctx: &mut Ctx<'_>, space: SpaceId, position: u64) -> Result<()
         return Ok(());
     }
     let judged = receive::judge_again(ctx, &held.annotation, &held.header, &body)?;
+    space::sealed_policy_since(ctx.tx, space, Seq(position))?;
     match (ctx.unjudged.take(), missed) {
         // A grant that applies all the same keeps its gap.
         (true, true) if judged.is_err() => return Ok(()),

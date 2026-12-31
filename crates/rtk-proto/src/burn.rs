@@ -394,6 +394,77 @@ pub struct CompactTombstone {
     pub link: ChainLink,
 }
 
+/// What the tombstones of a range are to be reduced to: the sequencer proposes it to every device of
+/// the space, and it takes effect once each of them has signed for it (§8.6).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Compaction {
+    /// The space.
+    pub space: SpaceId,
+    /// The position up to which the signers applied the log.
+    pub through: Seq,
+    /// The sender-chain heads there, of the senders that are still in the space. The chain of the
+    /// range relies on them once its headers are gone.
+    pub chain_heads: Vec<ChainHead>,
+    /// What stays of each message, in order.
+    pub records: Vec<CompactTombstone>,
+}
+
+impl Compaction {
+    /// What a device signs that joined at `from`: it answers for what was sequenced after that, and
+    /// never needs what was before.
+    pub fn statement(&self, from: Seq, signer: DeviceId) -> Result<CompactStatement, ProtoError> {
+        let records: Vec<_> = self.records.iter().filter(|r| r.seq > from).collect();
+        Ok(CompactStatement {
+            space: self.space,
+            through: self.through,
+            chain_heads: tagged_digest("ratatoskr.compact-heads/1", &self.chain_heads)?,
+            from,
+            records: tagged_digest("ratatoskr.compact-records/1", &records)?,
+            signer,
+        })
+    }
+
+    /// Whether every record stands once, in order, within the range.
+    pub fn is_ordered(&self) -> bool {
+        self.records.is_sorted_by(|a, b| a.seq < b.seq)
+            && self.records.iter().all(|r| r.seq <= self.through)
+    }
+}
+
+/// A device's word that it has the log up to `through`, has checked the proof of every deletion after
+/// `from` in the list itself, and needs none of them any more (§8.6). It is no [`Checkpoint`]: two
+/// devices at one position may have different deletions, and two checkpoints there are a fork.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompactStatement {
+    /// The space.
+    pub space: SpaceId,
+    /// The position up to which the signer applied the log.
+    pub through: Seq,
+    /// Digest of the sender-chain heads there.
+    pub chain_heads: [u8; 32],
+    /// Where the signer's stay in the space began.
+    pub from: Seq,
+    /// Digest of the ordered records after `from`.
+    pub records: [u8; 32],
+    /// The signing device.
+    pub signer: DeviceId,
+}
+
+impl Statement for CompactStatement {
+    fn statement_class(&self) -> StatementClass {
+        classes::COMPACTION
+    }
+}
+
+/// A [`CompactStatement`] with the certificate of the key that signed it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompactSigner {
+    /// The device's certificate then.
+    pub certificate: Signed<crate::DeviceCertificate>,
+    /// Its statement.
+    pub statement: Signed<CompactStatement>,
+}
+
 /// A signed sender-chain head inside a checkpoint (§9.1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChainHead {

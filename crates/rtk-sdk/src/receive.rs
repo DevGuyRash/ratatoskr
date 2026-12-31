@@ -638,7 +638,11 @@ fn check_quote(ctx: &Ctx<'_>, record: &SpaceRecord, opened: &Opened) -> Result<(
             return Err(Outcome::QuoteNotInTarget.into());
         }
         if let Some(target) = body.reply_to {
-            let held = message(ctx.tx, target.space, target.seq)?;
+            // A reference to some other message than the one held at this position, or to a later
+            // one: the reply stays readable, flagged and without its quote (§6.7 rule 7).
+            let reply = opened.annotation().statement.seq;
+            let held = message(ctx.tx, target.space, target.seq)?
+                .filter(|held| held.reference() == target && target.seq < reply);
             // A target whose content burned has no body to check the quote against, and its
             // excerpt is not shown. One that this endpoint holds and cannot read is a fault of
             // its storage: the quote is not taken as valid for want of a body.
@@ -647,9 +651,6 @@ fn check_quote(ctx: &Ctx<'_>, record: &SpaceRecord, opened: &Opened) -> Result<(
                 _ => None,
             };
             if let (Some(held), Some(target_body)) = (&held, &target_body) {
-                if held.reference() != target {
-                    return Err(Outcome::TargetMismatch.into());
-                }
                 let feed = ctx
                     .tx
                     .get::<rtk_retention::feed::BurnFeed>(kind::BURN_FEED, record.space.as_bytes())?
@@ -1129,7 +1130,9 @@ fn quote_weakens_target(ctx: &Ctx<'_>, record: &SpaceRecord, opened: &Opened) ->
     if target.space != record.space {
         return Ok(false);
     }
-    let Some(held) = message(ctx.tx, target.space, target.seq)? else {
+    let Some(held) =
+        message(ctx.tx, target.space, target.seq)?.filter(|held| held.reference() == target)
+    else {
         return Ok(false);
     };
     // As the sender knew the rules: a lower ceiling since then makes no honest quote a weaker one.
@@ -1946,6 +1949,7 @@ pub(crate) fn shown(tx: &Tx<'_>, space: SpaceId, seq: Seq) -> Result<Option<Sign
 /// Try again the items that waited for their time. A driver calls this periodically.
 pub(crate) fn retry_early(ctx: &mut Ctx<'_>) -> Result<()> {
     crate::consent_ask::settle(ctx)?;
+    crate::set_aside::settle(ctx)?;
     for (key, (position, deadline)) in ctx.tx.scan::<(Seq, Timestamp)>(REQUEST_WAIT, &[])? {
         if deadline <= ctx.clock {
             let space = SpaceId::from_bytes(crate::store::exact(&key, "waiting request space")?);
@@ -2153,6 +2157,11 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
             {
                 crate::space_close::apply(ctx, &annotation, &header, sender)?;
                 crate::request_close::record(ctx, &annotation, &header, sender)?;
+                crate::space_management::floor_claimed(
+                    ctx.tx,
+                    message,
+                    header.statement.claimed_state_change,
+                )?;
             }
         }
         Sequenced::Accepted { id, annotation } => {
@@ -2160,6 +2169,11 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
                 if entry.meta.kind == rtk_types::Kind::External {
                     crate::bridge_approval::note_external(ctx.tx, message)?;
                 }
+                crate::space_management::floor_claimed(
+                    ctx.tx,
+                    message,
+                    entry.meta.claimed_state_change,
+                )?;
                 settle_own(ctx, entry, annotation)?;
             }
         }
@@ -3231,6 +3245,20 @@ pub(crate) fn finish_ask(
         )?;
         return queue_report(ctx, &report);
     }
+    judge_withheld(ctx, held, plaintext, bundle)
+}
+
+/// Judge a message that was withheld until now, as if it had just come.
+pub(crate) fn judge_withheld(
+    ctx: &mut Ctx<'_>,
+    held: MessageRecord,
+    plaintext: &[u8],
+    bundle: Option<crate::InboxState>,
+) -> Result<()> {
+    if held.status != MessageStatus::Withheld {
+        return Err(Outcome::NotVisible.into());
+    }
+    let record = space::load(ctx.tx, held.reference().space)?;
     let sender = held.sender_certificate.ok_or(Outcome::NotAdmitted)?;
     let deliver = Deliver {
         annotation: held.annotation,
@@ -3262,6 +3290,46 @@ pub(crate) fn finish_ask(
 fn brings_admission(payload: &Payload) -> bool {
     matches!(payload, Payload::Control(rtk_proto::ControlPayload::Domain { name, .. })
         if name == space::ADMISSION_CONTROL)
+}
+
+/// Keep the place of a message whose content waits elsewhere, for an answer or for what this device
+/// has to learn first. [`judge_withheld`] goes on with it.
+fn withhold(
+    ctx: &mut Ctx<'_>,
+    record: &SpaceRecord,
+    annotation: SignedAnnotation,
+    header: SignedHeader,
+    mls: Vec<u8>,
+    sender: &DeviceCertificate,
+    receipts: Vec<Signed<Receipt>>,
+) -> Result<Processed> {
+    let message = annotation.statement.message_ref();
+    let at = annotation.statement.delivered_at;
+    ctx.tx.put(
+        kind::MESSAGE,
+        &seq_key(message.space, message.seq),
+        &MessageRecord {
+            annotation,
+            bundled: crate::bundle::protect(ctx, &header, &mls)?,
+            joined: 0,
+            header,
+            mls,
+            sender: sender.principal,
+            sender_certificate: Some(sender.clone()),
+            status: MessageStatus::Withheld,
+            authority_generation: Some(record.policy.authority_generation()),
+            received_at: ctx.now,
+            superseded_by: None,
+            refused_at: None,
+            roles: Some(sender_roles(&record.policy, sender.principal, at)),
+        },
+    )?;
+    Ok(Processed::Done(DeliveryReport {
+        message,
+        receipts,
+        denial: None,
+        expired_undelivered: false,
+    }))
 }
 
 /// Steps 2–5 for an opened message, and its effects: it joins the history, or is refused.
@@ -3452,31 +3520,7 @@ fn take_opened(
             .min(at.saturating_add(ctx.operational()?.airlock_window));
         if ctx.clock < until {
             crate::consent_ask::hold(ctx, inquiry, until, bundle_state, Some(plaintext))?;
-            ctx.tx.put(
-                kind::MESSAGE,
-                &seq_key(message.space, message.seq),
-                &MessageRecord {
-                    annotation,
-                    bundled: crate::bundle::protect(ctx, &header, &mls)?,
-                    joined: 0,
-                    header,
-                    mls,
-                    sender: sender.principal,
-                    sender_certificate: Some(sender.clone()),
-                    status: MessageStatus::Withheld,
-                    authority_generation: Some(record.policy.authority_generation()),
-                    received_at: ctx.now,
-                    superseded_by: None,
-                    refused_at: None,
-                    roles: Some(sender_roles(&record.policy, sender.principal, at)),
-                },
-            )?;
-            return Ok(Processed::Done(DeliveryReport {
-                message,
-                receipts,
-                denial: None,
-                expired_undelivered: false,
-            }));
+            return withhold(ctx, record, annotation, header, mls, sender, receipts);
         }
     }
     let judged = judged.and_then(|checked| {
@@ -3526,6 +3570,22 @@ fn take_opened(
             remember_refusal(ctx)?;
             return Ok(Processed::Done(report));
         }
+        // The quote may keep to rules that this device has not seen (§6.7 rule 8, §8.3).
+        Err(Rejection::Step(3, Outcome::QuoteWeakensClass))
+            if crate::missed::any(ctx.tx, record.space)? =>
+        {
+            crate::set_aside::put(
+                ctx,
+                message,
+                crate::set_aside::Awaits::Changes,
+                bundle_state,
+                plaintext,
+            )?;
+            let body = crate::store::stored_body(plaintext)?;
+            let taken = withhold(ctx, record, annotation, header, mls, sender, receipts)?;
+            crate::burn::track_quote(ctx.tx, message, &body)?;
+            return Ok(taken);
+        }
         Err(Rejection::Step(step, outcome)) => {
             // Step 1 already verified the opening. Keep evidence away from all normal
             // body readers, including those that read the raw message column.
@@ -3535,7 +3595,6 @@ fn take_opened(
                     Outcome::HeaderMismatch
                         | Outcome::QuoteWeakensClass
                         | Outcome::QuoteNotInTarget
-                        | Outcome::TargetMismatch
                 )
                 && !matches!(record.policy.reporting(), crate::Reporting::Off)
             {
@@ -3586,6 +3645,16 @@ fn take_opened(
             Outcome::DependencyMissing,
             receipts,
         )?));
+    }
+    if let Some(device) = crate::reshare::unknown_author(ctx, &annotation, validated.body())? {
+        crate::set_aside::put(
+            ctx,
+            message,
+            crate::set_aside::Awaits::Device(device),
+            bundle_state,
+            plaintext,
+        )?;
+        return withhold(ctx, record, annotation, header, mls, sender, receipts);
     }
     ctx.tx.raw().execute_batch("SAVEPOINT received_apply")?;
     ctx.tx.put_with_secret(
@@ -3907,6 +3976,32 @@ pub enum Erasure {
     Erased,
 }
 
+/// The state behind [`Endpoint::erasure`].
+pub(crate) fn erasure_of(ctx: &mut Ctx<'_>, held: &MessageRecord) -> Result<Erasure> {
+    if held.status != MessageStatus::Burned {
+        return Ok(Erasure::Held);
+    }
+    // Erased only when nothing derived from it is left here either.
+    if crate::burn::remaining(ctx.tx, held)? {
+        return Ok(Erasure::Burned);
+    }
+    let sealed_in = held.annotation.statement.epoch;
+    // A group that is gone has no epoch left to hold the keys; one that cannot be read
+    // is a fault of this endpoint's storage, and says nothing about the erasure.
+    let current = with_mls(ctx, |p, v| {
+        match Group::from_space(held.header.statement.space).info(p, v) {
+            Ok(snapshot) => Ok(Some(snapshot).filter(|snapshot| snapshot.active)),
+            Err(error @ rtk_mls::Error::Storage(_)) => Err(error.into()),
+            Err(_) => Ok(None),
+        }
+        .map(|snapshot| snapshot.map(|snapshot| snapshot.epoch))
+    })?;
+    Ok(match current {
+        Some(epoch) if epoch <= sealed_in => Erasure::Burned,
+        _ => Erasure::Erased,
+    })
+}
+
 /// A verified global burn of a message applies to every local copy, and to the excerpts that
 /// quoting replies held here carry of it, whether or not this endpoint held the target. It is stored
 /// first, because what is erased with the message depends on whether it burned for everybody. Whoever
@@ -4160,28 +4255,7 @@ impl Endpoint {
         self.run(move |ctx| {
             let held = self::message(ctx.tx, message.space, message.seq)?
                 .ok_or(SdkError::Outcome(Outcome::NotFound))?;
-            if held.status != MessageStatus::Burned {
-                return Ok(Erasure::Held);
-            }
-            // Erased only when nothing derived from it is left here either.
-            if crate::burn::remaining(ctx.tx, &held)? {
-                return Ok(Erasure::Burned);
-            }
-            let sealed_in = held.annotation.statement.epoch;
-            // A group that is gone has no epoch left to hold the keys; one that cannot be read
-            // is a fault of this endpoint's storage, and says nothing about the erasure.
-            let current = with_mls(ctx, |p, v| {
-                match Group::from_space(message.space).info(p, v) {
-                    Ok(snapshot) => Ok(Some(snapshot).filter(|snapshot| snapshot.active)),
-                    Err(error @ rtk_mls::Error::Storage(_)) => Err(error.into()),
-                    Err(_) => Ok(None),
-                }
-                .map(|snapshot| snapshot.map(|snapshot| snapshot.epoch))
-            })?;
-            Ok(match current {
-                Some(epoch) if epoch <= sealed_in => Erasure::Burned,
-                _ => Erasure::Erased,
-            })
+            erasure_of(ctx, &held)
         })
         .await
     }

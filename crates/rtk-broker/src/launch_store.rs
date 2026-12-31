@@ -107,6 +107,24 @@ impl<J: JournalStore> JournalStore for Opened<J> {
             .append_cas(scope, position, lease, prev_hash, dedup_key, body)
             .await
     }
+    async fn put_beside(
+        &self,
+        scope: Scope,
+        name: rtk_store::Beside,
+        bytes: Vec<u8>,
+    ) -> StoreResult<()> {
+        self.store()?.put_beside(scope, name, bytes).await
+    }
+    async fn beside(
+        &self,
+        scope: Scope,
+        names: Vec<rtk_store::Beside>,
+    ) -> StoreResult<Vec<Option<Vec<u8>>>> {
+        self.store()?.beside(scope, names).await
+    }
+    async fn forget_beside(&self, scope: Scope, names: Vec<rtk_store::Beside>) -> StoreResult<()> {
+        self.store()?.forget_beside(scope, names).await
+    }
     fn qualification(&self) -> Qualification {
         self.0
             .as_ref()

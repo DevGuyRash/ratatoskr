@@ -766,6 +766,11 @@ pub(crate) fn tighten(
     Ok(())
 }
 
+/// Whether a copy of `message` was restored here.
+pub(crate) fn holds(tx: &crate::store::Tx<'_>, message: MessageRef) -> Result<bool> {
+    tx.exists(HISTORY, &seq_key(message.space, message.seq))
+}
+
 /// A burn reaches restored copies. The original backup keeps its own expiry (§8.10).
 pub(crate) fn burn(tx: &crate::store::Tx<'_>, message: MessageRef) -> Result<()> {
     tx.delete(HISTORY, &seq_key(message.space, message.seq))

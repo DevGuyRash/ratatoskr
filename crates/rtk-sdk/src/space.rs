@@ -1149,6 +1149,35 @@ pub(crate) fn note_sealed_generation(
     tx.put(SEALED_GENERATION, &key, &sealed)
 }
 
+/// Where the sequencer's notice of each of its generations stands in the log.
+const GENERATION_AT: &str = "native-broker-generation-at";
+
+/// The sequencer's `generation` began at `at`, under the sealed policy that this device holds.
+pub(crate) fn broker_generation_began(
+    tx: &Tx<'_>,
+    space: SpaceId,
+    generation: Generation,
+    at: Seq,
+) -> Result<()> {
+    let sealed = load(tx, space)?.policy.generation;
+    let key = crate::store::seq_key(space, Seq(generation.0));
+    tx.put(GENERATION_AT, &key, &at)?;
+    note_sealed_generation(tx, space, generation, sealed)
+}
+
+/// The control at `from` was judged anew and the sealed policy stands as `space` has it now: the
+/// sequencer's generations that began later were under this one, whatever this device took them for
+/// while it lacked a change (§8.3).
+pub(crate) fn sealed_policy_since(tx: &Tx<'_>, space: SpaceId, from: Seq) -> Result<()> {
+    let sealed = load(tx, space)?.policy.generation;
+    for (key, at) in tx.scan::<Seq>(GENERATION_AT, space.as_bytes())? {
+        if at > from {
+            tx.put(SEALED_GENERATION, &key, &sealed)?;
+        }
+    }
+    Ok(())
+}
+
 /// The sealed policy in force at `generation` of a header; none when this endpoint did not see it.
 /// Without a policy of the sequencer the header carries the sealed number itself.
 pub(crate) fn sealed_generation(

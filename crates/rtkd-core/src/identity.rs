@@ -15,6 +15,7 @@ use rtk_broker::wire::{
     KtRead, kt_entry_digest,
 };
 use rtk_crypto::{FileKeyStore, KeyStore, SigningKey};
+use rtk_env::log::{Step, note};
 use rtk_proto::Signed;
 use rtk_sdk::{
     BrokerClient, ControllerWrite, Endpoint, IdentityOutcome, LinkProposal, TicketHandoff,
@@ -152,6 +153,15 @@ async fn maintain_endpoint(
     }
     let published =
         maintain_session(runtime.endpoint(), &client, authority.as_ref(), members).await;
+    // A space that could not be told of a new local name hears it once something can be sent there.
+    if let Err(error) = runtime.endpoint().tell_local_renames().await {
+        note!(
+            Debug,
+            Step::Client,
+            "spaces were not told of a new name",
+            outcome = error.outcome()
+        );
+    }
     // Each member learns renames from the home log, without telling the issuer which
     // spaces they share. The same bounded refresh serves bridge member lookups.
     if let Ok(spaces) = runtime.endpoint().spaces().await
@@ -364,6 +374,17 @@ async fn maintain_session(
     let _ = endpoint.request_state_confirmations().await;
     // And every space is compared with its other members on the space's schedule (§7.7).
     let _ = endpoint.exchange_comparisons().await;
+    // What burned leaves less once every member has signed for it, where a space chose that (§8.6).
+    if let Err(error) = endpoint.compact_tombstones().await {
+        note!(
+            Warn,
+            Step::Message,
+            "headers of burned messages were not reduced",
+            outcome = error.outcome()
+        );
+    }
+    // The sequencer keeps the proofs until every device said that it needs them no more (§8.6).
+    let _ = client.agree_to_compact().await;
     // Quiet hours chosen while the broker was away (§11.2).
     let _ = endpoint.publish_quiet_hours(client).await;
     // And what members were shown of them, where that could not change yet (§13.1).

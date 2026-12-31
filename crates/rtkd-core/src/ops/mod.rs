@@ -783,7 +783,7 @@ async fn dispatch_scoped(
                     .map_err(domain)?;
                 endpoint
                     .endpoint()
-                    .complete_fork_attachments(
+                    .complete_held_files(
                         destination,
                         rtk_proto::MAX_BUNDLE_LEN as u64,
                         client.as_ref(),

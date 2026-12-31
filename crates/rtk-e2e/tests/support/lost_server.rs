@@ -112,6 +112,15 @@ fn hears_once(machine: &Machine, text: &str) {
     assert_eq!(found.len(), 1, "{text:?}: {found:?}");
 }
 
+/// `machine`, which was away when `text` was deleted, checks the deletion and no longer has it.
+fn loses(machine: &Machine, text: &str) {
+    let deadline = Instant::now() + Duration::from_secs(90);
+    while !found(machine, text).is_empty() {
+        assert!(Instant::now() < deadline, "{text:?} is still there");
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
 /// `machine` compared the log of keys with another member of `space`.
 fn compared(machine: &Machine, space: &str) {
     let deadline = Instant::now() + Duration::from_secs(150);
@@ -545,6 +554,17 @@ fn an_existing_server_moves_its_journals_into_a_store_and_comes_back() {
     let running = old.run();
     let (_, before, _, _) = old.enroll_person();
     before.stop();
+    // One member is away when a message is deleted. The proof of that has to come along.
+    let (writer, writing, _) = old.enroll_agent();
+    let (reader, reading, id) = old.enroll_agent();
+    let space = open_direct(&writer, &id);
+    say(&writer, &space, "deleted before the move");
+    hears_once(&reader, "deleted before the move");
+    let message = &found(&reader, "deleted before the move")[0]["message"];
+    reading.stop();
+    let burn = json!({"message": message, "preserve_for_report": false});
+    writer.done(&["burn", "--args", &burn.to_string()]);
+    writing.stop();
     let to = ["--to", text(&tables), "--backup-retention-days", "21"];
     let (moved, said) = step(&old.machine, "journals", &old.directory, &to);
     assert!(!moved && said.contains("stop it first"), "{said}");
@@ -582,6 +602,9 @@ fn an_existing_server_moves_its_journals_into_a_store_and_comes_back() {
     assert!(!mixed, "{said}");
 
     let running = old.run();
+    let reading = reader.daemon();
+    loses(&reader, "deleted before the move");
+    reading.stop();
     let away = tempfile::tempdir().unwrap();
     let (backup, heads) = (away.path().join("backup"), away.path().join("heads"));
     succeeds(
@@ -954,6 +977,10 @@ fn a_partner_returns_the_journals_after_both_disk_and_bucket_are_lost() {
         fingerprint: owner.fingerprint,
     };
     let running = restored.run();
+    // The partner returned the proof of the deletion too, and the member that was away checks it.
+    let reading = reader.daemon();
+    loses(&reader, "remove this after the snapshot");
+    reading.stop();
     let (_other, daemon, _, _) = restored.enroll_person();
     daemon.stop();
     // The same partner continues from the old copy after the owner changes log origin.

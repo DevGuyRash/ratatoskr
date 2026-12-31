@@ -421,6 +421,40 @@ impl Statement for Installed {
     }
 }
 
+/// What a change of server commits to of a message, from the annotation it was delivered with.
+pub(crate) fn commitment(annotation: &DeliveryAnnotation) -> BrokerResult<[u8; 32]> {
+    item(
+        annotation.space,
+        annotation.seq,
+        annotation.generation,
+        annotation.header_digest,
+        annotation.delivered_at,
+        annotation.epoch,
+    )
+}
+
+/// What a change of server commits to of `record`, which `generation` sequenced at `seq`.
+pub(crate) fn item_of(
+    space: SpaceId,
+    seq: Seq,
+    generation: Generation,
+    record: &LogRecord,
+) -> BrokerResult<[u8; 32]> {
+    let epoch = match record {
+        LogRecord::Message(m) => m.epoch,
+        LogRecord::Commit(c) => c.epoch,
+        LogRecord::Notice(n) => n.epoch,
+    };
+    item(
+        space,
+        seq,
+        generation,
+        record.digest()?,
+        record.accepted_at(),
+        epoch,
+    )
+}
+
 fn item(
     space: SpaceId,
     seq: Seq,
@@ -898,7 +932,7 @@ async fn checkpoint<P: JournalApplier, J: JournalStore>(
             };
             history.push(
                 burns
-                    .remove(&seq)
+                    .remove(seq)
                     .ok_or(HistoryGap::Unverified { position: n })?,
             );
             continue;
@@ -911,36 +945,25 @@ async fn checkpoint<P: JournalApplier, J: JournalStore>(
             compute
                 .submit(move || -> BrokerResult<_> {
                     let record = LogRecord::decode(&row.ciphertext)?;
-                    let epoch = match &record {
-                        LogRecord::Message(m) => m.epoch,
-                        LogRecord::Commit(c) => {
-                            if let Some(voters) = voters {
-                                for cert in &c.adds {
-                                    let cert = &cert.statement;
-                                    if voters.get(&cert.principal).is_some_and(|&device| {
-                                        device != (cert.device, cert.device_key)
-                                    }) {
-                                        return Err(fenced());
-                                    }
-                                }
+                    if let LogRecord::Commit(c) = &record
+                        && let Some(voters) = voters
+                    {
+                        for cert in &c.adds {
+                            let cert = &cert.statement;
+                            if voters
+                                .get(&cert.principal)
+                                .is_some_and(|&device| device != (cert.device, cert.device_key))
+                            {
+                                return Err(fenced());
                             }
-                            c.epoch
                         }
-                        LogRecord::Notice(n) => n.epoch,
-                    };
-                    item(
-                        space,
-                        seq,
-                        row.generation,
-                        record.digest()?,
-                        record.accepted_at(),
-                        epoch,
-                    )
+                    }
+                    item_of(space, seq, row.generation, &record)
                 })?
                 .await??,
         );
     }
-    if erased.is_some_and(|others| !others.is_empty()) {
+    if erased.is_some_and(|others| !others.is_accounted()) {
         return Err(fenced());
     }
     let previous = source.previous;

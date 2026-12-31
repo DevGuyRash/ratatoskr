@@ -632,13 +632,20 @@ where
                     }
                     continue;
                 }
-                let Some((event, data)) = crate::journal::recorded_event(entry.body())? else {
+                let Some(mut said) = crate::journal::recorded_event(entry.body())? else {
                     continue;
                 };
+                shared
+                    .journals
+                    .prove(scope, std::slice::from_mut(&mut said))
+                    .await?;
+                let (event, data) = said;
                 let mut at = data
                     .burn_proof
                     .as_ref()
-                    .map_or(shared.now(), |proof| proof.0.statement.time);
+                    .map(|proof| proof.0.statement.time)
+                    .or(data.burned.map(|burned| burned.time))
+                    .unwrap_or_else(|| shared.now());
                 let (kind, subject) = match event {
                     rtk_proto::AuthorityEvent::Burn(notice) => {
                         if let Some(proof) = &data.burn_proof {

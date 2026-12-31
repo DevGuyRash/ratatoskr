@@ -112,18 +112,16 @@ fn padded_signed_attempt_is_bound_to_one_message_and_one_sequencer() {
         };
         for error in [
             open(None, &key, mls, T0),
-            open(Some(&attempt), &changed, mls, T0),
             open(Some(&attempt), &key, b"other", T0),
         ] {
             assert_eq!(error.err().unwrap().outcome(), Outcome::HeaderMismatch);
         }
-        assert_eq!(
-            open(Some(&attempt), &key, mls, key.retirement())
-                .err()
-                .unwrap()
-                .outcome(),
-            Outcome::PolicyInputStale
-        );
+        for stale in [
+            open(Some(&attempt), &changed, mls, T0),
+            open(Some(&attempt), &key, mls, key.retirement()),
+        ] {
+            assert_eq!(stale.err().unwrap().outcome(), Outcome::PolicyInputStale);
+        }
     }
     assert_eq!(lengths[0], lengths[1]);
 }

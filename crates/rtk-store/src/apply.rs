@@ -92,6 +92,13 @@ pub trait ApplyTxn: Send {
         &mut self,
         seq: rtk_types::Seq,
     ) -> impl Future<Output = StoreResult<Option<Vec<u8>>>> + Send;
+    /// Put a smaller record of the same item in the place of a stored one (§8.6). An item that is
+    /// not there, or that burned, stays as it is.
+    fn replace_ciphertext(
+        &mut self,
+        seq: rtk_types::Seq,
+        item: Vec<u8>,
+    ) -> impl Future<Output = StoreResult<()>> + Send;
     /// Removes ciphertext and pointers, retaining the dedup tombstone and sequence boundary.
     fn burn_ciphertext(
         &mut self,

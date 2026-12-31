@@ -2760,9 +2760,24 @@ async fn embedded_restore(env: Env) {
         requested_at: now(),
     };
     assert_eq!(refused(&alice.call(&revoke).await), gap);
+    // Nothing can be deleted here either. A message that has reached its end is held back, and what
+    // follows it goes on.
+    let short = altered_header(&alice.id, space, &Spec::text(), b"over soon", |header| {
+        header.burn_class.triggers =
+            rtk_types::BurnClass::new([rtk_types::BurnTrigger::AfterDuration {
+                after: rtk_types::DurationMs::from_millis(500),
+            }]);
+    });
+    let short = message_with(short, space, 1, b"over soon");
+    open_or_refusal::<rtk_proto::SendAccepted>(&alice.call(&short).await).unwrap();
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
     resume(&mut bob, space, 0).await;
     let sent = send_text(&mut alice, space, 1, b"messages flow").await;
     let got = items_through(&mut bob, sent.annotation.statement.seq.0, WAIT).await;
+    assert!(
+        got.iter()
+            .all(|item| item.body() != Some(b"over soon".to_vec()))
+    );
     assert_eq!(
         got.last().and_then(Item::body),
         Some(b"messages flow".to_vec())

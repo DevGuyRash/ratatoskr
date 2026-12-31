@@ -536,7 +536,7 @@ pub(crate) fn note_for(ctx: &Ctx<'_>, device: DeviceId) -> Result<rtk_kt::Checkp
 fn note(tx: &Tx<'_>, log: &OrgLog) -> Result<Option<rtk_kt::CheckpointNote>> {
     tx.get(kind::SINGLETON, &log.key(KT_NOTE))
 }
-fn own_checkpoint(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Signed<Checkpoint>> {
+pub(crate) fn own_checkpoint(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Signed<Checkpoint>> {
     let position = crate::space::load(ctx.tx, space)?.cursor;
     let epoch = crate::endpoint::with_mls_read(ctx, |p, v| {
         Ok(rtk_mls::Group::from_space(space).info(p, v)?.epoch)
@@ -544,6 +544,14 @@ fn own_checkpoint(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Signed<Checkpoint
     let authenticator = crate::chain::authenticator(ctx, space)?;
     sign_checkpoint(ctx, space, position, (epoch, authenticator), None)?
         .ok_or_else(|| crate::store::corrupt("sender chains at the cursor"))
+}
+/// The authenticator of `epoch` of `space`, while this device remembers it.
+pub(crate) fn authenticator_at(
+    tx: &Tx<'_>,
+    space: SpaceId,
+    epoch: u64,
+) -> Result<Option<[u8; 32]>> {
+    tx.get(AUTHENTICATORS, &seq_key(space, Seq(epoch)))
 }
 /// The last epoch this device was in, in any stay in `space`, and its authenticator there.
 pub(crate) fn last_epoch(tx: &Tx<'_>, space: SpaceId) -> Result<Option<(u64, [u8; 32])>> {
@@ -790,6 +798,7 @@ pub(crate) fn observe(
         .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
     let certificate = signed_by(ctx, member, &remote.checkpoint)?
         .ok_or(SdkError::Outcome(Outcome::SignatureInvalid))?;
+    crate::compaction::signed(ctx, &certificate, &remote.checkpoint)?;
     // Even a claim whose epoch we cannot compare yet must be safe to retain.
     remote
         .checkpoint
@@ -1199,7 +1208,8 @@ impl Endpoint {
     }
     /// Keep every space's comparisons fresh (§7.7): ask wherever the last one is older than half
     /// the time the space allows. A driver calls this periodically. In a deployment without
-    /// witnessed KT no comparison can succeed, so only a space that demands one asks there.
+    /// witnessed KT no comparison can succeed, so only a space that demands one asks there, or one that
+    /// reduces its tombstones under the members' checkpoints (§8.6).
     pub async fn exchange_comparisons(&self) -> Result<Vec<OutboxId>> {
         self.run_changed(|ctx| {
             let mut asked = Vec::new();
@@ -1211,7 +1221,8 @@ impl Endpoint {
                 let within = match required(ctx.tx, &record)? {
                     Some(within) => within,
                     None if witnesses_seen(ctx.tx)?
-                        >= bounds.kt_witnesses_in(record.policy.witness_k) =>
+                        >= bounds.kt_witnesses_in(record.policy.witness_k)
+                        || crate::compaction::chosen(&record) =>
                     {
                         bounds.kt_staleness_in(record.policy.kt_max_staleness)
                     }

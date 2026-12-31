@@ -2476,45 +2476,19 @@ async fn attachments(env: Env) {
         "deleted"
     );
 
-    // An owner that may be gone by then says beforehand when a blob ends.
+    // Member cards end at the time that came with their first byte.
+    let start = now();
     let mut blobs = Vec::new();
-    for body in [b"one".as_slice(), b"two"] {
-        let (chunks, sealed) = rtk_crypto::seal_attachment(&mut rtk_crypto::OsRng, body).unwrap();
-        let blob = sealed.ciphertext_hash;
-        let put = BlobPut {
-            cards: None,
-            space,
-            blob,
-            index: 0,
-            chunk: chunks[0].clone(),
-        };
-        open_or_refusal::<Accepted>(&alice.call(&put).await).unwrap();
-        let seal = BlobSeal {
-            space,
-            blob,
-            chunks: 1,
-        };
-        open_or_refusal::<Accepted>(&alice.call(&seal).await).unwrap();
-        blobs.push(blob);
+    for life in [DurationMs::from_secs(1), DurationMs::from_hours(1)] {
+        let until = start.saturating_add(life);
+        blobs.push(put_cards(&mut alice, space, alice_id.device, until).await);
     }
-    let now = rtk_env::Clock::now(&rtk_env::SystemClock);
-    let ends = |blob, until| rtk_broker::blob::BlobExpire { space, blob, until };
-    let soon = ends(blobs[0], now.saturating_add(DurationMs::from_secs(1)));
-    let foreign = https
-        .frames(vec![rtk_proto::Frame::wrap(2, &soon).unwrap()])
-        .await;
-    assert_eq!(refused(&foreign[0]), Outcome::NotFound, "the owner's word");
-    open_or_refusal::<Accepted>(&alice.call(&soon).await).unwrap();
     let read = |blob| BlobGet {
         space,
         blob,
         index: 0,
     };
-    open_or_refusal::<BlobChunk>(&alice.call(&read(blobs[0])).await).unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
-    // A delayed retry cannot revive the expired ciphertext before the sweep.
-    let later = ends(blobs[0], now.saturating_add(DurationMs::from_hours(1)));
-    open_or_refusal::<Accepted>(&alice.call(&later).await).unwrap();
     assert_eq!(
         refused(&alice.call(&read(blobs[0])).await),
         Outcome::NotFound,
@@ -4652,8 +4626,7 @@ async fn a_stalled_actor_only_delays_members() {
     broker.stop().await;
 }
 
-/// PRD §8.3. An unrelated upload with the very same deadline stays unbound.
-/// Test the sequenced control as well as the journaled policy publication.
+/// PRD §8.3. Test the sequenced control as well as the journaled policy publication.
 async fn timed_blob_holds(env: Env) {
     let clock = std::sync::Arc::new(rtk_env::ManualClock::new(now()));
     let start = || Start {
@@ -4677,14 +4650,10 @@ async fn timed_blob_holds(env: Env) {
         let mut b = Client::connect(broker.addr, &env.ca, &other).await;
         let (space, _) = space_with(&mut a, &mut [&mut b]).await;
         let until = clock.now().saturating_add(DurationMs::from_secs(5));
-        let mut uploads = vec![];
-        for _ in 0..2 {
-            let blob = upload_timed(&mut a, space, until).await;
-            uploads.push(blob);
-        }
+        let blob = upload_file(&mut a, space).await;
         let header = common::header(&owner, space, &Spec::text(), b"note");
         let mut send = message_with(header, space, 1, b"note");
-        attach(&mut a, &mut send, &[(uploads[0], Some(until))], clock.now()).await;
+        attach(&mut a, &mut send, &[(blob, Some(until))], clock.now()).await;
         let accepted = open_or_refusal::<SendAccepted>(&a.call(&send).await).unwrap();
         let floor = DurationMs::from_secs(60);
         let held_until = accepted
@@ -4693,14 +4662,11 @@ async fn timed_blob_holds(env: Env) {
             .delivered_at
             .saturating_add(floor);
         clock.advance(DurationMs::from_millis(offset));
-        let read = |blob| BlobGet {
+        let read = BlobGet {
             space,
             blob,
             index: 0,
         };
-        if offset >= 5000 {
-            assert_eq!(refused(&a.call(&read(uploads[1])).await), Outcome::NotFound);
-        }
         if publish {
             let frame = floor_frame(&owner, space, floor);
             open_or_refusal::<AuthorityAck>(&a.call_frame(frame).await).unwrap();
@@ -4727,25 +4693,15 @@ async fn timed_blob_holds(env: Env) {
             }
         }
         clock.advance(DurationMs::from_millis(2));
+        assert_eq!(refused(&a.call(&read).await), Outcome::NotFound);
         if authorized && offset < 5000 {
-            assert_eq!(refused(&a.call(&read(uploads[1])).await), Outcome::NotFound);
-            assert_eq!(refused(&a.call(&read(uploads[0])).await), Outcome::NotFound);
             assert_eq!(
-                refused(
-                    &a.call(&BlobDelete {
-                        space,
-                        blob: uploads[0]
-                    })
-                    .await
-                ),
+                refused(&a.call(&BlobDelete { space, blob }).await),
                 Outcome::BurnConflictsRetentionFloor
             );
-            retained.push((read(uploads[0]), held_until));
-            retained.push((read(uploads[1]), held_until));
+            retained.push((read, held_until));
         } else {
-            assert_eq!(refused(&a.call(&read(uploads[1])).await), Outcome::NotFound);
-            assert_eq!(refused(&a.call(&read(uploads[0])).await), Outcome::NotFound);
-            ended.extend(uploads.iter().map(|blob| read(*blob)));
+            ended.push(read);
         }
         a.close().await;
         b.close().await;
@@ -4772,21 +4728,6 @@ async fn timed_blob_holds(env: Env) {
     }
     a.close().await;
     broker.stop().await;
-}
-
-async fn upload_timed(
-    a: &mut Client,
-    space: rtk_types::SpaceId,
-    until: rtk_types::Timestamp,
-) -> [u8; 32] {
-    let blob = upload_file(a, space).await;
-    open_or_refusal::<Accepted>(
-        &a.call(&rtk_broker::blob::BlobExpire { space, blob, until })
-            .await,
-    )
-    .unwrap();
-
-    blob
 }
 
 async fn upload_file(a: &mut Client, space: rtk_types::SpaceId) -> [u8; 32] {
@@ -4835,8 +4776,8 @@ async fn durable_timers(env: Env) {
     let space = create_space(&mut a).await;
     let first = clock.now().saturating_add(DurationMs::from_secs(5));
     let second = clock.now().saturating_add(DurationMs::from_secs(10));
-    let early = upload_timed(&mut a, space, first).await;
-    let late = upload_timed(&mut a, space, second).await;
+    let early = upload_file(&mut a, space).await;
+    let late = upload_file(&mut a, space).await;
     let header = common::header(&owner, space, &Spec::text(), b"two timers");
     let mut send = message_with(header, space, 0, b"two timers");
     attach(
@@ -4849,17 +4790,6 @@ async fn durable_timers(env: Env) {
     let accepted = open_or_refusal::<SendAccepted>(&a.call(&send).await).unwrap();
     a.close().await;
     broker.stop().await;
-    let dir = env
-        .path("state")
-        .join("blobs")
-        .join(data_encoding::HEXLOWER.encode(space.as_bytes()));
-    for blob in [early, late] {
-        std::fs::remove_file(
-            dir.join(data_encoding::HEXLOWER.encode(&blob))
-                .join("until"),
-        )
-        .unwrap();
-    }
     clock.advance(DurationMs::from_secs(6));
     let broker = env.start(start()).await;
     let mut a = Client::connect(broker.addr, &env.ca, &owner).await;
@@ -4875,7 +4805,6 @@ async fn durable_timers(env: Env) {
 }
 
 async fn kept_uses(env: Env) {
-    use rtk_broker::blob::BlobExpire;
     let clock = std::sync::Arc::new(rtk_env::ManualClock::new(now()));
     let start = || Start {
         clock: Some(clock.clone()),
@@ -4893,7 +4822,7 @@ async fn kept_uses(env: Env) {
     attach(&mut a, &mut first, &[(blob, None)], clock.now()).await;
     open_or_refusal::<SendAccepted>(&a.call(&first).await).unwrap();
     let timer = clock.now().saturating_add(DurationMs::from_secs(5));
-    let timed = upload_timed(&mut a, space, timer).await;
+    let timed = upload_file(&mut a, space).await;
     let header = altered_header(&owner, space, &Spec::text(), b"short", |h| {
         h.retention_class =
             rtk_types::RetentionClass::new(DurationMs::ZERO, Some(DurationMs::from_secs(2)))
@@ -4908,12 +4837,6 @@ async fn kept_uses(env: Env) {
     )
     .await;
     open_or_refusal::<SendAccepted>(&a.call(&send).await).unwrap();
-    let expire = BlobExpire {
-        space,
-        blob,
-        until: clock.now().saturating_add(DurationMs::from_secs(5)),
-    };
-    assert_eq!(refused(&a.call(&expire).await), Outcome::PolicyDenied);
     clock.advance(DurationMs::from_secs(2));
     let mut revival = message(&owner, space, 1, &Spec::text(), b"revival");
     attach(&mut a, &mut revival, &[(short, None)], clock.now()).await;
@@ -4949,16 +4872,6 @@ async fn kept_uses(env: Env) {
     );
     outside.close().await;
     clock.set(later);
-    assert_eq!(
-        refused(
-            &b.call(&BlobExpire {
-                until: clock.now(),
-                ..expire
-            })
-            .await
-        ),
-        Outcome::NotFound
-    );
     clock.advance(DurationMs::from_secs(1));
     open_or_refusal::<AuthorityAck>(
         &a.call_frame(floor_with_reader(
@@ -4982,7 +4895,7 @@ async fn kept_uses(env: Env) {
     broker.stop().await;
 
     // Startup sweeps the expired control, but the reshare lives past
-    // the explicit deadline and the first use's raised floor.
+    // the first use's raised floor.
     clock.advance(DurationMs::from_secs(58));
     let broker = env.start(start()).await;
     let swept = env
@@ -5106,12 +5019,6 @@ async fn upload_floor(env: Env) {
         refused(&a.call(&delete).await),
         Outcome::BurnConflictsRetentionFloor
     );
-    let expire = rtk_broker::blob::BlobExpire {
-        space,
-        blob,
-        until: clock.now(),
-    };
-    open_or_refusal::<Accepted>(&a.call(&expire).await).unwrap();
     clock.advance(DurationMs::from_millis(1));
     open_or_refusal::<Accepted>(&a.call(&delete).await).unwrap();
     open_or_refusal::<Accepted>(
@@ -5176,10 +5083,9 @@ async fn stalled_hold<S>(env: &Env, broker: TestBroker, primary: counting::Count
     let (entered, release) = primary.hold_next_authority_append(slow);
     let independent = async {
         tokio::time::timeout(WAIT, entered).await.unwrap().unwrap();
-        // Both setting the deadline and sequencing the upload must finish
-        // before A's journal resumes. Deletion must observe B's floor only.
+        // Sequencing the upload must finish before A's journal resumes. Deletion must observe B's floor only.
         let until = now().saturating_add(DurationMs::from_mins(5));
-        let blob = upload_timed(&mut b, space, until).await;
+        let blob = upload_file(&mut b, space).await;
         let header = common::header(&other, space, &Spec::text(), b"note");
         let mut send = message_with(header, space, 0, b"note");
         attach(&mut b, &mut send, &[(blob, Some(until))], now()).await;
@@ -5360,7 +5266,7 @@ async fn stored_introductions(env: Env) {
 }
 
 async fn unbound_deadline(env: Env) {
-    unbound_sweep(env, DurationMs::from_secs(300), DurationMs::from_secs(3600)).await;
+    unbound_sweep(env, DurationMs::from_days(14), DurationMs::from_days(16)).await;
 }
 
 async fn unbound_sweep(env: Env, timer: DurationMs, floor: DurationMs) {
@@ -5402,21 +5308,6 @@ async fn unbound_sweep(env: Env, timer: DurationMs, floor: DurationMs) {
         .await,
     )
     .unwrap();
-    let shorten = rtk_broker::blob::BlobExpire {
-        space,
-        blob,
-        until: clock.now().saturating_add(timer),
-    };
-    let reply = a.call(&shorten).await;
-    if introduction {
-        assert_eq!(
-            refused(&reply),
-            Outcome::PolicyDenied,
-            "fixed at the first byte"
-        );
-    } else {
-        open_or_refusal::<Accepted>(&reply).unwrap();
-    }
     if introduction {
         let mut send = message(
             &owner,
@@ -5490,12 +5381,8 @@ async fn file_repair_restore_preserves_expired_bytes() {
     let owner = env.org.identity();
     let mut a = Client::connect(broker.addr, &env.ca, &owner).await;
     let space = create_space(&mut a).await;
-    let blob = upload_timed(
-        &mut a,
-        space,
-        clock.now().saturating_add(DurationMs::from_secs(5)),
-    )
-    .await;
+    let until = clock.now().saturating_add(DurationMs::from_secs(5));
+    let blob = put_cards(&mut a, space, owner.device, until).await;
     let live = upload_file(&mut a, space).await;
     a.close().await;
     broker.stop().await;
@@ -5922,17 +5809,6 @@ async fn restore_gap(env: Env, shown: bool, hold: bool) {
     }
     assert_eq!(refusal, Outcome::PolicyDenied);
     assert_eq!(
-        refused(
-            &a.call(&rtk_broker::blob::BlobExpire {
-                space,
-                blob,
-                until: clock.now().saturating_add(floor),
-            })
-            .await
-        ),
-        Outcome::PolicyDenied
-    );
-    assert_eq!(
         refused(&a.call(&BlobDelete { space, blob }).await),
         Outcome::BurnConflictsRetentionFloor
     );
@@ -6020,7 +5896,7 @@ async fn file_repair_shared_journal_fences_delete_and_sweep() {
     let mut b = Client::connect(files.addr, &env.ca, &uploader).await;
     let draft = upload_file(&mut b, space).await;
     let timer = clock.now().saturating_add(DurationMs::from_secs(5));
-    let timed = upload_timed(&mut b, space, timer).await;
+    let timed = put_cards(&mut b, space, uploader.device, timer).await;
     b.close().await;
     files.stop().await;
 
@@ -6033,7 +5909,6 @@ async fn file_repair_shared_journal_fences_delete_and_sweep() {
     // Stall the file server's first sweep on a timer read. Only the
     // sequencer sees the hold arrive, just before that timer expires.
     let until = path(timed).join("until");
-    std::fs::remove_file(&until).unwrap();
     assert!(
         std::process::Command::new("mkfifo")
             .arg(&until)
@@ -6086,7 +5961,7 @@ async fn file_repair_shared_journal_fences_delete_and_sweep() {
         refused(&b.call(&delete).await),
         Outcome::BurnConflictsRetentionFloor
     );
-    // The hold keeps the bytes and gives nobody access to a draft that ended (§7.9).
+    // The hold keeps the bytes and gives nobody access to cards that ended (§7.9).
     assert_eq!(
         open_or_refusal::<BlobChunk>(&b.call(&get(timed)).await).unwrap_err(),
         Outcome::NotFound
@@ -6228,13 +6103,14 @@ async fn file_repair_sweep_passes_a_busy_postgres_fence() {
         ..Default::default()
     };
     let broker = env.start(start()).await;
-    let mut a = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let owner = env.org.identity();
+    let mut a = Client::connect(broker.addr, &env.ca, &owner).await;
     let timer = clock.now().saturating_add(DurationMs::from_secs(5));
     let root = env.path("state").join("blobs");
     let mut paths = Vec::new();
     for _ in 0..2 {
         let space = create_space(&mut a).await;
-        let blob = upload_timed(&mut a, space, timer).await;
+        let blob = put_cards(&mut a, space, owner.device, timer).await;
         paths.push((
             space,
             root.join(data_encoding::HEXLOWER.encode(space.as_bytes()))
@@ -6254,7 +6130,6 @@ async fn file_repair_sweep_passes_a_busy_postgres_fence() {
     // Let startup finish before the independent transaction locks the
     // first row, while the sweep waits for that file's timer.
     let until = paths[0].1.join("until");
-    std::fs::remove_file(&until).unwrap();
     assert!(
         std::process::Command::new("mkfifo")
             .arg(&until)
@@ -6794,8 +6669,8 @@ async fn transfer<P, J>(
     successor.stop().await;
 }
 
-/// A deletion that stopped after its first write. No time that the uploader signed, for the
-/// draft or for the cards, brings the bytes back.
+/// A deletion that stopped after its first write. Neither the time a draft has nor the one that the
+/// cards came with brings the bytes back.
 async fn stopped_deletion(env: Env) {
     let owner = env.org.identity();
     let broker = env.start(Start::default()).await;
@@ -6804,12 +6679,6 @@ async fn stopped_deletion(env: Env) {
     let until = now().saturating_add(DurationMs::from_days(1));
     let cards = put_cards(&mut a, space, owner.device, until).await;
     let draft = upload_file(&mut a, space).await;
-    let expire = rtk_broker::blob::BlobExpire {
-        space,
-        blob: draft,
-        until,
-    };
-    open_or_refusal::<Accepted>(&a.call(&expire).await).unwrap();
     let read = |blob| BlobGet {
         space,
         blob,

@@ -148,8 +148,12 @@ where
     let mut evidence = Vec::new();
     let mut receipts = 0;
     let mut entries = Vec::new();
-    for entry in journal_entries {
-        let (event, mut data) = crate::journal::authority_record(entry.body())?;
+    let mut said = journal_entries
+        .iter()
+        .map(|entry| crate::journal::authority_record(entry.body()))
+        .collect::<BrokerResult<Vec<_>>>()?;
+    shared.journals.prove(scope, &mut said).await?;
+    for (entry, (event, mut data)) in journal_entries.into_iter().zip(said) {
         if let rtk_proto::AuthorityEvent::Burn(notice) = &event {
             crate::succession::burns::project(
                 &shared.audit.past,
@@ -175,6 +179,13 @@ where
             rtk_retention::feed::BurnFeedRecord {
                 head,
                 prev_hash: shared.keys.member_journal_hash(scope, entry.prev_hash())?,
+                compacted: match &event {
+                    rtk_proto::AuthorityEvent::TombstonesCompacted {
+                        compaction,
+                        signers,
+                    } => Some(Box::new((compaction.as_ref().clone(), signers.clone()))),
+                    _ => None,
+                },
                 notice: match event {
                     rtk_proto::AuthorityEvent::Burn(notice) => Some(notice),
                     _ => None,

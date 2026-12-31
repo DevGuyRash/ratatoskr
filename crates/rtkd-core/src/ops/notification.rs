@@ -224,7 +224,9 @@ pub(super) async fn dispatch(
                 None => endpoint.spaces().await.map_err(domain)?,
             };
             let mut items = Vec::new();
+            let mut left_out = 0;
             for space in spaces {
+                left_out += endpoint.notices_left_out(space).await.map_err(domain)?;
                 for notice in endpoint.notices(space).await.map_err(domain)? {
                     match super::message::read_endpoint(endpoint, notice.message).await {
                         Ok(message) => items.push(message),
@@ -234,7 +236,17 @@ pub(super) async fn dispatch(
                 }
             }
             items.sort_by_key(|item| (item.at, item.message.space, item.message.seq));
-            crate::api::completed(operation, super::thread::page(items, &input)?)
+            let page = super::thread::page(items, &input)?;
+            if left_out > 0 {
+                return crate::api::done_but(
+                    operation,
+                    page,
+                    &format!(
+                        "Notices from before this device came that are in force and are not in this list: {left_out}. They quote what was said before, or have a file that ends by itself, so nobody could hand them over. Whoever posted one can post it again."
+                    ),
+                );
+            }
+            crate::api::completed(operation, page)
         }
         (OperationId::ReputationRespond, Request::ReputationRespond(input)) => {
             queued(

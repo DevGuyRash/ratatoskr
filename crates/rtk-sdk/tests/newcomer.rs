@@ -9731,6 +9731,47 @@ async fn whoever_missed_that_the_ceiling_was_raised_can_still_stop_agents() {
     t.close(vec![]).await;
 }
 
+/// Alice raised the ceiling and quotes what she wrote. Bob never read that she raised it, so the quote
+/// seems to outlive its source. It waits, and is there once he has the copy of the change.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_quote_under_a_ceiling_that_was_missed_is_judged_when_it_is_known() {
+    let mut t = team(13_851).await;
+    set_ceiling(&t, 2).await;
+    t.caught_up(&[&t.alice, &t.bob]).await;
+    t.away().await;
+    let raised = set_ceiling(&t, 4).await;
+    let info = t.alice.endpoint.space_info(t.space).await.unwrap();
+    let said = says(&t, (&t.alice, &t.a), info.main_thread).await;
+    // The quote ends with its source, later than it began.
+    tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
+    let before = t.broker.log(t.space).await.len();
+    quotes(&t, &t.alice, said).await.unwrap();
+    eventually(&t.alice.endpoint, || async {
+        t.broker.log(t.space).await.len() > before
+    })
+    .await;
+    let quote = t.broker.log(t.space).await[before]
+        .annotation
+        .statement
+        .message_ref();
+    deliver_altered(&t, &t.bob, &[raised], withhold).await;
+    assert!(t.held(&t.bob).await);
+    let bob = &t.bob.endpoint;
+    assert!(bob.body(quote).await.is_err());
+    assert_eq!(bob.refusal(quote).await.unwrap(), None);
+    t.back().await;
+    t.ask(&[(&t.bob, t.b.as_ref().unwrap())]).await;
+    t.released(&t.bob).await;
+    let bob = &t.bob.endpoint;
+    eventually(bob, || async { bob.body(quote).await.is_ok() }).await;
+    let shown = bob.body(quote).await.unwrap().reply;
+    assert!(matches!(
+        shown,
+        Some(rtk_sdk::ReplyState::Resolved(Some(_)))
+    ));
+    t.close(vec![]).await;
+}
+
 /// Alice's ceiling was four hours and is two, and she lets others copy what she writes. Bob never read
 /// that she lowered it.
 async fn bob_missed_that_the_ceiling_was_lowered(seed: u64) -> (Team, Seq) {
@@ -11235,14 +11276,17 @@ async fn a_compacted_request_still_counts_after_a_missed_control() {
     let alice = &t.alice.endpoint;
     let feed = t.pki.global_burn(&t.broker, &t.bob, message, 2).await;
     alice.apply_feeds(feed).await.unwrap();
-    let checkpoints = vec![
-        alice.chain_checkpoint(space).await.unwrap(),
-        t.bob.endpoint.chain_checkpoint(space).await.unwrap(),
-    ];
-    assert_eq!(
-        alice.compact_tombstones(space, checkpoints).await.unwrap(),
-        1
-    );
+    let certificate = t.bob.facts.chain[0].certificate.statement.clone();
+    let log = t.pki.kt(certificate).checkpoint;
+    for member in [alice, &t.bob.endpoint] {
+        let known = member.monitoring_inputs().await.unwrap().2;
+        let proof = known.map_or_else(Vec::new, |known| t.pki.kt_consistency(known.head()));
+        let read = member.apply_kt_checkpoint(log.clone(), proof).await;
+        read.unwrap();
+    }
+    let view = t.bob.endpoint.comparison(space).await.unwrap();
+    alice.compare_peer(view).await.unwrap();
+    assert_eq!(alice.compact_tombstones().await.unwrap(), 1);
     assert!(alice.history_entry(message).await.unwrap().is_none());
     t.alice_back(spare).await;
     t.ask(&[(&t.alice, &t.a)]).await;

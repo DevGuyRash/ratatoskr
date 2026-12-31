@@ -238,8 +238,6 @@ struct Fired {
     event: Option<(TriggerFacts, BurnAuthorization)>,
     /// The receipts that authorization follows from.
     acknowledgments: Option<Vec<Signed<rtk_proto::Receipt>>>,
-    /// Where the log says so, unless a restore closed it.
-    receipts: Option<crate::journal::NoticeSlot>,
     /// When a trigger will fire if nothing else happens: the end of a dispute window.
     due: Option<Timestamp>,
 }
@@ -248,7 +246,6 @@ impl Fired {
         Self {
             event: Some((facts, authorization)),
             acknowledgments: None,
-            receipts: None,
             due: None,
         }
     }
@@ -256,7 +253,6 @@ impl Fired {
         Self {
             event: None,
             acknowledgments: None,
-            receipts: None,
             due,
         }
     }
@@ -369,32 +365,29 @@ where
                 // The evidence precedes the burn in the log. Its key makes a repetition harmless.
                 // The log of a space that a restore closed takes none. The journal holds the receipts
                 // with the burn, and members read them there.
-                let mut receipts = None;
                 if self.state.gap.is_none() {
                     if self.unpublished != 0 {
                         self.publish_notices().await?;
                     }
-                    let places = self
-                        .sequence_notices(
-                            vec![(
-                                crate::acknowledgment::notice_key(target)?,
-                                NoticeRecord {
-                                    legacy_encoding: false,
-                                    accepted_at: now,
-                                    epoch: self.state.epoch,
-                                    burn_proof: None,
-                                    notice: Notice::Acknowledged {
-                                        target,
-                                        acknowledgments: acknowledgments.clone(),
-                                    },
+                    self.sequence_notices(
+                        vec![(
+                            crate::acknowledgment::notice_key(target)?,
+                            NoticeRecord {
+                                legacy_encoding: false,
+                                accepted_at: now,
+                                epoch: self.state.epoch,
+                                burn_proof: None,
+                                notice: Notice::Acknowledged {
+                                    target,
+                                    acknowledgments: acknowledgments.clone(),
                                 },
-                                None,
-                                None,
-                            )],
+                            },
                             None,
-                        )
-                        .await?;
-                    receipts = places.first().copied();
+                            None,
+                        )],
+                        None,
+                    )
+                    .await?;
                 }
                 // The replacement itself keeps its own lifetime (§6.13).
                 if !triggers.contains(&BurnTrigger::AfterAck) {
@@ -402,7 +395,6 @@ where
                 }
                 return Ok(Fired {
                     acknowledgments: Some(acknowledgments),
-                    receipts,
                     ..Fired::now(
                         TriggerFacts::sequenced(target, BurnTrigger::AfterAck, now, generation),
                         BurnAuthorization::AcknowledgmentBased {
@@ -597,9 +589,12 @@ where
                         continue;
                     }
                 };
-                // Another history may hold something else from the gap on: hold it back and decide
-                // nothing.
-                if self.undisputed(item.seq).is_err() {
+                // Another history may hold something else from the gap on, and a restored server whose
+                // evidence is incomplete decides nothing at all (§19): hold it back, so that nobody
+                // reads it after its end and everything else goes on.
+                if self.undisputed(item.seq).is_err()
+                    || shared.journals.mode() != crate::ServingMode::Serving
+                {
                     hidden.insert(item.seq);
                     continue;
                 }
@@ -655,7 +650,7 @@ where
                 history.sign_burn(header, now, shared.keys.signing(), ceiling)?;
                 drop(tx);
                 let slot = self.burn_slot(now);
-                let mut earlier = self.unplaced().await?;
+                let earlier = self.unplaced().await?;
                 // Another authorization may have come first.
                 let acknowledgments = fired.acknowledgments.filter(|_| {
                     matches!(
@@ -663,20 +658,11 @@ where
                         BurnAuthorization::AcknowledgmentBased { .. }
                     )
                 });
-                if acknowledgments.is_some()
-                    && let Some(slot) = fired.receipts
-                {
-                    earlier.push(crate::journal::Placed {
-                        decision: None,
-                        slot,
-                    });
-                }
                 let outcome = shared
                     .journals
-                    .commit_authority_data(
+                    .commit_burn(
                         lease,
                         &event,
-                        event.dedup_key()?,
                         crate::journal::AuthorityData {
                             delivery: Some(history),
                             burn_proof: Some(Box::new((tombstone, annotation))),
@@ -686,6 +672,7 @@ where
                             acknowledgments,
                             ..Default::default()
                         },
+                        message.link,
                         move |tx| inputs.validate(tx),
                     )
                     .await?;

@@ -477,11 +477,7 @@ pub(super) async fn dispatch(
                     .map_err(domain)?;
                 endpoint
                     .endpoint()
-                    .complete_fork_attachments(
-                        space,
-                        rtk_proto::MAX_BUNDLE_LEN as u64,
-                        client.as_ref(),
-                    )
+                    .complete_held_files(space, rtk_proto::MAX_BUNDLE_LEN as u64, client.as_ref())
                     .await
                     .map_err(domain)?;
                 client.flush();
