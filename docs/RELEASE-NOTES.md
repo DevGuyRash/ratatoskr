@@ -2,7 +2,7 @@
 
 ## Calls and conversations
 
-Visible calls carry 96 by 54 RGB332 pictures through `call.video_write` and `call.video_read`. Hidden calls still refuse pictures. For hosted speech, declare the provider with `egress.publish` before draining audio for it through `call.speech_read`. See [the component guide](../crates/rtk-calls/README.md).
+Visible calls use a separate epoch-encrypted VP8 track through `call.video_write` and `call.video_read`. Supply 640 × 360 I420 in padded base64. Endpoints require separately installed FFmpeg with libvpx. Upgrade the forwarder too and replace old grants with freshly signed metadata statements. Hidden calls still refuse pictures. For hosted speech, declare the provider with `egress.publish` before draining audio for it through `call.speech_read`. See [the component guide](../crates/rtk-calls/README.md).
 
 On an enrolled device, `rtk dm PRINCIPAL --notify PLATFORM TARGET HANDLE` opens the conversation and then registers updates using your destination and credential handle. If consent is pending, repeat after admission. The command prints a separate result for the registration. From an existing bridged space, `rtk dm --from-bridged SPACE` invites the linked person to a fresh direct space. The original remains separate.
 
