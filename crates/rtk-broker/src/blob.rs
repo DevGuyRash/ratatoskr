@@ -5,6 +5,7 @@
 //! ciphertext and therefore its authority in the journal apply transaction.
 //! The sweep drops spent associations and retires before unlinking.
 
+mod inventory;
 pub mod succession;
 
 use std::collections::HashMap;
@@ -251,30 +252,19 @@ pub(crate) type Inventory = std::collections::BTreeSet<[u8; 32]>;
 pub(crate) fn inventory_key() -> rtk_proto::DedupKey {
     state_key("file-inventory", b"")
 }
-fn inventory(bytes: Option<Vec<u8>>) -> BrokerResult<Inventory> {
-    Ok(bytes
-        .as_deref()
-        .map(decode)
-        .transpose()?
-        .unwrap_or_default())
-}
-
 async fn listed(tx: &mut impl ApplyTxn, blob: &BlobName) -> BrokerResult<bool> {
-    Ok(inventory(
-        tx.get_sequenced(StateTable::Registers, inventory_key())
-            .await?,
-    )?
-    .contains(&binding_key(blob).0))
+    let id = binding_key(blob).0;
+    Ok(inventory::read(async |key| tx.get_sequenced(StateTable::Registers, key).await, Some(id)).await?.files.contains(&id))
 }
 
 impl BlobStore {
     async fn surviving(
         &self,
         space: SpaceId,
-        expected: Option<Vec<u8>>,
+        expected: &Inventory,
     ) -> BrokerResult<std::collections::BTreeMap<[u8; 32], Option<BlobName>>> {
         let mut files = std::collections::BTreeMap::new();
-        for id in inventory(expected)? {
+        for &id in expected {
             files.insert(id, None);
         }
         for dir in entries(&self.dir.join(hex(space.as_bytes()))).await? {
@@ -503,15 +493,9 @@ impl BlobStore {
         tokio::fs::create_dir_all(&dir).await.map_err(io)?;
         match self.owner(put.space, &put.blob).await? {
             None => {
-                let mut expected = inventory(
-                    tx.get_sequenced(StateTable::Registers, inventory_key())
-                        .await?,
-                )?;
-                if !expected.insert(binding_key(&put.blob).0) {
+                if !inventory::change(&mut tx, binding_key(&put.blob).0, true).await? {
                     return Err(BrokerError::refused(Outcome::PolicyDenied));
                 }
-                tx.put_sequenced(StateTable::Registers, inventory_key(), encode(&expected)?)
-                    .await?;
                 if let Some(cards) = &put.cards {
                     write_atomic(&dir.join(CARDS), &encode(cards)?).await?;
                 }
@@ -708,7 +692,7 @@ impl BlobStore {
                     existing
                 }
                 None => {
-                    if !inventory(tx.get(StateTable::Registers, inventory_key()).await?)?
+                    if !inventory::read(async |k| tx.get(StateTable::Registers, k).await, Some(key.0)).await?.files
                         .contains(&key.0)
                         || self.owner(space, blob).await? != Some(header.sender_device)
                         || !upload_open(&dir, sent).await?
@@ -1104,14 +1088,7 @@ impl BlobStore {
         // would wait for its row. A crash before unlink leaves the directory
         // for the next sweep, here or at a successor.
         write_atomic(&self.path(space, blob).join(UNTIL), &0_u64.to_be_bytes()).await?;
-        let mut expected = inventory(
-            tx.get_sequenced(StateTable::Registers, inventory_key())
-                .await?,
-        )?;
-        if expected.remove(&key.0) {
-            tx.put_sequenced(StateTable::Registers, inventory_key(), encode(&expected)?)
-                .await?;
-        }
+        inventory::change(&mut tx, key.0, false).await?;
         let retired = Binding {
             retired: Some(end.min(now)),
             ..Default::default()
@@ -1297,13 +1274,14 @@ impl BlobStore {
                 .ok_or(BrokerError::Failed("restore epoch overflow"))?;
             tx.put_sequenced(StateTable::Registers, key, encode(&epoch)?)
                 .await?;
-            let expected = tx
-                .get_sequenced(StateTable::Registers, inventory_key())
-                .await?;
-            let surviving = self.surviving(space, expected).await?;
-            let updated: Inventory = surviving.keys().copied().collect();
-            tx.put_sequenced(StateTable::Registers, inventory_key(), encode(&updated)?)
-                .await?;
+            let expected = inventory::read(async |k| tx.get_sequenced(StateTable::Registers, k).await, None).await?;
+            let surviving = self.surviving(space, &expected.files).await?;
+            for page in expected.pages {
+                tx.delete_sequenced(StateTable::Registers, page).await?;
+            }
+            for (key, bytes) in inventory::rebuild(surviving.keys().copied().collect())? {
+                tx.put_sequenced(StateTable::Registers, key, bytes).await?;
+            }
             for (id, blob) in surviving {
                 let key = rtk_proto::DedupKey(id);
                 let mut binding =

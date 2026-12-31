@@ -658,7 +658,8 @@ struct Source {
     state: SpaceState,
     roster: Roster,
     previous: BrokerId,
-    blobs: crate::blob::Inventory,
+    // Raw root commits to every page of the file inventory.
+    blobs: Vec<u8>,
 }
 
 fn agrees(applied: JournalHead, head: JournalHead) -> bool {
@@ -723,8 +724,6 @@ async fn source<T: ApplyTxn>(tx: &mut T) -> BrokerResult<Source> {
     let blobs = tx
         .get_sequenced(StateTable::Registers, crate::blob::inventory_key())
         .await?
-        .map(|bytes| decode(&bytes))
-        .transpose()?
         .ok_or(BrokerError::Failed("missing attachment inventory"))?;
     Ok(Source {
         blobs,
@@ -1614,8 +1613,6 @@ where
         let inventory = tx
             .get(StateTable::Registers, crate::blob::inventory_key())
             .await?
-            .map(|bytes| decode::<crate::blob::Inventory>(&bytes))
-            .transpose()?
             .ok_or_else(fenced)?;
         if inventory != source.blobs {
             return Err(fenced());

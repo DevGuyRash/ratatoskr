@@ -8,7 +8,7 @@
 //! Until then every file operation answers `fenced`, on both servers. A stop
 //! at any step resumes there. Without the keys of the predecessor its files
 //! are withheld and reported, and the takeover goes on.
-use super::{Binding, BlobStore, Burned, FileRecovery, inventory_key};
+use super::{Binding, BlobStore, Burned, FileRecovery, inventory, inventory_key};
 use crate::{
     BrokerError, BrokerKeys, BrokerResult, sequencer_key,
     wire::{LogRecord, decode, encode, state_key},
@@ -268,8 +268,8 @@ async fn accepted(
     let space = appointment.space;
     let changes = floors(tx).await?;
     let mut files = Sealed::new();
-    let expected = tx.get(TABLE, inventory_key()).await?;
-    for (id, _) in store.surviving(space, expected).await? {
+    let expected = inventory::read(async |k| tx.get(TABLE, k).await, None).await?;
+    for (id, _) in store.surviving(space, &expected.files).await? {
         let key = rtk_proto::DedupKey(id);
         if let Some(bytes) = tx.get(TABLE, key).await? {
             let mut binding = store.binding(space, key, &bytes)?;
@@ -359,8 +359,8 @@ async fn take_over(
     let changes = floors(tx).await?;
     let until = now.saturating_add(changes.peak_since(0));
     let mut report = FileRecovery::default();
-    let expected = tx.get(TABLE, inventory_key()).await?;
-    let mut surviving = store.surviving(space, expected).await?;
+    let expected = inventory::read(async |k| tx.get(TABLE, k).await, None).await?;
+    let mut surviving = store.surviving(space, &expected.files).await?;
     for id in files.keys() {
         surviving.entry(*id).or_default();
     }
@@ -422,7 +422,12 @@ async fn take_over(
         tx.put(TABLE, key, store.protect(space, key, &binding)?)
             .await?;
     }
-    tx.put(TABLE, inventory_key(), encode(&updated)?).await?;
+    for page in expected.pages {
+        tx.delete(TABLE, page).await?;
+    }
+    for (key, bytes) in inventory::rebuild(updated)? {
+        tx.put(TABLE, key, bytes).await?;
+    }
     let key = crate::read_claim::restore_key();
     let epoch: u64 = tx
         .get(TABLE, key)
@@ -717,13 +722,12 @@ impl<'a> Files<'a> {
             .map(decode)
             .transpose()?
             .unwrap_or_default();
-        let expected = tx
-            .get_sequenced(TABLE, inventory_key())
+        tx.get_sequenced(TABLE, inventory_key())
             .await?
             .ok_or(BrokerError::Failed("missing attachment inventory"))?;
-        let listed: super::Inventory = decode(&expected)?;
+        let listed = inventory::read(async |k| tx.get_sequenced(TABLE, k).await, None).await?.files;
         let mut report = FileRecovery::default();
-        for (id, blob) in store.surviving(space, Some(expected)).await? {
+        for (id, blob) in store.surviving(space, &listed).await? {
             let key = rtk_proto::DedupKey(id);
             if !listed.contains(&id) {
                 continue;
