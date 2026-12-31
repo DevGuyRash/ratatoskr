@@ -178,6 +178,13 @@ pub enum FieldType {
     },
     /// A boolean.
     Boolean,
+    /// At most `items` texts, each of at most `max` bytes.
+    List {
+        /// Maximum number of texts.
+        items: usize,
+        /// Maximum length of one in bytes.
+        max: i64,
+    },
     /// One of the listed values.
     Enum(&'static [&'static str]),
 }
@@ -199,10 +206,29 @@ pub enum FieldRuleSpec {
     SecretDerived,
     /// An issuer-assigned identifier under a declared reviewed scheme.
     Identifier {
-        /// The scheme (`uuid-v4`, `monotonic-integer`, `recomputed`).
-        scheme: &'static str,
+        /// The scheme.
+        scheme: IdentifierSpec,
         /// Its secret-conditional capacity in bits.
         capacity_bits: u32,
+    },
+}
+
+/// A reviewed scheme an issuer assigns an identifier by. The field's own type states the value space
+/// of all but the last.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IdentifierSpec {
+    /// A random UUID.
+    UuidV4,
+    /// A counter up to the field's maximum.
+    MonotonicInteger,
+    /// A server time within the field's range.
+    Timestamp,
+    /// One of the field's values.
+    Enumeration,
+    /// The parameter `from` of the same request.
+    Recomputed {
+        /// The parameter's name.
+        from: &'static str,
     },
 }
 
@@ -475,6 +501,8 @@ impl OperationManifest {
                     }
                     ProjectedValue::Text(String::from_utf8(bytes).map_err(|_| fixed_error())?)
                 }
+                // No list has an alphabet small enough to be charged.
+                FieldType::List { .. } => return Err(alphabet_error()),
             };
             fields.push((field.name, value));
         }
@@ -519,6 +547,8 @@ pub enum ProjectedValue {
     Integer(i64),
     /// A boolean.
     Boolean(bool),
+    /// Texts, in the order the destination gave them.
+    List(Vec<String>),
 }
 impl ProjectedValue {
     /// The canonical bytes compared under twin gating.
@@ -533,6 +563,8 @@ impl ProjectedValue {
                     b"false".to_vec()
                 }
             }
+            // The brackets and quotes keep one list from reading as another.
+            Self::List(_) => self.json().to_string().into_bytes(),
         }
     }
     fn json(&self) -> serde_json::Value {
@@ -540,6 +572,7 @@ impl ProjectedValue {
             Self::Text(s) => serde_json::Value::from(s.clone()),
             Self::Integer(n) => serde_json::Value::from(*n),
             Self::Boolean(b) => serde_json::Value::from(*b),
+            Self::List(texts) => serde_json::Value::from(texts.clone()),
         }
     }
 }
@@ -673,6 +706,34 @@ pub(crate) fn encode_segment(value: &str) -> String {
     out
 }
 
+fn bounded(value: &str, max: i64) -> bool {
+    value.len() as i64 <= max
+        && !value
+            .chars()
+            .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+}
+
+#[cfg(feature = "adapter-reference")]
+pub(crate) fn project_list(
+    object: &serde_json::Map<String, serde_json::Value>,
+    spec: &FieldSpec,
+) -> Result<Vec<String>> {
+    let FieldType::List { items, max } = spec.ty else {
+        return Err(fixed_error());
+    };
+    object
+        .get(spec.name)
+        .and_then(serde_json::Value::as_array)
+        .filter(|texts| texts.len() <= items)
+        .ok_or_else(fixed_error)?
+        .iter()
+        .map(|text| match text.as_str() {
+            Some(text) if bounded(text, max) => Ok(text.to_owned()),
+            _ => Err(fixed_error()),
+        })
+        .collect()
+}
+
 pub(crate) fn project_text(
     object: &serde_json::Map<String, serde_json::Value>,
     spec: &FieldSpec,
@@ -682,14 +743,7 @@ pub(crate) fn project_text(
         .and_then(serde_json::Value::as_str)
         .ok_or_else(fixed_error)?;
     match spec.ty {
-        FieldType::Text { max }
-            if value.len() as i64 <= max
-                && !value
-                    .chars()
-                    .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t')) =>
-        {
-            Ok(value.to_owned())
-        }
+        FieldType::Text { max } if bounded(value, max) => Ok(value.to_owned()),
         FieldType::Enum(values) if values.contains(&value) => Ok(value.to_owned()),
         _ => Err(fixed_error()),
     }

@@ -50,7 +50,7 @@ pub use registry::{
 };
 pub use schema::{
     AdapterKind, AdapterManifest, AuthorityListing, Charset, CredentialPlacement, FieldRuleSpec,
-    FieldSpec, FieldType, HttpOperation, OperationManifest, ParamMap, ParamSpec, ParamType,
+    FieldSpec, FieldType, HttpOperation, IdentifierSpec, OperationManifest, ParamMap, ParamSpec, ParamType,
     PredicateSpec, ProjectedValue, Projection, ReviewState, use_digest,
 };
 

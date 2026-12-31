@@ -9,7 +9,7 @@
 //! persistent mismatch quarantines the operation for this secret (it falls to MRA-3), charges
 //! one bit to each lineage, records `orp-reflection-suspected`, raises adapter review and tells
 //! the creator to rotate at the source.
-use crate::adapter::{FieldRuleSpec, OperationManifest};
+use crate::adapter::{FieldRuleSpec, FieldType, IdentifierSpec, OperationManifest, ParamMap};
 use crate::custodian::Custodian;
 use crate::error::{Error, Result};
 use crate::scrub::Scrubber;
@@ -19,6 +19,7 @@ use crate::value::SecretValue;
 use rtk_proto::UseRequest;
 use rtk_secrets::ledger::Charge;
 use rtk_secrets::machine::AdmittedUse;
+use rtk_secrets::policy::Parameter;
 use rtk_secrets::twin::{
     CollisionBound, FieldRule, IdentifierScheme, ProjectionSchema, TwinCharge, TwinDecision,
     TwinGate, TwinMetadata,
@@ -52,10 +53,27 @@ pub(crate) fn projection_schema(op: &OperationManifest) -> Result<ProjectionSche
                 scheme,
                 capacity_bits,
             } => FieldRule::Identifier {
-                scheme: match scheme {
-                    "uuid-v4" => IdentifierScheme::UuidV4,
-                    "recomputed" => IdentifierScheme::Recomputed,
-                    _ => IdentifierScheme::MonotonicInteger { maximum: u64::MAX },
+                scheme: match (scheme, field.ty) {
+                    (IdentifierSpec::UuidV4, _) => IdentifierScheme::UuidV4,
+                    (IdentifierSpec::Recomputed { .. }, _) => IdentifierScheme::Recomputed,
+                    (IdentifierSpec::MonotonicInteger, FieldType::Integer { max, .. }) => {
+                        IdentifierScheme::MonotonicInteger {
+                            maximum: u64::try_from(max).unwrap_or(0),
+                        }
+                    }
+                    (IdentifierSpec::Timestamp, FieldType::Integer { min, max }) => {
+                        IdentifierScheme::Timestamp {
+                            minimum: u64::try_from(min).unwrap_or(0),
+                            maximum: u64::try_from(max).unwrap_or(0),
+                        }
+                    }
+                    (IdentifierSpec::Enumeration, FieldType::Enum(values)) => {
+                        IdentifierScheme::Enumeration(
+                            values.iter().map(|value| value.as_bytes().to_vec()).collect(),
+                        )
+                    }
+                    // `build.rs` refuses every other pair. Nothing conforms to an empty set.
+                    _ => IdentifierScheme::Enumeration(Default::default()),
                 },
                 capacity: Charge::bits(capacity_bits)?,
             },
@@ -66,6 +84,28 @@ pub(crate) fn projection_schema(op: &OperationManifest) -> Result<ProjectionSche
         fields,
         max_field_bytes: 64 * 1024,
     })
+}
+
+/// What each identifier that repeats a part of the request has to be, from the request itself.
+fn recomputed(op: &OperationManifest, params: &ParamMap) -> BTreeMap<String, Vec<u8>> {
+    op.projection
+        .iter()
+        .filter_map(|field| {
+            let FieldRuleSpec::Identifier {
+                scheme: IdentifierSpec::Recomputed { from },
+                ..
+            } = field.rule
+            else {
+                return None;
+            };
+            let value = match params.get(from)? {
+                Parameter::Text(text) => text.clone(),
+                Parameter::Integer(number) => number.to_string(),
+                Parameter::Boolean(flag) => flag.to_string(),
+            };
+            Some((field.name.to_owned(), value.into_bytes()))
+        })
+        .collect()
 }
 
 /// Arm twin gating for a primary's MRA-2 operation (refused with `twin-not-distinct` or
@@ -218,6 +258,10 @@ impl Custodian {
         })
         .await?;
         let mut echo = false;
+        let recomputed = prepared
+            .operation
+            .map(|operation| recomputed(operation, &prepared.params))
+            .unwrap_or_default();
         let result = async {
             rtk_env::failpoint!("custodian.twin.after_prepare")?;
             let twin_value = self
@@ -299,7 +343,7 @@ impl Custodian {
                         let decision = gate.compare(
                             &as_projection(&primary_fields),
                             &as_projection(&twin_fields),
-                            &BTreeMap::new(),
+                            &recomputed,
                             &charge,
                             ledgers,
                             &mut reflection,

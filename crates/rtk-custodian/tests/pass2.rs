@@ -519,7 +519,7 @@ async fn a_tier_l_failure_to_project_is_decided_with_its_check() {
         };
         Reply::Json(
             200,
-            json!({"id": id, "status": "lost", "total_cents": 1, "request_id": "r1"}),
+            json!({"id": id, "status": "lost", "total_cents": 1, "items": ["sku-1"], "request_id": "r1"}),
         )
     })
     .await;
@@ -605,7 +605,7 @@ async fn a_tier_l_reply_header_is_checked_with_its_release() {
                 ("content-type", "application/json".to_owned()),
                 ("x-trace", trace.to_owned()),
             ],
-            json!({"id": "o1", "status": "paid", "total_cents": 4200, "request_id": "r1"})
+            json!({"id": "o1", "status": "paid", "total_cents": 4200, "items": ["sku-1"], "request_id": "r1"})
                 .to_string()
                 .into_bytes(),
         )
@@ -682,7 +682,7 @@ async fn a_tier_l_value_longer_than_the_comparison_bound_is_never_compared() {
     let fake = Fake::start(&ca, |_| {
         Reply::Json(
             200,
-            json!({"id": "o1", "status": "paid", "total_cents": 4200, "request_id": "r1"}),
+            json!({"id": "o1", "status": "paid", "total_cents": 4200, "items": ["sku-1"], "request_id": "r1"}),
         )
     })
     .await;
@@ -2822,7 +2822,7 @@ async fn a_typed_session_reaches_each_allowed_operation_of_its_adapter() {
             if let Some(order) = seen.path.strip_prefix("/v1/orders/") {
                 Reply::Json(
                     200,
-                    json!({"id": order, "status": "paid", "total_cents": 4200, "request_id": "r1"}),
+                    json!({"id": order, "status": "paid", "total_cents": 4200, "items": ["sku-1"], "request_id": "r1"}),
                 )
             } else if seen.method == "POST" && seen.path == "/v1/orders" {
                 Reply::Json(201, json!({"outcome": "created", "id": "ord-1"}))
@@ -2952,7 +2952,7 @@ async fn a_tier_l_typed_use_returns_its_projection_and_output() {
         match seen.path.strip_prefix("/v1/orders/") {
             Some(order) => Reply::Json(
                 200,
-                json!({"id": order, "status": "paid", "total_cents": 4200, "request_id": "r1"}),
+                json!({"id": order, "status": "paid", "total_cents": 4200, "items": ["sku-1"], "request_id": "r1"}),
             ),
             None => Reply::Json(404, json!({"error": "not found"})),
         }
@@ -3766,7 +3766,7 @@ async fn a_restored_count_spends_nothing() {
     let fake = Fake::start(&ca, |_| {
         Reply::Json(
             200,
-            json!({"id": "o1", "status": "paid", "total_cents": 4200, "request_id": "r1"}),
+            json!({"id": "o1", "status": "paid", "total_cents": 4200, "items": ["sku-1"], "request_id": "r1"}),
         )
     })
     .await;
@@ -6654,7 +6654,7 @@ async fn cloud_assertions_are_provider_bound_and_access_tokens_become_sealed_han
                 );
                 Reply::Json(
                     200,
-                    json!({"id":"order1","status":"paid","total_cents":125,"request_id":"r1"}),
+                    json!({"id":"order1","status":"paid","total_cents":125,"items":["sku-1"],"request_id":"r1"}),
                 )
             }
         })

@@ -127,7 +127,7 @@ fn acme(state: Arc<Mutex<Acme>>) -> impl Fn(&Seen) -> Reply + Send + Sync + 'sta
             };
             Reply::Json(
                 200,
-                json!({"id": order, "status": "paid", "total_cents": cents,
+                json!({"id": order, "status": "paid", "total_cents": cents, "items": ["sku-1"],
                        "request_id": data_encoding::HEXLOWER.encode(&random16())}),
             )
         } else if seen.path == "/v1/orders" && seen.method == "POST" {
@@ -1207,7 +1207,7 @@ async fn a_tier_l_reply_is_checked_when_its_cell_is_destroyed_in_flight() {
     let (fake, entered, release) = held_back(&ca, move || {
         Reply::Json(
             200,
-            json!({"id": "o1", "status": "paid", "total_cents": 4200, "request_id": key}),
+            json!({"id": "o1", "status": "paid", "total_cents": 4200, "items": ["sku-1"], "request_id": key}),
         )
     })
     .await;
@@ -1798,7 +1798,7 @@ async fn twin_gated_reads_release_only_matching_fields_and_are_uncharged() {
         let output = json_of(&done(&world.custodian.use_secret(call).await));
         assert_eq!(
             output,
-            json!({"id": format!("o{n}"), "status": "paid", "total_cents": 4200})
+            json!({"id": format!("o{n}"), "status": "paid", "total_cents": 4200, "items": ["sku-1"]})
         );
     }
     let reads: Vec<_> = world
@@ -1881,7 +1881,7 @@ async fn appendix_g_runs_from_the_exchanged_pair_to_its_replacement() {
             let answer = ask(&primary, read_name, ("order", &order)).await;
             assert_eq!(
                 json_of(&done(&answer)),
-                json!({"id": order, "status": "paid", "total_cents": 4200})
+                json!({"id": order, "status": "paid", "total_cents": 4200, "items": ["sku-1"]})
             );
         }
         refusal(&ask(&primary, read_name, ("order", "one-too-many")).await);
@@ -1979,7 +1979,7 @@ async fn twin_gated_replies_record_either_credentials_echo_even_when_rejected() 
                 .enumerate()
                 .map(|(index, key)| {
                     let mut body = json!({
-                        "id": "o1", "status": "paid", "total_cents": 4200,
+                        "id": "o1", "status": "paid", "total_cents": 4200, "items": ["sku-1"],
                         "request_id": "request-o1"
                     });
                     if rejected[index] {
@@ -2009,7 +2009,7 @@ async fn twin_gated_replies_record_either_credentials_echo_even_when_rejected() 
             } else {
                 assert_eq!(
                     json_of(&done(&answer)),
-                    json!({"id": "o1", "status": "paid", "total_cents": 4200})
+                    json!({"id": "o1", "status": "paid", "total_cents": 4200, "items": ["sku-1"]})
                 );
                 assert!(matches!(
                     answer.result,
@@ -4141,7 +4141,7 @@ fn reflection_harness_checks_volatile_fields_released_by_twinless_reads() {
                 .1;
             rtk_custodian::adapter::harness::FakeResponse {
                 status: 200,
-                body: serde_json::to_vec(&json!({"id":"o1", "status":"paid", "total_cents":42,
+                body: serde_json::to_vec(&json!({"id":"o1", "status":"paid", "total_cents":42,"items":["sku-1"],
                     "request_id": data_encoding::HEXLOWER.encode(&rtk_crypto::sha256(credential))}))
                 .unwrap(),
             }
@@ -4452,7 +4452,7 @@ async fn exchanged_credentials_and_unused_tokens_never_escape_the_issuer_decoder
             assert_eq!(seen.authorization.as_deref(), Some(authorization.as_str()));
             Reply::Json(
                 200,
-                json!({"id":"o1","status":"paid","total_cents":1,"request_id":"r1"}),
+                json!({"id":"o1","status":"paid","total_cents":1,"items":["sku-1"],"request_id":"r1"}),
             )
         })
         .await;
@@ -6756,7 +6756,7 @@ async fn scoped_issuer(ca: &rtk_testkit::TestCa) -> Fake {
         if seen.path == "/token" {
             return Reply::Json(200, json!({"access_token":data_encoding::HEXLOWER.encode(&random32()),"scope":"read issue:keys"}));
         }
-        Reply::Json(200, json!({"id":"o1","status":"paid","total_cents":1,"request_id":"r1"}))
+        Reply::Json(200, json!({"id":"o1","status":"paid","total_cents":1,"items":["sku-1"],"request_id":"r1"}))
     }).await
 }
 
@@ -6824,7 +6824,7 @@ async fn a_token_the_issuer_binds_is_used_only_with_its_key() {
         dpop::server(token.clone(), now, || {
             Reply::Json(
                 200,
-                json!({"id":"o1","status":"paid","total_cents":1,"request_id":"r1"}),
+                json!({"id":"o1","status":"paid","total_cents":1,"items":["sku-1"],"request_id":"r1"}),
             )
         }),
     )

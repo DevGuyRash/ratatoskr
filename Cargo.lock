@@ -6522,6 +6522,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "url",
+ "winapi-util",
  "zeroize",
 ]
 

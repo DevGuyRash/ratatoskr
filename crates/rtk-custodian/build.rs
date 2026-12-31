@@ -117,6 +117,9 @@ struct Field {
     min: Option<i64>,
     #[serde(default)]
     values: Vec<String>,
+    /// How many texts of `max` bytes a list holds at most.
+    #[serde(default)]
+    items: Option<u32>,
     rule: String,
     #[serde(default)]
     near_uniform_bits: Option<u32>,
@@ -124,6 +127,9 @@ struct Field {
     capacity_bits: Option<u32>,
     #[serde(default)]
     scheme: Option<String>,
+    /// The parameter a `recomputed` identifier has to repeat.
+    #[serde(default)]
+    from: Option<String>,
 }
 
 fn main() {
@@ -369,8 +375,26 @@ fn validate(s: &Schema, path: &Path) {
             ) {
                 fail(path, "unknown projection rule");
             }
-            if f.rule == "identifier" && (f.scheme.is_none() || f.capacity_bits.is_none()) {
-                fail(path, "an identifier field names its scheme and capacity");
+            if f.rule == "identifier" {
+                if f.capacity_bits.is_none() {
+                    fail(path, "an identifier field names its capacity");
+                }
+                // §7.11 "Issuer-identifier release": a fixed value space that a machine can check.
+                let checked = match f.scheme.as_deref() {
+                    Some("uuid-v4") => f.ty == "text",
+                    Some("monotonic-integer" | "timestamp") => {
+                        f.ty == "integer" && f.min.is_some_and(|min| min >= 0)
+                    }
+                    Some("enumeration") => f.ty == "enum",
+                    Some("recomputed") => f
+                        .from
+                        .as_ref()
+                        .is_some_and(|from| op.params.iter().any(|p| p.name == *from)),
+                    _ => false,
+                };
+                if !checked {
+                    fail(path, "an identifier field declares a scheme its type can hold");
+                }
             }
             match f.ty.as_str() {
                 "text" if f.max.is_none_or(|m| m <= 0 || m > 2_000_000) => {
@@ -380,7 +404,13 @@ fn validate(s: &Schema, path: &Path) {
                     fail(path, "a projected integer bounds its range")
                 }
                 "enum" if f.values.is_empty() => fail(path, "a projected enum lists its values"),
-                "text" | "integer" | "enum" | "boolean" => {}
+                "list"
+                    if f.max.is_none_or(|m| m <= 0 || m > 4096)
+                        || f.items.is_none_or(|n| n == 0 || n > 1000) =>
+                {
+                    fail(path, "a projected list bounds its items and their length")
+                }
+                "text" | "integer" | "enum" | "boolean" | "list" => {}
                 _ => fail(path, "unknown projected type"),
             }
         }
@@ -517,6 +547,11 @@ fn field_type(f: &Field) -> String {
             f.max.unwrap_or(0)
         ),
         "boolean" => "FieldType::Boolean".to_owned(),
+        "list" => format!(
+            "FieldType::List {{ items: {}, max: {} }}",
+            f.items.unwrap_or(0),
+            f.max.unwrap_or(0)
+        ),
         _ => format!(
             "FieldType::Enum(&[{}])",
             f.values
@@ -538,8 +573,14 @@ fn field_rule(f: &Field) -> String {
         "twin-variant" => "FieldRuleSpec::TwinVariant".to_owned(),
         "secret-derived" => "FieldRuleSpec::SecretDerived".to_owned(),
         _ => format!(
-            "FieldRuleSpec::Identifier {{ scheme: {}, capacity_bits: {} }}",
-            lit(f.scheme.as_deref().unwrap_or("")),
+            "FieldRuleSpec::Identifier {{ scheme: IdentifierSpec::{}, capacity_bits: {} }}",
+            match f.scheme.as_deref() {
+                Some("uuid-v4") => "UuidV4".to_owned(),
+                Some("monotonic-integer") => "MonotonicInteger".to_owned(),
+                Some("timestamp") => "Timestamp".to_owned(),
+                Some("enumeration") => "Enumeration".to_owned(),
+                _ => format!("Recomputed {{ from: {} }}", lit(f.from.as_deref().unwrap_or(""))),
+            },
             f.capacity_bits.unwrap_or(0)
         ),
     }
@@ -859,6 +900,7 @@ fn generate(s: &Schema) -> String {
                 let rty = match f.ty.as_str() {
                     "integer" => "i64",
                     "boolean" => "bool",
+                    "list" => "Vec<String>",
                     _ => "String",
                 };
                 let _ = writeln!(o, "        pub(crate) {}: {rty},", ident(&f.name));
@@ -881,6 +923,7 @@ fn generate(s: &Schema) -> String {
                 let getter = match f.ty.as_str() {
                     "integer" => "project_integer",
                     "boolean" => "project_boolean",
+                    "list" => "project_list",
                     _ => "project_text",
                 };
                 let _ = writeln!(
@@ -900,6 +943,7 @@ fn generate(s: &Schema) -> String {
                 let value = match f.ty.as_str() {
                     "integer" => format!("ProjectedValue::Integer(self.{field})"),
                     "boolean" => format!("ProjectedValue::Boolean(self.{field})"),
+                    "list" => format!("ProjectedValue::List(self.{field})"),
                     _ => format!("ProjectedValue::Text(self.{field})"),
                 };
                 let _ = writeln!(o, "            fields.push(({}, {value}));", lit(&f.name));

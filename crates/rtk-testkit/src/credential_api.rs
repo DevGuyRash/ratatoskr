@@ -404,7 +404,7 @@ fn sized(mut body: String, sample: &str) -> String {
 fn order_body(order: &str) -> String {
     sized(
         serde_json::json!({
-            "id": order, "status": "paid", "total_cents": 4200, "request_id": "r1"
+            "id": order, "status": "paid", "total_cents": 4200, "items": ["sku-1"], "request_id": "r1"
         })
         .to_string(),
         order,

@@ -1008,6 +1008,14 @@ The C ABI reuses the workspace's `serde`/`serde_json` for a closed, size-bounded
 - **Attack surface:** Windows handle ownership, security descriptor conversion and overlapped I/O. The listener rejects remote clients. The client opens its handle with identification-only impersonation rights.
 - **Features:** Only `tokio`, on Windows. Defaults disabled.
 
+### `winapi-util`
+
+- **Version · license:** 0.1.11 · Unlicense OR MIT.
+- **Why:** Switches off the echo of a Windows console while a person types a secret value, and puts the former mode back. Other packages already bring it in.
+- **Alternatives considered:** A direct `windows-sys` call needs `unsafe`, which the workspace forbids. `rpassword` and `crossterm` keep the typed value in memory that they do not clear.
+- **Attack surface:** Two calls, `GetConsoleMode` and `SetConsoleMode`, on the process's own standard input ([Microsoft's description](https://learn.microsoft.com/en-us/windows/console/setconsolemode), read on 2026-12-31).
+- **Features:** Windows only. It has none.
+
 ### `windows-permissions`
 
 - **Version · license:** 0.2.4 · MIT.

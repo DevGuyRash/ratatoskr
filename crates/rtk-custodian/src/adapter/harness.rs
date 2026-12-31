@@ -191,6 +191,7 @@ fn documented(operation: &OperationManifest, reflecting: Option<&str>, turn: boo
             FieldType::Text { .. } => if other { "b" } else { "a" }.into(),
             FieldType::Integer { min, .. } => (min + i64::from(other)).into(),
             FieldType::Boolean => other.into(),
+            FieldType::List { .. } => vec![if other { "b" } else { "a" }].into(),
             FieldType::Enum(values) => values[usize::from(other)].into(),
         };
         (field.name.to_owned(), value)

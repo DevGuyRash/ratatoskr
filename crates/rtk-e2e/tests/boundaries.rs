@@ -99,6 +99,18 @@ async fn secret_ingest_keeps_the_value_out_of_storage_while_waiting_for_activati
     assert!(!status.success());
     assert_eq!(response["reply"]["outcome"], "imported, pending-activation");
     assert!(response["reply"]["proposal_id"].is_string());
+    // §7.11 "import": nothing confines this caller, so the person reads who else could see the value
+    // and the ways that avoid it.
+    let warned = response["reply"]["reason"].as_str().unwrap();
+    for said in [
+        "agent running unconfined as the same OS user",
+        "generate",
+        "exchange",
+        "import from another device",
+        "whatever process produced standard input",
+    ] {
+        assert!(warned.contains(said), "the exposure list says {said:?}: {warned}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2285,6 +2297,32 @@ async fn generated_key(backend: common::Backend) {
         "a token generated for a signing key: {:?}",
         refused.reply
     );
+    // §7.11 "Adapter domain": what this key signs for one purpose would pass for another. The same
+    // policy with the first use alone is accepted below.
+    let metadata = fixture.metadata(0, |metadata| {
+        metadata["origin"] = "generate".into();
+        metadata["declared_entropy_bits"] = serde_json::Value::Null;
+        jwt_signing(metadata);
+        let uses = metadata["policy"]["bound_uses"].as_array_mut().unwrap();
+        let mut second = uses[0].clone();
+        second["adapter"] = "sshsig".into();
+        second["operation"] = "sign".into();
+        second["parameters"] =
+            serde_json::json!({"namespace": {"kind": "enumeration", "values": ["file"]}});
+        uses.push(second);
+    });
+    let request = serde_json::json!({
+        "metadata": metadata, "generate": {"kind": "ed25519-signing-key"},
+    });
+    let (status, refused) = fixture
+        .daemon
+        .cli(
+            &["secret", "put", "--metadata", &request.to_string()],
+            None,
+        )
+        .await;
+    assert!(!status.success());
+    assert_eq!(refused["reply"]["outcome"], "policy-denied", "{refused}");
     let (handle, proposal) = fixture
         .generate(
             serde_json::json!({"kind": "ed25519-signing-key"}),
