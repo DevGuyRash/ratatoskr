@@ -64,6 +64,7 @@ async fn world(measured: bool) -> World {
     let space = completed(
         daemon
             .call::<ops::SpaceCreate>(&SpaceCreateRequest {
+                external_rejoin: false,
                 name: "calls".into(),
                 template: "template.team".parse().unwrap(),
                 confidentiality: rtk_types::Confidentiality::Sealed,

@@ -748,6 +748,7 @@ async fn open_space(org: &Org) -> SpaceId {
     // Bob says yes in a shell of the machine he works at.
     policy.floor.max_separation = rtk_types::ControllerSeparation::Cc3;
     let space = SpaceCreateRequest {
+        external_rejoin: false,
         name: "team".into(),
         template: "template.team".parse().unwrap(),
         confidentiality: Confidentiality::Sealed,

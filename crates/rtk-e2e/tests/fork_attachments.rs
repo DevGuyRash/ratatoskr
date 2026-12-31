@@ -40,6 +40,7 @@ async fn keys_released(state: &std::path::Path) {
 
 fn creation() -> SpaceCreateRequest {
     SpaceCreateRequest {
+        external_rejoin: false,
         name: "attachment fork".into(),
         template: "template.team".parse().unwrap(),
         confidentiality: Confidentiality::Sealed,

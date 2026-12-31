@@ -4346,6 +4346,9 @@
             "discoverability": {
               "$ref": "#/$defs/Discoverability"
             },
+            "external_rejoin": {
+              "type": "boolean"
+            },
             "history_policy": {
               "$ref": "#/$defs/HistoryPolicy",
               "default": "none"
@@ -4725,6 +4728,9 @@
         },
         "discoverability": {
           "$ref": "#/$defs/Discoverability"
+        },
+        "external_rejoin": {
+          "type": "boolean"
         },
         "history_policy": {
           "$ref": "#/$defs/HistoryPolicy",
@@ -6277,6 +6283,9 @@
             "discoverability": {
               "$ref": "#/$defs/Discoverability"
             },
+            "external_rejoin": {
+              "type": "boolean"
+            },
             "history_policy": {
               "$ref": "#/$defs/HistoryPolicy",
               "default": "none"
@@ -7541,6 +7550,9 @@
             },
             "discoverability": {
               "$ref": "#/$defs/Discoverability"
+            },
+            "external_rejoin": {
+              "type": "boolean"
             },
             "history_policy": {
               "$ref": "#/$defs/HistoryPolicy",
@@ -19109,6 +19121,9 @@
             },
             "discoverability": {
               "$ref": "#/$defs/Discoverability"
+            },
+            "external_rejoin": {
+              "type": "boolean"
             },
             "history_policy": {
               "$ref": "#/$defs/HistoryPolicy",

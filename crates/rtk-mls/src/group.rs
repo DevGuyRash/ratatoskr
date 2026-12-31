@@ -62,6 +62,20 @@ impl CommitSummary {
     }
 }
 
+/// A device's signed, public GroupInfo, kept separately from all MLS secrets (§4.6).
+#[derive(Clone, Serialize, Deserialize)]
+pub struct RejoinPoint {
+    space: SpaceId,
+    certificate: DeviceCertificate,
+    epoch: u64,
+    info: Vec<u8>,
+}
+impl rtk_proto::Statement for RejoinPoint {
+    fn statement_class(&self) -> rtk_crypto::StatementClass {
+        rtk_crypto::StatementClass::new("ratatoskr.mls.rejoin-point", rtk_crypto::KeyClass::Device)
+    }
+}
+
 /// Cannot be serialized, cloned or moved beyond the provider borrow. Only merge consumes it.
 pub struct StagedCommit<'tx> {
     inner: openmls::prelude::StagedCommit,
@@ -89,7 +103,7 @@ pub enum Processed<'tx> {
     Commit(Box<StagedCommit<'tx>>),
 }
 /// Publish only after the transaction commits and the broker accepts/sequences the commit.
-/// No GroupInfo/ExternalPub is ever returned.
+/// A Welcome is independent of the optional local rejoin checkpoint.
 pub struct AddMessages {
     /// Deliver to current members as member-encrypted admission data so they can reverify it.
     pub consent: rtk_proto::Signed<rtk_proto::JoinConsent>,
@@ -652,6 +666,100 @@ impl Group {
             .to_bytes()
             .map_err(|_| Error::Malformed)
     }
+    /// Save only public state while the group is current. Never load the old secrets on restore.
+    pub fn rejoin_point<K: MlsKv>(
+        &self,
+        p: &Provider<'_, K>,
+        signer: &DeviceSigner,
+        v: &Validation<'_>,
+    ) -> Result<rtk_proto::Signed<RejoinPoint>, Error> {
+        let group = self.operational(p, v)?;
+        if !self.validate_policy(&group, v)?.external_rejoin {
+            return Err(Error::ExternalCommit);
+        }
+        let certificate = self.own(&group, signer, v)?;
+        let info = group
+            .export_group_info(p.crypto(), signer, true)
+            .map_err(|_| Error::Protocol("export group info"))?
+            .to_bytes()
+            .map_err(|_| Error::Malformed)?;
+        signer.sign_statement(RejoinPoint {
+            space: self.space,
+            certificate,
+            epoch: group.epoch().as_u64(),
+            info,
+        })
+    }
+
+    /// Create a new leaf from a previously authenticated public snapshot. OpenMLS finalizes
+    /// this commit immediately. The endpoint must keep the resulting group offline until sequenced.
+    pub fn external_rejoin<K: MlsKv>(
+        &self,
+        p: &Provider<'_, K>,
+        signer: &DeviceSigner,
+        point: &rtk_proto::Signed<RejoinPoint>,
+        header: &SignedHeader,
+        expected: &GroupPolicy,
+        v: &Validation<'_>,
+    ) -> Result<Vec<u8>, Error> {
+        let point = point
+            .verify(&signer.verifying_key()?)
+            .map_err(|_| Error::Credential)?;
+        if !expected.external_rejoin
+            || point.space != self.space
+            || MlsGroup::load(p.storage(), &self.id())?.is_some()
+        {
+            return Err(Error::ExternalCommit);
+        }
+        let cert = &point.certificate;
+        Self::check_creation(cert, expected, v)?;
+        let MlsMessageBodyIn::GroupInfo(info) = decode_message(&point.info)?.extract() else {
+            return Err(Error::Malformed);
+        };
+        let params = LeafNodeParameters::builder()
+            .with_capabilities(policy::capabilities())
+            .with_extensions(policy::leaf_extensions(v.supported)?)
+            .build();
+        let config = MlsGroupJoinConfig::builder()
+            .max_past_epochs(0)
+            .number_of_resumption_psks(0)
+            .sender_ratchet_configuration(SenderRatchetConfiguration::new(0, 1000))
+            .use_ratchet_tree_extension(true)
+            .build();
+        let (group, bundle) = MlsGroup::external_commit_builder()
+            .with_config(config)
+            .with_aad(self.header(header, cert)?)
+            .skip_lifetime_validation()
+            .build_group(p, info, signer.credential(cert)?)
+            .map_err(|_| Error::ExternalCommit)?
+            .leaf_node_parameters(params)
+            .load_psks(p.storage())
+            .map_err(|_| Error::ExternalCommit)?
+            .build(p.rand(), p.crypto(), signer, |_| true)
+            .map_err(|_| Error::ExternalCommit)?
+            .finalize(p)
+            .map_err(|_| Error::ExternalCommit)?;
+        if group.group_id() != &self.id()
+            || point.epoch.checked_add(1) != Some(group.epoch().as_u64())
+            || self.validate_policy(&group, v)? != *expected
+            || self.own(&group, signer, v)? != *cert
+        {
+            return Err(Error::ExternalCommit);
+        }
+        p.storage().write(
+            "local-state",
+            &self.space,
+            &LocalState {
+                blocked: false,
+                retired: None,
+            },
+        )?;
+        bundle
+            .into_commit()
+            .to_bytes()
+            .map_err(|_| Error::Malformed)
+    }
+
     pub fn process<'tx, K: MlsKv>(
         &self,
         p: &'tx Provider<'_, K>,
@@ -662,9 +770,7 @@ impl Group {
         let protocol = decode_message(message)?
             .try_into_protocol_message()
             .map_err(|_| Error::Malformed)?;
-        if protocol.is_external() {
-            return Err(Error::ExternalCommit);
-        }
+        let external = protocol.is_external();
         if protocol.group_id() != &self.id() {
             return Err(Error::AadMismatch);
         }
@@ -673,6 +779,9 @@ impl Group {
             return Err(Error::Inactive);
         }
         let loaded = self.load(p)?;
+        if external && !self.validate_policy(&loaded, v)?.external_rejoin {
+            return Err(Error::ExternalCommit);
+        }
         if protocol.epoch() < loaded.epoch() {
             return Err(Error::EpochStale);
         }
@@ -682,17 +791,26 @@ impl Group {
         let mut group = self.check_operational(p, loaded, v)?;
         let base_authenticator = group.epoch_authenticator().as_slice().to_vec();
         let processed = group.process_message(p, protocol).map_err(Error::from)?;
-        let Sender::Member(index) = processed.sender() else {
-            return Err(Error::ExternalCommit);
+        let cert = match processed.sender() {
+            Sender::Member(index) if !external => {
+                let member = group.member_at(*index).ok_or(Error::Credential)?;
+                v.recorded_credential(processed.credential(), &member.signature_key)?
+            }
+            Sender::NewMemberCommit if external => {
+                let member = group
+                    .members()
+                    .find(|m| &m.credential == processed.credential())
+                    .ok_or(Error::ExternalCommit)?;
+                v.credential(processed.credential(), &member.signature_key)?
+            }
+            _ => return Err(Error::ExternalCommit),
         };
-        let member = group.member_at(*index).ok_or(Error::Credential)?;
-        let cert = v.recorded_credential(processed.credential(), &member.signature_key)?;
         let expected = self.header(header, &cert)?;
         if processed.aad() != expected {
             return Err(Error::AadMismatch);
         }
         match processed.into_content() {
-            ProcessedMessageContent::ApplicationMessage(message) => {
+            ProcessedMessageContent::ApplicationMessage(message) if !external => {
                 Ok(Processed::Application(Box::new(ApplicationMessage {
                     plaintext: Zeroizing::new(message.into_bytes()),
                     aad: expected,
@@ -701,6 +819,13 @@ impl Group {
                 })))
             }
             ProcessedMessageContent::StagedCommitMessage(staged) => {
+                if external
+                    != staged
+                        .queued_proposals()
+                        .any(|q| matches!(q.proposal(), Proposal::ExternalInit(_)))
+                {
+                    return Err(Error::ExternalCommit);
+                }
                 let summary = self.summarize(p, &group, &staged, cert, v)?;
                 Ok(Processed::Commit(Box::new(StagedCommit {
                     inner: *staged,
@@ -734,12 +859,14 @@ impl Group {
         // This is the exact set OpenMLS asks applications to authenticate. Bind every one to
         // its leaf key, including the commit's update-path leaf, not only Add credentials.
         let mut changed_leaves = Vec::new();
+        let mut external = false;
         for proposal in staged.queued_proposals() {
             match proposal.proposal() {
                 Proposal::Add(add) => changed_leaves.push(add.key_package().leaf_node()),
                 Proposal::Update(update) => changed_leaves.push(update.leaf_node()),
                 Proposal::Remove(_) | Proposal::GroupContextExtensions(_) => {}
-                _ => return Err(Error::PolicyChanged), // ReInit/ExternalInit/PSK have no Ratatoskr admission path.
+                Proposal::ExternalInit(_) if old.external_rejoin && !external => external = true,
+                _ => return Err(Error::PolicyChanged),
             }
         }
         if let Some(leaf) = staged.update_path_leaf_node() {
@@ -817,6 +944,23 @@ impl Group {
                     return Err(Error::Credential);
                 }
             }
+        }
+        if external {
+            // The only authorized change is a fresh HPKE leaf for the exact member removed.
+            let leaf = staged
+                .update_path_leaf_node()
+                .ok_or(Error::ExternalCommit)?;
+            if old != next
+                || staged.queued_proposals().count() != 2
+                || !adds.is_empty()
+                || removes.as_slice() != std::slice::from_ref(&committer)
+                || updates.as_slice() != std::slice::from_ref(&committer)
+                || v.credential(leaf.credential(), leaf.signature_key().as_slice())? != committer
+            {
+                return Err(Error::ExternalCommit);
+            }
+            // This is a self update to the application. The replaced instance is still evicted.
+            removes.clear();
         }
         Ok(CommitSummary {
             space: self.space,

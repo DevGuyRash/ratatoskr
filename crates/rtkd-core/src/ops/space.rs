@@ -1501,6 +1501,7 @@ async fn creation_options(
         (None, Vec::new())
     };
     let group = rtk_mls::GroupPolicy {
+        external_rejoin: input.external_rejoin,
         profile: profile_for(input.profile),
         history: history_for(
             input.history_policy,

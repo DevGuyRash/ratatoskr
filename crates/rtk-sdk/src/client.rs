@@ -2659,13 +2659,14 @@ async fn resume<T: FrameTransport>(
             let principal = ctx.principal()?;
             for record in space::all(ctx.tx)? {
                 if !route.serves(record.space)
-                    || !matches!(
-                        record.state,
-                        SpaceState::Active
-                            | SpaceState::Contradicted
-                            | SpaceState::Leaving
-                            | SpaceState::Closed
-                    )
+                    || (!crate::rejoin::external_pending(&record)
+                        && !matches!(
+                            record.state,
+                            SpaceState::Active
+                                | SpaceState::Contradicted
+                                | SpaceState::Leaving
+                                | SpaceState::Closed
+                        ))
                     || subscribed.get(&record.space) == Some(&record.joined_at)
                     || later.contains(&record.space)
                     || !crate::sequencer::followed(ctx, record.space)?
@@ -3479,6 +3480,7 @@ async fn handle_frame(
         inflight.catching_up.remove(&space);
         if record.is_none_or(|record| {
             matches!(record.state, SpaceState::Removed | SpaceState::Rejoining)
+                && !crate::rejoin::external_pending(&record)
         }) {
             inflight.again.remove(&space);
             return Ok(None);

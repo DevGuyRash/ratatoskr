@@ -2516,7 +2516,11 @@ fn own_delivery(
     let entry = outbox::load(ctx.tx, id)?;
     let known = entry.is_some();
     match entry {
-        Some(entry) if record.state != SpaceState::Rejoining => {
+        Some(entry)
+            if record.state != SpaceState::Rejoining
+                || (crate::rejoin::external_pending(record)
+                    && record.pending_commit == Some(id)) =>
+        {
             let entry = outbox::restore_sequenced(ctx, entry, header, mls)?;
             settle_own(ctx, entry, annotation.clone())?;
         }

@@ -35499,6 +35499,9 @@
           "discoverability": {
             "$ref": "#/components/schemas/Discoverability"
           },
+          "external_rejoin": {
+            "type": "boolean"
+          },
           "history_policy": {
             "$ref": "#/components/schemas/HistoryPolicy",
             "default": "none"

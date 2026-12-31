@@ -15,6 +15,7 @@ pub async fn space(
     policy.min_label = rtk_types::ConfidentialityLabel::Sealed;
     policy.set_axes(confidentiality, Discoverability::Unlisted);
     let space = SpaceCreateRequest {
+        external_rejoin: false,
         name: "team".into(),
         template: "template.community".parse().unwrap(),
         confidentiality,

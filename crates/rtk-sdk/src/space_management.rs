@@ -367,6 +367,7 @@ fn plan_named(
     if let Some(default) = options.default_burn {
         planned.policy.default_burn = default;
     }
+    planned.group.external_rejoin = options.group.external_rejoin;
     planned.group.profile = options.group.profile;
     planned.group.history = options.group.history;
     planned.group.required.extend(options.group.required);

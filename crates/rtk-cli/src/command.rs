@@ -959,6 +959,9 @@ pub struct SpaceRemoveArgs {
 #[derive(Args, Debug)]
 #[command(group = clap::ArgGroup::new("what").required(true).args(["name", "args"]))]
 pub struct SpaceCreateArgs {
+    /// Allow the same verified device to replace its own MLS leaf after a restore.
+    #[arg(long, requires = "name", conflicts_with = "args")]
+    pub external_rejoin: bool,
     /// Select pinned witnesses as JSON or @FILE with witnesses (hex keys) and threshold.
     #[arg(long, requires = "name", conflicts_with = "args")]
     pub witnesses: Option<String>,
@@ -2572,6 +2575,7 @@ fn space_create_invocation(args: &SpaceCreateArgs) -> Result<Invocation, Surface
     policy.single_thread = args.single_thread;
     let policy = (args.without_separation || args.single_thread).then_some(policy);
     let request = SpaceCreateRequest {
+        external_rejoin: args.external_rejoin,
         name,
         template: template.id().parse().map_err(|_| SurfaceError::Malformed)?,
         confidentiality,

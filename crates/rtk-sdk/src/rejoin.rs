@@ -1,7 +1,7 @@
 //! Recovery and safe rejoin (§4.6, §19): the startup check compares the database's monotonic
 //! state generation with the key store's counter (the hardware counter where one exists); a
 //! restored database discards and zeroizes all MLS state, rejoins every space with a fresh
-//! leaf (Remove(old) + Add(new) by an `invite` holder), and starts no E2/E3 attempt until its
+//! leaf (by an inviter or an opted-in external commit), and starts no E2/E3 attempt until its
 //! journals and feeds are resynchronized. The decision is `rtk-identity`'s
 //! [`safe_rejoin_decision`](rtk_identity::safe_rejoin_decision).
 
@@ -416,6 +416,66 @@ fn views_unknown(tx: &Tx<'_>, only: Option<SpaceId>) -> Result<()> {
         }
     }
     Ok(())
+}
+
+const PUBLIC_GROUP: &str = "external-rejoin-group-info";
+
+/// Only a public signed checkpoint survives a restore. Save it atomically with the epoch.
+pub(crate) fn checkpoint(ctx: &mut crate::endpoint::Ctx<'_>, space: SpaceId) -> Result<()> {
+    if !space::load(ctx.tx, space)?.group.external_rejoin {
+        return ctx.tx.delete(PUBLIC_GROUP, space.as_bytes());
+    }
+    let keys = ctx.inner.keys();
+    let point = crate::endpoint::with_space_mls(ctx, space, |p, v| {
+        Ok(rtk_mls::Group::from_space(space).rejoin_point(p, keys.mls(), v)?)
+    })?;
+    ctx.tx.put(PUBLIC_GROUP, space.as_bytes(), &point)
+}
+
+pub(crate) fn external_pending(record: &space::SpaceRecord) -> bool {
+    record.state == SpaceState::Rejoining
+        && record.group.external_rejoin
+        && record.pending_commit.is_some()
+}
+
+fn try_external(ctx: &mut crate::endpoint::Ctx<'_>, space: SpaceId) -> Result<bool> {
+    let mut record = space::load(ctx.tx, space)?;
+    if external_pending(&record) {
+        return Ok(true);
+    }
+    if record.state != SpaceState::Rejoining || !record.group.external_rejoin {
+        return Ok(false);
+    }
+    let Some(point) = ctx
+        .tx
+        .get::<Signed<rtk_mls::RejoinPoint>>(PUBLIC_GROUP, space.as_bytes())?
+    else {
+        return Ok(false);
+    };
+    require_unsuspected(ctx.tx)?;
+    let header = outbox::commit_header(ctx, &mut record)?;
+    let keys = ctx.inner.keys();
+    let wire = crate::endpoint::with_space_mls(ctx, space, |p, v| {
+        Ok(rtk_mls::Group::from_space(space).external_rejoin(
+            p,
+            keys.mls(),
+            &point,
+            &header,
+            &record.group,
+            v,
+        )?)
+    })?;
+    let id = outbox::queue_commit(ctx, space, header, wire, space::CommitPurpose::Update)?;
+    record.pending_commit = Some(id);
+    space::store(ctx.tx, &record)?;
+    ctx.tx.delete(PUBLIC_GROUP, space.as_bytes())?;
+    rtk_env::log::note!(
+        Info,
+        rtk_env::log::Step::Admission,
+        "queued external replacement of this device leaf",
+        space
+    );
+    Ok(true)
 }
 
 /// The space waits for a fresh leaf, and nothing sealed under the old state is sent.
@@ -979,6 +1039,12 @@ impl Endpoint {
     }
 
     async fn rejoin_space(&self, client: &crate::BrokerClient, space: SpaceId) -> Result<()> {
+        if self
+            .run_changed(move |ctx| try_external(ctx, space))
+            .await?
+        {
+            return Ok(());
+        }
         // A request that lapsed unanswered counts against its readmitter: the next request asks
         // the next one.
         let (flow, lapsed, late) = self

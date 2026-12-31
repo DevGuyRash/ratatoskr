@@ -60,6 +60,9 @@ impl MembershipLock {
 /// are visible staged policy changes that the caller must authorize before merging.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GroupPolicy {
+    /// §4.6 step 4. Replace an existing leaf only with the same verified device.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub external_rejoin: bool,
     pub profile: Profile,
     pub required: BTreeSet<CapabilityId>,
     /// §23.2: every member must prove these capabilities for its running build.
@@ -75,6 +78,7 @@ pub struct GroupPolicy {
 impl Default for GroupPolicy {
     fn default() -> Self {
         Self {
+            external_rejoin: false,
             profile: Profile::Standard,
             required: BTreeSet::new(),
             required_proven: BTreeSet::new(),

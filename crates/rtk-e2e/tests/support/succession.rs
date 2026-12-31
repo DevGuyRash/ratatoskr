@@ -152,6 +152,7 @@ pub async fn group_with_retention(a: &Daemon, short: bool) -> rtk_types::SpaceId
     policy.min_label = rtk_types::ConfidentialityLabel::Sealed;
     completed(
         a.call::<ops::SpaceCreate>(&SpaceCreateRequest {
+            external_rejoin: false,
             name: "team".into(),
             template: "template.community".parse().unwrap(),
             confidentiality: Confidentiality::Sealed,

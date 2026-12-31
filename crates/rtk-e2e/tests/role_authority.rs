@@ -47,6 +47,7 @@ async fn a_role_confers_call_rights_through_the_shipped_daemon_alone() {
     let space = completed(
         daemon
             .call::<ops::SpaceCreate>(&SpaceCreateRequest {
+                external_rejoin: false,
                 name: "calls".into(),
                 template: "template.team".parse().unwrap(),
                 confidentiality: Confidentiality::Sealed,

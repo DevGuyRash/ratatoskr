@@ -4190,6 +4190,7 @@ async fn relay_stays_in_the_secrets_space(backend: common::Backend) {
         fixture
             .daemon
             .call::<ops::SpaceCreate>(&SpaceCreateRequest {
+                external_rejoin: false,
                 name: "relay team".into(),
                 template: "template.team".parse().unwrap(),
                 confidentiality: rtk_types::Confidentiality::Sealed,
@@ -4522,6 +4523,7 @@ async fn a_sealed_secret_is_forwarded_to_no_other_space_sqlite() {
         fixture
             .daemon
             .call::<ops::SpaceCreate>(&SpaceCreateRequest {
+                external_rejoin: false,
                 name: "carry team".into(),
                 template: "template.team".parse().unwrap(),
                 confidentiality: rtk_types::Confidentiality::Sealed,
@@ -5052,6 +5054,7 @@ async fn a_swarm_keeps_secrets_from_unconfined_agents_until_its_creator_allows_t
         let created = fixture
             .daemon
             .call::<ops::SpaceCreate>(&SpaceCreateRequest {
+                external_rejoin: false,
                 name: "crawl".into(),
                 template: "template.swarm".parse().unwrap(),
                 confidentiality: policy.confidentiality,

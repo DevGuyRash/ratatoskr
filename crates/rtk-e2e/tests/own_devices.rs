@@ -125,6 +125,7 @@ per_ms = 60000
     // A host-confidential space takes a request only once both sides compared a code.
     policy.min_label = rtk_types::ConfidentialityLabel::Sealed;
     let space = SpaceCreateRequest {
+        external_rejoin: false,
         name: "team".into(),
         template: "template.community".parse().unwrap(),
         confidentiality: Confidentiality::Sealed,

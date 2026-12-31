@@ -71,6 +71,7 @@ fn message(space: SpaceId, thread: Option<ThreadId>, text: &str, key: u8) -> Mes
 async fn team(host: &Daemon) -> SpaceId {
     completed(
         host.call::<ops::SpaceCreate>(&SpaceCreateRequest {
+            external_rejoin: false,
             name: "workshop".into(),
             template: "template.team".parse().unwrap(),
             confidentiality: Confidentiality::Sealed,
