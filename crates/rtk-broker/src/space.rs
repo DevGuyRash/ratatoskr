@@ -1069,6 +1069,19 @@ pub(crate) fn next_sender(
     encode(&(position, link))
 }
 
+/// The place of a space's creator in it.
+fn creator_entry(caller: &Caller) -> RosterEntry {
+    RosterEntry {
+        principal: caller.principal,
+        certificate: caller.certificate.clone(),
+        joined_at: Seq(0),
+        rotated_from: None,
+        consent: None,
+        journal_admission: None,
+        guest: None,
+    }
+}
+
 /// One bridge attachment's admission handoff, kept until it lapses (PRD §17.6, §4.3).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct BridgeHandoffState {
@@ -1145,12 +1158,12 @@ fn join_pending_key(request: RequestId) -> rtk_proto::DedupKey {
 }
 
 /// `device`'s open request to be readmitted (§4.6).
-fn readmission_key(device: DeviceId) -> rtk_proto::DedupKey {
+pub(crate) fn readmission_key(device: DeviceId) -> rtk_proto::DedupKey {
     state_key("readmission", device.as_bytes())
 }
 
 /// `device`'s request to be taken out of the space (§12.4).
-fn leaving_key(device: DeviceId) -> rtk_proto::DedupKey {
+pub(crate) fn leaving_key(device: DeviceId) -> rtk_proto::DedupKey {
     state_key("leaving", device.as_bytes())
 }
 
@@ -2599,6 +2612,11 @@ where
             policy: encode(&policy)?,
         };
         let validate = self.session_validation();
+        let creator = crate::membership::Creator {
+            epoch: create.epoch,
+            device: caller.device,
+            entry: creator_entry(&caller),
+        };
         // In one entry with the policy, so that an interrupted creation loses neither (§8.3).
         shared
             .journals
@@ -2607,6 +2625,7 @@ where
                 &event,
                 event.dedup_key()?,
                 crate::journal::AuthorityData {
+                    creator: Some(Box::new(creator)),
                     retention: create.retention,
                     ..Default::default()
                 },
@@ -2658,18 +2677,7 @@ where
             },
         };
         if roster.members.is_empty() {
-            roster.members.insert(
-                caller.device,
-                RosterEntry {
-                    principal: caller.principal,
-                    certificate: caller.certificate.clone(),
-                    joined_at: Seq(0),
-                    rotated_from: None,
-                    consent: None,
-                    journal_admission: None,
-                    guest: None,
-                },
-            );
+            roster.members.insert(caller.device, creator_entry(&caller));
             state.roster_version = state.roster_version.saturating_add(1);
         } else if !roster
             .members
@@ -5320,6 +5328,7 @@ where
             }
         };
         let rotated = commit.rotation.map(|rotated| rotated.certificate);
+        let rotates = rotated.is_some();
         let mut consents = commit.consents.into_iter();
         let mut next = state;
         next.retention_changed()?;
@@ -5339,6 +5348,7 @@ where
             ));
         }
         let mut roster = (*self.roster).clone();
+        let mut change = crate::membership::Change::default();
         if let LogRecord::Commit(c) = &record {
             for device in &c.removes {
                 let before = match roster.departed.contains_key(device) {
@@ -5354,6 +5364,7 @@ where
                 if let Some((device, left)) = roster.remove(*device, acceptance.seq, before, read) {
                     let key = crate::wire::departure_key(device);
                     txn.put(StateTable::Registers, key, encode(&left)?).await?;
+                    change.moved.push((device, left));
                 }
             }
             // Each added device keeps its join-consent, given in the order of the adds.
@@ -5398,6 +5409,7 @@ where
                     Some(crate::wire::JournalAdmission::Admitted(Box::new(receipt)));
             }
         }
+        let mut withdrawn = None;
         if let Some(public) = self
             .policy
             .card
@@ -5410,8 +5422,10 @@ where
                 })
             })
         {
-            txn.put(StateTable::Registers, withdrawn_key(), encode(public)?)
+            let key = encode(public)?;
+            txn.put(StateTable::Registers, withdrawn_key(), key.clone())
                 .await?;
+            withdrawn = Some(key);
         }
         txn.put(StateTable::Registers, roster_key(), encode(&roster)?)
             .await?;
@@ -5423,7 +5437,8 @@ where
         txn.put(StateTable::Registers, space_state_key(), encode(&next)?)
             .await?;
         txn.put_dedup(dedup, encode(&acceptance)?).await?;
-        self.queue_pointers(&mut txn, &record, acceptance.seq, caller.device)
+        let recipients = self
+            .queue_pointers(&mut txn, &record, acceptance.seq, caller.device)
             .await?;
         machine.commit(request, &decision)?;
         if !removed.is_empty() {
@@ -5437,8 +5452,37 @@ where
         }
         rtk_env::failpoint!("broker.before_membership_commit")
             .map_err(|_| BrokerError::refused(Outcome::Failed))?;
-        if let Err(error) = txn.commit().await {
-            if matches!(error, rtk_store::StoreError::CommitUnknown) {
+        let journaled = shared.journals.mode() == crate::journal::ServingMode::Serving;
+        let committed = if journaled {
+            // Staging found the place and the queue limits. Only the journal may commit it.
+            drop(txn);
+            let entry = |device: &DeviceId| Some((*device, roster.members.get(device)?.clone()));
+            change.members = added.iter().filter_map(entry).collect();
+            if rotates {
+                change.members.extend(entry(&caller.device));
+            }
+            change.departed = removed
+                .iter()
+                .filter_map(|device| Some((*device, roster.departed.get(device)?.clone())))
+                .collect();
+            let journaled = crate::membership::Record {
+                item,
+                recipients,
+                acknowledgement: encode(&acceptance)?,
+                next,
+                change,
+                withdrawn,
+            };
+            self.journal_membership(lease, state, &journaled, &record)
+                .await
+        } else {
+            txn.commit().await.map(drop).map_err(|error| {
+                let unknown = matches!(error, rtk_store::StoreError::CommitUnknown);
+                (unknown, error.into())
+            })
+        };
+        if let Err((unknown, error)) = committed {
+            if unknown {
                 self.recover_publication(lease).await;
                 for device in removed {
                     if !self.roster.members.contains_key(&device) {
@@ -5446,7 +5490,7 @@ where
                     }
                 }
             }
-            return Err(error.into());
+            return Err(error);
         }
         if !removed.is_empty() {
             self.retention_next = Some(now);
@@ -5464,6 +5508,67 @@ where
             let _ = self.fanout.send(Fanout::Remove(device)).await;
         }
         reply
+    }
+
+    /// Commit a membership commit that was decided at `state`, and say whether it may have happened
+    /// all the same when it fails.
+    async fn journal_membership(
+        &self,
+        lease: SequencerLease,
+        state: SpaceState,
+        accepted: &crate::membership::Record,
+        record: &LogRecord,
+    ) -> Result<(), (bool, BrokerError)> {
+        let event = rtk_proto::AuthorityEvent::Membership {
+            space: self.space,
+            record: encode(accepted).map_err(|error| (false, error))?,
+        };
+        let LogRecord::Commit(commit) = record else {
+            return Err((false, BrokerError::refused(Outcome::Malformed)));
+        };
+        let added: Vec<_> = commit
+            .adds
+            .iter()
+            .map(|added| (added.statement.principal, added.statement.device))
+            .collect();
+        let primary = self.shared.journals.primary.clone();
+        self.shared
+            .journals
+            .commit_authority(lease, &event, move |tx| {
+                Box::pin(async move {
+                    use rtk_store::{ApplyTxn, StoreError};
+                    let held = tx
+                        .get_sequenced(StateTable::Registers, space_state_key())
+                        .await?;
+                    let held = held.as_deref().map(decode::<SpaceState>).transpose();
+                    if held.map_err(crate::journal::store_invalid)? != Some(state) {
+                        return Err(StoreError::Refused(Outcome::PolicyInputStale));
+                    }
+                    if !added.is_empty()
+                        && tx
+                            .get_sequenced(StateTable::Registers, crate::closure::key())
+                            .await?
+                            .is_some()
+                    {
+                        return Err(StoreError::Refused(Outcome::PolicyInputStale));
+                    }
+                    // Removed by their principal since the commit was judged.
+                    for (principal, device) in added {
+                        let scope = rtk_proto::Scope::Principal(principal);
+                        let key = [crate::journal::removed_device_key(device)];
+                        let removed = primary
+                            .states(rtk_store::JournalKind::Authority, scope, &key)
+                            .await?;
+                        if removed.iter().any(Option::is_some) {
+                            return Err(StoreError::Refused(Outcome::NotAdmitted));
+                        }
+                    }
+                    Ok(())
+                })
+            })
+            .await
+            .map(drop)
+            .map_err(|error| (true, error))
     }
 
     async fn subscribe(

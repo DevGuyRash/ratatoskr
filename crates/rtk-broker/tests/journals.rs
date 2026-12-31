@@ -49,6 +49,7 @@ on_both! {
     an_unavailable_journal_refuses_e2_e3_and_allows_cursor_reads => journal_unavailable;
     a_journal_behind_its_witnessed_head_starts_fail_closed => behind_witness;
     the_audit_log_goes_on_with_the_new_messages_of_a_restored_primary => audit_after_restore;
+    a_restored_primary_gets_the_members_of_its_spaces_back => members_after_restore;
     a_lost_key_transparency_log_comes_back_from_its_journal => kt_log_lost;
     a_forged_key_transparency_record_is_refused_and_admits_nobody => kt_record_forged;
     a_log_restored_with_its_own_journal_is_not_served_as_the_current_one => kt_restored_locally;
@@ -738,7 +739,7 @@ async fn broken_authority_chain(env: Env) {
     policy.max_hops = 4;
     let reply = alice.call(&PolicyChange { space, policy }).await;
     let ack: AuthorityAck = open_or_refusal(&reply).unwrap();
-    assert_eq!(ack.position, 2);
+    assert_eq!(ack.position, 3, "after the creation and the commit");
     alice.close().await;
     bob.close().await;
     broker.stop().await;
@@ -2775,6 +2776,79 @@ async fn audit_after_restore(env: Env) {
     );
     client.close().await;
     broker.stop().await;
+}
+
+/// Two spaces from after the backup and before it. The new one comes back with its creator and the
+/// member it was given, who go on in it. A member who was removed from the old one stays removed,
+/// and the commit that did it leaves no gap (§19).
+async fn members_after_restore(env: Env) {
+    let [owner_id, member_id, leaver_id] = [(); 3].map(|()| env.org.identity());
+    let broker = env.start(Start::default()).await;
+    let mut owner = Client::connect(broker.addr, &env.ca, &owner_id).await;
+    let mut member = Client::connect(broker.addr, &env.ca, &member_id).await;
+    let mut leaver = Client::connect(broker.addr, &env.ca, &leaver_id).await;
+    let (old, _) = space_with(&mut owner, &mut [&mut member, &mut leaver]).await;
+    let kept = send_text(&mut leaver, old, 1, b"in the backup").await;
+    for client in [owner, member, leaver] {
+        client.close().await;
+    }
+    broker.stop().await;
+    let older = older_primary(&env).await;
+
+    let broker = env.start(Start::default()).await;
+    let mut owner = Client::connect(broker.addr, &env.ca, &owner_id).await;
+    let mut member = Client::connect(broker.addr, &env.ca, &member_id).await;
+    let mut leaver = Client::connect(broker.addr, &env.ca, &leaver_id).await;
+    let removal = commit(&owner_id, old, 1, Generation(1), &[], &[leaver_id.device]);
+    let removed: rtk_proto::SendAccepted = open_or_refusal(&owner.call(&removal).await).unwrap();
+    let late = |body| message(&leaver_id, old, 1, &Spec::text(), body);
+    let refusal = refused(&leaver.call(&late(b"after the removal")).await);
+    let (new, added) = space_with(&mut owner, &mut [&mut member]).await;
+    for client in [owner, member, leaver] {
+        client.close().await;
+    }
+    broker.stop().await;
+
+    // The second start finds what the first one stored.
+    let mut expected = removed.annotation.statement.seq.0;
+    assert_eq!(expected, kept.annotation.statement.seq.0 + 1);
+    for start in 0..2_u64 {
+        let broker = env
+            .start_with(&older, env.seed, Start::default(), None)
+            .await;
+        assert_eq!(broker.mode, ServingMode::Serving);
+        assert_eq!(broker.report.failures, []);
+        assert_eq!(broker.report.closed_spaces, []);
+        let mut owner = Client::connect(broker.addr, &env.ca, &owner_id).await;
+        let mut member = Client::connect(broker.addr, &env.ca, &member_id).await;
+        let mut leaver = Client::connect(broker.addr, &env.ca, &leaver_id).await;
+        assert_eq!(
+            refused(&leaver.call(&late(b"after the restore")).await),
+            refusal
+        );
+        let reply = owner.call(&removal).await;
+        let again: rtk_proto::SendAccepted = open_or_refusal(&reply).unwrap();
+        assert!(again.deduplicated, "the commit is in the log");
+        assert_eq!(again.annotation.statement, removed.annotation.statement);
+
+        resume(&mut member, new, 0).await;
+        let welcome = items_through(&mut member, added, WAIT).await;
+        assert!(
+            matches!(welcome.first(), Some(Item::Welcome(_))),
+            "{welcome:?}"
+        );
+        for from in [&mut owner, &mut member] {
+            let sent = send_text(from, new, 1, b"goes on").await;
+            assert!(sent.annotation.statement.seq.0 > added + 2 * start);
+        }
+        expected += 1;
+        let sent = send_text(&mut member, old, 2, b"goes on").await;
+        assert_eq!(sent.annotation.statement.seq.0, expected);
+        for client in [owner, member, leaver] {
+            client.close().await;
+        }
+        broker.stop().await;
+    }
 }
 
 /// The KT log is no more than a projection of its journaled publications (§19): an older copy of

@@ -361,8 +361,8 @@ async fn a_closed_space_deletes(backend: Backend) {
     broker.stop().await;
 }
 
-/// A message sent after the backup and deleted again: the journal accounts for every position, as
-/// long as the space does without the commit that otherwise follows a deletion. The
+/// A message sent after the backup and deleted again: the journal accounts for every position, that
+/// of the key change which follows a deletion included. The
 /// device that has the notice of the deletion meets the same one again, the one that was away has
 /// nothing to report, and the conversation goes on.
 async fn a_deletion_accounts_for_the_loss(backend: Backend) {
@@ -370,16 +370,6 @@ async fn a_deletion_accounts_for_the_loss(backend: Backend) {
         return;
     };
     let (owner, guest) = (&world.owner, &world.guest);
-    let without_commit = PolicyChange {
-        retention_options: Some(RetentionOptions {
-            allowed_triggers: Default::default(),
-            compact_tombstones: false,
-            force_mls_update: false,
-            reporting: true,
-        }),
-        ..Default::default()
-    };
-    world.owner_changes(&author, without_commit).await;
     let kept = world.owner_said(&author, "stays").await;
     holds(guest, kept).await;
     reader.close().await;
@@ -390,10 +380,12 @@ async fn a_deletion_accounts_for_the_loss(backend: Backend) {
     let broker = world.runs(&Stores::main(&world.env)).await;
     let author = world.returns(owner).await;
     let deleted = world.owner_said(&author, "sent and deleted").await;
+    let epoch = owner.endpoint.space_info(world.space).await.unwrap().epoch;
     world.owner_deletes(&author, deleted).await;
-    // The device has the notice too, which stands behind the message.
+    // The device has the notice too, which stands behind the message, and changed the keys.
     sdk::eventually(&owner.endpoint, || async {
-        owner.endpoint.space_info(world.space).await.unwrap().cursor > deleted.seq
+        let now = owner.endpoint.space_info(world.space).await.unwrap();
+        now.cursor > deleted.seq && now.epoch > epoch
     })
     .await;
     author.close().await;

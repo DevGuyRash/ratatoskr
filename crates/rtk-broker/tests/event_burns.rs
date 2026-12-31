@@ -23,6 +23,7 @@ on_both! {
     two_decisions_for_one_position_close_only_one_space => claimed_twice;
     replay_counts_each_missing_message_once_across_restart => several_burns;
     a_gap_closes_its_space_and_applies_every_later_decision => lost_before_burn;
+    a_member_removed_behind_a_gap_stays_removed => removed_behind_gap;
     a_space_closed_by_a_gap_still_deletes_and_answers_repeats => closed_still_decides;
     receipts_behind_a_backup_leave_no_gap => receipts_restored;
     a_restored_server_issues_the_same_deletion_notices_again => same_notices;
@@ -1101,9 +1102,12 @@ async fn missing_predecessor(env: Env, burn: bool) {
         requested_at: now(),
     };
     let lost = if burn {
-        let lost = add_members(&mut owner, space, 1, &[&env.org.identity()]).await;
+        let lost = send_text(&mut owner, space, 1, b"ordinary message").await;
+        let lost = sequenced(&lost).0.seq.0;
+        // The journal has the admission. It stands behind the gap and changes no epoch there.
+        add_members(&mut owner, space, 1, &[&env.org.identity()]).await;
         let sent = send_text(&mut owner, space, 2, b"after admission").await;
-        assert_eq!(sequenced(&sent).0.seq.0, lost + 1);
+        assert_eq!(sequenced(&sent).0.seq.0, lost + 2);
         delete_message(&mut owner, &sent).await;
         delete_message(&mut owner, &doomed).await;
         let secret = revoke(RevocationTarget::Secret { space, handle });
@@ -1274,6 +1278,51 @@ fn all_deletions(space: SpaceId) -> rtk_broker::burn_feed::Query {
         space,
         after: 0,
         nonce: [random16(), random16()].concat().try_into().unwrap(),
+    }
+}
+
+/// A gap ends the log and not the removals behind it: whoever was removed there reads nothing more
+/// of the space, and the others read what the journal has.
+async fn removed_behind_gap(env: Env) {
+    let [owner_id, member_id, leaver_id] = [(); 3].map(|()| env.org.identity());
+    let broker = env.start(Start::default()).await;
+    let mut owner = Client::connect(broker.addr, &env.ca, &owner_id).await;
+    let mut member = Client::connect(broker.addr, &env.ca, &member_id).await;
+    let mut leaver = Client::connect(broker.addr, &env.ca, &leaver_id).await;
+    let (space, _) = space_with(&mut owner, &mut [&mut member, &mut leaver]).await;
+    for client in [owner, member, leaver] {
+        client.close().await;
+    }
+    broker.stop().await;
+    let restored = older_primary(&env).await;
+
+    let broker = env.start(Start::default()).await;
+    let mut owner = Client::connect(broker.addr, &env.ca, &owner_id).await;
+    let lost = send_text(&mut owner, space, 1, b"lost").await;
+    let removes = [leaver_id.device];
+    let removal = commit(&owner_id, space, 1, Generation(1), &[], &removes);
+    open_or_refusal::<SendAccepted>(&owner.call(&removal).await).unwrap();
+    let gone = send_text(&mut owner, space, 2, b"deleted").await;
+    delete_message(&mut owner, &gone).await;
+    owner.close().await;
+    broker.stop().await;
+
+    for _ in 0..2 {
+        let broker = env
+            .start_with(&restored, env.seed, Start::default(), None)
+            .await;
+        assert_eq!(
+            broker.report.closed_spaces,
+            [(space, sequenced(&lost).0.seq)]
+        );
+        let mut member = Client::connect(broker.addr, &env.ca, &member_id).await;
+        let mut leaver = Client::connect(broker.addr, &env.ca, &leaver_id).await;
+        let page = closed_page(&mut member, &broker.key, space).await.unwrap();
+        assert!(!page.entries.is_empty(), "the deletion behind the gap");
+        assert!(closed_page(&mut leaver, &broker.key, space).await.is_err());
+        member.close().await;
+        leaver.close().await;
+        broker.stop().await;
     }
 }
 

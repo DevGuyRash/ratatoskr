@@ -651,7 +651,7 @@ async fn resume(
     }
     println!(
         "This is the server now. It applied the journals through the verified heads.\n\
-         \nNot brought back: messages, attachments and new spaces from after the backup.{closed}{unwitnessed}{unknown}\n\
+         \nNot brought back: messages and attachments from after the backup. A space made since has its members again.{closed}{unwitnessed}{unknown}\n\
          \nNext:\n\
          1. Start it: rtkd server run --dir {dir}. The address in the connection file has to lead here.\n\
          2. Compare the members and devices you removed, and what you revoked or deleted, burns included, in the last minutes before the loss with your own list, and repeat what is missing.\n\

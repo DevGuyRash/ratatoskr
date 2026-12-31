@@ -673,6 +673,8 @@ where
                         }
                         (K::PolicyChanged, S::Space(space))
                     }
+                    // The commit itself, in the log.
+                    rtk_proto::AuthorityEvent::Membership { .. } => continue,
                     rtk_proto::AuthorityEvent::RoleDowngrade { space, .. } => {
                         (K::RoleChanged, S::Space(space))
                     }

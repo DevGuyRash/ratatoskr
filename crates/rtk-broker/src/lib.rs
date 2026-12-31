@@ -89,6 +89,7 @@ mod limits;
 #[cfg(feature = "gateway-links")]
 mod links;
 mod member_hook;
+mod membership;
 pub mod metadata;
 pub mod mirror;
 pub mod mls;

@@ -66,6 +66,8 @@ pub(crate) struct AuthorityData {
     /// named yet. Without them a restore could not tell their positions from lost messages (§19).
     pub(crate) earlier: Vec<Placed>,
     pub(crate) legacy_encoding: bool,
+    /// With the first policy of a space: who created it.
+    pub(crate) creator: Option<Box<crate::membership::Creator>>,
     pub(crate) retention: Option<rtk_types::RetentionClass>,
     pub(crate) card: Option<crate::authority::StoredCard>,
     pub(crate) credential: Option<rtk_proto::Signed<rtk_proto::PrincipalCredential>>,
@@ -111,6 +113,7 @@ impl Serialize for AuthorityData {
             && self.acknowledgments.is_none()
             && self.notice.is_none()
             && self.earlier.is_empty()
+            && self.creator.is_none()
             && self.present.is_none();
         let mut fields = match legacy {
             true => serializer.serialize_struct(
@@ -124,6 +127,7 @@ impl Serialize for AuthorityData {
                     + usize::from(self.notice.is_some())
                     + usize::from(!self.earlier.is_empty())
                     + usize::from(self.present.is_some())
+                    + usize::from(self.creator.is_some())
                     + usize::from(self.sequenced_at.is_some()),
             )?,
         };
@@ -131,6 +135,9 @@ impl Serialize for AuthorityData {
             fields.serialize_field("acknowledgments", &self.acknowledgments)?;
         }
         fields.serialize_field("card", &self.card)?;
+        if self.creator.is_some() {
+            fields.serialize_field("creator", &self.creator)?;
+        }
         fields.serialize_field("credential", &self.credential)?;
         fields.serialize_field("delivery", &self.delivery)?;
         if !legacy {
@@ -176,6 +183,7 @@ impl<'de> Deserialize<'de> for AuthorityData {
                 let mut retention = None;
                 let mut sequenced_at = None;
                 let mut present = None;
+                let mut creator = None;
                 let mut notice = None;
                 let mut earlier = Vec::new();
                 let mut acknowledgments = None;
@@ -212,6 +220,14 @@ impl<'de> Deserialize<'de> for AuthorityData {
                             }
                             present = value;
                         }
+                        "creator" => {
+                            creator = Some(Box::new(
+                                map.next_value::<Option<crate::membership::Creator>>()?
+                                    .ok_or_else(|| {
+                                        serde::de::Error::custom("empty creator extension")
+                                    })?,
+                            ));
+                        }
                         "card" => card = Some(map.next_value()?),
                         "credential" => credential = Some(map.next_value()?),
                         "delivery" => delivery = Some(map.next_value()?),
@@ -229,6 +245,7 @@ impl<'de> Deserialize<'de> for AuthorityData {
                                 &[
                                     "acknowledgments",
                                     "card",
+                                    "creator",
                                     "credential",
                                     "delivery",
                                     "burn_proof",
@@ -243,6 +260,7 @@ impl<'de> Deserialize<'de> for AuthorityData {
                     }
                 }
                 Ok(AuthorityData {
+                    creator,
                     sequenced_at,
                     notice,
                     earlier,
@@ -2917,6 +2935,9 @@ fn apply_with_slots<'a, T: ApplyTxn>(
             | AuthorityEvent::SealedAuthority { space, record } => {
                 crate::closure::apply(tx, *space, record, slots.as_deref()).await
             }
+            AuthorityEvent::Membership { space, record } => {
+                crate::membership::apply(tx, *space, record, slots.as_deref()).await
+            }
             AuthorityEvent::Burn(notice) => {
                 let mut state = replay_state(tx, notice.seq, slots.as_deref()).await?;
                 // A backup can predate the message itself. Only the next missing
@@ -2977,6 +2998,9 @@ fn apply_with_slots<'a, T: ApplyTxn>(
                     Some(bytes) => rtk_codec::from_slice(&bytes).map_err(store_invalid)?,
                     None => SpaceState::default(),
                 };
+                if let Some(creator) = data.creator {
+                    creator.apply(tx, &mut state).await?;
+                }
                 state.policy_generation = *generation;
                 if data.retention.is_some() {
                     state.pending_floor = None;
