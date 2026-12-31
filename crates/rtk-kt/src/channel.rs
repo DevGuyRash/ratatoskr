@@ -294,7 +294,9 @@ impl ReleaseChannel {
         let written: Vec<[u8; 32]> = stored(&self.connection, WRITTEN)?.unwrap_or_default();
         Ok(written.contains(digest)
             || self.accepted()?.is_some_and(|a| a.digest == *digest)
-            || self.installed_artifact()?.is_some_and(|a| a.digest == *digest))
+            || self
+                .installed_artifact()?
+                .is_some_and(|a| a.digest == *digest))
     }
 
     /// Remember the contents of a file before it is put in place. An interrupted update leaves

@@ -211,6 +211,54 @@ async fn tls_witness_persists_log_pins_and_actual_cosigned_checkpoints_after_rol
     .await;
     assert_eq!(stale.status.as_u16(), 409);
     assert_eq!(stale.body.as_slice(), b"1\n");
+    // The operator stops one log while the witness runs. It says so, and signs for the others.
+    let rtkd = |arguments: &[&str]| {
+        std::process::Command::new(rtk_testkit::bin_path("rtkd", "rtkd"))
+            .args(["witness-stop", "--state-dir"])
+            .arg(state.path())
+            .args(["--log-origin", "runtime/kt"])
+            .args(arguments)
+            .status()
+            .unwrap()
+            .success()
+    };
+    assert!(!rtkd(&["--resume"]), "nothing is stopped yet");
+    assert!(!rtkd(&["--reason", " "]));
+    assert!(rtkd(&["--reason", "the operator lost its key"]));
+    let next = |root: u8| {
+        let note = CheckpointNote::sign(
+            LogHead {
+                origin: "runtime/kt".into(),
+                size: 1,
+                root: [root; 32],
+            },
+            &log,
+        )
+        .unwrap();
+        let mut request = b"old 1\n\n".to_vec();
+        request.extend_from_slice(note.as_bytes());
+        request
+    };
+    let add = format!("{origin}/witness/add-checkpoint");
+    let refused = call(&network, add.clone(), "POST", next(54)).await;
+    assert_eq!(refused.status.as_u16(), 403);
+    assert_eq!(
+        refused.body.as_slice(),
+        b"witness-refused:stopped-by-operator\n"
+    );
+    let published = call(
+        &network,
+        format!("{origin}/witness/policy"),
+        "GET",
+        Vec::new(),
+    )
+    .await;
+    let published: serde_json::Value = serde_json::from_slice(&published.body).unwrap();
+    assert_eq!(published["stopped_logs"][0]["log_sha256"], hash);
+    assert_eq!(
+        published["stopped_logs"][0]["reason"],
+        "the operator lost its key"
+    );
     let note = CheckpointNote::sign(
         LogHead {
             origin: registration.origin.clone(),
@@ -249,6 +297,20 @@ async fn tls_witness_persists_log_pins_and_actual_cosigned_checkpoints_after_rol
         .status
         .as_u16(),
         503
+    );
+    // Resuming goes on from the last head.
+    assert!(rtkd(&["--resume"]));
+    assert_eq!(
+        call(&network, add.clone(), "POST", next(56))
+            .await
+            .status
+            .as_u16(),
+        409,
+        "another head of the same size"
+    );
+    assert_eq!(
+        call(&network, add, "POST", next(54)).await.status.as_u16(),
+        200
     );
     supervisor.shutdown().await.unwrap();
 }

@@ -18,7 +18,7 @@ PRD §22.2 assesses every first-party component on the same six dimensions as a 
 
 | Component | Privileged position | Code that untrusted input reaches | Lines | Packages | Native |
 |---|---|---|---|---|---|
-| `rtk-crypto` | Holds every key type and the encrypted key store | Keys, signatures, envelopes, OpenPGP, SSH, S/MIME and passkey inputs. Property tests cover each except passkeys | 4,300 | 354 | aws-lc, ring |
+| `rtk-crypto` | Holds every key type and the encrypted key store | Keys, signatures, envelopes, OpenPGP, SSH, S/MIME and passkey inputs. Property tests cover each | 4,300 | 354 | aws-lc, ring |
 | `rtk-custodian` | The only component that holds secret values. Signs and injects credentials. Starts the virtual machines for veiled use | Use and ingest requests from local processes, answers from every destination, server messages of SSH, PostgreSQL and git, output of a veiled cell | 24,000 | 625 | aws-lc, ring, SQLite |
 | `rtkd-core` | Starts and confines processes. Holds device and role keys. Runs as root for a system install | The local API, configuration, `/proc`, inbound HTTPS for witnesses, ingest and bridge callbacks, release packages | 39,600 | 744 | aws-lc, ring, SQLite |
 | `rtkd` | The entry point of all of `rtkd-core`'s roles | Command-line arguments and bootstrap input on standard input | 1,500 | 744 | as `rtkd-core` |

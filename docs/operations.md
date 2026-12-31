@@ -877,6 +877,8 @@ rtkd server witnesses --dir /srv/ratatoskr/server --witness north.json --witness
 
 Append `,address=IP` or `,authority=FILE` to a record when the witness has no public address or certificate. Restart the server and hand out the new `connection.toml`. Give each member the new fingerprint by a separate channel. They repeat `rtk connect connection.toml --fingerprint FINGERPRINT` and restart their daemon. Existing spaces keep the witnesses they were made with. Make a new backup and save [witnessed heads](#come-back-after-the-disk-is-lost) on another disk.
 
+A witness signs for every log that registers, under limits that are the same for all. `ENDPOINT/policy` shows them. To end it for one log, its operator runs `rtkd witness-stop --state-dir ~/witness --log-origin ORIGIN --reason TEXT`. The running witness follows at the next request, answers `witness-refused:stopped-by-operator`, and shows the reason and the SHA-256 of the log's name in its policy. The other logs go on. `--resume` instead of `--reason` takes it back, and the witness goes on from the last head it signed.
+
 If the identity authority runs as a separate service, put the members’ public `connection.toml` beside `authority/enrollment-broker.toml` and restart the broker. The file must name the authority’s transparency log, its signing key and its independent witnesses. The broker asks those witnesses to sign the authority’s checkpoint. A missing quorum makes the checkpoint unavailable. A client that requires independent witnesses cannot verify a stranger from the broker’s signature alone.
 
 ## Share spaces with another organization's server

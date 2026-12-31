@@ -186,6 +186,57 @@ pub enum Step {
         #[arg(long)]
         output: PathBuf,
     },
+    /// Put together what you established about one witness operator, unsigned.
+    ReviewWitness {
+        /// The channel file of a line this witness co-signs.
+        #[arg(long)]
+        channel: PathBuf,
+        /// What `rtkd witness-configure` printed for the operator.
+        #[arg(long)]
+        witness: PathBuf,
+        /// What `rtkd witness-statement` printed for the operator.
+        #[arg(long)]
+        statement: PathBuf,
+        /// The key `rtkd verifier-key` printed, where the operator offers a verifier.
+        #[arg(long)]
+        verifier_key: Option<PathBuf>,
+        /// Where the review of the operator's identity is kept.
+        #[arg(long)]
+        identity_review: String,
+        /// Where the review of the witness's durable, rollback-protected state is kept.
+        #[arg(long)]
+        state_review: String,
+        /// The `release.rce` you kept, at least 30 days old.
+        #[arg(long)]
+        first: PathBuf,
+        /// Today's `release.rce` of the same line.
+        #[arg(long)]
+        latest: PathBuf,
+    },
+    /// Add your signature to a review, and print it for the next signer.
+    SignReview {
+        #[arg(long)]
+        state_dir: PathBuf,
+        #[arg(long)]
+        channel: PathBuf,
+        #[arg(long)]
+        review: PathBuf,
+    },
+    /// Print the first list of witnesses, of these signed reviews, unsigned.
+    Genesis {
+        /// A review with all its signatures; once per witness, in the order of the channel.
+        #[arg(long = "review", required = true)]
+        reviews: Vec<PathBuf>,
+        #[arg(long, default_value_t = 2)]
+        required_witnesses: u8,
+    },
+    /// Add your signature to the first list of witnesses, and print it for the next signer.
+    SignGenesis {
+        #[arg(long)]
+        state_dir: PathBuf,
+        #[arg(long)]
+        genesis: PathBuf,
+    },
     /// Write the channel file an installation pins.
     Channel {
         /// Public genesis list and curated members as JSON (§25 A2).
@@ -424,6 +475,39 @@ pub fn run(step: Step) -> Result<()> {
             artifact,
             output,
         } => print(&desk::verify_first(&channel, &record, &artifact, &output)?),
+        Step::ReviewWitness {
+            channel,
+            witness,
+            statement,
+            verifier_key,
+            identity_review,
+            state_review,
+            first,
+            latest,
+        } => print(&desk::review_witness(
+            &channel,
+            desk::WitnessReview {
+                record: read(&witness)?,
+                statement: read(&statement)?,
+                verifier_key: verifier_key.as_deref().map(read).transpose()?,
+                identity_review,
+                state_review,
+            },
+            &first,
+            &latest,
+        )?),
+        Step::SignReview {
+            state_dir,
+            channel,
+            review,
+        } => print(&desk::sign_review(&state_dir, &channel, read(&review)?)?),
+        Step::Genesis {
+            reviews,
+            required_witnesses,
+        } => print(&desk::genesis(read_all(&reviews)?, required_witnesses)),
+        Step::SignGenesis { state_dir, genesis } => {
+            print(&desk::sign_genesis(&state_dir, read(&genesis)?)?)
+        }
         Step::Channel {
             genesis,
             signers,

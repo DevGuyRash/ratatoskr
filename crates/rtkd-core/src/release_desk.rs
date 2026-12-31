@@ -192,6 +192,118 @@ pub fn sign_rotation(
     Ok(SignedRotation { next, signature })
 }
 
+/// What a release signer established about a witness operator (§25 A2).
+pub struct WitnessReview {
+    /// What `rtkd witness-configure` and `rtkd witness-statement` printed for the operator.
+    pub record: rtk_kt::WitnessRecord,
+    pub statement: crate::roles::WitnessStatement,
+    pub verifier_key: Option<VerifyingKey>,
+    /// Where the reviews of the identity and of the durable state are kept.
+    pub identity_review: String,
+    pub state_review: String,
+}
+
+/// Put together the review of one witness operator, still unsigned. `first` and `latest` are two
+/// `release.rce` files of the line in `channel`, at least 30 days apart. The later one brings the
+/// proof that its log continues the earlier one.
+pub fn review_witness(
+    channel: &Path,
+    review: WitnessReview,
+    first: &Path,
+    latest: &Path,
+) -> Result<rtk_kt::CuratedPoolMember> {
+    let first: ReleaseRecord = read(first)?;
+    let latest: ReleaseRecord = read(latest)?;
+    let history = [first.update.checkpoint, latest.update.checkpoint];
+    let consistency_proof = if history[0].head().size == history[1].head().size {
+        Vec::new()
+    } else {
+        latest
+            .consistency
+            .get(&history[0].head().size)
+            .cloned()
+            .ok_or_else(|| {
+                Error::malformed("the later release does not continue the earlier one")
+            })?
+    };
+    let member = rtk_kt::CuratedPoolMember {
+        verifier_key: review.verifier_key,
+        witness: review.record,
+        operator_statement: review.statement.operator_statement,
+        operator_key: review.statement.operator_key,
+        identity_review_record: review.identity_review,
+        durable_state_review_record: review.state_review,
+        release_history: history,
+        consistency_proof,
+        signatures: Vec::new(),
+    };
+    check_review(channel, &member)?;
+    Ok(member)
+}
+
+fn check_review(channel: &Path, member: &rtk_kt::CuratedPoolMember) -> Result<()> {
+    let trust = read::<ReleaseConfiguration>(channel)?.trust;
+    member
+        .check(
+            &trust.signers.keys,
+            &trust.origin,
+            &trust.log_key,
+            rtk_env::SystemClock.now(),
+        )
+        .map_err(domain)
+}
+
+/// Add this signer's signature to a review. The signers pass one file from hand to hand.
+pub fn sign_review(
+    state: &Path,
+    channel: &Path,
+    mut member: rtk_kt::CuratedPoolMember,
+) -> Result<rtk_kt::CuratedPoolMember> {
+    check_review(channel, &member)?;
+    let signature = rtk_kt::sign_pool_curation(&signer(state)?, &member).map_err(domain)?;
+    add_signature(&mut member.signatures, signature);
+    Ok(member)
+}
+
+/// The first list of witnesses, of these reviewed operators, still unsigned (§25 A2).
+pub fn genesis(members: Vec<rtk_kt::CuratedPoolMember>, required: u8) -> crate::release::Genesis {
+    let witnesses = members
+        .iter()
+        .map(|member| member.witness.clone())
+        .collect();
+    crate::release::Genesis {
+        list: rtk_kt::WitnessList::new(0, required, witnesses, None),
+        members,
+    }
+}
+
+/// Add this signer's signature to the first list of witnesses.
+pub fn sign_genesis(
+    state: &Path,
+    mut genesis: crate::release::Genesis,
+) -> Result<crate::release::Genesis> {
+    let list = &genesis.list;
+    if list.version != 0
+        || list.previous_digest.is_some()
+        || !list
+            .witnesses
+            .iter()
+            .eq(genesis.members.iter().map(|member| &member.witness))
+    {
+        return Err(Error::malformed(
+            "a first list of exactly the reviewed witnesses",
+        ));
+    }
+    let signature = rtk_kt::sign_witness_list(&signer(state)?, list).map_err(domain)?;
+    add_signature(&mut genesis.list.signatures, signature);
+    Ok(genesis)
+}
+
+fn add_signature(signatures: &mut Vec<ReleaseSignature>, signature: ReleaseSignature) {
+    signatures.retain(|known| known.signer != signature.signer);
+    signatures.push(signature);
+}
+
 /// Sign that installations which trust the channel file `previous` trust `next` from now on (§7.8,
 /// §25 A2): after a theft of the log key, or for other witnesses. `signers` is the set in force,
 /// where it is no longer the one that `previous` names.

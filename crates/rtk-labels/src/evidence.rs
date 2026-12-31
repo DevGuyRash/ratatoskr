@@ -643,7 +643,7 @@ impl EvidenceManifest {
         let mut signers = BTreeSet::new();
         let mut verified = None;
         for signature in self.signature.iter().chain(&self.cosignatures) {
-            single.signature = Some(signature.clone());
+            single.signature = Some(*signature);
             let Some(key) = release_keys
                 .iter()
                 .find(|key| single.verify_signature(key).is_ok())

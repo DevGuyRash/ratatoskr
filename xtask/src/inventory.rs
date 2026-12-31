@@ -2,7 +2,7 @@
 //! configuration probe, without treating inventory as reproducibility or security evidence.
 use crate::{supply, workspace};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -29,6 +29,9 @@ pub struct Package {
 #[derive(Deserialize)]
 pub struct Dependency {
     pub name: String,
+    /// `dev`, `build`, or absent for a normal dependency.
+    #[serde(default)]
+    pub kind: Option<String>,
 }
 #[derive(Deserialize)]
 pub struct Target {
@@ -42,6 +45,25 @@ pub struct Entry {
     pub source: String,
     pub sha256: String,
 }
+/// What can be measured about one external package, direct or not (§22.2). `docs/DEPENDENCIES.md`
+/// judges the ones this project chose. These facts say what each of the others adds.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Assessment {
+    pub component: String,
+    pub license: Option<String>,
+    /// Who answers for it: its repository and the authors its manifest names.
+    pub repository: Option<String>,
+    pub authors: Vec<String>,
+    /// `unsafe` blocks, functions, impls, traits and extern blocks in its source. An indicator for
+    /// a review, not an audit.
+    pub unsafe_sites: usize,
+    /// It compiles or links C, assembly or a system library.
+    pub native: bool,
+    pub build_script: bool,
+    pub proc_macro: bool,
+    /// The packages of this build that use it, other than in their tests.
+    pub needed_by: Vec<String>,
+}
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PostgresEvidence {
     pub version: String,
@@ -51,6 +73,8 @@ pub struct PostgresEvidence {
 pub struct Inventory {
     pub lock_sha256: String,
     pub categories: BTreeMap<String, Vec<Entry>>,
+    /// Every external package of the locked graph.
+    pub dependencies: Vec<Assessment>,
     pub absent: BTreeMap<String, String>,
     pub rustc: String,
     pub reproducibility: String,
@@ -68,6 +92,93 @@ pub fn metadata(root: &Path) -> Result<Metadata, String> {
         "1",
     ]))?;
     serde_json::from_slice(&output.stdout).map_err(|e| format!("cargo metadata: {e}"))
+}
+
+fn native(package: &Package) -> bool {
+    package.links.is_some()
+        || package
+            .dependencies
+            .iter()
+            .any(|d| matches!(d.name.as_str(), "cc" | "cmake" | "pkg-config"))
+}
+
+fn has_target(package: &Package, kind: &str) -> bool {
+    package
+        .targets
+        .iter()
+        .any(|target| target.kind.iter().any(|k| k == kind))
+}
+
+fn assess(packages: &[Package]) -> Result<Vec<Assessment>, String> {
+    let mut needed_by = BTreeMap::<&str, BTreeSet<&str>>::new();
+    for package in packages {
+        for dependency in &package.dependencies {
+            if dependency.kind.as_deref() != Some("dev") {
+                let users = needed_by.entry(dependency.name.as_str()).or_default();
+                users.insert(package.name.as_str());
+            }
+        }
+    }
+    let mut assessments = packages
+        .iter()
+        .filter(|package| package.source.is_some())
+        .map(|package| {
+            let source = package
+                .manifest_path
+                .parent()
+                .ok_or("a package without a folder")?
+                .join("src");
+            Ok(Assessment {
+                component: format!("{}@{}", package.name, package.version),
+                license: package.license.clone(),
+                repository: package.repository.clone(),
+                authors: package.authors.clone(),
+                unsafe_sites: unsafe_sites(&source)?,
+                native: native(package),
+                build_script: has_target(package, "custom-build"),
+                proc_macro: has_target(package, "proc-macro"),
+                needed_by: needed_by
+                    .get(package.name.as_str())
+                    .into_iter()
+                    .flatten()
+                    .map(|name| (*name).to_owned())
+                    .collect(),
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    assessments.sort_by(|a, b| a.component.cmp(&b.component));
+    Ok(assessments)
+}
+
+/// Counted as in `docs/DEPENDENCIES.md`. A package without `src` has its code elsewhere and counts
+/// nothing here.
+fn unsafe_sites(directory: &Path) -> Result<usize, String> {
+    const SITES: [&str; 5] = [
+        "unsafe {",
+        "unsafe fn",
+        "unsafe impl",
+        "unsafe trait",
+        "unsafe extern",
+    ];
+    if !directory.is_dir() {
+        return Ok(0);
+    }
+    let read = |e: std::io::Error| format!("{}: {e}", directory.display());
+    let mut sites = 0;
+    for entry in std::fs::read_dir(directory).map_err(read)? {
+        let path = entry.map_err(read)?.path();
+        if path.is_dir() {
+            sites += unsafe_sites(&path)?;
+        } else if path.extension().is_some_and(|extension| extension == "rs") {
+            let bytes = std::fs::read(&path).map_err(read)?;
+            let text = String::from_utf8_lossy(&bytes);
+            sites += SITES
+                .iter()
+                .map(|site| text.matches(site).count())
+                .sum::<usize>();
+        }
+    }
+    Ok(sites)
 }
 
 /// Generate from a resolved locked graph, tracked files, compiler identity, and actual PG
@@ -143,12 +254,7 @@ pub fn generate(
     };
     for package in &metadata.packages {
         let component = format!("{}@{}", package.name, package.version);
-        if package.links.is_some()
-            || package
-                .dependencies
-                .iter()
-                .any(|d| matches!(d.name.as_str(), "cc" | "cmake" | "pkg-config"))
-        {
+        if native(package) {
             add(
                 "INV-1",
                 format!(
@@ -261,6 +367,7 @@ pub fn generate(
             &std::fs::read(root.join("Cargo.lock")).map_err(|e| e.to_string())?,
         ),
         categories,
+        dependencies: assess(&metadata.packages)?,
         absent,
         rustc: rustc.into(),
         reproducibility: reproducibility.into(),

@@ -954,6 +954,29 @@ enum Command {
         #[arg(long = "certificate", required = true)]
         certificates: Vec<PathBuf>,
     },
+    /// Sign this witness operator's statement for the release signers' review, and print it.
+    #[cfg(any(unix, windows))]
+    WitnessStatement {
+        #[arg(long)]
+        state_dir: PathBuf,
+        /// JSON: jurisdiction, retention, roles and the declaration's operator and independence.
+        #[arg(long)]
+        statement: PathBuf,
+    },
+    /// Stop signing for one log, for a reason that everybody can read. The other logs go on.
+    #[cfg(any(unix, windows))]
+    WitnessStop {
+        #[arg(long)]
+        state_dir: PathBuf,
+        #[arg(long)]
+        log_origin: String,
+        /// Published in the witness's policy.
+        #[arg(long, required_unless_present = "resume")]
+        reason: Option<String>,
+        /// Sign for it again, from the last head on.
+        #[arg(long, conflicts_with = "reason")]
+        resume: bool,
+    },
     /// Provision an encrypted witness role key and print its public C2SP key.
     #[cfg(any(unix, windows))]
     WitnessKey {
@@ -1657,7 +1680,23 @@ fn execute(cli: Cli) -> Result<()> {
             )?;
             let mut role = supervisor.role(ProcessRole::Witness)?;
             let result = async {
-                role.wait_running().await?;
+                // It has ten minutes at each of its tries. Whoever started it reads so meanwhile.
+                const REMINDER: Duration = Duration::from_secs(30);
+                let mut waited = Duration::ZERO;
+                loop {
+                    if let Ok(state) = tokio::time::timeout(REMINDER, role.wait_running()).await {
+                        state?;
+                        break;
+                    }
+                    waited += REMINDER;
+                    log::note!(
+                        Warn,
+                        Step::Supervisor,
+                        "the witness has not started yet",
+                        seconds = waited.as_secs()
+                    );
+                }
+                log::note!(Info, Step::Supervisor, "the witness is running");
                 shutdown_signal().await.map_err(Error::from)
             }
             .await;
@@ -1870,6 +1909,26 @@ fn execute(cli: Cli) -> Result<()> {
                 release::files(&certificates)?,
             )?)
         }
+        #[cfg(any(unix, windows))]
+        Command::WitnessStatement {
+            state_dir,
+            statement,
+        } => release::print(&rtkd_core::roles::witness_statement(
+            &state_dir,
+            release::read(&statement)?,
+        )?),
+        #[cfg(any(unix, windows))]
+        Command::WitnessStop {
+            state_dir,
+            log_origin,
+            reason,
+            resume: _,
+        } => rtkd_core::roles::stop_witnessing(
+            &state_dir,
+            &log_origin,
+            reason,
+            rtk_env::Clock::now(&rtk_env::SystemClock),
+        ),
         #[cfg(any(unix, windows))]
         Command::WitnessKey { state_dir, name } => {
             let key =
@@ -2948,7 +3007,7 @@ async fn run(
         let release_signers = config.release_signers(&state_dir)?;
         log::note!(
             Info,
-            Step::Start,
+            Step::Process,
             "who vouches for this build here",
             signers = release_signers.keys.len(),
             threshold = release_signers.threshold

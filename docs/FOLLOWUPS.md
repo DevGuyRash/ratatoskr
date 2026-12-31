@@ -615,9 +615,7 @@ The daemon creates, lists, revokes and explains handles (L0), snapshots and past
 - **An installation that is kept from a change of trust does not know of it** (PRD §7.8). Whoever has the old log key and controls the downloads can keep it on an older signed release for as long as the old witnesses go on co-signing the old log. It never gets anything that the signers did not release. The next point would end it.
 - **A system install has no way out when too few signers or witnesses are left** (PRD §7.8, §17.5, §25 A2; `rtkd-core/src/service/install.rs`). A change that enough of both sign reaches it with an update. Otherwise PRD §25 A2 asks for a newly pinned installation, and removing this one deletes keys that not every installation has a backup of. *To decide:* whether root may pin another trust by hand and keep the rest. It would be a way around the signers. A user install and a gateway have one ([steps](RELEASING.md#too-few-signers-or-witnesses-are-left), not rehearsed).
 - **A change of trust was only tried with test keys** (PRD §7.8, §25 A2). The release signers, the log operator and the witnesses do not exist yet ([what the owner has to supply](RELEASING.md#before-the-first-signed-release)). On macOS and Windows it has not run at all.
-- **A witness cannot stop co-signing one log** (PRD §7.6, §25 A2). Its operator has to stop the whole witness.
 - **The comparison of two builds has never run for the shipped programs** (PRD §22.8; `cargo xtask reproduce`).
-- **A witness that hangs at its start can stay silent for an hour** (`rtkd witness`). It is given ten minutes at each of six tries before its operator reads anything.
 - **Four older exceptions in `deny.toml` are reported as not encountered:** RUSTSEC-2026-0173, 0330, 0331 and 0374. Nobody has looked into why.
 
 ## Compatibility

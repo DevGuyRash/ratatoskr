@@ -18,6 +18,6 @@ pub use authority::{
 };
 pub(crate) use witness::note_signer;
 pub use witness::{
-    WitnessConfiguration, WitnessDeclaration, WitnessLogRegistration, configure_witness, witness,
-    witness_public_key,
+    StoppedLog, WitnessConfiguration, WitnessDeclaration, WitnessLogRegistration, WitnessStatement,
+    configure_witness, stop_witnessing, witness, witness_public_key, witness_statement,
 };

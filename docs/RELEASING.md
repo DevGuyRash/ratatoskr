@@ -75,7 +75,7 @@ Do this for every line, that is, for every name in `packages.json`:
 1. For another log, make the key in a new state directory: `rtkd release log-key --state-dir NEWLOG --origin NEWORIGIN --copy FILE`. The new log needs a new name, for example the old one with `/2` behind it, because releases are signed for the name. If only witnesses change, keep the log, its key and its name.
 2. The log operator writes the new channel file with `rtkd release channel`, with the **same first `signers.json`** as before, and for `rtkd` also `release-trust.rce`. Leave the address it is served at as it was: installations keep the address of the file they have.
 3. **Each signer reads both files** with `rtkd release show --channel FILE`, and compares every new key with the party it belongs to, by voice or in person. Whoever is wrongly named here can take part in what installations accept. A signed change cannot be taken back, only followed by another, so sign one draft and not two.
-4. At least the threshold of the signers each run `rtkd release sign-trust --state-dir DIR --current OLD.rce --next NEW.rce > NAME.trust`, with `--signers` and the set in force once the signers were rotated. For each new or changed witness record add `--review MEMBER.json`, using the same files in the same order for every signer. Each file holds one `rtk_kt::CuratedPoolMember` signed by the release threshold in force. It must show 30 days of co-signing on the previous line by the time the old quorum witnesses the change. A change of log alone needs no reviews for unchanged records.
+4. At least the threshold of the signers each run `rtkd release sign-trust --state-dir DIR --current OLD.rce --next NEW.rce > NAME.trust`, with `--signers` and the set in force once the signers were rotated. For each new or changed witness record add `--review MEMBER.json`, using the same files in the same order for every signer. Each file is a review that the release threshold in force signed with [`review-witness` and `sign-review`](#before-the-first-signed-release). It must show 30 days of co-signing on the previous line by the time the old quorum witnesses the change. A change of log alone needs no reviews for unchanged records.
 5. The log operator runs `rtkd release change-trust --state-dir NEWLOG --previous-state-dir OLDLOG --signature A.trust --signature B.trust`. `OLDLOG` only has to hold the `release-lines` of the old log, and is left out where the log stays. If the command finds too few witnesses, run it again.
 6. The signers sign the next release, or the current one once more, with the new channel file, and the log operator publishes it from `NEWLOG` ([steps](#release-a-version)). From then on use only the new channel files. Every published package carries the change.
 7. Serve the new `package.rce` at the old address, for as long as installations may still have to follow.
@@ -264,9 +264,17 @@ This is the one list of what needs a person, an account or a machine that this r
 
 The witnesses take longest, so start with them.
 
-3. **Three witness operators** that meet the §25 A2 terms: verified identity, no common control, a signed statement of jurisdiction, address retention and roles, and durable state that cannot be rolled back. Each must have co-signed this log for **30 days** before the first release. To start it, publish a private build to the log and keep that day's `release.rce`: its witnessed head is the evidence. For each public line give `rtkd release channel` the additional argument `--genesis genesis.json`. The file holds `list` (the version-zero `rtk_kt::WitnessList` with no predecessor, exactly the channel's witnesses and quorum) and `members` (one `rtk_kt::CuratedPoolMember` per witness). The release threshold must sign each review and the list using `sign_pool_curation` and `sign_witness_list`. Include the signed operator statements, identity and durable-state review references, two co-signed checkpoints at least 30 days apart and their consistency proof. The channel command checks and embeds the evidence. Read it back with `rtkd release show --channel FILE`. The software checks the attestations. The reviewers must establish the real-world facts. Private builds can omit genesis while gathering history.
+3. **Three witness operators** that meet the §25 A2 terms: verified identity, no common control, a signed statement of jurisdiction, address retention and roles, and durable state that cannot be rolled back. Each must have co-signed this log for **30 days** before the first release. To start it, publish a private build to the log and keep that day's `release.rce`: its witnessed head is the evidence. Then make the evidence that every public channel carries:
 
-   A pool operator offering a verifier also signs the `verifier` role in its operator statement. Include the separate public key from `rtkd verifier-key` as `verifier_key` in the curated member before collecting release signatures. Confirm its independence facts and availability commitment. Inspect the binding with `rtkd release show --channel FILE`.
+   1. Each witness operator writes a statement and signs it with `rtkd witness-statement --state-dir DIR --statement FILE > NAME.statement.json`. It is the JSON of an [operator statement](#the-statement-of-a-witness-operator), with the role `kt-witness` and no role of a release.
+   2. The release signers check the operator's identity, the common control and the durable state themselves, and keep a record of each. The program cannot check those facts. One of them puts the review together: `rtkd release review-witness --channel PRIVATE.rce --witness NAME.json --statement NAME.statement.json --identity-review WHERE --state-review WHERE --first OLD/release.rce --latest TODAY/release.rce > NAME.review.json`. It refuses fewer than 30 days between the two co-signed heads.
+   3. The signers pass that file from hand to hand. Each reads it and adds a signature with `rtkd release sign-review --state-dir DIR --channel PRIVATE.rce --review NAME.review.json > NAME.next.json`, until the threshold is reached.
+   4. `rtkd release genesis --review A.json --review B.json --review C.json > genesis.json` makes the first list, with the witnesses in the order of the channel and `--required-witnesses` like it. The signers add their signatures in the same way, with `rtkd release sign-genesis --state-dir DIR --genesis genesis.json`.
+   5. For each public line give `rtkd release channel` the additional argument `--genesis genesis.json`. It checks and embeds the evidence. Read it back with `rtkd release show --channel FILE`.
+
+   Private builds can omit genesis while gathering history.
+
+   A pool operator offering a verifier also signs the `verifier` role in its operator statement. Give `review-witness` the separate public key from `rtkd verifier-key` with `--verifier-key`, before collecting release signatures. Confirm its independence facts and availability commitment. Inspect the binding with `rtkd release show --channel FILE`.
 4. **Release signers and their keys.** At least three people, each with their own machine, none of whom operates a broker for others or a witness. A threshold of two survives the loss of one. They alone make their keys, with `rtkd release signer-key`. The same people sign when the log or a witness is replaced. That was only tried with test keys, so rehearse it once with the real parties on a line that nobody uses.
 5. **A log operator** with the log key, a server for the packages, a domain for the origins, and the CA certificate of that server.
 6. **One official place for downloads** and an independent trusted source for the verifier and [channel pins](#before-the-first-installation).
@@ -275,6 +283,38 @@ The witnesses take longest, so start with them.
 9. **Platform signatures.** An Apple Developer ID for an installer that macOS opens, an Authenticode certificate for Windows, and a signing key for the APT repository that serves the `.deb` files. The macOS and Windows installers themselves are not written: they can only be built and tried on those systems with those certificates. For macOS that takes a paid membership in Apple's Developer Program, a certificate "Developer ID Application" to sign `rtk`, `rtkd` and `rtk-mcp` with Apple's hardened runtime, one "Developer ID Installer" for the package, and a key for Apple's notary service, which has to accept each release. Signing changes a program's bytes, so sign first, and then prove, record and log exactly the signed `rtkd`. Until then macOS stops programs that were downloaded with a browser, and only the [archive](#before-the-first-installation) can be offered.
 10. **Independent reviewers** (§22.4) of the designed protocols. Until then every release calls every capability "unproven in this build". [COMPONENTS.md](COMPONENTS.md#what-follows-from-it) suggests the order.
 11. **A maintainer contact** for the Debian packages. They name "Ratatoskr maintainers" without an address.
+
+### The statement of a witness operator
+
+`operator` and `independence` repeat the declaration. The other fields say what the operator keeps and which other roles they hold. A field about a service they do not run says so. The signed statement becomes part of the public channel.
+
+```json
+{
+  "operator": "Example Networks",
+  "jurisdiction": "Norway",
+  "independence": {
+    "controlling_entity": "Example Networks AS",
+    "administrators": ["ops@example.net"],
+    "hosting_account": "none, own hardware",
+    "state_backend": "disk of witness-1",
+    "infrastructure": ["example-oslo-1"]
+  },
+  "client_ip_retention": "7 days in the reverse proxy",
+  "session_log_retention": "no such service",
+  "audit_log_retention": "no such service",
+  "delivery_record_retention": "no such service",
+  "link_webhook_log_retention": "no such service",
+  "join_request_retention": "no such service",
+  "call_metadata_retention": "no such service",
+  "roles": ["kt-witness"],
+  "encryption_layer": "volume",
+  "at_rest_encryption": "LUKS2",
+  "backup_retention_ms": 0,
+  "legal_demand_policy": "https://example.net/legal",
+  "transparency_report_cadence": "yearly",
+  "gateway_configs": []
+}
+```
 
 ### To replace stand-ins by the real thing
 
