@@ -1438,6 +1438,43 @@ impl Custodian {
                     Ok(admitted)
                 }
             });
+            // What this answer would add to the cell, and what the cell supplies toward the
+            // destination, are settled before anything is sent (CI-1′).
+            let mut supplied = None;
+            let decision = decision.and_then(|admitted| {
+                if prepared.clause.form.is_veiled() {
+                    return Ok(admitted);
+                }
+                let mut ledgers = BTreeMap::from([(record.lineage, ledger.clone())]);
+                let releases = txn.releases();
+                let sources = charge_sources(releases, cell_id, record.lineage, me)
+                    .map_err(|e| rtk_secrets::Error::new(e.outcome, e.reason))?;
+                for id in sources.keys().filter(|id| **id != record.lineage) {
+                    if let Some(held) = txn.registry().ledgers().get(id) {
+                        ledgers.insert(*id, held.clone());
+                    }
+                }
+                releases.check_delivery(
+                    cell_id,
+                    cell.fence,
+                    record.lineage,
+                    output_provenance(admitted.class(), admitted.charged()),
+                    &ledgers,
+                    &sources,
+                )?;
+                if matches!(prepared.clause.destination, Destination::Origin { .. }) {
+                    releases.supply(
+                        cell_id,
+                        cell.fence,
+                        admitted.release(),
+                        prepared.clause.supplied(),
+                        &sources,
+                        &mut ledgers,
+                    )?;
+                }
+                supplied = Some(ledgers);
+                Ok(admitted)
+            });
             match decision {
                 // Unreachable: without its winner a sequenced use stops at its spend.
                 Ok(_) if reserve_only => Err(Error::denied("reserve preflight admitted a use")),
@@ -1456,7 +1493,8 @@ impl Custodian {
                     if let Some(r) = txn.handle_mut(&request.handle) {
                         r.state = state;
                     }
-                    txn.registry_mut().ledgers_mut().insert(lineage, ledger);
+                    let changed = supplied.unwrap_or_else(|| BTreeMap::from([(lineage, ledger)]));
+                    txn.registry_mut().ledgers_mut().extend(changed);
                     let bound = bound(request);
                     if let (Some(bound), UseEffect::Journaled { class, .. }) =
                         (bound, request.effect)
@@ -1654,11 +1692,7 @@ impl Custodian {
                     )
                     .await?;
                 let release = match self
-                    .deliver_into_cell(
-                        cell_id,
-                        record,
-                        rtk_secrets::release::Provenance::UncertifiedMediated,
-                    )
+                    .deliver_into_cell(cell_id, record, rtk_secrets::release::Provenance::Contained)
                     .await
                 {
                     Ok(()) => release,
@@ -2809,6 +2843,8 @@ fn output_provenance(class: UseClass, charged: bool) -> rtk_secrets::release::Pr
         Provenance::ChargedProjection
     } else if class == UseClass::Mediated(MraClass::Mra1) {
         Provenance::KeyBound
+    } else if class == UseClass::Mediated(MraClass::Mra4) {
+        Provenance::Contained
     } else {
         Provenance::UncertifiedMediated
     }

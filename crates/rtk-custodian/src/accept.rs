@@ -18,48 +18,13 @@ use rtk_secrets::registry::{Fingerprint, Registration};
 use rtk_types::{Outcome, SecretHandle, defaults};
 use std::collections::BTreeSet;
 
-/// Apply the creator's signed ceiling to the anchored lineage before allocating releases.
-/// A registration can survive a missing activation. Only reconcile a pause caused
-/// here on a ledger that has never allocated a slice. Existing pauses and allocations stand.
+/// Apply the creator's signed ceiling to the anchored lineage. The lowest of all handles of a value
+/// holds (Q_L never rises); a pause it causes ends with the last open reservation.
 pub(crate) fn apply_policy_cap(ledger: &mut LeakageLedger, policy: &UsePolicy) -> Result<()> {
-    if let Some(cap) = policy.q_l {
-        let unsliced =
-            ledger.status() == rtk_secrets::ledger::LedgerStatus::Active && !ledger.has_slices();
-        ledger.lower_cap(cap)?;
-        if unsliced && ledger.status() == rtk_secrets::ledger::LedgerStatus::Paused {
-            ledger.reconcile_slices(&std::collections::BTreeMap::new())?;
-        }
+    match policy.q_l {
+        Some(cap) if cap < ledger.cap() => Ok(ledger.lower_cap(cap)?),
+        _ => Ok(()),
     }
-    Ok(())
-}
-
-/// Apply the signed ceiling of a policy whose value joined a lineage held here under another one.
-/// The lower of the two holds for every handle of the value (Q_L never rises). This custodian's
-/// `slice` shrinks with it where nothing is reserved; otherwise charged releases stay paused.
-fn join_policy_cap(
-    ledger: &mut LeakageLedger,
-    policy: &UsePolicy,
-    slice: rtk_secrets::SliceId,
-) -> Result<()> {
-    let Some(cap) = policy.q_l.filter(|cap| *cap < ledger.cap()) else {
-        return Ok(());
-    };
-    lower_with_slice(ledger, slice, cap)
-}
-
-fn lower_with_slice(
-    ledger: &mut LeakageLedger,
-    slice: rtk_secrets::SliceId,
-    cap: u32,
-) -> Result<()> {
-    ledger.lower_cap(cap)?;
-    let slices = ledger
-        .slice_cap(slice)
-        .map(|bits| (slice, bits.min(cap)))
-        .into_iter()
-        .collect();
-    let _ = ledger.reconcile_slices(&slices);
-    Ok(())
 }
 
 /// Whether `policy` comes with a value this custodian has not taken in yet: a new handle's, or the
@@ -689,6 +654,7 @@ impl Custodian {
                         lineage = registered?;
                     }
                     let slice = leak_slice(lineage, keys.ledger_owner());
+                    let holders = u32::try_from(custodians.len()).unwrap_or(u32::MAX).max(1);
                     // The lineage's ledger: joined if this custodian already holds it.
                     let ledgers = txn.registry_mut().ledgers_mut();
                     if let std::collections::btree_map::Entry::Vacant(entry) =
@@ -706,33 +672,32 @@ impl Custodian {
                         .ok_or_else(|| Error::failed("lineage ledger"))?;
                     // The generation already held here had its signed ceiling applied when it was
                     // first accepted: delivering it again changes nothing.
+                    let before = ledger.cap();
                     if !held_generation {
-                        if lineage == policy.lineage {
-                            apply_policy_cap(ledger, &policy)?;
-                        } else {
-                            join_policy_cap(ledger, &policy, slice)?;
-                        }
+                        apply_policy_cap(ledger, &policy)?;
                     }
-                    if (restored || lost) && ledger.cap() > 0 {
+                    let lowered = ledger.cap() < before;
+                    if (restored || lost) && ledger.cap() > ledger.floor() {
                         // A restore never re-mints leakage budget: the old custodian may
                         // already have spent this lineage's bits.
-                        lower_with_slice(ledger, slice, 0)?;
+                        ledger.lower_cap(ledger.floor())?;
                     }
                     if ledger.slice_cap(slice).is_none() {
                         let bits = match granted {
                             // A relayed child holds exactly the bits its relayer transferred.
                             Some(bits) => bits.min(ledger.cap()),
                             // The recipients' slices partition the lineage cap (§7.11 slices).
-                            None => {
-                                ledger.cap()
-                                    / u32::try_from(custodians.len()).unwrap_or(u32::MAX).max(1)
-                            }
+                            None => ledger.cap() / holders,
                         };
                         ledger.allocate(
                             slice,
                             keys.ledger_owner(),
                             bits.min(ledger.unallocated_bits()),
                         )?;
+                    } else if lowered {
+                        // The other recipients spend their shares from ledgers of their own.
+                        let share = granted.unwrap_or(ledger.cap() / holders);
+                        ledger.limit_slice(slice, share);
                     }
                     let record = match existing {
                         Some(mut old) if policy.generation > old.bundle.policy.generation => {
@@ -750,7 +715,11 @@ impl Custodian {
                                 // R-CONT: a non-independent rotation keeps the lineage and its spend.
                                 if let Some(l) = txn.registry_mut().ledgers_mut().get_mut(&lineage)
                                 {
+                                    let before = l.cap();
                                     l.register_non_independent(entropy)?;
+                                    if l.cap() < before {
+                                        l.limit_slice(slice, l.cap() / holders);
+                                    }
                                 }
                             } else if let Some(l) =
                                 txn.registry_mut().ledgers_mut().get_mut(&old.lineage)

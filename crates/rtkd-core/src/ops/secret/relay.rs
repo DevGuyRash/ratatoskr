@@ -102,7 +102,10 @@ fn narrow(child: &mut UsePolicy, narrowing: &rtk_api::dto::SecretPolicyInput) ->
                     .intersection(also)
                     .ok_or_else(|| denied("the narrowing leaves a parameter no value"))?;
             }
-            clause.charged |= named.charged;
+            if named.charged && !clause.charged {
+                clause.charged = true;
+                clause.response_alphabet = named.response_alphabet;
+            }
             clause.rate = match (clause.rate, named.rate) {
                 (Some(a), Some(b)) if a.per == b.per => Some(Rate {
                     count: a.count.min(b.count),

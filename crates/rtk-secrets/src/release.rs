@@ -77,7 +77,10 @@ impl Channel {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Provenance {
     Veiled,
+    /// An MRA-3 projection or a twinless read's fields.
     UncertifiedMediated,
+    /// A pass-through answer, conceded as reveal-equivalent.
+    Contained,
     KeyBound,
     TwinMatched,
     ValidatedIdentifier,
@@ -86,6 +89,9 @@ pub enum Provenance {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Cell {
     lineages: BTreeSet<LineageId>,
+    /// Those of them whose uncertified projections the cell holds.
+    #[serde(default)]
+    projected: BTreeSet<LineageId>,
     need: Charge,
     fence: u64,
     barrier: Option<ReleaseId>,
@@ -137,6 +143,7 @@ impl ReleaseBook {
             id,
             Cell {
                 lineages: BTreeSet::new(),
+                projected: BTreeSet::new(),
                 need,
                 fence,
                 barrier: None,
@@ -175,6 +182,28 @@ impl ReleaseBook {
         ledgers: &BTreeMap<LineageId, LeakageLedger>,
         sources: &BTreeMap<LineageId, ChargeSource>,
     ) -> Result<Delivery> {
+        let delivery = self.check_delivery(id, fence, lineage, provenance, ledgers, sources)?;
+        if delivery == Delivery::Added
+            && let Some(c) = self.cells.get_mut(&id)
+        {
+            c.lineages.insert(lineage);
+            if provenance == Provenance::UncertifiedMediated {
+                c.projected.insert(lineage);
+            }
+        }
+        Ok(delivery)
+    }
+    /// What delivering this output would do to the cell. Asked again before a request is sent, so
+    /// that `cell-would-seal` comes before the effect and not after it.
+    pub fn check_delivery(
+        &self,
+        id: CellId,
+        fence: u64,
+        lineage: LineageId,
+        provenance: Provenance,
+        ledgers: &BTreeMap<LineageId, LeakageLedger>,
+        sources: &BTreeMap<LineageId, ChargeSource>,
+    ) -> Result<Delivery> {
         let c = self.cell(id, fence)?;
         if matches!(
             provenance,
@@ -194,9 +223,11 @@ impl ReleaseBook {
         if provenance == Provenance::Veiled {
             l.require_veiled()?;
         }
-        let mut next = c.lineages.clone();
-        next.insert(lineage);
-        for id in &next {
+        // A cell that declared no release has nothing a spent or paused lineage could seal.
+        if c.need.factor() == 1 {
+            return Ok(Delivery::Added);
+        }
+        for id in c.lineages.iter().chain([&lineage]) {
             let source = sources
                 .get(id)
                 .ok_or_else(|| Error::denied("missing charge authority"))?;
@@ -212,10 +243,44 @@ impl ReleaseBook {
                     }
                 })?;
         }
-        if let Some(c) = self.cells.get_mut(&id) {
-            c.lineages = next;
-        }
         Ok(Delivery::Added)
+    }
+    /// Charge what the cell itself supplies toward a destination, in full, against every lineage
+    /// whose projection it was given (CI-1′). `alphabet` counts the requests the cell could have
+    /// made here; `None` is more than any budget covers. The credential the custodian injects is
+    /// not part of it. `release` is the use the bytes go out with. Pass-through output was conceded as reveal-equivalent and prices nothing.
+    pub fn supply(
+        &self,
+        cell: CellId,
+        fence: u64,
+        release: ReleaseId,
+        alphabet: Option<Charge>,
+        sources: &BTreeMap<LineageId, ChargeSource>,
+        ledgers: &mut BTreeMap<LineageId, LeakageLedger>,
+    ) -> Result<()> {
+        let c = self.cell(cell, fence)?;
+        if c.projected.is_empty() || alphabet.is_some_and(|a| a.factor() == 1) {
+            return Ok(());
+        }
+        let charge = alphabet.ok_or_else(|| Error::from(Outcome::SecretBudgetExhausted))?;
+        let mut input = b"ratatoskr.secret.supplied".to_vec();
+        input.extend_from_slice(&release.0);
+        let mut supplied = [0; 16];
+        supplied.copy_from_slice(&rtk_crypto::sha256(&input)[..16]);
+        let supplied = ReleaseId(supplied);
+        let mut planned = ledgers.clone();
+        for id in &c.projected {
+            let source = sources
+                .get(id)
+                .ok_or_else(|| Error::denied("missing charge authority"))?;
+            let l = planned
+                .get_mut(id)
+                .ok_or_else(|| Error::denied("missing lineage"))?;
+            l.reserve(supplied, source.slice, source.custodian, charge)?;
+            l.consume(supplied)?;
+        }
+        *ledgers = planned;
+        Ok(())
     }
     /// Reserve every lineage atomically. `extra` names a directly charged credential
     /// (a C2 predicate or charged MRA response) even when Λ is empty.
@@ -405,10 +470,15 @@ impl ReleaseBook {
         let mut planned = ledgers.clone();
         if !r.sealed {
             for id in &r.lineages {
-                planned
+                let ledger = planned
                     .get_mut(id)
-                    .ok_or_else(|| Error::denied("missing lineage"))?
-                    .consume(release)?;
+                    .ok_or_else(|| Error::denied("missing lineage"))?;
+                // The constant `sealed` shows nothing, so a lowered cap never keeps it open.
+                if symbol == 0 {
+                    ledger.settle(release)?;
+                } else {
+                    ledger.consume(release)?;
+                }
             }
         }
         v.redeem(authorization, command, proof)?;
@@ -515,6 +585,7 @@ impl ReleaseBook {
         }
         if let Some(c) = self.cells.get_mut(&cell) {
             c.lineages.clear();
+            c.projected.clear();
             c.destroyed = true;
         }
         Ok(())

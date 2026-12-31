@@ -1656,6 +1656,14 @@ pub(super) fn use_clauses(
                 None,
             ),
         };
+        if input.require_charged {
+            return Err(Error::refused(
+                Outcome::BoundViolated {
+                    parameter: rtk_types::Param::QL,
+                },
+                "a contained use returns an unrestricted answer, which cannot be charged",
+            ));
+        }
         let rate = Rate {
             count: u64::from(contained.rate.uses),
             per: contained.rate.per,
@@ -1685,7 +1693,10 @@ pub(super) fn use_clauses(
         uses.push(veiled_clause(index, veiled)?);
     }
     for bound in &input.bound_uses {
-        let clause = bound_clause(bound, generation)?;
+        // A policy that charges every mediated answer declares each one's whole alphabet here,
+        // or refuses an operation whose answer is too large before anything is imported.
+        let charged = bound.charged || input.require_charged;
+        let clause = bound_clause(bound, charged, generation)?;
         if input.adapter_domain.as_ref().is_some_and(
             |domain| !matches!(&clause.form, UseForm::Bound { domain: own, .. } if own == domain),
         ) {
@@ -1894,6 +1905,7 @@ fn veiled_clause(index: usize, input: &rtk_api::dto::VeiledUseInput) -> Result<U
 /// reveal-equivalent classification (§25 E1). No such review ships yet.
 fn bound_clause(
     input: &rtk_api::dto::BoundUseInput,
+    charged: bool,
     generation: Option<Generation>,
 ) -> Result<UseClause> {
     use rtk_custodian::adapter::{AdapterKind, ParamType};
@@ -1926,7 +1938,7 @@ fn bound_clause(
             return Err(absent());
         };
         if !rtk_custodian::adapter::twin_review::available(manifest.id, operation.name, origin)
-            || input.charged
+            || charged
         {
             return Err(absent());
         }
@@ -2090,8 +2102,8 @@ fn bound_clause(
         }),
         parameters,
         effect: operation.effect,
-        charged: input.charged,
-        response_alphabet: if input.charged {
+        charged,
+        response_alphabet: if charged {
             operation.charged_alphabet().map_err(domain)?
         } else {
             Charge::bits(1).map_err(domain)?

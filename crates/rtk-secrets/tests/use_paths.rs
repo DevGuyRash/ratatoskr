@@ -1072,6 +1072,14 @@ fn entropy_pause_only_blocks_uses_that_depend_on_charged_channels() {
     a.key_bound = true;
     let c = context(&d, &a);
     let mut l = ledger();
+    // An open release keeps the lineage paused after its entropy was lowered.
+    l.reserve(
+        ReleaseId([9; 16]),
+        SliceId([1; 16]),
+        CustodianId([1; 32]),
+        Charge::bits(30).unwrap(),
+    )
+    .unwrap();
     l.register_non_independent(100).unwrap();
     let mut state = UseState::new(&p, now()).unwrap();
     let admitted = run(&p, &mut state, &mut l, &c, 1, now()).unwrap();

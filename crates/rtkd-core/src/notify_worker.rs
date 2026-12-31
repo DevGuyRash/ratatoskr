@@ -674,6 +674,10 @@ impl BoundUse {
     pub(crate) fn parameters(&self) -> &rtk_custodian::adapter::ParamMap {
         &self.parameters
     }
+    /// The document the use consumes.
+    pub(crate) fn content(&self) -> Option<&[u8]> {
+        self.content.as_deref()
+    }
 }
 /// Whether the use `name` only judges a signature someone presented.
 fn verifies(name: &str) -> bool {

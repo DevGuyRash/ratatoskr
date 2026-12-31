@@ -2,7 +2,7 @@ mod common;
 use proptest::prelude::*;
 use rtk_secrets::{CustodianId, ReleaseId, SliceId, budget::*, ledger::*};
 use rtk_types::{DurationMs, HasOutcome, LineageId, Outcome, Param, Seq, Timestamp, defaults};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 fn ledger() -> LeakageLedger {
     let mut l = LeakageLedger::new(LineageId::from_bytes([1; 16]), 128, 80, None).unwrap();
@@ -75,16 +75,57 @@ fn lowering_h_pauses_until_reservations_resolve_and_slices_shrink() {
             parameter: Param::QL
         }
     );
-    let caps = BTreeMap::from([(SliceId([1; 16]), 20)]);
-    assert!(l.reconcile_slices(&caps).is_err());
+    assert_eq!(l.status(), LedgerStatus::Paused);
     l.cancel_unobserved(ReleaseId([2; 16])).unwrap();
-    l.reconcile_slices(&caps).unwrap();
+    // The last open reservation ends the pause, and the slice has shrunk with the cap.
     assert_eq!(l.status(), LedgerStatus::Active);
+    assert_eq!(l.slice_cap(SliceId([1; 16])), Some(20));
+    let (slice, owner) = (SliceId([1; 16]), CustodianId([1; 32]));
+    l.can_reserve(slice, owner, Charge::bits(10).unwrap())
+        .unwrap();
+    assert!(
+        l.can_reserve(slice, owner, Charge::bits(11).unwrap())
+            .is_err()
+    );
     l.revise_entropy_down(85).unwrap();
     assert_eq!(l.status(), LedgerStatus::Unavailable);
     assert_eq!(l.spent_bits(), 10.0);
     assert_eq!(l.recovery_probability(), 2f64.powi(-75));
-    assert!(l.reconcile_slices(&caps).is_err());
+    assert!(
+        l.can_reserve(slice, owner, Charge::bits(1).unwrap())
+            .is_err()
+    );
+}
+#[test]
+fn a_lowered_cap_resolves_what_was_open_and_leaves_relayed_bits_alone() {
+    let (own, owner) = (SliceId([1; 16]), CustodianId([1; 32]));
+    let mut l = ledger();
+    l.transfer(own, owner, SliceId([2; 16]), CustodianId([2; 32]), 12)
+        .unwrap();
+    let small = ReleaseId([1; 16]);
+    let large = ReleaseId([2; 16]);
+    l.reserve(small, own, owner, Charge::bits(2).unwrap())
+        .unwrap();
+    l.reserve(large, own, owner, Charge::bits(20).unwrap())
+        .unwrap();
+    l.lower_cap(16).unwrap();
+    assert_eq!(l.status(), LedgerStatus::Paused);
+    l.consume(small).unwrap();
+    assert!(l.consume(large).is_err());
+    // Its observation is kept back; the charge takes what is left and the pause ends.
+    l.settle(large).unwrap();
+    assert_eq!(l.spent_bits(), 16.0);
+    assert!(l.can_reserve(own, owner, Charge::bits(1).unwrap()).is_err());
+
+    let mut l = ledger();
+    l.transfer(own, owner, SliceId([2; 16]), CustodianId([2; 32]), 12)
+        .unwrap();
+    l.lower_cap(16).unwrap();
+    assert_eq!(l.status(), LedgerStatus::Active);
+    assert_eq!(l.slice_cap(SliceId([2; 16])), Some(12));
+    assert_eq!(l.slice_cap(own), Some(4));
+    l.lower_cap(10).unwrap();
+    assert_eq!(l.status(), LedgerStatus::Paused);
 }
 #[test]
 fn rotation_and_cap_can_never_mint_budget() {
@@ -371,9 +412,6 @@ proptest! {
             let mut id=[0;16]; id[..8].copy_from_slice(&(i as u64).to_le_bytes());
             if which==2 {
                 let _=l.lower_cap(bits+24);
-                if l.status()==LedgerStatus::Paused {
-                    let _=l.reconcile_slices(&BTreeMap::from([(SliceId([1;16]),12),(SliceId([2;16]),12)]));
-                }
             } else if l.reserve(ReleaseId(id),SliceId([c;16]),CustodianId([c;32]),Charge::bits(bits).unwrap()).is_ok() {let _=l.consume(ReleaseId(id));}
             prop_assert!(l.cap()<=old_cap); old_cap=l.cap();
             prop_assert!(l.spent_factor() as u128 * l.reserved_factor() as u128 <= 1u128<<l.cap());
@@ -438,8 +476,7 @@ fn lowering_cap_while_paused_preserves_creator_limit_and_terminality() {
     l.lower_cap(10).unwrap();
     l.register_non_independent(110).unwrap();
     assert_eq!(l.cap(), 10);
-    l.reconcile_slices(&BTreeMap::from([(SliceId([1; 16]), 10)]))
-        .unwrap();
+    assert_eq!(l.slice_cap(SliceId([1; 16])), Some(10));
     assert!(
         l.can_reserve(
             SliceId([1; 16]),

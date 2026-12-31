@@ -1707,7 +1707,7 @@ async fn a_tier_l_receive_is_checked_as_it_was_received() {
         cursor: cursor.map(Into::into),
     };
     let creator = Creator::new(1);
-    let cell = Cell::register(&custodian, env.now()).await;
+    let cell = Cell::each_use(&custodian, env.now()).await;
     let mut clause = bound(
         "bridge-platform",
         "receive",

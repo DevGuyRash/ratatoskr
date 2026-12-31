@@ -223,6 +223,55 @@ pub enum StepResult<'a> {
     Plaintext(&'a [u8]),
 }
 
+/// Whether the adapter of a bound use can express this request (§7.11 "a closed set of typed
+/// operations"). Asked before anything is journaled, reserved or spent; custody plans the same
+/// request again when it performs it. Anything but a bound use has no grammar to ask.
+pub fn check_grammar(
+    clause: &UseClause,
+    params: &ParamMap,
+    content: Option<&[u8]>,
+    now: Timestamp,
+    expires: Timestamp,
+) -> Result<()> {
+    let rtk_secrets::policy::UseForm::Bound {
+        adapter,
+        operation,
+        domain,
+    } = &clause.form
+    else {
+        return Ok(());
+    };
+    let registry = registry::Registry::compiled();
+    let bound = registry
+        .get(adapter)
+        .ok_or_else(|| crate::Error::from(rtk_types::Outcome::CapabilityAbsent))?;
+    let operation = bound.manifest().operation(operation)?;
+    if operation.content_max.is_some() != content.is_some()
+        || content
+            .zip(operation.content_max)
+            .is_some_and(|(bytes, max)| bytes.len() as u64 > max)
+    {
+        return Err(schema::outside());
+    }
+    let planned = bound.plan(&PlanInput {
+        model_reservation: None,
+        operation,
+        params,
+        content,
+        clause,
+        domain,
+        caller: PrincipalId::from_bytes([0; 16]),
+        now,
+        expires,
+        ext_key: Some(ExtKey([0; 32])),
+    });
+    match planned {
+        // A provider call is priced and reserved only after this.
+        Err(error) if error.outcome == rtk_types::Outcome::BudgetDenied => Ok(()),
+        planned => planned.map(drop),
+    }
+}
+
 /// What an adapter does with a step's result.
 pub enum Finish {
     /// The output, projected through the operation's generated type.

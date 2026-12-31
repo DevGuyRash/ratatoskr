@@ -634,7 +634,7 @@ async fn a_tier_l_reply_header_is_checked_with_its_release() {
     );
     p.acknowledgments.reviewed_not_tested = true;
     import(&custodian, &creator, &p, key.as_bytes(), env.now()).await;
-    let cell = Cell::register(&custodian, env.now()).await;
+    let cell = Cell::each_use(&custodian, env.now()).await;
     let call = |order: &str| {
         cell.call(
             &creator,
@@ -725,7 +725,7 @@ async fn a_tier_l_value_longer_than_the_comparison_bound_is_never_compared() {
         "{:?}",
         handle.labels()
     );
-    let cell = Cell::register(&custodian, env.now()).await;
+    let cell = Cell::each_use(&custodian, env.now()).await;
     let answer = custodian
         .use_secret(cell.call(
             &creator,
@@ -4765,7 +4765,7 @@ async fn concurrent_retries_do_not_call_twice_and_replays_recheck_current_policy
     );
     let value = data_encoding::HEXLOWER.encode(&random32());
     import(&custodian, &creator, &p, value.as_bytes(), env.now()).await;
-    let cell = Cell::register(&custodian, env.now()).await;
+    let cell = Cell::each_use(&custodian, env.now()).await;
     let args = params(&[("sku", text("widget")), ("quantity", Parameter::Integer(1))]);
     let eff = effect();
     let make = || cell.call(&creator, &p, &clause.name, &args, eff, None, env.now());
@@ -6902,7 +6902,7 @@ async fn cancelled_use_finishes_its_commit_and_replays_without_reexecution() {
     );
     let value = data_encoding::HEXLOWER.encode(&random32());
     import(&custodian, &creator, &p, value.as_bytes(), env.now()).await;
-    let cell = Cell::register(&custodian, env.now()).await;
+    let cell = Cell::each_use(&custodian, env.now()).await;
     let args = params(&[("sku", text("widget")), ("quantity", Parameter::Integer(1))]);
     let eff = effect();
     let make = || cell.call(&creator, &p, &clause.name, &args, eff, None, env.now());

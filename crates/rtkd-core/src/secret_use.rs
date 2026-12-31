@@ -386,7 +386,7 @@ pub(crate) async fn preview(
     if input.deadline.min(asked.record.policy.expires) <= context.endpoint()?.endpoint().now() {
         return Err(Error::refused(Outcome::TimedOut, "secret use deadline"));
     }
-    validate_parameters(&asked)?;
+    check_request(&asked, context.endpoint()?.endpoint().now())?;
     if let Some((operation, ledger)) = asked.provider {
         let UseForm::Bound { adapter, .. } = &asked.clause.form else {
             return Err(outside("a provider call requires a bound use"));
@@ -398,11 +398,21 @@ pub(crate) async fn preview(
     Ok(None)
 }
 
-fn validate_parameters(asked: &Asked) -> Result<()> {
+/// What the creator's constraints or the adapter's own grammar cannot express is refused before
+/// an effect is submitted and before a use is spent.
+fn check_request(asked: &Asked, now: Timestamp) -> Result<()> {
     asked
         .clause
         .validate_before_reservation(asked.wanted.parameters())
-        .map_err(domain)
+        .map_err(domain)?;
+    rtk_custodian::adapter::check_grammar(
+        &asked.clause,
+        asked.wanted.parameters(),
+        asked.wanted.content(),
+        now,
+        asked.record.policy.expires,
+    )
+    .map_err(domain)
 }
 
 pub(crate) async fn use_secret(
@@ -448,7 +458,7 @@ pub(crate) async fn use_secret(
     // submitting an effect or reserving anything. A replay reads its prior result.
     let asked = asked.and_then(|asked| {
         if !begun && asked.record.payload.is_some() {
-            validate_parameters(&asked)?;
+            check_request(&asked, endpoint.endpoint().now())?;
         }
         Ok(asked)
     });

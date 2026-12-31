@@ -604,7 +604,7 @@ async fn webhook_deliveries_are_signed_for_the_pinned_sink_and_verify_mac_return
         env.now(),
     );
     import(&custodian, &creator, &policy, &value, env.now()).await;
-    let cell = Cell::register(&custodian, env.now()).await;
+    let cell = Cell::each_use(&custodian, env.now()).await;
     let payload = br#"{"subject":"order-1","type":"order.created"}"#;
     let mut call = cell.call(
         &creator,
@@ -1575,6 +1575,8 @@ async fn relay_moves_uses_to_the_recipient_custodian_and_never_widens() {
         key: b_cell_key,
         id,
         attestation,
+        rest: Vec::new(),
+        calls: Default::default(),
     };
     let token = creator.token(&parent, &cell.key.verifying_key(), env_b.now());
     let call = || UseCall {
@@ -1982,7 +1984,7 @@ async fn a_rotated_custodian_key_keeps_every_secret_and_every_spent_use() {
         .accept(payload.clone(), facts.clone())
         .await
         .unwrap();
-    let cell = Cell::register(&custodian, env.now()).await;
+    let cell = Cell::each_use(&custodian, env.now()).await;
     let used = jwt_call(&cell, &creator, &counted, 60, &env);
     done(&custodian.use_secret(used.clone()).await);
     let before = remaining(&custodian.explain(counted.handle).await.unwrap());

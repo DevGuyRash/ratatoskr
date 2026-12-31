@@ -207,6 +207,45 @@ impl Session {
         Err(outcome.into())
     }
 
+    /// The adapter's own grammar, before the gate journals an attempt or a use is spent.
+    fn check_grammar(
+        &self,
+        clause: &rtk_secrets::policy::UseClause,
+        parameters: &crate::adapter::ParamMap,
+        content: Option<&[u8]>,
+    ) -> Result<()> {
+        crate::adapter::check_grammar(
+            clause,
+            parameters,
+            content,
+            self.custodian.now(),
+            self.expires,
+        )
+    }
+
+    /// A request without the credential is made of the tool's own bytes. No budget covers them
+    /// once the cell holds a projection that no one certified (CI-1′).
+    async fn require_unpriced(&self) -> Result<()> {
+        self.custodian
+            .read(|state, _| {
+                let (id, cell) = state
+                    .cells
+                    .iter()
+                    .find(|(_, cell)| cell.key == self.cell_key && !cell.destroyed)
+                    .ok_or_else(|| Error::denied("proxy cell ended"))?;
+                state.releases.supply(
+                    *id,
+                    cell.fence,
+                    rtk_secrets::ReleaseId([0; 16]),
+                    None,
+                    &Default::default(),
+                    &mut Default::default(),
+                )?;
+                Ok(())
+            })
+            .await
+    }
+
     /// Hand a request to the gate. One for the credential takes the place of any refused before
     /// it. Requests overlap, so it does so here and not where its check ended, and under the lock,
     /// so that both follow one order.
@@ -1017,15 +1056,27 @@ async fn request_use(
     } else {
         request.encode()?
     };
-    if credential_required && !resigned {
+    if credential_required {
         let clause = session
             .uses
             .get(&session.use_name)
             .ok_or_else(crate::adapter::schema::outside)?;
-        if let Err(error) = super::check_request(&content, clause) {
+        let checked = if resigned {
+            let digest = data_encoding::HEXLOWER.encode(&rtk_crypto::sha256(&content));
+            let signed = std::collections::BTreeMap::from([(
+                "content_sha256".to_owned(),
+                rtk_secrets::policy::Parameter::Text(digest),
+            )]);
+            session.check_grammar(clause, &signed, Some(&content))
+        } else {
+            super::check_request(&content, clause)
+        };
+        if let Err(error) = checked {
             session.refused().unchecked = Some(error.outcome.clone());
             return Err(session.deny(&session.use_name, error).await);
         }
+    } else {
+        session.require_unpriced().await?;
     }
     let content_digest = rtk_crypto::sha256(&content);
     let approval_digest = if resigned {
@@ -1283,8 +1334,11 @@ async fn typed_use(
             Parameter::Text(data_encoding::HEXLOWER.encode(digest)),
         );
     }
-    if let Err(error) = clause.validate_before_reservation(&signed) {
-        let error = Error::from(error);
+    let grammar = clause
+        .validate_before_reservation(&signed)
+        .map_err(Error::from)
+        .and_then(|()| session.check_grammar(clause, &signed, content.as_deref()));
+    if let Err(error) = grammar {
         session.refused().unchecked = Some(error.outcome.clone());
         return Err(session.deny(&typed.use_name, error).await);
     }

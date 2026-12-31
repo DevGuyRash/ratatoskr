@@ -62,6 +62,18 @@ impl ParameterRule {
             _ => false,
         }
     }
+    /// How many values it allows, if a leakage budget could ever cover that many.
+    fn cardinality(&self) -> Option<u64> {
+        match self {
+            Self::Integer { min, max } => {
+                u64::try_from(i128::from(*max) - i128::from(*min) + 1).ok()
+            }
+            Self::Text { max_bytes } => (0..=*max_bytes)
+                .try_fold(0u64, |sum, len| sum.checked_add(256u64.checked_pow(len)?)),
+            Self::Enumeration(values) => u64::try_from(values.len()).ok(),
+            Self::Boolean => Some(2),
+        }
+    }
     /// The values both rules allow, or nothing where they share none.
     pub fn intersection(&self, other: &Self) -> Option<Self> {
         if self.narrows(other) {
@@ -193,11 +205,28 @@ impl UseClause {
         }
         Ok(())
     }
+    /// What the caller supplies toward the destination in one use: the number of requests its
+    /// parameters leave open (CI-1′). `None` is more than any leakage budget covers.
+    pub fn supplied(&self) -> Option<Charge> {
+        if matches!(self.form, UseForm::Contained { .. }) {
+            return None;
+        }
+        self.parameters
+            .values()
+            .try_fold(1u64, |all, rule| all.checked_mul(rule.cardinality()?))
+            .and_then(|all| Charge::alphabet(all, 1).ok())
+    }
     fn narrows(&self, parent: &Self) -> bool {
         let mut allowed = self.clone();
         allowed.parameters = parent.parameters.clone();
         allowed.rate = parent.rate;
         allowed.charged = parent.charged;
+        if self.charged
+            && !parent.charged
+            && self.response_alphabet.factor() >= parent.response_alphabet.factor()
+        {
+            allowed.response_alphabet = parent.response_alphabet;
+        }
         allowed == *parent
             && (!parent.charged || self.charged)
             && match (self.rate, parent.rate) {

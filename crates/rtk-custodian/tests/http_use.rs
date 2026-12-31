@@ -314,7 +314,7 @@ async fn a_bound_http_use_places_the_credential_at_the_pinned_origin_and_returns
     let (policy, value) = world
         .secret(vec![create_order(world.fake.destination())], Some(10))
         .await;
-    let cell = Cell::register(&world.custodian, world.env.now()).await;
+    let cell = Cell::each_use(&world.custodian, world.env.now()).await;
     let effect = journaled();
     let UseEffect::Journaled {
         attempt_id,
@@ -552,7 +552,7 @@ async fn a_credential_outlives_its_tokens_until_it_is_revoked() {
         world.env.now(),
     )
     .await;
-    let cell = Cell::register(&world.custodian, world.env.now()).await;
+    let cell = Cell::each_use(&world.custodian, world.env.now()).await;
     let call = || {
         cell.call(
             &world.creator,
@@ -704,7 +704,7 @@ async fn redirects_are_not_followed_and_lost_or_oversized_answers_are_outcome_un
     let (policy, _) = world
         .secret(vec![create_order(world.fake.destination())], Some(10))
         .await;
-    let cell = Cell::register(&world.custodian, world.env.now()).await;
+    let cell = Cell::each_use(&world.custodian, world.env.now()).await;
     let use_it = |effect| {
         cell.call(
             &world.creator,
@@ -789,7 +789,7 @@ async fn an_e3_use_resumes_after_a_crash_without_a_second_spend_or_call() {
         START,
     );
     import(&custodian, &creator, &policy, &value, START).await;
-    let cell = Cell::register(&custodian, START).await;
+    let cell = Cell::each_use(&custodian, START).await;
     drop(custodian);
     let orders = || {
         fake.seen()
@@ -835,7 +835,7 @@ async fn an_e3_use_resumes_after_a_crash_without_a_second_spend_or_call() {
     assert_eq!(json_of(&done(&answer))["outcome"], "created");
     assert_eq!(orders(), 1);
     assert_mediated_label(&custodian, &creator, &policy, &cell, fake.destination()).await;
-    let replay_cell = Cell::register(&custodian, START).await;
+    let replay_cell = Cell::each_use(&custodian, START).await;
     let replay = replay_cell.call(
         &creator,
         &policy,
@@ -1038,7 +1038,7 @@ async fn a_restored_e3_binding_never_performs_its_effect_again() {
         START,
     );
     import(&custodian, &creator, &policy, &value, START).await;
-    let cell = Cell::register(&custodian, START).await;
+    let cell = Cell::each_use(&custodian, START).await;
     drop(custodian);
     let orders = || {
         fake.seen()
@@ -1079,7 +1079,7 @@ async fn a_restored_e3_binding_never_performs_its_effect_again() {
     // The restored binding admitted before the snapshot: never sent again.
     restore(dir.path(), &admitted);
     let custodian = open().await;
-    let fresh = Cell::register(&custodian, START).await;
+    let fresh = Cell::each_use(&custodian, START).await;
     assert_eq!(
         refusal(&custodian.use_secret(attempt(&fresh)).await),
         Outcome::OutcomeUnknown { reason: None }
@@ -1090,7 +1090,7 @@ async fn a_restored_e3_binding_never_performs_its_effect_again() {
     // A restored finished result still answers its retry.
     restore(dir.path(), &finished);
     let custodian = open().await;
-    let fresh = Cell::register(&custodian, START).await;
+    let fresh = Cell::each_use(&custodian, START).await;
     assert_eq!(
         done(&custodian.use_secret(attempt(&fresh)).await),
         done(&answer)
@@ -1548,7 +1548,7 @@ async fn uses_of_different_handles_run_in_parallel_and_one_slice_never_over_decr
     let (second, _) = world
         .secret(vec![create_order(world.fake.destination())], Some(5))
         .await;
-    let cell = Cell::register(&world.custodian, world.env.now()).await;
+    let cell = Cell::each_use(&world.custodian, world.env.now()).await;
     let call = |policy: &UsePolicy| {
         cell.call(
             &world.creator,
@@ -1921,7 +1921,7 @@ async fn twin_gated_replies_record_either_credentials_echo_even_when_rejected() 
 async fn a_reflecting_destination_is_sealed_after_one_reissue() {
     let world = World::start(true).await;
     let (primary, _) = exchanged_pair(&world).await;
-    let cell = Cell::register(&world.custodian, world.env.now()).await;
+    let cell = Cell::each_use(&world.custodian, world.env.now()).await;
     world.acme.lock().unwrap().reflect = true;
     let call = cell.call(
         &world.creator,
@@ -2079,6 +2079,131 @@ async fn the_charged_predicate_reserves_before_sending_and_stops_at_q_l() {
     assert_eq!(explanation.spent_bits, 4.0);
 }
 
+/// §7.11 CI-1′, CI-2: an uncertified answer kept in a short-lived cell leaves the main cell's
+/// charges as they were. In the cell that holds one, everything the cell supplies toward a
+/// destination is charged too, and nothing goes out that no budget covers.
+#[tokio::test]
+async fn bytes_from_a_cell_that_holds_a_projection_are_charged_and_a_separate_cell_avoids_it() {
+    let world = World::start(true).await;
+    let mut probing = predicate(world.fake.destination());
+    let prefixes = ["0a", "0b", "0c", "0d"].map(str::to_owned);
+    probing.parameters = BTreeMap::from([(
+        "prefix".to_owned(),
+        ParameterRule::Enumeration(prefixes.into()),
+    )]);
+    let (policy, _) = world
+        .secret(
+            vec![create_order(world.fake.destination()), probing],
+            Some(20),
+        )
+        .await;
+    let now = world.env.now();
+    let main = Cell::register(&world.custodian, now).await;
+    let aside = Cell::register(&world.custodian, now).await;
+    let order_from = |cell: &Cell| {
+        cell.call(
+            &world.creator,
+            &policy,
+            "bound:acme-http:create_order",
+            &order(1),
+            journaled(),
+            None,
+            now,
+        )
+    };
+    let probe = || {
+        main.call(
+            &world.creator,
+            &policy,
+            "bound:acme-http:verify_key_prefix",
+            &params(&[("prefix", text("0a"))]),
+            UseEffect::Internal,
+            None,
+            now,
+        )
+    };
+    let spent = async || {
+        world
+            .custodian
+            .explain(policy.handle)
+            .await
+            .unwrap()
+            .spent_bits
+    };
+
+    done(&world.custodian.use_secret(order_from(&aside)).await);
+    world.custodian.destroy_cell(aside.id).await.unwrap();
+    assert!(matches!(
+        world.custodian.use_secret(order_from(&aside)).await.result,
+        UseResult::Refused(_)
+    ));
+    done(&world.custodian.use_secret(probe()).await);
+    assert_eq!(spent().await, 1.0, "the main cell's charge is unchanged");
+
+    done(&world.custodian.use_secret(order_from(&main)).await);
+    assert_eq!(spent().await, 1.0, "it held nothing when it asked");
+    done(&world.custodian.use_secret(probe()).await);
+    assert_eq!(spent().await, 4.0, "one bit answered, two bits supplied");
+    let sent = world.fake.seen().len();
+    let answer = world.custodian.use_secret(order_from(&main)).await;
+    assert_eq!(refusal(&answer), Outcome::SecretBudgetExhausted);
+    assert!(answer.before_call);
+    assert_eq!(world.fake.seen().len(), sent, "free text was not sent");
+    assert_eq!(spent().await, 4.0);
+}
+
+/// §7.11, §25 C2: a rotation that lowers a lineage's ceiling leaves what is still unspent usable.
+#[tokio::test]
+async fn a_lowered_ceiling_keeps_the_unspent_bits_usable() {
+    let world = World::start(true).await;
+    let now = world.env.now();
+    let keys = [low_entropy_key(), low_entropy_key()];
+    for key in &keys {
+        let key = String::from_utf8(key.clone()).unwrap();
+        world.acme.lock().unwrap().keys.push(key);
+    }
+    let first = policy(
+        &world.creator,
+        world.key(),
+        SecretKind::Token,
+        vec![predicate(world.fake.destination())],
+        None,
+        now,
+    );
+    import(&world.custodian, &world.creator, &first, &keys[0], now).await;
+    let cell = Cell::register(&world.custodian, now).await;
+    let probe = |policy: &UsePolicy| {
+        cell.call(
+            &world.creator,
+            policy,
+            "bound:acme-http:verify_key_prefix",
+            &params(&[("prefix", text("0a"))]),
+            UseEffect::Internal,
+            None,
+            now,
+        )
+    };
+    done(&world.custodian.use_secret(probe(&first)).await);
+
+    let mut second = first.clone();
+    second.generation = Generation(2);
+    second.q_l = Some(2);
+    import(&world.custodian, &world.creator, &second, &keys[1], now).await;
+    let explanation = world.custodian.explain(first.handle).await.unwrap();
+    assert_eq!(
+        (
+            explanation.cap,
+            explanation.spent_bits,
+            explanation.remaining_bits
+        ),
+        (2, 1.0, 1.0)
+    );
+    done(&world.custodian.use_secret(probe(&second)).await);
+    let answer = world.custodian.use_secret(probe(&second)).await;
+    assert_eq!(refusal(&answer), Outcome::SecretBudgetExhausted);
+    assert_eq!(probes(&world.fake), 2);
+}
+
 /// SEC-7.11-CI4-COMMIT, APX-G-CHARGED-PREDICATE (AT-G6): killed between reserve and commit,
 /// the custodian settles the release at restart as `sealed` with the reservation charged
 /// (over-charge, never under-charge) and nothing computed; killed between commit and emit, it
@@ -2186,7 +2311,7 @@ async fn each_step_of_the_use_pipeline_refuses_with_its_own_outcome() {
     let (policy, _) = world
         .secret(vec![create_order(world.fake.destination())], Some(2))
         .await;
-    let cell = Cell::register(&world.custodian, world.env.now()).await;
+    let cell = Cell::each_use(&world.custodian, world.env.now()).await;
     let now = world.env.now();
     let call = |effect| {
         cell.call(
@@ -2310,7 +2435,7 @@ async fn a_rotation_keeps_the_lineage_and_retires_the_old_generation() {
         )
         .await
         .unwrap();
-    let cell = Cell::register(&world.custodian, now).await;
+    let cell = Cell::each_use(&world.custodian, now).await;
     done(
         &world
             .custodian
@@ -3636,7 +3761,7 @@ async fn dot_segments_cannot_leave_the_reviewed_http_template() {
             None,
         )
         .await;
-    let cell = Cell::register(&world.custodian, world.env.now()).await;
+    let cell = Cell::each_use(&world.custodian, world.env.now()).await;
     for order in [".", ".."] {
         let answer = world
             .custodian
@@ -3676,7 +3801,7 @@ async fn dot_segments_cannot_leave_the_reviewed_http_template() {
 async fn twin_recovery_and_duplicate_checks(world: &World) {
     let (primary, twin, envelope, armed) = exchange_pair(world).await;
     armed.unwrap();
-    let cell = Cell::register(&world.custodian, world.env.now()).await;
+    let cell = Cell::each_use(&world.custodian, world.env.now()).await;
     let call = || {
         cell.call(
             &world.creator,
@@ -4608,7 +4733,7 @@ async fn only_an_admission_refusal_says_nothing_was_sent() {
     let (p, _) = world
         .secret(vec![create_order(world.fake.destination())], Some(1))
         .await;
-    let cell = Cell::register(&world.custodian, world.env.now()).await;
+    let cell = Cell::each_use(&world.custodian, world.env.now()).await;
     let place = || {
         cell.call(
             &world.creator,
@@ -4719,7 +4844,7 @@ async fn a_rate_refusal_identifies_the_limit_and_keeps_the_next_ordinal() {
         per: DurationMs::from_mins(1),
     });
     let (policy, _) = world.secret(vec![clause], Some(2)).await;
-    let cell = Cell::register(&world.custodian, world.env.now()).await;
+    let cell = Cell::each_use(&world.custodian, world.env.now()).await;
     let call = || {
         cell.call(
             &world.creator,
@@ -4842,7 +4967,7 @@ async fn a_carrier_cannot_renew_or_skip_the_custodians_revocation_feed() {
         .secret(vec![create_order(world.fake.destination())], Some(10))
         .await;
     let handle = policy.handle;
-    let cell = Cell::register(c, world.env.now()).await;
+    let cell = Cell::each_use(c, world.env.now()).await;
     let call = || {
         cell.call(
             &world.creator,
@@ -5788,7 +5913,7 @@ async fn signed_destination_floor_covers_a_minting_scope() {
 async fn a_mismatch_is_remembered_when_the_reissue_fails() {
     let world = World::start(true).await;
     let (primary, twin) = exchanged_pair(&world).await;
-    let cell = Cell::register(&world.custodian, world.env.now()).await;
+    let cell = Cell::each_use(&world.custodian, world.env.now()).await;
     {
         let mut acme = world.acme.lock().unwrap();
         acme.reflect = true;

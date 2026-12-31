@@ -567,9 +567,22 @@ pub struct Cell {
     pub key: SigningKey,
     pub id: CellId,
     pub attestation: Vec<u8>,
+    /// The cells of the later calls, where each use has one of its own.
+    pub rest: Vec<Cell>,
+    pub calls: std::sync::atomic::AtomicUsize,
 }
 
 impl Cell {
+    /// A short-lived cell for each of up to eight calls. What an uncertified answer brings into
+    /// one cell then prices nothing the next call supplies (CI-2).
+    pub async fn each_use(custodian: &Custodian, now: Timestamp) -> Self {
+        let mut first = Self::register(custodian, now).await;
+        for _ in 0..7 {
+            first.rest.push(Self::register(custodian, now).await);
+        }
+        first
+    }
+
     pub async fn register(custodian: &Custodian, now: Timestamp) -> Self {
         Self::register_for(custodian, principal(AGENT), now).await
     }
@@ -594,6 +607,8 @@ impl Cell {
             key,
             id,
             attestation,
+            rest: Vec::new(),
+            calls: Default::default(),
         }
     }
 
@@ -636,9 +651,14 @@ impl Cell {
         content: Option<&[u8]>,
         now: Timestamp,
     ) -> UseCall {
+        let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let cell = match call.checked_sub(1) {
+            Some(later) if !self.rest.is_empty() => &self.rest[later],
+            _ => self,
+        };
         UseCall {
-            passport: self.passport(policy.handle, use_name, params, effect),
-            token: creator.token(policy, &self.key.verifying_key(), now),
+            passport: cell.passport(policy.handle, use_name, params, effect),
+            token: creator.token(policy, &cell.key.verifying_key(), now),
             facts: gate_facts(now),
             content: content.map(|c| serde_bytes::ByteBuf::from(c.to_vec())),
             register: None,
