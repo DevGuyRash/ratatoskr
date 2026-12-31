@@ -534,6 +534,11 @@ fn claims_require_their_own_measurement_drill_and_reflection_review() {
         )
         .unwrap();
         assert_eq!(view.assurance.is_some(), measured);
+        let id = "core.verification-states".parse().unwrap();
+        assert_eq!(
+            verified.claim(&id, "verified").unwrap().label == "verified",
+            measured
+        );
         let storage: rtk_types::CapabilityId = "store.postgres.fenced".parse().unwrap();
         assert_eq!(
             manifest.capabilities[&storage].meets_requirement(),
@@ -600,4 +605,62 @@ fn signers_cannot_change_the_coverage_axes_or_make_operational_defaults_mandator
             Outcome::Malformed
         );
     }
+}
+
+#[test]
+fn a_drill_or_a_ceremony_review_alone_cannot_establish_an_enforced_guarantee() {
+    let signer = SigningKey::generate(&mut SeededRng::from_u64(504), KeyClass::ReleaseSigner);
+    let mut records = Vec::new();
+    for id in ["store.restore", "store.succession", "tls.renewal"] {
+        records.push(artifact(
+            "test",
+            id,
+            ResultTarget::Capability(id.parse().unwrap()),
+            EvidenceKind::OperationalDrill,
+            RunOutcome::Passed,
+        ));
+    }
+    records.push(artifact(
+        "test",
+        "review",
+        ResultTarget::Capability("ceremony.cli".parse().unwrap()),
+        EvidenceKind::IndependentReview {
+            reviewer: "external".into(),
+            scope: "CLI confirmation".into(),
+            usability_record: Some("flow report".into()),
+        },
+        RunOutcome::Passed,
+    ));
+    let mut manifest = EvidenceManifest::from_results([1; 32], "test", records).unwrap();
+    sign(&mut manifest, &signer);
+    let verified = manifest
+        .verify(&signer.verifying_key(), &[1; 32], "test")
+        .unwrap();
+    for id in [
+        "store.restore",
+        "store.succession",
+        "secret.s1",
+        "bridge.notify.fixed",
+        "bridge.platforms/1",
+        "wake.join",
+    ] {
+        let evidence = &manifest.capabilities[&id.parse().unwrap()];
+        assert!(evidence.records(EvidenceStatus::Unreviewed), "{id}");
+        assert!(!evidence.meets_requirement());
+    }
+    for id in ["ceremony.cli", "tls.renewal"] {
+        let id = id.parse().unwrap();
+        assert!(manifest.capabilities[&id].meets_requirement());
+        for label in ["enforced", "enforced-conditional", "verified"] {
+            assert_eq!(
+                verified.claim(&id, label).unwrap().label,
+                "unproven in this build"
+            );
+        }
+    }
+    let id = "bridge.notify".parse().unwrap();
+    assert_eq!(
+        verified.claim(&id, "enforced").unwrap_err().outcome(),
+        Outcome::CapabilityWithdrawn { id }
+    );
 }

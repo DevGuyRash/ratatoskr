@@ -119,6 +119,13 @@ fn a_claim_needs_all_seven_parts() {
             "crates/rtk-links/src/lib.rs",
             "crates/rtk-links/src/absent.rs",
         ),
+        (1, "bounds = []", "bounds = [\"airlock-window\"]"),
+        (
+            1,
+            "capability = \"locator\"",
+            "capability = \"secret.s2.bound\"",
+        ),
+        (3, "enforced-conditional", "verified"),
         (2, "refusals = [\"not-found\"]", "refusals = []"),
         (
             4,

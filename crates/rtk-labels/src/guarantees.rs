@@ -915,7 +915,7 @@ pub fn secret_opacity(class: rtk_types::UseClass) -> &'static str {
 pub fn lookup(id: &str) -> Option<&'static CatalogEntry> {
     catalog().find(|g| g.id == id)
 }
-fn requirement(level: AssuranceLevel) -> EvidenceRequirement {
+pub(crate) fn requirement(level: AssuranceLevel) -> EvidenceRequirement {
     match level {
         AssuranceLevel::Enforced | AssuranceLevel::EnforcedConditional => {
             EvidenceRequirement::SecurityGuarantee

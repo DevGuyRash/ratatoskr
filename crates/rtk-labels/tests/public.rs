@@ -1330,7 +1330,7 @@ fn guarantee_rejects_unknown_unmet_conditions() {
 #[test]
 fn guarantee_evidence_uses_registered_capabilities() {
     let mut manifest = EvidenceManifest::new([6; 32], "sqlite");
-    let claim_capability = manifest.capabilities.keys().next().cloned().unwrap();
+    let claim_capability = "core.signature-binding".parse().unwrap();
     let ids: Vec<_> = manifest.capabilities.keys().cloned().collect();
     for id in ids {
         manifest.set_status(&id, EvidenceStatus::Rehearsed).unwrap();
