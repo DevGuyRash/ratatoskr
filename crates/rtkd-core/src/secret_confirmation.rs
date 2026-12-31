@@ -344,23 +344,25 @@ pub async fn confirm_device(state: &Path, reveal: bool) -> Result<()> {
     // The grants are rendered and covered by the confirmed digest; they leave this device
     // only together with the human's confirmation of exactly this rendering.
     let mut grants = Vec::new();
-    let pass_through: Vec<_> = policy
+    let granted: Vec<_> = policy
         .uses
         .iter()
-        .filter(|clause| clause.class == UseClass::Mediated(MraClass::Mra4))
+        .filter_map(|clause| Some((clause, policy.needed_grant(clause)?)))
         .collect();
-    if !pass_through.is_empty() {
+    if !granted.is_empty() {
         let controllers = controller_keys(endpoint, keys.as_ref()).await?;
-        let recipients = crate::ops::secret::pass_through_grantees(&policy);
-        for (clause, recipient) in pass_through
-            .into_iter()
-            .flat_map(|clause| recipients.iter().map(move |recipient| (clause, *recipient)))
-        {
+        let recipients = crate::ops::secret::grantees(&policy);
+        for ((clause, kind), recipient) in granted.into_iter().flat_map(|granted| {
+            recipients
+                .iter()
+                .map(move |recipient| (granted.clone(), *recipient))
+        }) {
             for controller in &controllers {
                 grants.push(
                     Signed::sign(
                         ControllerGrant {
-                            kind: ControllerGrantKind::PassThrough,
+                            acknowledgment: kind.acknowledgment().into(),
+                            kind: kind.clone(),
                             creator: policy.creator,
                             handle: policy.handle,
                             generation: policy.generation,
@@ -368,7 +370,6 @@ pub async fn confirm_device(state: &Path, reveal: bool) -> Result<()> {
                             destination: clause.destination.clone(),
                             use_name: clause.name.clone(),
                             expires: policy.expires,
-                            acknowledgment: "acknowledged: reveal-equivalent".into(),
                         },
                         controller,
                     )

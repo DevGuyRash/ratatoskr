@@ -1129,6 +1129,24 @@ One production destination raises the entire secret to SC-1 unless the creator s
 
 On a handle, `kind: creator-declared` means custody could not corroborate the declared kind from the value's format. Only a format that identifies a single kind counts as corroboration. A corroborated format alone establishes neither the issuer's permissions nor hardware attestation. A refused operation can appear as `unknown-use` in the use ledger. A refusal before journaling carries no attempt ID or spend stamp.
 
+## Use a smartcard or an HSM with a PIN in custody
+
+On Linux, a custodian built with `adapter-pkcs11` can keep the PIN of a card and let the card's own key sign files for an agent, which never sees the PIN.
+
+1. On the custodian's machine, install OpenSC (`/usr/bin/pkcs11-tool`) and the vendor's module. The module and every folder above it must belong to root or to the custodian's account, without symlinks and without write access for others.
+2. Allow the module in `custody-policy.json`, for example `"devices": ["/usr/lib/vendor/pkcs11.so"]`, and restart the custodian. No policy or request can name another path.
+3. Put the PIN with a bound use of `pkcs11` and its operation `sign`. Fix `namespace`, `token` (the token's label), `key_id` (in hexadecimal) and `public_key` (an OpenSSH line, P-256 or Ed25519) to one value each. The destination is an executable with the module's SHA-256 as `digest` and no arguments. After an update of the module, put the PIN again with the new digest.
+
+The answer is an OpenSSH signature that verified under `public_key`, so `ssh-keygen -Y verify` checks it. If the card refuses the PIN, the custodian doesn't try that PIN again until it restarts, because a card locks after a few wrong ones. Put the right PIN instead.
+
+## Put a key that a passphrase protects
+
+`rtk secret put --value-file KEYFILE --passphrase` asks for the passphrase and gives both to the custodian, which opens the OpenSSH key and keeps the bare Ed25519 key under its own handle. The passphrase is not kept. A wrong one answers `decrypt-failed`.
+
+## Give a tool its placeholder in a file or on its input
+
+`rtk run --secret-file NAME=HANDLE@ORIGIN` puts the placeholder into a file in the tool's own cell and that file's path into the variable `NAME`. `--secret-stdin HANDLE@ORIGIN` puts the placeholder on the tool's standard input. Use them for a program that reads its password there instead of from a variable. The secret's policy still decides where the value goes in the request: a header, basic authentication or a form field.
+
 ## Paired exchange
 
 A reviewed twin read requires two different authorization codes for the same subject and scope. Upload both directly to the custodian in one message, each as a code optionally followed by LF and its PKCE verifier. Separate the two entries with two LF bytes. Leave off the trailing newline. The ordinary single-code format stays unchanged. No production operation currently has the required signed release review.

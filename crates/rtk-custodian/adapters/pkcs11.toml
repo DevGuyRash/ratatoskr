@@ -1,0 +1,26 @@
+# Signatures by a key that stays in a smartcard or an HSM beside the custodian (§7.11 "Local-device
+# adapters"). The secret is the device's PIN. The gate builds the whole signed object, an OpenSSH
+# file signature in the policy's one namespace, and releases only what verifies under the public key
+# the policy names.
+id = "pkcs11"
+domain = "pkcs11"
+kind = "protocol"
+feature = "adapter-pkcs11"
+review = "unreviewed"
+queue = 7
+placement = { kind = "signer", scheme = "pkcs11-login" }
+reflection = "The PIN goes to the device's login alone. The device's answer is a signature that verifies under the policy's public key, or a fixed refusal."
+leaks = "The signature, which is public by design, and whether the device took the PIN."
+
+[[operations]]
+name = "sign"
+effect = "E1"
+class = "MRA-3"
+safe_idempotent = true
+verified = true
+content = { max = 900000 }
+params = [{ name = "namespace", type = "text", max = 128, charset = "printable", fixed = true },
+ { name = "token", type = "text", max = 32, charset = "printable", fixed = true },
+ { name = "key_id", type = "text", max = 64, charset = "id", fixed = true },
+ { name = "public_key", type = "text", max = 512, charset = "printable", fixed = true }]
+projection = [{ name = "signature", type = "text", max = 4096, rule = "compared" }]

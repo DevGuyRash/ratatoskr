@@ -2045,6 +2045,18 @@ impl Custodian {
                         .execute_ssh(ssh, &prepared.clause.destination, value, received)
                         .await;
                 }
+                #[cfg(feature = "adapter-pkcs11")]
+                Plan::Device(device) => {
+                    let policy = &record.bundle.policy;
+                    return self
+                        .execute_device(
+                            device,
+                            &prepared.clause.destination,
+                            (policy.handle, policy.generation),
+                            value,
+                        )
+                        .await;
+                }
                 #[cfg(feature = "adapter-git")]
                 Plan::Git(git) => {
                     return self

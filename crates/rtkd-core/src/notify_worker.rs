@@ -558,10 +558,12 @@ impl<G: Gate> SecretUse<G> {
     async fn grant(&self, handle: SecretHandleId, wanted: &BoundUse) -> Result<()> {
         let name = wanted.name.clone();
         let (call, record) = self.call(handle, wanted, UseEffect::Internal, None).await?;
-        let reveal_equivalent = record.policy.uses.iter().any(|clause| {
-            clause.name == name && clause.class == UseClass::Mediated(MraClass::Mra4)
-        });
-        // A pass-through grant records exposure to an agent recipient (PRD §7.11 D4). A service
+        let granted = record
+            .policy
+            .uses
+            .iter()
+            .any(|clause| clause.name == name && record.policy.needed_grant(clause).is_some());
+        // A grant records what an agent recipient got (PRD §25 D3, D4). A service
         // or a person using their own credential has no such exposure to record, and the
         // custodian refuses a grant for one.
         let me = self.context.endpoint()?.principal();
@@ -570,7 +572,7 @@ impl<G: Gate> SecretUse<G> {
             .recipients
             .iter()
             .any(|recipient| recipient.agent && recipient.principal == me);
-        if !agent || !reveal_equivalent {
+        if !agent || !granted {
             return Ok(());
         }
         match self

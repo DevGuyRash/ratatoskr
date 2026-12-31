@@ -79,6 +79,11 @@ pub mod conformance;
 mod custodian;
 mod delivery;
 mod designations;
+#[cfg(all(
+    any(feature = "adapter-pkcs11", feature = "remote-custodian"),
+    target_os = "linux"
+))]
+pub mod device;
 mod dpop;
 pub use designations::Designations;
 mod entropy;

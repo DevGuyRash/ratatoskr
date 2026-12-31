@@ -41,8 +41,8 @@ pub fn sign_content(parameters: &mut ParamMap, content: Option<&[u8]>) {
     }
 }
 
-pub fn needs_grant(clause: &UseClause, grant: Option<&GrantFacts>) -> bool {
-    clause.class == UseClass::Mediated(MraClass::Mra4) && grant.is_none()
+pub fn needs_grant(policy: &UsePolicy, clause: &UseClause, grant: Option<&GrantFacts>) -> bool {
+    policy.needed_grant(clause).is_some() && grant.is_none()
 }
 
 pub fn received_token(

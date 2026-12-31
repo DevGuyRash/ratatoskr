@@ -4141,8 +4141,10 @@ fn reflection_harness_checks_volatile_fields_released_by_twinless_reads() {
                 .1;
             rtk_custodian::adapter::harness::FakeResponse {
                 status: 200,
-                body: serde_json::to_vec(&json!({"id":"o1", "status":"paid", "total_cents":42,"items":["sku-1"],
-                    "request_id": data_encoding::HEXLOWER.encode(&rtk_crypto::sha256(credential))}))
+                body: serde_json::to_vec(
+                    &json!({"id":"o1", "status":"paid", "total_cents":42,"items":["sku-1"],
+                    "request_id": data_encoding::HEXLOWER.encode(&rtk_crypto::sha256(credential))}),
+                )
                 .unwrap(),
             }
         },

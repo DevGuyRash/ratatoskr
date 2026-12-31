@@ -69,7 +69,10 @@ pub(crate) fn projection_schema(op: &OperationManifest) -> Result<ProjectionSche
                     }
                     (IdentifierSpec::Enumeration, FieldType::Enum(values)) => {
                         IdentifierScheme::Enumeration(
-                            values.iter().map(|value| value.as_bytes().to_vec()).collect(),
+                            values
+                                .iter()
+                                .map(|value| value.as_bytes().to_vec())
+                                .collect(),
                         )
                     }
                     // `build.rs` refuses every other pair. Nothing conforms to an empty set.

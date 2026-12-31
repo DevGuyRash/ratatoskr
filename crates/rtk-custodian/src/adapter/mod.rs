@@ -9,6 +9,7 @@
 //! agent-chosen bytes exists anywhere (Appendix F).
 #[cfg(feature = "adapter-aws")]
 pub mod aws;
+pub mod build_review;
 #[cfg(feature = "adapter-ci")]
 pub(crate) mod ci;
 #[cfg(feature = "adapter-cloud")]
@@ -22,6 +23,8 @@ pub mod http;
 pub mod llm;
 #[cfg(feature = "adapter-registry")]
 pub mod packages;
+#[cfg(feature = "adapter-pkcs11")]
+pub mod pkcs11;
 #[cfg(feature = "adapter-platform")]
 pub mod platform;
 #[cfg(feature = "adapter-postgres")]
@@ -50,8 +53,8 @@ pub use registry::{
 };
 pub use schema::{
     AdapterKind, AdapterManifest, AuthorityListing, Charset, CredentialPlacement, FieldRuleSpec,
-    FieldSpec, FieldType, HttpOperation, IdentifierSpec, OperationManifest, ParamMap, ParamSpec, ParamType,
-    PredicateSpec, ProjectedValue, Projection, ReviewState, use_digest,
+    FieldSpec, FieldType, HttpOperation, IdentifierSpec, OperationManifest, ParamMap, ParamSpec,
+    ParamType, PredicateSpec, ProjectedValue, Projection, ReviewState, use_digest,
 };
 
 /// A JWT over `header` and `claims`, signed with RS256: how an adapter proves to a provider that it
@@ -164,6 +167,9 @@ pub enum Plan {
     /// An SSH service command over a custodian-owned, pinned connection.
     #[cfg(feature = "adapter-ssh")]
     Ssh(ssh::SshPlan),
+    /// A login at a PKCS#11 device beside the custodian, whose key signs.
+    #[cfg(feature = "adapter-pkcs11")]
+    Device(Box<pkcs11::DevicePlan>),
     /// Smart-HTTP with canonical git-object projection.
     #[cfg(feature = "adapter-git")]
     Git(git::GitPlan),

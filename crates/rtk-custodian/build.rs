@@ -58,6 +58,8 @@ struct Operation {
     class: String,
     safe_idempotent: bool,
     #[serde(default)]
+    verified: bool,
+    #[serde(default)]
     method: Option<String>,
     #[serde(default)]
     path: Option<String>,
@@ -393,7 +395,10 @@ fn validate(s: &Schema, path: &Path) {
                     _ => false,
                 };
                 if !checked {
-                    fail(path, "an identifier field declares a scheme its type can hold");
+                    fail(
+                        path,
+                        "an identifier field declares a scheme its type can hold",
+                    );
                 }
             }
             match f.ty.as_str() {
@@ -579,7 +584,10 @@ fn field_rule(f: &Field) -> String {
                 Some("monotonic-integer") => "MonotonicInteger".to_owned(),
                 Some("timestamp") => "Timestamp".to_owned(),
                 Some("enumeration") => "Enumeration".to_owned(),
-                _ => format!("Recomputed {{ from: {} }}", lit(f.from.as_deref().unwrap_or(""))),
+                _ => format!(
+                    "Recomputed {{ from: {} }}",
+                    lit(f.from.as_deref().unwrap_or(""))
+                ),
             },
             f.capacity_bits.unwrap_or(0)
         ),
@@ -680,6 +688,7 @@ fn generate(s: &Schema) -> String {
             "                safe_idempotent: {},",
             op.safe_idempotent
         );
+        let _ = writeln!(o, "                verified: {},", op.verified);
         let _ = writeln!(o, "                params: &[");
         for p in &op.params {
             let _ = writeln!(

@@ -1016,7 +1016,7 @@ async fn prepare_put(
             && !policy
                 .uses
                 .iter()
-                .any(|clause| clause.class == UseClass::Mediated(MraClass::Mra4))
+                .any(|clause| policy.needed_grant(clause).is_some())
         {
             let decision = creation::CreationDecision {
                 creation: creation::Creation::Generate(*spec),
@@ -1810,7 +1810,12 @@ pub(super) fn use_clauses(
     for bound in &input.bound_uses {
         // A policy that charges every mediated answer declares each one's whole alphabet here,
         // or refuses an operation whose answer is too large before anything is imported.
-        let charged = bound.charged || input.require_charged;
+        // So does every other answer to a high-value secret than a key's or a twin's (§25 D3).
+        let itself = bound.twin.is_none()
+            && rtk_custodian::adapter::built(&bound.adapter).is_some_and(|manifest| {
+                !matches!(manifest.kind, AdapterKind::Crypto | AdapterKind::Decrypt)
+            });
+        let charged = bound.charged || input.require_charged || input.high_value && itself;
         let clause = bound_clause(bound, charged, generation)?;
         if input.adapter_domain.as_ref().is_some_and(
             |domain| !matches!(&clause.form, UseForm::Bound { domain: own, .. } if own == domain),
@@ -1859,6 +1864,51 @@ pub(super) async fn classify(
     }
 }
 
+/// Give each adapter use the class an independent review of this very build admits it in (§22.4).
+/// The custodian that answers knows the reviews. Without one a use stays reveal-equivalent, and
+/// another recipient's custodian without one refuses the use.
+async fn reviewed_classes(
+    custodian: &crate::custody::CustodianPeer,
+    uses: &mut [UseClause],
+) -> Result<()> {
+    use rtk_custodian::protocol::{GateAnswer, GateCall};
+    let mut bound: Vec<_> = uses
+        .iter_mut()
+        .filter_map(|clause| match &clause.form {
+            UseForm::Bound {
+                adapter, operation, ..
+            } if clause.class == UseClass::Mediated(MraClass::Mra4) => {
+                Some(((adapter.clone(), operation.clone()), &mut clause.class))
+            }
+            _ => None,
+        })
+        .collect();
+    if bound.is_empty() {
+        return Ok(());
+    }
+    let operations = bound.iter().map(|(name, _)| name.clone()).collect();
+    let GateAnswer::AdapterClasses(classes) = custodian
+        .gate(GateCall::AdapterClasses { operations })
+        .await?
+    else {
+        return Err(Error::malformed("adapter class reply"));
+    };
+    if classes.len() != bound.len() {
+        return Err(Error::malformed("adapter class count"));
+    }
+    for ((_, class), reviewed) in bound.iter_mut().zip(classes) {
+        match reviewed {
+            // Its second class asks for a twin on every call, which this use doesn't name.
+            Some((UseClass::Mediated(MraClass::Mra2), _)) => {
+                **class = UseClass::Mediated(MraClass::Mra3);
+            }
+            Some((reviewed, _)) => **class = reviewed,
+            None => {}
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn policy_from_input(
     input: &rtk_api::dto::SecretMetadataInput,
@@ -1879,7 +1929,8 @@ async fn policy_from_input(
         ));
     }
     let handle = slot.handle;
-    let uses = use_clauses(&input.policy, Some(slot.generation))?;
+    let mut uses = use_clauses(&input.policy, Some(slot.generation))?;
+    reviewed_classes(custodian, &mut uses).await?;
     let budget = match &input.policy.budget {
         rtk_api::dto::SecretBudgetInput::Carry { add } => {
             let old = previous.filter(|p| p.budget.mode == BudgetMode::Partitioned
@@ -2275,11 +2326,16 @@ fn bound_clause(
         }
         (
             Some(rtk_api::dto::SecretDestination::Executable { digest, arguments }),
-            AdapterKind::Crypto | AdapterKind::Decrypt,
-        ) => Destination::Executable {
-            digest: *digest,
-            arguments: arguments.clone(),
-        },
+            kind,
+            // A PIN goes to the device module with that digest.
+        ) if matches!(kind, AdapterKind::Crypto | AdapterKind::Decrypt)
+            || manifest.id == "pkcs11" =>
+        {
+            Destination::Executable {
+                digest: *digest,
+                arguments: arguments.clone(),
+            }
+        }
         _ => return Err(Error::malformed("bound use destination")),
     };
     let rate = input
@@ -2770,6 +2826,13 @@ pub fn render_activation(
         }
         if clause.class == UseClass::Mediated(MraClass::Mra4) {
             text.push_str("Authorize pass-through only with the creator controller's signed grant: reveal-equivalent if your agent tries; scrubbing is advisory.\n");
+        } else if policy.needed_grant(clause).is_some() {
+            let _ = writeln!(
+                text,
+                "Use {:?} writes with this high-value secret itself. Authorize it only if you accept what the write may leave at its destination: {}.",
+                clause.name,
+                rtk_secrets::labels::WRITE_RESIDUAL,
+            );
         }
     }
     for grant in grants {
@@ -2995,7 +3058,7 @@ async fn ceremony_inner(
     let separated = confirmed.channel == rtk_proto::CeremonyChannel::SeparateDevice
         && confirmed.rendered == digest;
     let controllers = endpoint.endpoint().controller_set().await.map_err(domain)?;
-    let grantees = pass_through_grantees(&record.policy);
+    let grantees = grantees(&record.policy);
     let created = creation::activation_decision(&record.proposal.decision)?.1;
     // The key a token is to be issued with, as it stands now.
     let issuing = match created.as_ref().map(|created| &created.creation) {
@@ -3077,14 +3140,10 @@ async fn ceremony_inner(
         let recipient = grant.statement.recipient;
         if grant.statement.expires != record.policy.expires
             || !grantees.contains(&recipient)
-            || clause.class != UseClass::Mediated(MraClass::Mra4)
-            || !verified.permits(
-                rtk_secrets::policy::ControllerGrantKind::PassThrough,
-                &record.policy,
-                recipient,
-                clause,
-                now,
-            )
+            || !record
+                .policy
+                .needed_grant(clause)
+                .is_some_and(|kind| verified.permits(kind, &record.policy, recipient, clause, now))
         {
             return Err(Error::refused(
                 Outcome::PolicyDenied,
@@ -3123,14 +3182,14 @@ async fn ceremony_inner(
         ));
     }
     if record.policy.uses.iter().any(|clause| {
-        clause.class == UseClass::Mediated(MraClass::Mra4)
+        record.policy.needed_grant(clause).is_some()
             && record.policy.recipients.iter().any(|recipient| {
                 !grants_by_use.contains_key(&(clause.name.clone(), recipient.principal))
             })
     }) {
         return Err(Error::refused(
             Outcome::CeremonyRequired,
-            "creator pass-through grant is required for each use",
+            "a controller's grant is required for each use that needs one",
         ));
     }
     if record.payload.is_some() || record.outbox.is_some() {
@@ -3333,12 +3392,10 @@ async fn second_top_up(
 /// Controller grants one activation carries: a use, for a recipient, from a key.
 const MAX_GRANTS: usize = 256;
 
-/// Whom a policy's pass-through uses are granted to at its activation (§25 D4: "per (secret,
-/// agent, pinned destination)"): its recipients, and the principals it may be relayed to by name,
+/// Whom the uses of a policy that need a grant are granted to at its activation (§25 D3: "each
+/// grant of that write to an agent"; D4: "per (secret, agent, pinned destination)"): its recipients, and the principals it may be relayed to by name,
 /// since no controller of the creator's takes part in a relay.
-pub(crate) fn pass_through_grantees(
-    policy: &UsePolicy,
-) -> std::collections::BTreeSet<rtk_types::PrincipalId> {
+pub(crate) fn grantees(policy: &UsePolicy) -> std::collections::BTreeSet<rtk_types::PrincipalId> {
     let relayed = policy.relay.iter().flat_map(|relay| &relay.targets);
     policy
         .recipients

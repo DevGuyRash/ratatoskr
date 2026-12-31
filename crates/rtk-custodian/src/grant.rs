@@ -99,19 +99,16 @@ impl Custodian {
             let verified = verify(facts, policy, now)?;
             let grant = verified.grant();
             let clause = policy.clause(&grant.use_name)?;
-            if clause.class != rtk_types::UseClass::Mediated(rtk_types::MraClass::Mra4)
-                || grant.expires != policy.expires
-                || !verified.permits(
-                    ControllerGrantKind::PassThrough,
-                    policy,
-                    grant.recipient,
-                    clause,
-                    now,
-                )
+            let Some(kind) = policy.needed_grant(clause) else {
+                return Err(Outcome::PolicyDenied.into());
+            };
+            let reveal = kind == ControllerGrantKind::PassThrough;
+            if grant.expires != policy.expires
+                || !verified.permits(kind, policy, grant.recipient, clause, now)
             {
                 return Err(Outcome::PolicyDenied.into());
             }
-            let entry = grant_entry(space, policy, grant, true, now)?;
+            let entry = grant_entry(space, policy, grant, reveal, now)?;
             if entries
                 .insert((grant.recipient, grant.use_name.clone()), entry)
                 .is_some()

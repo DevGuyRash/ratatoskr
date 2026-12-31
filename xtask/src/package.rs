@@ -65,6 +65,7 @@ pub const COMPONENTS: &[Component] = &[
                     "adapter-decrypt",
                     "adapter-git",
                     "adapter-llm",
+                    "adapter-pkcs11",
                     "adapter-postgres",
                     "adapter-registry",
                     "adapter-ssh",

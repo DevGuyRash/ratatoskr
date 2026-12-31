@@ -385,7 +385,11 @@ fn confirmation(
     if record.payload.is_none() {
         return Ok(Some("secret activation"));
     }
-    if rtk_sdk::secret_driver::bound::needs_grant(clause, record.grant(&clause.name)) {
+    if rtk_sdk::secret_driver::bound::needs_grant(
+        &record.policy,
+        clause,
+        record.grant(&clause.name),
+    ) {
         return crate::custody::grant_confirmation(record.proposal).map(Some);
     }
     Ok(None)

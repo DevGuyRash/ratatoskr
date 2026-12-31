@@ -53,9 +53,9 @@ pub struct CustodianConfig {
     pub bounds: rtk_types::SecurityBounds,
     /// Operator-installed origin and issuer scope classifications (§25 F2).
     pub designations: crate::Designations,
-    /// Exact `adapter::review_identity` keys with a recorded independent review (§22.3, §22.4). Empty in this build: every
-    /// adapter is `unreviewed`, so its uses are admitted only as signed MRA-4 and never labeled
-    /// opaque.
+    /// Exact `adapter::review_identity` keys that count as reviewed beside those whose accepted
+    /// review the release carries (§22.3, §22.4). Only a harness states any. An adapter without a
+    /// review is admitted only as signed MRA-4 and never labeled opaque.
     pub reviewed_adapters: std::collections::BTreeSet<String>,
 }
 
@@ -97,6 +97,11 @@ pub(crate) struct Inner {
     #[cfg(feature = "test-support")]
     recipients_vouched: std::sync::atomic::AtomicBool,
     pub cells: CellBackend,
+    /// The PINs their device refused. Held while a device is logged in to.
+    #[cfg(all(feature = "adapter-pkcs11", target_os = "linux"))]
+    pub refused_pins: tokio::sync::Mutex<
+        std::collections::BTreeSet<(rtk_types::SecretHandleId, rtk_types::Generation)>,
+    >,
     pub designations: crate::Designations,
     pub adapters: Registry,
     pub bounds: rtk_types::SecurityBounds,
@@ -232,6 +237,8 @@ impl Custodian {
                     platform_staged: Default::default(),
                     #[cfg(feature = "adapter-reference")]
                     test_read: Default::default(),
+                    #[cfg(all(feature = "adapter-pkcs11", target_os = "linux"))]
+                    refused_pins: Default::default(),
                     verifier,
                     keys: Arc::new(keys),
                     key_store: counter_store,
@@ -308,6 +315,8 @@ impl Custodian {
             platform_staged: Default::default(),
             #[cfg(feature = "adapter-reference")]
             test_read: Default::default(),
+            #[cfg(all(feature = "adapter-pkcs11", target_os = "linux"))]
+            refused_pins: Default::default(),
             verifier,
             keys: Arc::new(keys),
             key_store: counter_store,

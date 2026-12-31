@@ -197,7 +197,7 @@ fn child(
             .ok_or_else(|| Error::refused(Outcome::CeremonyRequired, "secret activation"))?;
         let bundle = rtk_custodian::PolicyBundle::decode(&payload.policy).map_err(domain)?;
         child.uses.retain(|clause| {
-            clause.class != UseClass::Mediated(MraClass::Mra4)
+            bundle.policy.needed_grant(clause).is_none()
                 || bundle.grants.iter().any(|grant| {
                     grant.statement.recipient == recipient.principal
                         && grant.statement.use_name == clause.name
@@ -206,7 +206,7 @@ fn child(
         if child.uses.is_empty() {
             return Err(Error::refused(
                 Outcome::CeremonyRequired,
-                "the creator's controllers granted this recipient no pass-through use",
+                "the creator's controllers granted this recipient no use",
             ));
         }
     }

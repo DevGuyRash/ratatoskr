@@ -279,6 +279,9 @@ pub struct OperationManifest {
     pub class: MraClass,
     /// Whether the operation is safe to execute twice (a read).
     pub safe_idempotent: bool,
+    /// What it releases verified under a public key the policy names, whatever answered: it
+    /// carries no candidate value (§7.11 Tier L).
+    pub verified: bool,
     /// Its typed parameters.
     pub params: &'static [ParamSpec],
     /// A document the operation consumes, bound by `content_sha256`, up to this many bytes.
@@ -363,11 +366,13 @@ impl AdapterManifest {
 impl OperationManifest {
     /// Every field the operation releases is a boolean or one of its enumerated values: its
     /// release comes from a public alphabet whatever the destination answers, so it can carry
-    /// no candidate value (§7.11 Tier L).
+    /// no candidate value (§7.11 Tier L). Neither can one that verified under the policy's key.
     pub(crate) fn closed_release(&self) -> bool {
-        self.projection
-            .iter()
-            .all(|field| matches!(field.ty, FieldType::Boolean | FieldType::Enum(_)))
+        self.verified
+            || self
+                .projection
+                .iter()
+                .all(|field| matches!(field.ty, FieldType::Boolean | FieldType::Enum(_)))
     }
     /// The schema's entire response alphabet, including sealed and error symbols, with one
     /// fixed timing bucket. A projection too large for Q_L cannot be made a charged channel.

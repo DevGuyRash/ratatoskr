@@ -323,12 +323,7 @@ fn substitute(
                 return Err(outside());
             }
             let raw = std::str::from_utf8(value.expose()).map_err(|_| outside())?;
-            body = Zeroizing::new(fill_form(
-                &body,
-                position,
-                &plan.request.placeholder,
-                raw,
-            )?);
+            body = Zeroizing::new(fill_form(&body, position, &plan.request.placeholder, raw)?);
         }
         _ => return Err(Outcome::CapabilityAbsent.into()),
     }

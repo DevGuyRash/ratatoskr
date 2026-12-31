@@ -857,7 +857,7 @@ impl Fixture {
         .await
         .unwrap()
     }
-    /// The pass-through grants the confirming device's controller signs for `proposal`.
+    /// The grants the confirming device's controller signs for the uses of `proposal`.
     pub fn grants(
         &self,
         proposal: &rtk_proto::Proposal,
@@ -866,11 +866,12 @@ impl Fixture {
         policy
             .uses
             .iter()
-            .filter(|clause| clause.class == UseClass::Mediated(MraClass::Mra4))
-            .map(|clause| {
+            .filter_map(|clause| Some((clause, policy.needed_grant(clause)?)))
+            .map(|(clause, kind)| {
                 rtk_proto::Signed::sign(
                     rtk_secrets::policy::ControllerGrant {
-                        kind: rtk_secrets::policy::ControllerGrantKind::PassThrough,
+                        acknowledgment: kind.acknowledgment().into(),
+                        kind,
                         creator: policy.creator,
                         handle: policy.handle,
                         generation: policy.generation,
@@ -878,7 +879,6 @@ impl Fixture {
                         destination: clause.destination.clone(),
                         use_name: clause.name.clone(),
                         expires: policy.expires,
-                        acknowledgment: "acknowledged: reveal-equivalent".into(),
                     },
                     &self.keys.controller,
                 )

@@ -70,8 +70,7 @@ pub fn review_label(review: ReviewState) -> &'static str {
 }
 
 /// Exact review record key for this build, including source, schema, dependencies
-/// and features. Put this key in `CustodianConfig::reviewed_adapters` only after
-/// recording an independent review of that build (§22.4).
+/// and features. An accepted [`super::build_review::AcceptedReview`] names it (§22.4).
 pub fn review_identity(adapter: &str) -> String {
     format!(
         "{adapter}@{}",
@@ -153,7 +152,8 @@ pub(crate) struct Registry {
 }
 
 impl Registry {
-    /// The compiled adapters, with the deployment's recorded independent reviews (§22.4).
+    /// The compiled adapters, with the reviews a harness states beside those the release carries
+    /// (§22.4).
     pub(crate) fn with_reviews(reviewed: std::collections::BTreeSet<String>) -> Self {
         Self {
             reviewed,
@@ -165,6 +165,7 @@ impl Registry {
     /// only once an independent review is recorded for it.
     pub(crate) fn reviewed(&self, manifest: &AdapterManifest) -> bool {
         self.reviewed.contains(&review_identity(manifest.id))
+            || super::build_review::recorded(manifest.id)
     }
 
     pub(crate) fn review_state(&self, manifest: &AdapterManifest) -> ReviewState {
@@ -198,6 +199,8 @@ impl Registry {
         all.extend(super::packages::adapters());
         #[cfg(feature = "adapter-ssh")]
         all.push(Arc::new(super::ssh::Adapter));
+        #[cfg(feature = "adapter-pkcs11")]
+        all.push(Arc::new(super::pkcs11::Adapter));
         #[cfg(feature = "adapter-ci")]
         all.push(Arc::new(super::ci::Adapter));
         #[cfg(feature = "adapter-postgres")]

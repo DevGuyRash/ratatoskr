@@ -78,13 +78,18 @@ impl Acceptance {
 }
 
 #[derive(Deserialize)]
-struct Trust {
-    signers: ReleaseSignerSet,
-    log: String,
+pub(super) struct Trust {
+    pub signers: ReleaseSignerSet,
+    pub log: String,
+}
+
+/// Who may accept a review for a release. A release without that set accepts none.
+pub(super) fn trust() -> Option<Trust> {
+    serde_json::from_str(include_str!("twin-signers.json")).ok()
 }
 
 fn accepted(adapter: &str, operation: &str, origin: &str, issuer: Option<&str>) -> bool {
-    let Ok(trust) = serde_json::from_str::<Trust>(include_str!("twin-signers.json")) else {
+    let Some(trust) = trust() else {
         return false;
     };
     let Ok(records) =

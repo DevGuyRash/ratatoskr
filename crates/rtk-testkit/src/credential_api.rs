@@ -5,7 +5,7 @@ use axum::{
     Router,
     extract::{Path, State},
     http::{HeaderMap, Method, StatusCode, Uri, header::CONTENT_TYPE},
-    routing::{get, post},
+    routing::{get, post, put},
 };
 use std::sync::{
     Arc,
@@ -80,6 +80,7 @@ impl CredentialApi {
             .route("/examplebucket/{key}", get(s3_object))
             .route("/v1/orders", post(create_order))
             .route("/v1/orders/{order}", get(get_order))
+            .route("/v1/enabled", put(set_enabled))
             .route("/oauth/token", post(token))
             .route("/oauth/settle", post(settle))
             .route("/v1/chat/completions", post(chat_completion))
@@ -444,6 +445,11 @@ impl PublicReference {
     pub fn origin(&self) -> String {
         self.0.base_url()
     }
+}
+async fn set_enabled(State(state): State<Arc<ApiState>>, headers: HeaderMap) -> Json {
+    acme(&state, &headers, || {
+        (StatusCode::OK, r#"{"applied":true}"#.to_owned())
+    })
 }
 async fn create_order(State(state): State<Arc<ApiState>>, headers: HeaderMap) -> Json {
     acme(&state, &headers, || {

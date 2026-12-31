@@ -509,6 +509,19 @@ impl UsePolicy {
     pub fn audience(&self) -> Result<String> {
         Ok(format!("secret-policy:{}", hex(&self.digest()?)))
     }
+    /// The grant a controller of the creator's signs before an agent has this use: of a
+    /// pass-through (§25 D4), and of a write with a high-value value that goes out itself (§25 D3).
+    pub fn needed_grant(&self, clause: &UseClause) -> Option<ControllerGrantKind> {
+        match clause.class {
+            UseClass::Mediated(MraClass::Mra4) => Some(ControllerGrantKind::PassThrough),
+            UseClass::Mediated(MraClass::Mra2 | MraClass::Mra3)
+                if self.high_value && clause.effect != EffectClass::E1 =>
+            {
+                Some(ControllerGrantKind::HighValueWrite)
+            }
+            _ => None,
+        }
+    }
     pub fn clause(&self, name: &str) -> Result<&UseClause> {
         self.uses
             .iter()
@@ -882,6 +895,18 @@ pub enum ControllerGrantKind {
     TopUp,
     Reveal,
 }
+impl ControllerGrantKind {
+    /// What a controller acknowledges with a grant of this kind.
+    pub const fn acknowledgment(&self) -> &'static str {
+        match self {
+            Self::PassThrough => "acknowledged: reveal-equivalent",
+            Self::HighValueWrite => crate::labels::WRITE_RESIDUAL,
+            Self::Issue => ISSUE_ACKNOWLEDGMENT,
+            Self::TopUp => TOP_UP_ACKNOWLEDGMENT,
+            Self::Reveal => "reveal",
+        }
+    }
+}
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ControllerGrant {
     pub kind: ControllerGrantKind,
@@ -952,16 +977,7 @@ impl VerifiedControllerGrant {
         if grant.expires <= now {
             return Err(Error::denied("controller grant expired"));
         }
-        let ack = match grant.kind {
-            ControllerGrantKind::PassThrough => "acknowledged: reveal-equivalent",
-            ControllerGrantKind::HighValueWrite => {
-                "write side effects: reviewed, not tested (T-ORP-CHANNEL)"
-            }
-            ControllerGrantKind::Issue => ISSUE_ACKNOWLEDGMENT,
-            ControllerGrantKind::TopUp => TOP_UP_ACKNOWLEDGMENT,
-            ControllerGrantKind::Reveal => "reveal",
-        };
-        if grant.acknowledgment != ack {
+        if grant.acknowledgment != grant.kind.acknowledgment() {
             return Err(Outcome::CeremonyRequired.into());
         }
         Ok(Self {

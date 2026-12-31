@@ -56,7 +56,7 @@ pub use service::{ServicePeer, run_service};
 #[cfg(feature = "remote-custodian")]
 pub mod remote_host;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     num::NonZeroUsize,
     path::{Path, PathBuf},
     sync::Arc,
@@ -200,9 +200,7 @@ pub(crate) fn ungranted(
     all(any(unix, windows), feature = "egress-proxy")
 ))]
 pub(crate) fn grant_confirmation(proposal: Option<rtk_types::ProposalId>) -> Result<&'static str> {
-    proposal
-        .map(|_| "creator pass-through grant")
-        .ok_or_else(no_grant)
+    proposal.map(|_| "creator's grant").ok_or_else(no_grant)
 }
 #[cfg(any(
     test,
@@ -2228,6 +2226,25 @@ fn cells(directory: &Path) -> CellBackend {
     CellBackend::Unavailable
 }
 
+/// The adapters a test installation counts as reviewed, one name in each line of
+/// `reviewed-adapters`. A release is never built with the fixture feature: it knows only the
+/// accepted reviews it carries (§22.4).
+#[cfg(feature = "adapter-reference")]
+fn reviewed_adapters(directory: &Path) -> Result<BTreeSet<String>> {
+    match std::fs::read_to_string(directory.join("reviewed-adapters")) {
+        Ok(names) => Ok(names
+            .lines()
+            .map(rtk_custodian::adapter::review_identity)
+            .collect()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(BTreeSet::new()),
+        Err(error) => Err(error.into()),
+    }
+}
+#[cfg(not(feature = "adapter-reference"))]
+fn reviewed_adapters(_: &Path) -> Result<BTreeSet<String>> {
+    Ok(BTreeSet::new())
+}
+
 /// An opened custodian and what its command loop serves beside it.
 struct Opened {
     custodian: Custodian,
@@ -2313,7 +2330,7 @@ async fn open_role(
                 .map(|provision| provision.bounds)
                 .unwrap_or_default(),
             designations: rtk_custodian::Designations::load(&directory).map_err(domain)?,
-            reviewed_adapters: Default::default(),
+            reviewed_adapters: reviewed_adapters(&directory)?,
         },
         &directory,
     )

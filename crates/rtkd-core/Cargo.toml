@@ -53,6 +53,7 @@ remote-custodian = ["rtk-custodian/remote-custodian"]
 # T-CELL veiled cells on Linux KVM hosts (§7.11); `rtk-cell-init` ships beside `rtkd`.
 cell-hypervisor = ["rtk-custodian/cell-hypervisor"]
 adapter-ssh = ["rtk-custodian/adapter-ssh"]
+adapter-pkcs11 = ["rtk-custodian/adapter-pkcs11"]
 adapter-postgres = ["rtk-custodian/adapter-postgres"]
 adapter-llm = ["rtk-custodian/adapter-llm"]
 adapter-reference = ["rtk-custodian/adapter-reference"]

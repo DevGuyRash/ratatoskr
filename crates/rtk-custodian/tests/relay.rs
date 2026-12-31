@@ -697,7 +697,10 @@ async fn two_custodians_race_for_the_last_use_of_one_count() {
             .replay_reserve(&call.passport, Seq(2), &page)
             .await
             .unwrap();
-        assert_eq!((progress.through, progress.winner.is_some()), (Seq(2), wins));
+        assert_eq!(
+            (progress.through, progress.winner.is_some()),
+            (Seq(2), wins)
+        );
         let answer = party.custodian.use_secret(call.clone()).await;
         if wins {
             done(&answer);

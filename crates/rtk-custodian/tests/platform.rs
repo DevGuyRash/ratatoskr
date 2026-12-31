@@ -3382,6 +3382,7 @@ async fn a_github_apps_tokens_are_on_record_and_end_with_its_key() {
     };
     let request = Request::Post {
         target: "7".into(),
+        thread: None,
         text: "hello".into(),
         files: vec![],
     };

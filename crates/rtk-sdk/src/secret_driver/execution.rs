@@ -151,7 +151,7 @@ impl Endpoint {
             .grants
             .iter()
             .find(|grant| grant.grant.statement.use_name == clause.name);
-        if bound::needs_grant(clause, grant) {
+        if bound::needs_grant(&delivery.policy, clause, grant) {
             return Err(Outcome::SecretUseDenied { reason: None }.into());
         }
         self.require_secret_enforcement(space).await?;

@@ -1512,7 +1512,9 @@ pub(crate) mod implementation {
         fn of(clause: &UseClause, mount: &SecretMount, pass_through: bool) -> Result<Self> {
             use rtk_secrets::policy::ContainedForm;
             let other = || {
-                Error::denied("the secret's policy grants another variable, file or input than this")
+                Error::denied(
+                    "the secret's policy grants another variable, file or input than this",
+                )
             };
             let asked = mount.placement;
             if let UseForm::Contained { form, position, .. } = &clause.form {

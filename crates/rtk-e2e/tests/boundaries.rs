@@ -109,7 +109,10 @@ async fn secret_ingest_keeps_the_value_out_of_storage_while_waiting_for_activati
         "import from another device",
         "whatever process produced standard input",
     ] {
-        assert!(warned.contains(said), "the exposure list says {said:?}: {warned}");
+        assert!(
+            warned.contains(said),
+            "the exposure list says {said:?}: {warned}"
+        );
     }
 }
 
@@ -602,7 +605,7 @@ async fn ceremony_guards(fixture: &secret::Fixture, proposal: &rtk_proto::Propos
         confirm_refusal(fixture, &ungranted).await,
         (
             Outcome::CeremonyRequired,
-            Some("creator pass-through grant is required for each use".into())
+            Some("a controller's grant is required for each use that needs one".into())
         )
     );
 }
@@ -810,7 +813,15 @@ async fn placed(form: serde_json::Value, flag: &str, tool: &str) {
     // The tool shows what it was given, then uses it.
     let tool = format!("{tool}\nprintf 'HELD=%s\\n' \"$key\"");
     let arguments = [
-        "run", flag, &mount, "--", "/usr/bin/sh", "-ec", &tool, "tool", &pinned,
+        "run",
+        flag,
+        &mount,
+        "--",
+        "/usr/bin/sh",
+        "-ec",
+        &tool,
+        "tool",
+        &pinned,
     ];
     let (status, response) = fixture.daemon.cli(&arguments, None).await;
     assert!(status.success(), "run with {flag}: {response}");
@@ -2383,10 +2394,7 @@ async fn generated_key(backend: common::Backend) {
     });
     let (status, refused) = fixture
         .daemon
-        .cli(
-            &["secret", "put", "--metadata", &request.to_string()],
-            None,
-        )
+        .cli(&["secret", "put", "--metadata", &request.to_string()], None)
         .await;
     assert!(!status.success());
     assert_eq!(refused["reply"]["outcome"], "policy-denied", "{refused}");
@@ -4811,6 +4819,388 @@ async fn every_allowed_operation_of_a_mounted_adapter_is_reachable_sqlite() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn every_allowed_operation_of_a_mounted_adapter_is_reachable_postgres() {
     typed_operations(common::Backend::Postgres).await;
+}
+
+/// A key in a SoftHSM token of this test's own, which a PIN opens.
+#[cfg(target_os = "linux")]
+struct Token {
+    configuration: std::path::PathBuf,
+    public_key: String,
+    digest: String,
+}
+#[cfg(target_os = "linux")]
+impl Token {
+    const MODULE: &str = "/usr/lib/softhsm/libsofthsm2.so";
+    /// `None` where this machine has no OpenSC or SoftHSM and may do without.
+    fn create(state: &std::path::Path, pin: &str) -> Option<Self> {
+        let present = ["/usr/bin/pkcs11-tool", Self::MODULE]
+            .iter()
+            .all(|path| std::path::Path::new(path).exists());
+        if !present {
+            assert!(
+                std::env::var_os("RTK_ALLOW_SKIP_PKCS11").is_some_and(|value| value == "1"),
+                "a device needs OpenSC and SoftHSM"
+            );
+            eprintln!("skipped: no OpenSC or SoftHSM on this host");
+            return None;
+        }
+        let tokens = state.join("tokens");
+        std::fs::create_dir(&tokens).unwrap();
+        let configuration = state.join("softhsm2.conf");
+        std::fs::write(
+            &configuration,
+            format!("directories.tokendir = {}\n", tokens.display()),
+        )
+        .unwrap();
+        let tool = |arguments: &[&str]| {
+            let run = std::process::Command::new("/usr/bin/pkcs11-tool")
+                .args(["--module", Self::MODULE])
+                .args(arguments)
+                .env("SOFTHSM2_CONF", &configuration)
+                .env("PIN", pin)
+                .output()
+                .unwrap();
+            assert!(
+                run.status.success(),
+                "{}",
+                String::from_utf8_lossy(&run.stderr)
+            );
+            run.stdout
+        };
+        tool(&[
+            "--init-token",
+            "--slot-index",
+            "0",
+            "--label",
+            "card",
+            "--so-pin",
+            "env:PIN",
+        ]);
+        let on = ["--token-label", "card", "--login"];
+        tool(&[&on[..], &["--init-pin", "--so-pin", "env:PIN", "--pin", "env:PIN"]].concat());
+        tool(
+            &[
+                &on[..],
+                &["--pin", "env:PIN", "--keypairgen", "--id", "0a"],
+                &["--key-type", "EC:prime256v1", "--usage-sign"],
+            ]
+            .concat(),
+        );
+        // The key's own encoding ends with the point.
+        let der = tool(&[
+            "--token-label",
+            "card",
+            "--read-object",
+            "--type",
+            "pubkey",
+            "--id",
+            "0a",
+        ]);
+        let point =
+            ssh_key::public::EcdsaPublicKey::from_sec1_bytes(&der[der.len() - 65..]).unwrap();
+        Some(Self {
+            configuration,
+            public_key: ssh_key::PublicKey::from(ssh_key::public::KeyData::Ecdsa(point))
+                .to_openssh()
+                .unwrap(),
+            digest: data_encoding::HEXLOWER.encode(&rtk_crypto::sha256(
+                &std::fs::read(Self::MODULE).unwrap(),
+            )),
+        })
+    }
+}
+
+/// §7.11 "Local-device adapters": the custodian opens a card with the PIN it holds, and the card's
+/// own key signs a file, as `ssh-keygen` finds. The caller names neither the card nor the PIN. A
+/// custodian whose operator allowed no such module sends the PIN nowhere, and a PIN the card
+/// refused is not presented a second time.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_held_pin_lets_a_card_sign() {
+    let mut random = [0; 8];
+    rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut random);
+    let digits: String = random.iter().map(|byte| char::from(b'0' + byte % 10)).collect();
+    let mut other = digits.clone().into_bytes();
+    other[0] = b'0' + (other[0] - b'0' + 1) % 10;
+    let canary = Canary::generate(&mut rand_core::OsRng);
+    let mut fixture = secret::Fixture::with_features(
+        common::Backend::Sqlite,
+        &canary,
+        &["adapter-crypto", "adapter-pkcs11"],
+    )
+    .await;
+    let state = fixture.daemon.state.path().to_owned();
+    let Some(card) = Token::create(&state, &digits) else {
+        fixture.stop().await;
+        return;
+    };
+    let policy = |metadata: &mut serde_json::Value| {
+        metadata["kind"] = "password".into();
+        metadata["declared_entropy_bits"] = 20.into();
+        metadata["policy"]["budget"] = serde_json::json!({"mode": "none"});
+        metadata["policy"]["contained_uses"] = serde_json::json!([]);
+        metadata["policy"]["bound_uses"] = serde_json::json!([{
+            "adapter": "pkcs11",
+            "operation": "sign",
+            "parameters": {
+                "namespace": {"kind": "enumeration", "values": ["file"]},
+                "token": {"kind": "enumeration", "values": ["card"]},
+                "key_id": {"kind": "enumeration", "values": ["0a"]},
+                "public_key": {"kind": "enumeration", "values": [card.public_key]}
+            },
+            "charged": false,
+            "twin": null,
+            "destination": {"kind": "executable", "digest": card.digest, "arguments": []},
+            "rate": {"uses": 10, "per": 60_000}
+        }]);
+    };
+    let mut handles = Vec::new();
+    for pin in [digits.as_bytes(), &other] {
+        let (handle, proposal) = fixture.import_value(pin, policy).await;
+        completed(
+            fixture
+                .daemon
+                .call::<ops::Confirm>(&fixture.confirm(&proposal).await)
+                .await,
+        );
+        handles.push(handle);
+    }
+    let document = b"release notes";
+    let sign = async |fixture: &secret::Fixture, handle, request| {
+        fixture
+            .daemon
+            .call::<ops::SecretUse>(&SecretUseRequest {
+                space: fixture.up.solo.space,
+                request: rtk_types::RequestId::from_bytes([request; 16]),
+                handle,
+                use_name: "bound:pkcs11:sign".into(),
+                args: serde_json::json!({
+                    "parameters": {
+                        "namespace": "file", "token": "card", "key_id": "0a",
+                        "public_key": card.public_key,
+                    },
+                    "content_base64": data_encoding::BASE64.encode(document),
+                }),
+                deadline: rtk_env::Clock::now(&rtk_env::SystemClock)
+                    .saturating_add(rtk_types::DurationMs::from_mins(1)),
+            })
+            .await
+            .reply
+    };
+    let refused = sign(&fixture, handles[0], 60).await;
+    assert!(
+        matches!(
+            refused,
+            Reply::Reported {
+                outcome: rtk_types::Outcome::CapabilityAbsent,
+                ..
+            }
+        ),
+        "no module is allowed yet: {refused:?}"
+    );
+    std::fs::write(
+        state.join("custodian/custody-policy.json"),
+        serde_json::json!({"devices": [Token::MODULE]}).to_string(),
+    )
+    .unwrap();
+    assert!(card.configuration.exists());
+    fixture.restart(None).await;
+
+    let Reply::Completed { result, .. } = sign(&fixture, handles[0], 61).await else {
+        panic!("the card signs");
+    };
+    let output = serde_json::to_value(&result.output).unwrap();
+    let signature = output["signature"].as_str().unwrap();
+    assert!(!output.to_string().contains(&digits));
+    let work = rtk_testkit::private_tempdir().unwrap();
+    std::fs::write(work.path().join("signature"), signature).unwrap();
+    std::fs::write(
+        work.path().join("allowed"),
+        format!("card {}\n", card.public_key),
+    )
+    .unwrap();
+    let verifies = |document: &[u8]| {
+        use std::io::Write;
+        let mut run = std::process::Command::new("ssh-keygen")
+            .args(["-Y", "verify", "-f", "allowed", "-I", "card"])
+            .args(["-n", "file", "-s", "signature"])
+            .current_dir(work.path())
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        run.stdin.take().unwrap().write_all(document).unwrap();
+        run.wait().unwrap().success()
+    };
+    assert!(verifies(document), "OpenSSH accepts the card's signature");
+    assert!(!verifies(b"other notes"));
+
+    // The second time the card isn't asked: it would no longer be there to answer.
+    for request in [62, 63] {
+        let refused = sign(&fixture, handles[1], request).await;
+        assert!(
+            matches!(
+                refused,
+                Reply::Reported {
+                    outcome: rtk_types::Outcome::SecretUseDenied { .. },
+                    ..
+                }
+            ),
+            "{request}: {refused:?}"
+        );
+        let tokens = state.join("tokens");
+        if tokens.exists() {
+            std::fs::rename(&tokens, state.join("removed")).unwrap();
+        }
+    }
+    fixture.stop().await;
+}
+
+/// §22.4, §25 D3. Until this build of an adapter is reviewed, its uses count as pass-through, which
+/// neither a high-value secret nor a decryption key allows. Once it is, a high-value secret may
+/// write through it on a grant that names the residual, and the handle keeps saying so. A
+/// decryption key then only lacks a custodian on another machine.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reviewed_adapter_writes_with_a_high_value_secret_on_a_named_grant() {
+    let canary = Canary::generate(&mut rand_core::OsRng);
+    let mut fixture = secret::Fixture::with_features(
+        common::Backend::Sqlite,
+        &canary,
+        &["adapter-crypto", "adapter-decrypt", "adapter-reference"],
+    )
+    .await;
+    let origin = fixture.api.origin();
+    let high_value = |metadata: &mut serde_json::Value| {
+        metadata["policy"]["high_value"] = true.into();
+        metadata["policy"]["acknowledgments"] = serde_json::json!([
+            "acknowledged: reviewed-not-tested",
+            "acknowledged: same-host-custody"
+        ]);
+        metadata["policy"]["contained_uses"] = serde_json::json!([]);
+        metadata["policy"]["bound_uses"] = serde_json::json!([{
+            "adapter": "acme-http",
+            "operation": "set_enabled",
+            "parameters": {"enabled": {"kind": "boolean"}},
+            "charged": false,
+            "twin": null,
+            "destination": {"kind": "origin", "origin": origin, "method": null, "path_prefix": null},
+            "rate": {"uses": 10, "per": 60_000}
+        }]);
+    };
+    let decrypts = |metadata: &mut serde_json::Value| {
+        metadata["kind"] = "decryption-key".into();
+        metadata["policy"]["acknowledgments"] =
+            serde_json::json!(["acknowledged: same-host-custody"]);
+        metadata["policy"]["contained_uses"] = serde_json::json!([]);
+        metadata["policy"]["bound_uses"] = serde_json::json!([{
+            "adapter": "hpke-decrypt",
+            "operation": "decrypt",
+            "parameters": {},
+            "charged": false,
+            "twin": null,
+            "destination": {"kind": "executable", "digest": "05".repeat(32), "arguments": []},
+            "rate": {"uses": 10, "per": 60_000}
+        }]);
+    };
+    for refused in [
+        fixture.submit(canary.value(), high_value).await.1,
+        fixture.submit(canary.value(), decrypts).await.1,
+    ] {
+        assert_eq!(refused["reply"]["outcome"], "policy-denied", "{refused}");
+    }
+
+    std::fs::write(
+        fixture
+            .daemon
+            .state
+            .path()
+            .join("custodian/reviewed-adapters"),
+        "acme-http\nhpke-decrypt\n",
+    )
+    .unwrap();
+    fixture.restart(None).await;
+    let refused = fixture.submit(canary.value(), decrypts).await.1;
+    assert_eq!(
+        refused["reply"]["outcome"], "unsupported-for-recipient",
+        "{refused}"
+    );
+
+    let (handle, proposal) = fixture.import_with(&canary, high_value).await;
+    let (text, digest) =
+        rtkd_core::ops::secret::render_activation(&proposal, &fixture.grants(&proposal)).unwrap();
+    assert!(text.contains(rtk_secrets::labels::WRITE_RESIDUAL), "{text}");
+    let ungranted = secret::Fixture::crafted(
+        &proposal,
+        &fixture.keys.confirming_device,
+        fixture.confirming,
+        rtkd_core::ops::secret::render_activation(&proposal, &[])
+            .unwrap()
+            .1,
+        rtk_proto::CeremonyChannel::SeparateDevice,
+        rtk_proto::CeremonyDecision::Confirm,
+        rtk_env::Clock::now(&rtk_env::SystemClock),
+        &[],
+    );
+    assert_ne!(
+        digest,
+        ungranted
+            .confirmation
+            .as_ref()
+            .unwrap()
+            .decode()
+            .unwrap()
+            .statement
+            .rendered,
+        "what the person reads names the grant"
+    );
+    assert_eq!(
+        confirm_refusal(&fixture, &ungranted).await,
+        (
+            rtk_types::Outcome::CeremonyRequired,
+            Some("a controller's grant is required for each use that needs one".into())
+        )
+    );
+    completed(
+        fixture
+            .daemon
+            .call::<ops::Confirm>(&fixture.confirm(&proposal).await)
+            .await,
+    );
+    let reply = fixture
+        .daemon
+        .call::<ops::SecretUse>(&SecretUseRequest {
+            space: fixture.up.solo.space,
+            request: rtk_types::RequestId::from_bytes([51; 16]),
+            handle,
+            use_name: "bound:acme-http:set_enabled".into(),
+            args: serde_json::json!({"parameters": {"enabled": true}}),
+            deadline: rtk_env::Clock::now(&rtk_env::SystemClock)
+                .saturating_add(rtk_types::DurationMs::from_mins(1)),
+        })
+        .await;
+    let answer = completed(reply);
+    assert_eq!(
+        answer.use_class,
+        rtk_types::UseClass::Mediated(rtk_types::MraClass::Mra3)
+    );
+    assert_eq!((fixture.api.authorized(), fixture.api.refused()), (1, 0));
+    let view = completed(
+        fixture
+            .daemon
+            .call::<ops::SecretGet>(&SecretRequest { handle })
+            .await,
+    );
+    let shown = view.handle.decode().unwrap();
+    assert!(
+        shown
+            .labels()
+            .iter()
+            .any(|label| label == rtk_secrets::labels::WRITE_RESIDUAL),
+        "{:?}",
+        shown.labels()
+    );
+    fixture.stop().await;
 }
 
 /// §7.11 relay: a relay that passes every check of the relayer still goes only to a principal of

@@ -343,6 +343,11 @@ impl Daemon {
         if partner_test {
             command.env("RTK_E2E_PARTNERS", "1");
         }
+        // Where a test's own PKCS#11 token is.
+        let token = state.join("softhsm2.conf");
+        if token.exists() {
+            command.env("SOFTHSM2_CONF", token);
+        }
         let mut process = Process::spawn(command, &state.join("captures"), "daemon");
         process
             .child
