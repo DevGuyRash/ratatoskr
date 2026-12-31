@@ -193,6 +193,10 @@ pub struct SpaceView {
     /// Why this device's agents start nothing in the space, if this device may have missed a change
     /// there. People read and write as before.
     pub agents_held: Option<String>,
+    /// What the members are not told of this device: where what it reads goes. Says what follows for
+    /// the space's label, and what to run. Shown when one space is asked for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undeclared: Option<String>,
     pub verification: SpaceVerification,
     /// Set once the space is closed (PRD §8.4). Nothing new is sent or admitted there. What its
     /// members hold stays readable under the space's retention policy.

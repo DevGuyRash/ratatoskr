@@ -22,9 +22,18 @@ async fn space_with(
     client: &BrokerClient,
     members: &[&Member],
 ) -> SpaceId {
+    space_of(pki.template(SpaceTemplate::Team), owner, client, members).await
+}
+
+async fn space_of(
+    template: rtk_policy::TemplateDocument,
+    owner: &Member,
+    client: &BrokerClient,
+    members: &[&Member],
+) -> SpaceId {
     let space = owner
         .endpoint
-        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .create_space(template, SpaceKind::Group)
         .await
         .unwrap();
     for member in members {
@@ -617,6 +626,50 @@ async fn a_recipients_custodian_comes_from_its_fresh_key_transparency_entry() {
         EnforcementClass::X2,
         "what the device's declaration says"
     );
+    // Where the space takes S2 secrets for confined members only (§6.15), nothing is sealed to a
+    // device that says it is not, or not any more.
+    let mut strict = rtk_policy::TemplateDocument::builtin(SpaceTemplate::Team);
+    strict.policy.min_s2_enforcement = Some(EnforcementClass::X2);
+    let strict = strict.sign(&pki.release).unwrap();
+    let strict = space_of(strict, &creator, &creators, &[&agent]).await;
+    for (generation, enforcement, custodian, expected) in [
+        (
+            3,
+            EnforcementClass::X2,
+            CustodianClass::Sc3,
+            Err(Outcome::UnsupportedForRecipient),
+        ),
+        (
+            4,
+            EnforcementClass::X2,
+            CustodianClass::Sc2,
+            Ok(agent.device),
+        ),
+        (
+            5,
+            EnforcementClass::X1,
+            CustodianClass::Sc2,
+            Err(Outcome::UnsupportedForRecipient),
+        ),
+    ] {
+        let declared = pki.posture(&agent.endpoint, generation, enforcement).await;
+        let mut declared = declared.statement;
+        declared.declaration.custodian = custodian;
+        let declared = Signed::sign(declared, &pki.root).unwrap();
+        creator.endpoint.record_posture(declared).await.unwrap();
+        let found = creator
+            .endpoint
+            .secret_recipient(strict, agent.principal, None)
+            .await;
+        assert_eq!(
+            found
+                .map(|found| found.device)
+                .map_err(|error| error.outcome()),
+            expected,
+            "{enforcement:?} {custodian:?}"
+        );
+        assert!(recipient(agent.principal).await.is_ok(), "elsewhere");
+    }
     clock.advance(defaults::KT_MAX_STALENESS.saturating_add(DurationMs::from_mins(1)));
     assert_eq!(
         recipient(agent.principal).await,

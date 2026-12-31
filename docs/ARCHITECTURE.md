@@ -193,6 +193,10 @@ Run `rtkd org-root rotate --state-dir STATE` on the stopped founder. The same si
 
 For a compromised installation, `rtkd org-root replace --state-dir STATE` lists members, exclusions, removals and earlier authority decisions for review. The replacement signs the same objections, reissuances and controller reestablishments again. They count only with the original journal receipts, at the original times and positions. The fingerprint covers the whole replacement inventory. Members must compare it independently before repinning. If interrupted after commit, `rtkd org-root replace --state-dir STATE --resume` returns the committed pin again. Before commit the old installation remains in force.
 
+### What an organization signs of its devices' egress (§7.5, §12.6)
+
+`rtkd org-root declaration` signs the content of a member's declaration under the org root, without its date and policy generation, for 1 to 30 days (7 by default). Nothing withdraws such a signature: only its end or a new root stops it. The device renews the declaration under that signature while it says the same. Each reader judges the signature when it reads: "locally-enforced" needs the present root's signature over exactly this content, unexpired, and the device's own word in its journaled standing that its agents run confined (X2). Where any of this ends, the declaration itself stays and reads "declared" with the reason. [Operations](operations.md#sign-what-a-managed-device-declares) has the steps.
+
 ### Separately hosted identity authority (§4.2, §4.7, §13.9)
 
 For this deployment, create an operator key with `rtkd org-root operator-key --key-dir KEYS`. Include its public `key` in `operators` when certifying the organization. Keep the operator directory separate from the offline root. The local commands below use the authority daemon's default socket and require it to run with `--share-token`. The service checks the signed operator command as well.

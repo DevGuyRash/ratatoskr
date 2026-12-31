@@ -5,6 +5,7 @@
 use rtk_delivery::{
     BudgetId, BudgetLedger, BudgetMode, CostInput, CredentialControl, PriceTable, Reservation,
     ReservationState, defensible_maximum,
+    trace::{Input, Settle},
 };
 use rtk_proto::{DedupKey, PublicHeader};
 use rtk_store::{SequencedTxn, StateTable};
@@ -186,7 +187,7 @@ pub(crate) async fn reserve<T: SequencedTxn>(
     let observation = trace.map(|sink| {
         (
             sink,
-            rtk_delivery::trace::Input::Reserve {
+            Input::Reserve {
                 ledger: ledger.clone(),
                 attempt: id,
                 effect: operation,
@@ -229,6 +230,7 @@ pub(crate) async fn settle<T: SequencedTxn>(
     request: RequestId,
     owner: PrincipalId,
     settlement: &Settlement,
+    trace: Option<(&dyn rtk_env::TraceSink, Timestamp)>,
 ) -> BrokerResult<(u64, u64, u64)> {
     let mut rows = rows(tx, name).await?;
     let id = AttemptId::from_bytes(*request.as_bytes());
@@ -249,11 +251,29 @@ pub(crate) async fn settle<T: SequencedTxn>(
         .position(|row| row.id == id && row.owner == owner)
         .ok_or_else(BrokerError::not_found)?;
     let mut ledger = ledger(slice, &rows)?;
-    let reservation = match settlement {
-        Settlement::Usage { actual } => ledger.settle(id, *actual)?,
-        Settlement::Ambiguous => ledger.settle_ambiguous(id)?,
-        Settlement::Reconcile { actual } => ledger.reconcile(id, *actual)?,
+    let settle = match *settlement {
+        Settlement::Usage { actual } => Settle::Usage(actual),
+        Settlement::Ambiguous => Settle::Ambiguous,
+        Settlement::Reconcile { actual } => Settle::Reconcile(actual),
     };
+    let observation = trace.map(|(sink, now)| {
+        let input = Input::Settle {
+            ledger: ledger.clone(),
+            attempt: id,
+            settle,
+        };
+        (sink, now, input)
+    });
+    let result = settle.apply(&mut ledger, id);
+    if let Some((sink, now, input)) = observation {
+        sink.record(rtk_env::TraceRecord::new(
+            input.machine(),
+            rtk_codec::to_vec(&input).unwrap_or_default(),
+            rtk_delivery::trace::encode(&result).unwrap_or_default(),
+            now,
+        ));
+    }
+    let reservation = result?;
     let row = &mut rows.rows[index];
     row.status = match reservation.state {
         ReservationState::Reserved => Status::Reserved,

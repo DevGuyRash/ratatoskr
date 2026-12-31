@@ -1053,7 +1053,6 @@ pub(crate) fn confirm_recording(
     }
     declaration.issued_at = ctx.now;
     declaration.persists_plaintext_to_disk = true;
-    crate::gateway_inventory::persists_whatever_goes(ctx, state.call.space())?;
     declaration.policy_generation = space::load(ctx.tx, state.call.space())?.policy.generation;
     let inventory = Signed::sign(
         crate::GatewayInventory {

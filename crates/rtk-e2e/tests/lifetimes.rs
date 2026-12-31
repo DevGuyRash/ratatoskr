@@ -718,7 +718,7 @@ async fn long_journal(state: &std::path::Path) {
         let mut classes = rtkd_core::platform::device_classes(runtime.device());
         classes.unmediated_paths = [format!("path-{n}-{}", "x".repeat(32 * 1024))].into();
         endpoint
-            .state_standing(&client, host, classes, Vec::new())
+            .state_standing(&client, host, Some(classes), Vec::new())
             .await
             .unwrap();
     }

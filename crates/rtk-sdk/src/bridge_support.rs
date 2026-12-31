@@ -969,8 +969,7 @@ impl Endpoint {
         ) {
             return Err(Outcome::Malformed.into());
         }
-        self.publish_destination(space, destination, removed, true)
-            .await
+        self.publish_destination(space, destination, removed).await
     }
 }
 

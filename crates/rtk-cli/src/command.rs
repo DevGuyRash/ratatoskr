@@ -1779,7 +1779,59 @@ simple_group!(ReputationCommand { Inspect => ReputationInspect, Respond => Reput
 simple_group!(ConfigCommand { Get => ConfigGet, Set => ConfigSet });
 simple_group!(DisclosureCommand { Detail => DisclosureDetail });
 simple_group!(AdmissionCommand { Reattest => AdmissionReattest });
-simple_group!(EgressCommand { PrepareJoin => EgressPrepareJoin, Publish => EgressPublish, Refresh => EgressRefresh, Acknowledge => EgressAcknowledge });
+simple_group!(EgressOperation { PrepareJoin => EgressPrepareJoin, Publish => EgressPublish, Refresh => EgressRefresh, Acknowledge => EgressAcknowledge });
+#[derive(Subcommand, Debug)]
+pub enum EgressCommand {
+    /// Tell the members of a space where what this device reads goes. The device adds what it runs
+    /// itself, and keeps the statement current afterwards.
+    Declare {
+        #[arg(long)]
+        space: rtk_types::SpaceId,
+        /// Who runs the model that reads here, such as `Anthropic`. `local` for one on this machine,
+        /// `none`, alone, if no model reads here. Repeat for several.
+        #[arg(long = "model", required_unless_present = "signed")]
+        models: Vec<String>,
+        /// The file your organization wrote with `rtkd org-root declaration` after this device
+        /// declared. It has to cover exactly what is declared now, for one or more spaces.
+        #[arg(long, value_name = "FILE")]
+        signed: Option<PathBuf>,
+    },
+    #[command(flatten)]
+    Operation(EgressOperation),
+}
+impl EgressCommand {
+    fn operation(&self) -> OperationId {
+        match self {
+            Self::Declare { .. } => OperationId::EgressRefresh,
+            Self::Operation(command) => command.request().0,
+        }
+    }
+    fn invocation(&self) -> Result<Invocation, SurfaceError> {
+        let (space, models, signed) = match self {
+            Self::Declare {
+                space,
+                models,
+                signed,
+            } => (*space, models, signed),
+            Self::Operation(command) => return generic(self.operation(), command.request().1),
+        };
+        let none = models.iter().any(|model| model == "none");
+        if none && models.len() > 1 {
+            return Err(SurfaceError::Malformed);
+        }
+        plain::<ops::EgressRefresh>(&EgressRefreshRequest {
+            space,
+            models: (!models.is_empty()).then(|| if none { Vec::new() } else { models.clone() }),
+            org_attestations: match signed {
+                Some(path) => serde_json::from_slice(
+                    &std::fs::read(path).map_err(|_| SurfaceError::Malformed)?,
+                )
+                .map_err(|_| SurfaceError::Malformed)?,
+                None => Vec::new(),
+            },
+        })
+    }
+}
 simple_group!(BlobCommand { Write => BlobWrite, Read => BlobRead, Remove => BlobRemove });
 #[derive(Subcommand, Debug)]
 pub enum BackupCommand {
@@ -4213,7 +4265,7 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
         Command::Config { command } => generic(operation, command.request().1).map(Some),
         Command::Disclosure { command } => generic(operation, command.request().1).map(Some),
         Command::Admission { command } => generic(operation, command.request().1).map(Some),
-        Command::Egress { command } => generic(operation, command.request().1).map(Some),
+        Command::Egress { command } => command.invocation().map(Some),
         Command::Delegate { command } => command.invocation().map(Some),
         Command::Blob { command } => generic(operation, command.request().1).map(Some),
         Command::Evidence(args) => generic(operation, &args).map(Some),
@@ -4557,7 +4609,7 @@ fn operation_hint(command: &Command) -> OperationId {
         Command::Config { command } => command.request().0,
         Command::Disclosure { command } => command.request().0,
         Command::Admission { command } => command.request().0,
-        Command::Egress { command } => command.request().0,
+        Command::Egress { command } => command.operation(),
         Command::Delegate { command } => command.operation(),
         Command::Blob { command } => command.request().0,
         Command::Evidence(_) => OperationId::Evidence,

@@ -67,12 +67,13 @@ fn attest(
     managed: &EgressDeclaration,
 ) -> Signed<rtk_labels::inventory::OrgEgressAttestation> {
     Signed::sign(
-        rtk_labels::inventory::OrgEgressAttestation {
-            org: pki.org,
-            org_managed_policy: true,
-            declaration_digest: rtk_proto::tagged_digest("ratatoskr.egress-declaration", managed)
-                .unwrap(),
-        },
+        rtk_labels::inventory::OrgEgressAttestation::sign_for(
+            pki.org,
+            managed,
+            pki.now(),
+            DurationMs::from_days(1),
+        )
+        .unwrap(),
         &pki.root,
     )
     .unwrap()
@@ -125,7 +126,7 @@ async fn queued_declarations_follow_the_sequenced_policy_and_report_refusals() {
     );
     managed.destinations.push(diagnostics());
     let attestation = attest(&pki, &managed);
-    let expired = alice
+    let attested = alice
         .endpoint
         .publish_egress_declaration(managed, Some(attestation))
         .await
@@ -145,10 +146,8 @@ async fn queued_declarations_follow_the_sequenced_policy_and_report_refusals() {
         a.wait_accepted(refused, WAIT).await.unwrap_err().outcome(),
         Outcome::NotAdmitted
     );
-    assert_eq!(
-        a.wait_accepted(expired, WAIT).await.unwrap_err().outcome(),
-        Outcome::PolicyInputStale
-    );
+    // The organization signed what it says, which the new policy generation does not change.
+    a.wait_accepted(attested, WAIT).await.unwrap();
     let seq = a.wait_accepted(accepted, WAIT).await.unwrap();
     let inventory = alice.endpoint.space_inventories(space).await.unwrap();
     assert_eq!(inventory.declarations.len(), 1);
@@ -207,6 +206,7 @@ async fn queued_order(bundle: bool) {
         .await
         .unwrap();
     clock.advance(DurationMs::from_secs(2));
+    let mut last = second;
     if let Some((managed, signature)) = managed {
         // Prepare both before either has a broker sequence.
         let exported = common::exported_messages(&alice, space).await;
@@ -216,24 +216,21 @@ async fn queued_order(bundle: bool) {
             .collect();
         assert_eq!(ids, [first.0, second.0]);
 
-        // A second export sees an already sealed prefix. A co-signature obtained
-        // before that renewal cannot follow it under a new issue time.
-        let stale = alice
+        // A second export sees an already sealed prefix. A co-signature obtained before that
+        // renewal follows it under a new issue time, because it says the same.
+        last = alice
             .endpoint
             .publish_egress_declaration(managed, Some(signature))
             .await
             .unwrap();
         let again = common::exported_messages(&alice, space).await;
-        assert_eq!(again, exported);
-        assert_eq!(
-            alice.endpoint.outbox_status(stale).await.unwrap(),
-            rtk_sdk::OutboxStatus::Failed(Outcome::PolicyInputStale)
-        );
+        assert_eq!(again.len(), exported.len() + 1);
+        assert_eq!(again[..exported.len()], exported);
     }
     let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
     a.connected(WAIT).await.unwrap();
     a.wait_accepted(first, WAIT).await.unwrap();
-    let result = a.wait_accepted(second, WAIT).await;
+    let result = a.wait_accepted(last, WAIT).await;
     let inventory = alice.endpoint.space_inventories(space).await.unwrap();
     a.close().await;
     let seq = result.unwrap();
@@ -351,7 +348,7 @@ async fn incremental_edits(export: bool) {
     );
     let extension = item("extension", DestinationKind::FetchService);
     edits.push(
-        sdk.update_egress_destinations(space, vec![retired_id], vec![extension.clone()], None)
+        sdk.update_egress_destinations(space, vec![retired_id], vec![extension.clone()])
             .await
             .unwrap(),
     );
@@ -2119,7 +2116,7 @@ async fn a_device_always_declares_that_it_keeps_plaintext_on_its_disk() {
     let own = sdk.publish_egress_declaration(own, None).await.unwrap();
     assert!(declared(own).await, "a caller cannot deny it");
     let gone = sdk
-        .update_egress_destinations(space, vec![origin.id], vec![], None)
+        .update_egress_destinations(space, vec![origin.id], vec![])
         .await
         .unwrap();
     assert!(declared(gone).await, "no recipient's end takes it back");

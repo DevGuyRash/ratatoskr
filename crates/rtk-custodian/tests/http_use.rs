@@ -1965,6 +1965,131 @@ async fn appendix_g_runs_from_the_exchanged_pair_to_its_replacement() {
     done(&ask(&primary, read_name, ("order", "o1")).await);
 }
 
+/// §3.2, §3.6, §7.11: what a custodian answers for its conditions follows from the secrets it holds:
+/// one bound to a write, one compared with a twin, one placed into a request as it is.
+#[tokio::test]
+async fn assurance_tells_a_bound_a_twin_gated_and_a_contained_secret_apart() {
+    use rtk_custodian::assurance::{CustodyCondition, CustodyCondition::*, CustodyFact};
+    use rtk_secrets::policy::{ContainedForm, UseForm};
+    let world = World::start(true).await;
+    let agent = principal(AGENT);
+    let facts = async || {
+        world
+            .custodian
+            .assurance(agent, Some(space()))
+            .await
+            .unwrap()
+    };
+    let of = |facts: &[CustodyFact], condition: CustodyCondition| {
+        let fact = facts.iter().find(|fact| fact.condition == condition);
+        fact.unwrap_or_else(|| panic!("{condition:?}: {facts:?}"))
+            .clone()
+    };
+    let bounds = [
+        ReflectionCurrent,
+        TwinIndependent,
+        ComparedCovered,
+        RevealAcknowledged,
+    ];
+
+    // Without a secret there is nothing to see, which is not the same as a condition that holds.
+    let empty = facts().await;
+    for condition in bounds.into_iter().chain([ClosedSet, AdapterReviewed]) {
+        assert_eq!(of(&empty, condition).holds, None, "{condition:?}");
+    }
+    let class = of(&empty, CustodianClass);
+    assert_eq!(class.holds, None, "a class nobody attested is not known");
+
+    let write = create_order(world.fake.destination());
+    let (bound_policy, _) = world.secret(vec![write.clone()], Some(5)).await;
+    let bound_only = facts().await;
+    assert_eq!(of(&bound_only, ClosedSet).holds, Some(true));
+    assert_eq!(of(&bound_only, ReflectionCurrent).holds, Some(true));
+    for condition in [TwinIndependent, ComparedCovered, RevealAcknowledged] {
+        assert_eq!(of(&bound_only, condition).holds, None, "{condition:?}");
+    }
+
+    let (twin_gated, _) = exchanged_pair(&world).await;
+    let mut contained = write;
+    contained.name = "http-header".into();
+    contained.form = UseForm::Contained {
+        form: ContainedForm::HttpHeader,
+        position: "authorization".into(),
+        method: Some("GET".into()),
+        path_prefix: Some("/v1/".into()),
+    };
+    contained.parameters = BTreeMap::from([(
+        "content_sha256".to_owned(),
+        ParameterRule::Text { max_bytes: 64 },
+    )]);
+    contained.class = rtk_types::UseClass::Mediated(MraClass::Mra4);
+    let now = world.env.now();
+    let mut pass_through = policy(
+        &world.creator,
+        world.key(),
+        SecretKind::Token,
+        vec![contained],
+        Some(5),
+        now,
+    );
+    pass_through.acknowledgments.reveal_equivalent = true;
+    import(
+        &world.custodian,
+        &world.creator,
+        &pass_through,
+        &bearer(),
+        now,
+    )
+    .await;
+    let all = facts().await;
+    for condition in bounds {
+        assert_eq!(of(&all, condition).holds, Some(true), "{condition:?}");
+    }
+    // Nothing was used yet, so no passport and no destination was checked.
+    for condition in [PassportCurrent, DestinationMatches] {
+        assert_eq!(
+            (of(&all, condition).holds, of(&all, condition).at),
+            (None, None)
+        );
+    }
+
+    let cell = Cell::register(&world.custodian, world.env.now()).await;
+    let read = cell.call(
+        &world.creator,
+        &twin_gated,
+        "bound:acme-http:get_order",
+        &params(&[("order", text("o1"))]),
+        UseEffect::Internal,
+        None,
+        world.env.now(),
+    );
+    done(&world.custodian.use_secret(read).await);
+    let used = facts().await;
+    for condition in [PassportCurrent, DestinationMatches] {
+        let fact = of(&used, condition);
+        assert_eq!(fact.holds, Some(true));
+        assert_eq!(fact.at, Some(world.env.now()));
+    }
+    // A value that left in another form is not recognized, so this stays open for good.
+    assert_eq!(of(&used, ValueInside).holds, None);
+
+    // Another principal and another space learn nothing of these secrets.
+    let stranger = world.custodian.assurance(principal(9), None).await.unwrap();
+    assert_eq!(of(&stranger, ClosedSet).holds, None);
+    let elsewhere = rtk_types::SpaceId::from_bytes([77; 16]);
+    let elsewhere = world.custodian.assurance(agent, Some(elsewhere)).await;
+    assert_eq!(of(&elsewhere.unwrap(), ClosedSet).holds, None);
+    for facts in [&all, &used] {
+        let shown = format!("{facts:?}");
+        for private in [
+            world.fake.origin.as_str(),
+            &format!("{:?}", bound_policy.handle),
+        ] {
+            assert!(!shown.contains(private), "{shown}");
+        }
+    }
+}
+
 /// R10-2 (§7.11 scrubbing and fixed schema refusal): both twin executions scan their own
 /// credential, including raw fields discarded by projection. Two schema rejections are the one
 /// fixed `failed`, and only one is a mismatch (MRA-2), whichever credential got it. Either

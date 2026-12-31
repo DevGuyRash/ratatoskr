@@ -3739,66 +3739,15 @@ pub(crate) fn earned_label(
     roster: &[DeviceCertificate],
     epoch: u64,
 ) -> Result<rtk_labels::LabelDecision> {
-    let declarations = crate::egress::declarations(ctx, space)?;
-    let input =
-        crate::label_state::inputs(ctx, space, policy, group, roster, epoch, &declarations)?;
-    let generations = input
-        .roster
-        .iter()
-        .map(|m| {
-            (
-                (m.certificate.principal, m.certificate.device),
-                policy.generation,
-            )
-        })
-        .collect();
-    let inventory = rtk_labels::inventory::plaintext_inventory(
-        space,
-        &input.roster,
-        &declarations,
-        &generations,
-        ctx.now,
-    );
-    let facts = crate::runtime_facts::facts(
-        ctx,
-        space,
-        &declarations,
-        policy,
-        &group.history,
-        &input,
-        &inventory,
-    )?;
+    let assessed = crate::label_state::assess(ctx, space, policy, group, roster, epoch)?;
     Ok(crate::label_state::current_decision(
         ctx,
-        &input,
-        &facts,
+        &assessed.input,
+        &assessed.facts,
         &crate::label_state::history(ctx.tx, space)?,
         epoch,
     ))
 }
-pub(crate) fn label_inputs(
-    ctx: &Ctx<'_>,
-    space: SpaceId,
-    policy: &SpacePolicy,
-    roster: &[DeviceCertificate],
-    epoch: u64,
-) -> Result<(
-    rtk_labels::LabelInputs,
-    Vec<rtk_labels::inventory::SequencedDeclaration>,
-)> {
-    let declarations = crate::egress::declarations(ctx, space)?;
-    let input = crate::label_state::inputs(
-        ctx,
-        space,
-        policy,
-        &load(ctx.tx, space)?.group,
-        roster,
-        epoch,
-        &declarations,
-    )?;
-    Ok((input, declarations))
-}
-
 pub(crate) fn invite(
     ctx: &mut Ctx<'_>,
     space: SpaceId,

@@ -1872,6 +1872,8 @@ async fn sequenced_uses_wait_for_a_winning_spend_register_slot() {
             .unwrap();
         let item = reserve_message(&proposal, &sequencer, seq, env.now());
         pages.push(item.clone());
+        let trace = std::sync::Arc::new(rtk_env::MemorySink::new());
+        assert!(custodian.trace_decisions(trace.clone()));
         // A withheld state opening proves nothing and leaves the verified prefix unchanged.
         let mut withheld = item.clone();
         if let rtk_custodian::protocol::ReserveProofBody::Message { opening, .. } =
@@ -1922,6 +1924,15 @@ async fn sequenced_uses_wait_for_a_winning_spend_register_slot() {
             .await
             .unwrap();
         assert_eq!(progress.through, rtk_types::Seq(seq));
+        // Three refusals and the page that counted, each decided again from its record alone.
+        let steps = trace.take();
+        assert_eq!(steps.len(), 4);
+        for step in steps {
+            use rtk_custodian::spend_register::{MACHINE, replay};
+            assert_eq!(step.machine, MACHINE);
+            let again = replay(&step.input, rtk_codec::Limits::DEFAULT).unwrap();
+            assert_eq!(again, step.decision);
+        }
         assert!(matches!(
             progress.winner,
             Some(rtk_secrets::budget::SpendStamp::Sequenced { seq: won, uses: 1, .. })

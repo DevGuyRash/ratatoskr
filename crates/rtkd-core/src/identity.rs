@@ -289,6 +289,7 @@ pub(crate) async fn state_custody(runtime: &EndpointRuntime, client: &BrokerClie
     let Ok(store) = runtime.identity_keys() else {
         return Ok(());
     };
+    let classes = runtime.device_classes().await;
     let mut keys = Vec::new();
     for name in crate::second_device::CONTROLLER_KEYS {
         keys.extend(store.signing_key(name).map_err(domain)?);
@@ -298,7 +299,7 @@ pub(crate) async fn state_custody(runtime: &EndpointRuntime, client: &BrokerClie
         .state_standing(
             client,
             crate::second_device::host_mark(runtime.principal()),
-            runtime.device_classes(),
+            classes,
             keys,
         )
         .await

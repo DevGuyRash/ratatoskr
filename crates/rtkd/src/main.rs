@@ -486,6 +486,25 @@ enum OrgRootStep {
         out: PathBuf,
         ids: Vec<String>,
     },
+    /// Sign what devices whose egress your organization manages declare (locally enforced). Each
+    /// renews its declaration under the signature for as long as it says the same.
+    Declaration {
+        #[arg(long, required_unless_present = "state_dir")]
+        key_dir: Option<PathBuf>,
+        #[arg(long, conflicts_with = "key_dir")]
+        state_dir: Option<PathBuf>,
+        /// How long the signature counts, up to 30 days. Nothing takes it back earlier except a new
+        /// root, so keep it short and sign again.
+        #[arg(long, default_value_t = 7, value_parser = clap::value_parser!(u64).range(1..=30))]
+        days: u64,
+        /// Where to write the signatures, for `rtk egress declare --signed`.
+        #[arg(long)]
+        out: PathBuf,
+        /// `egress_declarations[].declaration` of the device from `rtk space inventory`, for each
+        /// of its spaces.
+        #[arg(required = true, value_name = "DECLARATION")]
+        declarations: Vec<String>,
+    },
     /// Sign a JSON list of space templates or publisher grants read from standard input.
     Templates {
         /// The present root's directory. Supply the org trust on the first line.
@@ -1751,6 +1770,22 @@ fn execute(cli: Cli) -> Result<()> {
                     (Some(keys), _) => org_root::destinations(&keys, generation, &ids, &out).await,
                     (None, Some(state)) => {
                         rtkd_core::founded_root::destinations(&state, generation, &ids, &out).await
+                    }
+                    (None, None) => Err(which("--key-dir or --state-dir")),
+                },
+                OrgRootStep::Declaration {
+                    key_dir,
+                    state_dir,
+                    days,
+                    out,
+                    declarations,
+                } => match (key_dir, state_dir) {
+                    (Some(keys), _) => {
+                        org_root::declaration(&keys, days, &declarations, &out).await
+                    }
+                    (None, Some(state)) => {
+                        rtkd_core::founded_root::declaration(&state, days, &declarations, &out)
+                            .await
                     }
                     (None, None) => Err(which("--key-dir or --state-dir")),
                 },
@@ -3454,7 +3489,8 @@ async fn run(
                 endpoint.clone(),
                 context.agents.clone(),
                 context.config.clone(),
-            );
+            )
+            .await;
             let _ = context.lifecycle.confinement.set(peer);
         }
         context.agents.attach().await;

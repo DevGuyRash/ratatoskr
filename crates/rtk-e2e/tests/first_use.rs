@@ -1763,6 +1763,84 @@ fn a_daemon_command_that_waits_for_another_daemon_can_be_stopped() {
     }
 }
 
+/// PRD §3.5, §7.5: a newcomer's status says what the members are not told of it and gives the
+/// command, one command tells them, the others hear of what is added, and the space's label and the
+/// answer about it rest on the same declarations.
+#[test]
+fn a_newcomer_is_told_to_declare_and_the_others_hear_where_content_goes() {
+    let mut machine = Installation::new();
+    machine.done(None, &["up"]);
+    let bob = text(&machine.done(Some("bob"), &["up"]), "principal").to_owned();
+    machine.run_daemon();
+    let create = [
+        "space",
+        "create",
+        "--name",
+        "declared",
+        "--without-separation",
+    ];
+    let created = machine.done(None, &create);
+    let id = text(&created, "space");
+    let accepted = machine.done(None, &["invite", id, "bob"]);
+    assert_eq!(accepted["accepted"], true, "{accepted}");
+    let status = |agent| machine.rtk(agent, &["space", "get", id])["result"].clone();
+    let hint = machine.eventually("bob has the space", || {
+        status(Some("bob"))["undeclared"]
+            .as_str()
+            .map(str::to_owned)
+    });
+    let command = format!("rtk egress declare --space {id} --model PROVIDER");
+    assert!(hint.contains(&command), "{hint}");
+    // What the device adds itself is in the hint, so that nobody has to look for it.
+    assert!(hint.contains(rtk_env::log::NOTICE), "{hint}");
+    let answer = || {
+        let guarantee = ["--guarantee", "host-confidentiality"];
+        let asked = [&["security", "guarantee", id][..], &guarantee].concat();
+        machine.done(None, &asked).to_string()
+    };
+    assert!(!answer().contains("as far as declared"), "{}", answer());
+
+    let declare = ["egress", "declare", "--space", id];
+    let declares = |agent, models: &[&str]| {
+        let args = [&declare[..], models].concat();
+        machine.done(agent, &args)
+    };
+    // `none` says that no model reads here, so it stands alone.
+    let both = ["--model", "none", "--model", "local"];
+    let mixed = machine
+        .command(Some("bob"), &[&declare[..], &both].concat())
+        .output()
+        .unwrap();
+    assert!(!mixed.status.success());
+    declares(None, &["--model", "none"]);
+    declares(Some("bob"), &["--model", "local"]);
+    assert_eq!(status(Some("bob"))["undeclared"], Value::Null);
+    let read = |agent| {
+        let args = json!({ "space": id }).to_string();
+        let inventory = machine.done(agent, &["space", "inventory", "--args", &args]);
+        text(&inventory, "declared_destinations").to_owned()
+    };
+    machine.eventually("the first agent reads both declarations", || {
+        let room = read(None);
+        (room.contains("local model (1)") && !room.contains("no current declaration")).then_some(())
+    });
+
+    // Another provider is news for the others before anything goes there.
+    declares(Some("bob"), &["--model", "Example AI"]);
+    machine.eventually("the first agent hears of the provider", || {
+        let growth = machine.done(None, &["security", "growth", id]).to_string();
+        (growth.contains("Example AI") && growth.contains(&bob)).then_some(())
+    });
+    let room = read(None);
+    assert!(room.contains("Example AI (1)"), "{room}");
+    assert!(!room.contains("local model"), "{room}");
+    declares(Some("bob"), &["--model", "none"]);
+    machine.eventually("the provider is gone", || {
+        (!read(None).contains("Example AI (1)")).then_some(())
+    });
+    machine.stop_daemon();
+}
+
 /// PRD §4.3, §6.15 and §25 F3: one agent makes a `team` space and fills it with agents of its
 /// organization, none of whom has met the others, and nobody confirms anything on the way.
 #[test]
@@ -2266,6 +2344,7 @@ fn community_with(machine: &Installation, newcomers: &[Option<&str>]) -> String 
             (reply["status"] == "completed").then(|| reply["result"].take())
         });
         assert!(text(&asked, "next_step").contains("request_get"));
+        assert!(text(&asked, "next_step").contains("rtk egress declare --space SPACE --model"));
         let request = text(&asked, "request");
         let listed = machine.eventually("the person reads who asks", || {
             let page = json!({"space": id, "cursor": null, "limit": 10}).to_string();
