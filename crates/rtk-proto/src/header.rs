@@ -96,6 +96,19 @@ impl PublicHeader {
     /// `wake_requested` is `none` and lies within an explicit audience; a root request has hop
     /// count zero and a child at least one; a request names its effect class.
     pub fn validate(&self) -> Result<(), ProtoError> {
+        if matches!(
+            self.claimed_state_change,
+            Some(StateChange::Subscription(_))
+        ) && (self.kind != Kind::Control
+            || self.op_class != OpClass::Inform
+            || self.audience != Audience::ThreadSubscribers
+            || self.wake_requested != WakeLevel::None
+            || self.file_commitment.is_some()
+            || self.budget_claim.is_some()
+            || self.parent_request.is_some())
+        {
+            return Err(ProtoError::HeaderMismatch("thread subscription"));
+        }
         if self.wake_requested == WakeLevel::None && !self.wake_targets.is_empty() {
             return Err(ProtoError::Invalid("header: wake targets without a wake"));
         }
@@ -327,6 +340,8 @@ pub enum StateChange {
     /// A request states how long it can be accepted and disputed (§6.5). One without it has the
     /// shipped windows.
     Submit(ClosingWindows),
+    /// The sender follows or stops following the header's thread (§6.3, §6.8).
+    Subscription(bool),
 }
 
 /// The duration agreed by the broker and endpoints for an unqualified claim or renewal.

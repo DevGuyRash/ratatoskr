@@ -357,6 +357,62 @@ pub(crate) struct Prepared {
 }
 
 impl Prepared {
+    /// Subscription changes and sends use the same space fence. A member can still
+    /// read the full thread by cursor, including controls needed to follow its state.
+    async fn subscriptions<T: SequencedTxn>(
+        &mut self,
+        txn: &mut T,
+        header: &rtk_proto::PublicHeader,
+        sender: DeviceId,
+    ) -> BrokerResult<BTreeSet<PrincipalId>> {
+        if header.audience != Audience::ThreadSubscribers {
+            return Ok(BTreeSet::new());
+        }
+        let key = state_key("thread-unfollowed", header.thread.as_bytes());
+        let mut absent: BTreeSet<PrincipalId> = txn
+            .get(StateTable::Registers, key)
+            .await?
+            .map(|bytes| decode(&bytes))
+            .transpose()?
+            .unwrap_or_default();
+        if let Some(StateChange::Subscription(follow)) = header.claimed_state_change {
+            let member = self
+                .roster
+                .members
+                .get(&sender)
+                .ok_or_else(BrokerError::not_found)?;
+            if follow {
+                absent.remove(&member.principal);
+            } else {
+                absent.insert(member.principal);
+            }
+            txn.put(StateTable::Registers, key, encode(&absent)?)
+                .await?;
+            rtk_env::log::note!(
+                Info,
+                rtk_env::log::Step::Delivery,
+                "staged the sender's thread subscription",
+                space = header.space,
+                thread = header.thread,
+                subscribed = follow
+            );
+        }
+        if !absent.is_empty() && header.kind != Kind::Control {
+            self.recipients.retain(|device| {
+                self.roster
+                    .members
+                    .get(device)
+                    .is_some_and(|entry| !absent.contains(&entry.principal))
+            });
+            self.audience = encode(&crate::acknowledgment::principals(
+                &self.roster,
+                &self.recipients,
+                sender,
+            ))?;
+        }
+        Ok(absent)
+    }
+
     pub(crate) fn new(
         roster: Arc<Roster>,
         sender: DeviceId,
@@ -3316,6 +3372,7 @@ where
                         && !matches!(
                             change,
                             StateChange::CloseSpace
+                                | StateChange::Subscription(_)
                                 | StateChange::RoleChange
                                 | StateChange::AuthorityChange
                         )
@@ -3533,7 +3590,7 @@ where
                 .await
                 .map(|accepted| SendReply::Accepted(Box::new(accepted)));
         }
-        let Some((policy_decision, prepared)) = decision else {
+        let Some((policy_decision, mut prepared)) = decision else {
             // Release both the actor and its writer while the caller runs
             // the guest. The commit pass repeats all checks under the fence.
             return Ok(SendReply::Preview);
@@ -3641,6 +3698,13 @@ where
             {
                 return Err(BrokerError::refused(Outcome::PolicyDenied));
             }
+        } else if matches!(
+            header.claimed_state_change,
+            Some(StateChange::Subscription(_))
+        ) {
+            if !holds(&role_rights, rights::READ) {
+                return Err(BrokerError::refused(Outcome::PolicyDenied));
+            }
         } else {
             let op = if header.kind == Kind::Reaction {
                 "reaction.send"
@@ -3743,6 +3807,7 @@ where
             && !matches!(
                 change,
                 StateChange::RoleChange
+                    | StateChange::Subscription(_)
                     | StateChange::RaiseRetentionFloor(_)
                     | StateChange::FollowBurn { .. }
                     | StateChange::AuthorityChange
@@ -3761,6 +3826,9 @@ where
         }
         self.check_dispatch_consent(&mut txn, &caller, &header, now)
             .await?;
+        let unfollowed = prepared
+            .subscriptions(&mut txn, &header, key.sender_device)
+            .await?;
         // File transport has unbounded latency (§5.1). Keep the signed header intact,
         // but never spend a budget, join a wake or issue a grant for a bundled send.
         let (grants, joins, wake, pending_wakes) = if bundled {
@@ -3770,6 +3838,7 @@ where
             self.grant_wakes(
                 &caller,
                 &header,
+                &unfollowed,
                 &role_rights,
                 &mut txn,
                 accepted_at,
@@ -3908,7 +3977,9 @@ where
                     .members
                     .iter()
                     .map(|(device, member)| (*device, member.principal)),
-                |principal| self.authorize_claim(principal, now).is_ok(),
+                |principal| {
+                    !unfollowed.contains(&principal) && self.authorize_claim(principal, now).is_ok()
+                },
             );
             let reference = MessageRef {
                 space: self.space,
@@ -5037,6 +5108,7 @@ where
             | StateChange::Dispute
             | StateChange::ResolveDispute
             | StateChange::RoleChange
+            | StateChange::Subscription(_)
             | StateChange::Submit(_)
             | StateChange::RaiseRetentionFloor(_)
             | StateChange::AuthorityChange
@@ -5205,10 +5277,12 @@ where
     /// Compute each woken principal's grant (§11.2) from the sender's role rights, wake budgets,
     /// coalescing, the loop detector and any broker-enforced consent ceiling. The grant goes in
     /// each recipient's annotation; the sender's receipt names the reduction, never the rule.
+    #[allow(clippy::too_many_arguments)]
     async fn grant_wakes(
         &self,
         caller: &Caller,
         header: &rtk_proto::PublicHeader,
+        unfollowed: &BTreeSet<PrincipalId>,
         role_rights: &BTreeSet<rtk_policy::Right>,
         txn: &mut P::Txn,
         now: Timestamp,
@@ -5266,6 +5340,22 @@ where
                     WakeLevel::None,
                     Outcome::WakeDenied {
                         reason: Some(rtk_types::WakeReason::NotInSpace),
+                    },
+                );
+                continue;
+            }
+            if unfollowed.contains(target) {
+                rtk_env::log::note!(
+                    Refused,
+                    rtk_env::log::Step::Delivery,
+                    "wake target does not follow this thread",
+                    space = header.space,
+                    thread = header.thread
+                );
+                reduce(
+                    WakeLevel::None,
+                    Outcome::WakeDenied {
+                        reason: Some(rtk_types::WakeReason::RecipientPolicy),
                     },
                 );
                 continue;

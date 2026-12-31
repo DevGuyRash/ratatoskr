@@ -2422,7 +2422,7 @@ impl Endpoint {
     }
 
     /// Follow or stop following a thread (§6.1, §6.8). The change is this principal's at once
-    /// and reaches every member as a sealed control: a message to the thread's subscribers is
+    /// and reaches every member as a control with the choice in its signed header. A message to the thread's subscribers is
     /// not addressed to an unsubscribed member, and a mention of it there is `valid, not
     /// delivered`. Either choice settles an open offer to subscribe.
     pub async fn set_subscription(
@@ -2445,17 +2445,16 @@ impl Endpoint {
             )?;
             ctx.tx
                 .delete(kind::SUBSCRIPTION_OFFER, &space::thread_key(space, thread))?;
-            outbox::queue(
-                ctx,
-                Compose::new(
-                    space,
-                    record.main_thread,
-                    Payload::Control(ControlPayload::Domain {
-                        name: SUBSCRIPTION_CONTROL.into(),
-                        body: rtk_codec::to_vec(&(thread, subscribed))?,
-                    }),
-                ),
-            )
+            let mut compose = Compose::new(
+                space,
+                thread,
+                Payload::Control(ControlPayload::Domain {
+                    name: SUBSCRIPTION_CONTROL.into(),
+                    body: rtk_codec::to_vec(&(thread, subscribed))?,
+                }),
+            );
+            compose.state_change = Some((StateChange::Subscription(subscribed), Generation(0)));
+            outbox::queue(ctx, compose)
         })
         .await
     }

@@ -38,6 +38,7 @@ on_both! {
     apns_uses_h2_and_rotating_credential_handles_for_content_free_pings => push_apns;
     requests_carry_authenticated_ancestry_within_the_hop_limit => ancestry;
     one_claim_generation_is_valid_and_stale_holders_are_fenced => claims;
+    a_thread_subscription_at_submission_decides_wakes_and_who_can_claim => subscriptions;
     only_the_requester_can_cancel_between_workers => cancel_between_workers;
     operator_force_close_is_journaled_idempotent_and_fences_new_attempts => force_close_requests;
     floor_changes_are_authorized_and_no_ops_keep_the_generation => floor_changes;
@@ -590,6 +591,60 @@ async fn realigned_rights(env: Env) {
     for client in [owner, editor, subject] {
         client.close().await;
     }
+    broker.stop().await;
+}
+
+async fn subscriptions(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let owner_id = env.org.identity();
+    let worker_id = env.org.identity();
+    let mut owner = Client::connect(broker.addr, &env.ca, &owner_id).await;
+    let mut worker = Client::connect(broker.addr, &env.ca, &worker_id).await;
+    let (space, _) = space_with(&mut owner, &mut [&mut worker]).await;
+    let subscription = |follow| Spec {
+        kind: Kind::Control,
+        claim: Some((StateChange::Subscription(follow), Generation(0))),
+        ..Spec::text()
+    };
+    open_or_refusal::<SendAccepted>(
+        &send(&mut worker, space, &subscription(false), b"leave").await,
+    )
+    .unwrap();
+    let earlier = Spec::request(EffectClass::E3).wake(WakeLevel::Normal, [worker_id.principal]);
+    let accepted: SendAccepted =
+        open_or_refusal(&send(&mut owner, space, &earlier, b"work").await).unwrap();
+    assert_eq!(
+        accepted.wake,
+        Some(Outcome::WakeDenied {
+            reason: Some(WakeReason::RecipientPolicy)
+        })
+    );
+    // Explicit expansion still reaches the worker.
+    let direct = Spec {
+        audience: Audience::Principals([worker_id.principal].into()),
+        ..Spec::text().wake(WakeLevel::Normal, [worker_id.principal])
+    };
+    let accepted: SendAccepted =
+        open_or_refusal(&send(&mut owner, space, &direct, b"direct").await).unwrap();
+    assert_eq!(accepted.wake, None);
+    open_or_refusal::<SendAccepted>(
+        &send(&mut worker, space, &subscription(true), b"return").await,
+    )
+    .unwrap();
+    // Rejoining never expands an earlier request's pool.
+    let claim = |request| Spec::claim(request, StateChange::Claim, Generation(1));
+    assert_eq!(
+        refused(&send(&mut worker, space, &claim(earlier.request), b"old").await),
+        Outcome::PolicyDenied
+    );
+    let later = Spec::request(EffectClass::E3);
+    open_or_refusal::<SendAccepted>(&send(&mut owner, space, &later, b"new").await).unwrap();
+    open_or_refusal::<SendAccepted>(
+        &send(&mut worker, space, &claim(later.request), b"mine").await,
+    )
+    .unwrap();
+    worker.close().await;
+    owner.close().await;
     broker.stop().await;
 }
 

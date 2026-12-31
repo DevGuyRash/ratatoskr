@@ -448,6 +448,14 @@ fn judge_item(
     if crate::state_control::hides_what_it_takes(header, &opened.body().payload) {
         return Err(Rejection::Step(3, Outcome::HeaderMismatch));
     }
+    if let Some(rtk_proto::StateChange::Subscription(follow)) = header.claimed_state_change
+        && !matches!(&opened.body().payload,
+            Payload::Control(rtk_proto::ControlPayload::Domain { name, body })
+                if name == crate::ops::SUBSCRIPTION_CONTROL
+                    && rtk_codec::from_slice(body).ok() == Some((header.thread, follow)))
+    {
+        return Err(Rejection::Step(3, Outcome::HeaderMismatch));
+    }
     // A control of the space's own state is judged where it is applied, by the control and the
     // sequence alone. What the steps below read of this endpoint's own history, identity facts,
     // delegations or consents differs between members, and must not decide it.

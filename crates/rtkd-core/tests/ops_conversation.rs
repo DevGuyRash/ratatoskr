@@ -430,6 +430,25 @@ async fn role_holders_stay_private_and_a_named_member_can_be_offered_the_thread(
         }]
     );
     assert!(!p.mentioned(second).await);
+    // The mention result above means the unfollow reached Alice in log order.
+    // The broker also learned it, without learning which messages mention Bob.
+    let mut wake = p.message(thread, "an update for followers");
+    wake.wake = WakeLevel::Normal;
+    wake.wake_targets = vec![bob];
+    let MessageSendResult::Accepted(sent) =
+        completed(p.alice.call::<ops::MessageSend>(&wake).await)
+    else {
+        panic!("expected the sequenced wake decision")
+    };
+    assert_eq!(sent.granted, WakeLevel::None);
+    assert_eq!(
+        sent.wake_outcome,
+        Some(Outcome::WakeDenied {
+            reason: Some(rtk_types::WakeReason::RecipientPolicy)
+        })
+    );
+    // Unfollowing does not take away read access.
+    p.held(&p.bob, &wake.text).await;
     assert_eq!(
         outcome(p.alice.call::<ops::SubscriptionRequest>(&offer).await),
         Outcome::DurablyQueued
