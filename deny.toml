@@ -23,7 +23,6 @@ allow = [
     "ISC",
     "Zlib",
     "Unicode-3.0",
-    "Unicode-DFS-2016",
     "CC0-1.0",
     "Unlicense",
     # 0BSD is public-domain-equivalent (the "public domain" class of §22.1).
@@ -204,6 +203,10 @@ skip = [
 
 [advisories]
 yanked = "deny"
+# `cargo xtask supply` passes these to `cargo audit bin` as well, which reads what each built program
+# lists. The two tools see different packages: `cargo deny` reports unmaintained packages only where
+# a workspace crate names them itself, and leaves out what no feature enables. So it says of 0173,
+# 0330, 0331 and 0374 that it did not encounter them.
 ignore = [
     { id = "RUSTSEC-2026-0374", reason = "Unmaintained basic-toml 0.1.10 is a build-time dependency of age 0.11.5 through its mandatory i18n-embed-fl and i18n-embed-impl macros and i18n-config 0.4.8. No patched basic-toml or newer i18n-config release exists. It parses dependency-owned localization configuration during compilation, not network input. Remove this maintenance-only exception when i18n-config replaces basic-toml; see docs/DEPENDENCIES.md." },
     { id = "RUSTSEC-2026-0173", reason = "Unmaintained proc-macro-error2 2.0.1 is a build-time dependency of age 0.11.5 through mandatory i18n-embed-fl 0.9.4 (even with age defaults disabled). No patched release exists and it is not linked into the shipped runtime. Remove this exception when age updates this path; see docs/DEPENDENCIES.md." },
