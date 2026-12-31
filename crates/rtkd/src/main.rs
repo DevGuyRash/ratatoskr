@@ -2867,11 +2867,13 @@ async fn run(
         );
     }
     // With a remote custodian and no authority, nothing is supervised.
-    let supervisor = if plan.children.is_empty() {
-        None
-    } else {
-        Some(Supervisor::start_for(
-            plan,
+    let supervisor = std::sync::OnceLock::new();
+    let supervise = || -> Result<()> {
+        if plan.children.is_empty() {
+            return Ok(());
+        }
+        let _ = supervisor.set(Supervisor::start_for(
+            plan.clone(),
             RestartPolicy {
                 start_timeout: rtkd_core::supervisor::START_PATIENCE,
                 ..Default::default()
@@ -2879,9 +2881,16 @@ async fn run(
             Arc::new(rtk_env::SystemClock),
             state_dir.clone(),
             bridge.is_some(),
-        )?)
+        )?);
+        Ok(())
     };
-    let supervised = |role: ProcessRole| match &supervisor {
+    // An installed service supervises only roles that issue something to others. They start once
+    // this version is the one that stays (below): what they issued before that, going back to the
+    // previous version would take away.
+    if installed.is_none() {
+        supervise()?;
+    }
+    let supervised = |role: ProcessRole| match supervisor.get() {
         Some(supervisor) => supervisor.role(role),
         None => Err(Error::refused(Outcome::Malformed, "unsupervised role")),
     };
@@ -3023,13 +3032,6 @@ async fn run(
                 rtk_api::dto::DaemonRole::Custodian,
             ]
         };
-        if authority == Ok(true) {
-            // Its readiness is not awaited: the endpoint binds its API whether or not it starts.
-            peers.push((ProcessRole::Authority, supervised(ProcessRole::Authority)?));
-        }
-        if enrollment_enabled {
-            peers.push((ProcessRole::Broker, supervised(ProcessRole::Broker)?));
-        }
         // The stores of the installation's other agents open before anything acts for anyone.
         let (tokens, bootstrap) = rtkd_core::api::bootstrap_token(seed)?;
         let endpoint = Arc::new(endpoint);
@@ -3062,6 +3064,14 @@ async fn run(
         ))]
         if let Some((service, custodian)) = &installed {
             custodian.installation().mark_serving(*service)?;
+            supervise()?;
+        }
+        if authority == Ok(true) {
+            // Its readiness is not awaited: the endpoint binds its API whether or not it starts.
+            peers.push((ProcessRole::Authority, supervised(ProcessRole::Authority)?));
+        }
+        if enrollment_enabled {
+            peers.push((ProcessRole::Broker, supervised(ProcessRole::Broker)?));
         }
         // Every start reopens an installation's local broker: the links it serves live until
         // their own expiry (PRD §13.4), not until the daemon stops. Only up can bootstrap one;
@@ -3461,7 +3471,7 @@ async fn run(
             tokio::time::sleep(std::time::Duration::from_secs(4)).await;
         }, if resume_embedded => Err(Error::refused(Outcome::TimedOut, "daemon shutdown")),
     };
-    let cleanup = match supervisor {
+    let cleanup = match supervisor.into_inner() {
         Some(supervisor) => supervisor.shutdown().await,
         None => Ok(()),
     };
