@@ -335,6 +335,44 @@ async fn a_removal_that_another_commit_overtook_is_made_again() {
     f.close().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn leave_waits_for_the_remove_that_reached_the_broker_first() {
+    let _serial = FAILPOINTS.lock().await;
+    let f = Fixture::new().await;
+    let [alice, bob] = [0, 1].map(|who| &f.members[who]);
+    let b = api::Api::start(f.dirs[1].path(), bob.clone()).await;
+    let client = alice.sequencer().await.unwrap();
+    let (removed, publish) = hold_publication();
+    let id = alice
+        .endpoint()
+        .queue_native_removal(f.space, bob.device())
+        .await
+        .unwrap();
+    alice
+        .endpoint()
+        .commit_native_change(&client, id)
+        .await
+        .unwrap();
+    tokio::time::timeout(WAIT, removed).await.unwrap().unwrap();
+    let release = async {
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        publish.send(()).unwrap();
+    };
+    let leave = SpaceLeaveRequest {
+        space: f.space,
+        leave_unadministered: true,
+    };
+    let answer = b.client.call::<ops::SpaceLeave>(&leave, WAIT * 3);
+    api::completed(tokio::join!(answer, release).0.unwrap());
+    assert_eq!(
+        bob.endpoint().space_info(f.space).await.unwrap().state,
+        rtk_sdk::SpaceState::Removed
+    );
+    b.close().await;
+    drop(client);
+    f.close().await;
+}
+
 /// Stop one publication without holding up commits or cursor reads.
 fn hold_publication() -> (
     tokio::sync::oneshot::Receiver<()>,
