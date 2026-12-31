@@ -1224,7 +1224,7 @@ pub(crate) async fn founded_org(runtime: &EndpointRuntime, org: rtk_types::OrgId
     Ok(identity.credential.statement.org == org && org_authority(runtime).await.is_ok())
 }
 
-/// Refuse to add an agent where this installation cannot certify one, before anything is made.
+/// Refuse what only the installation that founded its organization can do.
 pub(crate) async fn require_founder(owner: &EndpointRuntime) -> Result<()> {
     org_authority(owner).await.map(|_| ()).map_err(|_| {
         Error::refused(
@@ -1237,7 +1237,8 @@ pub(crate) async fn require_founder(owner: &EndpointRuntime) -> Result<()> {
 /// Enroll another agent of `owner`'s installation in the owner's org (§4.2). An owner that holds
 /// the org's identity authority issues the ordinary ticket itself, and its bearer token never
 /// leaves this process. On a machine that joined somebody else's org, `ticket` is the operator's
-/// invitation, and the authority answers through the broker.
+/// invitation or the one the owner got as the agent's parent, and the authority answers through the
+/// broker.
 pub(crate) async fn enroll_agent(
     owner: &EndpointRuntime,
     agent: &Endpoint,
@@ -1935,6 +1936,9 @@ async fn answer_enrollment(
     if let Some(taken) = crate::contradictions::take(runtime, body).await {
         return taken;
     }
+    if let Some(answer) = crate::parent_ticket::take(runtime, body).await {
+        return answer;
+    }
     let answer = match serde_json::from_slice::<EnrollLink>(body) {
         Ok(step @ (EnrollLink::RedeemTicket { .. } | EnrollLink::AdmitRecovery { .. })) => {
             // Boxed: this is itself reached from a step.
@@ -2494,17 +2498,22 @@ pub(crate) async fn enroll_link(
             principal,
             lifetime,
         } => {
-            org_authority(runtime).await?;
-            let (kind, custody) = ticket_principal(principal)?;
-            let grant = endpoint
-                .issue_enrollment_ticket(
-                    rtk_crypto::X25519Public::from_bytes(recipient),
-                    kind,
-                    custody,
-                    lifetime,
-                )
-                .await
-                .map_err(domain)?;
+            let recipient = rtk_crypto::X25519Public::from_bytes(recipient);
+            let founded = org_authority(runtime).await;
+            let grant = match (founded, &principal, lifetime) {
+                (Ok(_), ..) => {
+                    let (kind, custody) = ticket_principal(principal)?;
+                    endpoint
+                        .issue_enrollment_ticket(recipient, kind, custody, lifetime)
+                        .await
+                        .map_err(domain)?
+                }
+                // A member brings in its own agents, for as long as the authority sets.
+                (Err(_), TicketPrincipal::Agent, None) => {
+                    crate::parent_ticket::request(runtime, recipient).await?
+                }
+                (Err(error), ..) => return Err(error),
+            };
             completed(
                 operation,
                 EnrollmentResult {

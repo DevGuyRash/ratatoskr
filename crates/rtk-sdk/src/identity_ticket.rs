@@ -493,7 +493,7 @@ fn reserved_for(
 
 /// Issue a ticket for a new principal of this endpoint's org, its bearer token sealed to
 /// `recipient`.
-fn issue(
+pub(crate) fn issue(
     ctx: &mut Ctx<'_>,
     recipient: X25519Public,
     principal_kind: PrincipalKind,
@@ -652,6 +652,12 @@ pub(crate) fn enrollable(
             ))
     {
         return Err(Outcome::PolicyDenied.into());
+    }
+    // An expelled member brings in nobody with a ticket it got before.
+    if let TicketIssuer::Principal(parent) = ticket.issuer
+        && crate::departure::expelled(ctx.tx, &ctx.inner.trust, ctx.now, parent)?
+    {
+        return Err(not_usable());
     }
     let key = claim_key(ctx)?;
     let token = rtk_crypto::hpke_open(

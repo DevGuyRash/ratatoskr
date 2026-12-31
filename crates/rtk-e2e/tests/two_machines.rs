@@ -567,11 +567,30 @@ fn agents_on_two_machines_talk_through_a_server_somebody_set_up() {
     });
     assert!(answered, "what a running server took is not called saved");
 
-    // Ada's machine cannot certify a further agent, so it says whom to ask and makes nothing.
-    let refused = ada.rtk(&["--agent", "carol", "up"]);
-    assert_eq!(refused["reply"]["outcome"], "not-admitted", "{refused}");
-    let made = std::fs::read_dir(ada.state.join("agents")).unwrap().count();
-    assert_eq!(made, 0);
+    // Ada's machine can't certify a further agent. It asks the organization as the agent's parent
+    // (§4.2), and what it got for that doesn't stay on the disk.
+    let erin = ada.done(&["--agent", "erin", "up"]);
+    let made: Vec<_> = std::fs::read_dir(ada.state.join("agents"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(made.len(), 1);
+    assert!(!made[0].join("unfinished").exists());
+    let roster = server.machine.done(&["org-root", "members"]);
+    assert!(
+        roster["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["principal"] == erin["principal"]),
+        "{roster}"
+    );
+    // A person or a service comes in by the operator's word alone.
+    let refused = ada.rtk(&["enroll", "--issue-ticket", "--human"]);
+    assert_eq!(
+        refused["reply"]["outcome"], "target-unavailable",
+        "{refused}"
+    );
     let invitation = ada.disk.path().join("invitation");
     std::fs::write(&invitation, server.invitation(&[])).unwrap();
     let with = format!("@{}", invitation.display());

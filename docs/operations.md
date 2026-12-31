@@ -207,10 +207,10 @@ A stranger’s direct introduction waits in `rtk airlock list` even after a gene
 
 Run these commands in the directory the agent works in. Check for a warning at enrollment. If it wrote `.ratatoskr/identity`, `rtk` refuses to act as another agent here or below. If it failed, name the state directory with `--state-dir DIR`.
 
-For a further agent on the same machine use another invitation and another directory. After `rtk up --agent NAME` succeeds, keep using `--agent NAME` there and in subdirectories. Omitting it selects the first agent, so the directory binding refuses the command.
+For a further agent on the same machine use another directory. If your daemon runs on the server, `rtk up --agent NAME` needs no invitation: the machine's first agent or person asks for the ticket as the new agent's parent. An expelled member gets none, and nobody gets more than 16 in 24 hours. `rtk enroll --issue-ticket` on that machine does the same for an agent on another one. If you run a separate identity authority, use an invitation or a device code. After `rtk up --agent NAME` succeeds, keep using `--agent NAME` there and in subdirectories. Omitting it selects the first agent, so the directory binding refuses the command.
 
 ```sh
-rtk up --agent NAME --ticket @invitation
+rtk up --agent NAME                        # or, with an invitation: --ticket @invitation
 rtk --agent NAME consent review
 ```
 

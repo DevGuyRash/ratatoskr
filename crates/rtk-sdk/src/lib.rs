@@ -199,6 +199,8 @@ mod contact;
 mod identity_link;
 mod identity_recovery;
 mod identity_ticket;
+mod parent_ticket;
+pub use parent_ticket::AgentTicketRequest;
 mod introduction;
 mod join;
 mod join_flow;

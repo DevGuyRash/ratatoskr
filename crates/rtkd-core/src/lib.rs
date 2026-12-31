@@ -75,6 +75,7 @@ pub mod ops;
 #[cfg(any(unix, windows))]
 pub mod org_operator;
 pub mod org_root;
+mod parent_ticket;
 #[cfg(any(unix, windows))]
 pub mod partners;
 #[cfg(all(unix, feature = "voice"))]
