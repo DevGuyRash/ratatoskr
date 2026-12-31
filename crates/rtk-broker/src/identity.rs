@@ -442,6 +442,17 @@ struct Announced {
 }
 
 impl Recoveries {
+    /// The authenticated link, including its original admitting signature.
+    pub(crate) fn verified_link(
+        &self,
+        certificate: &Signed<rtk_proto::DeviceCertificate>,
+    ) -> Option<bool> {
+        self.checked.as_ref().map(|set| {
+            set.verify_current_device(certificate, &certificate.statement.device_key)
+                .is_ok()
+        })
+    }
+
     /// Was this precise journal entry accepted as a recovery by code (§9.3)?
     pub(crate) fn recorded_at(&self, position: u64) -> bool {
         self.announced

@@ -907,6 +907,12 @@ async fn linked(env: Env) {
         ..first.clone()
     };
     list(&[&rotated, &second, &third]).await;
+    // KT lists statements. Re-signing the same statement with the signer's
+    // later key must not replace the signature at admission.
+    let mut wrong = second.clone();
+    wrong.certificate =
+        rtk_proto::Signed::sign(second.certificate.statement.clone(), &rotated.key).unwrap();
+    assert_eq!(refused_now(&wrong).await, Some(Outcome::NotAdmitted));
     connects(&rotated).await;
     connects(&second).await;
 
@@ -930,6 +936,7 @@ async fn linked(env: Env) {
     remove(&rotated).await;
     list(&[&second, &third]).await;
     connects(&third).await;
+    assert_eq!(refused_now(&wrong).await, Some(Outcome::NotAdmitted));
     assert_eq!(refused_now(&rotated).await, Some(Outcome::NotAdmitted));
     // The log may name a removed device a little longer. It is out all the same.
     remove(&third).await;

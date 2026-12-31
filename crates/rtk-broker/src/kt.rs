@@ -247,6 +247,13 @@ impl KtLog {
         }
     }
 
+    pub(crate) fn link_signer(
+        &self,
+        certificate: &rtk_proto::DeviceCertificate,
+    ) -> BrokerResult<Option<rtk_crypto::VerifyingKey>> {
+        self.with(|log| Ok(log.link_signer(certificate)))
+    }
+
     pub(crate) fn device_history(
         &self,
         principal: PrincipalId,
