@@ -1089,6 +1089,7 @@ mod shortening {
                 now: self.now,
                 expires: self.now.saturating_add(rtk_types::DurationMs::from_days(1)),
                 ext_key: Some(permit.ext_key),
+                fence: Some(permit.claim_generation),
             };
             let Plan::Http(plan) = Adapter
                 .plan(&input)

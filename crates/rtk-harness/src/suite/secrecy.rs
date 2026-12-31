@@ -240,6 +240,7 @@ pub(super) fn adapters(
                 now,
                 expires: now.saturating_add(DurationMs::from_hours(1)),
                 ext_key: None,
+                fence: None,
             };
             closed &= clause.validate_parameters(&params).is_err();
             for status in [200, 400, 500] {
@@ -343,6 +344,7 @@ pub(super) fn adapters(
         now,
         expires: now.saturating_add(DurationMs::from_hours(1)),
         ext_key: None,
+        fence: None,
     };
     let mut destinations = 0;
     let redirected = harness::project_http(adapter.as_ref(), &input, marker.as_bytes(), |_| {

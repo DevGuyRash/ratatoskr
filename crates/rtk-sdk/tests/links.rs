@@ -4546,6 +4546,7 @@ mod shortener {
                 now: self.now,
                 expires,
                 ext_key: Some(permit.ext_key),
+                fence: Some(permit.claim_generation),
             };
             let Plan::Http(plan) = Adapter.plan(&input).map_err(|_| CallResult::NotSent)? else {
                 panic!("a closed HTTP plan");

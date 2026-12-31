@@ -791,7 +791,7 @@ impl Extensions {
 
     /// Execute the held request for an extension operation (PRD §16.2–16.4). The request's
     /// own authority is the only authority the guest has, plus the grants named here.
-    pub(crate) async fn invoke(
+    pub async fn invoke(
         &self,
         context: &Arc<crate::ops::DispatchContext>,
         endpoint: &Endpoint,
