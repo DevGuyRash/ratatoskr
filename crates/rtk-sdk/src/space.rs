@@ -4967,7 +4967,7 @@ pub(crate) fn journal_permission(
         .map(|sequencer| {
             Signed::sign(
                 rtk_broker::identity_admission::JournalPermission {
-                    home: crate::secret_gate::directory(ctx)?,
+                    home: crate::secret_gate::directory(ctx)?.map(Box::new),
                     principal: identity.certificate.statement.principal,
                     org: identity.credential.statement.org,
                     device: ctx.inner.device,

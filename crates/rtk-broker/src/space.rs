@@ -5789,7 +5789,7 @@ where
                     if !agreed
                         && crate::succession::switch::listed(
                             &shared,
-                            permission.statement.home.as_ref(),
+                            permission.statement.home.as_deref(),
                             now,
                         )
                         .is_none_or(|listed| {

@@ -220,7 +220,7 @@ pub async fn appointment(
         .iter()
         .map(|page| {
             rtk_codec::to_vec(page)
-                .map(|bytes| BASE64.encode(bytes))
+                .map(|bytes| BASE64.encode(&bytes))
                 .map_err(|_| invalid())
         })
         .collect::<Result<Vec<_>>>()?;

@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 pub struct JournalPermission {
     /// Home directory evidence carried to an appointed sequencer (§18.4).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub home: Option<Signed<crate::endpoint_feeds::HomeCheck>>,
+    pub home: Option<Box<Signed<crate::endpoint_feeds::HomeCheck>>>,
     pub principal: PrincipalId,
     pub org: OrgId,
     pub device: DeviceId,
