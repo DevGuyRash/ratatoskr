@@ -637,6 +637,16 @@ pub struct KtSource {
     pub broker: String,
 }
 
+const JOURNALS: &str = "broker-journal-report";
+
+/// The last verified journal report of the broker with `key`.
+pub(crate) fn journal_report(
+    tx: &crate::store::Tx<'_>,
+    key: &rtk_crypto::VerifyingKey,
+) -> Result<Option<rtk_broker::JournalReport>> {
+    tx.get(JOURNALS, &key.to_bytes())
+}
+
 impl Endpoint {
     /// Read the operator statement of this endpoint's broker over its public surface and record
     /// it (§3.8): whose the host is decides which services count as host-operated. Without the
@@ -655,6 +665,26 @@ impl Endpoint {
         self.record_broker_operator_statement(rtk_codec::from_slice(&bytes)?, None, None)
             .await?;
         self.record_broker_origin(broker).await
+    }
+
+    /// Keep what this endpoint's broker says of its own journals now (§3.9, §19).
+    pub async fn refresh_journal_report(
+        &self,
+        network: &rtk_net::Network,
+        broker: &str,
+    ) -> Result<()> {
+        let bytes = fetch(network, &format!("{broker}/v1/journals"), Vec::new()).await?;
+        let signed: rtk_proto::Signed<rtk_broker::JournalReport> = rtk_codec::from_slice(&bytes)?;
+        self.run(move |ctx| {
+            let key = ctx.inner.trust.broker;
+            signed.verify(&key)?;
+            // An older answer replayed by somebody in between never replaces a newer one.
+            if journal_report(ctx.tx, &key)?.is_some_and(|held| held.at >= signed.statement.at) {
+                return Ok(());
+            }
+            ctx.tx.put(JOURNALS, &key.to_bytes(), &signed.statement)
+        })
+        .await
     }
 
     /// One bounded monitoring cycle. The driver owns scheduling; every witness connection
@@ -677,6 +707,15 @@ impl Endpoint {
         release: Option<(rtk_kt::ReleaseTrust, String)>,
         channel: Option<rtk_kt::channel::MonitorChannel>,
     ) -> Result<TransparencyStatus> {
+        // Its own failure boundary: a server without the report leaves the answer unknown.
+        if let Err(error) = self.refresh_journal_report(network, broker).await {
+            rtk_env::log::note!(
+                Debug,
+                rtk_env::log::Step::Control,
+                "the server's journal report was not read",
+                outcome = rtk_types::HasOutcome::outcome(&error)
+            );
+        }
         let result: Result<TransparencyStatus> = async {
             let (trust, expected, old) = self.monitoring_inputs().await?;
             let mut checkpoint = fetch_checkpoint(network, broker).await?;

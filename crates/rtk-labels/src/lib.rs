@@ -13,6 +13,7 @@
 //! A decision or a serialized UX answer is never a durability acknowledgment or a ceremony.
 #![forbid(unsafe_code)]
 
+pub mod basis;
 pub mod catalog;
 pub mod combinations;
 pub mod evidence;

@@ -96,7 +96,8 @@ async fn answer(question: SecurityQuestion, context: &DispatchContext) -> Result
         }
         SecurityQuestion::Guarantee { space, guarantee } => {
             let evidence = context.config.verified_evidence(&context.state_dir).await?;
-            let observed = super::diagnostics::diagnostic_endpoint(context, endpoint).await;
+            let observed =
+                super::diagnostics::diagnostic_endpoint(context, endpoint, Some(space)).await;
             guarantees(&observed, space, guarantee, evidence.as_ref()).await?
         }
     })

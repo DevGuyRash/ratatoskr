@@ -97,6 +97,16 @@ fn release_slot(ctx: &Ctx<'_>, id: BudgetId) -> Result<()> {
     Ok(())
 }
 
+/// How many budgets kept here spend through a credential Ratatoskr holds, of all of them (§14.3).
+pub(crate) fn controlled(tx: &crate::store::Tx<'_>) -> Result<(usize, usize)> {
+    let ledgers = tx.scan::<BudgetLedger>(LEDGER, &[])?;
+    let controlled = ledgers
+        .iter()
+        .filter(|(_, ledger)| ledger.control() == rtk_delivery::CredentialControl::Controlled)
+        .count();
+    Ok((controlled, ledgers.len()))
+}
+
 fn load(ctx: &Ctx<'_>, id: BudgetId) -> Result<BudgetLedger> {
     let ledger: BudgetLedger = ctx.tx.get(LEDGER, &id.0)?.ok_or(Outcome::NotFound)?;
     if ledger.id() != id {

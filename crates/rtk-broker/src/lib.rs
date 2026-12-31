@@ -80,6 +80,7 @@ mod ingest_hook;
 mod introduction;
 mod journal;
 mod journal_move;
+mod journal_report;
 mod keys;
 mod kt;
 mod lanes;
@@ -137,6 +138,7 @@ pub use directory::Directory;
 pub use error::{BrokerError, BrokerResult};
 pub use journal::{Acceptance, RestoreReport, SPACE_CLOSED, ServingMode, WitnessedHeads};
 pub use journal_move::move_journals;
+pub use journal_report::{JournalReport, JournalSeen};
 pub use keys::{BrokerKeys, KeyChange, ServerKeyRotation, export_journal_key};
 pub use kt::{KtLog, logged_principals};
 pub use launch::{

@@ -890,6 +890,12 @@ pub enum GateCall {
     },
     /// The current §3.9 rollback anchor verdict, independent of any handle.
     VQuorum,
+    /// What this custodian finds of the conditions its guarantees depend on (§3.9), for the
+    /// secrets a principal holds here.
+    Assurance {
+        principal: PrincipalId,
+        space: Option<rtk_types::SpaceId>,
+    },
     /// Classify every proposed use before the creator signs the policy (§25 F2).
     Classify {
         uses: Vec<rtk_secrets::policy::UseClause>,
@@ -921,6 +927,7 @@ impl GateCall {
                 | Self::CancelGeneration { .. }
                 | Self::Conformance
                 | Self::VQuorum
+                | Self::Assurance { .. }
                 | Self::Attempted { .. }
                 | Self::RetireExchange { .. }
                 | Self::ReserveStatus { .. }
@@ -1000,6 +1007,8 @@ pub enum GateAnswer {
     Attempted(AttemptReport),
     /// Whether the operator-independent rollback bound holds (§3.9).
     VQuorum(bool),
+    /// The conditions as they stand.
+    Assurance(Vec<crate::assurance::CustodyFact>),
     Classified(rtk_secrets::custody::CapabilityEvidence),
 }
 
