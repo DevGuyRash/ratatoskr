@@ -98,8 +98,13 @@ fn a_cluster_member_without_open_requests_returns_and_restarts() {
 }
 
 #[test]
-fn a_cluster_member_with_a_request_to_mark_stops_and_serves_nothing() {
+fn a_cluster_marks_what_a_return_left_open_before_any_member_serves() {
     run_journey(Return::Member(Marks::Open));
+}
+
+#[test]
+fn a_cluster_finishes_a_return_without_the_member_that_imported_it() {
+    run_journey(Return::Member(Marks::Lost));
 }
 
 #[test]
@@ -151,6 +156,8 @@ fn a_member_paused_after_enumeration_must_recheck_before_marking() {
 enum Marks {
     None,
     Open,
+    /// As `Open`, and the member that imported the journals loses its Raft state.
+    Lost,
     Journaled,
     Delayed,
     Enumerated,
@@ -443,10 +450,38 @@ async fn serve_as_cluster(
             // A covering file allows a restart even though this grant never reached the journal.
             Process::spawn(&paths[0], None, false).await.stop().await;
         }
+        if returned && marks == Marks::Open {
+            // Alone it has no majority, so it serves nobody and gives nothing up.
+            let alone = Process::spawn(&paths[0], None, true);
+            assert!(
+                tokio::time::timeout(Duration::from_secs(15), alone)
+                    .await
+                    .is_err(),
+                "a member served without the marks"
+            );
+            assert!(
+                paths[0]
+                    .parent()
+                    .unwrap()
+                    .join("partner-recovery.rce")
+                    .exists()
+            );
+            running = futures::future::join_all(
+                paths
+                    .iter()
+                    .enumerate()
+                    .map(|(index, path)| Process::spawn(path, None, index == 0)),
+            )
+            .await;
+            for broker in &running {
+                assert_eq!(broker.mode, "Serving");
+            }
+        }
         for (index, path) in paths
             .iter()
             .take(if paused.is_some() { 2 } else { 3 })
             .enumerate()
+            .skip(running.len())
         {
             let broker = Process::spawn(path, None, returned && index == 0).await;
             assert_eq!(broker.mode, "Serving", "member {index}");
@@ -511,6 +546,68 @@ async fn serve_as_cluster(
         for broker in running {
             broker.stop().await;
         }
+    }
+}
+
+/// The members agreed before, and then the first loses what it had agreed to. The other two finish
+/// the return on the stores that it filled.
+async fn finish_without_the_importer(
+    env: &Env,
+    paths: &[std::path::PathBuf],
+    bob_id: &Identity,
+    space: rtk_types::SpaceId,
+    marked: rtk_types::RequestId,
+) {
+    let importer = paths[0].clone();
+    let first = tokio::spawn(async move {
+        Process::spawn(&importer, Some("mirror.reported=sleep(180000)"), true).await
+    });
+    let stopped = Some("mirror.reported=error");
+    let others = tokio::join!(
+        Process::refused_with(&paths[1], stopped),
+        Process::refused_with(&paths[2], stopped)
+    );
+    for (status, said) in [others.0, others.1] {
+        assert!(
+            !status.success() && said.contains("interrupted partner restore"),
+            "{said}"
+        );
+    }
+    first.abort();
+    assert!(first.await.is_err());
+    let state = paths[0].parent().unwrap();
+    for file in ["raft.db", "raft.db-wal", "raft.db-shm"] {
+        if let Err(error) = std::fs::remove_file(state.join(file)) {
+            assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        }
+    }
+    let (status, said) = Process::refused(&paths[0]).await;
+    assert!(
+        !status.success() && said.contains("lost its Raft state"),
+        "{said}"
+    );
+    let running = futures::future::join_all(
+        paths[1..]
+            .iter()
+            .map(|path| Process::spawn(path, None, false)),
+    )
+    .await;
+    for broker in &running {
+        assert_eq!(broker.mode, "Serving");
+    }
+    let mut bob = Client::connect(running[0].addr, &env.ca, bob_id).await;
+    let again = attempt(bob_id, space, marked, Generation(1), EffectClass::E3);
+    assert_eq!(
+        when_led::<rtk_proto::AttemptAck>(&mut bob, &again)
+            .await
+            .unwrap_err(),
+        rtk_types::Outcome::OutcomeUnknown {
+            reason: Some(rtk_types::UnknownReason::EvidenceGap),
+        }
+    );
+    bob.close().await;
+    for broker in running {
+        broker.stop().await;
     }
 }
 
@@ -766,9 +863,9 @@ async fn journey(case: Return) {
     }
     let anchors = [&env.org.anchor, &other.anchor];
     let cluster = match case {
-        Return::Member(Marks::None | Marks::Open | Marks::Delayed | Marks::Enumerated) => {
-            members(&env, &ca, &home, remote.as_peer(&ca), &anchors, &tables).await
-        }
+        Return::Member(
+            Marks::None | Marks::Open | Marks::Lost | Marks::Delayed | Marks::Enumerated,
+        ) => members(&env, &ca, &home, remote.as_peer(&ca), &anchors, &tables).await,
         _ => Vec::new(),
     };
     let config = rtk_broker::BrokerConfig::load(&path).unwrap();
@@ -945,23 +1042,18 @@ async fn journey(case: Return) {
         third_holder.stop().await;
     }
     if let Return::Member(
-        marks @ (Marks::None | Marks::Open | Marks::Delayed | Marks::Enumerated),
+        marks @ (Marks::None | Marks::Open | Marks::Lost | Marks::Delayed | Marks::Enumerated),
     ) = case
     {
-        if marks == Marks::Open {
-            // Neither this member nor another one over the same stores serves, however often.
-            for path in [&cluster[0], &cluster[0], &cluster[1]] {
-                let (status, said) = Process::refused(path).await;
-                assert!(!status.success() && said.contains("majority"), "{said}");
-                assert!(pending.exists());
-            }
+        if marks == Marks::Lost {
+            finish_without_the_importer(&env, &cluster, &bob_id, space, open).await;
         } else {
             serve_as_cluster(
                 &env,
                 &cluster,
                 [&alice_id, &bob_id],
                 space,
-                None,
+                (marks == Marks::Open).then_some(open),
                 &store,
                 marks,
             )

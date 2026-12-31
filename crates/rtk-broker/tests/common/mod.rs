@@ -3364,6 +3364,13 @@ impl Process {
     /// Run `rtk-broker` on `config` expecting it to refuse to start: its exit status and
     /// everything it wrote to standard error.
     pub async fn refused(config: &Path) -> (std::process::ExitStatus, String) {
+        Self::refused_with(config, None).await
+    }
+    /// The same with `failpoints`.
+    pub async fn refused_with(
+        config: &Path,
+        failpoints: Option<&str>,
+    ) -> (std::process::ExitStatus, String) {
         let output = tokio::time::timeout(
             Duration::from_secs(120),
             tokio::process::Command::new(
@@ -3373,7 +3380,7 @@ impl Process {
             )
             .arg(config)
             .env("RUST_LOG", "warn")
-            .env_remove("RTK_FAILPOINTS")
+            .env("RTK_FAILPOINTS", failpoints.unwrap_or_default())
             .kill_on_drop(true)
             .output(),
         )

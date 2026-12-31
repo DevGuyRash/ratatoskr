@@ -491,6 +491,10 @@ pub enum LeaseConfig {
     Raft {
         /// Hex broker IDs (SHA-256 of each member's broker signing key), including this broker.
         members: Vec<String>,
+        /// Hex broker IDs of members that are gone for good, whose places `members` gives to
+        /// others. The majority of the rest takes them out; they are never listened to again.
+        #[serde(default)]
+        former: Vec<String>,
         /// Local durable Raft state; never shared between members.
         path: PathBuf,
         /// Lease duration; renewals require the Raft majority.

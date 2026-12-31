@@ -813,25 +813,47 @@ where
         #[cfg(feature = "raft")]
         LeaseConfig::Raft {
             members,
+            former,
             path,
             ttl_ms,
         } => {
-            let members = members
-                .iter()
-                .map(|id| {
-                    let bytes = data_encoding::HEXLOWER.decode(id.as_bytes()).map_err(|_| {
-                        BrokerError::Config("a Raft member ID must be 64 hex digits".into())
-                    })?;
-                    Ok(rtk_proto::BrokerId::from_bytes(bytes.try_into().map_err(
-                        |_| BrokerError::Config("a Raft member ID must be 64 hex digits".into()),
-                    )?))
-                })
-                .collect::<BrokerResult<_>>()?;
+            let ids = |listed: &[String]| {
+                listed
+                    .iter()
+                    .map(|id| {
+                        data_encoding::HEXLOWER
+                            .decode(id.as_bytes())
+                            .ok()
+                            .and_then(|bytes| bytes.try_into().ok())
+                            .map(rtk_proto::BrokerId::from_bytes)
+                            .ok_or_else(|| {
+                                BrokerError::Config("a Raft member ID must be 64 hex digits".into())
+                            })
+                    })
+                    .collect::<BrokerResult<std::collections::BTreeSet<_>>>()
+            };
+            let (members, former) = (ids(members)?, ids(former)?);
+            if !members.contains(&holder) {
+                return Err(BrokerError::Config(format!(
+                    "`members` of [lease] does not name this broker. Its member ID is {}, and its \
+                     key for `[[federation.peers]]` of the others is {}",
+                    data_encoding::HEXLOWER.encode(holder.as_bytes()),
+                    data_encoding::HEXLOWER.encode(&keys.verifying_key().to_bytes())
+                )));
+            }
+            if !members.is_disjoint(&former) {
+                return Err(BrokerError::Config(
+                    "`former` of [lease] names a broker that `members` names too".into(),
+                ));
+            }
             Leases::raft(
                 holder,
                 clock.clone(),
                 config.state_path(path),
-                members,
+                crate::raft::Members {
+                    now: members,
+                    former,
+                },
                 rtk_types::DurationMs::from_millis(*ttl_ms),
             )
         }

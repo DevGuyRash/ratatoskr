@@ -729,7 +729,7 @@ Keep the address that is in the connection file, because members look for the se
 
 ### Enrollment on a cluster
 
-Give every broker its own state directory, `broker.seed`, address and TLS configuration. All nodes must use the same primary, authority and evidence stores, organization anchors, witness policy and lease coordinator. Use either Raft with the same member list and pinned peer links, or PostgreSQL with the same lease database. A standalone broker needs no extra key.
+Give every broker its own state directory, `broker.seed`, address and TLS configuration. All nodes must use the same primary, authority and evidence stores, organization anchors, witness policy and lease coordinator. Use either Raft with the same member list and pinned peer links, or PostgreSQL with the same lease database. A standalone broker needs no extra key. A Raft member that is gone for good, or that lost its Raft state, gives its place to [a new identity](../crates/rtk-broker/README.md#a-member-that-lost-its-raft-state).
 
 Before the first start of a new cluster, create one private file with `(umask 077 && openssl rand 32 > cluster.seed)` in an empty directory. Transfer that same file privately to each node’s state directory and keep a protected backup. It supplies the server’s transparency signer, VRF, member-operated co-signer, private member journal anchors and PostgreSQL enrollment relay key. Keep the object journal key separate. Never copy a node’s `broker.seed` to another node.
 
