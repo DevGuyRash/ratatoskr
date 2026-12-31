@@ -3026,7 +3026,6 @@ impl Custodian {
     ) -> Result<ReserveProgress> {
         let now = self.now();
         let key = reserve_preflight_key(passport)?;
-        let own = self.inner.keys.statement_key();
         self.transact(|txn, _| {
             let mut record = txn
                 .handle(&passport.statement.handle)
@@ -3043,9 +3042,7 @@ impl Custodian {
                 txn.meta().count_epoch,
                 now,
             )?;
-            let me = self.inner.keys.named_in(&record.bundle.policy);
-            let former = self.followed(&record.space).map_or(vec![], |at| at.former);
-            if record.advance_register(me, own, &former, terminal, items)? {
+            if self.advance_register(&mut record, terminal, items)? {
                 txn.put_handle(passport.statement.handle, record.clone());
             }
             Ok(reserve_progress(&record, &command))
@@ -3094,51 +3091,5 @@ impl HandleRecord {
                 rtk_secrets::sealed_register::SealedSpendLog::new(self.space, &self.bundle.policy)?
             }
         })
-    }
-
-    /// Verify and apply the space's next positions after this custodian's progress. Whether it
-    /// moved; positions already verified are skipped.
-    pub(crate) fn advance_register(
-        &mut self,
-        me: CustodianId,
-        own: rtk_crypto::VerifyingKey,
-        former: &[(rtk_types::Seq, rtk_crypto::VerifyingKey)],
-        terminal: rtk_types::Seq,
-        items: &[ReserveProofItem],
-    ) -> Result<bool> {
-        let broker = self.sequencer.ok_or_else(|| {
-            Error::new(
-                Outcome::PolicyInputStale,
-                "the space sequencer's key is unknown",
-            )
-        })?;
-        let mut log = self.register()?;
-        let through = log.through();
-        let fresh: Vec<_> = items
-            .iter()
-            .filter(|item| item.annotation.statement.seq > through)
-            .map(ReserveProofItem::borrowed)
-            .collect();
-        if terminal <= through || fresh.is_empty() {
-            return Ok(false);
-        }
-        let mut custodians = self.signers();
-        custodians.insert(me, own);
-        // Each server signed the part of the log that was its own.
-        let mut rest = fresh.as_slice();
-        for (end, key) in former {
-            let own = rest.partition_point(|item| item.annotation.statement.seq <= *end);
-            let (part, later) = rest.split_at(own);
-            if !part.is_empty() {
-                let end = terminal.min(*end);
-                log.replay_page(&self.bundle.policy, key, &custodians, end, part)?;
-            }
-            rest = later;
-        }
-        if !rest.is_empty() {
-            log.replay_page(&self.bundle.policy, &broker, &custodians, terminal, rest)?;
-        }
-        self.spend = Some(log);
-        Ok(true)
     }
 }

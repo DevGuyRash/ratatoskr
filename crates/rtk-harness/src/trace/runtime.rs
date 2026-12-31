@@ -102,6 +102,10 @@ fn replay(record: &TraceRecord, wakes: &mut BTreeMap<SpaceId, Wakes>) -> Result<
                 &result.as_ref().map_err(rtk_types::HasOutcome::outcome),
             )?);
         }
+        rtk_custodian::spend_register::MACHINE => {
+            return rtk_custodian::spend_register::replay(bytes, LIMITS)
+                .map_err(|_| Error::Malformed);
+        }
         "runtime.burn" => {
             use rtk_retention::policy::{Envelope, TriggerFacts};
             type BurnInput = (

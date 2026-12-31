@@ -288,7 +288,6 @@ impl Custodian {
         items: &[ReserveProofItem],
     ) -> Result<ReserveProgress> {
         let now = self.now();
-        let own = self.inner.keys.statement_key();
         self.transact(|txn, _| {
             let mut record = txn.handle(&handle).cloned().ok_or_else(unknown)?;
             self.check_feed(&record, self.now())?;
@@ -300,9 +299,7 @@ impl Custodian {
             {
                 return Err(Error::denied("expired, revoked or burned handle"));
             }
-            let me = self.inner.keys.named_in(policy);
-            let former = self.followed(&record.space).map_or(vec![], |at| at.former);
-            if record.advance_register(me, own, &former, terminal, items)? {
+            if self.advance_register(&mut record, terminal, items)? {
                 txn.put_handle(handle, record.clone());
             }
             Ok(crate::usepath::reserve_progress(&record, &child))
