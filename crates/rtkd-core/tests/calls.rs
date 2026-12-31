@@ -47,7 +47,7 @@ async fn hosted_playback_requires_the_named_speech_destination() {
     destination.id = destination.expected_id().unwrap();
     let id =
         t.a.endpoint
-            .update_egress_destinations(t.space, vec![], vec![destination.clone()], false)
+            .update_egress_destinations(t.space, vec![], vec![destination.clone()], None)
             .await
             .unwrap();
     t.ac.wait_accepted(id, common::WAIT).await.unwrap();
@@ -79,7 +79,7 @@ async fn hosted_playback_requires_the_named_speech_destination() {
     .expect("authorized speech playback receives the other member");
     let id =
         t.a.endpoint
-            .update_egress_destinations(t.space, vec![destination.id], vec![], false)
+            .update_egress_destinations(t.space, vec![destination.id], vec![], None)
             .await
             .unwrap();
     let seq = t.ac.wait_accepted(id, common::WAIT).await.unwrap();
