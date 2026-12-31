@@ -464,7 +464,7 @@ pub async fn run_custodian(state: PathBuf, principal: PrincipalId) -> Result<()>
     let clock = Arc::new(SystemClock);
     let key_dir = state.join("custody");
     let keys = pool.submit(move || keystore(&key_dir))?.await??;
-    let binary = std::env::current_exe().map_err(|_| Error::from(Outcome::Failed))?;
+    let binary = own_program()?;
     let build = tokio::fs::read(binary)
         .await
         .map_err(|_| Error::from(Outcome::Failed))?;
@@ -591,4 +591,13 @@ impl rtk_sdk::secret_driver::Gate for CustodianClient {
     ) -> rtk_sdk::Result<custodian::protocol::GateAnswer> {
         self.call(&call).await.map_err(|error| error.outcome.into())
     }
+}
+
+/// The program that this process runs, to read it or to start it once more. Linux names the very file,
+/// whatever stands at its path by now and also where it was started from memory.
+pub(crate) fn own_program() -> Result<std::path::PathBuf> {
+    if cfg!(target_os = "linux") {
+        return Ok("/proc/self/exe".into());
+    }
+    std::env::current_exe().map_err(|_| Error::from(Outcome::Failed))
 }
