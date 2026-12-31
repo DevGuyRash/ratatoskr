@@ -934,6 +934,7 @@ fn owner_shell(a: &api::Api) -> (rtkd_core::ops::DispatchContext, rtkd_core::api
         token: token.id(),
         frontend: None,
         administrator: false,
+        person: false,
     };
     (context, caller)
 }

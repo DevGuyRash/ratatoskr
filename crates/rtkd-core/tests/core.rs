@@ -899,6 +899,7 @@ fn a_system_installation_requires_root_before_mutation() {
     let installer = rtkd_core::service::SystemInstaller {
         root: root.path().to_owned(),
         operator: Some("nobody".into()),
+        person: None,
         executable: Some("/usr/bin/true".into()),
         release: Some("/dev/null".into()),
         conformance: None,

@@ -667,7 +667,7 @@ pub(crate) fn enrollable(
         &token,
         presentation,
         rendering.as_deref(),
-        ctx.inner.webauthn(),
+        Some(ctx.inner.webauthn()),
         at,
     )?;
     let principal = ticket.principal.ok_or_else(not_usable)?;

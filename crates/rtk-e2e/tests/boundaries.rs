@@ -489,7 +489,17 @@ async fn ceremony_guards(fixture: &secret::Fixture, proposal: &rtk_proto::Propos
     for (rendered, channel) in [
         (activation_only, CeremonyChannel::SeparateDevice),
         (RenderedDigest([9; 32]), CeremonyChannel::SeparateDevice),
-        (digest, CeremonyChannel::HardwareAuthenticator),
+        (
+            digest,
+            CeremonyChannel::HardwareAuthenticator(Box::new(rtk_proto::Presence {
+                key: rtk_proto::ControllerKeyId::from_bytes([1; 32]),
+                signature: rtk_proto::ControllerSignature::WebAuthn {
+                    authenticator_data: vec![1],
+                    client_data_json: vec![1],
+                    signature: vec![1],
+                },
+            })),
+        ),
     ] {
         let request = confirmed(
             &keys.confirming_device,

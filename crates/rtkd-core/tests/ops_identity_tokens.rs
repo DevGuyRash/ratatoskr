@@ -1157,6 +1157,7 @@ async fn forks_execute_at_the_same_label_and_consume_approval_when_the_label_wea
             .unwrap(),
         frontend: Some(rtkd_core::frontend::FrontendClass::HostTrusting),
         administrator: false,
+        person: false,
     };
     let locator = a
         .create_locator_artifact(rtk_proto::LocatorTarget {

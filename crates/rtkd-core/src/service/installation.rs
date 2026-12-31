@@ -69,6 +69,10 @@ pub(super) struct Receipt {
     pub services: BTreeSet<String>,
     /// The account whose processes may use the services' local APIs (§4.9).
     pub operator: String,
+    /// The account of the person who decides, where it is another than the operator's, under which
+    /// their agents run (§12.9 CC-2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub person: Option<String>,
     /// The release signers in force (§7.8): those the first installation pinned, or the ones they
     /// rotated to since.
     pub release_signers: ReleaseSignerSet,
@@ -88,6 +92,7 @@ impl Receipt {
             progress: Progress::Installing,
             services: BTreeSet::new(),
             operator,
+            person: None,
             release_signers,
             files: BTreeMap::new(),
             previous: BTreeMap::new(),
@@ -211,6 +216,27 @@ fn record<T: Serialize + for<'de> Deserialize<'de>>(path: &str) -> Result<T> {
         .map_err(|_| Error::refused(Outcome::SignatureInvalid, "installed signed record"))
 }
 
+/// The groups whose members become root without anybody's leave, or as good as.
+const ADMINISTRATIVE: [&str; 6] = ["root", "wheel", "sudo", "admin", "docker", "lxd"];
+
+/// The administrative group that the account `name` of this computer belongs to, if any. Agents who
+/// run under such an account reach every other one.
+pub(super) fn administrates(name: &str) -> Result<Option<&'static str>> {
+    let user = nix::unistd::User::from_name(name)
+        .map_err(|_| Error::absent("installed account lookup"))?
+        .ok_or_else(|| Error::absent("an installed account is missing"))?;
+    for group in ADMINISTRATIVE {
+        let found = nix::unistd::Group::from_name(group)
+            .map_err(|_| Error::absent("installed group lookup"))?;
+        if found.is_some_and(|found| {
+            found.gid == user.gid || found.mem.iter().any(|member| member == name)
+        }) {
+            return Ok(Some(group));
+        }
+    }
+    Ok(None)
+}
+
 pub(super) fn uid(name: &str) -> Result<u32> {
     nix::unistd::User::from_name(name)
         .map_err(|_| Error::absent("installed account lookup"))?
@@ -246,6 +272,7 @@ pub(super) fn served(root: &Path, services: &BTreeSet<Service>, attempt: &str) -
 pub struct Installation {
     receipt: Receipt,
     operator: u32,
+    person: Option<u32>,
     custodian: u32,
     build: [u8; 32],
     /// The files whose recorded digest was checked, and what they looked like then.
@@ -266,6 +293,7 @@ impl Installation {
             .ok_or_else(|| Error::malformed("installation receipt executable"))?;
         Ok(Self {
             operator: uid(&receipt.operator)?,
+            person: receipt.person.as_deref().map(uid).transpose()?,
             custodian: uid(CUSTODIAN_USER)?,
             build,
             receipt,
@@ -309,6 +337,19 @@ impl Installation {
     /// The account whose processes may use the services' local APIs.
     pub fn operator_uid(&self) -> u32 {
         self.operator
+    }
+    /// The account the person decides from with a security key, if the installation keeps one apart
+    /// from the operator's.
+    pub fn person_uid(&self) -> Option<u32> {
+        self.person.filter(|person| *person != self.operator)
+    }
+    /// Whether no agent of this installation reaches the session of the person who decides (§25 B3):
+    /// the service takes agents from the operator's account alone, the person has another, and the
+    /// operator's gives nobody power over it.
+    pub(crate) fn agents_apart(&self) -> bool {
+        self.person_uid().is_some_and(|person| person != 0)
+            && self.operator != 0
+            && administrates(&self.receipt.operator).is_ok_and(|group| group.is_none())
     }
     pub fn custodian_uid(&self, service: Service) -> Result<u32> {
         if service == Service::Gateway {
@@ -493,15 +534,19 @@ pub struct Access {
     pub authorization: Zeroizing<String>,
 }
 impl Access {
-    /// Read the operator's credential for `service`. Only the installed operator account, or
-    /// root, can.
+    /// Read the credential for `service` of the installed operator account or of the person's. Only
+    /// that account, or root, can.
     pub fn load(service: Service) -> Result<Self> {
         let installation = Installation::for_service()?;
         let server_uid = installation.service_uid(service)?;
         let mut authorization = Zeroizing::new(String::new());
-        File::open(operator_file(service))?
-            .take(4096)
-            .read_to_string(&mut authorization)?;
+        let file = match File::open(operator_file(service)) {
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                File::open(person_file(service)).map_err(|_| error)?
+            }
+            opened => opened?,
+        };
+        file.take(4096).read_to_string(&mut authorization)?;
         Ok(Self {
             socket: service.api_socket(),
             server_uid,
@@ -513,6 +558,9 @@ impl Access {
 
 pub(super) fn operator_file(service: Service) -> PathBuf {
     Path::new(OPERATOR).join(format!("{}.authorization", service.name()))
+}
+pub(super) fn person_file(service: Service) -> PathBuf {
+    Path::new(OPERATOR).join(format!("{}.person", service.name()))
 }
 pub(crate) fn credential_file(service: Service, name: &str) -> PathBuf {
     Path::new(CREDENTIALS).join(format!("{}.{name}", service.name()))

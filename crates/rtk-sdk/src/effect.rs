@@ -3009,6 +3009,10 @@ fn check_confirmation_posture(
     confirmation: &rtk_proto::CeremonyConfirmation,
     signed: &Signed<crate::MemberPosture>,
 ) -> Result<()> {
+    if confirmation.channel != rtk_proto::CeremonyChannel::SeparateDevice {
+        let at = confirmation.confirmed_at;
+        return crate::ceremony::separated_by(ctx, principal, confirmation, at).map(drop);
+    }
     let posture = crate::posture::presented(
         ctx,
         signed,

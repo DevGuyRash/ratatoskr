@@ -3048,6 +3048,7 @@ fn a_device_whose_recovery_met_an_objection_names_no_custodian() {
             statement_key: key.verifying_key(),
             earlier: Vec::new(),
             conformance: [9; 32],
+            apart: None,
         };
         IdentityEvent::Record(IdentityRecord::Custodian(
             Signed::sign(statement, key).unwrap(),

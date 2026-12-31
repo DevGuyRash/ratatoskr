@@ -121,6 +121,8 @@ pub(crate) mod secret_state;
 #[cfg(all(any(unix, windows), feature = "notify"))]
 pub(crate) mod secret_use;
 #[cfg(any(unix, windows))]
+pub mod security_key;
+#[cfg(any(unix, windows))]
 pub mod server;
 pub mod service;
 pub mod succession;

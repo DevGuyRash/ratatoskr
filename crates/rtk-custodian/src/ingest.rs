@@ -1590,7 +1590,7 @@ pub(crate) fn activates(
         .iter()
         .any(|clause| clause.class == UseClass::Mediated(MraClass::Mra4));
     confirmed.decision == rtk_proto::CeremonyDecision::Confirm
-        && confirmed.channel != rtk_proto::CeremonyChannel::SharedShell
+        && confirmed.channel == rtk_proto::CeremonyChannel::SeparateDevice
         && (confirmed.rendered == activation_grant_digest(policy, grants)
             || !pass_through
                 && policy

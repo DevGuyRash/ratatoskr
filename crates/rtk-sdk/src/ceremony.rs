@@ -20,8 +20,8 @@ use rtk_proto::{
     CeremonyDecision, Proposal, Signed,
 };
 use rtk_types::{
-    ClientClass, DeviceId, Generation, KeyCustody, Outcome, PrincipalId, ProposalId, RequestId,
-    SpaceId, Timestamp,
+    ClientClass, ControllerSeparation, DeviceId, Generation, KeyCustody, Outcome, PrincipalId,
+    ProposalId, RequestId, SpaceId, Timestamp,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -358,6 +358,9 @@ pub enum CeremonyLabel {
     Separated,
     /// Confirmed from a shell on a CC-3 host: "without a separated confirmation".
     WithoutSeparatedConfirmation,
+    /// Likewise, and a security key shows that somebody was there. An agent may have changed what
+    /// they were shown (§25 B3).
+    WithoutSeparatedConfirmationButPresent,
 }
 
 /// Whether a decision accepts a confirmation without a separated channel.
@@ -987,7 +990,8 @@ pub(crate) fn require_once(
 
 /// Check the four completion conditions (INV-CER-8) for a confirmation of `proposal` signed by a
 /// device of the proposal's principal, another member. It reads the channel as the confirmation
-/// names it. This endpoint's own decisions are judged by [`complete_own`], which does not.
+/// names it, and accepts no security key: this caller has neither the person's controllers nor where
+/// their agents run. This endpoint's own decisions are judged by [`complete_own`], which reads both.
 pub fn complete(
     proposal: &Proposal,
     confirmation: &Signed<CeremonyConfirmation>,
@@ -995,13 +999,28 @@ pub fn complete(
     separation: Separation,
     now: Timestamp,
 ) -> Result<CeremonyLabel> {
-    complete_with(proposal, confirmation, devices, separation, now, None)
+    let worth = match confirmation.statement.channel {
+        CeremonyChannel::SeparateDevice => ControllerSeparation::Cc1,
+        CeremonyChannel::HardwareAuthenticator(_) | CeremonyChannel::SharedShell => {
+            ControllerSeparation::Cc3
+        }
+    };
+    complete_with(
+        proposal,
+        confirmation,
+        devices,
+        worth,
+        separation,
+        now,
+        None,
+    )
 }
 
 fn complete_with(
     proposal: &Proposal,
     confirmation: &Signed<CeremonyConfirmation>,
     devices: &DeviceSet,
+    worth: ControllerSeparation,
     separation: Separation,
     now: Timestamp,
     local: Option<&Ctx<'_>>,
@@ -1021,29 +1040,132 @@ fn complete_with(
     if devices.principal() != proposal.principal {
         return Err(SdkError::Outcome(Outcome::PolicyDenied));
     }
-    decided(proposal, confirmed, separation, now)
+    decided(proposal, confirmed, worth, separation, now)
+}
+
+/// What the channel of `confirmed`, a confirmation of `principal`, is worth at `at`. A separate device
+/// is taken at its word here ([`separated_by`] is not).
+pub(crate) fn worth(
+    ctx: &Ctx<'_>,
+    principal: PrincipalId,
+    confirmed: &CeremonyConfirmation,
+    at: Timestamp,
+) -> Result<ControllerSeparation> {
+    match confirmed.channel {
+        CeremonyChannel::SeparateDevice => Ok(ControllerSeparation::Cc1),
+        CeremonyChannel::HardwareAuthenticator(_) => touched(ctx, principal, confirmed, at),
+        CeremonyChannel::SharedShell => Ok(ControllerSeparation::Cc3),
+    }
+}
+
+/// [`complete`] for a confirmation whose channel is known to be `worth` that.
+pub(crate) fn complete_as(
+    proposal: &Proposal,
+    confirmation: &Signed<CeremonyConfirmation>,
+    devices: &DeviceSet,
+    worth: ControllerSeparation,
+    now: Timestamp,
+) -> Result<CeremonyLabel> {
+    complete_with(
+        proposal,
+        confirmation,
+        devices,
+        worth,
+        Separation::Required,
+        now,
+        None,
+    )
+}
+
+/// What a confirmation is worth that a person of `principal` gave by touching a security key, as it
+/// stood at `at` (§20.1, §25 B3). Refused if no key that is their controller signed exactly it.
+fn touched(
+    ctx: &Ctx<'_>,
+    principal: PrincipalId,
+    confirmed: &CeremonyConfirmation,
+    at: Timestamp,
+) -> Result<ControllerSeparation> {
+    let set = match crate::identity_journal::set_in_force(ctx.tx, principal)? {
+        Some(set) => set,
+        None => crate::facts::load(ctx.tx, principal)?
+            .and_then(|facts| facts.credential.statement.controller_set)
+            .ok_or(SdkError::Outcome(Outcome::PolicyDenied))?,
+    };
+    // A key that was lost and taken back confirms nothing any more, whatever date it was given.
+    let mut bindings = crate::identity_bindings::live(ctx, principal)?;
+    bindings.retain(|binding| binding.revocation().is_none());
+    rtk_identity::verify_presence(
+        &set,
+        principal,
+        confirmed,
+        &bindings,
+        at,
+        at,
+        crate::facts::marks(ctx.tx)?
+            .kt_at
+            .unwrap_or(Timestamp::from_millis(0)),
+        ctx.bounds()?.kt_max_staleness(),
+        Some(ctx.inner.webauthn()),
+    )?;
+    let (records, _) = crate::identity_journal::custody(ctx, principal)?;
+    let worth = records.touch_separation(confirmed.device);
+    rtk_env::log::note!(
+        Info,
+        rtk_env::log::Step::Admission,
+        "a security key signed this confirmation: it is separate only where no agent reaches the person's session",
+        principal,
+        device = confirmed.device,
+        separate = worth != ControllerSeparation::Cc3
+    );
+    Ok(worth)
+}
+
+/// On which channel `confirmed` separates the decision of `principal` from their agents, or
+/// `separation-required` where it does not.
+pub(crate) fn separated_by(
+    ctx: &Ctx<'_>,
+    principal: PrincipalId,
+    confirmed: &CeremonyConfirmation,
+    at: Timestamp,
+) -> Result<ControllerSeparation> {
+    let refused = SdkError::Outcome(Outcome::SeparationRequired);
+    match &confirmed.channel {
+        CeremonyChannel::SeparateDevice => {
+            separated_device(ctx, principal, confirmed.device)?;
+            Ok(ControllerSeparation::Cc1)
+        }
+        CeremonyChannel::HardwareAuthenticator(_) => {
+            match touched(ctx, principal, confirmed, at)? {
+                ControllerSeparation::Cc3 => Err(refused),
+                separated => Ok(separated),
+            }
+        }
+        CeremonyChannel::SharedShell => Err(refused),
+    }
 }
 
 /// The conditions of [`complete`] beside whose device signed it.
 fn decided(
     proposal: &Proposal,
     confirmed: &CeremonyConfirmation,
+    worth: ControllerSeparation,
     separation: Separation,
     now: Timestamp,
 ) -> Result<CeremonyLabel> {
     if confirmed.rendered != render(proposal)?.digest {
         return Err(SdkError::Outcome(Outcome::PolicyDenied));
     }
-    confirmed_in_form(proposal, confirmed, separation, now)
+    confirmed_in_form(proposal, confirmed, worth, separation, now)
 }
 
 /// The conditions of [`complete`] that the proposal and what was confirmed decide by themselves, alike
-/// in every build: it confirms exactly this proposal, in time, over a channel that `separation`
-/// accepts. Not whose device signed it, and not the words the person was shown. Those are this
+/// in every build: it confirms exactly this proposal, in time, over a channel that is `worth` what
+/// `separation` accepts. Not whose device signed it, and not the words the person was shown. Those are this
 /// build's, so members that compared them would part from each other with the next wording.
 pub(crate) fn confirmed_in_form(
     proposal: &Proposal,
     confirmed: &CeremonyConfirmation,
+    worth: ControllerSeparation,
     separation: Separation,
     now: Timestamp,
 ) -> Result<CeremonyLabel> {
@@ -1059,14 +1181,15 @@ pub(crate) fn confirmed_in_form(
     if confirmed.decision != CeremonyDecision::Confirm {
         return Err(SdkError::Outcome(Outcome::DeclinedByRecipientPolicy));
     }
-    match (confirmed.channel, separation) {
-        (CeremonyChannel::SeparateDevice | CeremonyChannel::HardwareAuthenticator, _) => {
-            Ok(CeremonyLabel::Separated)
-        }
-        (CeremonyChannel::SharedShell, Separation::Labeled) => {
-            Ok(CeremonyLabel::WithoutSeparatedConfirmation)
-        }
-        (CeremonyChannel::SharedShell, Separation::Required) => {
+    match (worth, separation) {
+        (ControllerSeparation::Cc1 | ControllerSeparation::Cc2, _) => Ok(CeremonyLabel::Separated),
+        (ControllerSeparation::Cc3, Separation::Labeled) => Ok(match confirmed.channel {
+            CeremonyChannel::HardwareAuthenticator(_) => {
+                CeremonyLabel::WithoutSeparatedConfirmationButPresent
+            }
+            _ => CeremonyLabel::WithoutSeparatedConfirmation,
+        }),
+        (ControllerSeparation::Cc3, Separation::Required) => {
             Err(SdkError::Outcome(Outcome::SeparationRequired))
         }
     }
@@ -1091,11 +1214,12 @@ pub(crate) fn complete_own(
         proposal,
         confirmation,
         &devices,
+        worth(ctx, principal, &confirmation.statement, ctx.now)?,
         separation,
         ctx.now,
         Some(ctx),
     )?;
-    if label == CeremonyLabel::Separated {
+    if confirmation.statement.channel == CeremonyChannel::SeparateDevice {
         separated_device(ctx, principal, confirmation.statement.device)?;
     }
     Ok(label)

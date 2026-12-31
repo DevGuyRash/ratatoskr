@@ -374,8 +374,10 @@ pub(crate) fn verify_material_signature<T: serde::Serialize>(
             )
         }
         (KeyMaterial::Passkey { .. }, ControllerSignature::WebAuthn { .. }) => {
-            let verifier = verifier.ok_or(IdentityError::PolicyInputStale)?;
-            Ok(crate::external::verify_webauthn(verifier, key, class, value, signature).is_ok())
+            match crate::external::verify_webauthn(verifier, key, class, value, signature) {
+                Err(IdentityError::WebAuthnUnavailable) => Err(IdentityError::PolicyInputStale),
+                verified => Ok(verified.is_ok()),
+            }
         }
         _ => Ok(false),
     }
@@ -1223,7 +1225,52 @@ pub fn default_org_managed_set(
     Ok(set)
 }
 
-/// Returns the typed F1 result for a human-required approval by one key.
+/// Check that the authenticator which `confirmed` names signed exactly that confirmation (§20.1
+/// condition 1): it holds a key of `set`, the controllers of `principal` in force, bound to that role
+/// and of a kind that signs only with a person at it. It proves somebody was there, and nothing
+/// about what they were shown ([`crate::CustodyRecords::touch_separation`]).
+#[allow(clippy::too_many_arguments)]
+pub fn verify_presence(
+    set: &WireControllerSet,
+    principal: PrincipalId,
+    confirmed: &CeremonyConfirmation,
+    bindings: &[ExternalRoleBinding],
+    now: Timestamp,
+    sequenced: impl Into<JournalPoint>,
+    kt_head_at: Timestamp,
+    kt_max_staleness: DurationMs,
+    verifier: Option<&dyn crate::WebAuthnVerifier>,
+) -> Result<(), IdentityError> {
+    let CeremonyChannel::HardwareAuthenticator(presence) = &confirmed.channel else {
+        return Err(IdentityError::SeparationRequired);
+    };
+    let key = set
+        .keys()
+        .iter()
+        .find(|key| key.id().is_ok_and(|id| id == presence.key))
+        .filter(|key| crate::separation::needs_a_person(key))
+        .ok_or(IdentityError::PolicyDenied)?;
+    if verify_controller_material(
+        key,
+        &presence.signature,
+        principal,
+        rtk_proto::sign::classes::CEREMONY_PRESENCE,
+        &confirmed.presence_statement(),
+        bindings,
+        now,
+        sequenced.into(),
+        kt_head_at,
+        kt_max_staleness,
+        verifier,
+    )? {
+        Ok(())
+    } else {
+        Err(IdentityError::SignatureInvalid)
+    }
+}
+
+/// Returns the typed F1 result for a human-required approval by one key. A touch of a security key is
+/// not judged here: this caller has neither the person's controllers nor where their agents run.
 pub fn require_human_separation(
     confirmation: Option<&Signed<CeremonyConfirmation>>,
     device_set: Option<&DeviceSet>,
@@ -1261,7 +1308,8 @@ pub fn require_human_separation(
     }
     match confirmed.channel {
         CeremonyChannel::SeparateDevice => Ok(ControllerSeparation::Cc1),
-        CeremonyChannel::HardwareAuthenticator => Ok(ControllerSeparation::Cc2),
-        CeremonyChannel::SharedShell => Err(IdentityError::SeparationRequired),
+        CeremonyChannel::HardwareAuthenticator(_) | CeremonyChannel::SharedShell => {
+            Err(IdentityError::SeparationRequired)
+        }
     }
 }

@@ -403,7 +403,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             .await?
             .ok_or_else(missing)?;
         if human.enrollment.credential.statement.kind != rtk_proto::PrincipalKind::Human
-            || c.channel == CeremonyChannel::SharedShell
+            || c.channel != CeremonyChannel::SeparateDevice
         {
             return Err(Error::Refused(Outcome::SeparationRequired));
         }

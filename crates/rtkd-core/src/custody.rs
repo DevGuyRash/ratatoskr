@@ -956,6 +956,9 @@ enum Command {
 pub struct CustodianInfo {
     pub identity: CustodianIdentity,
     pub conformance: rtk_proto::Signed<rtk_custodian::ConformanceStatement>,
+    /// Its word that no agent reaches the session of the person who decides here, where an
+    /// administrator installed it so.
+    pub apart: Option<rtk_proto::Signed<rtk_identity::AgentsApart>>,
     /// Whether veiled uses can run in this custodian's T-CELL (§7.11).
     pub t_cell: rtk_custodian::TCellStatus,
     /// The cores its L cells run on, which no E cell may run on (§7.11 T-CELL).
@@ -2115,6 +2118,8 @@ impl RemoteCustodian {
         Ok(CustodianInfo {
             identity: seen.identity,
             conformance: seen.statement,
+            // Where the agents of this computer are is nothing another one can see.
+            apart: None,
             t_cell: rtk_custodian::TCellStatus::Unavailable {
                 reason: "T-CELL unavailable: veiled cells run beside a custodian on this host, and this daemon's custodian is remote".to_owned(),
             },
@@ -2333,6 +2338,7 @@ fn describe(custodian: &Custodian) -> Result<CustodianInfo> {
     Ok(CustodianInfo {
         identity: custodian.identity(),
         conformance: custodian.statement().map_err(domain)?,
+        apart: None,
         t_cell: custodian.t_cell(),
         cell_cores: custodian.cell_cores(),
     })
@@ -2420,7 +2426,23 @@ impl Calls {
 
     async fn answer_inner(&self, command: Result<Command>, bytes: &[u8]) -> Result<Answer> {
         Ok(match command {
-            Ok(Command::Describe) => Answer::Description(Box::new((*self.info()).clone())),
+            Ok(Command::Describe) => {
+                let mut info = (*self.info()).clone();
+                #[cfg(any(
+                    target_os = "linux",
+                    target_os = "macos",
+                    target_os = "freebsd",
+                    windows
+                ))]
+                if self
+                    .installed
+                    .as_ref()
+                    .is_some_and(|installed| installed.agents_apart())
+                {
+                    info.apart = self.custodian.agents_apart().ok();
+                }
+                Answer::Description(Box::new(info))
+            }
             Ok(Command::Provision {
                 principal,
                 device,

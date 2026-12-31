@@ -69,6 +69,15 @@ pub struct ApiCaller {
     /// The kernel names root as the peer. Only an installed service admits it beside its
     /// operator (§17.5): whoever elevated is not one of the operator's agents.
     pub administrator: bool,
+    /// The kernel names the account that the installation keeps for the person alone, which none of
+    /// their agents runs under (§12.9).
+    pub person: bool,
+}
+
+/// Whether the person's own account makes the call this task serves, on an installed service's
+/// socket.
+pub(crate) fn by_the_person() -> bool {
+    CALLER.try_with(|caller| caller.person).unwrap_or(false)
 }
 
 /// Whether root itself makes the call this task serves, on an installed service's socket.
@@ -1491,6 +1500,16 @@ impl crate::ops::DispatchContext {
     ) -> Result<Value> {
         let runtime = self.shell_principal(caller).await?;
         let operation = rtk_api::OperationId::Confirm;
+        if let Some(crate::ceremony::KeyAnswer::Touched(touched)) = &decision.key {
+            let confirmation = CALLER
+                .scope(
+                    caller,
+                    crate::ceremony::confirm_by_key(&runtime, proposal, touched, decision.decline),
+                )
+                .await?;
+            return self.confirm_as(caller, proposal, &confirmation).await;
+        }
+        let by_key = decision.key.is_some();
         let Some(code) = decision.code else {
             let (rendered, code) = crate::ceremony::shown(&runtime, proposal).await?;
             // What is signed names these people by their IDs. The person reads beside it who they are.
@@ -1504,6 +1523,10 @@ impl crate::ops::DispatchContext {
                     who.push_str("Local hints only (not covered by the code). Verify the IDs independently.\n");
                 }
                 who.push_str(&format!("  {is}.\n"));
+            }
+            if by_key {
+                let shown = crate::ceremony::show_for_key(&runtime, proposal, who).await?;
+                return serde_json::to_value(shown).map_err(|_| Error::malformed("decision"));
             }
             if !who.is_empty() {
                 who.push_str("\nDecision covered by the code:\n");
@@ -1519,15 +1542,41 @@ impl crate::ops::DispatchContext {
         };
         let confirmation =
             crate::ceremony::confirm_in_shell(&runtime, proposal, &code, decision.decline).await?;
+        self.confirm_as(caller, proposal, &confirmation).await
+    }
+    /// Carry out what a person confirmed on this computer.
+    async fn confirm_as(
+        self: Arc<Self>,
+        caller: ApiCaller,
+        proposal: rtk_types::ProposalId,
+        confirmation: &rtk_proto::Signed<rtk_proto::CeremonyConfirmation>,
+    ) -> Result<Value> {
+        let operation = rtk_api::OperationId::Confirm;
         let request = rtk_api::Request::Confirm(rtk_api::dto::ConfirmRequest {
             proposal,
             confirmation: Some(
-                rtk_api::dto::Rce::new(&confirmation)
+                rtk_api::dto::Rce::new(confirmation)
                     .map_err(|_| Error::malformed("ceremony confirmation"))?,
             ),
             secret_grants: Vec::new(),
         });
         crate::ops::dispatch_with_caller(Some(caller), operation, request, self).await
+    }
+    /// Take a step of making security keys the controllers of the installation's own principal.
+    pub async fn key_step(
+        &self,
+        caller: ApiCaller,
+        step: crate::security_key::KeyStep,
+    ) -> Result<Value> {
+        if !self.agents.is_owner(caller.token).await {
+            return Err(Error::denied(
+                "the owner of this installation enrolls a security key, not an agent",
+            ));
+        }
+        let runtime = self.endpoint()?;
+        CALLER
+            .scope(caller, crate::security_key::enroll::step(&runtime, step))
+            .await
     }
     pub async fn named_agent(
         &self,
@@ -1614,6 +1663,14 @@ pub trait ApiExecutor: Send + Sync + 'static {
     ) -> impl Future<Output = Result<Value>> + Send {
         async { Err(Error::denied("shell decisions")) }
     }
+    /// A step of making security keys the controllers (`rtk enroll --security-key`).
+    fn key_step(
+        &self,
+        _caller: ApiCaller,
+        _step: crate::security_key::KeyStep,
+    ) -> impl Future<Output = Result<Value>> + Send {
+        async { Err(Error::denied("security key enrollment")) }
+    }
     fn decide_in_shell(
         &self,
         _caller: ApiCaller,
@@ -1662,6 +1719,8 @@ struct Shared<E> {
     tokens: TokenRegistry,
     shutdown: CancellationToken,
     uid: u32,
+    /// The account an installed service keeps for the person alone.
+    person: Option<u32>,
 }
 struct Connection<E> {
     mcp: Arc<tokio::sync::Mutex<Option<mcp::Grant>>>,
@@ -1669,6 +1728,8 @@ struct Connection<E> {
     guard: Option<Arc<LoopbackHttpGuard>>,
     /// Root, asking an installed service of somebody else's account.
     administrator: bool,
+    /// The account an installed service keeps for the person alone.
+    person: bool,
     /// The confined delegate whose own listener this connection came through.
     door: Option<Arc<Live>>,
     /// Closes the connection when the delegate that uses it ends.
@@ -1681,6 +1742,7 @@ impl<E> Connection<E> {
             shared,
             guard,
             administrator: false,
+            person: false,
             door: None,
             delegate: Arc::new(watch::channel(None).0),
         }
@@ -1693,6 +1755,7 @@ impl<E> Clone for Connection<E> {
             mcp: self.mcp.clone(),
             guard: self.guard.clone(),
             administrator: self.administrator,
+            person: self.person,
             door: self.door.clone(),
             delegate: self.delegate.clone(),
         }
@@ -1737,10 +1800,20 @@ impl<E: ApiExecutor> LocalApi<E> {
     ) -> Result<Self> {
         let socket = socket.as_ref();
         let local = PeerListener::bind(socket, expected_uid).await?;
-        Self::serving(local, socket, expected_uid, tokens, executor, loopback).await
+        Self::serving(
+            local,
+            socket,
+            expected_uid,
+            None,
+            tokens,
+            executor,
+            loopback,
+        )
+        .await
     }
-    /// The API of an installed service (§17.5): for `operator`'s account, and for root, whom a
-    /// caller is only by an elevation the operator's agents cannot make.
+    /// The API of an installed service (§17.5): for `operator`'s account, for root, whom a caller is
+    /// only by an elevation the operator's agents cannot make, and for the account the person keeps
+    /// to themselves, if the installation names one.
     #[cfg(any(
         target_os = "linux",
         target_os = "macos",
@@ -1750,18 +1823,24 @@ impl<E: ApiExecutor> LocalApi<E> {
     pub async fn bind_installed(
         socket: impl AsRef<FsPath>,
         operator: u32,
+        person: Option<u32>,
         tokens: TokenRegistry,
         executor: Arc<E>,
         loopback: &LoopbackConfig,
     ) -> Result<Self> {
         let socket = socket.as_ref();
-        let local = PeerListener::bind_for(socket, &[operator, rtk_ipc::ADMINISTRATORS]).await?;
-        Self::serving(local, socket, operator, tokens, executor, loopback).await
+        let admitted: Vec<_> = [operator, rtk_ipc::ADMINISTRATORS]
+            .into_iter()
+            .chain(person)
+            .collect();
+        let local = PeerListener::bind_for(socket, &admitted).await?;
+        Self::serving(local, socket, operator, person, tokens, executor, loopback).await
     }
     async fn serving(
         local: PeerListener,
         socket: &FsPath,
         expected_uid: u32,
+        person: Option<u32>,
         tokens: TokenRegistry,
         executor: Arc<E>,
         loopback: &LoopbackConfig,
@@ -1798,6 +1877,7 @@ impl<E: ApiExecutor> LocalApi<E> {
                 tokens,
                 shutdown: CancellationToken::new(),
                 uid: expected_uid,
+                person,
             }),
         })
     }
@@ -1837,6 +1917,7 @@ impl<E: ApiExecutor> LocalApi<E> {
                             let mut state = Connection::new(self.shared.clone(), None);
                             state.administrator = peer.uid == rtk_ipc::ADMINISTRATORS
                                 && self.shared.uid != rtk_ipc::ADMINISTRATORS;
+                            state.person = self.shared.person == Some(peer.uid);
                             tasks.spawn(rtk_env::log::task(rtk_env::log::Step::Listener,connection(socket, state)));
                         }
                         Err(rtk_ipc::IpcError::PeerUidMismatch { .. } | rtk_ipc::IpcError::PeerCredentials(_)) => {},
@@ -2043,6 +2124,7 @@ fn client_routes<E: ApiExecutor>(router: Router<Connection<E>>) -> Router<Connec
         .route("/openapi.json", get(document::<E>))
         .route("/v1/agents", post(mint_agent::<E>))
         .route("/v1/consent-steps", post(consent_step::<E>))
+        .route("/v1/security-key", post(key_step::<E>))
         .route("/v1/decisions/{proposal}", post(decide_in_shell::<E>))
         .route("/v1/agents/named/{name}", post(named_agent::<E>))
         .route("/v1/agents/{principal}/token", post(issue_agent::<E>))
@@ -2128,6 +2210,8 @@ async fn named_agent<E: ApiExecutor>(
             .await,
     )
 }
+/// The signatures of two security keys over a change of the controllers fit in it.
+const SHELL_BODY: usize = 64 * 1024;
 /// Authenticate a request that only a shell of this account makes, and read its small body. No
 /// browser and no loopback client reaches these routes, and the catalogue does not list them.
 async fn from_shell<E: ApiExecutor, T: serde::de::DeserializeOwned>(
@@ -2138,7 +2222,8 @@ async fn from_shell<E: ApiExecutor, T: serde::de::DeserializeOwned>(
     if state.guard.is_some() || caller.frontend.is_some() {
         return Err(StatusCode::FORBIDDEN);
     }
-    let body = tokio::time::timeout(REQUEST_DEADLINE, to_bytes(request.into_body(), 4096)).await;
+    let body =
+        tokio::time::timeout(REQUEST_DEADLINE, to_bytes(request.into_body(), SHELL_BODY)).await;
     let Ok(Ok(bytes)) = body else {
         return Err(StatusCode::BAD_REQUEST);
     };
@@ -2213,6 +2298,57 @@ async fn consent_step<E: ApiExecutor>(
     let taken = state.shared.executor.consent_step(caller, request).await;
     shell_response(operation, None, taken)
 }
+async fn key_step<E: ApiExecutor>(
+    State(state): State<Connection<E>>,
+    request: Request,
+) -> Response {
+    let (caller, step) = match from_shell(&state, request).await {
+        Ok(input) => input,
+        Err(status) => return status.into_response(),
+    };
+    let taken = state.shared.executor.key_step(caller, step).await;
+    shell_response(rtk_api::OperationId::Enroll, None, taken)
+}
+/// Take a step of enrolling a security key over the private local socket.
+pub async fn key_step_locally(
+    socket: &FsPath,
+    uid: u32,
+    token: &rtk_ipc::BearerToken,
+    step: &crate::security_key::KeyStep,
+) -> Result<Value> {
+    shell_post(socket, uid, token, "/v1/security-key", step).await
+}
+/// Make the security keys at `devices`, or those that are plugged in, the controllers of the
+/// installation's principal: the person's side of [`crate::security_key::enroll`].
+pub async fn enroll_security_keys(
+    socket: &FsPath,
+    uid: u32,
+    token: &rtk_ipc::BearerToken,
+    devices: &[String],
+    lost: Option<rtk_proto::ControllerKeyId>,
+) -> Result<Value> {
+    use crate::security_key::{KeyAnswer, KeyStep, credentials, touched};
+    let said = key_step_locally(socket, uid, token, &KeyStep::Held).await?;
+    let Ok(KeyAnswer::Held(held)) = serde_json::from_value(said.clone()) else {
+        return Ok(said);
+    };
+    let plan = KeyStep::Plan {
+        keys: credentials(devices, &held)?,
+        replaces: lost,
+    };
+    let said = key_step_locally(socket, uid, token, &plan).await?;
+    let Ok(KeyAnswer::Plan { plan, touches }) = serde_json::from_value(said.clone()) else {
+        return Ok(said);
+    };
+    let signatures = touched(devices, &touches)?;
+    key_step_locally(socket, uid, token, &KeyStep::Carry { plan, signatures }).await
+}
+/// A statement that a security key signed, to be given to the command that asked for it.
+pub fn signed_statement(signed: &rtk_proto::SignedControllerStatement) -> Result<Value> {
+    let statement =
+        rtk_api::dto::Rce::new(signed).map_err(|_| Error::malformed("controller statement"))?;
+    Ok(serde_json::json!({ "statement": statement }))
+}
 /// Take a step about the consent of the caller's principal over the private local socket.
 pub async fn consent_locally(
     socket: &FsPath,
@@ -2237,7 +2373,7 @@ async fn shell_post(
         path,
         "application/json",
         zeroize::Zeroizing::new(payload),
-        64 * 1024,
+        1024 * 1024,
     )
     .await?;
     if !status.is_success() {
@@ -2363,6 +2499,7 @@ fn authorize<E>(
         token,
         frontend,
         administrator: state.administrator,
+        person: state.person,
     };
     // The token's registry ID may be reused after a restart. Bind staging to the actual
     // authenticated credential without retaining it; scheme capitalization is immaterial.

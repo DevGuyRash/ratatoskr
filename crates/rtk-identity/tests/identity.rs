@@ -744,7 +744,7 @@ fn device_link_requires_a_set_member_and_nonempty_derived_sas() {
         confirmed.confirmation = Signed::sign(
             CeremonyConfirmation {
                 device,
-                channel,
+                channel: channel.clone(),
                 ..confirmation.statement.clone()
             },
             key,

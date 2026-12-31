@@ -2431,7 +2431,7 @@ fn signers(
             .kt_at
             .unwrap_or(Timestamp::from_millis(0)),
         ctx.bounds()?.kt_max_staleness(),
-        ctx.inner.webauthn(),
+        Some(ctx.inner.webauthn()),
     )?)
 }
 

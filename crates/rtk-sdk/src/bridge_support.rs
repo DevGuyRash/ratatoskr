@@ -704,8 +704,10 @@ impl Endpoint {
     pub async fn confirming_device(
         &self,
         principal: PrincipalId,
-        device: rtk_types::DeviceId,
+        confirmation: &rtk_proto::CeremonyConfirmation,
     ) -> Result<(rtk_crypto::VerifyingKey, Timestamp)> {
+        let confirmed = confirmation.clone();
+        let device = confirmed.device;
         self.run(move |ctx| {
             let facts = crate::facts::load(ctx.tx, principal)?
                 .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
@@ -714,7 +716,7 @@ impl Endpoint {
                 .device(device)
                 .filter(|held| held.is_active())
                 .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
-            crate::ceremony::separated_device(ctx, principal, device)?;
+            crate::ceremony::separated_by(ctx, principal, &confirmed, confirmed.confirmed_at)?;
             Ok((held.current_key(), facts.credential.statement.expiry))
         })
         .await

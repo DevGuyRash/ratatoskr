@@ -204,13 +204,14 @@ impl Inner {
         }
     }
 
-    /// The adopted WebAuthn verifier, when the deployment supplied one: passkey assertions are
-    /// verified with it, and without it a passkey's statements and bindings are refused (§4.11).
-    pub(crate) fn webauthn(&self) -> Option<&dyn rtk_identity::WebAuthnVerifier> {
-        self.webauthn.get().map(|verifier| {
-            let verifier: &dyn rtk_identity::WebAuthnVerifier = verifier.as_ref();
-            verifier
-        })
+    /// The adopted WebAuthn verifier the deployment supplied for the passkeys of its relying party.
+    /// Without one their statements and bindings are refused, and only what a security key signed
+    /// for Ratatoskr's own programs is verified (§4.11).
+    pub(crate) fn webauthn(&self) -> &dyn rtk_identity::WebAuthnVerifier {
+        match self.webauthn.get() {
+            Some(verifier) => verifier.as_ref(),
+            None => &rtk_identity::SecurityKeysOnly,
+        }
     }
 
     pub(crate) fn live_key(&self) -> Option<Arc<rtk_crypto::SigningKey>> {

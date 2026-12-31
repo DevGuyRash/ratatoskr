@@ -14,6 +14,20 @@ pub struct ShellDecision {
     pub code: Option<String>,
     #[serde(default)]
     pub decline: bool,
+    /// The person answers with a security key instead of a code.
+    #[serde(default)]
+    pub key: Option<KeyAnswer>,
+}
+
+/// How a person answers with a security key.
+#[cfg(any(unix, windows))]
+#[derive(Clone, Debug, Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum KeyAnswer {
+    /// Hand over what is to be shown and signed.
+    Show,
+    /// What the key signed.
+    Touched(crate::security_key::Touched),
 }
 
 /// What a person has to read before deciding `proposal`, and the code that names exactly it.
@@ -98,7 +112,120 @@ pub(crate) fn comparison(digest: &[u8; 32]) -> String {
 /// What somebody reads before they answer in a shell of this machine: what such an answer is worth
 /// and how to get a separate one (§20.1). `rtk-e2e` finds [`SHARED_LABEL`] in it and in the receipt.
 #[cfg(any(unix, windows))]
-pub(crate) const SHARED_MEANS: &str = "An answer in this shell counts as made without a separated confirmation: any program of your account, an agent too, could give the same one. Whatever asks for a separate confirmation refuses it with `separation-required`. For a separate one, answer on a device of yours that no agent can reach. If you have none, run `rtk enroll --add-device` here and `rtkd device join` on another machine of yours.";
+pub(crate) const SHARED_MEANS: &str = "An answer in this shell counts as made without a separated confirmation: any program of your account, an agent too, could give the same one. Whatever asks for a separate confirmation refuses it with `separation-required`. For a separate one, answer on a device of yours that no agent can reach. If you have none, run `rtk enroll --add-device` here and `rtkd device join` on another machine of yours. Or let your agents use another account of this computer than you do (`sudo rtkd install --system --operator AGENTS --person YOU`) and answer with a security key.";
+
+/// How a person decides apart from their agents, for whoever was told `separation-required`.
+#[cfg(any(unix, windows))]
+const WAYS_OUT: &str = "There are two ways. On a second device: `rtk enroll --add-device` here, `rtkd device join` there, and then `rtkd device confirm` there. On this computer with a security key: `sudo rtkd install --system --operator AGENTS --person YOU` keeps your agents in another account than yours, and `rtk enroll --security-key` in yours makes the key your controller";
+
+/// What the touch of a security key is worth here, for whoever is asked for one (§25 B3).
+#[cfg(any(unix, windows))]
+pub(crate) async fn touch_means(
+    runtime: &crate::endpoint::EndpointRuntime,
+) -> crate::Result<String> {
+    let worth = runtime
+        .endpoint()
+        .touch_separation()
+        .await
+        .map_err(crate::ops::domain)?;
+    Ok(if worth == ControllerSeparation::Cc3 {
+        format!(
+            "A touch counts here as made {SHARED_LABEL}. It shows that somebody was there. It does not show what they read, because an agent of your account can change what this screen shows. An approval that needs a person refuses it. {WAYS_OUT}."
+        )
+    } else {
+        "A touch counts here as your own decision, apart from your agents: this installation keeps them out of your account. Touch the key only in your own session. What asks for it in the account of your agents can show you one thing and have another signed.".to_owned()
+    })
+}
+
+/// Hand `proposal` to the person's session, which shows it and asks their security key.
+#[cfg(any(unix, windows))]
+pub(crate) async fn show_for_key(
+    runtime: &crate::endpoint::EndpointRuntime,
+    proposal: ProposalId,
+    who: String,
+) -> crate::Result<crate::security_key::Shown> {
+    let malformed = |_| crate::Error::malformed("decision");
+    let endpoint = runtime.endpoint();
+    let (rendered, _) = shown(runtime, proposal).await?;
+    let set = endpoint
+        .controller_set()
+        .await
+        .map_err(crate::ops::domain)?;
+    let keys = set
+        .keys()
+        .iter()
+        .filter(|key| matches!(key, rtk_proto::KeyMaterial::Passkey { .. }))
+        .map(|key| rtk_api::dto::Rce::new(key).map_err(malformed))
+        .collect::<crate::Result<_>>()?;
+    Ok(crate::security_key::Shown {
+        proposal: rtk_api::dto::Rce::new(&rendered.proposal).map_err(malformed)?,
+        who,
+        worth: touch_means(runtime).await?,
+        device: runtime.device(),
+        at: endpoint.now(),
+        keys,
+    })
+}
+
+/// Sign, as this device, what a person decided by touching a security key. Every endpoint checks the
+/// key's own signature in it and judges what it is worth; what is said here is only sooner.
+#[cfg(any(unix, windows))]
+pub(crate) async fn confirm_by_key(
+    runtime: &crate::endpoint::EndpointRuntime,
+    proposal: ProposalId,
+    touched: &crate::security_key::Touched,
+    decline: bool,
+) -> crate::Result<rtk_proto::Signed<rtk_proto::CeremonyConfirmation>> {
+    // In the agents' own account they choose what the person sees before the touch.
+    if runtime.is_installed() && !crate::api::by_the_person() {
+        return Err(crate::Error::refused(
+            Outcome::SeparationRequired,
+            "on a system install a security key answers only from the account the installation names for the person",
+        ));
+    }
+    let (rendered, _) = shown(runtime, proposal).await?;
+    let decision = rtk_sdk::proposal_decision(&rendered.proposal).map_err(crate::ops::domain)?;
+    if let Some(who) = decided_elsewhere(&decision) {
+        return Err(crate::Error::refused(Outcome::SeparationRequired, who));
+    }
+    if !decline
+        && matches!(decision, rtk_sdk::TypedDecision::HumanApproval(_))
+        && runtime
+            .endpoint()
+            .touch_separation()
+            .await
+            .map_err(crate::ops::domain)?
+            == ControllerSeparation::Cc3
+    {
+        return Err(crate::Error::Explained {
+            outcome: Outcome::SeparationRequired,
+            reason: format!(
+                "an approval that needs a person refuses a touch on this computer: an agent of your account can change what you were shown. {WAYS_OUT}"
+            ),
+        });
+    }
+    let presence = touched
+        .presence
+        .decode()
+        .map_err(|_| crate::Error::malformed("security key signature"))?;
+    rtk_proto::Signed::sign(
+        rtk_proto::PresenceStatement {
+            proposal,
+            class: rendered.proposal.class,
+            decision: if decline {
+                rtk_proto::CeremonyDecision::Decline
+            } else {
+                rtk_proto::CeremonyDecision::Confirm
+            },
+            rendered: rendered.digest,
+            device: runtime.device(),
+            confirmed_at: touched.confirmed_at,
+        }
+        .confirmed_with(presence),
+        &crate::second_device::device_key(runtime)?,
+    )
+    .map_err(crate::ops::domain)
+}
 
 /// Why the caller of this shell cannot decide here, whatever the decision. An agent has no decision
 /// to make: its controller answers for it.
@@ -110,7 +237,7 @@ async fn nobody_decides_here(
     // too (§17.5): this shell is nobody's own channel there.
     if runtime.is_installed() {
         return Ok(Some(
-            "on a system install the person decides on their own device: use `rtkd device confirm` there",
+            "on a system install the person decides on their own device, with `rtkd device confirm` there, or with their security key from the account the installation names for them, with `rtk --service endpoint confirm PROPOSAL --security-key`",
         ));
     }
     let identity = runtime
@@ -179,7 +306,10 @@ pub(crate) async fn confirm_in_shell(
     }
     // No space and no organization can let an approval that needs a person be given here (§25 F1).
     if !decline && matches!(decision, rtk_sdk::TypedDecision::HumanApproval(_)) {
-        return Err(refused(APPROVES_ELSEWHERE));
+        return Err(crate::Error::Explained {
+            outcome: Outcome::SeparationRequired,
+            reason: format!("{APPROVES_ELSEWHERE}. {WAYS_OUT}"),
+        });
     }
     if !code.trim().eq_ignore_ascii_case(&expected) {
         return Err(crate::Error::denied(

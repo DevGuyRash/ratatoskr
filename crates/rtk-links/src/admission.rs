@@ -355,10 +355,7 @@ pub fn verify_ceremony(
         || c.confirmed_at < proposal.created_at
         || c.confirmed_at >= proposal.expiry
         || c.rendered != rtk_proto::rendered_digest(proposal, &rendered)?
-        || !matches!(
-            c.channel,
-            CeremonyChannel::SeparateDevice | CeremonyChannel::HardwareAuthenticator
-        )
+        || c.channel != CeremonyChannel::SeparateDevice
     {
         return Err(not_admitted());
     }

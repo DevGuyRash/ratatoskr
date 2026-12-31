@@ -17,7 +17,7 @@ smime = ["rtk-crypto/smime"]
 [dependencies]
 rtk-types.workspace = true
 rtk-codec.workspace = true
-rtk-crypto = { workspace = true, features = ["sshsig"] }
+rtk-crypto = { workspace = true, features = ["sshsig", "webauthn"] }
 rtk-proto.workspace = true
 serde.workspace = true
 serde_bytes.workspace = true

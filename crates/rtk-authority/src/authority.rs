@@ -1045,10 +1045,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             || confirmed.confirmed_at >= proposal.expiry
             || now >= proposal.expiry
             || proposal.created_at < record.ticket.issued_at
-            || !matches!(
-                confirmed.channel,
-                CeremonyChannel::SeparateDevice | CeremonyChannel::HardwareAuthenticator
-            )
+            || confirmed.channel != CeremonyChannel::SeparateDevice
             || confirmed.rendered != rendered_digest(&proposal, &value.render())?
             || value.working_controller == value.recovery_controller
             || [

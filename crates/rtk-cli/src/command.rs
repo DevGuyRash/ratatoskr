@@ -530,8 +530,15 @@ pub struct ConfirmArgs {
     #[arg(long, requires = "proposal")]
     pub code: Option<String>,
     /// Decline instead of confirming.
-    #[arg(long, requires = "code")]
+    #[arg(long)]
     pub decline: bool,
+    /// Show the decision and answer it by touching your security key, which `rtk enroll
+    /// --security-key` made your controller.
+    #[arg(long, requires = "proposal", conflicts_with = "code")]
+    pub security_key: bool,
+    /// The security key's device, as `fido2-token -L` lists it, where more than one is plugged in.
+    #[arg(long, value_name = "DEVICE", requires = "security_key")]
+    pub key_device: Vec<String>,
     #[arg(long = "args", conflicts_with = "proposal")]
     pub args: Option<String>,
 }
@@ -721,6 +728,16 @@ pub struct EnrollArgs {
     /// With `--admit-device`: the code the second device shows.
     #[arg(long, requires = "admit_device")]
     pub code: Option<String>,
+    /// Make the security keys that are plugged in the controllers of this principal, in the place of
+    /// the keys on this computer. Again: renew them, add a second one, or finish what had to wait.
+    #[arg(long, conflicts_with_all = ["add_device", "admit_device", "device_code", "poll_device_code", "new_device", "issue_ticket", "ticket", "args"])]
+    pub security_key: bool,
+    /// The security keys' devices, as `fido2-token -L` lists them, where others are plugged in too.
+    #[arg(long, value_name = "DEVICE", requires = "security_key")]
+    pub key_device: Vec<String>,
+    /// The security key you lost, as `rtk controller get` names it: the new one takes its place.
+    #[arg(long, value_name = "KEY", requires = "security_key")]
+    pub lost_key: Option<String>,
     /// Enroll this workspace as a new device of an existing principal (§4.4); `--args` carries
     /// the step of the out-of-band device link.
     #[arg(long)]
@@ -2365,6 +2382,26 @@ fn enroll_invocation(args: &EnrollArgs) -> Result<Invocation, SurfaceError> {
             serde_json::to_vec(&request).map_err(|_| SurfaceError::Malformed)?,
         );
         invocation.uploads = uploads;
+        return Ok(invocation);
+    }
+    if args.security_key {
+        let lost = args
+            .lost_key
+            .as_deref()
+            .map(|key| {
+                data_encoding::HEXLOWER_PERMISSIVE
+                    .decode(key.as_bytes())
+                    .ok()
+                    .and_then(|key| key.try_into().ok())
+                    .map(rtk_proto::ControllerKeyId::from_bytes)
+                    .ok_or(SurfaceError::Malformed)
+            })
+            .transpose()?;
+        let mut invocation = Invocation::new(OperationId::Enroll, Vec::new());
+        invocation.decision = Some(crate::session::Decision::Keys {
+            devices: args.key_device.clone(),
+            lost,
+        });
         return Ok(invocation);
     }
     let bare =
@@ -4133,12 +4170,23 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
         Command::Confirm(args) => match args.proposal {
             Some(proposal) => {
                 let mut invocation = Invocation::new(OperationId::Confirm, Vec::new());
-                invocation.decision = Some(crate::session::Decision::Proposal {
-                    proposal,
-                    answer: rtkd_core::ceremony::ShellDecision {
-                        code: args.code,
+                invocation.decision = Some(if args.security_key {
+                    crate::session::Decision::Touch {
+                        proposal,
+                        devices: args.key_device,
                         decline: args.decline,
-                    },
+                    }
+                } else if args.decline && args.code.is_none() {
+                    return Err((OperationId::Confirm, SurfaceError::Malformed));
+                } else {
+                    crate::session::Decision::Proposal {
+                        proposal,
+                        answer: rtkd_core::ceremony::ShellDecision {
+                            code: args.code,
+                            decline: args.decline,
+                            key: None,
+                        },
+                    }
                 });
                 Ok(Some(invocation))
             }

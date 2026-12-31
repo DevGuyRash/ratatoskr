@@ -298,10 +298,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             || c.confirmed_at < proposal.created_at
             || c.confirmed_at.is_ahead_of(self.clock.now())
             || c.confirmed_at >= proposal.expiry
-            || !matches!(
-                c.channel,
-                CeremonyChannel::SeparateDevice | CeremonyChannel::HardwareAuthenticator
-            )
+            || c.channel != CeremonyChannel::SeparateDevice
             || c.rendered != rtk_proto::rendered_digest(proposal, &decision.render()?)?
             || decision.certificate != certificate.statement
             || certificate.statement.admitted_by != Admitter::Device(c.device)

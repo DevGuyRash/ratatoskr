@@ -995,7 +995,7 @@ async fn change_controllers(
 }
 
 /// Destroy the controller keys held here that are in the set no more.
-async fn drop_replaced(runtime: &EndpointRuntime) -> Result<()> {
+pub(crate) async fn drop_replaced(runtime: &EndpointRuntime) -> Result<()> {
     let set = runtime.endpoint().controller_set().await.map_err(domain)?;
     let keys = runtime.identity_keys()?;
     for name in CONTROLLER_KEYS {

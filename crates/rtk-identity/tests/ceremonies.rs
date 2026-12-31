@@ -53,11 +53,22 @@ fn confirmations_bind_channel_rendered_proposal_and_signing_device() {
             device,
             confirmed_at: Timestamp::from_millis(2),
         };
+        // Who judges a touch needs the person's controllers and where their agents run.
         for (channel, expected) in [
-            (CeremonyChannel::SeparateDevice, ControllerSeparation::Cc1),
             (
-                CeremonyChannel::HardwareAuthenticator,
-                ControllerSeparation::Cc2,
+                CeremonyChannel::SeparateDevice,
+                Ok(ControllerSeparation::Cc1),
+            ),
+            (
+                CeremonyChannel::HardwareAuthenticator(Box::new(rtk_proto::Presence {
+                    key: rtk_proto::ControllerKeyId::from_bytes([1; 32]),
+                    signature: rtk_proto::ControllerSignature::WebAuthn {
+                        authenticator_data: vec![1],
+                        client_data_json: vec![1],
+                        signature: vec![1],
+                    },
+                })),
+                Err(IdentityError::SeparationRequired),
             ),
         ] {
             let signed = Signed::sign(
@@ -87,7 +98,7 @@ fn confirmations_bind_channel_rendered_proposal_and_signing_device() {
                         &proposal,
                         "Approve the typed decision"
                     ),
-                    Ok(expected)
+                    expected
                 );
             }
         }

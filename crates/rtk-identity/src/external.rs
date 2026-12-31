@@ -26,8 +26,46 @@ pub trait WebAuthnVerifier {
     ) -> Result<(), IdentityError>;
 }
 
+/// Whom the credentials that Ratatoskr's own programs make on a security key are for. It is no
+/// domain name anybody can hold, so no web site can ask a key for a signature under it.
+pub const SECURITY_KEY_PARTY: &str = "ratatoskr.controller";
+/// The origin those programs name in the client data.
+pub const SECURITY_KEY_ORIGIN: &str = "https://ratatoskr.controller";
+
+/// The relying party of [`SECURITY_KEY_PARTY`]. It is the same for everybody, so every endpoint
+/// checks such a key without a deployment's configuration.
+pub fn security_key_party() -> Result<rtk_crypto::WebAuthnRelyingParty, IdentityError> {
+    rtk_crypto::WebAuthnRelyingParty::new(SECURITY_KEY_PARTY, SECURITY_KEY_ORIGIN)
+        .map_err(|_| IdentityError::WebAuthnUnavailable)
+}
+
+/// The verifier of an endpoint whose deployment configured none: it knows no web relying party, and
+/// what a security key signed for Ratatoskr's own is checked before any verifier is asked.
+pub struct SecurityKeysOnly;
+
+impl WebAuthnVerifier for SecurityKeysOnly {
+    fn verify(
+        &self,
+        _credential_id: &[u8],
+        _cose_key: &[u8],
+        _challenge: [u8; 32],
+        _authenticator_data: &[u8],
+        _client_data_json: &[u8],
+        _signature: &[u8],
+    ) -> Result<(), IdentityError> {
+        Err(IdentityError::WebAuthnUnavailable)
+    }
+}
+
+/// Whether `assertion` was made for [`SECURITY_KEY_PARTY`]: the authenticator data begins with the
+/// digest of the party it signed for.
+pub(crate) fn by_security_key(assertion: &ControllerSignature) -> bool {
+    matches!(assertion, ControllerSignature::WebAuthn { authenticator_data, .. }
+        if authenticator_data.starts_with(&rtk_crypto::sha256(SECURITY_KEY_PARTY.as_bytes())))
+}
+
 pub(crate) fn verify_webauthn<T: Serialize>(
-    verifier: &dyn WebAuthnVerifier,
+    verifier: Option<&dyn WebAuthnVerifier>,
     key: &KeyMaterial,
     class: StatementClass,
     value: &T,
@@ -59,10 +97,24 @@ pub(crate) fn verify_webauthn<T: Serialize>(
     }
     let bytes = rtk_crypto::signed_bytes(class, value)
         .map_err(|_| IdentityError::Invalid("WebAuthn statement"))?;
+    let challenge = rtk_crypto::sha256(&bytes);
+    if by_security_key(assertion) {
+        return security_key_party()?
+            .verify_assertion(
+                credential_id,
+                cose_key,
+                &challenge,
+                authenticator_data,
+                client_data_json,
+                signature,
+            )
+            .map_err(|_| IdentityError::SignatureInvalid);
+    }
+    let verifier = verifier.ok_or(IdentityError::WebAuthnUnavailable)?;
     verifier.verify(
         credential_id,
         cose_key,
-        rtk_crypto::sha256(&bytes),
+        challenge,
         authenticator_data,
         client_data_json,
         signature,
