@@ -63,12 +63,8 @@ async fn stored(desk: &secret::Fixture, canary: &Canary) -> SecretHandleId {
         .cli(&["confirm", "--args", &confirmed], None)
         .await
         .1;
-    assert_eq!(
-        answer["reply"]["status"],
-        "completed",
-        "{}",
-        answer["reply"].take()
-    );
+    let reply = answer["reply"].take();
+    assert_eq!(reply["status"], "completed", "{reply}");
     handle
 }
 
