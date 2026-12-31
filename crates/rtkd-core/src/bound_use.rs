@@ -685,4 +685,82 @@ mod tests {
         assert_eq!(made.len(), 3);
         assert_eq!(ended, made);
     }
+
+    /// Remembers the restorations it is told of, and gives no challenge for a feed.
+    #[derive(Default)]
+    struct Told(std::sync::Mutex<Vec<Timestamp>>);
+    impl UseGate for Told {
+        async fn ask(&self, call: GateCall) -> Result<GateAnswer> {
+            Ok(match call {
+                GateCall::EndpointRestored { at } => {
+                    self.0.lock().unwrap().push(at);
+                    GateAnswer::Done
+                }
+                GateCall::Feed { .. } => GateAnswer::Refused(Outcome::TargetUnavailable),
+                call => panic!("{call:?}"),
+            })
+        }
+    }
+
+    /// The endpoint in `state`, once the one before it let go of its key store.
+    async fn opened(state: &std::path::Path) -> EndpointRuntime {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            match EndpointRuntime::open_as(state, &EnrollAs::Agent).await {
+                Ok(runtime) => return runtime,
+                Err(error) if std::time::Instant::now() > deadline => panic!("{error}"),
+                Err(_) => tokio::time::sleep(std::time::Duration::from_millis(25)).await,
+            }
+        }
+    }
+
+    /// §4.6 step 2: a daemon whose database came back from a snapshot tells its custodian so, before
+    /// the custodian takes in any feed, and so before it spends anything.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_restored_daemon_tells_its_custodian_before_it_carries_a_feed() {
+        let state = rtk_testkit::private_tempdir().unwrap();
+        let snapshot = tempfile::tempdir().unwrap();
+        let copy = |from: &std::path::Path, to: &std::path::Path| {
+            for name in ["endpoint.db", "endpoint.db-wal", "endpoint.db-shm"] {
+                let _ = std::fs::remove_file(to.join(name));
+                if from.join(name).exists() {
+                    std::fs::copy(from.join(name), to.join(name)).unwrap();
+                }
+            }
+        };
+        let gate = Told::default();
+        let carry = async |runtime: &EndpointRuntime| {
+            let carried = crate::secret_reception::carry_feed(
+                runtime,
+                &gate,
+                SpaceId::from_bytes([5; 16]),
+                SecretHandleId::from_bytes([1; 16]),
+                None,
+            );
+            assert_eq!(
+                carried.await.unwrap_err().outcome(),
+                Outcome::TargetUnavailable
+            );
+        };
+        drop(opened(state.path()).await);
+        // Its key store is free, so nothing writes to the database any more.
+        drop(opened(state.path()).await);
+        copy(state.path(), snapshot.path());
+        let runtime = opened(state.path()).await;
+        carry(&runtime).await;
+        assert!(gate.0.lock().unwrap().is_empty(), "nothing was restored");
+        runtime.ensure_solo().await.unwrap();
+        drop(runtime);
+        drop(opened(state.path()).await);
+        copy(snapshot.path(), state.path());
+
+        let runtime = opened(state.path()).await;
+        assert_eq!(
+            runtime.endpoint().startup_state(),
+            rtk_sdk::StartupState::Restored
+        );
+        carry(&runtime).await;
+        let found = runtime.endpoint().rejoin_state().await.unwrap().detected_at;
+        assert_eq!(*gate.0.lock().unwrap(), [found.unwrap()]);
+    }
 }
