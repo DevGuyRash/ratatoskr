@@ -587,3 +587,130 @@ pub fn read_witness(path: &Path, addresses: Vec<IpAddr>, ca: Option<&PathBuf>) -
         route: WitnessRoute { addresses, ca },
     })
 }
+
+/// The stopped operator and members use the same four signatures. The log
+/// file is written first, so an interrupted write can finish in that order.
+fn follow(connection: &mut Connection, change: &rtk_broker::KeyChange) -> Result<()> {
+    let before = connection.broker.broker == change.previous;
+    let after = connection.broker.broker == change.broker;
+    if connection.kt.vrf != change.vrf
+        || !(before && connection.kt.log_key == change.previous_log
+            || (before || after) && connection.kt.log_key == change.log)
+    {
+        note!(
+            Warn,
+            Step::Session,
+            "server key change refused because it does not continue the pinned broker and log"
+        );
+        return Err(Error::denied(
+            "the change does not follow this broker and transparency log",
+        ));
+    }
+    connection.broker.broker = change.broker;
+    connection.kt.log_key = change.log.clone();
+    connection.validate().map_err(domain)
+}
+
+/// Replace both signers with the whole server stopped. The private file
+/// commits first. Its last public transition is also the recovery record.
+pub fn rotate_keys(layout: &Layout, resume: bool) -> Result<PathBuf> {
+    use rtk_env::Clock;
+    layout.require()?;
+    let _lock = layout.lock_whole()?;
+    layout.require_own_broker()?;
+    if !matches!(layout.standing()?, Standing::Whole) {
+        return Err(Error::denied(
+            "only the original stopped server can replace its keys",
+        ));
+    }
+    let mut connection = layout.read_connection()?;
+    let mut operator = crate::connection::pinned(&layout.operator())?
+        .ok_or_else(|| Error::denied("missing operator pins"))?;
+    let keys =
+        rtk_broker::BrokerKeys::load(&layout.broker(), rtk_broker::KT_KEY_NAME).map_err(domain)?;
+    let rotation = if resume {
+        keys.latest_rotation().map_err(domain)?
+    } else {
+        for pins in [&connection, &operator] {
+            if pins.broker.broker != keys.verifying_key()
+                || pins.kt.log_key != keys.transparency_key()
+                || pins.kt.vrf != keys.transparency_vrf()
+            {
+                return Err(Error::denied(
+                    "the server pins differ from its key file. If rotation was interrupted repeat with --resume",
+                ));
+            }
+        }
+        let change = keys
+            .rotate(
+                &layout.broker(),
+                layout.witnessing()?.as_ref(),
+                rtk_env::SystemClock.now(),
+            )
+            .map_err(domain)?;
+        note!(
+            Info,
+            Step::Session,
+            "retired both server signers with the server stopped. Use --resume if writing the public pins is interrupted"
+        );
+        change
+    };
+    let change = rotation.verify().map_err(domain)?;
+    follow(&mut connection, change)?;
+    follow(&mut operator, change)?;
+    let name = "server-keys.rce";
+    crate::connection::replace(
+        &layout.root,
+        name,
+        &rtk_codec::to_vec(&rotation).map_err(domain)?,
+    )?;
+    crate::connection::write(&layout.operator(), &operator)?;
+    crate::connection::replace(
+        &layout.root,
+        super::CONNECTION,
+        connection.to_toml().map_err(domain)?.as_bytes(),
+    )?;
+    note!(
+        Info,
+        Step::Session,
+        "installed the server key change after verifying both broker signatures and both log checkpoints",
+        resumed = resume
+    );
+    Ok(layout.root.join(name))
+}
+
+/// Follow exactly one authenticated step on an existing deployment (§7.6).
+pub fn follow_keys(state: &Path, file: &Path, witness: bool) -> Result<()> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    std::fs::File::open(file)?
+        .take(65537)
+        .read_to_end(&mut bytes)?;
+    let rotation: rtk_broker::ServerKeyRotation = rtk_codec::from_slice_with_limits(
+        &bytes,
+        rtk_codec::Limits {
+            max_size: 65536,
+            max_depth: 16,
+            max_seq_len: 4096,
+        },
+    )
+    .map_err(domain)?;
+    let change = rotation.verify().map_err(domain)?;
+    if witness {
+        crate::roles::follow_server_keys(state, change)?;
+    } else {
+        let _held = rtk_broker::place::hold(state)?
+            .ok_or_else(|| Error::denied("stop the daemon before replacing server pins"))?;
+        let mut connection = crate::connection::pinned(state)?
+            .ok_or_else(|| Error::denied("missing broker and log pins"))?;
+        follow(&mut connection, change)?;
+        crate::connection::write(state, &connection)?;
+    }
+    note!(
+        Info,
+        Step::Session,
+        "followed a signed server key change continuing the pinned log. Retained the existing heads",
+        witness = witness
+    );
+    Ok(())
+}

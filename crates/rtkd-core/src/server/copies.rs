@@ -67,7 +67,7 @@ impl Layout {
     }
 
     /// Take all of it, also from a broker or a daemon that somebody started by itself.
-    fn lock_whole(&self) -> Result<Lock> {
+    pub(super) fn lock_whole(&self) -> Result<Lock> {
         let mut lock = self.lock()?;
         for part in [self.broker(), self.operator()] {
             let held = place::hold(&part)?;

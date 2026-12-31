@@ -424,7 +424,11 @@ fn reissued(current: &OrgTrust, root: &SigningKey, signers: OrgSigners) -> Resul
             recertified.push(again(certificate)?);
         }
     }
-    let name = organization.namespace.clone();
+    let name = anchor
+        .namespace
+        .as_ref()
+        .map(|ns| ns.statement.domain.clone())
+        .unwrap_or_else(|| organization.namespace.clone());
     configuration.root = root.verifying_key();
     configuration.organization = Signed::sign(organization, root).map_err(domain)?;
     configuration.recertified = recertified.clone();
@@ -533,7 +537,11 @@ pub(crate) fn next_signers(
     let threshold = threshold
         .or(present.map(|present| present.threshold))
         .ok_or_else(|| Error::malformed("the next root's signer threshold"))?;
-    OrgSigners::new(keys, threshold).map_err(domain)
+    let set = OrgSigners::new(keys, threshold).map_err(domain)?;
+    match present {
+        Some(previous) => set.after(previous).map_err(domain),
+        None => Ok(set),
+    }
 }
 
 /// Rotate the root in `directory` to one made in `next`: sign the change with the old root. The
@@ -546,6 +554,12 @@ pub async fn rotate(
 ) -> Result<()> {
     let mut input = DeviceInput::stdin();
     let current: OrgTrust = carried(&mut input, "trust", "org trust").await?;
+    current
+        .configuration
+        .organization
+        .verify(&current.anchor.root)
+        .map_err(domain)?;
+    current.anchor.org_root().map_err(domain)?;
     let old = held(directory)?;
     if old.verifying_key() != current.anchor.root {
         return Err(Error::refused(
@@ -1020,4 +1034,30 @@ pub(crate) async fn sign_destinations(
     let signed = Signed::sign(list, root).map_err(domain)?;
     write(out, &rtk_codec::to_vec(&signed).map_err(domain)?)?;
     print(&serde_json::json!({"organization": org, "generation": generation, "list": out}))
+}
+
+pub(crate) fn warning(
+    org: rtk_types::OrgId,
+    (since, generation, issued): (Timestamp, u64, Timestamp),
+) -> String {
+    format!(
+        "The root compromise declaration for {org} begins at {} and covers the signed rotation to generation {generation} dated {}. Admissions stay stale. Compare the replacement fingerprint with the operator separately and run rtkd org-root repin.",
+        since.rfc3339(),
+        issued.rfc3339()
+    )
+}
+
+pub(crate) fn covered(org: rtk_types::OrgId, dates: (Timestamp, u64, Timestamp)) -> Error {
+    use rtk_env::log::{Step, note};
+    note!(
+        Warn,
+        Step::Admission,
+        "root compromise covers the proposed rotation, independent pin required",
+        org,
+        outcome = Outcome::PolicyDenied
+    );
+    Error::Explained {
+        outcome: Outcome::PolicyDenied,
+        reason: warning(org, dates),
+    }
 }

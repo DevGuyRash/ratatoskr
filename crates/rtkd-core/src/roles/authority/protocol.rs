@@ -213,6 +213,13 @@ pub enum AuthorityResponse {
     ExternalStatus(Box<ExternalStatus>),
     KeyBindings(Vec<rtk_authority::MonitoredBinding>),
     BackupStatus(rtk_authority::BackupStatus),
+    BackupPart {
+        principal: PrincipalId,
+        total: u32,
+        digest: [u8; 32],
+        #[serde(with = "serde_bytes")]
+        bytes: Vec<u8>,
+    },
     OpaqueMessage {
         login: Option<super::opaque::OpaqueLoginId>,
         #[serde(with = "serde_bytes")]
@@ -425,15 +432,15 @@ mod tests {
     use rtk_crypto::SigningKey;
 
     #[test]
-    fn a_backup_of_the_declared_limit_travels_in_one_frame_in_both_directions() {
+    fn a_backup_part_travels_in_one_frame_in_both_directions() {
         use rtk_authority::{
-            MAX_ENCRYPTED_BACKUP, OPAQUE_HOST_PATH, OpaquePurpose, OpaqueRegistrationUpload,
+            BACKUP_PART, OPAQUE_HOST_PATH, OpaquePurpose, OpaqueRegistrationUpload,
         };
         use rtk_crypto::{KeyClass, SeededRng};
         use rtk_types::DeviceId;
         let key = SigningKey::generate(&mut SeededRng::from_u64(1), KeyClass::Device);
         let principal = PrincipalId::from_bytes([1; 16]);
-        let backup = vec![0xA5; MAX_ENCRYPTED_BACKUP];
+        let backup = vec![0xA5; BACKUP_PART];
         // The worst case: the largest backup beside the largest private upload.
         let secret = vec![1; MAX_SECRET];
         let upload = Signed::sign(

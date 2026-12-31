@@ -71,6 +71,8 @@ pub(crate) struct LeaseRequest {
     pub(crate) renew: Option<Generation>,
     pub(crate) now: Timestamp,
     pub(crate) ttl: DurationMs,
+    #[serde(default)]
+    pub(crate) expulsion: bool,
 }
 pub(crate) type LeaseReply = Result<rtk_store::SequencerLease, Outcome>;
 pub(crate) const MAX_BATCH: usize = 512;

@@ -184,6 +184,10 @@ async fn a_space_is_listed_joined_by_request_and_unlisted_from_the_cli() {
         page.items.into_iter().next()
     })
     .await;
+    let inbox = json!({"page": requests(space), "wait":0, "mentioned":false, "replied_to":false});
+    let page: InboxPage = done(owner, &["inbox"], inbox.clone()).await;
+    let notice = page.admission_notice.unwrap();
+    assert!(notice.contains("rtk join list") && !notice.contains(note));
     assert_eq!(waiting.request, asked.request);
     assert_eq!(waiting.untrusted_note, note);
     assert_eq!(waiting.trust_floor, rtk_api::dto::TrustFloorView::External);
@@ -200,6 +204,8 @@ async fn a_space_is_listed_joined_by_request_and_unlisted_from_the_cli() {
     .await;
     assert_eq!(outcome, Some(Outcome::DurablyQueued));
     admitted(outsider, space, asked.request).await;
+    let page: InboxPage = done(owner, &["inbox"], inbox).await;
+    assert!(page.admission_notice.is_none());
     let empty: Page<JoinRequestView> = done(owner, &["join", "list"], requests(space)).await;
     assert!(empty.items.is_empty());
 

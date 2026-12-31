@@ -87,6 +87,12 @@ pub enum VerifiedWithinPolicy {
 /// the declaration and do not establish the remote platform or its current availability.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct MemberClassView {
+    /// What this endpoint knows about an outstanding Welcome.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub join_notice: Option<String>,
+    /// First position at which we saw this stay. Supply with device on removal.
+    #[serde(default)]
+    pub since: u64,
     /// Status of the comparison with this device. Null for the local device.
     pub comparison: Option<VerificationView>,
     #[schemars(with = "Via<PrincipalId>")]
@@ -879,6 +885,9 @@ pub struct InboxRequest {
 /// Validated inbox items; a cursor does not grant authority.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct InboxPage {
+    /// Pending admission decisions, without the requester's text or any wake.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admission_notice: Option<String>,
     pub messages: Vec<MessageView>,
     pub next_cursor: Option<String>,
 }

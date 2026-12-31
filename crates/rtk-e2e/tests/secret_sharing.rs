@@ -883,6 +883,7 @@ async fn giving_and_ending() {
         rtk_api::Request::SpaceRemove(RemoveRequest {
             space,
             principal: who(&person),
+            since: None,
             device: None,
         }),
         rtk_api::Request::DeviceRevoke(DeviceRequest {
@@ -1390,6 +1391,7 @@ async fn giving_and_ending() {
         let removal = RemoveRequest {
             space: other,
             principal: who(&person),
+            since: None,
             device: None,
         };
         let removed = b.daemon.call::<ops::SpaceRemove>(&removal).await.reply;

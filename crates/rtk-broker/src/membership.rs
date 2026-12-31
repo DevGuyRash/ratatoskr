@@ -23,6 +23,9 @@ use crate::wire::{Departure, LogRecord, Roster, RosterEntry};
 /// What a commit changes in a roster.
 #[derive(Default, Serialize, Deserialize)]
 pub(crate) struct Change {
+    #[cfg(feature = "gateway-links")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) guest_uses: Vec<rtk_links::tickets::GuestUse>,
     /// The members it added, and the one whose key it rotated.
     pub(crate) members: BTreeMap<DeviceId, RosterEntry>,
     /// The stays it ended.
@@ -121,6 +124,17 @@ pub(crate) async fn apply(
         .transpose()
         .map_err(store_invalid)?
         .unwrap_or_default();
+    #[cfg(feature = "gateway-links")]
+    for guest in &record.change.guest_uses {
+        guest.apply(tx).await.map_err(store_invalid)?;
+        rtk_env::log::note!(
+            Info,
+            rtk_env::log::Step::Admission,
+            "charging a guest use with its journaled Add",
+            space,
+            seq
+        );
+    }
     record.change.apply(&mut roster);
     let mut next = record.next;
     if before.gap.is_none() {

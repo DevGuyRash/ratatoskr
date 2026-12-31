@@ -17,10 +17,11 @@ pub enum OpaquePurpose {
 
 pub const OPAQUE_HOST_PATH: &str = "host-operated OPAQUE server: host path";
 
-/// The largest encrypted backup the service stores. One backup travels in one IPC frame of at
-/// most 1 MiB (`rtk-ipc`) together with its signed authorization and the OPAQUE upload, and comes
-/// back in one frame, so the bound leaves 64 KiB of that frame for everything else.
-pub const MAX_ENCRYPTED_BACKUP: usize = 960 * 1024;
+/// Leave room for the signed request in a 1 MiB IPC frame (§4.11).
+pub const BACKUP_PART: usize = 960 * 1024;
+/// The complete sealed backup, verifier and replacement transaction must fit
+/// one 16 MiB authority journal entry (§19), including replay metadata.
+pub const MAX_ENCRYPTED_BACKUP: usize = 15 * 1024 * 1024;
 
 /// Call before advertising or routing OPAQUE. Password authentication never grants broker
 /// authority or an L3 read, including in builds that include OPAQUE.
@@ -113,6 +114,16 @@ mod server {
         record: HpkeEnvelope,
         encrypted_backup: Option<Vec<u8>>,
         version: [u8; 32],
+    }
+
+    // RCE encodes the stored ciphertext as a sequence of bytes. Only the
+    // two private backup records need the larger count, within the byte cap.
+    fn decode_backup<T: serde::de::DeserializeOwned + Serialize>(bytes: &[u8]) -> Result<T> {
+        let limits = rtk_codec::Limits {
+            max_seq_len: rtk_codec::Limits::DEFAULT.max_size,
+            ..rtk_codec::Limits::DEFAULT
+        };
+        Ok(rtk_codec::from_slice_with_limits(bytes, limits)?)
     }
 
     // The journal is append-only. Neither the OPAQUE verifier nor the file may remain
@@ -291,7 +302,13 @@ mod server {
                 "opaque-record",
                 &(principal, OpaquePurpose::BackupRetrieval),
             )?;
-            let old: Option<SealedBackup> = self.db.read(storage).await?;
+            let old: Option<SealedBackup> = self
+                .db
+                .raw(storage)
+                .await?
+                .as_deref()
+                .map(decode_backup)
+                .transpose()?;
             if status.present != old.is_some() {
                 return Err(Error::Refused(Outcome::JournalUnavailable));
             }
@@ -351,7 +368,14 @@ mod server {
             if purpose != OpaquePurpose::BackupRetrieval {
                 return self.db.read(storage).await;
             }
-            let Some(blob) = self.db.read::<SealedBackup>(storage).await? else {
+            let Some(blob) = self
+                .db
+                .raw(storage)
+                .await?
+                .as_deref()
+                .map(decode_backup::<SealedBackup>)
+                .transpose()?
+            else {
                 return Ok(None);
             };
             let keys = self.keys.clone();
@@ -366,10 +390,28 @@ mod server {
                         principal.as_bytes(),
                         &blob.envelope,
                     )?;
-                    Ok(Some(crate::persistence::decode(&bytes)?))
+                    Ok(Some(decode_backup(&bytes)?))
                 })?
                 .await?
         }
+        /// Authenticate before allocating space for even the first part. The
+        /// final store repeats these checks and verifies the complete digest.
+        pub async fn check_backup_part(
+            &self,
+            authorization: &Signed<OpaqueRegistrationUpload>,
+        ) -> Result<()> {
+            let a = &authorization.statement;
+            if a.purpose != OpaquePurpose::BackupRetrieval || a.backup_digest.is_none() {
+                return Err(denied());
+            }
+            self.registration_device(authorization, a.principal, a.device, a.expiry)
+                .await?;
+            if self.backup_status(a.principal).await?.generation != a.previous {
+                return Err(Error::Refused(Outcome::CasConflict));
+            }
+            Ok(())
+        }
+
         pub async fn store_opaque_record(
             &self,
             authorization: Signed<OpaqueRegistrationUpload>,

@@ -1,6 +1,6 @@
 //! Joining by link (PRD §13.5, §13.8; docs/notes/join-links.md): the redeemer opens the ticket box
 //! and redeems it with a KeyPackage of its own, and the link's creator approves that device,
-//! consumes the ticket and admits it. Between the redemption and the Add runs the exchange a join
+//! admits it and spends the ticket with that Add. Between the redemption and the Add runs the exchange a join
 //! request runs ([`crate::join_flow`]), so a restart on either side resumes where it stood.
 //!
 //! What the space's members check is [`crate::join_link`]'s. This module is the two parties.
@@ -116,13 +116,15 @@ fn destination(
     creator: PrincipalId,
 ) -> Result<Option<(OrgId, rtk_proto::BrokerId)>> {
     let home = crate::partner::log_of_principal(ctx.tx, &ctx.inner.trust, creator)?.partner();
-    match (home, crate::partner::broker_at(ctx.tx, origin)?) {
-        (None, None) => Ok(None),
-        (Some(org), Some(broker)) if org == broker.anchor.org => {
-            Ok(Some((org, rtk_proto::BrokerId::from_key(&broker.broker))))
-        }
-        _ => Err(Outcome::TargetMismatch.into()),
-    }
+    let Some(org) = home else {
+        // A partner can advertise the local origin. It cannot sign a
+        // local creator's card or select where a local redemption goes.
+        return Ok(None);
+    };
+    let broker = crate::partner::broker_at(ctx.tx, origin)?
+        .filter(|broker| broker.anchor.org == org)
+        .ok_or(Outcome::TargetMismatch)?;
+    Ok(Some((org, rtk_proto::BrokerId::from_key(&broker.broker))))
 }
 
 /// A ticket box this device opened and authenticated, before anything is redeemed.
@@ -133,6 +135,13 @@ pub struct OpenedJoinTicket {
     /// What the creator declared to the space.
     pub declaration: Declaration,
     pub space_name: String,
+}
+
+impl OpenedJoinTicket {
+    /// Whether the signed creator belongs to an installed partner.
+    pub fn is_partner(&self) -> bool {
+        self.partner.is_some()
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -162,6 +171,20 @@ struct Waiting {
     /// hands over one that was missing.
     invited_until: Option<Timestamp>,
 }
+pub(crate) fn pending_count(ctx: &Ctx<'_>, only: Option<SpaceId>) -> Result<usize> {
+    let mut count = 0;
+    for (_, held) in ctx.tx.scan::<Waiting>(WAITING, &[])? {
+        let d = &held.declaration;
+        if held.decision.is_none()
+            && held.until > ctx.now
+            && crate::join::visible_redemption(ctx, d, only)?
+        {
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
 impl Waiting {
     /// A late collection must not reopen a refused device's earlier redemption.
     /// A lapse matters until the space has caught up with the end of the invitation, and as long as
@@ -883,6 +906,12 @@ fn receive(ctx: &mut Ctx<'_>, declaration: Declaration, task: TicketTask) -> Res
     let expires = waiting.until;
     let proposal = crate::ceremony::proposal(ctx.principal()?, &decision, ctx.now, expires)?;
     crate::ceremony::keep(ctx.tx, &proposal)?;
+    rtk_env::log::note!(
+        Info,
+        rtk_env::log::Step::Admission,
+        "holding guest redemption for code comparison without waking",
+        space = waiting.declaration.space
+    );
     waiting.proposal = Some(proposal.id);
     ctx.tx.put(WAITING, &key, &waiting)?;
     Ok(true)
@@ -902,6 +931,22 @@ impl BrokerClient {
         self.endpoint.run_changed(lapse_unanswered).await?;
         for space in spaces {
             // One space that does not answer keeps no other one's redeemers waiting.
+            // Only retire proposals that already existed before this complete poll.
+            // A concurrent collection can have picked up a later reservation.
+            let before = self
+                .endpoint
+                .run(move |ctx| {
+                    Ok(ctx
+                        .tx
+                        .scan::<Waiting>(WAITING, &[])?
+                        .into_iter()
+                        .filter(|(_, held)| {
+                            held.declaration.space == space && held.decision.is_none()
+                        })
+                        .map(|(key, _)| key)
+                        .collect::<BTreeSet<_>>())
+                })
+                .await?;
             let tasks = match self.poll_tickets(space).await {
                 Ok(tasks) => tasks,
                 Err(error) => {
@@ -910,6 +955,31 @@ impl BrokerClient {
                 }
             };
             rtk_env::failpoint!("link.after_collection")?;
+            let mut gone = before;
+            for task in &tasks {
+                let r = &task.redemption.statement;
+                gone.remove(&waiting_key(r.link, r.exchange().map_err(mapped)?));
+            }
+            if !gone.is_empty() {
+                self.endpoint
+                    .run_changed(move |ctx| {
+                        for key in gone {
+                            if let Some(held) = ctx.tx.get::<Waiting>(WAITING, &key)?
+                                && held.decision.is_none()
+                            {
+                                decide(ctx, held, Decision::Lapsed)?;
+                                rtk_env::log::note!(
+                                    Info,
+                                    rtk_env::log::Step::Admission,
+                                    "retired a comparison for a released reservation",
+                                    space
+                                );
+                            }
+                        }
+                        Ok(())
+                    })
+                    .await?;
+            }
             for task in tasks {
                 let redemption = task.redemption.statement.clone();
                 let Some(declaration) = tickets
@@ -1033,33 +1103,94 @@ impl BrokerClient {
     /// Redeem `link` at the broker with the redemption stored for it. The same bytes again get
     /// the same answer, so a lost one is asked for again.
     pub(crate) async fn submit_redemption(&self, link: LinkId) -> Result<TicketAnswer> {
-        let (level, submission) = self
+        let (level, route) = self
             .endpoint
             .run(move |ctx| {
                 let held = load_redeemed(ctx, link)?;
+                let issuer = crate::partner::log_of_principal(
+                    ctx.tx,
+                    &ctx.inner.trust,
+                    held.declaration.creator,
+                )?
+                .partner();
+                if issuer != held.partner.map(|p| p.0) {
+                    return Err(Outcome::TargetMismatch.into());
+                }
+                let route = if let Some(issuer) = issuer {
+                    let partner =
+                        crate::partner::find(ctx.tx, issuer)?.ok_or(Outcome::PolicyInputStale)?;
+                    let broker = rtk_proto::BrokerId::from_key(&partner.broker.broker);
+                    let route = tickets::TicketRoute {
+                        issuer,
+                        broker,
+                        nonce: ctx.random(),
+                    };
+                    Some((route, partner.broker.broker))
+                } else {
+                    None
+                };
+                Ok((held.declaration.level, route))
+            })
+            .await?;
+        let cap = crate::links::capability(level)?;
+        let key = if let Some((route, issuer)) = route {
+            let ask = tickets::TicketRelay {
+                route,
+                sealed: None,
+            };
+            let answer = self
+                .domain_request(cap.clone(), tickets::RELAY.into(), ask)
+                .await?;
+            let signed: Signed<tickets::TicketKey> = rtk_codec::from_slice(&answer.body)?;
+            Some((route, issuer, signed))
+        } else {
+            None
+        };
+        let request = self
+            .endpoint
+            .run(move |ctx| {
+                let held = load_redeemed(ctx, link)?;
+                let issuer = crate::partner::log_of_principal(
+                    ctx.tx,
+                    &ctx.inner.trust,
+                    held.declaration.creator,
+                )?
+                .partner();
+                if issuer != key.as_ref().map(|(route, _, _)| route.issuer)
+                    || issuer != held.partner.map(|p| p.0)
+                {
+                    return Err(Outcome::TargetMismatch.into());
+                }
                 let credential = private_get(ctx, CREDENTIAL, link)?.ok_or(Outcome::NotAdmitted)?;
                 let credential = std::str::from_utf8(&credential)
                     .map_err(|_| crate::store::corrupt("ticket credential"))?;
                 let credential = TicketCredential::parse(credential).map_err(mapped)?;
-                // The creator judges this card once, and bars for good whom it does not prove.
                 let claim = rtk_codec::to_vec(&IdentityCard::own_proven(ctx)?)?;
-                let mut submission =
+                let submission =
                     TicketSubmission::new(&credential, held.redemption, claim, ctx.rng)
                         .map_err(mapped)?;
-                if destination(ctx, &held.origin, held.declaration.creator)? != held.partner {
-                    return Err(Outcome::TargetMismatch.into());
+                if let Some((route, issuer, signed)) = key {
+                    let current = crate::partner::find(ctx.tx, route.issuer)?
+                        .ok_or(Outcome::PolicyInputStale)?;
+                    if current.broker.broker != issuer {
+                        return Err(Outcome::PolicyInputStale.into());
+                    }
+                    let relay = tickets::TicketRelay::seal(route, &issuer, &signed, &submission)
+                        .map_err(mapped)?;
+                    rtk_env::log::note!(
+                        Info,
+                        rtk_env::log::Step::Admission,
+                        "sealed guest redemption to the currently pinned partner",
+                        space = held.declaration.space,
+                        replaced = held.partner != Some((route.issuer, route.broker))
+                    );
+                    crate::client::domain_frame(ctx, cap, tickets::RELAY.into(), relay)
+                } else {
+                    crate::client::domain_frame(ctx, cap, tickets::REDEEM.into(), submission)
                 }
-                submission.partner = held.partner;
-                Ok((held.declaration.level, submission))
             })
             .await?;
-        let frame = self
-            .domain_request(
-                crate::links::capability(level)?,
-                tickets::REDEEM.into(),
-                submission,
-            )
-            .await?;
+        let frame = self.domain(request).await?;
         Ok(rtk_codec::from_slice(&frame.body)?)
     }
 }

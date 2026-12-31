@@ -249,7 +249,7 @@ fn guided_link_needs_the_same_server_and_directs_automation_to_enroll() {
 }
 
 #[test]
-fn open_guest_link_warns_about_the_redeemers_server() {
+fn open_guest_link_names_the_server_that_sees_the_ticket() {
     let help = Command::new(rtk_testkit::bin_path("rtk-cli", "rtk"))
         .args(["invite", "--help"])
         .output()
@@ -260,7 +260,7 @@ fn open_guest_link_warns_about_the_redeemers_server() {
         .collect::<Vec<_>>()
         .join(" ");
     assert!(
-        text.contains("redeemer's server sees the ticket in cleartext"),
+        text.contains("ticket is sealed to the issuing server"),
         "{text}"
     );
 }

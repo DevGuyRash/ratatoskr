@@ -537,6 +537,8 @@ pub struct TransparencyLog<S: LogStore> {
 /// One view per device and key, in first publication order (§4.5).
 #[derive(Default)]
 struct Listings {
+    // The key in the same publication that first listed a legacy link.
+    links: BTreeMap<rtk_types::DeviceId, rtk_crypto::VerifyingKey>,
     seen: std::collections::HashSet<(rtk_types::DeviceId, rtk_crypto::VerifyingKey)>,
     devices: Vec<DeviceCertificate>,
 }
@@ -626,12 +628,39 @@ impl<S: LogStore> TransparencyLog<S> {
     fn remember(devices: &mut BTreeMap<PrincipalId, Listings>, record: &LogLeaf) {
         if let LookupIdentifier::Principal(principal) = &record.identifier {
             let listed = devices.entry(*principal).or_default();
+            let current: BTreeMap<_, _> = record
+                .entry
+                .devices
+                .iter()
+                .map(|cert| (cert.device, cert.device_key))
+                .collect();
             for cert in &record.entry.devices {
                 if listed.seen.insert((cert.device, cert.device_key)) {
+                    if let rtk_proto::Admitter::Device(by) = cert.admitted_by
+                        && by != cert.device
+                        && let Some(key) = current.get(&by)
+                    {
+                        listed.links.entry(cert.device).or_insert(*key);
+                    }
                     listed.devices.push(cert.clone());
                 }
             }
         }
+    }
+
+    /// Signer at first publication of an exact linked device (§4.3), for
+    /// older directories that did not record their signed enrollment chain.
+    pub fn link_signer(&self, certificate: &DeviceCertificate) -> Option<rtk_crypto::VerifyingKey> {
+        let listed = self.devices.get(&certificate.principal)?;
+        if listed
+            .devices
+            .iter()
+            .find(|c| c.device == certificate.device)?
+            != certificate
+        {
+            return None;
+        }
+        listed.links.get(&certificate.device).copied()
     }
 
     /// Historical evidence for a principal, including devices and keys no longer current.

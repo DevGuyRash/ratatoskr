@@ -57,7 +57,7 @@ openpgp = ["dep:pgp", "dep:rsa"]
 # `aws-lc-rs` (§4.11, §17.6).
 smime = ["dep:aws-lc-rs", "dep:cms", "dep:der", "dep:x509-cert", "dep:rustls-webpki", "dep:rustls-pki-types"]
 # OIDC ID token verification for a human’s enrollment (§4.2).
-oidc = ["dep:rustls-webpki"]
+oidc = ["dep:rustls-webpki", "dep:der"]
 # Passkey (WebAuthn) assertion verification for a relying party (§4.2, §4.11).
 webauthn = ["dep:passkey-auth", "dep:data-encoding", "dep:url", "dep:ciborium"]
 

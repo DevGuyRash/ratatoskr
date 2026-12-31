@@ -365,6 +365,11 @@ enum OrgRootStep {
         #[arg(long)]
         key_dir: PathBuf,
     },
+    /// Print a stopped founder's public trust for use on an offline signing machine.
+    Export {
+        #[arg(long)]
+        state_dir: PathBuf,
+    },
     /// Make the next root and sign the change with the present one.
     Rotate {
         /// The present root's directory.
@@ -403,7 +408,7 @@ enum OrgRootStep {
         new_key_dir: Option<PathBuf>,
         /// The state of the stopped daemon that founded the org. Its authority key is replaced
         /// too, and the credentials it issued are signed again.
-        #[arg(long, conflicts_with_all = ["new_key_dir", "signers", "threshold"])]
+        #[arg(long, conflicts_with_all = ["signers", "threshold"])]
         state_dir: Option<PathBuf>,
         /// With `--state-dir`: leave this principal out of the org; repeat it for each. They leave
         /// every space for good, and would need a new identity to come back.
@@ -1571,6 +1576,7 @@ fn execute(cli: Cli) -> Result<()> {
                     Some(state) => rtkd_core::founded_root::renew(&state, &key_dir).await,
                     None => org_root::renew(&key_dir).await,
                 },
+                OrgRootStep::Export { state_dir } => rtkd_core::founded_root::export(&state_dir).await,
                 OrgRootStep::Rotate {
                     key_dir,
                     new_key_dir,
@@ -1610,11 +1616,11 @@ fn execute(cli: Cli) -> Result<()> {
                     resume,
                 } => match (new_key_dir, state_dir) {
                     (_, Some(state)) if resume => rtkd_core::founded_root::resume(&state).await,
-                    (Some(keys), _) => {
+                    (Some(keys), None) => {
                         org_root::replace(&keys, signers.keys()?, signers.threshold).await
                     }
-                    (None, Some(state)) => {
-                        rtkd_core::founded_root::replace(&state, &without, &keep_decision).await
+                    (keys, Some(state)) => {
+                        rtkd_core::founded_root::replace(&state, &without, &keep_decision, keys.as_deref()).await
                     }
                     (None, None) => Err(which("--new-key-dir or --state-dir")),
                 },

@@ -119,6 +119,14 @@ This compares the connection file with the broker's keys, looks at the certifica
 
 Check the expiry shown for the certificate served to members, including with ACME. The check fails with 30 days or less left. A replacement on disk only takes effect after restart, so check again afterwards. With ACME the broker renews the live certificate itself and the bootstrap file may be absent or out of date. For partners the check also reads the certificate served on the local peer listener.
 
+### Replace the server signing and transparency keys
+
+Stop the server, its operator daemon and any separately started broker. On the original installation run `rtkd server rotate-keys --dir SERVER`. If interrupted after the private keys changed, run it again with `--resume` to publish the same step. Keep the public `SERVER/server-keys.rce` from each step in order. Only the most recent one stays at that path. Keep `broker.seed` private. Protect or destroy earlier backups as appropriate because copies made before the change still contain the retired signing keys.
+
+Give the public step to every existing member and independent witness. Stop the corresponding service and run `rtkd server follow-keys --state-dir STATE --change server-keys.rce`, adding `--witness` on a witness. Use the state directory passed when starting that service. Repeat in order for any missed steps. A different predecessor or an altered step is refused. The witnesses keep their previous heads. Restart them first, then the server and member daemons. Run `rtkd server check --dir SERVER` and confirm the witness count. Make a fresh backup. New installations use the new connection file and fingerprint.
+
+This procedure assumes control of the original standalone server and both signers. It changes neither the organization root nor the TLS certificate. If control of the machine was lost, verify the replacement independently before trusting it. A signature from a stolen key cannot establish who has control.
+
 ## Let people and agents join
 
 ### Hand out the connection file
@@ -292,7 +300,7 @@ rtkd device enroll --state-dir ~/.local/state/ratatoskr --oidc
 
 Open the printed address in a browser on that computer. Check that you recognize your organization's sign-in page before entering anything. Never forward this URL. Return to the terminal, read which keys you are about to make, confirm, then use the local passkey page as described above. Write down the recovery code. Sign-in creates a new identity each time you enroll a first device. For a second device or a lost one, use linking or recovery.
 
-An agent on another computer connected to the same organization can start this for you through the daemon's `enroll` operation. This requires a connection file on that computer and is unavailable on the operator’s own installation. The agent receives a signed `handover`, instructions and the same privacy notice you see before the address. Save just the handover in a file named `start` on your own connected computer and add `--handover start` to the command above. You still sign in and confirm there. The agent never needs the URL, a code or your passkey.
+An agent on the operator’s installation or another computer connected to the same organization can start this through the daemon's `enroll` operation. The installation needs the server connection file. The agent receives a signed `handover`, instructions and the same privacy notice you see before the address. Save just the handover in a file named `start` on your own connected computer and add `--handover start` to the command above. You still sign in and confirm there. The agent never needs the URL, a code or your passkey.
 
 ```sh
 rtk --start-daemon enroll --args '{"new_device":false,"display_name":"","link":{"step":"org-sign-in"}}'
@@ -302,7 +310,7 @@ Each start lasts ten minutes and works once. Restarting the operator daemon inva
 
 **Operator setup.** Register a dedicated public native client for authorization code flow with S256 PKCE, an IPv4 loopback redirect `http://127.0.0.1:PORT/oidc` with a dynamically assigned port, and RS256 ID tokens. The provider must honor `prompt=login` and `max_age=0` and include `auth_time` in the token. The authority checks that both authentication and token issuance occurred since this enrollment started, allowing 60 seconds of clock skew. The same tolerance applies to a future `nbf`. Expiration is strict. Restrict access to eligible members at the provider. Everyone who can sign in for this client can enroll, including someone expelled from Ratatoskr if you leave them eligible. Remove access there before expelling them here. Changing provider access alone leaves existing devices enrolled.
 
-Put the following public settings in `operator/oidc.json` inside the server directory, readable by the operator daemon. Use the exact issuer and HTTPS endpoints from the provider, without queries or fragments. Replace the example key with the provider's signing public key in base64 PKCS#1 DER form. Update it on rotation. Removing the file disables new sign-ins. The daemon reads it on each request.
+Put the following public settings in `operator/oidc.json` inside the server directory, readable by the operator daemon. Use the exact issuer and HTTPS endpoints from the provider, without queries or fragments. Set `jwks_uri` from the provider’s metadata. The authority reads the current signing keys over HTTPS on each finish. For a private provider put its route and CA in the operator’s `oidc-route.json` using the same format as the token route below. Alternatively replace `jwks_uri` with `rs256` containing a single base64 PKCS#1 DER public key and update it manually on rotation. Invalid settings return `malformed`. Removing the file disables new sign-ins. The daemon reads it on each request.
 
 ```json
 {
@@ -310,7 +318,7 @@ Put the following public settings in `operator/oidc.json` inside the server dire
   "authorization_endpoint": "https://login.example.org/authorize",
   "token_endpoint": "https://login.example.org/token",
   "client_id": "members",
-  "rs256": "REPLACE_WITH_PUBLIC_KEY"
+  "jwks_uri": "https://login.example.org/keys"
 }
 ```
 
@@ -562,7 +570,11 @@ Credentials (30 days) are renewed when 10 days are left.
 3. Record the renewal deadline. Disconnect the storage and keep it locked away. Restart the server and founder. The online key signs routine credentials without the root. Give new members the updated connection file. A separately operated broker needs the updated authority certificates too.
 4. Repeat steps 1 through 3 with the same KEYS before the one-year deadline. Each renewal replaces the online key under the same root. Run `rtk daemon status` for the expiry warning and command during the last eight days. If the certificate lapses, use the same command before reconnecting. If the command was interrupted, leave the founder stopped and repeat it with the same storage.
 
-This procedure needs a trusted founder machine while the drive is connected. For a root that never connects to that machine, use a separately hosted identity authority. The founder commands that require a locally held root, including root rotation and signing partner changes, are unavailable once it has been taken offline.
+Run `rtkd org-root export --state-dir STATE` with the founder stopped. Carry the public `trust` line to the signing machine. A software key directory is bound to its original machine. On that machine use encrypted removable media while disconnected. A [PKCS#11 signing directory](notes/external-signing.md#pkcs11-provider) can instead name a provisioned Ed25519 object. Never put a PIN in the selection file.
+
+For partners, give the trust line on standard input to `rtkd org-root partners --key-dir KEYS --out LIST CONNECTION...`. Check the names and fingerprints, confirm and distribute the signed LIST as usual. For a planned rotation, first certify the signers if needed, export again and give the trust line to `rtkd org-root rotate --key-dir KEYS --new-key-dir NEXT`. NEXT can select a new hardware key. Collect the existing quorum with `org-root sign`, then give the completed `rotation` line to `rtkd org-root install --state-dir STATE`. The founder imports only public data. Restart and export again before the next change.
+
+After compromise, run `rtkd org-root replace --state-dir STATE --new-key-dir NEXT` on the trusted, disconnected founder with a fresh removable or PKCS#11 directory. Review the member and decision inventory and follow the independent repinning instructions. A lost reply can be recovered with `--resume` without the key. The new root stays outside the state directory. Protect earlier backups that may contain retired keys.
 
 **Keep every computer's clock within a minute of the server's.** With a smaller difference, joining the organization takes up to a minute longer, and [a few steps](FOLLOWUPS.md#clocks-and-long-absence) have to be done again a little later. More than a minute behind the server, or more than five minutes ahead of it, whatever needs the server's latest news is refused with `policy-input-stale`. A fresh reply can identify a clock error. On a stale read, check `rtk daemon status` for the last measured difference of more than a minute, including when this computer is one to five minutes ahead. The daemon measures it on connection and on dated replies to its own challenges. Before a secure connection succeeds, a certificate failure can also mean that this computer has the wrong date. Set the clock right and repeat the command.
 
@@ -1000,6 +1012,8 @@ If you lost the answer after replacement, keep the server stopped and recover th
 Whoever you expelled stays out, and you do not repeat it. A thief can have expelled somebody with your keys, and that cannot be taken back either. `rtkd org-root replace` lists everybody who was expelled: whoever you did not expel yourself needs a new invitation and comes back as somebody new.
 
 Expulsions count only while the organization's root certifies the key that signed them. If you gave up the authority key in another way than with `rtkd org-root replace`, repeat `rtk enroll --expel` for whoever is still in a space.
+
+A member who already followed a rotation ignores later declarations by the retired root. If the compromise declaration arrives first, the member follows a threshold-signed rotation dated before the declared start. If the declaration covers the rotation, admissions stay stale. A retired key holder can backdate a declaration and force a returning member to check the replacement fingerprint independently and run `rtkd org-root repin`. They cannot choose the replacement.
 
 **Planned rotation.** While the root is healthy, each signer first runs `rtkd org-root create --key-dir SIGNER --signer` on their own machine. Stop the server. With `DIR` set to `/srv/ratatoskr/server/operator`, run `rtkd org-root certify --state-dir DIR --signer HEX --threshold N` once, repeating `--signer` for each public key. Give existing members the `pin` and `member_steps`. Have them check the fingerprint by a separate channel and follow those steps to pin the signers. Restart the server.
 

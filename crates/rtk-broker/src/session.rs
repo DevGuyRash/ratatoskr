@@ -1253,14 +1253,29 @@ where
     };
     // Revoked in this principal's own journal: the signer was a device of this principal, and of
     // nobody else.
-    let admitter_removed = match certificate.statement.admitted_by {
+    let link = match certificate.statement.admitted_by {
         rtk_proto::Admitter::Device(admitter) if admitter != certificate.statement.device => {
-            shared
-                .journals
-                .is_revoked(certificate.statement.principal, admitter)
-                .await?
+            let principal = certificate.statement.principal;
+            let removed = shared.journals.is_revoked(principal, admitter).await?;
+            let replay = !vouched
+                && !appointed
+                && kt.entry(principal)?.is_some_and(|entry| {
+                    (removed || entry.devices.iter().any(|cert| cert.device == admitter))
+                        && entry
+                            .attributes
+                            .iter()
+                            .any(|a| matches!(a, rtk_kt::KtAttribute::EnrollmentCertificate(_)))
+                });
+            let verified = if replay {
+                crate::identity::recoveries(shared, principal)
+                    .await?
+                    .verified_link(certificate)
+            } else {
+                None
+            };
+            Some((removed, verified))
         }
-        _ => false,
+        _ => None,
     };
     let certificate = certificate.clone();
     let credential = credential.clone();
@@ -1310,7 +1325,23 @@ where
                     entry.devices.iter().any(|listed| listed.device == admitter)
                 });
                 // The home broker looked at a proxied device in its own log.
-                if own || admitter_removed || vouched || appointed {
+                if vouched || appointed {
+                    return Ok(());
+                }
+                let (removed, verified) = link.ok_or_else(refused)?;
+                if own || removed {
+                    // In a signed history the admitting key was checked at the
+                    // link's journal position. Never fall back on a failed replay.
+                    let valid = match verified {
+                        Some(valid) => valid,
+                        None if entry.as_ref().is_some_and(|entry| entry.attributes.iter().any(|a| matches!(a, rtk_kt::KtAttribute::EnrollmentCertificate(_)))) => false,
+                        None => kt.link_signer(statement)?.is_some_and(|key| certificate.verify(&key).is_ok()),
+                    };
+                    if !valid {
+                        use rtk_env::log::{Step, note};
+                        note!(Warn, Step::Session, "linked certificate lacks the admitting device's signature at admission", principal, outcome = Outcome::NotAdmitted);
+                        return Err(refused());
+                    }
                     return Ok(());
                 }
                 // A parent or separate human approved the agent. Its key is not a member of the new
@@ -3872,6 +3903,7 @@ where
             let request: wire::SpaceLeave = frame.open()?;
             let accepted = ask_session(session, retry, handle(shared, request.space), |reply| {
                 Command::Leave {
+                    refused: request.refused,
                     caller,
                     read: request.read,
                     reply,
@@ -3930,7 +3962,7 @@ where
                     caller.device,
                     &put,
                     shared.now(),
-                    shared.limits.max_blob_chunks,
+                    &shared.limits,
                 )
                 .await?;
             Ok(vec![Frame::wrap(
@@ -4060,11 +4092,12 @@ where
             // operation can use the serving broker's offered link level.
             #[cfg(feature = "gateway-links")]
             let selected = if crate::links::is_redemption(&frame) {
-                let signed: Signed<rtk_links::tickets::TicketSubmission> = decode(&frame.body)?;
+                let signed: Signed<rtk_links::tickets::TicketRelay> = decode(&frame.body)?;
                 let key = caller.key;
-                let target = run_compute(shared, move || Ok(signed.verify(&key)?.partner)).await?;
-                match (session.origin, target) {
-                    (None, Some((org, peer))) if selected => {
+                let route = run_compute(shared, move || Ok(signed.verify(&key)?.route)).await?;
+                let (org, peer) = (route.issuer, route.broker);
+                match session.origin {
+                    None if selected => {
                         let pinned = shared
                             .federation
                             .as_ref()
@@ -4085,11 +4118,8 @@ where
                         )
                         .await;
                     }
-                    (Some(_), Some((_, peer))) if peer == shared.broker_id() => {
-                        shared.offer.ids.contains(&frame.cap)
-                    }
-                    (Some(_), _) => return Err(BrokerError::not_found()),
-                    (None, _) => selected,
+                    Some(_) if peer == shared.broker_id() => shared.offer.ids.contains(&frame.cap),
+                    _ => return Err(BrokerError::not_found()),
                 }
             } else {
                 selected

@@ -1374,9 +1374,8 @@ impl Endpoint {
         Ok(())
     }
 
-    /// Plan one creation and queue its typed request, exactly once per distinct input: a retry
-    /// with the same input (and passphrase) resumes the same link, and any change selects a
-    /// different one.
+    /// Retry a live creation with the same input and passphrase. An ended link
+    /// or an unsigned draft overtaken by the space label needs a new decision.
     pub async fn prepare_link(
         &self,
         input: LinkCreate,
@@ -1502,8 +1501,19 @@ impl Endpoint {
             };
             if let Some(link) = ctx.tx.get::<LinkId>(CREATE_INTENT, &digest)?
                 && let Some(old) = ctx.tx.get::<Saved>(RECORD, link.as_bytes())?
-                && (!default_expiry || !old.over(ctx.now))
             {
+                // A signed creation may be at the broker already. Resolve that
+                // attempt even if the space changed while its reply was in flight.
+                if old.over(ctx.now) || (old.creation.is_none() && old.handle.is_none()
+                    && old.draft.source_label != crate::space::info(ctx, input.space)?.label)
+                {
+                    if !old.over(ctx.now) {
+                        record_ended(ctx, input.space, link, EndedBy::Invalidated)?;
+                    }
+                    rtk_env::log::note!(Info, rtk_env::log::Step::Disclosure,
+                        "planning a fresh link because its predecessor ended or the unsigned label changed",
+                        space = input.space, ended = old.over(ctx.now));
+                } else {
                 if let Some(pass) = pass
                     && private_get(ctx, PASSPHRASE, link)?
                         .as_deref()
@@ -1517,6 +1527,7 @@ impl Endpoint {
                     request: old.request,
                     declaration: old.draft,
                 });
+                }
             }
             if ctx.tx.scan::<Saved>(RECORD, &[])?.len() >= MAX_LINKS {
                 return Err(Outcome::Overloaded.into());
@@ -1534,6 +1545,11 @@ impl Endpoint {
             let link = named
                 .as_ref()
                 .map_or_else(|| LinkId::from_bytes(ctx.random()), |(link, _)| *link);
+            // A named receiver's signed offer fixes the ID. It cannot
+            // be reused for a second declaration.
+            if ctx.tx.exists(RECORD, link.as_bytes())? {
+                return Err(Outcome::CasConflict.into());
+            }
             let request = RequestId::from_bytes(ctx.random());
             let capability = mint_own_capability(ctx, input.space, required_rights(&input)?)?;
             let created_at = ctx.now;
@@ -1729,7 +1745,9 @@ impl CreationSystem<'_> {
                         permit.disclosure.ok_or(Outcome::PolicyDenied)?,
                         &state.extras,
                     )?;
-                    if semantic_declaration(plan.declaration()) != state.draft {
+                    if state.ended.is_some()
+                        || semantic_declaration(plan.declaration()) != state.draft
+                    {
                         return Err(Outcome::PolicyDenied.into());
                     }
                     Ok((messages, state.creation.is_some()))
@@ -1788,7 +1806,8 @@ impl CreationSystem<'_> {
                     permit.disclosure.ok_or(Outcome::PolicyDenied)?,
                     &state.extras,
                 )?;
-                if semantic_declaration(plan.declaration()) != state.draft {
+                if state.ended.is_some() || semantic_declaration(plan.declaration()) != state.draft
+                {
                     return Err(Outcome::PolicyDenied.into());
                 }
                 if let Some(creation) = state.creation {
@@ -2351,6 +2370,7 @@ impl BrokerClient {
                 )?;
                 let plan = plan.authorize(None, None).map_err(mapped)?;
                 if plan.operation().effect_class != EffectClass::E1
+                    || state.ended.is_some()
                     || semantic_declaration(plan.declaration()) != state.draft
                 {
                     return Err(Outcome::PolicyDenied.into());

@@ -555,6 +555,9 @@ pub struct RemoveRequest {
     pub principal: PrincipalId,
     /// Remove this device of the principal and leave its others in, as for one that `airlock.list`
     /// says is not known to have joined.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<u64>,
+    /// Required together with the admission position in `since`.
     #[schemars(with = "Option<Via<DeviceId>>")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device: Option<DeviceId>,
@@ -1408,6 +1411,9 @@ pub struct OrgRootView {
     /// root is pinned by hand.
     #[schemars(with = "Option<Via<Timestamp>>")]
     pub compromised_since: Option<Timestamp>,
+    /// A signed rotation covered by the declaration and how to recover.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotation_warning: Option<String>,
     /// The signers a rotation needs beside the root, in hexadecimal.
     pub signers: Vec<String>,
     /// How many of them. None were pinned when this is 0, and the root changes only by hand.

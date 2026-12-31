@@ -718,9 +718,7 @@ pub async fn recover(config: &crate::BrokerConfig, source: Source<'_>) -> Broker
     })?;
     let pins = crate::launch::witnessing(&config.state_path(file))?;
     let expected = read_heads(&pins.retained_heads)?;
-    let seed =
-        crate::keys::read_seed(&config.state.dir.join("broker.seed")).map_err(|_| invalid())?;
-    let keys = BrokerKeys::from_seed(&seed, crate::KT_KEY_NAME)?;
+    let keys = own_keys(&config.state.dir)?;
     if pins.policy != expected.policy
         || pins.origin != expected.origin
         || keys.transparency_key() != expected.log_key
@@ -1336,8 +1334,7 @@ impl Statement for WitnessChange {
 pub const CHANGES: &str = "witness-changes.rce";
 
 pub(crate) fn own_keys(state: &Path) -> BrokerResult<BrokerKeys> {
-    let seed = crate::keys::read_seed(&state.join("broker.seed")).map_err(|_| invalid())?;
-    BrokerKeys::from_seed(&seed, crate::KT_KEY_NAME)
+    BrokerKeys::load(state, crate::KT_KEY_NAME).map_err(|_| invalid())
 }
 
 fn changes(beside: &Path) -> BrokerResult<Vec<Signed<WitnessChange>>> {

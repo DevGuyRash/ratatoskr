@@ -88,6 +88,10 @@ pub(super) async fn dispatch(
                 .decode()
                 .map_err(|_| Error::malformed("org root statement"))?;
             let org = statement.org();
+            let current = endpoint.org_root(org).await.map_err(domain)?;
+            if let Some(covered) = current.covered_rotation(&statement, endpoint.now()) {
+                return Err(crate::org_root::covered(org, covered));
+            }
             endpoint
                 .publish_org_root(&*runtime.sequencer().await?, statement)
                 .await
@@ -105,6 +109,11 @@ pub(super) async fn dispatch(
             root: hex(&root.key()),
             generation: root.generation(),
             compromised_since: root.compromised_since(),
+            rotation_warning: endpoint
+                .covered_rotation(org)
+                .await
+                .map_err(domain)?
+                .map(|covered| crate::org_root::warning(org, covered)),
             signers: root
                 .signers()
                 .map(|signers| signers.keys.iter().map(hex).collect())

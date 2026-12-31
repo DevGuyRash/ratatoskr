@@ -122,7 +122,7 @@ struct Route {
     ca: String,
     addresses: Vec<std::net::IpAddr>,
 }
-fn network(
+pub(super) fn network(
     runtime: &EndpointRuntime,
     destination: &rtk_net::Destination,
 ) -> Result<rtk_net::Network> {

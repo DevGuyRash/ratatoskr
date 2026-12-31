@@ -408,13 +408,21 @@ async fn a_device_that_is_not_known_to_have_joined_is_shown_with_the_command_tha
         notice.contains(&format!("not known whether device {device}")),
         "{notice}"
     );
-    let command = format!("rtk space remove {space} {person} --device {device}");
+    let since = alice
+        .endpoint()
+        .admitted_at(space, device)
+        .await
+        .unwrap()
+        .unwrap()
+        .0;
+    let command = format!("rtk space remove {space} {person} --device {device} --since {since}");
     assert!(notice.contains(&command), "{notice}");
 
     let remove = |principal, device| RemoveRequest {
         space,
         principal,
         device: Some(device),
+        since: Some(since),
     };
     let members = async || {
         let info = alice.endpoint().space_info(space).await.unwrap();

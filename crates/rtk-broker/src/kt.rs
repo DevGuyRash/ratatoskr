@@ -247,6 +247,13 @@ impl KtLog {
         }
     }
 
+    pub(crate) fn link_signer(
+        &self,
+        certificate: &rtk_proto::DeviceCertificate,
+    ) -> BrokerResult<Option<rtk_crypto::VerifyingKey>> {
+        self.with(|log| Ok(log.link_signer(certificate)))
+    }
+
     pub(crate) fn device_history(
         &self,
         principal: PrincipalId,
@@ -331,7 +338,7 @@ pub(crate) fn scope(keys: &BrokerKeys) -> BrokerResult<Scope> {
     if keys.cluster {
         return Ok(KtLog::CLUSTER_SCOPE);
     }
-    let digest = rtk_proto::tagged_digest("ratatoskr.broker.kt-log", &keys.transparency_key())?;
+    let digest = rtk_proto::tagged_digest("ratatoskr.broker.kt-log", &keys.original_log())?;
     let mut id = [0; 16];
     id.copy_from_slice(&digest[..16]);
     Ok(Scope::Org(OrgId::from_bytes(id)))
@@ -781,11 +788,23 @@ where
     let org = authority.org;
     let trust = crate::org_root::trust(shared, org).await?;
     let (root, authorities) = trust.current()?;
-    if !authorities.contains(&authority)
-        || authority.verify(root, shared.now()).is_err()
+    // A stored device-code result names the issuing key under the approval
+    // root. Only a still-pinned, recertified key can publish it now (§4.2).
+    let current = root.certified(&authority);
+    if !authorities.contains(current)
+        || current.verify(root, shared.now()).is_err()
         || shared.journals.mode() != crate::ServingMode::Serving
     {
         return Err(refused());
+    }
+    if current != &authority {
+        use rtk_env::log::{Step, note};
+        note!(
+            Info,
+            Step::Broker,
+            "enrollment issuer was recertified by the current root",
+            org
+        );
     }
     crate::identity::announce(shared, &entry, recoveries).await?;
     // An entry the authority changed since follows the one held; none held requires absence.

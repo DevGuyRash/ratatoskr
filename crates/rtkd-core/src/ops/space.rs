@@ -339,7 +339,15 @@ pub(super) async fn dispatch(
             search(operation, input, &endpoint).await
         }
         (OperationId::SpaceRemove, Request::SpaceRemove(input)) => {
-            let member = (input.principal, input.device);
+            if input.device.is_some() != input.since.is_some() {
+                return Err(Error::malformed(
+                    "supply device and since together from space.get",
+                ));
+            }
+            let member = (
+                input.principal,
+                input.device.zip(input.since.map(rtk_types::Seq)),
+            );
             remove(operation, input.space, member, &context, &endpoint).await
         }
         (OperationId::SpaceLeave, Request::SpaceLeave(input)) => {
@@ -1100,10 +1108,14 @@ async fn ask_to_leave(endpoint: &EndpointRuntime, space: rtk_types::SpaceId) -> 
 async fn remove(
     operation: OperationId,
     space: rtk_types::SpaceId,
-    (principal, device): (rtk_types::PrincipalId, Option<rtk_types::DeviceId>),
+    (principal, admission): (
+        rtk_types::PrincipalId,
+        Option<(rtk_types::DeviceId, rtk_types::Seq)>,
+    ),
     context: &DispatchContext,
     endpoint: &EndpointRuntime,
 ) -> Result<Value> {
+    let device = admission.map(|(device, _)| device);
     if principal == endpoint.principal() {
         context.require_secret_owner().await?;
     }
@@ -1200,7 +1212,40 @@ async fn remove(
             // Somebody may have taken this device out since the look above, and a space that it is
             // out of takes no leave. With that, what this device gave ended for everybody. What
             // another device of this principal gave may go on, so then the refusal stands.
-            return match endpoint.endpoint().space_info(space).await {
+            let sdk = endpoint.endpoint();
+            let mut changes = sdk.changes();
+            let mut current = sdk.space_info(space).await;
+            if refusal.outcome() == Outcome::NotFound && from_here == ended_secrets {
+                // Subscribe before reading. The broker can refuse this request
+                // while its earlier Remove is still waiting for fan-out.
+                let started = tokio::time::Instant::now();
+                let limit = std::time::Duration::from_secs(5);
+                let result = tokio::time::timeout(limit, async {
+                    while current
+                        .as_ref()
+                        .is_ok_and(|info| info.state != rtk_sdk::SpaceState::Removed)
+                    {
+                        if changes.changed().await.is_err() {
+                            break;
+                        }
+                        current = sdk.space_info(space).await;
+                    }
+                })
+                .await;
+                rtk_env::log::note!(
+                    Wait,
+                    rtk_env::log::Step::Admission,
+                    "waited for the removal after the broker could not find our membership",
+                    limit = limit,
+                    elapsed = started.elapsed(),
+                    space,
+                    timed_out = result.is_err(),
+                    removed = current
+                        .as_ref()
+                        .is_ok_and(|info| info.state == rtk_sdk::SpaceState::Removed)
+                );
+            }
+            return match current {
                 Ok(info)
                     if info.state == rtk_sdk::SpaceState::Removed && from_here == ended_secrets =>
                 {
@@ -1257,7 +1302,7 @@ async fn remove(
     }
     let client = endpoint.sequencer_for(space).await?;
     let members = sdk
-        .order_removal(space, principal, device)
+        .order_removal(space, principal, admission)
         .await
         .map_err(domain)?;
     if members.is_empty() {

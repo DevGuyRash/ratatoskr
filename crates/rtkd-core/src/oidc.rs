@@ -1,12 +1,13 @@
 //! OIDC at the enrollment edge (PRD §4.2, §4.8). The organization signs the
 //! provider settings and a single-use encryption key. Only the native client
-//! contacts the provider. The authority receives just the ID token, sealed
+//! redeems the browser code. The authority fetches public verification keys. The authority receives just the ID token, sealed
 //! past the broker. It retains neither the assertion nor a subject directory.
 //! What it issues is an ordinary human ticket, still requiring WebAuthn.
 use crate::{Error, Result, endpoint::EndpointRuntime, identity, ops::domain};
 use data_encoding::{BASE64, BASE64URL_NOPAD as URL};
 use rand_core::RngCore;
 use rtk_crypto::{KeyClass, OsRng, Signature, StatementClass, X25519Public, X25519Secret};
+use rtk_env::log::{Step, note};
 use rtk_identity::TicketGrant;
 use rtk_types::{DurationMs, HasOutcome, Outcome, Timestamp};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -49,40 +50,135 @@ struct Provider {
     authorization_endpoint: String,
     token_endpoint: String,
     client_id: String,
+    #[serde(default)]
     rs256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    jwks_uri: Option<String>,
+}
+
+fn invalid_config() -> Error {
+    note!(
+        Warn,
+        Step::Enrollment,
+        "invalid oidc.json, check HTTPS endpoints, client ID and signing key source",
+        outcome = Outcome::Malformed
+    );
+    Error::Explained { outcome: Outcome::Malformed, reason: "The operator must correct oidc.json. Set the issuer, HTTPS endpoints, client ID and exactly one of rs256 or jwks_uri.".into() }
 }
 
 impl Provider {
     fn read(runtime: &EndpointRuntime) -> Result<Self> {
-        let file =
-            std::fs::read(runtime.state_directory().join("oidc.json")).map_err(|_| disabled())?;
-        let provider: Self = serde_json::from_slice(&file).map_err(|_| disabled())?;
+        let file = std::fs::read(runtime.state_directory().join("oidc.json")).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                disabled()
+            } else {
+                invalid_config()
+            }
+        })?;
+        let provider: Self = serde_json::from_slice(&file).map_err(|_| invalid_config())?;
         for url in [
             &provider.issuer,
             &provider.authorization_endpoint,
             &provider.token_endpoint,
-        ] {
+        ]
+        .into_iter()
+        .chain(provider.jwks_uri.iter())
+        {
             if url.contains(['?', '#'])
                 || url.len() > 2048
                 || rtk_net::Destination::parse(url)
-                    .map_err(|_| disabled())?
+                    .map_err(|_| invalid_config())?
                     .protocol()
                     != rtk_net::Protocol::Https
             {
-                return Err(disabled());
+                return Err(invalid_config());
             }
         }
         if provider.client_id.is_empty()
             || provider.client_id.len() > 256
+            || provider.rs256.is_empty() != provider.jwks_uri.is_some()
             || provider.rs256.len() > 2048
-            || BASE64
-                .decode(provider.rs256.as_bytes())
-                .map_err(|_| disabled())?
-                .is_empty()
         {
-            return Err(disabled());
+            return Err(invalid_config());
+        }
+        if provider.jwks_uri.is_none() {
+            let key = BASE64
+                .decode(provider.rs256.as_bytes())
+                .map_err(|_| invalid_config())?;
+            rtk_crypto::oidc_key_parts(&key).map_err(|_| invalid_config())?;
         }
         Ok(provider)
+    }
+
+    async fn keys(&self, runtime: &EndpointRuntime) -> Result<Option<KeySet>> {
+        let Some(uri) = &self.jwks_uri else {
+            return Ok(None);
+        };
+        let destination = rtk_net::Destination::parse(uri).map_err(|_| invalid_config())?;
+        let network = browser::network(runtime, &destination)?;
+        let request =
+            rtk_net::HttpRequest::new(http::Method::GET, destination, Zeroizing::new(Vec::new()));
+        let limits = rtk_net::Limits {
+            response_bytes: 128 * 1024,
+            absolute: DurationMs::from_secs(5),
+            ..Default::default()
+        };
+        let response = network
+            .send(request, limits, rtk_net::SendProgress::default())
+            .await
+            .map_err(|_| unavailable())?;
+        if response.status != http::StatusCode::OK {
+            return Err(unavailable());
+        }
+        let set: KeySet = serde_json::from_slice(&response.body).map_err(|_| rejected())?;
+        note!(
+            Info,
+            Step::Enrollment,
+            "read the provider signing keys from the configured HTTPS endpoint"
+        );
+        Ok(Some(set))
+    }
+}
+
+#[derive(Deserialize)]
+struct KeySet {
+    keys: Vec<WebKey>,
+}
+
+#[derive(Deserialize)]
+struct WebKey {
+    kty: String,
+    kid: Option<String>,
+    alg: Option<String>,
+    #[serde(rename = "use")]
+    usage: Option<String>,
+    key_ops: Option<Vec<String>>,
+    n: Option<String>,
+    e: Option<String>,
+}
+
+impl KeySet {
+    fn select(&self, kid: Option<&str>) -> Result<Vec<u8>> {
+        let mut candidates = self.keys.iter().filter(|key| {
+            key.kty == "RSA"
+                && kid.is_none_or(|id| key.kid.as_deref() == Some(id))
+                && key.alg.as_deref().is_none_or(|alg| alg == "RS256")
+                && key.usage.as_deref().is_none_or(|usage| usage == "sig")
+                && key
+                    .key_ops
+                    .as_ref()
+                    .is_none_or(|ops| ops.iter().any(|op| op == "verify"))
+        });
+        let key = candidates.next().ok_or_else(rejected)?;
+        if candidates.next().is_some() {
+            return Err(rejected());
+        }
+        let component = |value: &Option<String>| {
+            URL.decode(value.as_deref().ok_or_else(rejected)?.as_bytes())
+                .map_err(|_| rejected())
+        };
+        rtk_crypto::oidc_public_key(&component(&key.n)?, &component(&key.e)?)
+            .map_err(|_| rejected())
     }
 }
 
@@ -212,6 +308,11 @@ impl Pending {
                 if issued > now || expiry <= now || self.used.contains_key(&id) {
                     return Err(rejected());
                 }
+                let keys = provider.keys(runtime).await?;
+                let now = runtime.endpoint().now();
+                if now >= expiry {
+                    return Err(rejected());
+                }
                 let secret = self.secret(&provider, id, issued)?;
                 let key = secret.public_key();
                 if self.pool.is_none() {
@@ -229,7 +330,14 @@ impl Pending {
                         &decode(&sealed)?,
                     )
                     .map_err(|_| rejected())?;
-                    verify(&provider, &token, &nonce(key, recipient), issued, now)
+                    verify(
+                        &provider,
+                        keys.as_ref(),
+                        &token,
+                        &nonce(key, recipient),
+                        issued,
+                        now,
+                    )
                 })
                 .map_err(domain)?
                 .await
@@ -256,6 +364,7 @@ impl Pending {
 #[derive(Deserialize)]
 struct Header {
     alg: String,
+    kid: Option<String>,
     // No JOSE extensions in this profile. Even an explicit null is invalid.
     #[serde(default, deserialize_with = "reject_extension")]
     crit: (),
@@ -287,6 +396,7 @@ struct Claims {
 
 fn verify(
     provider: &Provider,
+    keys: Option<&KeySet>,
     jwt: &[u8],
     expected: &str,
     issued: Timestamp,
@@ -299,15 +409,19 @@ fn verify(
     let header = decode(header)?;
     let Header {
         alg,
+        kid,
         crit: (),
         b64: (),
     } = serde_json::from_slice(&header).map_err(|_| rejected())?;
     if alg != "RS256" {
         return Err(rejected());
     }
-    let key = BASE64
-        .decode(provider.rs256.as_bytes())
-        .map_err(|_| disabled())?;
+    let key = match keys {
+        Some(set) => set.select(kid.as_deref())?,
+        None => BASE64
+            .decode(provider.rs256.as_bytes())
+            .map_err(|_| invalid_config())?,
+    };
     rtk_crypto::verify_oidc_rs256(&key, input.as_bytes(), &decode(signature)?)
         .map_err(|_| rejected())?;
     let payload = Zeroizing::new(decode(payload)?);
@@ -354,6 +468,7 @@ async fn ask(runtime: &EndpointRuntime, request: Request) -> Result<String> {
     Err(
         match serde_json::from_value::<Outcome>(reply["outcome"].clone()) {
             Ok(Outcome::CapabilityAbsent) => disabled(),
+            Ok(Outcome::Malformed) => invalid_config(),
             Ok(Outcome::NotAdmitted) => rejected(),
             _ => unavailable(),
         },
@@ -369,8 +484,14 @@ fn offer(runtime: &EndpointRuntime, text: &str) -> Result<Offer> {
 }
 
 pub(crate) async fn begin(runtime: &EndpointRuntime) -> Result<String> {
-    let text = ask(runtime, Request::Start).await?;
-    offer(runtime, &text)?;
+    let route = runtime.sign_in_route()?;
+    let text = ask(&route, Request::Start).await?;
+    offer(&route, &text)?;
+    note!(
+        Info,
+        Step::Enrollment,
+        "verified organization handover for a separate human sign-in"
+    );
     Ok(text)
 }
 
@@ -482,9 +603,10 @@ mod tests {
             token_endpoint: String::new(),
             client_id: "members".into(),
             rs256: BASE64.encode(key.public_key_raw()),
+            jwks_uri: None,
         };
         let now = Timestamp::from_millis(100_000);
-        verify(&provider, jwt.as_bytes(), "nonce", now, now).is_ok()
+        verify(&provider, None, jwt.as_bytes(), "nonce", now, now).is_ok()
     }
 
     const HEADER: &[u8] = br#"{"alg":"RS256"}"#;

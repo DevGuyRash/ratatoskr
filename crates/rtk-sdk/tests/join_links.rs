@@ -223,6 +223,86 @@ async fn offline_guest() {
     shutdown(world).await;
 }
 
+#[test]
+fn a_guest_refusing_the_welcome_is_removed_and_the_ticket_stays_spent() {
+    join_runtime::on_stack(refused_guest);
+}
+
+async fn refused_guest() {
+    use rtk_proto::{ConsentAction, ConsentDecision, ConsentRule, ConsentScope, ConsentSubject};
+    let world = world().await;
+    let (space, thread, _bob, bob_client) = room(&world).await;
+    let (carol, carol_client) = stranger(&world, 315).await;
+    let (link, url) = create(&world, request(&world, space, &[thread], true)).await;
+    let seen = redeem(&world, &carol, &url).await.unwrap();
+    let alice = &world.alice.endpoint;
+    let parties = [(&carol.endpoint, &carol_client), (alice, &world.client)];
+    drive(&parties, "the redemption reaches its creator", || async {
+        !alice.link_redeemers(link).await.unwrap().is_empty()
+    })
+    .await;
+    decide(&world, link, &seen, CeremonyDecision::Confirm).await;
+    // Alice takes the last step of a round, so Carol did not look for the Welcome yet.
+    drive(&parties, "the Welcome is handed over", || async {
+        status(alice, &seen).await == JoinStatus::Admitted
+    })
+    .await;
+    assert_eq!(status(&carol.endpoint, &seen).await, JoinStatus::Pending);
+    let deny = ConsentRule::new(
+        ConsentSubject::Anyone,
+        ConsentAction::Admission,
+        ConsentDecision::Deny,
+        None,
+        ConsentScope::Global,
+        None,
+        false,
+        None,
+        None,
+    )
+    .unwrap();
+    carol.narrow_consent(&world.pki, vec![deny], &[]).await;
+    drive(&parties, "the signed refusal causes a removal", || async {
+        status(&carol.endpoint, &seen).await == JoinStatus::NotAdmitted
+            && !alice
+                .space_info(space)
+                .await
+                .unwrap()
+                .members
+                .contains(&carol.principal)
+    })
+    .await;
+    assert!(
+        carol
+            .endpoint
+            .join_progress(seen.request)
+            .await
+            .unwrap()
+            .unwrap()
+            .waiting
+            .is_none()
+    );
+    assert!(
+        alice
+            .admission_notice(Some(space))
+            .await
+            .unwrap()
+            .unwrap()
+            .contains("rtk invite")
+    );
+    let info = world
+        .client
+        .link_get(space, link, world.origin())
+        .await
+        .unwrap();
+    assert_eq!(info.redemptions, 1);
+    let (other, waiting) = stranger(&world, 316).await;
+    assert!(redeem(&world, &other, &url).await.is_err());
+    for client in [bob_client, carol_client, waiting] {
+        client.stop().await.ok();
+    }
+    shutdown(world).await;
+}
+
 /// Two people redeem one single-use link. The first holds it, the second gets the uniform
 /// not-found, and is let in once the creator refused the first, who stays out.
 #[test]
@@ -259,6 +339,7 @@ async fn exclusive_redemption() {
         alice.drive_pending_joins(&world.client).await.unwrap();
     }
     let waiting = alice.link_redeemers(link).await.unwrap();
+    assert!(alice.admission_notice(Some(space)).await.unwrap().is_some());
     assert_eq!(waiting.len(), 1, "one ticket, one redeemer");
     assert_eq!(waiting[0].device, carol.device);
 
@@ -453,12 +534,27 @@ async fn open_label() {
         async move { at.space_info(space).await.unwrap().label == ConfidentialityLabel::OpenSealed }
     };
     assert!(!open(&bob.endpoint).await);
+    let approved = request(&world, space, &[thread], true);
+    let draft = alice
+        .prepare_link(approved.clone(), world.origin(), None)
+        .await
+        .unwrap();
     let mut input = request(&world, space, &[thread], false);
     input.mode = rtk_links::RetrievalMode::Repeatable;
     input.join.as_mut().unwrap().uses = 2;
     let (link, url) = create(&world, input).await;
     eventually(&bob.endpoint, || open(&bob.endpoint)).await;
     assert!(open(alice).await);
+    let fresh = alice
+        .prepare_link(approved, world.origin(), None)
+        .await
+        .unwrap();
+    assert_ne!(draft.link, fresh.link);
+    assert_eq!(
+        fresh.declaration.source_label,
+        ConfidentialityLabel::OpenSealed
+    );
+    assert!(alice.link_over(draft.link).await.unwrap());
 
     let mut guests = Vec::new();
     for seed in [343, 344] {
@@ -529,7 +625,18 @@ async fn revoked_link() {
     let (carol, carol_client) = stranger(&world, 353).await;
     let (dave, dave_client) = stranger(&world, 354).await;
     let alice = &world.alice.endpoint;
-    let (link, url) = create(&world, request(&world, space, &[thread], true)).await;
+    let input = request(&world, space, &[thread], true);
+    let (link, url) = create(&world, input.clone()).await;
+    // An unrelated installed partner advertises the local address.
+    let remote = world.pki.separate_org(89);
+    let other = remote.connection(
+        format!("127.0.0.1:{}", world.port).parse().unwrap(),
+        vec![1; 32],
+    );
+    dave.endpoint
+        .trust_partners(Some(world.pki.partners(vec![other])))
+        .await
+        .unwrap();
     let ticket = dave
         .endpoint
         .open_join_ticket(&url, None, &world.holder())
@@ -542,6 +649,9 @@ async fn revoked_link() {
     })
     .await;
     world.client.revoke_link(space, link).await.unwrap();
+    let (replacement, new_url) = create(&world, input).await;
+    assert_ne!(replacement, link);
+    assert_ne!(new_url, url);
     drive(&parties, "the redeemer is not admitted", || async {
         status(&carol.endpoint, &seen).await == JoinStatus::NotAdmitted
     })
@@ -661,6 +771,7 @@ async fn enroll_by_code() {
     assert!(answer.is_none(), "its creator has not decided");
     alice.drive_pending_joins(&world.client).await.unwrap();
     let waiting = alice.enrollment_link_redeemer(link).await.unwrap().unwrap();
+    assert!(alice.admission_notice(Some(space)).await.unwrap().is_some());
     assert_eq!(
         (&waiting.code, waiting.device),
         (&seen.code, device.device())

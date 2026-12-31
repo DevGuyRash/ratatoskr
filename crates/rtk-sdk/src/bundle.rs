@@ -795,8 +795,7 @@ fn apply_item(
                 ctx.tx.raw().execute_batch("ROLLBACK TO bundle_welcome")?;
             }
             ctx.tx.raw().execute_batch("RELEASE bundle_welcome")?;
-            result?;
-            return Ok(None);
+            return result;
         }
         BundleItem::Welcome {
             space,
@@ -812,6 +811,10 @@ fn apply_item(
                 .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
             if *invitee != ctx.inner.device || *space != bundle_space {
                 return Err(Outcome::NotAdmitted.into());
+            }
+            if space::rules_out(ctx, welcome)? {
+                crate::contact::refuse_welcome(ctx, welcome)?;
+                return Ok(Some(Outcome::DeclinedByRecipientPolicy));
             }
             crate::space::accept_welcome(ctx, welcome.clone())?;
             return Ok(None);

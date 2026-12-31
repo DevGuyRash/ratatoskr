@@ -76,9 +76,6 @@ pub(crate) struct Shared<P, J> {
     pub(crate) push_registrations: crate::push::Registrations,
     pub(crate) limiter: RateLimiter,
     pub(crate) trust: Vec<TrustAnchor>,
-    /// Pinned identity-authority certificates as their org root renewed them, by key, from the
-    /// sessions that presented them (§4.1).
-    pub(crate) renewed: Mutex<HashMap<[u8; 32], IdentityAuthorityKeyCertificate>>,
     pub(crate) tracker: TaskTracker,
     pub(crate) cancel: CancellationToken,
     pub(crate) revoked: Mutex<HashSet<(PrincipalId, Option<DeviceId>)>>,
@@ -403,17 +400,6 @@ where
         self.trust.iter().find(|anchor| anchor.org == org)
     }
 
-    /// The renewals of `org`'s identity-authority certificates this broker was shown. Which of them
-    /// count is for [`crate::org_root::trust`] to say.
-    pub(crate) fn renewals(&self, org: OrgId) -> Vec<IdentityAuthorityKeyCertificate> {
-        let renewed = self.renewed.lock().unwrap_or_else(|e| e.into_inner());
-        renewed
-            .values()
-            .filter(|certificate| certificate.org == org)
-            .cloned()
-            .collect()
-    }
-
     /// Take a presented certificate that renews one in force: the same key, certified by the root
     /// in force for longer. Any other changes nothing, so a key the operator did not pin, or took
     /// out of the pinned trust, never comes in this way, and neither does anything while the root
@@ -442,16 +428,15 @@ where
                 return Ok(false);
             };
             Ok(!authorities.contains(&checked)
-                && authorities.iter().any(|held| checked.renews(held))
+                && authorities
+                    .iter()
+                    .filter(|held| held.key == checked.key)
+                    .all(|held| checked.renews(held))
                 && checked.verify(root, now).is_ok())
         })
         .await?;
         if renews {
-            // One certificate per key: a later one, or one a changed root signed, takes its place.
-            self.renewed
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(presented.key.to_bytes(), presented);
+            crate::org_root::record_renewal(self, presented).await?;
             if let Some(federation) = &self.federation {
                 federation.judge_unproven();
             }
@@ -555,6 +540,8 @@ where
                         decode::<crate::wire::PrincipalStatusSubmit>(entry.body())
                     {
                         crate::router::AuthorityChange::PrincipalStatus(record.status)
+                    } else if let Ok(record) = decode::<crate::org_root::Renewal>(entry.body()) {
+                        crate::router::AuthorityChange::Renewal(record.renewal)
                     } else {
                         crate::router::AuthorityChange::Core(Box::new(
                             crate::journal::authority_record(entry.body())?.0,

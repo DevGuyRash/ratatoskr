@@ -441,6 +441,7 @@ pub(super) async fn dispatch(
             loop {
                 let page = inbox_page(&endpoint, &input).await?;
                 if operation == OperationId::InboxWatch
+                    || page.admission_notice.is_some()
                     || !page.messages.is_empty()
                     || input.wait == rtk_types::DurationMs::ZERO
                     || tokio::time::Instant::now() >= deadline
@@ -1333,7 +1334,17 @@ async fn inbox_page(
         }
         messages.push(message);
     }
+    let admission_notice = if offset == 0 && !input.mentioned && !input.replied_to {
+        endpoint
+            .endpoint()
+            .admission_notice(input.page.space)
+            .await
+            .map_err(domain)?
+    } else {
+        None
+    };
     Ok(rtk_api::dto::InboxPage {
+        admission_notice,
         messages,
         next_cursor: more.then(|| seen.to_string()),
     })

@@ -261,6 +261,7 @@ pub(crate) enum Command {
     },
     /// The calling device asks to be taken out of the space (§12.4).
     Leave {
+        refused: Option<Signed<crate::wire::RefusedWelcome>>,
         caller: Caller,
         read: Seq,
         reply: oneshot::Sender<BrokerResult<Accepted>>,
@@ -2490,11 +2491,12 @@ where
                 let _ = reply.send(self.readmitters(&caller));
             }
             Command::Leave {
+                refused,
                 caller,
                 read,
                 reply,
             } => {
-                let result = self.leave(&caller, read).await;
+                let result = self.leave(&caller, read, refused).await;
                 let _ = reply.send(self.fenced(result).await);
             }
             Command::OpenJoinExchange {
@@ -5378,7 +5380,12 @@ where
 
     /// Keep the caller's request to be taken out of the space until a commit does it (§12.4). It has
     /// `read` the space so far.
-    async fn leave(&mut self, caller: &Caller, read: Seq) -> BrokerResult<Accepted> {
+    async fn leave(
+        &mut self,
+        caller: &Caller,
+        read: Seq,
+        refused: Option<Signed<crate::wire::RefusedWelcome>>,
+    ) -> BrokerResult<Accepted> {
         self.member_write(caller).await?;
         let lease = self.writable().await?;
         let mut txn = self.begin(lease).await?;
@@ -5386,6 +5393,33 @@ where
         let joined_at = self.member(caller)?.joined_at;
         if read < joined_at {
             return Err(BrokerError::refused(Outcome::EpochStale));
+        }
+        if let Some(signed) = refused {
+            let value = signed.verify(&caller.key)?;
+            let member = self.member(caller)?;
+            if value.space != self.space
+                || value.device != caller.device
+                || value.joined_at != joined_at
+                || read != joined_at
+                || member
+                    .consent
+                    .as_ref()
+                    .is_none_or(|c| c.statement.key_package_ref != value.package)
+            {
+                return Err(BrokerError::refused(Outcome::EpochStale));
+            }
+            drop(txn);
+            rtk_env::log::note!(
+                Info,
+                rtk_env::log::Step::Admission,
+                "publishing the device's signed request to undo its admission",
+                space = self.space,
+                device = caller.device,
+                seq = joined_at
+            );
+            return self
+                .sequence_join_notice(Notice::WelcomeRefused(signed))
+                .await;
         }
         if !self.leaves(&mut txn, caller.device, joined_at).await? {
             let request = encode(&Leaving { joined_at })?;
@@ -5661,6 +5695,7 @@ where
         let mut added = BTreeSet::new();
         let mut readmission = false;
         let mut guests = BTreeMap::new();
+        let mut change = crate::membership::Change::default();
         for cert in &commit.adds {
             let statement = &cert.statement;
             // A commit that both removes and adds a device replaces its leaf (§4.6 step 4): only
@@ -5766,7 +5801,7 @@ where
             // (there is no header claim for it to mismatch).
             crate::mls::check_welcome(&commit.welcome)
                 .map_err(|_| BrokerError::refused(Outcome::Malformed))?;
-            guests = self.guests(&mut txn, &commit, now).await?;
+            guests = self.guests(&mut txn, &commit, now, &mut change).await?;
         } else if !commit.welcome.is_empty() {
             return Err(BrokerError::refused(Outcome::Malformed));
         }
@@ -5906,7 +5941,6 @@ where
             ));
         }
         let mut roster = (*self.roster).clone();
-        let mut change = crate::membership::Change::default();
         if let LogRecord::Commit(c) = &record {
             for device in &c.removes {
                 let before = match roster.departed.contains_key(device) {
@@ -6018,6 +6052,10 @@ where
         rtk_env::failpoint!("broker.before_membership_commit")
             .map_err(|_| BrokerError::refused(Outcome::Failed))?;
         let journaled = shared.journals.mode() == crate::journal::ServingMode::Serving;
+        #[cfg(feature = "gateway-links")]
+        if !journaled && !change.guest_uses.is_empty() {
+            return Err(BrokerError::refused(Outcome::JournalUnavailable));
+        }
         let committed = if journaled {
             // Staging found the place and the queue limits. Only the journal may commit it.
             drop(txn);
@@ -6086,6 +6124,10 @@ where
             space: self.space,
             record: encode(accepted).map_err(|error| (false, error))?,
         };
+        #[cfg(feature = "gateway-links")]
+        let uses = accepted.change.guest_uses.clone();
+        #[cfg(feature = "gateway-links")]
+        let shared = self.shared.clone();
         let earlier = self.unplaced().await.map_err(|error| (false, error))?;
         self.shared
             .journals
@@ -6106,6 +6148,15 @@ where
                         let held = held.as_deref().map(decode::<SpaceState>).transpose();
                         if held.map_err(crate::journal::store_invalid)? != Some(state) {
                             return Err(StoreError::Refused(Outcome::PolicyInputStale));
+                        }
+                        #[cfg(feature = "gateway-links")]
+                        for guest in &uses {
+                            guest
+                                .validate(tx, state.time(shared.now()))
+                                .await
+                                .map_err(|e| {
+                                    StoreError::Refused(rtk_types::HasOutcome::outcome(&e))
+                                })?;
                         }
                         Ok(())
                     })
@@ -7504,6 +7555,7 @@ where
         txn: &mut P::Txn,
         commit: &MembershipCommit,
         now: Timestamp,
+        change: &mut crate::membership::Change,
     ) -> BrokerResult<BTreeMap<DeviceId, crate::wire::Guest>> {
         // Read once for the whole commit: a large one names as many packages as it adds devices.
         #[cfg(feature = "gateway-links")]
@@ -7527,7 +7579,7 @@ where
             redeemed.push((held, decode(&row)?));
         }
         #[cfg(not(feature = "gateway-links"))]
-        let _ = txn;
+        let _ = (txn, change);
         let mut guests = BTreeMap::new();
         for certificate in &commit.adds {
             let (principal, device) = (
@@ -7548,6 +7600,20 @@ where
                 if self.roster.principals().contains(&principal) {
                     return Err(BrokerError::refused(Outcome::NotAdmitted));
                 }
+                let approved = held
+                    .approved()
+                    .ok_or_else(|| BrokerError::refused(Outcome::NotAdmitted))?;
+                if link.declaration().device != commit.header.statement.sender_device
+                    || !commit
+                        .consents
+                        .iter()
+                        .any(|c| approved.matches(&c.statement))
+                    || change.guest_uses.contains(approved)
+                    || guests.contains_key(&device)
+                {
+                    return Err(BrokerError::refused(Outcome::NotAdmitted));
+                }
+                change.guest_uses.push(approved.clone());
                 guests.insert(
                     device,
                     crate::wire::Guest {
@@ -7847,6 +7913,56 @@ where
         let rejoining = self.member(&caller).is_ok();
         if !self.exists() || self.closure.is_some() {
             return Err(BrokerError::not_found());
+        }
+        #[cfg(feature = "gateway-links")]
+        if sealed.is_empty()
+            && response.as_deref() == Some(crate::wire::CANCEL_GUEST)
+            && recipient.is_none()
+        {
+            let lease = self.writable().await?;
+            let mut txn = self.begin(lease).await?;
+            self.sync(&mut txn).await?;
+            if !rtk_links::tickets::withdraw_guest(
+                &mut txn,
+                self.space,
+                request,
+                caller.principal,
+                caller.device,
+            )
+            .await?
+            {
+                return Err(BrokerError::not_found());
+            }
+            let key = join_pending_key(request);
+            if let Some(bytes) = txn.get(StateTable::Registers, key).await? {
+                let mut pending: JoinPending = decode(&bytes)?;
+                if !pending.asked_by(&caller)
+                    || !pending.sealed.is_empty()
+                    || pending.readmission
+                    || matches!(pending.phase, JoinPhase::Complete | JoinPhase::AwaitWelcome)
+                {
+                    return Err(BrokerError::not_found());
+                }
+                pending.phase = JoinPhase::Declined;
+                if let Some(creator) = pending.approver_device {
+                    pending.responses.insert(creator, DECLINED.to_vec());
+                }
+                pending.responses.insert(caller.device, DECLINED.to_vec());
+                txn.put(StateTable::Registers, key, encode(&pending)?)
+                    .await?;
+                let index = join_pending_index_key();
+                if let Some(bytes) = txn.get(StateTable::Registers, index).await? {
+                    let mut active: BTreeMap<RequestId, (Timestamp, bool)> = decode(&bytes)?;
+                    active.insert(request, (pending.expires, false));
+                    txn.put(StateTable::Registers, index, encode(&active)?)
+                        .await?;
+                }
+            }
+            txn.commit().await?;
+            return Ok(Accepted {
+                seq: None,
+                data: None,
+            });
         }
         let key = join_pending_key(request);
         // A private space answers an outsider as one that does not exist, whatever it asks
@@ -8334,6 +8450,10 @@ where
             request,
             sealed,
         };
+        self.sequence_join_notice(notice).await
+    }
+
+    async fn sequence_join_notice(&mut self, notice: Notice) -> BrokerResult<Accepted> {
         let key = rtk_proto::DedupKey(rtk_proto::tagged_digest(
             "ratatoskr.broker.join-request",
             &notice,

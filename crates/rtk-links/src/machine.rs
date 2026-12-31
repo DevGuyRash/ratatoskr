@@ -931,6 +931,11 @@ impl LinkRecord {
         if self.declaration.level == LinkLevel::L0 {
             return Err(Error::hidden());
         }
+        self.record_use(ip)
+    }
+
+    /// Apply an already authorized use, including on journal replay.
+    pub(crate) fn record_use(&mut self, ip: IpClass) -> Result<()> {
         self.redemptions = self.redemptions.checked_add(1).ok_or_else(Error::denied)?;
         let count = self.ips.entry(ip).or_default();
         *count = count.saturating_add(1);

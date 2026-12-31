@@ -194,6 +194,7 @@ pub struct CommittedAuthority {
 /// The core authority events and the broker's certified enrollment status extension.
 #[derive(Clone, Debug)]
 pub enum AuthorityChange {
+    Renewal(rtk_identity::IdentityAuthorityKeyCertificate),
     Core(Box<rtk_proto::AuthorityEvent>),
     PrincipalStatus(rtk_proto::Signed<crate::wire::PrincipalStatus>),
 }

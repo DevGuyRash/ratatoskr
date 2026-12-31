@@ -58,7 +58,10 @@ impl Machine {
             generation
         } else {
             if old.is_some_and(|slot| {
-                slot.expires > request.now && slot.lease.holder != request.holder
+                slot.expires > request.now
+                    && slot.lease.holder != request.holder
+                    && !(request.expulsion
+                        && matches!(request.scope, rtk_proto::Scope::Principal(_)))
             }) {
                 return Err(Outcome::Fenced);
             }

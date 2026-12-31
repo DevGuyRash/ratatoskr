@@ -15,7 +15,8 @@ use crate::{Endpoint, Result};
 
 /// How long after its join-consent ended a Welcome can still arrive: the 14 days a broker keeps
 /// one for a device that is away, and a day for clocks and retries.
-const WELCOME_WAITS: DurationMs = DurationMs::from_days(15);
+const WELCOME_WAITS: DurationMs =
+    rtk_broker::wire::WELCOME_KEPT.saturating_add(DurationMs::from_days(1));
 
 /// How long a join-consent is valid (§4.3).
 const CONSENT: DurationMs = DurationMs::from_hours(1);
@@ -54,7 +55,22 @@ impl Endpoint {
         self.run(|ctx| {
             for (_, pending) in ctx.tx.scan::<PendingJoin>(kind::JOIN, &[])? {
                 let consent = &pending.consent.statement;
-                if consent.expiry.saturating_add(WELCOME_WAITS) <= ctx.now {
+                // Admission can happen early in a long exchange. The
+                // consent deadline bounds the Add, never Welcome retrieval.
+                let deadline = pending
+                    .invitation
+                    .as_ref()
+                    .map(|i| {
+                        i.statement
+                            .join_intent
+                            .as_ref()
+                            .map_or(i.statement.expires, |j| j.statement.expires)
+                    })
+                    .unwrap_or(consent.expiry)
+                    .max(consent.expiry);
+                if deadline.saturating_add(WELCOME_WAITS) <= ctx.now
+                    && !ctx.tx.exists(ENDED, &consent.key_package_ref.0)?
+                {
                     end(ctx, consent.key_package_ref)?;
                 }
             }
@@ -63,9 +79,18 @@ impl Endpoint {
                 if from > ctx.now {
                     continue;
                 }
+                ctx.tx.delete(kind::JOIN, &package.0)?;
                 with_mls_read(ctx, |p, _| Ok(rtk_mls::KeyPackage::erase(p, package)?))?;
                 ctx.tx.delete(ENDED, &key)?;
                 erased += 1;
+            }
+            if erased > 0 {
+                rtk_env::log::note!(
+                    Info,
+                    rtk_env::log::Step::Admission,
+                    "erased private packages for completed or expired Welcome exchanges",
+                    erased
+                );
             }
             Ok(erased)
         })

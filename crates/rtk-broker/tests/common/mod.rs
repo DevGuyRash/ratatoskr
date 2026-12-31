@@ -1691,6 +1691,7 @@ impl Client {
             Binding::Exporter,
             None,
             CapabilityOffer::local(ids).unwrap(),
+            None,
         )
         .await
         .unwrap_or_else(|(_, reason)| panic!("{reason}"))
@@ -1703,16 +1704,17 @@ impl Client {
         binding: Binding,
         receive_buffer: Option<u32>,
     ) -> Result<Client, (Outcome, String)> {
-        Self::establish_offer(addr, ca, id, binding, receive_buffer, offer()).await
+        Self::establish_offer(addr, ca, id, binding, receive_buffer, offer(), None).await
     }
 
-    async fn establish_offer(
+    pub(super) async fn establish_offer(
         addr: SocketAddr,
         ca: &TestCa,
         id: &Identity,
         binding: Binding,
         receive_buffer: Option<u32>,
         offer: CapabilityOffer,
+        authority: Option<Vec<u8>>,
     ) -> Result<Client, (Outcome, String)> {
         let tls = tls_connect_buffered(addr, ca, receive_buffer).await;
         let bound = match binding {
@@ -1768,7 +1770,7 @@ impl Client {
             proof: Signed::sign(proof, &id.key).unwrap(),
             certificate: id.certificate.clone(),
             credential: id.credential.clone(),
-            authority: None,
+            authority,
         };
         send_frame(&mut ws, &Frame::wrap(2, &prove).unwrap()).await;
         let ready: SessionReady = session_reply(&mut ws).await?;

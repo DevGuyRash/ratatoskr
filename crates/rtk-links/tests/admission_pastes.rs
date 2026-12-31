@@ -181,6 +181,18 @@ fn ceremony(
     );
     let signed = Signed::sign(c.clone(), key).unwrap();
     let verified = verify_ceremony(&p, Some(&signed), devices, context, NOW).unwrap();
+    let mut rotated = devices.clone();
+    let next = SigningKey::generate(&mut SeededRng::from_u64(920), KeyClass::Device);
+    let later = NOW.saturating_add(DurationMs::from_mins(1));
+    rotated
+        .apply_device_key_rotation(
+            DeviceKeyRotation::sign(devices.principal(), device(), key, &next, later).unwrap(),
+        )
+        .unwrap();
+    assert!(verify_ceremony(&p, Some(&signed), &rotated, context, later).is_ok());
+    let new_confirmation = Signed::sign(c.clone(), &next).unwrap();
+    assert!(verify_ceremony(&p, Some(&new_confirmation), devices, context, NOW).is_err());
+    assert!(verify_ceremony(&p, Some(&new_confirmation), &rotated, context, NOW).is_ok());
     // The host dates what members judge, and its clock may run behind the approver's.
     let behind = NOW.checked_sub(DurationMs::from_mins(2)).unwrap();
     assert!(verify_ceremony(&p, Some(&signed), devices, context, behind).is_ok());
@@ -945,6 +957,35 @@ async fn ticket_reservation_is_bound_once_and_enrollment_is_probationary() {
         )
         .unwrap();
         let claim = b"presentation".to_vec();
+        if verb == LinkVerb::JoinGuest {
+            let issuer = broker_key.verifying_key();
+            let secret = X25519Secret::generate(&mut rng);
+            let route = tickets::TicketRoute {
+                issuer: OrgId::from_bytes([32; 16]),
+                broker: rtk_proto::BrokerId::from_key(&issuer),
+                nonce: [8; 32],
+            };
+            let answer = Signed::sign(
+                tickets::TicketKey {
+                    route,
+                    key: secret.public_key(),
+                },
+                &broker_key,
+            )
+            .unwrap();
+            let submission =
+                tickets::TicketSubmission::new(&credential, proof.clone(), claim.clone(), &mut rng)
+                    .unwrap();
+            let mut relay =
+                tickets::TicketRelay::seal(route, &issuer, &answer, &submission).unwrap();
+            assert!(relay.open(&X25519Secret::generate(&mut rng)).is_err());
+            assert_eq!(relay.open(&secret).unwrap().claim, claim);
+            relay.route.nonce[0] ^= 1;
+            assert!(relay.open(&secret).is_err());
+            assert!(
+                tickets::TicketRelay::seal(relay.route, &issuer, &answer, &submission).is_err()
+            );
+        }
         let reserve = |credential: &ticket::TicketCredential,
                        redemption: &Signed<ticket::Redemption>,
                        claim: &Vec<u8>| {
@@ -1269,6 +1310,30 @@ async fn ticket_reservation_is_bound_once_and_enrollment_is_probationary() {
         for _ in 0..2 {
             finish(consume.clone(), None).await.unwrap();
         }
+        if verb == LinkVerb::JoinGuest {
+            let guest = admitted(proof.statement.device).await.unwrap().unwrap();
+            assert_eq!((guest.link, guest.creator), (id(n), creator()));
+            assert_eq!(guest.threads, declaration.guest_threads);
+            // The same KeyPackage named by somebody else's redemption says nothing.
+            assert_eq!(admitted(device()).await.unwrap(), None);
+            use rtk_store::{ApplyTxn, JournalApplier, JournalKind, Scope};
+            assert_eq!(store.inspect(id(n)).await.unwrap().redemptions(), 0);
+            let bytes = primary
+                .read_register(space(), tickets::package_key(request.key_package_ref))
+                .await
+                .unwrap()
+                .unwrap();
+            let held: tickets::PackageUse = rtk_codec::from_slice(&bytes).unwrap();
+            let approved = held.approved().unwrap();
+            let mut tx = primary
+                .begin_apply(JournalKind::Authority, Scope::Space(space()), Some(lease))
+                .await
+                .unwrap();
+            approved.validate(&mut tx, NOW).await.unwrap();
+            approved.apply(&mut tx).await.unwrap();
+            tx.commit().await.unwrap();
+            assert!(admitted(proof.statement.device).await.is_err());
+        }
         let row = store.inspect(id(n)).await.unwrap();
         assert_eq!((row.state(NOW), row.redemptions()), (State::Consumed, 1));
         reconcile().await.unwrap();
@@ -1302,13 +1367,6 @@ async fn ticket_reservation_is_bound_once_and_enrollment_is_probationary() {
                 .unwrap()
                 .is_empty()
         );
-        if verb == LinkVerb::JoinGuest {
-            let guest = admitted(proof.statement.device).await.unwrap().unwrap();
-            assert_eq!((guest.link, guest.creator), (id(n), creator()));
-            assert_eq!(guest.threads, declaration.guest_threads);
-            // The same KeyPackage named by somebody else's redemption says nothing.
-            assert_eq!(admitted(device()).await.unwrap(), None);
-        }
         // Only the redeemer's own bytes are answered now, and with what the creator left for it.
         assert_eq!(
             reserve(&credential, &proof, &claim).await.unwrap().answer,

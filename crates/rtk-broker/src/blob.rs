@@ -22,10 +22,18 @@ use crate::error::{BrokerError, BrokerResult};
 use crate::wire::ops;
 
 /// Signed operator disclosure and endpoint limits for this build (§3.8).
-pub const FILE_DISCLOSURE: &str = "The space sequencer sees ordered file uses and deadlines even on rejected sends. Relays and couriers see file presence. Storage and transfer operators see ciphertext references, sizes and timing. The server keeps no separate transfer log. Drafts last up to 14 days and member cards up to 28 days from first byte. Instructions travel up to 7 days from sealing. Keys rotate every 21 days, expire 28 days from the start of their slot and retire 7 days later. Live associations can last indefinitely without a ceiling. An hourly sweep forgets ended associations and removes released chunks within 24 hours while storage and authority are available. Outages can delay removal. The server warns on overdue removal. Successors and recovery operators with readable backups can recover associations.";
+pub const FILE_DISCLOSURE: &str = "The space sequencer sees ordered file uses and deadlines even on rejected sends. Relays and couriers see file presence. Storage and transfer operators see ciphertext references, sizes and timing. The server keeps no separate transfer log. Drafts last up to 14 days and member cards up to the airlock window (at least 14 days) plus 16 days from first byte. Instructions travel up to 7 days from sealing. Keys rotate every 21 days, expire 28 days from the start of their slot and retire 7 days later. Live associations can last indefinitely without a ceiling. An hourly sweep forgets ended associations and removes released chunks within 24 hours while storage and authority are available. Outages can delay removal. The server warns on overdue removal. Successors and recovery operators with readable backups can recover associations.";
 
 /// A blob's name: the SHA-256 of its ciphertext chunks, in order.
 pub type BlobName = [u8; 32];
+
+/// A snapshot can serve a new admission only while the whole exchange
+/// and its Welcome delivery window fit, even for a long airlock (§4.3).
+pub fn card_window(airlock: rtk_types::DurationMs) -> rtk_types::DurationMs {
+    airlock
+        .max(rtk_types::defaults::AIRLOCK_WINDOW)
+        .saturating_add(crate::wire::WELCOME_KEPT)
+}
 
 /// Fixed at the first byte, including on incomplete packages (§7.9).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -474,13 +482,13 @@ impl BlobStore {
         device: DeviceId,
         put: &BlobPut,
         now: Timestamp,
-        max_chunks: u32,
+        limits: &crate::config::Limits,
     ) -> BrokerResult<()>
     where
         P: PrimaryStore + rtk_store::JournalApplier + Clone + 'static,
         J: rtk_store::JournalStore + Clone + 'static,
     {
-        if put.index >= max_chunks {
+        if put.index >= limits.max_blob_chunks {
             return Err(BrokerError::refused(Outcome::Malformed));
         }
         let _guard = self.deadlines(put.space).lock_owned().await;
@@ -496,7 +504,11 @@ impl BlobStore {
         if let Some(cards) = &put.cards
             && (cards.devices.is_empty()
                 || cards.until <= now
-                || cards.until > now.saturating_add(rtk_types::DurationMs::from_days(28)))
+                || cards.until
+                    > now.saturating_add(
+                        card_window(rtk_types::DurationMs::from_millis(limits.airlock_window_ms))
+                            .saturating_add(rtk_types::DurationMs::from_days(2)),
+                    ))
         {
             return Err(BrokerError::refused(Outcome::PolicyDenied));
         }

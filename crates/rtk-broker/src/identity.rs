@@ -442,6 +442,17 @@ struct Announced {
 }
 
 impl Recoveries {
+    /// The authenticated link, including its original admitting signature.
+    pub(crate) fn verified_link(
+        &self,
+        certificate: &Signed<rtk_proto::DeviceCertificate>,
+    ) -> Option<bool> {
+        self.checked.as_ref().map(|set| {
+            set.verify_current_device(certificate, &certificate.statement.device_key)
+                .is_ok()
+        })
+    }
+
     /// Was this precise journal entry accepted as a recovery by code (§9.3)?
     pub(crate) fn recorded_at(&self, position: u64) -> bool {
         self.announced
@@ -1190,6 +1201,11 @@ where
         RecoveryAppeal::Remove { removal, .. } => removal.statement.principal,
     };
     let scope = Scope::Principal(principal);
+    // Do not take a principal's lease on an unauthenticated request. Validate the
+    // journal snapshot again under the lease before accepting a write.
+    let lock = shared.scope_lock(scope);
+    let _serial = lock.lock().await;
+    let before = shared.journals.authority.head(scope).await?;
     let revoked = shared
         .journals
         .authority_state(scope, crate::journal::revoked_principal_key())
@@ -1197,9 +1213,6 @@ where
     if revoked.is_some() || !journal_homed_here(shared, principal).await? {
         return Err(refused());
     }
-    // What is checked here still holds when it is journaled, also after waiting for others.
-    let lock = shared.scope_lock(scope);
-    let _serial = lock.lock().await;
     let now = shared.now();
     let recoveries = recoveries(shared, principal).await?;
     let mut until = None;
@@ -1306,7 +1319,19 @@ where
     let event = rtk_identity::IdentityEvent::Record(record)
         .to_authority()
         .map_err(|_| BrokerError::refused(Outcome::Malformed))?;
-    let receipt = journal_locked(shared, principal, &event, revokes)
+    let lease = crate::authority::scope_lease(shared, scope).await?;
+    if shared.journals.authority.head(scope).await?.hash != before.hash {
+        use rtk_env::log::{Step, note};
+        note!(
+            Warn,
+            Step::Broker,
+            "principal journal changed during recovery appeal",
+            principal,
+            outcome = Outcome::CasConflict
+        );
+        return Err(BrokerError::refused(Outcome::CasConflict));
+    }
+    let receipt = journal_locked(shared, principal, &event, revokes, lease)
         .await?
         .receipt;
     // Its readers go by the time it was journaled at.
@@ -1541,6 +1566,7 @@ where
     // revocation stands already only tells the members.
     let lock = shared.scope_lock(Scope::Principal(principal));
     let _serial = lock.lock().await;
+    let lease = crate::authority::scope_lease(shared, Scope::Principal(principal)).await?;
     let device = removal.statement.device;
     let mut revokes = None;
     if !shared.journals.is_revoked(principal, device).await? {
@@ -1549,7 +1575,7 @@ where
             .await?;
         revokes = Some(caller.credential.clone());
     }
-    journal_locked(shared, principal, &submit.event, revokes).await
+    journal_locked(shared, principal, &submit.event, revokes, lease).await
 }
 
 /// The time of the next entry of `scope`'s identity journal: later than the last one, also when
@@ -1608,7 +1634,8 @@ where
 {
     let lock = shared.scope_lock(Scope::Principal(principal));
     let _serial = lock.lock().await;
-    journal_locked(shared, principal, event, None).await
+    let lease = crate::authority::scope_lease(shared, Scope::Principal(principal)).await?;
+    journal_locked(shared, principal, event, None, lease).await
 }
 
 /// [`journal`] for a caller that holds the lock of the principal's scope, because what it checked
@@ -1620,6 +1647,7 @@ pub(crate) async fn journal_locked<P, J>(
     principal: rtk_types::PrincipalId,
     event: &AuthorityEvent,
     revokes: Option<Signed<rtk_proto::PrincipalCredential>>,
+    lease: rtk_store::SequencerLease,
 ) -> BrokerResult<IdentityReceipt>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
@@ -1643,7 +1671,6 @@ where
     {
         return Err(BrokerError::refused(Outcome::PolicyDenied));
     }
-    let lease = crate::authority::scope_lease(shared, scope).await?;
     let now = stamp(shared, scope).await?;
     // The same recovery again is answered with its first entry, whatever came after it.
     let present = match &readable {

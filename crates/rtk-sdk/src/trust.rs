@@ -62,6 +62,8 @@ pub struct RootDifference {
     pub broker_behind: bool,
 }
 
+/// A verified successor whose effective date fell within the suspect range.
+const COVERED: &str = "org-root-covered-rotation";
 /// What the broker last said of the root it stands on, by org: key, generation, compromised.
 const AT_BROKER: &str = "org-root-at-broker";
 type AtBroker = (VerifyingKey, u64, bool);
@@ -383,10 +385,22 @@ fn apply(ctx: &Ctx<'_>, statement: &OrgRootStatement) -> Result<bool> {
         root: mut live,
         mut rotations,
     } = live(ctx.tx, &ctx.inner.trust, org)?;
+    if let Some((_, generation, _)) = live.covered_rotation(statement, ctx.now) {
+        ctx.tx.put(COVERED, org.as_bytes(), statement)?;
+        rtk_env::log::note!(
+            Warn,
+            rtk_env::log::Step::Admission,
+            "signed root rotation falls within the declared compromise. Admissions stay stale until an independent pin",
+            org,
+            generation
+        );
+        return Ok(false);
+    }
     if !live.apply(statement, ctx.now)? {
         return Ok(false);
     }
     if matches!(statement, OrgRootStatement::Rotation { .. }) {
+        ctx.tx.delete(COVERED, org.as_bytes())?;
         rotations.push(statement.clone());
     }
     tracing::warn!(target: "rtk_sdk", %org, compromised = live.is_compromised(), "org root changed");
@@ -621,6 +635,21 @@ impl Endpoint {
     /// The live pinned root of `org`: its key, generation and whether it is compromised.
     pub async fn org_root(&self, org: OrgId) -> Result<OrgRoot> {
         self.run(move |ctx| root(ctx, org)).await
+    }
+
+    /// A verified rotation seen in a space or during synchronization
+    /// that still requires an independent pin under the live declaration.
+    pub async fn covered_rotation(
+        &self,
+        org: OrgId,
+    ) -> Result<Option<(Timestamp, u64, Timestamp)>> {
+        self.run(move |ctx| {
+            let Some(statement) = ctx.tx.get::<OrgRootStatement>(COVERED, org.as_bytes())? else {
+                return Ok(None);
+            };
+            Ok(root(ctx, org)?.covered_rotation(&statement, ctx.now))
+        })
+        .await
     }
 
     /// When the live root of `org` was declared compromised, if it was.

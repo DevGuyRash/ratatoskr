@@ -22,6 +22,7 @@ use crate::authority::{ack, scope_lease};
 use crate::context::Shared;
 use crate::error::{BrokerError, BrokerResult};
 use crate::wire::{AuthorityAck, OrgRootSubmit, OrgRoots, TrustAnchor, decode};
+use rtk_env::log::{Step, note};
 use rtk_identity::{IdentityAuthorityKeyCertificate, OrgRoot, OrgRootStatement};
 use rtk_proto::{AuthorityEvent, DedupKey, Scope};
 use rtk_store::{ApplyTxn, JournalApplier, JournalStore, PrimaryStore, StoreError};
@@ -134,14 +135,17 @@ impl OrgTrust {
                 }
                 Ok(news)
             }
-            OrgRootStatement::Rotation { .. } => {
-                if self.compromised.is_some() || !root.apply(statement, now).map_err(refused)? {
-                    return if self.compromised.is_some() {
-                        Err(BrokerError::refused(Outcome::PolicyInputStale))
-                    } else {
-                        Ok(false)
-                    };
+            OrgRootStatement::Rotation { rotation } => {
+                if self
+                    .compromised
+                    .is_some_and(|since| rotation.rotation.issued_at >= since)
+                {
+                    return Err(BrokerError::refused(Outcome::PolicyInputStale));
                 }
+                if !root.apply(statement, now).map_err(refused)? {
+                    return Ok(false);
+                }
+                self.compromised = None;
                 self.authorities = root.authorities().cloned().collect();
                 self.root = root;
                 Ok(true)
@@ -191,13 +195,8 @@ impl OrgTrust {
     }
 }
 
-/// How many rotations to one generation are kept for members who pin an earlier root. The org makes
-/// one. Whoever holds a retired root's key can invent others that end in it, each from a root of
-/// their own that takes inventions again, so the limit is for the generation and not for each root:
-/// what every member reads stays small. That leaves one way to keep the genuine one out: a broker
-/// pinned past that root before it saw how it began, given this many inventions first. Nothing it
-/// holds tells them from the genuine one. No root in force changes by it; members who pin a root
-/// before that one then repin by hand (`docs/FOLLOWUPS.md`).
+/// Keep a bounded number of alternatives authorized by the pinned quorum.
+/// The predecessor quorum is authenticated even when the signer set changed.
 const ALTERNATIVES: usize = 4;
 
 /// The generation `statement` leads to, if it is a rotation.
@@ -259,6 +258,55 @@ where
         .unwrap_or_default())
 }
 
+/// Root-certified extensions carried in session proofs (§4.1). They do not
+/// change the root and must never enter the succession sent to clients.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct Renewal {
+    pub(crate) renewal: IdentityAuthorityKeyCertificate,
+}
+
+pub(crate) fn renewal_key(org: OrgId) -> DedupKey {
+    crate::wire::state_key("authority-renewals", org.as_bytes())
+}
+
+pub(crate) async fn record_renewal<P, J>(
+    shared: &Shared<P, J>,
+    renewal: IdentityAuthorityKeyCertificate,
+) -> BrokerResult<()>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let org = renewal.org;
+    let scope = Scope::Org(org);
+    let lock = shared.scope_lock(scope);
+    let _serial = lock.lock().await;
+    let lease = scope_lease(shared, scope).await?;
+    let current = trust(shared, org).await?;
+    let (root, authorities) = current.current()?;
+    if renewal.verify(root, shared.now()).is_err()
+        || !authorities.iter().any(|held| held.key == renewal.key)
+        || authorities
+            .iter()
+            .any(|held| held.key == renewal.key && !renewal.renews(held))
+    {
+        return Ok(());
+    }
+    let body = crate::wire::encode(&Renewal { renewal })?;
+    let id = crate::wire::state_key("authority-renewal", &body);
+    shared
+        .journals
+        .commit_authority_body(lease, scope, id, body, |_| Box::pin(async { Ok(()) }))
+        .await?;
+    note!(
+        Info,
+        Step::Broker,
+        "recorded a root-signed extension for a pinned online authority",
+        org
+    );
+    Ok(())
+}
+
 /// The live trust in `org`; `not-admitted` where the operator pinned none.
 pub(crate) async fn trust<P, J>(shared: &Shared<P, J>, org: OrgId) -> BrokerResult<OrgTrust>
 where
@@ -270,7 +318,13 @@ where
         .cloned()
         .ok_or_else(|| BrokerError::refused(Outcome::NotAdmitted))?;
     let statements = statements(shared, org).await?;
-    let renewals = shared.renewals(org);
+    let renewals = shared
+        .journals
+        .authority_state(Scope::Org(org), renewal_key(org))
+        .await?
+        .map(|bytes| decode::<Vec<IdentityAuthorityKeyCertificate>>(&bytes))
+        .transpose()?
+        .unwrap_or_default();
     crate::space::run_compute(shared, move || {
         let mut trust = OrgTrust::rebuilt(&anchor, &statements)?;
         trust.renew(renewals.clone());
@@ -331,6 +385,13 @@ where
         Ok(known || live.clone().apply(&statement, now)?)
     };
     if !crate::space::run_compute(shared, changes).await? {
+        note!(
+            Warn,
+            Step::Broker,
+            "root statement does not extend the authenticated succession",
+            org,
+            outcome = Outcome::CasConflict
+        );
         // The root is past it already.
         return Err(BrokerError::refused(Outcome::CasConflict));
     }
@@ -363,6 +424,12 @@ where
     if let Some(federation) = &shared.federation {
         federation.judge_unproven();
     }
+    note!(
+        Info,
+        Step::Broker,
+        "committed verified organization root statement",
+        org
+    );
     Ok(ack(&outcome))
 }
 

@@ -874,6 +874,18 @@ pub(crate) async fn record_receipt<T: ApplyTxn>(
     now: Timestamp,
     broker: &BrokerSigner<'_>,
 ) -> Result<Signed<Receipt>> {
+    let signed = redemption_receipt(row, ip, now, broker).await?;
+    let key = receipt_key(row.declaration.link, row.redemptions)?;
+    tx.put_sequenced(StateTable::Receipts, key, encode(&signed)?)
+        .await?;
+    Ok(signed)
+}
+pub(crate) async fn redemption_receipt(
+    row: &LinkRecord,
+    ip: IpClass,
+    now: Timestamp,
+    broker: &BrokerSigner<'_>,
+) -> Result<Signed<Receipt>> {
     let receipt = Receipt::new(
         ReceiptKind::LinkRedeemed,
         ReceiptSubject::Link {
@@ -888,12 +900,9 @@ pub(crate) async fn record_receipt<T: ApplyTxn>(
         .compute
         .submit(move || Signed::sign(receipt, &signer))?
         .await??;
-    let key = receipt_key(row.declaration.link, row.redemptions)?;
-    tx.put_sequenced(StateTable::Receipts, key, encode(&signed)?)
-        .await?;
     Ok(signed)
 }
-fn receipt_key(id: LinkId, redemption: u32) -> Result<DedupKey> {
+pub(crate) fn receipt_key(id: LinkId, redemption: u32) -> Result<DedupKey> {
     Ok(DedupKey(rtk_proto::tagged_digest(
         "ratatoskr.link-redeemed",
         &(id, redemption),
@@ -911,7 +920,7 @@ async fn project_departure(tx: &mut impl ApplyTxn, row: &mut LinkRecord) -> Resu
 pub fn row_key(id: LinkId) -> DedupKey {
     key(b"ratatoskr.link.row/1", id)
 }
-fn ended_key(id: LinkId) -> DedupKey {
+pub(crate) fn ended_key(id: LinkId) -> DedupKey {
     key(b"ratatoskr.link.end/1", id)
 }
 fn declaration_key(id: LinkId) -> DedupKey {

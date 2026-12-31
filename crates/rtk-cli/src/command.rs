@@ -953,8 +953,11 @@ pub struct SpaceRemoveArgs {
     pub space: Option<rtk_types::SpaceId>,
     pub principal: Option<rtk_types::PrincipalId>,
     /// Remove only this device of theirs, and leave the others in.
-    #[arg(long, requires = "principal")]
+    #[arg(long, requires_all = ["principal", "since"])]
     pub device: Option<rtk_types::DeviceId>,
+    /// Position from this device's member_classes row in space get.
+    #[arg(long, requires = "device")]
+    pub since: Option<u64>,
     #[command(flatten)]
     pub json: JsonArgs,
 }
@@ -1698,7 +1701,7 @@ simple_group!(EgressCommand { PrepareJoin => EgressPrepareJoin, Publish => Egres
 simple_group!(BlobCommand { Write => BlobWrite, Read => BlobRead, Remove => BlobRemove });
 #[derive(Subcommand, Debug)]
 pub enum BackupCommand {
-    /// Inspect local files in order (repeat --backup) and/or the 960 KiB authority slot.
+    /// Inspect local files in order (repeat --backup) and/or the 15 MiB authority slot.
     List {
         #[arg(long, required_unless_present = "at_authority")]
         backup: Vec<PathBuf>,
@@ -1750,7 +1753,7 @@ pub enum BackupCommand {
         /// this device knows none, alone. The answer says which.
         #[arg(long)]
         passphrase_file: Option<PathBuf>,
-        /// Also replace the authority's backup (960 KiB via OPAQUE). The host can test guesses offline.
+        /// Also replace the authority's backup (15 MiB via OPAQUE). The host can test guesses offline.
         #[arg(long, requires = "passphrase_file")]
         at_authority: bool,
         /// Add a FIDO2 passkey with PIN and hmac-secret. Carry this new credential file with the backup.
@@ -4095,6 +4098,7 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
                     space,
                     principal,
                     device: args.device,
+                    since: args.since,
                 }),
                 _ => generic(operation, &args.json),
             },

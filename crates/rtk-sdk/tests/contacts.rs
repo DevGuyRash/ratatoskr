@@ -267,6 +267,11 @@ async fn an_acceptance_holds_for_a_welcome_that_is_read_late() {
         pair.status().await == IntroductionStatus::Accepted
     })
     .await;
+    let sent = pair.alice.endpoint.sent_introductions().await.unwrap();
+    assert!(
+        sent.iter()
+            .any(|s| s.space == pair.space && s.direct && !s.unheard.is_empty())
+    );
     clock.advance(away);
     sdk::eventually(bob, || async {
         let _ = bob.drive_introductions(&pair.b, None).await;

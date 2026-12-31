@@ -335,13 +335,25 @@ pub fn verify_ceremony(
     now: Timestamp,
 ) -> Result<VerifiedCeremony> {
     let signed = confirmation.ok_or_else(|| Error::ceremony(proposal.id))?;
-    let certificate = devices
+    devices
         .device(signed.statement.device)
         .filter(|d| d.is_active())
         .ok_or_else(not_admitted)?;
-    let c = signed
-        .verify(&certificate.current_key())
-        .map_err(|_| not_admitted())?;
+    // A phone can rotate between comparing and sequencing, and its clock
+    // need not agree with the sequencer. The signed proposal, not that clock,
+    // fixes the decision. Removal still disqualifies the whole device.
+    let c = devices
+        .keys_of(signed.statement.device)
+        .find_map(|key| signed.verify(&key).ok())
+        .ok_or_else(|| {
+            rtk_env::log::note!(
+                Refused,
+                rtk_env::log::Step::Admission,
+                "no key held by the confirming device signed the admission",
+                device = signed.statement.device
+            );
+            not_admitted()
+        })?;
     let rendered = render_ceremony(context)?;
     if !matches!(
         proposal.class,

@@ -2240,7 +2240,11 @@ async fn leaving(env: Env) {
     let mut stranger = Client::connect(broker.addr, &env.ca, stranger_id).await;
     let (space, read) = space_with(&mut owner, &mut [&mut bob, &mut carol]).await;
     let read = Seq(read);
-    let leave = rtk_broker::wire::SpaceLeave { space, read };
+    let leave = rtk_broker::wire::SpaceLeave {
+        space,
+        read,
+        refused: None,
+    };
     let takes_out = |by: &Identity, epoch, whom: &[DeviceId]| {
         commit(by, space, epoch, Generation(1), &[], whom)
     };
