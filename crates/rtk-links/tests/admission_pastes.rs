@@ -181,6 +181,18 @@ fn ceremony(
     );
     let signed = Signed::sign(c.clone(), key).unwrap();
     let verified = verify_ceremony(&p, Some(&signed), devices, context, NOW).unwrap();
+    let mut rotated = devices.clone();
+    let next = SigningKey::generate(&mut SeededRng::from_u64(920), KeyClass::Device);
+    let later = NOW.saturating_add(DurationMs::from_mins(1));
+    rotated
+        .apply_device_key_rotation(
+            DeviceKeyRotation::sign(devices.principal(), device(), key, &next, later).unwrap(),
+        )
+        .unwrap();
+    assert!(verify_ceremony(&p, Some(&signed), &rotated, context, later).is_ok());
+    let new_confirmation = Signed::sign(c.clone(), &next).unwrap();
+    assert!(verify_ceremony(&p, Some(&new_confirmation), devices, context, NOW).is_err());
+    assert!(verify_ceremony(&p, Some(&new_confirmation), &rotated, context, NOW).is_ok());
     // The host dates what members judge, and its clock may run behind the approver's.
     let behind = NOW.checked_sub(DurationMs::from_mins(2)).unwrap();
     assert!(verify_ceremony(&p, Some(&signed), devices, context, behind).is_ok());
@@ -1260,7 +1272,10 @@ async fn ticket_reservation_is_bound_once_and_enrollment_is_probationary() {
                 &broker,
             )
         };
-        assert_eq!(reconcile().await.unwrap_err().outcome(), Outcome::NotAdmitted);
+        assert_eq!(
+            reconcile().await.unwrap_err().outcome(),
+            Outcome::NotAdmitted
+        );
         assert_eq!(store.inspect(id(n)).await.unwrap().redemptions(), 0);
         // The creator's retry of a lost answer is no second redemption.
         for _ in 0..2 {
@@ -1286,7 +1301,10 @@ async fn ticket_reservation_is_bound_once_and_enrollment_is_probationary() {
         let first = answer(b"approval", device()).await;
         assert_eq!(first.is_ok(), verb == LinkVerb::Enroll);
         if verb == LinkVerb::Enroll {
-            assert_eq!(reconcile().await.unwrap_err().outcome(), Outcome::NotAdmitted);
+            assert_eq!(
+                reconcile().await.unwrap_err().outcome(),
+                Outcome::NotAdmitted
+            );
         }
         assert_eq!(answer(b"late", device()).await.is_ok(), first.is_ok());
         assert!(
