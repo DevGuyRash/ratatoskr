@@ -3103,6 +3103,72 @@ async fn a_secret_use_whose_answer_was_lost_is_settled_from_custody() {
     fixture.stop().await;
 }
 
+/// §10.3, §7.11 step 4: a confined run asks once, and each use its tool makes is a step of that
+/// request, with an attempt, an outcome and a spend of its own.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_run_asks_once_and_each_of_its_uses_is_a_step() {
+    let canary = Canary::generate(&mut rand_core::OsRng);
+    let mut fixture = secret::Fixture::new(common::Backend::Sqlite, &canary).await;
+    let (handle, proposal) = fixture.import(&canary).await;
+    let confirmation = fixture.confirm(&proposal).await;
+    completed(fixture.daemon.call::<ops::Confirm>(&confirmation).await);
+    let mount = format!("CREDENTIAL={handle}@{}", fixture.api.origin());
+    let pinned = fixture.api.origin();
+    let tool = "for use in 1 2; do curl --fail --silent -H \"Authorization: Bearer $CREDENTIAL\" \"$1/resource\" || exit 1; done";
+    let arguments = [
+        "run",
+        "--secret",
+        &mount,
+        "--",
+        "/usr/bin/sh",
+        "-c",
+        tool,
+        "tool",
+        &pinned,
+    ];
+    let (_, response) = fixture.daemon.cli(&arguments, None).await;
+    assert!(ran(&response), "{response}");
+    assert_eq!(fixture.api.authorized(), 2);
+    assert!(unknown_effects(&fixture.daemon).await.is_empty());
+    let spends: std::collections::BTreeSet<_> = fixture
+        .ledger(handle)
+        .await
+        .into_iter()
+        .filter(|entry| entry.stamp.is_some())
+        .map(|entry| entry.attempt.expect("a spend names its attempt"))
+        .collect();
+    assert_eq!(spends.len(), 2);
+    let (runtime, client) = fixture.offline().await;
+    let sdk = runtime.endpoint();
+    let mut asked = Vec::new();
+    for message in sdk.history(fixture.up.solo.space).await.unwrap() {
+        if message.kind == rtk_types::Kind::Request
+            && let rtk_proto::Payload::Request(request) =
+                sdk.body(message.message).await.unwrap().payload
+            && request.op == "secret.use"
+            && let Some(MessageContent::Request {
+                request: Some(request),
+                ..
+            }) = sdk.message_view(message.message).await.unwrap().content
+        {
+            asked.push(request);
+        }
+    }
+    assert_eq!(asked.len(), 1, "one request for both uses");
+    let attempts = rtk_sdk::EffectRunner::new(sdk.clone())
+        .attempt_records(fixture.up.solo.space, asked[0])
+        .await
+        .unwrap();
+    let effects: std::collections::BTreeSet<_> = attempts
+        .iter()
+        .map(|record| record.statement.effect_id)
+        .collect();
+    assert_eq!(effects.len(), 2);
+    client.stop().await.unwrap();
+    fixture.stop().await;
+}
+
 /// §7.11 step 4. PB2 follows the journal acknowledgment, before the
 /// runner forwards anything to the custodian. Each fixture makes one request.
 #[cfg(target_os = "linux")]
@@ -3139,12 +3205,29 @@ async fn check_journaled_use(
         else {
             panic!("the journal's request");
         };
-        let attempt = rtk_sdk::EffectRunner::new(sdk.clone())
-            .journaled_attempt(message.message.space, request)
-            .await
-            .unwrap()
-            .expect("acknowledged before custody");
-        assert_eq!(attempt.statement.request_id, request);
+        // A contained use is a step of the run's request, which the journal alone tells of.
+        let step = clause.starts_with("contained");
+        let runner = rtk_sdk::EffectRunner::new(sdk.clone());
+        tokio::time::timeout(support::WAIT, async {
+            loop {
+                let known = if step {
+                    let known = runner.attempt_records(message.message.space, request).await;
+                    known.unwrap().pop()
+                } else {
+                    let known = runner
+                        .journaled_attempt(message.message.space, request)
+                        .await;
+                    known.unwrap()
+                };
+                if let Some(attempt) = known {
+                    assert_eq!(attempt.statement.request_id, request);
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
+        })
+        .await
+        .expect("acknowledged before custody");
         assert!(scanner.scan(&req.args).is_empty());
         assert!(!req.args.windows(raw.len()).any(|bytes| bytes == raw));
         let (id, name, params, digest): (
@@ -3154,7 +3237,7 @@ async fn check_journaled_use(
             Option<[u8; 32]>,
         ) = rtk_codec::from_slice(&req.args).unwrap();
         assert_eq!(id, handle);
-        assert_eq!(name, clause);
+        assert_eq!(name, if step { "run" } else { clause });
         assert_eq!(params.is_some(), clause == "bound:openai:generate");
         assert!(digest.is_some());
     }

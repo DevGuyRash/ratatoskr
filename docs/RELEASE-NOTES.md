@@ -130,7 +130,7 @@ Do not rely on these.
 - **A custodian between two real machines,** and on macOS and Windows, where it is the only way to keep secrets from your agents.
 - **A bridge to anything but Slack on a system install,** the only kind of installation on Linux that can run one. Slack's bridge and its notices ran there by themselves, against a stand-in. The other bridges were run by the test.
 - **Taking part in a call by telephone.** Its four tests pass against a stand-in for Telnyx. Nobody has run it on a system install, the only kind of installation on Linux that can run it, and the installer leaves out a program that it needs, `rtk-calls-media` ([where to put it](../crates/rtkd-core/README.md#telephone-calls)).
-- **The speed targets.** Neither how many messages a large space carries (W2) nor how long a use of a secret takes (W8) has been measured on this version. The target that a use of a secret costs less than 5 milliseconds cannot be reached the way it is built now.
+- **The speed targets.** Neither how many messages a large space carries (W2) nor how long a use of a secret takes (W8) has been measured on this version. Before the call, a use of a secret now waits only until the server has stored its attempt. Whether that meets the target of 5 milliseconds has not been measured.
 
 ### Known faults
 

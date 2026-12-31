@@ -60,7 +60,7 @@ pub(crate) mod implementation {
         path::{Path, PathBuf},
         sync::{
             Mutex, PoisonError,
-            atomic::{AtomicBool, Ordering},
+            atomic::{AtomicBool, AtomicU64, Ordering},
         },
         time::Duration,
     };
@@ -168,7 +168,10 @@ pub(crate) mod implementation {
     struct RunSteps {
         client: Arc<rtk_sdk::BrokerClient>,
         current: tokio::sync::Mutex<Option<Arc<rtk_sdk::Steps>>>,
-        settling: Mutex<tokio::task::JoinSet<rtk_sdk::Result<()>>>,
+        /// A run that is cancelled leaves them behind: they go on by themselves.
+        settling: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+        /// The uses whose end is not recorded.
+        open: Arc<AtomicU64>,
     }
     impl RunSteps {
         fn new(client: Arc<rtk_sdk::BrokerClient>) -> Arc<Self> {
@@ -176,6 +179,7 @@ pub(crate) mod implementation {
                 client,
                 current: Default::default(),
                 settling: Default::default(),
+                open: Default::default(),
             })
         }
         /// Record in the background how a step ended, after the custodian's ledger entries for it.
@@ -188,8 +192,9 @@ pub(crate) mod implementation {
         ) {
             let (client, endpoint) = (self.client.clone(), binding.endpoint.clone());
             let space = binding.record.space;
-            let mut settling = self.settling.lock().unwrap_or_else(PoisonError::into_inner);
-            settling.spawn(async move {
+            let open = self.open.clone();
+            open.fetch_add(1, Ordering::SeqCst);
+            let task = tokio::spawn(async move {
                 for ledger in ledgers {
                     if crate::ops::secret::post_ledger(&endpoint, &client, space, &ledger)
                         .await
@@ -198,33 +203,52 @@ pub(crate) mod implementation {
                         step.in_doubt();
                     }
                 }
-                steps.settle(&client, step).await
+                match steps.settle(&client, step).await {
+                    Ok(()) => {
+                        open.fetch_sub(1, Ordering::SeqCst);
+                    }
+                    Err(error) => rtk_env::log::note!(
+                        Warn,
+                        rtk_env::log::Step::Tool,
+                        "how a use of a secret ended could not be recorded; it stays unknown",
+                        outcome = error.outcome()
+                    ),
+                }
             });
+            let mut settling = self.settling.lock().unwrap_or_else(PoisonError::into_inner);
+            settling.retain(|task| !task.is_finished());
+            settling.push(task);
+        }
+        /// Close a request that gets no further use.
+        fn retire(&self, steps: Arc<rtk_sdk::Steps>) {
+            let task = tokio::spawn(async move { close(&steps).await });
+            self.settling
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(task);
         }
         /// Wait until every use is recorded, then close the request. Whether all were.
         async fn finish(&self) -> bool {
-            let mut settling =
+            let settling =
                 std::mem::take(&mut *self.settling.lock().unwrap_or_else(PoisonError::into_inner));
-            let mut whole = true;
-            while let Some(settled) = settling.join_next().await {
-                match settled {
-                    Ok(Ok(())) => {}
-                    Ok(Err(error)) => {
-                        whole = false;
-                        rtk_env::log::note!(
-                            Warn,
-                            rtk_env::log::Step::Tool,
-                            "how a use of a secret ended could not be recorded; it stays unknown",
-                            outcome = error.outcome()
-                        );
-                    }
-                    Err(_) => whole = false,
-                }
+            for task in settling {
+                // One that broke off is still counted as open.
+                let _ = task.await;
             }
             if let Some(steps) = self.current.lock().await.take() {
                 close(&steps).await;
             }
-            whole
+            self.open.load(Ordering::SeqCst) == 0
+        }
+    }
+    impl Drop for RunSteps {
+        fn drop(&mut self) {
+            // The run was cancelled, or it failed before its end.
+            if let Some(steps) = self.current.get_mut().take()
+                && let Ok(runtime) = tokio::runtime::Handle::try_current()
+            {
+                runtime.spawn(async move { close(&steps).await });
+            }
         }
     }
     impl Binding {
@@ -893,7 +917,7 @@ pub(crate) mod implementation {
         let Some(unsettled) = step.unsettled else {
             // Nothing of it is in the journal. The next use asks for a new request.
             if let Some(steps) = binding.steps.current.lock().await.take() {
-                close(&steps).await;
+                binding.steps.retire(steps);
             }
             return None;
         };
@@ -968,7 +992,7 @@ pub(crate) mod implementation {
             .map_err(|error| Error::refused(error.outcome(), "secret effect claim"))?;
         let steps = Arc::new(runner.steps(space, id).await.map_err(domain)?);
         if let Some(old) = current.replace(steps.clone()) {
-            close(&old).await;
+            binding.steps.retire(old);
         }
         Ok(Some(steps))
     }

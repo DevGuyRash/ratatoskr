@@ -485,7 +485,8 @@ impl Endpoint {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&attempt_id)
-            .cloned();
+            .cloned()
+            .flatten();
         self.run(move |ctx| {
             let missing = || SdkError::Outcome(Outcome::JournalUnavailable);
             let (journaled, args) = match step {

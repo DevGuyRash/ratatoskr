@@ -4877,7 +4877,7 @@ impl Endpoint {
                 // No step takes the place of another, so each is a question of its own.
                 let steps = records.iter().filter(|record| {
                     let attempt = &record.statement;
-                    held.op == "secret.use"
+                    held.op == steps::STEPPED
                         && steps::is_step(id, *request, attempt.attempt_id, attempt.effect_id)
                 });
                 let gap = replayed && missing_attempt(ctx, id, *request, effect)?;
@@ -4933,10 +4933,15 @@ impl Endpoint {
                     }
                     if !gap
                         && outcome.is_none()
-                        && held.claim.as_ref().is_some_and(|claim| {
-                            claim.generation == attempt.claim_generation
-                                && claim.expires() > ctx.now
-                        })
+                        // Of its own steps this device knows whether they still go on.
+                        && if attempt.effect_id != effect && attempt.executor == ctx.inner.device {
+                            steps::under_way(ctx, attempt.attempt_id)
+                        } else {
+                            held.claim.as_ref().is_some_and(|claim| {
+                                claim.generation == attempt.claim_generation
+                                    && claim.expires() > ctx.now
+                            })
+                        }
                     {
                         inbox.in_progress += 1;
                         continue;

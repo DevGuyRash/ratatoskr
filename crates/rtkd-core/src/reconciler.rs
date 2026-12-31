@@ -56,7 +56,18 @@ impl Pass {
 
 /// The calls that are still open.
 #[derive(Default)]
-struct Waits(BTreeMap<RequestId, Wait>);
+struct Waits(BTreeMap<Waiting, Wait>);
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Waiting {
+    Request(RequestId),
+    /// One use of a secret: a request can have many.
+    Use(rtk_types::AttemptId),
+}
+impl From<RequestId> for Waiting {
+    fn from(request: RequestId) -> Self {
+        Self::Request(request)
+    }
+}
 struct Wait {
     /// The questions to an outside system.
     asked: u32,
@@ -64,20 +75,20 @@ struct Wait {
     next: Instant,
 }
 impl Waits {
-    fn due(&self, request: RequestId) -> bool {
+    fn due(&self, of: impl Into<Waiting>) -> bool {
         self.0
-            .get(&request)
+            .get(&of.into())
             .is_none_or(|wait| Instant::now() >= wait.next)
     }
-    fn asked(&self, request: RequestId) -> u32 {
-        self.0.get(&request).map_or(0, |wait| wait.asked)
+    fn asked(&self, of: impl Into<Waiting>) -> u32 {
+        self.0.get(&of.into()).map_or(0, |wait| wait.asked)
     }
     /// Whether an outside system may be asked about it once more.
-    fn may_ask(&self, request: RequestId) -> bool {
-        self.asked(request) < MOST_QUESTIONS
+    fn may_ask(&self, of: impl Into<Waiting>) -> bool {
+        self.asked(of) < MOST_QUESTIONS
     }
-    fn again(&mut self, request: RequestId, asked: bool) {
-        let wait = self.0.entry(request).or_insert(Wait {
+    fn again(&mut self, of: impl Into<Waiting>, asked: bool) {
+        let wait = self.0.entry(of.into()).or_insert(Wait {
             asked: 0,
             passes: 0,
             next: Instant::now(),
@@ -164,12 +175,16 @@ async fn in_custody(
         .await
         .map_err(domain)?;
     for effect in inbox.effects {
+        let waiting = match effect.attempt {
+            Some(attempt) if effect.operation == "secret.use" => Waiting::Use(attempt),
+            _ => effect.request.into(),
+        };
         if !IN_CUSTODY.contains(&effect.operation.as_str())
             || effect.executor != Some(endpoint.device())
             || effect.evidence_gap
             || effect.held_answer.is_some()
             || !effect.may_reconcile
-            || !waits.due(effect.request)
+            || !waits.due(waiting)
         {
             continue;
         }
@@ -189,11 +204,22 @@ async fn in_custody(
             }
             let runner = EffectRunner::new(endpoint.endpoint().clone());
             let client = endpoint.sequencer().await?;
-            let Some(permit) = runner
-                .open_question(&client, effect.space, effect.request)
-                .await
-                .map_err(domain)?
-            else {
+            let step = match waiting {
+                Waiting::Use(attempt) => runner
+                    .open_step(effect.space, effect.request, attempt)
+                    .await
+                    .map_err(domain)?,
+                Waiting::Request(_) => None,
+            };
+            let is_step = step.is_some();
+            let permit = match step {
+                Some(permit) => Some(permit),
+                None => runner
+                    .open_question(&client, effect.space, effect.request)
+                    .await
+                    .map_err(domain)?,
+            };
+            let Some(permit) = permit else {
                 return Ok(Pass::Open);
             };
             let shown = match custodian_report(context, &permit).await? {
@@ -221,14 +247,15 @@ async fn in_custody(
                 },
                 _ => return Ok(Pass::Open),
             };
-            runner
-                .settle_shown(&client, &permit, shown)
-                .await
-                .map(Pass::of)
-                .map_err(domain)
+            let settled = if is_step {
+                runner.settle_step(&client, &permit, shown).await
+            } else {
+                runner.settle_shown(&client, &permit, shown).await
+            };
+            settled.map(Pass::of).map_err(domain)
         }
         .await;
-        note(context, waits, effect.request, settled);
+        note(context, waits, effect.request, waiting, settled);
     }
     Ok(())
 }
@@ -281,7 +308,7 @@ async fn shortenings(
                 .map_err(domain)
         }
         .await;
-        note(context, waits, call.request, settled);
+        note(context, waits, call.request, call.request.into(), settled);
     }
     Ok(())
 }
@@ -355,7 +382,13 @@ async fn extension_calls(
             }
         }
         .await;
-        note(context, waits, effect.request, settled);
+        note(
+            context,
+            waits,
+            effect.request,
+            effect.request.into(),
+            settled,
+        );
     }
     Ok(())
 }
@@ -389,26 +422,32 @@ async fn exchanges(
             let settled =
                 secret::finish_exchange(handle, request, waits.may_ask(request), context, endpoint)
                     .await;
-            note(context, waits, request, settled);
+            note(context, waits, request, request.into(), settled);
         }
     }
     Ok(())
 }
 
-fn note(context: &DispatchContext, waits: &mut Waits, request: RequestId, settled: Result<Pass>) {
+fn note(
+    context: &DispatchContext,
+    waits: &mut Waits,
+    request: RequestId,
+    waiting: Waiting,
+    settled: Result<Pass>,
+) {
     match settled {
         Ok(Pass::Settled) => {
-            waits.0.remove(&request);
+            waits.0.remove(&waiting);
             context
                 .changes
                 .send_modify(|value| *value = value.wrapping_add(1));
             tracing::info!(%request, "an unknown outcome was settled");
         }
-        Ok(Pass::Unanswered) => waits.again(request, true),
-        Ok(Pass::Open) => waits.again(request, false),
+        Ok(Pass::Unanswered) => waits.again(waiting, true),
+        Ok(Pass::Open) => waits.again(waiting, false),
         Err(error) => {
             tracing::debug!(%request, outcome = %error.outcome(), "an unknown outcome stays open");
-            waits.again(request, false);
+            waits.again(waiting, false);
         }
     }
 }

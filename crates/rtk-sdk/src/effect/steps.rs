@@ -9,7 +9,7 @@
 use super::*;
 
 /// The operation whose requests have steps.
-const STEPPED: &str = "secret.use";
+pub(super) const STEPPED: &str = "secret.use";
 
 /// Whether `effect` is the step of `request` that `attempt` is the one attempt of.
 pub(crate) fn is_step(
@@ -74,13 +74,52 @@ pub(super) fn open(ctx: &Ctx<'_>, space: SpaceId, request: RequestId) -> Result<
         .find(|attempt| unresolved.contains(attempt)))
 }
 
+/// Whether this process still makes the step or records how it ended.
+pub(super) fn under_way(ctx: &Ctx<'_>, attempt: AttemptId) -> bool {
+    ctx.inner
+        .step_receipts
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .contains_key(&attempt)
+}
+
 /// A journaled step while its call is under way, for the custodian's proof.
 #[derive(Clone)]
 pub(crate) struct Receipt {
     pub journaled: JournaledAttempt,
     pub args: Zeroizing<Vec<u8>>,
 }
-pub(crate) type Receipts = std::sync::Mutex<BTreeMap<AttemptId, Receipt>>;
+/// The steps this process has not settled yet. One has a receipt once it is in the journal.
+pub(crate) type Receipts = std::sync::Mutex<BTreeMap<AttemptId, Option<Receipt>>>;
+
+/// Keeps a step among those under way. When it is dropped, also because the run was cancelled in
+/// the middle of a call, a step without an outcome is one that nobody knows the end of.
+struct UnderWay(Endpoint, AttemptId);
+impl UnderWay {
+    fn new(endpoint: &Endpoint, attempt: AttemptId) -> Self {
+        let way = Self(endpoint.clone(), attempt);
+        way.set(None);
+        way
+    }
+    fn set(&self, receipt: Option<Receipt>) {
+        self.0
+            .inner
+            .step_receipts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(self.1, receipt);
+    }
+}
+impl Drop for UnderWay {
+    fn drop(&mut self) {
+        self.0
+            .inner
+            .step_receipts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.1);
+    }
+}
 
 /// A claimed request that is carried out step by step.
 pub struct Steps {
@@ -89,6 +128,8 @@ pub struct Steps {
     generation: Generation,
     usable_until: Timestamp,
     effect_key: EffectKey,
+    /// Each step that is not settled yet holds it for reading.
+    open: Arc<tokio::sync::RwLock<()>>,
 }
 
 /// What became of one step.
@@ -109,6 +150,8 @@ impl Step {
 
 /// An attempt whose outcome is not in the journal yet.
 pub struct Unsettled {
+    way: UnderWay,
+    _open: tokio::sync::OwnedRwLockReadGuard<()>,
     record: Signed<AttemptRecord>,
     position: Option<Seq>,
     status: OutcomeStatus,
@@ -134,8 +177,83 @@ impl EffectRunner {
             generation: claim.generation,
             usable_until: claim.expires().min(held.deadline),
             effect_key: self.effect_key(space, request).await?,
+            open: Default::default(),
             held,
         })
+    }
+}
+
+impl EffectRunner {
+    /// The permit of this device's step `attempt`, to ask by its external key how it ended. None
+    /// where somebody knows, or this principal may not decide.
+    pub async fn open_step(
+        &self,
+        space: SpaceId,
+        request: RequestId,
+        attempt: AttemptId,
+    ) -> Result<Option<EffectPermit>> {
+        let key = match self.effect_key(space, request).await {
+            Ok(key) => key,
+            // Nobody can say any more what the outside knows it by.
+            Err(SdkError::Outcome(Outcome::TargetBurned)) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        self.endpoint
+            .run(move |ctx| {
+                let Some(record) = attempts(ctx, space, request)?
+                    .into_iter()
+                    .find(|record| record.statement.attempt_id == attempt)
+                else {
+                    return Ok(None);
+                };
+                let step = record.statement;
+                if step.executor != ctx.inner.device
+                    || under_way(ctx, attempt)
+                    || !holds_reconcile(ctx, space)?
+                    || !unresolved_attempts(ctx, space, request)?.contains(&attempt)
+                {
+                    return Ok(None);
+                }
+                Ok(Some(EffectPermit {
+                    class: match step.effect_class {
+                        EffectClass::E2 => rtk_proto::ExternalClass::E2,
+                        EffectClass::E3 => rtk_proto::ExternalClass::E3,
+                        EffectClass::E1 => return Ok(None),
+                    },
+                    space,
+                    request,
+                    effect: step.effect_id,
+                    attempt,
+                    ext_key: ExtKey(rtk_crypto::ext_key(&key, &step.effect_id, 0)),
+                    claim_generation: step.claim_generation,
+                    executor: step.executor,
+                    disclosure: None,
+                }))
+            })
+            .await
+    }
+
+    /// Record what was shown about the step `asked` was given out for. False where somebody
+    /// decided about it meanwhile.
+    pub async fn settle_step(
+        &self,
+        client: &BrokerClient,
+        asked: &EffectPermit,
+        shown: Shown,
+    ) -> Result<bool> {
+        let (space, request) = (asked.space, asked.request);
+        let _guard = self.lock(space, request).await;
+        if self
+            .open_step(space, request, asked.attempt)
+            .await?
+            .is_none()
+        {
+            return Ok(false);
+        }
+        let (attempt, how) = (Some(asked.attempt), shown.resolution);
+        self.settle(client, space, request, attempt, how, shown.note, None)
+            .await?;
+        Ok(true)
     }
 }
 
@@ -156,13 +274,15 @@ impl Steps {
         args: &[u8],
         system: &S,
     ) -> Step {
+        let open = self.open.clone().read_owned().await;
         let prepared = match self.prepare(args, system).await {
             Ok(prepared) => prepared,
             Err(error) => return Step::not_begun(error),
         };
         let (mut machine, event, record, target, uses) = prepared;
-        let attempt = record.statement.attempt_id;
         let mut unsettled = Unsettled {
+            _open: open,
+            way: UnderWay::new(&self.runner.endpoint, record.statement.attempt_id),
             record,
             position: None,
             // Until the call starts, nothing left this device.
@@ -193,11 +313,18 @@ impl Steps {
                     }
                     CallResult::Ambiguous(response) => (OutcomeStatus::Unknown, response.clone()),
                 };
-                Ok(result)
+                match rtk_env::failpoint!("executor.pb3") {
+                    Ok(()) => Ok(result),
+                    // As after a crash here: nobody saw the answer.
+                    Err(error) => {
+                        unsettled.status = OutcomeStatus::Unknown;
+                        unsettled.response = ExternalResponse::none();
+                        Err(error.into())
+                    }
+                }
             }
             Err(error) => Err(error),
         };
-        self.receipts().remove(&attempt);
         // The journal may have taken an attempt whose answer was lost. One it refused is not there.
         let taken = unsettled.position.is_some()
             || matches!(&result, Err(SdkError::Outcome(Outcome::JournalUnavailable)));
@@ -295,27 +422,24 @@ impl Steps {
     ) -> Result<EffectPermit> {
         let space = self.held.space;
         let dedup = event.dedup_key()?;
-        rtk_env::failpoint!("executor.step.before_append")?;
+        rtk_env::failpoint!("executor.pb1")?;
         let (journaled, ack) = self.runner.append(client, space, event).await?;
         machine.journal_result(dedup, journaled)?;
         let ack = ack.ok_or(Outcome::JournalUnavailable)?;
         unsettled.position = Some(Seq(ack.position));
         let record = &unsettled.record;
-        self.receipts().insert(
-            record.statement.attempt_id,
-            Receipt {
-                journaled: JournaledAttempt {
-                    event: AttemptEvent::new(record.clone(), None, BTreeSet::new())?,
-                    position: ack.position,
-                    commit: ack.commit.ok_or(Outcome::JournalUnavailable)?,
-                    epoch: 0,
-                    target,
-                    uses,
-                },
-                args: Zeroizing::new(args.to_vec()),
+        unsettled.way.set(Some(Receipt {
+            journaled: JournaledAttempt {
+                event: AttemptEvent::new(record.clone(), None, BTreeSet::new())?,
+                position: ack.position,
+                commit: ack.commit.ok_or(Outcome::JournalUnavailable)?,
+                epoch: 0,
+                target,
+                uses,
             },
-        );
-        rtk_env::failpoint!("executor.step.after_append")?;
+            args: Zeroizing::new(args.to_vec()),
+        }));
+        rtk_env::failpoint!("executor.pb2")?;
         // What was stopped or withdrawn while the journal wrote does not start.
         let checks = self.runner.checks_of(&self.held, false).await?;
         let started = machine.start_call(&self.effect_key, &checks, self.runner.endpoint.now())?;
@@ -337,19 +461,9 @@ impl Steps {
         })
     }
 
-    fn receipts(&self) -> std::sync::MutexGuard<'_, BTreeMap<AttemptId, Receipt>> {
-        self.runner
-            .endpoint
-            .inner
-            .step_receipts
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-    }
-
     /// Record how a step ended: the members' copy of its attempt, the sealed details and the
     /// journal's outcome. Whoever asked for the use has the answer by now.
     pub async fn settle(&self, client: &BrokerClient, step: Unsettled) -> Result<()> {
-        rtk_env::failpoint!("executor.step.before_outcome")?;
         let endpoint = &self.runner.endpoint;
         let (space, thread) = (self.held.space, self.held.header.statement.thread);
         let attempt = step.record.statement.clone();
@@ -390,6 +504,7 @@ impl Steps {
             },
             endpoint.keys().signing(),
         )?;
+        rtk_env::failpoint!("executor.pb4")?;
         let event = EvidenceEvent::Outcome(outcome.clone());
         let mut tries = 0;
         loop {
@@ -422,8 +537,10 @@ impl Steps {
             .await
     }
 
-    /// Close the request after its last step. How each step ended is in the journal by itself.
+    /// Close the request once each of its steps is settled or given up. How each step ended is in the journal by itself.
     pub async fn finish(&self) -> Result<()> {
+        // The journal takes no outcome under a request that has ended.
+        let _open = self.open.write().await;
         let (space, request) = (self.held.space, self.request());
         let (thread, generation) = (self.held.header.statement.thread, self.generation);
         self.runner
