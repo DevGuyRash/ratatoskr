@@ -2000,6 +2000,18 @@ impl Sink<'_> {
         store(state, &hook)?;
         Ok(event)
     }
+    /// Recovery checks the commitment before call(), without freezing a new event.
+    fn prepared_event(&self) -> Result<&FrozenEvent> {
+        if let Some(event) = self.prepared.get() {
+            return Ok(event);
+        }
+        let digest = self
+            .job
+            .digest
+            .ok_or_else(|| Error::malformed("missing webhook digest"))?;
+        let restored = restore_event(self.hook, &self.round.context.state_dir, self.job, digest)?;
+        Ok(self.prepared.get_or_init(|| restored))
+    }
     /// The use of the shared secret that delivers `event`.
     fn wanted(&self, event: &FrozenEvent) -> Option<BoundUse> {
         let config = self.hook.registration.config();
@@ -2129,41 +2141,31 @@ impl ExternalSystem for Sink<'_> {
         ledger: LedgerId,
         args: &[u8],
     ) -> rtk_sdk::Result<Option<rtk_proto::WebhookEvidence>> {
-        let event = self
-            .frozen(ledger, args)
-            .map_err(|e| SdkError::Outcome(e.outcome()))?;
+        let event = match self.prepared.get() {
+            Some(event) => event,
+            None => {
+                let frozen = self
+                    .frozen(ledger, args)
+                    .map_err(|e| SdkError::Outcome(e.outcome()))?;
+                self.prepared.get_or_init(|| frozen)
+            }
+        };
         let evidence = rtk_proto::WebhookEvidence {
             payload_digest: event.digest(),
             internal_exception: self.hook.registration.internal_exception().is_some(),
         };
-        self.prepared
-            .set(event)
-            .map_err(|_| SdkError::Outcome(Outcome::CasConflict))?;
         Ok(Some(evidence))
     }
     async fn uses(&self, _: Option<LedgerId>, _: &str, _: &[u8]) -> Option<[u8; 32]> {
-        // The event was frozen for the disclosure this same attempt makes.
-        self.wanted(self.prepared.get()?)?
-            .digest(self.hook.shared()?)
+        let handle = self.hook.shared()?;
+        self.wanted(self.prepared_event().ok()?)?.digest(handle)
     }
     async fn call(&self, permit: &EffectPermit, _: &str, _: &[u8]) -> CallResult {
         let round = self.round;
         let config = self.hook.registration.config();
         let shared = self.hook.shared();
         let prepared = async {
-            // A resumed, already journaled attempt skips preparation.
-            let event = match self.prepared.get() {
-                Some(event) => event,
-                None => {
-                    let digest = self
-                        .job
-                        .digest
-                        .ok_or_else(|| Error::malformed("missing webhook digest"))?;
-                    let restored =
-                        restore_event(self.hook, &round.context.state_dir, self.job, digest)?;
-                    self.prepared.get_or_init(|| restored)
-                }
-            };
+            let event = self.prepared_event()?;
             let signers = if shared.is_some() {
                 Vec::new()
             } else {

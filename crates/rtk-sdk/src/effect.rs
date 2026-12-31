@@ -1633,41 +1633,55 @@ impl EffectRunner {
         let target = extension
             .as_ref()
             .map_or_else(|| system.target().to_owned(), |contract| contract.target());
+        // A copy outside the journal counts only for this exact operation (§10.3).
+        // Recompute its use with its own disclosure, even when another executor made it.
+        let mut copies = self.attempt_copies(log.effect, request, complete).await?;
+        if !complete && !copies.is_empty() {
+            let args = self.args(space, request).await?;
+            let mut matching = Vec::new();
+            for record in copies {
+                let uses = system
+                    .uses(record.statement.disclosure_ref, &held.op, args.as_slice())
+                    .await;
+                let expected = rtk_crypto::args_commitment(
+                    &effect_key,
+                    &held.op,
+                    args.as_slice(),
+                    &*bound_target(&target, uses.as_ref()),
+                    &log.effect,
+                )?;
+                if record.statement.args_commitment.0 == expected {
+                    matching.push(record);
+                }
+            }
+            copies = matching;
+        }
         // Neither an older record of this device nor a resolution for an earlier attempt says
         // anything about what another device attempted since. A log with neither is recovered from
         // the known attempts below.
         if log.record.is_some() || !log.resolutions.is_empty() {
-            let args = self.args(space, request).await?;
-            let expected = rtk_crypto::args_commitment(
-                &effect_key,
-                &held.op,
-                args.as_slice(),
-                target.as_str(),
-                &log.effect,
-            )?;
-            let mut known = self.attempt_copies(log.effect, request, complete).await?;
-            // As below: a copy that is not in the journal counts only for this very operation.
-            known.retain(|record| complete || record.statement.args_commitment.0 == expected);
-            let mut held_log = log.clone();
-            log = self
+            (log, copies) = self
                 .endpoint
                 .run(move |ctx| {
-                    if take_over_latest(ctx, &mut held_log, &known)? {
-                        held_log.evidence_gap = !complete;
-                        persist_log(ctx, &mut held_log)?;
+                    if take_over_latest(ctx, &mut log, &copies)? {
+                        log.evidence_gap = !complete;
+                        persist_log(ctx, &mut log)?;
                     }
-                    Ok(held_log)
+                    Ok((log, copies))
                 })
                 .await?;
         }
         if let Some(record) = &log.record {
             let args = self.args(space, request).await?;
+            log.uses = system
+                .uses(record.statement.disclosure_ref, &held.op, args.as_slice())
+                .await;
             if record.statement.args_commitment.0
                 != rtk_crypto::args_commitment(
                     &effect_key,
                     &held.op,
                     args.as_slice(),
-                    target.as_str(),
+                    &*bound_target(&target, log.uses.as_ref()),
                     &log.effect,
                 )?
             {
@@ -1799,7 +1813,7 @@ impl EffectRunner {
                     &signer,
                     &run.held.op,
                     args.as_slice(),
-                    target.as_str(),
+                    &*bound_target(&target, log.uses.as_ref()),
                     evidence_complete,
                     &run.effect_key,
                 )?;
@@ -1808,21 +1822,6 @@ impl EffectRunner {
 
             // Nothing journaled by this executor: another executor's sealed attempt copies, or no
             // evidence at all.
-            let mut copies = self.attempt_copies(log.effect, request, complete).await?;
-            if !complete {
-                // Copies are a fallback, not evidence of journal equivocation (§10.3).
-                // A member can sign arbitrary bytes, even while holding a claim. Only a
-                // commitment to this actual operation can inform recovery of its effect.
-                let args = self.args(space, request).await?;
-                let expected = rtk_crypto::args_commitment(
-                    &run.effect_key,
-                    &run.held.op,
-                    args.as_slice(),
-                    target.as_str(),
-                    &log.effect,
-                )?;
-                copies.retain(|record| record.statement.args_commitment.0 == expected);
-            }
             if !copies.is_empty() {
                 let copies = self
                     .endpoint
@@ -1846,6 +1845,13 @@ impl EffectRunner {
                 }
                 for record in &copies {
                     let signer = self.binding(record.statement.executor, record).await?;
+                    log.uses = system
+                        .uses(
+                            record.statement.disclosure_ref,
+                            &run.held.op,
+                            args.as_slice(),
+                        )
+                        .await;
                     // Only the authenticated complete replay can establish completeness.
                     action = machine.recover(
                         record.clone(),
@@ -1853,7 +1859,7 @@ impl EffectRunner {
                         &signer,
                         &run.held.op,
                         args.as_slice(),
-                        target.as_str(),
+                        &*bound_target(&target, log.uses.as_ref()),
                         complete,
                         &run.effect_key,
                     )?;

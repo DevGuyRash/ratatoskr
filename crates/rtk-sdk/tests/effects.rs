@@ -4584,13 +4584,16 @@ async fn an_approval_expiring_after_the_journal_commit_does_not_cancel_the_call(
     t.c.close().await;
 }
 
-struct OutboundIdentitySystem(HttpSystem, rtk_types::EffectId);
+struct OutboundIdentitySystem(HttpSystem, rtk_types::EffectId, [u8; 32]);
 impl rtk_sdk::ExternalSystem for OutboundIdentitySystem {
     fn declaration(&self) -> ExternalDeclaration {
         self.0.declaration()
     }
     fn target(&self) -> &str {
         self.0.target()
+    }
+    async fn uses(&self, _: Option<rtk_proto::LedgerId>, _: &str, _: &[u8]) -> Option<[u8; 32]> {
+        Some(self.2)
     }
     async fn call(
         &self,
@@ -4673,14 +4676,31 @@ where
     let expected = rtk_crypto::effect_id(&p.space, &request, &step);
     let ca = TestCa::new();
     let fake = ExternalFake::start(&ca, ExternalMode::NonConforming).await;
-    let system = OutboundIdentitySystem(
+    let mut system = OutboundIdentitySystem(
         HttpSystem::new(
             loopback_network(&ca, p.pki.clock.clone(), &[port_of(&fake.effect_url())]),
             Limits::default(),
             e3_target(&fake),
         ),
         expected,
+        [1; 32],
     );
+    // Before append, a retry must prove the same credential use under the same attempt.
+    failpoints::set("executor.pb1", Action::Error);
+    let prepared = runner.run(&p.b, p.space, request, &system).await;
+    failpoints::remove("executor.pb1");
+    assert!(matches!(prepared, Err(SdkError::Failpoint(_))));
+    system.2 = [2; 32];
+    assert_eq!(
+        runner
+            .run(&p.b, p.space, request, &system)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    assert_eq!(fake.counts().requests, 0);
+    system.2 = [1; 32];
     assert!(matches!(
         runner.run(&p.b, p.space, request, &system).await.unwrap(),
         EffectOutcome::Done { .. }
