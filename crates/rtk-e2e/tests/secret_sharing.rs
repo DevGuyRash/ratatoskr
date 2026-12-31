@@ -254,8 +254,10 @@ async fn ordinary_installs_share_a_secret_while_every_agent_is_confined() {
     let desk_home = rtk_testkit::private_tempdir().unwrap();
     let desk = release_records::Desk::open(desk_home.path()).unwrap();
     let homes = [(); 2].map(|()| rtk_testkit::private_tempdir().unwrap());
-    // The recipient's release came with the signers' record, the giver's without.
+    // The recipient's release came with the signers' record. The giver's custodian stands for one
+    // that serves a bridge beside the recipient's daemon and goes by that daemon's word.
     proved(homes[1].path(), &rtkd, &desk);
+    ConfinedPeer::agents_of(homes[0].path(), Some(homes[1].path())).unwrap();
     let mut supervisors = Vec::new();
     let mut roles = Vec::new();
     for home in &homes {
@@ -285,9 +287,21 @@ async fn ordinary_installs_share_a_secret_while_every_agent_is_confined() {
 
     let context = b.daemon.context.clone();
     let runtime = context.endpoint.clone().unwrap();
-    let confined = Arc::new(
-        ConfinedPeer::open(roles[1].clone(), homes[1].path().to_owned(), false, None).unwrap(),
-    );
+    let bridge = {
+        let peer = ConfinedPeer::open(roles[0].clone(), homes[0].path().to_owned(), true).unwrap();
+        let (peer, own) = (Arc::new(peer), &a.daemon.context);
+        let runtime = own.endpoint.clone().unwrap();
+        drop(
+            (*runtime)
+                .clone()
+                .with_custodian(Separated::Confined(peer.clone())),
+        );
+        peer.watch(runtime.clone(), own.agents.clone(), own.config.clone());
+        assert!(own.lifecycle.confinement.set(peer).is_ok());
+        runtime
+    };
+    let confined =
+        Arc::new(ConfinedPeer::open(roles[1].clone(), homes[1].path().to_owned(), false).unwrap());
     drop(
         (*runtime)
             .clone()
@@ -306,9 +320,13 @@ async fn ordinary_installs_share_a_secret_while_every_agent_is_confined() {
     let space = team(&world, &a, &[&b]).await;
     // Certify, publish, and read the entry back, as the daemon's maintenance does.
     let stated = async |a: &mut Party, b: &mut Party| {
-        rtkd_core::identity::maintain(&runtime).await.unwrap();
-        publish(&world, &mut [a, b]).await;
-        rtkd_core::identity::maintain(&runtime).await.unwrap();
+        for _ in 0..2 {
+            // The recipient's daemon first: the bridge asks what it says of the agents.
+            for runtime in [&runtime, &bridge] {
+                rtkd_core::identity::maintain(runtime).await.unwrap();
+            }
+            publish(&world, &mut [a, b]).await;
+        }
         let entry = b.endpoint().kt_entry(None, 1).await.unwrap().unwrap();
         entry.custodian_keys[0].custodian_class
     };
@@ -319,6 +337,8 @@ async fn ordinary_installs_share_a_secret_while_every_agent_is_confined() {
         now.construction_id.as_deref(),
         Some(rtk_custodian::CONFINEMENT)
     );
+    let bridged = a.daemon.context.current_classes().await.custodian;
+    assert_eq!(bridged, CustodianClass::Sc2);
     for party in [&a, &b] {
         let posture = world
             .pki
@@ -358,6 +378,12 @@ async fn ordinary_installs_share_a_secret_while_every_agent_is_confined() {
     assert_eq!(ended.custodian, CustodianClass::Sc3);
     let reason = ended.s2_guidance.unwrap();
     assert!(reason.contains("rtk custodian rotate"), "{reason}");
+    let bridged = a.daemon.context.current_classes().await.custodian;
+    assert_eq!(
+        bridged,
+        CustodianClass::Sc3,
+        "the bridge's key lies as open"
+    );
     assert_eq!(b.remaining(handle).await, Some(3), "it stays in custody");
     // KT still says SC-2 to the giver, so this one is sealed. It is not taken in.
     let late = given(&a).await.unwrap();

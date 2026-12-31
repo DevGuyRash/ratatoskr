@@ -2839,6 +2839,16 @@ async fn run(
             outcome = Outcome::CapabilityAbsent
         );
     }
+    #[cfg(target_os = "linux")]
+    {
+        #[cfg(feature = "notify")]
+        let beside = bridge
+            .as_ref()
+            .and_then(|role| role.config.agents_of.as_deref());
+        #[cfg(not(feature = "notify"))]
+        let beside = None;
+        rtkd_core::custody::ConfinedPeer::agents_of(&state_dir, beside)?;
+    }
     // With a remote custodian and no authority, nothing is supervised.
     let supervisor = if plan.children.is_empty() {
         None
@@ -2884,17 +2894,10 @@ async fn run(
                 let peer = rtkd_core::custody::CustodianPeer::Local(custodian.clone());
                 #[cfg(target_os = "linux")]
                 {
-                    #[cfg(feature = "notify")]
-                    let beside = bridge
-                        .as_ref()
-                        .and_then(|role| role.config.agents_of.clone());
-                    #[cfg(not(feature = "notify"))]
-                    let beside = None;
                     confinement = Some(Arc::new(rtkd_core::custody::ConfinedPeer::open(
                         custodian.clone(),
                         state_dir.clone(),
                         bridge.is_some(),
-                        beside,
                     )?));
                 }
                 (peer, vec![(ProcessRole::Custodian, custodian)])

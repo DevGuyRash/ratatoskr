@@ -137,18 +137,20 @@ pub(super) fn record(state: &Path, build: [u8; 32]) -> Result<ConformanceRecord>
 }
 
 impl ConfinedPeer {
-    /// For the custodian `role` that keeps its state in `state`, before it first starts. A bridge
-    /// names the daemon `beside` it that starts the agents of this account.
-    pub fn open(
-        role: super::RoleHandle,
-        state: PathBuf,
-        bridge: bool,
-        beside: Option<PathBuf>,
-    ) -> Result<Self> {
-        match &beside {
-            Some(beside) => write(&state.join(BESIDE), beside)?,
-            None => super::remove_if_present(&state.join(BESIDE))?,
+    /// Say where the daemon keeps its state that starts the agents of this account, if it is another
+    /// one than the custodian's own. The custodian reads this as it starts, so it comes first.
+    pub fn agents_of(state: &Path, beside: Option<&Path>) -> Result<()> {
+        match beside {
+            Some(beside) => write(&state.join(BESIDE), &beside),
+            None => Ok(super::remove_if_present(&state.join(BESIDE))?),
         }
+    }
+
+    /// For the custodian `role` that keeps its state in `state`.
+    pub fn open(role: super::RoleHandle, state: PathBuf, bridge: bool) -> Result<Self> {
+        let beside = read(&state.join(BESIDE))?
+            .map(|bytes| decode(&bytes))
+            .transpose()?;
         // One that cannot be read says nothing good of the time before it.
         let word = match read(&state.join(WORD))
             .and_then(|bytes| bytes.map(|bytes| decode::<Word>(&bytes)).transpose())
