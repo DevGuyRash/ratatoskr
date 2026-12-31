@@ -151,3 +151,73 @@ async fn a_file_signed_before_a_new_key_is_still_read() {
     assert!(matches!(status, OutboxStatus::Accepted { .. }));
     pair.close().await;
 }
+
+/// Alice admits Carol while she has no connection. Bob carries her file to the sequencer, which takes
+/// the commit as if she had sent it, and Carol is a member (§5.1, §4.3).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_admission_made_without_a_connection_is_carried() {
+    let mut pair = Pair::new(15_321).await;
+    let space = pair.space;
+    let carol = Member::enroll(&pair.world.pki, 15_325, rtk_proto::PrincipalKind::Agent).await;
+    let c = world::session(&pair.world, &carol).await;
+    let alice = &pair.world.alice;
+    common::introduce(alice, &carol).await;
+    common::introduce(&pair.bob, &carol).await;
+    let invitation = alice.endpoint.invite(space, carol.principal).await.unwrap();
+    let offer = match carol
+        .endpoint
+        .consider_invitation(invitation)
+        .await
+        .unwrap()
+    {
+        rtk_sdk::JoinDecision::Offer(offer) => *offer,
+        rtk_sdk::JoinDecision::Held { .. } => common::accept_from_airlock(&carol, space).await,
+        rtk_sdk::JoinDecision::Declined => panic!("the invitee's manifest allows the join"),
+    };
+    alice
+        .endpoint
+        .prepare_introductions(&pair.world.client, None, space, carol.principal)
+        .await
+        .unwrap();
+    pair.world.client.stop().await.unwrap();
+    let pending = alice.endpoint.admit(offer).await.unwrap();
+    let after = pair.cursor(alice).await;
+    let files = alice.endpoint.export_bundle(
+        space,
+        after,
+        rtk_proto::MAX_BUNDLE_LEN,
+        rtk_proto::MAX_BUNDLE_ITEMS,
+    );
+    let files = files.await.unwrap();
+    assert_eq!(files.len(), 1);
+    let shown = UnverifiedBundle::decode(&files[0]).unwrap();
+    let shown = shown.verify(&alice.endpoint.device_key()).unwrap();
+    let commits = shown.items().iter();
+    let commits = commits.filter(|item| matches!(item, BundleItem::SignedCommit(_)));
+    assert_eq!(commits.count(), 1);
+
+    // Carrying it twice changes nothing.
+    for _ in 0..2 {
+        let carried = pair.b.import_bundle(files[0].clone()).await.unwrap();
+        assert!(carried.items.iter().all(|item| item.outcome.is_none()));
+    }
+    let info = async |member: &Member| member.endpoint.space_info(space).await.unwrap();
+    let before = info(&pair.world.alice).await.epoch;
+    common::eventually(&pair.bob.endpoint, || async {
+        info(&pair.bob).await.epoch == before + 1
+    })
+    .await;
+
+    pair.world.client = world::connect(&pair.world, &pair.world.alice);
+    let client = &pair.world.client;
+    client.wait_accepted(pending.commit, WAIT).await.unwrap();
+    let alice = &pair.world.alice;
+    let welcome = alice.endpoint.welcome(pending).await.unwrap();
+    carol.endpoint.accept_welcome(welcome).await.unwrap();
+    let words = pair.bob_writes("welcome").await;
+    pair.b.wait_accepted(words, WAIT).await.unwrap();
+    let words = pair.bob.endpoint.sent_ref(words).await.unwrap();
+    reads(&carol, words, "welcome").await;
+    c.close().await;
+    pair.close().await;
+}

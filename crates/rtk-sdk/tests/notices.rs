@@ -2553,9 +2553,11 @@ async fn keys_are_renewed_ahead_of_a_hidden_message() {
         assert!(endpoint.outbox_batch(16).await.unwrap().is_empty());
         endpoint.burn_local(ahead.own).await.unwrap();
         endpoint.outbox_batch(16).await.unwrap();
-        let sent = common::exported_messages(&ahead.bob, ahead.space).await;
-        let sent = sent.iter().map(|sent| sent.header.statement.op_class);
-        assert_eq!(sent.collect::<Vec<_>>(), [rtk_types::OpClass::Membership]);
+        let exported = common::exported_items(&ahead.bob, ahead.space).await;
+        assert!(matches!(
+            &exported[..],
+            [rtk_proto::BundleItem::SignedCommit(_)]
+        ));
         let status = endpoint.outbox_status(made).await.unwrap();
         assert_eq!(status, rtk_sdk::OutboxStatus::Queued);
         ahead.a.close().await;

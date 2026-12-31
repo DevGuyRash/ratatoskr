@@ -1759,6 +1759,19 @@ pub async fn exported_messages(
     sender: &Member,
     space: rtk_types::SpaceId,
 ) -> Vec<rtk_proto::SendMessage> {
+    let items = exported_items(sender, space).await.into_iter();
+    let sent = items.filter_map(|item| match item {
+        rtk_proto::BundleItem::SignedOutbound(send) => Some(send.statement),
+        _ => None,
+    });
+    sent.collect()
+}
+
+/// What `sender` puts into files of `space` besides what the server has already.
+pub async fn exported_items(
+    sender: &Member,
+    space: rtk_types::SpaceId,
+) -> Vec<rtk_proto::BundleItem> {
     let files = sender
         .endpoint
         .export_bundle(space, rtk_types::Seq(u64::MAX), 4 * 1024 * 1024, 128)
@@ -1770,11 +1783,7 @@ pub async fn exported_messages(
             .unwrap()
             .verify(&sender.endpoint.device_key())
             .unwrap();
-        for item in bundle.items() {
-            if let rtk_proto::BundleItem::SignedOutbound(send) = item {
-                exported.push(send.statement.clone());
-            }
-        }
+        exported.extend(bundle.items().iter().cloned());
     }
     exported
 }

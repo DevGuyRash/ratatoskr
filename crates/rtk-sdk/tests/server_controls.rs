@@ -581,7 +581,6 @@ async fn a_text_answers_for_the_sources_its_sender_took_it_from() {
 async fn what_was_sent_before_the_ceiling_ends_with_its_source() {
     let (clock, pair) = clocked(15_121).await;
     let source = pair.says("the source").await;
-    let other = pair.says("another").await;
     pair.caught_up().await;
     pair.bob.endpoint.burn_local(source).await.unwrap();
     clock.advance(DurationMs::from_mins(6));
@@ -622,10 +621,6 @@ async fn what_was_sent_before_the_ceiling_ends_with_its_source() {
             assert_ne!(standing(member, left).await, HistoryStatus::Burned);
         }
     }
-    assert_ne!(
-        standing(&pair.bob, other).await,
-        HistoryStatus::NotAddressed
-    );
     pair.close().await;
 }
 

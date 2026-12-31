@@ -1296,6 +1296,57 @@ fn record_default(
     ctx.tx.put(THREAD_BURN, &key, class)
 }
 
+/// What a thread has in place of the space's defaults. Whoever comes in later writes under it too,
+/// and learns the title only if somebody shares the announcement (§7.3, §8.2).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct ThreadRules {
+    thread: ThreadId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    default_burn: Option<HeaderBurnClass>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retention: Option<RetentionClass>,
+}
+
+pub(crate) fn thread_rules(tx: &crate::store::Tx<'_>, space: SpaceId) -> Result<Vec<ThreadRules>> {
+    let mut rules = BTreeMap::<ThreadId, (Option<HeaderBurnClass>, Option<RetentionClass>)>::new();
+    let of = |key: &[u8]| {
+        let thread = key.get(space.as_bytes().len()..).unwrap_or_default();
+        let thread = thread.try_into().map(ThreadId::from_bytes);
+        thread.map_err(|_| crate::store::corrupt("thread rules"))
+    };
+    for (key, class) in tx.scan::<HeaderBurnClass>(THREAD_BURN, space.as_bytes())? {
+        rules.entry(of(&key)?).or_default().0 = Some(class);
+    }
+    for (key, class) in tx.scan::<RetentionClass>(THREAD_RETENTION, space.as_bytes())? {
+        rules.entry(of(&key)?).or_default().1 = Some(class);
+    }
+    Ok(rules
+        .into_iter()
+        .map(|(thread, (default_burn, retention))| ThreadRules {
+            thread,
+            default_burn,
+            retention,
+        })
+        .collect())
+}
+
+pub(crate) fn install_thread_rules(
+    tx: &crate::store::Tx<'_>,
+    space: SpaceId,
+    rules: &[ThreadRules],
+) -> Result<()> {
+    for rules in rules {
+        let key = space::thread_key(space, rules.thread);
+        if let Some(class) = &rules.default_burn {
+            tx.put(THREAD_BURN, &key, class)?;
+        }
+        if let Some(class) = &rules.retention {
+            tx.put(THREAD_RETENTION, &key, class)?;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn thread_envelope(
     tx: &crate::store::Tx<'_>,
     record: &SpaceRecord,

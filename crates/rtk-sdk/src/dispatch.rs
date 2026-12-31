@@ -1654,6 +1654,10 @@ fn evaluate_gate(
     if crate::burn_sync::hidden(ctx, message.space, message.seq)? {
         return Ok(Gate::Settled(InboxState::Pending));
     }
+    if crate::lineage::outlived(ctx, message)? {
+        retire_local(ctx, message, LocalBurn::Source)?;
+        return Ok(Gate::Settled(InboxState::BurnedBeforeDelivery));
+    }
     let mut copy: RecipientCopy = ctx
         .tx
         .get(kind::COPY, &key)?
