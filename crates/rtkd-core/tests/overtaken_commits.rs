@@ -322,6 +322,7 @@ async fn a_removal_that_another_commit_overtook_is_made_again() {
     let carol = RemoveRequest {
         space: f.space,
         principal: f.members[2].principal(),
+        since: None,
         device: None,
     };
     let unheard = overtaken_by_bob(&f, 1500).await;
@@ -363,12 +364,22 @@ async fn a_device_that_was_let_in_again_after_the_order_to_remove_it_stays() {
         info.devices.contains(&device)
     };
     until(async || has(bob, first.device()).await).await;
+    let since = bob
+        .space_info(f.space)
+        .await
+        .unwrap()
+        .member_classes
+        .into_iter()
+        .find(|m| m.device == first.device())
+        .unwrap()
+        .since;
     let (removed, publish) = hold_publication();
     removed_and_let_in_again(&f.members[0], first, f.space).await;
     assert!(has(bob, first.device()).await);
     let order = RemoveRequest {
         space: f.space,
         principal: f.members[0].principal(),
+        since: None,
         device: None,
     };
     tokio::time::timeout(WAIT, removed).await.unwrap().unwrap();
@@ -387,6 +398,18 @@ async fn a_device_that_was_let_in_again_after_the_order_to_remove_it_stays() {
         Outcome::CasConflict,
     );
     assert!(!has(bob, f.members[0].device()).await);
+    let stale = RemoveRequest {
+        device: Some(first.device()),
+        since: Some(since.0),
+        ..order
+    };
+    reported(
+        b.client
+            .call::<ops::SpaceRemove>(&stale, WAIT)
+            .await
+            .unwrap(),
+        Outcome::CasConflict,
+    );
     assert!(has(bob, first.device()).await);
     b.close().await;
     lost.close().await;
@@ -440,6 +463,7 @@ async fn whoever_was_let_in_again_unheard_is_not_said_to_be_out() {
     let order = RemoveRequest {
         space: f.space,
         principal: carol.principal(),
+        since: None,
         device: None,
     };
     let (removed, publish) = hold_publication();
@@ -530,6 +554,7 @@ async fn whoever_came_back_with_another_device_is_not_said_to_be_out() {
     let order = RemoveRequest {
         space: f.space,
         principal: main.principal(),
+        since: None,
         device: None,
     };
     // Bob hears of the two steps one after the other, and tries for five seconds.
@@ -565,6 +590,7 @@ async fn the_answer_says_which_removals_the_daemon_goes_on_with() {
     let order = RemoveRequest {
         space: f.space,
         principal: f.members[0].principal(),
+        since: None,
         device: None,
     };
     let remove = async || {
@@ -771,6 +797,7 @@ async fn a_change_without_an_answer_is_said_to_be_unknown_and_is_finished() {
     let carol = RemoveRequest {
         space: f.space,
         principal: f.members[2].principal(),
+        since: None,
         device: None,
     };
     let failing = Held::failing();

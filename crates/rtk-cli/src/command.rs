@@ -953,8 +953,11 @@ pub struct SpaceRemoveArgs {
     pub space: Option<rtk_types::SpaceId>,
     pub principal: Option<rtk_types::PrincipalId>,
     /// Remove only this device of theirs, and leave the others in.
-    #[arg(long, requires = "principal")]
+    #[arg(long, requires_all = ["principal", "since"])]
     pub device: Option<rtk_types::DeviceId>,
+    /// Position from this device's member_classes row in space get.
+    #[arg(long, requires = "device")]
+    pub since: Option<u64>,
     #[command(flatten)]
     pub json: JsonArgs,
 }
@@ -4091,6 +4094,7 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
                     space,
                     principal,
                     device: args.device,
+                    since: args.since,
                 }),
                 _ => generic(operation, &args.json),
             },

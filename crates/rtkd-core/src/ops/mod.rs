@@ -993,6 +993,7 @@ pub fn space_view(info: &rtk_sdk::SpaceInfo) -> rtk_api::dto::SpaceView {
         pending_leaves: info.pending_leaves.iter().map(|(&principal, &(due_at, overdue))|
             rtk_api::dto::PendingLeave { principal, due_at, overdue }).collect(),
         member_classes: info.member_classes.iter().map(|row| rtk_api::dto::MemberClassView {
+            since: row.since.0,
             comparison: row.comparison.as_ref().map(|state| comparison_view(state).0),
             principal: row.principal, device: row.device, endpoint_reach: row.endpoint_reach,
             declared_enforcement: row.declared_enforcement, declared_wake_tier: row.declared_wake_tier,

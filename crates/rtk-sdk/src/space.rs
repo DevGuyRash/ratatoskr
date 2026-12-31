@@ -1685,6 +1685,8 @@ pub struct SpacePosition {
 /// Membership establishes reach at the endpoint, never at a gateway delegate.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MemberClasses {
+    /// First position at which we saw this stay.
+    pub since: Seq,
     /// This device's comparison with the listed peer. Absent on our own row.
     pub comparison: Option<rtk_kt::VerificationState>,
     pub principal: PrincipalId,
@@ -1715,15 +1717,20 @@ pub(crate) fn declared_classes(
     )
 }
 
+pub(crate) fn seen_since(tx: &Tx<'_>, record: &SpaceRecord, device: DeviceId) -> Result<Seq> {
+    Ok(crate::acknowledgment::member_since(tx, record.space, device)?.unwrap_or(record.joined_at))
+}
+
 fn member_classes(
     ctx: &mut Ctx<'_>,
-    space: SpaceId,
+    record: &SpaceRecord,
     epoch: u64,
     member: &DeviceCertificate,
 ) -> Result<MemberClasses> {
     let declaration = declared_classes(ctx, member.principal, member.device, &member.device_key)?;
     Ok(MemberClasses {
-        comparison: crate::verification::member_view(ctx, space, epoch, member.device)?,
+        since: seen_since(ctx.tx, record, member.device)?,
+        comparison: crate::verification::member_view(ctx, record.space, epoch, member.device)?,
         principal: member.principal,
         device: member.device,
         endpoint_reach: rtk_types::ReachClass::R3,
@@ -3496,7 +3503,7 @@ fn describe(ctx: &mut Ctx<'_>, space: SpaceId, strict: bool) -> Result<SpaceInfo
             .collect(),
         member_classes: roster
             .iter()
-            .map(|member| member_classes(ctx, space, epoch, member))
+            .map(|member| member_classes(ctx, &record, epoch, member))
             .collect::<Result<_>>()?,
         name: record.shown_name(),
         space,

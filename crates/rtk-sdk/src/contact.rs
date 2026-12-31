@@ -110,6 +110,9 @@ pub enum IntroductionStatus {
 /// An introduction or invitation this principal sent.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SentIntroduction {
+    pub direct: bool,
+    /// Exact stays of the devices in the notice.
+    pub admissions: BTreeMap<DeviceId, Seq>,
     /// Whether a crossing ordinary direct proposal can take its place.
     pub reuse_direct: bool,
     pub space: SpaceId,
@@ -1259,6 +1262,8 @@ impl Endpoint {
                         unheard.retain(|member| *member == device);
                     }
                     items.push(SentIntroduction {
+                        direct: false,
+                        admissions: BTreeMap::new(),
                         reuse_direct: sent.reuse_direct,
                         space: sent.space,
                         recipient: sent.recipient,
@@ -1280,6 +1285,8 @@ impl Endpoint {
                     let known = items.iter().position(|item| of(item) == (space, recipient));
                     let index = known.unwrap_or_else(|| {
                         items.push(SentIntroduction {
+                            direct: false,
+                            admissions: BTreeMap::new(),
                             reuse_direct: false,
                             space,
                             recipient,
@@ -1301,6 +1308,15 @@ impl Endpoint {
                         true => items[index].refused.push(device),
                         false if items[index].unheard.contains(&device) => {}
                         false => items[index].unheard.push(device),
+                    }
+                }
+            }
+            for item in &mut items {
+                if let Some(record) = space::find(ctx.tx, item.space)? {
+                    item.direct = space::direct_peer(&record, ctx.principal()?).is_some();
+                    for &device in item.unheard.iter().chain(&item.refused) {
+                        item.admissions
+                            .insert(device, space::seen_since(ctx.tx, &record, device)?);
                     }
                 }
             }

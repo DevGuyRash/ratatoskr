@@ -188,6 +188,7 @@ impl Pair {
         let gone = RemoveRequest {
             space: self.space,
             principal: *principal,
+            since: None,
             device: None,
         };
         completed(self.alice.call::<ops::SpaceRemove>(&gone).await);
@@ -881,6 +882,7 @@ async fn a_removed_members_custodian_loses_what_was_deposited_for_it() {
         let target = RemoveRequest {
             space: pair.space,
             principal: bob,
+            since: None,
             device: None,
         };
         completed(pair.alice.call::<ops::SpaceRemove>(&target).await);
@@ -994,6 +996,7 @@ async fn a_daemon_that_was_off_tells_what_arrived_and_who_removed_it() {
     let gone = RemoveRequest {
         space: pair.space,
         principal: pair.people[1].0,
+        since: None,
         device: None,
     };
     completed(pair.alice.call::<ops::SpaceRemove>(&gone).await);

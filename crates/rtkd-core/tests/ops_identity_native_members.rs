@@ -307,6 +307,7 @@ async fn members() {
             .call::<ops::SpaceRemove>(&RemoveRequest {
                 space: space.space,
                 principal: bob.runtime.principal(),
+                since: None,
                 device: None,
             })
             .await,

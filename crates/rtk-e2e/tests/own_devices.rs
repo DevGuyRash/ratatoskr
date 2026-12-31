@@ -189,7 +189,20 @@ per_ms = 60000
     let up = done(&laptop, &["up", "--broker", &endpoint]).await;
     let (group, person) = (space.as_str().unwrap(), up["principal"].as_str().unwrap());
     let device = up["device"].as_str().unwrap();
-    let remove = ["space", "remove", group, person, "--device", device];
+    let space_args = json!({"space":space}).to_string();
+    let roster = done(&bob, &["space", "get", "--args", &space_args]).await;
+    let since = roster["member_classes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["device"] == device)
+        .unwrap()["since"]
+        .as_u64()
+        .unwrap()
+        .to_string();
+    let remove = [
+        "space", "remove", group, person, "--device", device, "--since", &since,
+    ];
     let refused = reply(&laptop, &remove).await;
     assert_eq!(refused["outcome"], "policy-denied", "{refused}");
     done(&bob, &remove).await;

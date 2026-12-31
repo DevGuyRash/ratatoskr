@@ -329,7 +329,15 @@ pub(super) async fn dispatch(
             search(operation, input, &endpoint).await
         }
         (OperationId::SpaceRemove, Request::SpaceRemove(input)) => {
-            let member = (input.principal, input.device);
+            if input.device.is_some() != input.since.is_some() {
+                return Err(Error::malformed(
+                    "supply device and since together from space.get",
+                ));
+            }
+            let member = (
+                input.principal,
+                input.device.zip(input.since.map(rtk_types::Seq)),
+            );
             remove(operation, input.space, member, &context, &endpoint).await
         }
         (OperationId::SpaceLeave, Request::SpaceLeave(input)) => {
@@ -1090,10 +1098,14 @@ async fn ask_to_leave(endpoint: &EndpointRuntime, space: rtk_types::SpaceId) -> 
 async fn remove(
     operation: OperationId,
     space: rtk_types::SpaceId,
-    (principal, device): (rtk_types::PrincipalId, Option<rtk_types::DeviceId>),
+    (principal, admission): (
+        rtk_types::PrincipalId,
+        Option<(rtk_types::DeviceId, rtk_types::Seq)>,
+    ),
     context: &DispatchContext,
     endpoint: &EndpointRuntime,
 ) -> Result<Value> {
+    let device = admission.map(|(device, _)| device);
     if principal == endpoint.principal() {
         context.require_secret_owner().await?;
     }
@@ -1247,7 +1259,7 @@ async fn remove(
     }
     let client = endpoint.sequencer_for(space).await?;
     let members = sdk
-        .order_removal(space, principal, device)
+        .order_removal(space, principal, admission)
         .await
         .map_err(domain)?;
     if members.is_empty() {

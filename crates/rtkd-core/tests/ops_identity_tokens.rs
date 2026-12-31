@@ -672,6 +672,7 @@ async fn two_member_spaces_enforce_administration_invitation_projection_and_thre
         bob.call::<ops::SpaceRemove>(&RemoveRequest {
             space: space.space,
             principal: alice.runtime.principal(),
+            since: None,
             device: None,
         })
         .await,

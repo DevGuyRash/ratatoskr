@@ -85,6 +85,9 @@ pub enum VerifiedWithinPolicy {
 /// the declaration and do not establish the remote platform or its current availability.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct MemberClassView {
+    /// First position at which we saw this stay. Supply with device on removal.
+    #[serde(default)]
+    pub since: u64,
     /// Status of the comparison with this device. Null for the local device.
     pub comparison: Option<VerificationView>,
     #[schemars(with = "Via<PrincipalId>")]

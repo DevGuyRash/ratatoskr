@@ -1775,19 +1775,32 @@ impl Endpoint {
         &self,
         space: SpaceId,
         principal: PrincipalId,
-        only: Option<DeviceId>,
+        only: Option<(DeviceId, Seq)>,
     ) -> Result<Vec<(DeviceId, Option<Seq>)>> {
         self.run_changed(move |ctx| {
             let devices = managed_devices(ctx, space, principal, true)?;
             let mut members = Vec::new();
             for device in devices
                 .into_iter()
-                .filter(|d| only.is_none_or(|id| id == *d))
+                .filter(|d| only.is_none_or(|(id, _)| id == *d))
             {
                 if device == ctx.inner.device {
                     return Err(Outcome::PolicyDenied.into());
                 }
                 let since = crate::acknowledgment::member_since(ctx.tx, space, device)?;
+                if let Some((_, expected)) = only
+                    && space::seen_since(ctx.tx, &space::load(ctx.tx, space)?, device)? != expected
+                {
+                    rtk_env::log::note!(
+                        Refused,
+                        rtk_env::log::Step::Admission,
+                        "removal names a different admission of this device",
+                        space,
+                        device,
+                        expected
+                    );
+                    return Err(Outcome::CasConflict.into());
+                }
                 members.push((device, since));
             }
             if let Some(&(first, _)) = members.first() {
