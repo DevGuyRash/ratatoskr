@@ -377,6 +377,7 @@ impl Endpoint {
         let device = self.device();
         let key = self.device_key();
         self.run(move |ctx| {
+            crate::withdrawal::require_named(ctx.tx, "identity.recovery")?;
             let principal = rotation.statement.principal;
             let expected = DeviceCertificate {
                 device,
@@ -441,6 +442,7 @@ impl Endpoint {
         authority: rtk_crypto::VerifyingKey,
     ) -> Result<LinkApproval> {
         self.run_changed(move |ctx| {
+            crate::withdrawal::require_named(ctx.tx, "identity.recovery")?;
             let certificate = &admission.certificate.statement;
             let principal = certificate.principal;
             let facts = crate::facts::load(ctx.tx, principal)?

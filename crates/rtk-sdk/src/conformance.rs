@@ -53,6 +53,7 @@ const CLIENT_RELEASE: &[u8] = b"ceremony-client-release";
 /// The binding check of [`Endpoint::confirm_proposal`]: this endpoint is a verified conforming
 /// ceremony client, or the decision stays `ceremony-required`.
 pub(crate) fn require_conforming_client(ctx: &Ctx<'_>, proposal: &Proposal) -> Result<()> {
+    crate::withdrawal::require_named(ctx.tx, "ceremony.frontend")?;
     if !ctx.inner.ceremony_client.load(Ordering::Acquire) {
         return Err(SdkError::CeremonyRequired(proposal.id));
     }
