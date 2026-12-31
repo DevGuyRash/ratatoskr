@@ -623,6 +623,7 @@ pub(super) fn recovery(
         rtk_types::defaults::CONTROLLER_OBJECTION_WINDOW,
     )?;
     let veto = signer.sign_statement(DeviceControllerVeto {
+        signer: member.device_key,
         principal: member.principal,
         change: event.digest()?,
     })?;

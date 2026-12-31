@@ -782,6 +782,8 @@ async fn a_withdrawn_recovery_admits_no_device() {
     );
     let rotation = signed(
         RecoveryKeyRotation {
+            role: None,
+            controllers: None,
             backup_key: None,
             principal: member.principal,
             old_key: Some(code.verifying_key()),
