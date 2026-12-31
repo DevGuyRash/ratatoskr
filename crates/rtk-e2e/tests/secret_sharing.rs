@@ -356,16 +356,71 @@ async fn ordinary_installs_share_a_secret_while_every_agent_is_confined() {
 
     let to = b.member.principal;
     let given = async |a: &Party| {
-        let canary = Canary::generate(&mut OsRng);
-        let metadata = credential(space, VALUE_LEN, &[(to, 3)], &[]);
+        let mut key = [0; 32];
+        rand_core::RngCore::fill_bytes(&mut OsRng, &mut key);
+        let value = ["whsec", "_", &data_encoding::BASE64.encode(&key)].concat();
+        let mut metadata = credential(space, value.len(), &[(to, 3)], &[]);
+        metadata["kind"] = "mac-key".into();
+        metadata["policy"]["contained_uses"] = serde_json::json!([]);
+        metadata["policy"]["bound_uses"] = serde_json::json!([{
+            "adapter": "webhook-verify",
+            "operation": "verify",
+            "parameters": {
+                "msg_id": {"kind": "text", "max_bytes": 512},
+                "timestamp": {"kind": "integer", "min": 0, "max": 17_179_869_184_u64},
+                "signature": {"kind": "text", "max_bytes": 2048},
+            },
+            "charged": false,
+            "twin": null,
+            "destination": {
+                "kind": "origin", "origin": "https://hooks.example", "method": null,
+                "path_prefix": null,
+            },
+            "rate": {"uses": 1000, "per": 60_000},
+        }]);
         let plan = replace(a, metadata, None).await?;
-        Ok::<_, Outcome>(give(a, &phone, plan, canary.value()).await)
+        Ok::<_, Outcome>((give(a, &phone, plan, value.as_bytes()).await, key))
     };
-    let handle = given(&a).await.unwrap();
+    // What a run of `class` learns when it has a signature with `key` judged.
+    let judged = async |class, id: u8, handle, key: &[u8]| {
+        let now = b.endpoint().now();
+        let sent = now.as_millis() / 1000;
+        let body = b"built";
+        let signed = [format!("event-1.{sent}.").as_bytes(), body].concat();
+        let signature = data_encoding::BASE64.encode(&rtk_crypto::hmac_sha256(key, &signed));
+        let request = rtk_api::Request::SecretUse(SecretUseRequest {
+            space,
+            handle,
+            request: rtk_types::RequestId::from_bytes([id; 16]),
+            use_name: "bound:webhook-verify:verify".into(),
+            args: serde_json::json!({
+                "parameters": {
+                    "msg_id": "event-1",
+                    "timestamp": sent,
+                    "signature": format!("v1,{signature}"),
+                },
+                "content_base64": data_encoding::BASE64.encode(body),
+            }),
+            deadline: now.saturating_add(DurationMs::from_mins(3)),
+        });
+        let answer = context.dispatch_as_run_at(class, request).await;
+        answer
+            .map(|answer| answer["output"]["valid"].clone())
+            .map_err(|error| error.outcome())
+    };
+    let within = rtk_adapters::activation::RunClass {
+        enforcement: EnforcementClass::X2,
+        custodian: CustodianClass::Sc2,
+    };
+    let (handle, key) = given(&a).await.unwrap();
     eventually("the ordinary install's custody", || async {
         b.remaining(handle).await == Some(3)
     })
     .await;
+    // An agent that the launcher confined has it used, in a cell of its own, to the end.
+    assert_eq!(judged(within, 90, handle, &key).await, Ok(true.into()));
+    assert_eq!(judged(within, 91, handle, &[7; 32]).await, Ok(false.into()));
+    assert_eq!(b.remaining(handle).await, Some(1));
 
     // Somebody starts an agent of this account without the launcher.
     let class_of_run = rtk_adapters::activation::RunClass::UNCONFINED;
@@ -384,9 +439,14 @@ async fn ordinary_installs_share_a_secret_while_every_agent_is_confined() {
         CustodianClass::Sc3,
         "the bridge's key lies as open"
     );
-    assert_eq!(b.remaining(handle).await, Some(3), "it stays in custody");
+    assert_eq!(b.remaining(handle).await, Some(1), "it stays in custody");
+    assert_eq!(
+        judged(class_of_run, 92, handle, &key).await,
+        Err(Outcome::UnsupportedForRecipient)
+    );
+    assert_eq!(judged(within, 93, handle, &key).await, Ok(true.into()));
     // KT still says SC-2 to the giver, so this one is sealed. It is not taken in.
-    let late = given(&a).await.unwrap();
+    let (late, _) = given(&a).await.unwrap();
     eventually("the late gift to arrive", || async {
         !b.endpoint().received_secrets().await.unwrap().is_empty()
     })
@@ -395,7 +455,8 @@ async fn ordinary_installs_share_a_secret_while_every_agent_is_confined() {
     assert_eq!(b.remaining(late).await, None);
     assert!(!b.endpoint().received_secrets().await.unwrap().is_empty());
     assert_eq!(stated(&mut a, &mut b).await, CustodianClass::Sc3);
-    assert_eq!(given(&a).await, Err(Outcome::UnsupportedForRecipient));
+    let refused = given(&a).await.map(|(handle, _)| handle);
+    assert_eq!(refused, Err(Outcome::UnsupportedForRecipient));
 
     // The key it could have read is worth nothing any more.
     tokio::time::sleep(Duration::from_secs(6)).await;
@@ -407,7 +468,7 @@ async fn ordinary_installs_share_a_secret_while_every_agent_is_confined() {
         b.remaining(late).await == Some(3)
     })
     .await;
-    assert_eq!(b.remaining(handle).await, Some(3));
+    assert_eq!(b.remaining(handle).await, Some(0));
     for party in [a, b] {
         party.stop().await;
     }
