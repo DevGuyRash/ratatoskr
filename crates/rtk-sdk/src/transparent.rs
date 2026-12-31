@@ -133,9 +133,11 @@ pub(crate) fn frame(
     let group = Group::from_space(space);
     let keys = ctx.inner.keys();
     if !travels(&crate::space::load(ctx.tx, space)?, &header.statement.kind)? {
-        return crate::endpoint::with_space_mls(ctx, space, |p, v| {
+        let mut frame = crate::endpoint::with_space_mls(ctx, space, |p, v| {
             Ok(group.encrypt(p, keys.mls(), header, padded, v)?)
-        });
+        })?;
+        header.bind_frame(keys.signing(), &mut frame)?;
+        return Ok(frame);
     }
     let state = with_mls_read(ctx, |p, v| Ok(group.info(p, v)?))?;
     if !state.policy.is_transparent() {
@@ -157,8 +159,9 @@ pub(crate) fn travels(record: &SpaceRecord, kind: &Kind) -> Result<bool> {
 
 /// The epoch the content of a message of `kind` was framed in, read in the form it has to have
 /// here. This is also the last check before a message leaves: content in the other form fails.
-pub(crate) fn epoch(record: &SpaceRecord, kind: &Kind, content: &[u8]) -> Result<u64> {
-    Ok(if travels(record, kind)? {
+pub(crate) fn epoch(record: &SpaceRecord, header: &SignedHeader, content: &[u8]) -> Result<u64> {
+    let content = header.frame_content(content)?;
+    Ok(if travels(record, &header.statement.kind)? {
         ClearMessage::decode(content)?.epoch()
     } else {
         rtk_mls::Envelope::decode(content)?.epoch

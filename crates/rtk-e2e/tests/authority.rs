@@ -148,6 +148,22 @@ async fn tickets_enroll_a_human_and_an_agent_once_and_publish_both_in_kt() {
         org.kt_devices(&daemon, human.principal).await,
         vec![result.certificate.statement.clone()]
     );
+    let alert = rtk_sdk::ContradictionNotice {
+        principal: human.principal,
+        device: human.device,
+        space: rtk_types::SpaceId::from_bytes([42; 16]),
+        kind: "sender-chain-gap".into(),
+        evidence: [1; 32],
+        found_at: SystemClock.now(),
+    };
+    let mut notice = Signed::sign(alert, &human.device_key).unwrap();
+    let report = |notice| AuthorityRequest::Contradiction(Box::new(notice));
+    assert!(matches!(
+        daemon.call(report(notice.clone())).await,
+        Ok((AuthorityResponse::Done, None))
+    ));
+    notice.statement.space = rtk_types::SpaceId::from_bytes([43; 16]);
+    assert!(daemon.call(report(notice)).await.is_err());
     // The invitation is single use, and only its own bearer opens it.
     for bearer in [
         redemption.bearer.as_bytes().to_vec(),

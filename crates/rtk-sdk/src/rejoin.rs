@@ -444,6 +444,10 @@ fn rejoin_anew(tx: &Tx<'_>, mut record: space::SpaceRecord) -> Result<()> {
 /// A restored device's request to be admitted again with a fresh leaf.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct RejoinRequest {
+    /// An incomplete original handoff is being replaced. This hint can
+    /// defer a reply but confers no right to enter the space.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub missing: Option<rtk_types::Seq>,
     /// Proof for a named certifier requirement (§4.11).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub certification: Option<String>,
@@ -470,6 +474,8 @@ impl<'de> Deserialize<'de> for RejoinRequest {
         #[serde(deny_unknown_fields)]
         struct Fields {
             #[serde(default)]
+            missing: compat::Newer<Option<rtk_types::Seq>>,
+            #[serde(default)]
             certification: compat::Newer<Option<String>>,
             space: SpaceId,
             #[serde(with = "serde_bytes")]
@@ -482,6 +488,7 @@ impl<'de> Deserialize<'de> for RejoinRequest {
         }
         let f: Fields = compat::fields(deserializer)?;
         Ok(Self {
+            missing: f.missing.0,
             certification: f.certification.0,
             space: f.space,
             key_package: f.key_package,
@@ -630,6 +637,7 @@ impl Endpoint {
                 ctx.inner.keys().signing(),
             )?;
             Ok(RejoinRequest {
+                missing: crate::missed::inherited_gap(ctx.tx, space)?,
                 certification: crate::identity_bindings::certification(ctx, &record.policy.policy)?,
                 permission: Some(permission),
                 space,
@@ -868,7 +876,8 @@ impl Endpoint {
             .run(|ctx| {
                 let mut owed = Vec::new();
                 for record in space::all(ctx.tx)? {
-                    if crate::missed::evidence_owed(ctx.tx, record.space)?
+                    if record.state != SpaceState::Removed
+                        && crate::missed::evidence_owed(ctx.tx, record.space)?
                         && crate::sequencer::partner(ctx.tx, record.space)?.is_none()
                     {
                         owed.push(record.space);

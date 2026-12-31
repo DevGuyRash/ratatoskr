@@ -1842,6 +1842,57 @@ fn call_policy_control_has_a_pinned_canonical_layout() {
     assert_eq!(rtk_codec::to_vec(&decoded).unwrap(), bytes);
 }
 
+#[tokio::test]
+async fn a_speaker_goes_quiet_while_a_mute_is_missing() {
+    use rtk_sdk::calls::CallStanding;
+    let t = Team::new().await;
+    let announcement = t.start().await;
+    t.rights(t.b.principal, false, true).await;
+    t.command(&t.b, &t.bc, t.join_command(&t.b, announcement).await)
+        .await;
+    let standing = async || t.b.endpoint.call_standing(announcement).await.unwrap();
+    assert_eq!(standing().await, CallStanding::Speaking);
+    t.gate_b.hold();
+    let mute = |muted| CallCommand::Mute {
+        announcement,
+        device: t.b.device,
+        muted,
+    };
+    let sent =
+        t.a.endpoint
+            .call_command(t.space, t.thread, mute(true))
+            .await
+            .unwrap();
+    let seq = t.ac.wait_accepted(sent, WAIT).await.unwrap();
+    let cursor = t.b.endpoint.space_info(t.space).await.unwrap().cursor;
+    for mut item in t._broker.log(t.space).await {
+        if item.annotation.statement.seq > cursor {
+            if item.annotation.statement.seq == seq {
+                item.mls.clear();
+            }
+            t.b.endpoint.process_delivery(item).await.unwrap();
+        }
+    }
+    assert_eq!(
+        standing().await,
+        CallStanding::Listening {
+            outcome: Outcome::PolicyInputStale,
+            proposal: None
+        }
+    );
+    let media = t.b.endpoint.prepare_call_media(announcement).await;
+    assert_eq!(media.err().unwrap().outcome(), Outcome::PolicyInputStale);
+    t.gate_b.release();
+    t.b.endpoint.request_state_confirmations().await.unwrap();
+    eventually(&t.b.endpoint, || async {
+        standing().await == CallStanding::Muted
+    })
+    .await;
+    t.command(&t.a, &t.ac, mute(false)).await;
+    assert_eq!(standing().await, CallStanding::Speaking);
+    t.close().await;
+}
+
 /// An administrator mutes B. B does not unmute itself, and comes back muted when it leaves and joins
 /// again, until the administrator lets it speak. A mute of its own B lifts itself.
 #[tokio::test]

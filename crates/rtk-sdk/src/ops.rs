@@ -979,7 +979,15 @@ pub(crate) fn apply_sequenced(
                     return Ok(Some(void(error)?));
                 }
             }
-            crate::consent::PUBLISHED_CONTROL if !history_only => {
+            crate::consent::PUBLISHED_CONTROL => {
+                // Only a newer projection can replace the one already held.
+                rtk_env::log::note!(
+                    Debug,
+                    rtk_env::log::Step::Consent,
+                    "checking contact publication in sequence",
+                    message,
+                    history_only
+                );
                 crate::consent::apply_published(ctx, record.space, sender, bytes)?;
             }
             crate::approval::REVOKE_CONTROL
@@ -1214,14 +1222,14 @@ pub(crate) fn apply_sequenced(
                 let said = crate::governance::Said::Narrowing;
                 crate::governance::consent_said(ctx.tx, message, sender, device, said)?;
             }
-            crate::identity_journal::IDENTITY_CONTROL if !history_only && !own => {
+            crate::identity_journal::IDENTITY_CONTROL if !own => {
                 if let Err(error) =
                     crate::identity_journal::receive(ctx, record.space, sender, bytes)
                 {
                     tracing::info!(target: "rtk_sdk", outcome = %error.outcome(), "ignored an identity notice");
                 }
             }
-            crate::identity_link::DEVICE_SET_CONTROL if !history_only && !own => {
+            crate::identity_link::DEVICE_SET_CONTROL if !own => {
                 if let Err(error) = crate::identity_link::receive(ctx, sender, bytes) {
                     tracing::info!(target: "rtk_sdk", outcome = %error.outcome(), "ignored a device-set notice");
                 }
@@ -4240,6 +4248,7 @@ pub(crate) fn parent_record(
     parent: RequestId,
 ) -> Result<crate::request::RequestRecord> {
     if let Some(record) = crate::request::load(ctx.tx, space, parent)? {
+        crate::safety::require_constraints(ctx, record.message())?;
         return Ok(record);
     }
     let mut found = None;
@@ -4264,9 +4273,7 @@ pub(crate) fn parent_record(
     let held = found.ok_or(Outcome::DependencyMissing)?;
     crate::sequencer::verify_item(ctx, &held.annotation)?;
     crate::safety::boundary(ctx, held.space, parent)?;
-    if crate::safety::may_be_constrained(ctx, held.message())? {
-        return Err(Outcome::PolicyInputStale.into());
-    }
+    crate::safety::require_constraints(ctx, held.message())?;
     Ok(held)
 }
 

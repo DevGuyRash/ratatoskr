@@ -718,7 +718,7 @@ fn takes_back(next: &rtk_policy::ConsentProjection, last: &rtk_policy::ConsentPr
 /// Whether the projection in `bytes` only takes back something of what this principal has published in
 /// `space`: somebody who says no is heard at once, whoever joined meanwhile.
 pub(crate) fn withdraws(ctx: &Ctx<'_>, space: SpaceId, id: OutboxId, bytes: &[u8]) -> Result<bool> {
-    let next: rtk_policy::ConsentProjection = rtk_codec::from_slice(bytes)?;
+    let next = publication(CONSENT_CONTROL, bytes)?.0;
     if needless(ctx, next.space, id)? {
         return Ok(false);
     }
@@ -795,7 +795,15 @@ pub(crate) fn queue_projection(
     thread: ThreadId,
     projection: &rtk_policy::ConsentProjection,
 ) -> Result<crate::OutboxId> {
-    let body = rtk_codec::to_vec(projection)?;
+    let body = if projection.bridge_attachments.is_empty() {
+        rtk_codec::to_vec(projection)?
+    } else {
+        let follows = latest_to_follow(ctx, projection.space, projection.principal)?;
+        rtk_codec::to_vec(&BridgePublication {
+            projection: projection.clone(),
+            base: bridge_base(follows.as_ref())?,
+        })?
+    };
     queue_publication(ctx, thread, projection, CONSENT_CONTROL, body)
 }
 
@@ -881,6 +889,36 @@ pub(crate) fn strip_withdrawn_bridges(ctx: &Ctx<'_>, payload: &mut Payload) -> R
     Ok(true)
 }
 
+/// A plain publication may opt into a bridge. Bind additions to the exact
+/// preceding decision, including its generation. An unanswered frame can
+/// then be sequenced after another device's withdrawal without undoing it.
+#[derive(Serialize, Deserialize)]
+struct BridgePublication {
+    projection: rtk_policy::ConsentProjection,
+    base: [u8; 32],
+}
+
+fn bridge_base(held: Option<&rtk_policy::ConsentProjection>) -> Result<[u8; 32]> {
+    Ok(rtk_proto::tagged_digest(
+        "ratatoskr.bridge-consent-base/1",
+        &held,
+    )?)
+}
+
+fn lost_base(
+    bytes: &[u8],
+    next: &rtk_policy::ConsentProjection,
+    held: Option<&rtk_policy::ConsentProjection>,
+) -> Result<bool> {
+    if next.bridge_attachments.is_empty()
+        || held.is_some_and(|held| next.bridge_attachments.is_subset(&held.bridge_attachments))
+    {
+        return Ok(false);
+    }
+    let base = bridge_base(held)?;
+    Ok(rtk_codec::from_slice::<BridgePublication>(bytes).is_ok_and(|said| said.base != base))
+}
+
 /// The projection a control of this module publishes, and the widening it is, if it is one.
 fn publication(
     name: &str,
@@ -889,6 +927,9 @@ fn publication(
     if name == WIDENING_CONTROL {
         let widening: Widening = rtk_codec::from_slice(bytes)?;
         return Ok((widening.projection.clone(), Some(widening)));
+    }
+    if let Ok(said) = rtk_codec::from_slice::<BridgePublication>(bytes) {
+        return Ok((said.projection, None));
     }
     Ok((rtk_codec::from_slice(bytes)?, None))
 }
@@ -1042,6 +1083,17 @@ pub(crate) fn apply_consent(
     let (next, widening) = publication(name, bytes)?;
     if next.cg == 0 || next.principal != sender || next.space != space || !dated(ctx, &next) {
         return Err(Outcome::PolicyDenied.into());
+    }
+    if widening.is_none() && lost_base(bytes, &next, last_published(ctx, space, sender)?.as_ref())?
+    {
+        rtk_env::log::note!(
+            Debug,
+            rtk_env::log::Step::Control,
+            "bridge publication lost its preceding decision",
+            space,
+            sender
+        );
+        return Err(rtk_policy::PolicyError::ProjectionRegressed.into());
     }
     let counts = match recorded_projection(ctx.tx, space, sender)? {
         None if widening.is_none() && next.cg > floor(ctx, space, sender)? => {
@@ -3934,14 +3986,21 @@ pub(crate) fn burn_sources(ctx: &Ctx<'_>, source: MessageRef) -> Result<()> {
 
 /// Whether `payload` widens a decision in whose place another was sequenced already. Everybody read that
 /// one, so it counts for nobody any more, whenever it is sequenced.
-pub(crate) fn lost_widening(ctx: &Ctx<'_>, payload: &Payload) -> Result<bool> {
+pub(crate) fn lost_publication(ctx: &Ctx<'_>, payload: &Payload) -> Result<bool> {
     let Payload::Control(ControlPayload::Domain { name, body }) = payload else {
         return Ok(false);
     };
-    if name != WIDENING_CONTROL {
+    if !matches!(name.as_str(), CONSENT_CONTROL | WIDENING_CONTROL) {
         return Ok(false);
     }
     let next = publication(name, body)?.0;
+    if name == CONSENT_CONTROL {
+        let held = last_published(ctx, next.space, next.principal)?;
+        return Ok(held
+            .as_ref()
+            .is_some_and(|held| held.cg >= next.cg || widens(&next, held))
+            || lost_base(body, &next, held.as_ref())?);
+    }
     let key = rtk_codec::to_vec(&(next.space, next.principal))?;
     let held: Option<rtk_policy::ConsentProjection> = ctx.tx.get(CONSENT, &key)?;
     Ok(held.is_some_and(|held| held.cg >= next.cg))
@@ -3954,7 +4013,7 @@ pub(crate) fn send_check(ctx: &mut Ctx<'_>, id: OutboxId, payload: &Payload) -> 
     {
         // Written while this device was away, and withdrawn from another meanwhile. With the same
         // generation it goes out and loses the race for it, which its author is told.
-        let next: rtk_policy::ConsentProjection = rtk_codec::from_slice(body)?;
+        let next = publication(name, body)?.0;
         if needless(ctx, next.space, id)? {
             forget_queued(ctx, next.space, next.principal, next.cg)?;
             return Err(Outcome::PolicyDenied.into());

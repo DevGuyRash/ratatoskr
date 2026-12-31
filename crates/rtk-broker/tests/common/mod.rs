@@ -2372,7 +2372,8 @@ pub fn header(id: &Identity, space: SpaceId, spec: &Spec, body: &[u8]) -> Signed
 /// A message whose MLS framing authenticates its signed header as AAD.
 pub fn message(id: &Identity, space: SpaceId, epoch: u64, spec: &Spec, body: &[u8]) -> SendMessage {
     let header = header(id, space, spec, body);
-    let mls = mls_private(space, epoch, 1, &header.aad().unwrap(), body);
+    let mut mls = mls_private(space, epoch, 1, &header.aad().unwrap(), body);
+    header.bind_frame(&id.key, &mut mls).unwrap();
     SendMessage {
         file_instruction: None,
         audit: None,

@@ -1772,11 +1772,11 @@ fn entry_gate(ctx: &mut Ctx<'_>, entry: &OutboxEntry) -> Result<SendGate> {
         {
             return Ok(SendGate::Refused);
         }
-        // A widening that lost its generation is void for everybody. If it may have left, only the
+        // A publication that lost its base is void for everybody. If it may have left, only the
         // broker can say what became of it, and what follows waits for that answer. So it goes again as
         // it is, and what it takes back is carried on once it was sequenced.
         let settles =
-            crate::derivation::lost_widening(ctx, &body.payload)? && !can_unlink(ctx, entry)?;
+            crate::derivation::lost_publication(ctx, &body.payload)? && !can_unlink(ctx, entry)?;
         if !settles
             && verdict(crate::derivation::send_check(ctx, entry.id, &body.payload))?.is_err()
         {
@@ -2451,8 +2451,7 @@ fn may_be_sequenced(ctx: &Ctx<'_>, entry: &OutboxEntry) -> Result<bool> {
     // the log ahead of the commit that this device applied.
     Ok(match (&entry.state, &entry.kind) {
         (EntryState::Prepared { header, mls, .. }, EntryKind::Message) => {
-            crate::transparent::epoch(&record, &header.statement.kind, mls)?
-                >= epoch_of(ctx, entry.space)?
+            crate::transparent::epoch(&record, header, mls)? >= epoch_of(ctx, entry.space)?
         }
         _ => true,
     })
@@ -2826,7 +2825,7 @@ pub(crate) fn for_release(
     };
     if matches!(entry.kind, EntryKind::Message) {
         let record = space::load(ctx.tx, entry.space)?;
-        crate::transparent::epoch(&record, &header.statement.kind, &mls)?;
+        crate::transparent::epoch(&record, &header, &mls)?;
     }
     let file_instruction = if let Some((opening, uses)) = declaration {
         let Some(key) = crate::attachment::sealing_key(ctx, entry.space)? else {
@@ -2865,7 +2864,7 @@ fn refresh_stale(ctx: &mut Ctx<'_>, entry: &mut OutboxEntry) -> Result<()> {
         Ok(Group::from_space(entry.space).info(p, v)?.epoch)
     })?;
     let record = space::load(ctx.tx, entry.space)?;
-    if crate::transparent::epoch(&record, &header.statement.kind, mls)? == epoch {
+    if crate::transparent::epoch(&record, header, mls)? == epoch {
         return Ok(());
     }
     let plaintext = pending_body(ctx.tx, entry)?;
@@ -3130,6 +3129,22 @@ fn sendable<T>(
             use crate::transmission::Decision;
             let before_read =
                 before_read.filter(|_| session.is_some_and(|r| !r.reserved.contains(&entry.id)));
+            // A full read after the last try can release a signed consent
+            // that this device alone could deliver. A bundle stays fenced.
+            if before_read.is_some()
+                && entry.meta.kind == Kind::Control
+                && !crate::transmission::settling(ctx.tx, entry.id)?
+                && let Some(bytes) = body(ctx.tx, &entry)?
+                && let Payload::Control(rtk_proto::ControlPayload::Domain { name, .. }) =
+                    &crate::store::stored_body(&bytes)?.payload
+                && matches!(
+                    name.as_str(),
+                    crate::derivation::CONSENT_CONTROL | crate::derivation::WIDENING_CONTROL
+                )
+                && !crate::consent::usable(ctx)?
+            {
+                crate::transmission::absent(ctx, &entry, before_read)?;
+            }
             let decision = if source_burned(ctx.tx, &entry)? {
                 // It is not tried again. An answer to its last try may be on the way; without one the
                 // space is read again before the entry is given up.

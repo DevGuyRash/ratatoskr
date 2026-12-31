@@ -126,7 +126,21 @@ fn staged_commit_rejects_a_membership_lock_violation() {
         let tx = bob.store.transaction();
         let p = Provider::new(&w.crypto, &mut bob.rng, &tx);
         assert!(matches!(
-            group.process(&p, &wire, &header, &w.validation()),
+            group.process(
+                &p,
+                &wire,
+                &header,
+                &rtk_mls::Validation {
+                    verify_certificate: &|candidate| {
+                        if candidate.device == cert.device {
+                            Err(Error::Refused(rtk_types::Outcome::PolicyInputStale))
+                        } else {
+                            (w.validation().verify_certificate)(candidate)
+                        }
+                    },
+                    ..w.validation()
+                }
+            ),
             Err(Error::MembershipLock)
         ));
     }

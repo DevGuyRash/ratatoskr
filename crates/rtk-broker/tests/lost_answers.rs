@@ -436,12 +436,18 @@ impl rtk_broker::FrameSink for Occupied {
 async fn a_webhook_gets_nothing_past_a_ceiling_that_was_lowered() {
     let _alone = ONE_AT_A_TIME.lock().await;
     for while_queued in [false, true] {
-        lowered_before_a_webhook_gets_it(while_queued).await;
+        webhook_delivery(Some(while_queued)).await;
     }
 }
 
-/// With `while_queued`, the ceiling is lowered when the delivery already waits for a worker.
-async fn lowered_before_a_webhook_gets_it(while_queued: bool) {
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_socketless_member_receives_a_header_then_a_body() {
+    let _alone = ONE_AT_A_TIME.lock().await;
+    webhook_delivery(None).await;
+}
+
+/// With a ceiling, lower it before delivery or while the delivery waits for a worker.
+async fn webhook_delivery(lower_ceiling: Option<bool>) {
     use rtk_broker::wire::{MemberHook, MemberHookAction, MemberHookStatus, Notice};
     let env = Env::new(Backend::Sqlite).await.unwrap();
     let clock = Arc::new(rtk_env::ManualClock::new(now()));
@@ -489,6 +495,36 @@ async fn lowered_before_a_webhook_gets_it(while_queued: bool) {
     let broker = env.start(options(None)).await;
     let bob = Client::connect(broker.addr, &env.ca, &member).await;
     let mut alice = Client::connect(broker.addr, &env.ca, &owner).await;
+    let Some(while_queued) = lower_ceiling else {
+        let mut spec = Spec::text();
+        spec.audience = rtk_proto::Audience::Principals([owner.principal].into());
+        let private = message(&owner, space, 1, &spec, b"private");
+        let first: SendAccepted = open_or_refusal(&alice.call(&private).await).unwrap();
+        let second = send_text(&mut alice, space, 1, b"public").await;
+        broker.stop().await;
+        bob.abort();
+        alice.abort();
+        let broker = env.start(options(Some(network))).await;
+        let mut header_seen = false;
+        for count in 1.. {
+            let got = sink.wait_for(count, WAIT).await;
+            let batch: rtk_proto::FrameBatch = rtk_codec::from_slice(&got[count - 1].body).unwrap();
+            for frame in batch.frames {
+                if let Item::Message(item) = Item::from_frame(&frame).unwrap() {
+                    if item.annotation == first.annotation {
+                        assert!(item.mls.is_empty());
+                        header_seen = true;
+                    }
+                    if item.annotation == second.annotation {
+                        assert!(header_seen && !item.mls.is_empty());
+                        broker.stop().await;
+                        return;
+                    }
+                }
+            }
+        }
+        unreachable!();
+    };
     let sent = send_text(&mut alice, space, 1, b"from before the ceiling").await;
     let sent = sent.annotation.statement;
     let mut carol = Client::connect(broker.addr, &env.ca, &busy).await;

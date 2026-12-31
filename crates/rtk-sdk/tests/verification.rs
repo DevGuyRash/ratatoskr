@@ -7,6 +7,51 @@ use rtk_proto::{Payload, PrincipalKind, Signed};
 use rtk_sdk::{BrokerClient, Compose, SpaceState};
 use rtk_types::{HasOutcome, Outcome, Seq};
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn members_disagree_on_burns_at_one_authority_position() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 4361, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 4362, PrincipalKind::Human).await;
+    introduce(&alice, &bob).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    let space = direct_space(&pki, &alice, &a, &bob).await;
+    let cursor = alice.endpoint.space_info(space).await.unwrap().cursor;
+    eventually(&bob.endpoint, || async {
+        bob.endpoint.space_info(space).await.unwrap().cursor >= cursor
+    })
+    .await;
+    for member in [&alice, &bob] {
+        member
+            .endpoint
+            .apply_burn_feed(space, vec![], pki.burn_head(space, cursor))
+            .await
+            .unwrap();
+    }
+    let mut view = bob.endpoint.comparison(space).await.unwrap();
+    let key = bob
+        .keystore
+        .signing_key(rtk_sdk::DEVICE_KEY)
+        .unwrap()
+        .unwrap();
+    let mut statement = view.checkpoint.statement;
+    statement.burns.as_mut().unwrap().hash[0] ^= 1;
+    view.checkpoint = Signed::sign(statement, &key).unwrap();
+    assert!(matches!(
+        alice.endpoint.compare_peer(view).await.unwrap(),
+        rtk_kt::VerificationState::Contradicted { .. }
+    ));
+    assert_eq!(
+        alice.endpoint.space_info(space).await.unwrap().state,
+        SpaceState::Contradicted
+    );
+    a.close().await;
+    b.close().await;
+}
+
 async fn comparison<P, J>(pki: &Pki, broker: &common::TestBroker<P, J>, names: Option<Seq>)
 where
     P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Send + Sync + 'static,

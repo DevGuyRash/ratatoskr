@@ -887,6 +887,16 @@ impl BrokerClient {
                         return Err(Outcome::PolicyInputStale.into());
                     }
                     ctx.tx.put(kind::BURN_FEED, space.as_bytes(), &feed)?;
+                    if complete && through > query.after {
+                        rtk_env::log::note!(
+                            Debug,
+                            rtk_env::log::Step::Journal,
+                            "comparing newly applied burn prefix",
+                            space,
+                            through
+                        );
+                        crate::verification::judge_waiting(ctx)?;
+                    }
                     Ok(Ok((complete, loss)))
                 })
                 .await?

@@ -350,6 +350,45 @@ fn feedback(tx: &Tx<'_>, message: MessageRef, outcome: Outcome) -> Result<Denial
     Ok(denial)
 }
 
+fn follow_refused(
+    ctx: &Ctx<'_>,
+    annotation: &SignedAnnotation,
+    header: &SignedHeader,
+    sender: PrincipalId,
+    deadline: Timestamp,
+    history_only: bool,
+    constraints: &[u8],
+) -> Result<()> {
+    let recorded = with_savepoint(ctx.tx, || {
+        crate::request::record_refused(
+            ctx,
+            annotation,
+            header,
+            sender,
+            deadline,
+            history_only,
+            constraints,
+        )
+    });
+    let message = annotation.statement.message_ref();
+    match verdict(recorded)? {
+        Ok(()) => rtk_env::log::note!(
+            Debug,
+            rtk_env::log::Step::Reception,
+            "following a locally refused request without its content",
+            message
+        ),
+        Err(outcome) => rtk_env::log::note!(
+            Refused,
+            rtk_env::log::Step::Reception,
+            "request cannot join the shared lifecycle",
+            message,
+            outcome
+        ),
+    }
+    Ok(())
+}
+
 /// Steps 2–5 for an opened message (§6.4), as checked again at every action boundary.
 /// `Ok(Err(_))` is the verdict about the message; `Err(_)` is a fault of this endpoint's own
 /// storage or runtime, which says nothing about the message.
@@ -2004,7 +2043,7 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
                     .is_ok_and(|digest| digest == statement.header_digest)
                 && facts::sequencer_generation(ctx.tx, statement.space)?
                     .is_none_or(|high| statement.generation >= high);
-            let received = as_described && !mls.is_empty();
+            let mut received = as_described && !mls.is_empty();
             // A commit is signed with the key its sender's leaf holds before it, also when the
             // commit installs a rotated key there (§4.5).
             let before = (header.statement.op_class == OpClass::Membership)
@@ -2105,6 +2144,18 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
                         Some(sender) => sender_signed(ctx, &header, sender, device, before)?,
                         None => false,
                     };
+                if signed && received && header.binds_ciphertext() {
+                    received = crate::device_rotation::leaf_key(ctx, message.space, device)?
+                        .is_some_and(|key| header.verify_frame(&key, &mls).is_ok());
+                    if !received {
+                        rtk_env::log::note!(
+                            Refused,
+                            rtk_env::log::Step::Control,
+                            "control ciphertext lacks the device signature",
+                            message
+                        );
+                    }
+                }
                 let at = (message.space, message.seq, statement.delivered_at);
                 crate::missed::note(ctx, at, &header, (signed, received))?;
                 crate::secret_word::unread(ctx, &header.statement)?;
@@ -2730,6 +2781,7 @@ pub(crate) fn accept_entry(
                     crate::secret_standing::given(ctx, message, me, device, secret)?;
                     crate::secret_word::give(ctx, message.space)?;
                 }
+                ctx.unjudged.set(false);
                 let outcome = at_sequenced_time(ctx, &annotation, &body, |ctx| {
                     crate::ops::apply_sequenced(
                         ctx,
@@ -2742,6 +2794,19 @@ pub(crate) fn accept_entry(
                         false,
                     )
                 })?;
+                // An acceptance may arrive before any delivery of this
+                // device's own frame. Record uncertainty on either path once.
+                if ctx.unjudged.take()
+                    && crate::state_control::of(&body.payload)
+                        .is_some_and(|(name, _)| crate::state_control::changes_authority(name))
+                {
+                    crate::missed::note(
+                        ctx,
+                        (message.space, message.seq, statement.delivered_at),
+                        &header,
+                        (true, true),
+                    )?;
+                }
                 if let Some(outcome) = outcome {
                     let me = identity.certificate.statement.principal;
                     at_sequenced_time(ctx, &annotation, &body, |ctx| {
@@ -2932,6 +2997,14 @@ fn foreign_delivery(
             ))));
         }
         crate::succession::require_ready(ctx, space_id)?;
+        let frame = if header.binds_ciphertext() {
+            let key =
+                crate::device_rotation::leaf_key(ctx, space_id, header.statement.sender_device)?
+                    .ok_or(Outcome::NotAdmitted)?;
+            header.verify_frame(&key, &mls)?
+        } else {
+            &mls
+        };
         if !labeled_commit
             && let Some(opening) = ctx.opening.take()
             && let Some(app) = opening.apply(tx, &deliver)?
@@ -2952,7 +3025,7 @@ fn foreign_delivery(
         };
         crate::endpoint::with_space_mls(ctx, space_id, |p, v| {
             let group = Group::from_space(space_id);
-            match group.process(p, &mls, &header, v)? {
+            match group.process(p, frame, &header, v)? {
                 rtk_mls::Processed::Application(app) => {
                     is_commit = Some(false);
                     if labeled_commit {
@@ -3054,11 +3127,20 @@ fn foreign_delivery(
             // A rejected commit contradicts the space (§7.7); a commit from an epoch this
             // device has already left does not.
             if commit && record.state == SpaceState::Active && outcome != Outcome::EpochStale {
+                let breaks_lock = matches!(error, SdkError::Mls(rtk_mls::Error::MembershipLock));
+                rtk_env::log::note!(
+                    Refused,
+                    rtk_env::log::Step::Admission,
+                    "rejected commit stops the space",
+                    space = space_id,
+                    breaks_lock,
+                    outcome
+                );
                 crate::contradiction::reject_commit(
                     ctx,
                     space_id,
                     (&annotation, &header),
-                    matches!(error, SdkError::Mls(rtk_mls::Error::MembershipLock)),
+                    breaks_lock,
                 )?;
             }
             if !commit {
@@ -3249,10 +3331,10 @@ fn take_opened(
     // Whoever belongs to an org that is a partner no longer is a stranger again, in a space this
     // endpoint's own broker sequences as well (§18.1). What changes the space itself applies all the
     // same: it has to be one space for every member, and others may trust that org still.
-    if !matches!(&opened.body().payload, Payload::Control(_))
+    let parted = !matches!(&opened.body().payload, Payload::Control(_))
         && crate::state_control::of(&opened.body().payload).is_none()
-        && crate::partner::parted(ctx, sender.principal)?
-    {
+        && crate::partner::parted(ctx, sender.principal)?;
+    if parted && !matches!(&opened.body().payload, Payload::Request(_)) {
         return Ok(Processed::Done(deny(
             ctx,
             &annotation,
@@ -3272,25 +3354,15 @@ fn take_opened(
     // The signed item was opened and its historical sender checked.
     // A request already waiting on local input has a local cutoff too,
     // whether it is a feed, a replay or maintenance that wakes it.
-    if let Some(deadline) = deadline
-        && ctx.clock >= deadline
-        && ctx
-            .tx
-            .get::<(Seq, Timestamp)>(REQUEST_WAIT, record.space.as_bytes())?
-            == Some((message.seq, deadline))
-    {
-        return Ok(Processed::Done(deny(
-            ctx,
-            &annotation,
-            &header,
-            &mls,
-            sender.principal,
-            (!history_only).then_some(&record.policy),
-            4,
-            Outcome::TimedOut,
-            receipts,
-        )?));
-    }
+    let expired_here = if let Some(deadline) = deadline {
+        ctx.clock >= deadline
+            && ctx
+                .tx
+                .get::<(Seq, Timestamp)>(REQUEST_WAIT, record.space.as_bytes())?
+                == Some((message.seq, deadline))
+    } else {
+        false
+    };
     let at = annotation.statement.delivered_at;
     let judged = at_time(ctx, at, |ctx| {
         let retention = header.statement.retention_class;
@@ -3317,7 +3389,9 @@ fn take_opened(
         }
         judge_item(ctx, record, opened, sender, Boundary::Dispatch)
     });
-    if let Ok(checked) = &judged
+    if !parted
+        && !expired_here
+        && let Ok(checked) = &judged
         && let Payload::Request(request) = &checked.opened.body().payload
         && !history_only
         && ctx.clock < request.deadline
@@ -3386,7 +3460,18 @@ fn take_opened(
         }
         _ => Vec::new(),
     };
-    let validated = match judged.and_then(|judged| apply_consent(ctx, record, sender, judged)) {
+    // A local refusal can hide the content, but it cannot dispose of work at
+    // other members. Follow only well-formed requests or a timed-out feed wait.
+    let judged = judged.and_then(|checked| {
+        if parted {
+            Err(Rejection::Step(2, Outcome::NotAdmitted))
+        } else if expired_here {
+            Err(Rejection::Step(4, Outcome::TimedOut))
+        } else {
+            apply_consent(ctx, record, sender, checked)
+        }
+    });
+    let validated = match judged {
         Ok(validated) => validated,
         Err(Rejection::Local(error)) => return Err(error),
         Err(Rejection::Step(4, Outcome::PolicyInputStale)) if waiting_control => {
@@ -3412,7 +3497,7 @@ fn take_opened(
             if ctx.clock < deadline {
                 return Ok(Processed::WaitUntil(deadline));
             }
-            return Ok(Processed::Done(deny(
+            let report = deny(
                 ctx,
                 &annotation,
                 &header,
@@ -3422,7 +3507,17 @@ fn take_opened(
                 4,
                 Outcome::TimedOut,
                 receipts,
-            )?));
+            )?;
+            follow_refused(
+                ctx,
+                &annotation,
+                &header,
+                sender.principal,
+                deadline,
+                history_only,
+                &parent_constraints,
+            )?;
+            return Ok(Processed::Done(report));
         }
         Err(Rejection::Step(step, outcome)) => {
             // Step 1 already verified the opening. Keep evidence away from all normal
@@ -3448,6 +3543,9 @@ fn take_opened(
                 )?;
                 crate::burn::track_quote(ctx.tx, message, &body)?;
             }
+            let follow = step == 5
+                || parted && step == 2 && outcome == Outcome::NotAdmitted
+                || expired_here && step == 4 && outcome == Outcome::TimedOut;
             let denied = deny(
                 ctx,
                 &annotation,
@@ -3459,24 +3557,16 @@ fn take_opened(
                 outcome,
                 receipts,
             )?;
-            // Step 5 asks this member alone.
-            if step == 5
-                && let Some(deadline) = deadline
-            {
-                let recorded = with_savepoint(ctx.tx, || {
-                    crate::request::record_refused(
-                        ctx,
-                        &annotation,
-                        &header,
-                        sender.principal,
-                        deadline,
-                        history_only,
-                        &parent_constraints,
-                    )
-                });
-                if let Err(outcome) = verdict(recorded)? {
-                    tracing::info!(target: "rtk_sdk", %outcome, "a refused request counts for nobody");
-                }
+            if follow && let Some(deadline) = deadline {
+                follow_refused(
+                    ctx,
+                    &annotation,
+                    &header,
+                    sender.principal,
+                    deadline,
+                    history_only,
+                    &parent_constraints,
+                )?;
             }
             return Ok(Processed::Done(denied));
         }
@@ -3576,9 +3666,9 @@ fn take_opened(
         return Ok(Processed::Done(refused));
     }
     ctx.tx.raw().execute_batch("RELEASE received_apply")?;
-    // A grant that applies here may be void for the others ([`crate::missed::lacks_key_of`]).
+    // Keys and the room left in the shared state can depend on earlier missing controls.
     if crate::state_control::of(&validated.body().payload)
-        .is_none_or(|(name, _)| name != crate::governance::GRANT_CONTROL)
+        .is_none_or(|(name, _)| !crate::state_control::changes_authority(name))
     {
         ctx.unjudged.set(false);
     }

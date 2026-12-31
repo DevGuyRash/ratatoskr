@@ -3632,6 +3632,18 @@ pub(crate) fn readmit(
     request: crate::rejoin::RejoinRequest,
 ) -> Result<PendingAdmission> {
     let space = request.space;
+    if let Some(seq) = request.missing
+        && crate::missed::still_missing(ctx.tx, space, seq)?
+    {
+        rtk_env::log::note!(
+            Debug,
+            rtk_env::log::Step::Control,
+            "readmission waits for the change missing from the earlier handoff",
+            space,
+            seq
+        );
+        return Err(Outcome::PolicyInputStale.into());
+    }
     let certificate = &request.certificate.statement;
     let invitation = invite_by(ctx, space, certificate.principal, Way::Return)?;
     let egress = ctx.tx.get(
@@ -5884,7 +5896,7 @@ fn accept_welcome_by(ctx: &mut Ctx<'_>, mut welcome: Welcome, asked: Asked) -> R
         if !(returns(ctx.tx, record)? || joins_again) || commit_seq <= record.cursor {
             return Err(SdkError::Outcome(Outcome::CasConflict));
         }
-        crate::missed::comes_back(ctx.tx, record, commit_seq)?;
+        crate::missed::comes_back(ctx, record, commit_seq)?;
         // Nor does what was written under rights that may be gone go out under the new ones.
         if joins_again || behind.is_some() {
             crate::removal::forget(ctx.tx, statement.space)?;

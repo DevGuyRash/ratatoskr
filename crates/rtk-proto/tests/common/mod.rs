@@ -567,6 +567,7 @@ pub fn broker_receipt(keys: &Keys) -> Receipt {
 pub fn checkpoint() -> Checkpoint {
     Checkpoint {
         readmission: None,
+        burns: None,
         space: space(),
         position: Seq(42),
         chain_heads: vec![ChainHead {

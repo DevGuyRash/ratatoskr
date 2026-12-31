@@ -123,6 +123,7 @@ enum Step {
     /// A device redeems the org's ticket for an agent the org manages, and the org admits it by
     /// itself (§4.2). The bearer secret is the private part.
     Redeem(PrincipalId, Box<EnrollmentProof>),
+    Contradiction(Box<Signed<rtk_sdk::ContradictionNotice>>),
 }
 impl FrameBody for Step {
     const CAP: &'static str = "identity.device-code";
@@ -269,6 +270,7 @@ pub(super) async fn answer<P: JournalApplier, J: JournalStore>(
             ticket,
             proof: *proof,
         },
+        Step::Contradiction(notice) => AuthorityRequest::Contradiction(notice),
         Step::Poll(poll) => AuthorityRequest::PollDeviceCode(poll),
         Step::Select(selection) => AuthorityRequest::DeviceCodeProposal(*selection),
         Step::Confirm(ticket, confirmation, certificate) => AuthorityRequest::ApproveDeviceCode {
@@ -796,6 +798,17 @@ async fn declare<P: JournalApplier, J: JournalStore>(
         entry: Box::new(lookup.entry),
         recoveries: announcements(&record),
     })
+}
+
+/// A separately hosted authority uses the broker's native enrollment channel.
+pub(crate) async fn report_contradiction(
+    runtime: &EndpointRuntime,
+    notice: &Signed<rtk_sdk::ContradictionNotice>,
+) -> DaemonResult<bool> {
+    let answer = Client::new(runtime.enrollment()?)?
+        .call(Step::Contradiction(Box::new(notice.clone())), None)
+        .await;
+    Ok(matches!(answer, Ok((AuthorityResponse::Done, None))))
 }
 
 struct Client {

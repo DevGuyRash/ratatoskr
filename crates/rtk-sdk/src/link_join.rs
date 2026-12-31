@@ -701,6 +701,27 @@ pub(crate) fn withdraw_earlier(
     Ok(())
 }
 
+/// A readmission cannot restore the unrecorded withdrawal of an earlier
+/// invitation (§13.8). Bar the same redemption even if the old exchange
+/// lapsed while we were away. Fresh invitations use a new link.
+pub(crate) fn missed_withdrawal(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
+    for (_, held) in ctx.tx.scan::<Waiting>(WAITING, &[])? {
+        if rtk_links::ticket::target_space(&held.declaration) == space
+            && held.invited_until.is_some()
+            && matches!(held.decision, Some(Decision::Admit | Decision::Lapsed))
+        {
+            rtk_env::log::note!(
+                Debug,
+                rtk_env::log::Step::Control,
+                "ending earlier link invitation after possible withdrawal",
+                space
+            );
+            refuse(ctx, held)?;
+        }
+    }
+    Ok(())
+}
+
 /// Whether the ceremony `proposal` can still be answered.
 pub(crate) fn answerable(ctx: &Ctx<'_>, proposal: ProposalId) -> Result<bool> {
     Ok(crate::ceremony::pending(ctx.tx, proposal)?.is_some_and(|held| ctx.now < held.expiry))

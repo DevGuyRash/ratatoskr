@@ -53,7 +53,9 @@ async fn tell_operator(runtime: &EndpointRuntime, founder: &EndpointRuntime) -> 
             Rce::new(&notice).map_err(|_| Error::malformed("contradiction notice"))?,
         );
         // One that does not answer now does not answer the next one either: the next round asks.
-        if crate::identity::relay(runtime, &relayed, ANSWER).await? != Value::Bool(true) {
+        if !crate::roles::enrollment::report_contradiction(runtime, &notice).await?
+            && crate::identity::relay(runtime, &relayed, ANSWER).await? != Value::Bool(true)
+        {
             return Err(Error::refused(
                 Outcome::TargetUnavailable,
                 "the organization's identity authority did not take the notice of a stopped space",

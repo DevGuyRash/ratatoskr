@@ -182,3 +182,7 @@ Simplest honest fallback (owner decision):
 - `probes/kt-vrf`: RFC 9381 B.3 vectors on both crates, the malleability check, and the `cargo tree -d` duplicates. `akd_core` `Output` inaccessibility was confirmed by a compile error.
 - `probes/go-vectors`: generator for `go_vectors.json` (`golang.org/x/mod` v0.41.0, `transparency-dev/formats` v0.1.1).
 - `specs/`: snapshots of the C2SP editor's copies, tlog-witness v1.0.0, tlog-cosignature v1.0.1, RFC 9381 and draft-ietf-keytrans-protocol-05.
+
+## Resolving a witnessed fork (§7.6–7.7, 2026-12-30)
+
+The SDK keeps both signed checkpoints. Device alerts name their origin, size and roots. A later monitoring cycle can resume new admissions only on a history continuous with the pinned head, after direct independent witnesses cover the fork position and the consistency proof identifies one branch. A second independently co-signed branch prevents automatic selection even after its signatures expire. An operator witnessing itself cannot resolve the conflict. The evidence and the stop on each affected space survive selection. The checks use the existing Ratatoskr checkpoint, consistency and direct observation interfaces in `rtk-kt/src/policy.rs` and `rtk-sdk/src/transparency.rs`.

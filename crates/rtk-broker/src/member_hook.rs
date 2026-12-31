@@ -158,7 +158,7 @@ pub(crate) enum Operation {
         active_until: Option<rtk_types::Timestamp>,
         declaration: Option<(rtk_types::RegistrationId, rtk_types::PrincipalId)>,
     },
-    Cursor(Vec<MessageRef>),
+    Cursor(Vec<(MessageRef, bool)>),
     /// A ping registration's state, indexed while it is live.
     Ping {
         id: rtk_types::RegistrationId,
@@ -372,7 +372,7 @@ impl Operation {
                 Ok(rtk_types::Seq(0))
             }
             Self::Cursor(targets) => {
-                for target in targets {
+                for (target, carries_body) in targets {
                     let stored = tx
                         .ciphertext(target.seq)
                         .await?
@@ -382,7 +382,7 @@ impl Operation {
                         return Err(denied());
                     }
                     // Only ordinary messages have a per-device burn history.
-                    if matches!(record, wire::LogRecord::Message(_)) {
+                    if carries_body && matches!(record, wire::LogRecord::Message(_)) {
                         let bytes = tx
                             .get(
                                 StateTable::Registers,
@@ -853,10 +853,25 @@ where
                 }
                 let Some(frame) = frames.next() else { break };
 
+                let mut carries_body = false;
                 let annotation = if frame.is::<rtk_proto::Deliver>() {
                     let message: rtk_proto::Deliver = frame.open()?;
                     let annotation = message.annotation.statement;
-                    messages.push((message.header.statement, annotation.delivered_at));
+                    // The session emitted this frame. An empty delivery advances the
+                    // chain without any right to the body or a delivery of that body.
+                    carries_body = !message.mls.is_empty();
+                    if carries_body {
+                        messages.push((message.header.statement, annotation.delivered_at));
+                    } else {
+                        use rtk_env::log::{Step, note};
+                        note!(
+                            Debug,
+                            Step::Delivery,
+                            "webhook advances by header alone",
+                            space,
+                            seq = annotation.seq
+                        );
+                    }
                     annotation
                 } else if frame.is::<wire::NoticeDeliver>() {
                     frame.open::<wire::NoticeDeliver>()?.annotation.statement
@@ -869,13 +884,13 @@ where
                     return Err(denied());
                 }
                 size = size.saturating_add(encoded);
-                targets.push(annotation.message_ref());
+                targets.push((annotation.message_ref(), carries_body));
                 page.push(frame);
             }
-            let Some(last) = targets.iter().map(|t| t.seq).max() else {
+            let Some(last) = targets.iter().map(|(t, _)| t.seq).max() else {
                 continue;
             };
-            let Some(first) = targets.iter().map(|t| t.seq).min() else {
+            let Some(first) = targets.iter().map(|(t, _)| t.seq).min() else {
                 continue;
             };
             batch += 1;

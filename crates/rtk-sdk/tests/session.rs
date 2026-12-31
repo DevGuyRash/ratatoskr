@@ -1377,6 +1377,20 @@ async fn another_notice_in_the_place_of_the_last_one_stops_only_that_space() {
     w.stop().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unchanged_tail_does_not_hide_an_earlier_replacement() {
+    let mut w = TwoSpaces::new(7595).await;
+    let space = w.spaces[0];
+    let earlier = w.notices(settled(1)).await;
+    w.notices(settled(2)).await;
+    w.stop().await;
+    let replacement = w.broker.notice_at(space, earlier, settled(3), None);
+    w.broker.tell_instead(space, earlier, Some(replacement));
+    w.start();
+    w.only_the_first_stops().await;
+    w.stop().await;
+}
+
 /// PRD §7.7, §18.5: the broker comes back with the same item at the same position and another time
 /// for it. Members judge by that time, so it is another history, whether or not a loss was found.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

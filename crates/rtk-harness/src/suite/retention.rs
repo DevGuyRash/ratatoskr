@@ -333,6 +333,7 @@ pub(super) fn compare_winners(
                 Signed::sign(
                     Checkpoint {
                         readmission: None,
+                        burns: None,
                         space: space(),
                         position: Seq(1),
                         chain_heads: vec![chain.head()],

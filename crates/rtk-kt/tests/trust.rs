@@ -1545,6 +1545,7 @@ fn view(seed: u8, epoch: u64, position: u64, authenticator: u8) -> ComparisonArt
         checkpoint: rtk_proto::Signed::sign(
             rtk_proto::Checkpoint {
                 readmission: None,
+                burns: None,
                 space: rtk_types::SpaceId::from_bytes([1; 16]),
                 position: rtk_types::Seq(position),
                 chain_heads: vec![],

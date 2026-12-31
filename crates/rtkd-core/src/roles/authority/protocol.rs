@@ -30,6 +30,8 @@ pub type Secret = Zeroizing<Vec<u8>>;
 /// never from the channel that carried it.
 #[derive(Serialize, Deserialize)]
 pub enum AuthorityRequest {
+    /// A member reporting a stopped space to the operator (§7.7).
+    Contradiction(Box<Signed<rtk_sdk::ContradictionNotice>>),
     Status,
     /// Create the service-held approval key an org-managed agent's controller set needs, bound
     /// to the human operator accountable for it.

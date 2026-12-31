@@ -541,7 +541,7 @@ fn own_checkpoint(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Signed<Checkpoint
         Ok(rtk_mls::Group::from_space(space).info(p, v)?.epoch)
     })?;
     let authenticator = crate::chain::authenticator(ctx, space)?;
-    sign_checkpoint(ctx, space, position, (epoch, authenticator))?
+    sign_checkpoint(ctx, space, position, (epoch, authenticator), None)?
         .ok_or_else(|| crate::store::corrupt("sender chains at the cursor"))
 }
 /// The last epoch this device was in, in any stay in `space`, and its authenticator there.
@@ -582,7 +582,7 @@ pub(crate) fn held_at(
         None => last_epoch(ctx.tx, space)?,
     };
     match known {
-        Some(state) => sign_checkpoint(ctx, space, position, state),
+        Some(state) => sign_checkpoint(ctx, space, position, state, None),
         None => Ok(None),
     }
 }
@@ -593,10 +593,17 @@ fn sign_checkpoint(
     space: SpaceId,
     position: Seq,
     (epoch, epoch_authenticator): (u64, [u8; 32]),
+    burn_position: Option<u64>,
 ) -> Result<Option<Signed<Checkpoint>>> {
     let Some(chain_heads) = crate::chain::heads_at(ctx.tx, space, position)? else {
         return Ok(None);
     };
+    let burns = ctx
+        .tx
+        .get::<rtk_retention::feed::BurnFeed>(kind::BURN_FEED, space.as_bytes())?
+        .and_then(|feed| {
+            feed.burn_checkpoint(burn_position.unwrap_or(feed.journal_head().position))
+        });
     let readmission = crate::chain::readmission(ctx, space)?;
     if readmission
         .as_ref()
@@ -615,6 +622,7 @@ fn sign_checkpoint(
             epoch_authenticator,
             signer: ctx.inner.device,
             readmission,
+            burns,
         },
         ctx.inner.keys().signing(),
     )?))
@@ -646,7 +654,13 @@ fn own_against(
     let Some(known) = note_at(ctx.tx, &log, head.size)? else {
         return Ok(None);
     };
-    let checkpoint = sign_checkpoint(ctx, space, theirs.position, (theirs.epoch, authenticator))?;
+    let checkpoint = sign_checkpoint(
+        ctx,
+        space,
+        theirs.position,
+        (theirs.epoch, authenticator),
+        theirs.burns.map(|head| head.position),
+    )?;
     Ok(checkpoint.map(|checkpoint| ComparisonArtifacts {
         checkpoint,
         kt_checkpoint: if known.head() == head {
@@ -846,7 +860,13 @@ pub(crate) fn observe(
         ctx.tx.put(UNJUDGED, &own_claims, &(remote, at))?;
         return state(ctx, space);
     };
-    ctx.tx.delete(UNJUDGED, &own_claims)?;
+    let waiting_for_burns =
+        remote.checkpoint.statement.burns.is_some() && left.checkpoint.statement.burns.is_none();
+    if waiting_for_burns && !guest {
+        ctx.tx.put(UNJUDGED, &own_claims, &(&remote, at))?;
+    } else {
+        ctx.tx.delete(UNJUDGED, &own_claims)?;
+    }
     let pair = Compared {
         at: ctx.now,
         left,
@@ -856,7 +876,7 @@ pub(crate) fn observe(
     };
     let result = compare(ctx, &pair, ctx.now)?;
     let contradicts = matches!(result, VerificationState::Contradicted { .. });
-    if guest && !proves_itself(&result) || at.is_none() && !contradicts {
+    if guest && !proves_itself(&result) || (at.is_none() || waiting_for_burns) && !contradicts {
         return state(ctx, space);
     }
     ctx.tx.put(VIEW, &own_claims, &pair)?;
@@ -903,7 +923,7 @@ fn speaks_of(ctx: &Ctx<'_>, log: &OrgLog, view: &ComparisonArtifacts) -> Result<
     Ok(crate::receive::verdict(signer)?.is_ok_and(|found| found.partner() == log.partner()))
 }
 
-/// The KT log is known further: judge the peers' views that waited for it.
+/// The KT log or burn feed advanced. Judge views waiting for that prefix.
 pub(crate) fn judge_waiting(ctx: &mut Ctx<'_>) -> Result<()> {
     for (_, (view, at)) in ctx
         .tx

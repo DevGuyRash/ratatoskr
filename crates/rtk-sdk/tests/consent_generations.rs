@@ -328,6 +328,10 @@ async fn a_withdrawn_bridge_opt_in_does_not_return_with_what_an_absent_device_wr
             let id = new.bob.endpoint.publish_derivative_consent(space, value);
             written.push(id.await.unwrap());
         }
+        // The first signature has left. The second must settle even
+        // though its number is higher than the phone's withdrawal.
+        let unanswered = new.bob.endpoint.outbox_batch(1).await.unwrap();
+        assert_eq!(unanswered[0].0, written[0]);
         let withdrawn = new.phone.endpoint.sync_bridge_consent(space, candidates());
         let withdrawn = withdrawn.await.unwrap().expect("the withdrawal");
         new.p.wait_accepted(withdrawn, WAIT).await.unwrap();

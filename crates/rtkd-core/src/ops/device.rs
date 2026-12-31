@@ -173,6 +173,19 @@ pub(super) async fn dispatch(
                                 description: rtk_sdk::describe_alert(alert),
                             })
                         })
+                        .chain(
+                            status
+                                .forks
+                                .iter()
+                                .filter(|fork| fork.selected.is_none())
+                                .map(|fork| {
+                                    Ok(rtk_api::dto::IdentityAlert {
+                                        id: fork.id().map_err(domain)?,
+                                        device: None,
+                                        description: fork.description(),
+                                    })
+                                }),
+                        )
                         .collect::<Result<_>>()?,
                 },
             )
