@@ -3852,6 +3852,7 @@ fn host_confidential_render_keeps_label_reduction_notes() {
         &mut label,
         &ConfigFacts {
             member_declaration_missing: true,
+            witnesses_independent: true,
             ..ConfigFacts::default()
         },
     );

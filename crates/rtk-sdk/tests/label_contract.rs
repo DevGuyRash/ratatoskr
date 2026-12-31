@@ -252,6 +252,18 @@ async fn the_endpoint_label_tracks_witnessed_kt_and_current_host_export_policy()
         ConfidentialityLabel::Sealed,
         "a broker feed head supplies no independent-witness evidence"
     );
+    let shortfall = async || {
+        alice
+            .endpoint
+            .space_inventories(space)
+            .await
+            .unwrap()
+            .combinations
+            .reductions
+            .iter()
+            .any(|r| r.id.as_str() == "LR-05")
+    };
+    assert!(shortfall().await);
     alice
         .endpoint
         .verify_client_release(
@@ -270,6 +282,7 @@ async fn the_endpoint_label_tracks_witnessed_kt_and_current_host_export_policy()
         alice.endpoint.space_info(space).await.unwrap().label,
         ConfidentialityLabel::HostConfidential
     );
+    assert!(!shortfall().await);
     // The daemon reads the broker's feeds again every few minutes. The log head in them has no
     // witness, and takes nothing from the one that has.
     let feeds = pki.feeds(1_000);
