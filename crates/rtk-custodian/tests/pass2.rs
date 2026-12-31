@@ -6325,6 +6325,7 @@ async fn cloud_assertions_are_provider_bound_and_access_tokens_become_sealed_han
             &mut rtk_crypto::OsRng,
             rtk_crypto::KeyClass::Controller,
         );
+        let now = env.now();
         let phone = device_key();
         let approve = |of: &UsePolicy, kind: ControllerGrantKind| {
             let acknowledgment = match kind {
@@ -6349,7 +6350,7 @@ async fn cloud_assertions_are_provider_bound_and_access_tokens_become_sealed_han
                 .unwrap(),
             ];
             let mut confirmed = creator
-                .confirm_with_grants(&phone, of, &grants, env.now())
+                .confirm_with_grants(&phone, of, &grants, now)
                 .statement;
             confirmed.class = rtk_proto::CeremonyClass::SecretActivation;
             CreationApproval {
@@ -6366,7 +6367,7 @@ async fn cloud_assertions_are_provider_bound_and_access_tokens_become_sealed_han
                     rtk_proto::IngestOrigin::Exchange,
                     c.identity().custodian_key,
                     0,
-                    env.now(),
+                    now,
                 ),
                 creator: creating,
                 approval,
@@ -6397,7 +6398,7 @@ async fn cloud_assertions_are_provider_bound_and_access_tokens_become_sealed_han
                 &params,
                 effect(),
                 Some(content),
-                env.now(),
+                now,
             )
         };
         // Nobody was asked, a grant for something else, and a decision about another secret.
