@@ -5041,14 +5041,7 @@ async fn delete_forks(case: ForkCase) {
             .global_burn(&team.broker, &team.alice, copy, 2)
             .await;
         endpoint.apply_feeds(feed).await.unwrap();
-        let proof = endpoint.chain_checkpoint(copy.space).await.unwrap();
-        assert_eq!(
-            endpoint
-                .compact_tombstones(copy.space, vec![proof])
-                .await
-                .unwrap(),
-            1
-        );
+        assert_eq!(endpoint.compact_tombstones().await.unwrap(), 1);
         assert!(endpoint.history_entry(copy).await.unwrap().is_none());
     }
     let requested = Arc::new(std::sync::Mutex::new(Vec::new()));

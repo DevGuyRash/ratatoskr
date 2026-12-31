@@ -1,5 +1,7 @@
 //! Checkpoint-authorized endpoint compaction through public SDK operations (PRD §8.6).
 mod common;
+#[path = "common/world.rs"]
+mod world;
 use common::{Member, WAIT};
 use rtk_policy::SpaceTemplate;
 use rtk_proto::{Payload, PrincipalKind, TextPayload};
@@ -204,7 +206,7 @@ async fn ceiling_proofs_wait_for_missing_policy_but_impossible_generations_contr
 }
 
 #[tokio::test]
-async fn compaction_requires_all_member_signatures_and_preserves_later_chain_verification() {
+async fn the_only_member_compacts_what_burned_and_goes_on() {
     let clock = std::sync::Arc::new(rtk_env::ManualClock::new(rtk_env::Clock::now(
         &rtk_env::SystemClock,
     )));
@@ -276,33 +278,7 @@ async fn compaction_requires_all_member_signatures_and_preserves_later_chain_ver
             client.wait_accepted(hold, WAIT).await.unwrap();
             clock.advance(rtk_types::DurationMs::from_secs(10));
         }
-        let checkpoint = alice.endpoint.chain_checkpoint(space).await.unwrap();
-        assert_eq!(
-            alice
-                .endpoint
-                .compact_tombstones(space, vec![])
-                .await
-                .unwrap_err()
-                .outcome(),
-            Outcome::PolicyInputStale
-        );
-        assert!(
-            alice
-                .endpoint
-                .history_entry(target)
-                .await
-                .unwrap()
-                .is_some(),
-            "an incomplete checkpoint cannot remove the signed header"
-        );
-        assert_eq!(
-            alice
-                .endpoint
-                .compact_tombstones(space, vec![checkpoint])
-                .await
-                .unwrap(),
-            1
-        );
+        assert_eq!(alice.endpoint.compact_tombstones().await.unwrap(), 1);
         assert!(
             alice
                 .endpoint
@@ -1640,4 +1616,95 @@ async fn a_lower_ceiling_caps_a_threads_old_floor_offline() {
         endpoint.body(target).await.unwrap_err().outcome(),
         Outcome::TargetBurned
     );
+}
+
+/// Bob came in later, and gets a new device key between two messages that both burn. Nothing is reduced
+/// until the other member has signed for it. Then each of them does, under the key of that time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn members_compact_under_each_others_checkpoints_across_a_new_key() {
+    let world = world::world().await;
+    let space = world::bare_space(&world).await;
+    let alice = &world.alice.endpoint;
+    let base = alice.space_info(space).await.unwrap().policy_generation;
+    let options = rtk_sdk::space_management::RetentionOptions {
+        allowed_triggers: Default::default(),
+        compact_tombstones: true,
+        force_mls_update: false,
+        reporting: true,
+    };
+    let change = rtk_sdk::space_management::PolicyChange {
+        retention_options: Some(options),
+        ..Default::default()
+    };
+    let (change, _) = alice
+        .change_space_policy(space, base, change)
+        .await
+        .unwrap();
+    world.client.wait_accepted(change, WAIT).await.unwrap();
+    let (member, b) = world::second_member(&world, space, 15_431).await;
+    let bob = &member.endpoint;
+    let thread = alice.space_info(space).await.unwrap().main_thread;
+    let says = async |text: &str| {
+        let sent = bob.send_text(space, thread, text.into()).await.unwrap();
+        b.wait_accepted(sent, WAIT).await.unwrap();
+        bob.sent_ref(sent).await.unwrap()
+    };
+    let first = says("under the first key").await;
+    let rotate = rtk_sdk::identity_ops::IdentityDecision::RotateDevice {
+        device: member.device,
+    };
+    let proposal = bob.prepare_identity_decision(rotate).await.unwrap();
+    let confirmation = common::confirmed(&member, proposal).await;
+    let rotated = bob.confirm_identity(&b, proposal, confirmation).await;
+    rotated.unwrap();
+    let second = says("under the second key").await;
+    for message in [first, second] {
+        let burned = b.burn(bob.request_burn(message).await.unwrap()).await;
+        burned.unwrap();
+    }
+    let last = says("this one stays").await;
+    for (endpoint, client) in [(alice, &world.client), (bob, &b)] {
+        client.synchronize_burns().await.unwrap();
+        common::eventually(endpoint, || async {
+            endpoint.space_info(space).await.unwrap().cursor >= last.seq
+                && endpoint.body(first).await.is_err()
+                && endpoint.body(second).await.is_err()
+        })
+        .await;
+        assert_eq!(endpoint.compact_tombstones().await.unwrap(), 0);
+        assert!(endpoint.history_entry(first).await.unwrap().is_some());
+    }
+
+    let certificate = member.facts.chain[0].certificate.statement.clone();
+    let log = world.pki.kt(certificate).checkpoint;
+    for endpoint in [alice, bob] {
+        let known = endpoint.monitoring_inputs().await.unwrap().2;
+        let proof = known.map_or_else(Vec::new, |known| world.pki.kt_consistency(known.head()));
+        let read = endpoint.apply_kt_checkpoint(log.clone(), proof).await;
+        read.unwrap();
+    }
+    for (endpoint, other) in [(alice, bob), (bob, alice)] {
+        common::eventually(endpoint, || async {
+            let (mine, theirs) = (
+                endpoint.space_info(space).await.unwrap().cursor,
+                other.space_info(space).await.unwrap().cursor,
+            );
+            mine >= theirs
+        })
+        .await;
+        let view = other.comparison(space).await.unwrap();
+        endpoint.compare_peer(view).await.unwrap();
+        assert_eq!(endpoint.compact_tombstones().await.unwrap(), 2);
+        for message in [first, second] {
+            assert!(endpoint.history_entry(message).await.unwrap().is_none());
+            let gone = endpoint.body(message).await.unwrap_err();
+            assert_eq!(gone.outcome(), Outcome::TargetBurned);
+        }
+        assert!(endpoint.body(last).await.is_ok());
+    }
+    // The chains go on from where they were.
+    let after = says("and more").await;
+    common::eventually(alice, || async { alice.body(after).await.is_ok() }).await;
+    b.close().await;
+    world::shutdown(world).await;
 }

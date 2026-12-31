@@ -1,185 +1,207 @@
-//! Execute all-member checkpoint compaction through the retention verifier (PRD §8.6).
-use crate::store::{kind, seq_key};
-use crate::{Endpoint, Result, SdkError};
-use rtk_retention::integrity::{SenderChain, SequencedHeader};
-use rtk_types::{DeviceId, Outcome, PrincipalId, Seq, SpaceId};
-use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+//! Reduce what a burned message leaves to its place and its link in the sender's chain, in a space
+//! that chose `compact-tombstones` (PRD §8.6). It takes a checkpoint of every member that covers the
+//! message, each checked against the chains of this device when it came. From then on those
+//! checkpoints prove the range, and its headers and burn authorizations are gone here.
+use std::collections::BTreeMap;
 
-/// Trusted local checkpoint inputs and hash-chain state, without message content or keys.
+use rtk_env::log::{Step, note};
+use rtk_proto::{
+    Checkpoint, CompactTombstone, DeviceCertificate, Signed, SignedAnnotation, Tombstone,
+};
+use rtk_types::{HasOutcome, PrincipalId, Seq, SpaceId};
+use serde::{Deserialize, Serialize};
+
+use crate::endpoint::Ctx;
+use crate::space::SpaceRecord;
+use crate::store::{kind, seq_key};
+use crate::{Endpoint, Result};
+
+/// The latest checkpoint of each member that agrees with this device, by space and principal.
+const SIGNED: &str = "covering-checkpoint";
+/// What proves the compacted range of a space.
+const COVERAGE: &str = "compact-coverage";
+
+/// A checkpoint with the certificate and the key that signed it, which its device may have changed
+/// since (§4.5).
+#[derive(Clone, Serialize, Deserialize)]
+struct Covering {
+    checkpoint: Signed<Checkpoint>,
+    signer: DeviceCertificate,
+}
+
+/// Up to where the messages of a space are compacted, and every member's word for it.
 #[derive(Serialize, Deserialize)]
-struct CompactedRange {
-    checkpoints: Vec<rtk_proto::Signed<rtk_proto::Checkpoint>>,
-    members: BTreeSet<PrincipalId>,
-    devices: Vec<(DeviceId, PrincipalId, rtk_crypto::VerifyingKey)>,
-    epoch: u64,
-    authenticator: [u8; 32],
-    chains: BTreeMap<DeviceId, SenderChain>,
+struct Coverage {
+    position: Seq,
+    checkpoints: Vec<Covering>,
+}
+
+pub(crate) fn chosen(record: &SpaceRecord) -> bool {
+    let options = record.policy.retention_options.as_ref();
+    options.is_some_and(|options| options.compact_tombstones)
+}
+
+fn key(space: SpaceId, principal: PrincipalId) -> Vec<u8> {
+    [space.as_bytes().as_slice(), principal.as_bytes()].concat()
+}
+
+/// `signer` signed `checkpoint`. Keep it if it says of the chains what this device holds, at the
+/// position and in the epoch it names.
+pub(crate) fn signed(
+    ctx: &Ctx<'_>,
+    signer: &DeviceCertificate,
+    checkpoint: &Signed<Checkpoint>,
+) -> Result<()> {
+    let theirs = &checkpoint.statement;
+    let space = theirs.space;
+    if !chosen(&crate::space::load(ctx.tx, space)?) {
+        return Ok(());
+    }
+    let key = key(space, signer.principal);
+    let held: Option<Covering> = ctx.tx.get(SIGNED, &key)?;
+    if held.is_some_and(|held| held.checkpoint.statement.position >= theirs.position)
+        || crate::verification::authenticator_at(ctx.tx, space, theirs.epoch)?
+            != Some(theirs.epoch_authenticator)
+        || crate::chain::heads_at(ctx.tx, space, theirs.position)?.as_ref()
+            != Some(&theirs.chain_heads)
+    {
+        return Ok(());
+    }
+    ctx.tx.put(
+        SIGNED,
+        &key,
+        &Covering {
+            checkpoint: checkpoint.clone(),
+            signer: signer.clone(),
+        },
+    )
+}
+
+/// What `tombstone` leaves, if its message is done with here: verified, gone with everything made
+/// of it, and in the chain that this device followed.
+fn reduced(ctx: &Ctx<'_>, tombstone: &Signed<Tombstone>) -> Result<Option<CompactTombstone>> {
+    let message = tombstone.statement.message_ref()?;
+    let (space, seq) = (message.space, message.seq);
+    let key = seq_key(space, seq);
+    let annotation: Option<SignedAnnotation> = ctx.tx.get("burn-annotation", &key)?;
+    let verified = crate::facts::verify_tombstone_with(ctx, tombstone, annotation.as_ref());
+    if !matches!(crate::receive::verdict(verified)?, Ok(Some(_))) {
+        return Ok(None);
+    }
+    if let Some(held) = crate::receive::message(ctx.tx, space, seq)?
+        && (held.status != crate::receive::MessageStatus::Burned
+            || crate::burn::remaining(ctx.tx, &held)?)
+    {
+        return Ok(None);
+    }
+    if crate::derivation::pending_deletion(ctx, message)? {
+        return Ok(None);
+    }
+    let header = &tombstone.statement.signed_header;
+    let shown = crate::receive::shown(ctx.tx, space, seq)?;
+    let place = crate::space_archive::sender_position(ctx.tx, space, seq)?;
+    Ok(match (shown, place) {
+        (Some(shown), Some((sender, index)))
+            if shown.statement.header_digest == header.digest()?
+                && sender == header.statement.sender_device =>
+        {
+            Some(CompactTombstone {
+                seq,
+                link: header.statement.prev_link.next(index, header)?,
+            })
+        }
+        _ => None,
+    })
+}
+
+/// Compact what every member of the space covers. One that has not signed holds up the space, and a
+/// message that is not done with here holds up only itself.
+fn compact(ctx: &mut Ctx<'_>, record: &SpaceRecord) -> Result<usize> {
+    let space = record.space;
+    let tombstones = ctx
+        .tx
+        .scan::<Signed<Tombstone>>("burn-tombstone", space.as_bytes())?;
+    if tombstones.is_empty() {
+        return Ok(0);
+    }
+    let me = ctx.principal()?;
+    let mut checkpoints = BTreeMap::new();
+    for member in crate::space::roster(ctx, space)? {
+        if member.principal == me || checkpoints.contains_key(&member.principal) {
+            continue;
+        }
+        let held: Option<Covering> = ctx.tx.get(SIGNED, &key(space, member.principal))?;
+        let Some(held) = held else {
+            return Ok(0);
+        };
+        checkpoints.insert(member.principal, held);
+    }
+    let own = Covering {
+        checkpoint: crate::verification::own_checkpoint(ctx, space)?,
+        signer: ctx.identity()?.certificate.statement,
+    };
+    checkpoints.insert(me, own);
+    let covered = checkpoints
+        .values()
+        .map(|held| held.checkpoint.statement.position)
+        .min()
+        .unwrap_or(Seq(0));
+    let mut count = 0;
+    for (key, tombstone) in tombstones {
+        if tombstone.statement.seq > covered {
+            continue;
+        }
+        let Some(left) = reduced(ctx, &tombstone)? else {
+            continue;
+        };
+        ctx.tx.put("compact-tombstone", &key, &left)?;
+        ctx.tx.delete("burn-tombstone", &key)?;
+        ctx.tx.delete("burn-annotation", &key)?;
+        ctx.tx.delete("native-burn-notice", &key)?;
+        crate::request_close::compact(ctx.tx, &key)?;
+        ctx.tx.delete(kind::MESSAGE, &key)?;
+        count += 1;
+    }
+    if count > 0 {
+        let coverage = Coverage {
+            position: covered,
+            checkpoints: checkpoints.into_values().collect(),
+        };
+        ctx.tx.put(COVERAGE, space.as_bytes(), &coverage)?;
+        note!(
+            Info,
+            Step::Message,
+            "headers of burned messages were reduced under every member's checkpoint",
+            space,
+            seq = covered,
+            count
+        );
+    }
+    Ok(count)
 }
 
 impl Endpoint {
-    /// Compact only an all-member signed range, atomically with its proof. An absent member,
-    /// a changed MLS epoch, a mismatching chain or an unverified tombstone leaves all rows intact.
-    pub async fn compact_tombstones(
-        &self,
-        space: SpaceId,
-        checkpoints: Vec<rtk_proto::Signed<rtk_proto::Checkpoint>>,
-    ) -> Result<usize> {
-        self.run_changed(move |ctx| {
-            let record = crate::space::load(ctx.tx, space)?;
-            if !record
-                .policy
-                .retention_options
-                .as_ref()
-                .is_some_and(|options| options.compact_tombstones)
-            {
-                return Err(Outcome::PolicyDenied.into());
-            }
-            let info = crate::space::info(ctx, space)?;
-            let roster = crate::dispatch::roster(ctx.tx, ctx.now, &ctx.inner.trust)?;
-            let (epoch, authenticator) = crate::endpoint::with_mls_read(ctx, |p, v| {
-                let group = rtk_mls::Group::from_space(space);
-                Ok((group.info(p, v)?.epoch, group.epoch_authenticator(p)?))
-            })?;
-            let authenticator: [u8; 32] = authenticator
-                .get(..32)
-                .and_then(|b| b.try_into().ok())
-                .ok_or(SdkError::Invalid("epoch authenticator"))?;
-            let proof = rtk_retention::integrity::covering_checkpoint(
-                &checkpoints,
-                &info.members,
-                &roster,
-                space,
-                epoch,
-                authenticator,
-            )?;
-            let previous: Option<CompactedRange> = ctx.tx.get("compact-range", space.as_bytes())?;
-            let (mut chains, after) = match previous {
-                None => (BTreeMap::new(), Seq(0)),
-                Some(previous) => {
-                    let devices = previous
-                        .devices
-                        .iter()
-                        .map(|(device, principal, key)| {
-                            (
-                                *device,
-                                rtk_retention::integrity::DeviceAuthority {
-                                    principal: *principal,
-                                    key: *key,
-                                },
-                            )
-                        })
-                        .collect();
-                    let old = rtk_retention::integrity::covering_checkpoint(
-                        &previous.checkpoints,
-                        &previous.members,
-                        &devices,
-                        space,
-                        previous.epoch,
-                        previous.authenticator,
-                    )?;
-                    if old.checkpoint().position > proof.checkpoint().position {
-                        return Err(Outcome::PolicyInputStale.into());
-                    }
-                    for (sender, chain) in &previous.chains {
-                        if chain.space != space
-                            || chain.head().sender != *sender
-                            || !old.checkpoint().chain_heads.contains(&chain.head())
-                        {
-                            return Err(Outcome::SignatureInvalid.into());
-                        }
-                    }
-                    (previous.chains, old.checkpoint().position)
-                }
-            };
-            let messages = ctx
-                .tx
-                .scan::<crate::receive::MessageRecord>(kind::MESSAGE, space.as_bytes())?;
-            for (_, held) in &messages {
-                if held.annotation.statement.seq <= after
-                    || held.annotation.statement.seq > proof.checkpoint().position
-                {
+    /// Reduce the burned messages of every space that chose it, as far as all its members have signed
+    /// checkpoints ([`Self::exchange_comparisons`] exchanges them). A driver calls this periodically.
+    pub async fn compact_tombstones(&self) -> Result<usize> {
+        self.run_changed(|ctx| {
+            let mut count = 0;
+            for record in crate::space::all(ctx.tx)? {
+                if !chosen(&record) || !record.is_followed() {
                     continue;
                 }
-                let sender = held.header.statement.sender_device;
-                let chain = chains
-                    .entry(sender)
-                    .or_insert_with(|| SenderChain::new(space, sender));
-                chain.append(
-                    SequencedHeader {
-                        header: &held.header,
-                        annotation: &held.annotation,
-                    },
-                    &roster,
-                    &crate::sequencer::key_at(ctx, space, held.annotation.statement.seq)?,
-                )?;
-            }
-            let tombstones = ctx.tx.scan::<rtk_proto::Signed<rtk_proto::Tombstone>>(
-                "burn-tombstone",
-                space.as_bytes(),
-            )?;
-            let mut verified = BTreeMap::new();
-            for (_, tombstone) in tombstones {
-                if tombstone.statement.seq > proof.checkpoint().position {
-                    continue;
+                match crate::receive::verdict(compact(ctx, &record))? {
+                    Ok(reduced) => count += reduced,
+                    Err(outcome) => note!(
+                        Warn,
+                        Step::Message,
+                        "headers of burned messages are kept for now",
+                        space = record.space,
+                        outcome = outcome.outcome()
+                    ),
                 }
-                let annotation = ctx.tx.get::<rtk_proto::SignedAnnotation>(
-                    "burn-annotation",
-                    &seq_key(space, tombstone.statement.seq),
-                )?;
-                let value =
-                    crate::facts::verify_tombstone_with(ctx, &tombstone, annotation.as_ref())?
-                        .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
-                verified
-                    .entry(tombstone.statement.signed_header.statement.sender_device)
-                    .or_insert_with(Vec::new)
-                    .push(value);
             }
-            let mut compacted = Vec::new();
-            for (sender, tombstones) in &verified {
-                let chain = chains
-                    .get(sender)
-                    .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
-                compacted.extend(rtk_retention::integrity::compact_tombstones(
-                    true, &proof, chain, tombstones,
-                )?);
-            }
-            ctx.tx.put(
-                "compact-covering-checkpoint",
-                &seq_key(space, proof.checkpoint().position),
-                &checkpoints,
-            )?;
-            let compacted_positions = compacted.iter().map(|t| t.seq).collect();
-            for chain in chains.values_mut() {
-                chain.prune_tombstones(&proof, &compacted_positions)?;
-            }
-            ctx.tx.put(
-                "compact-range",
-                space.as_bytes(),
-                &CompactedRange {
-                    checkpoints,
-                    members: info.members,
-                    devices: roster
-                        .iter()
-                        .map(|(device, authority)| (*device, authority.principal, authority.key))
-                        .collect(),
-                    epoch,
-                    authenticator,
-                    chains,
-                },
-            )?;
-            for compact in &compacted {
-                let key = seq_key(space, compact.seq);
-                ctx.tx.put("compact-tombstone", &key, compact)?;
-                ctx.tx.delete("burn-tombstone", &key)?;
-                ctx.tx.delete("burn-annotation", &key)?;
-                ctx.tx.delete("native-burn-notice", &key)?;
-                // The retained feed/journal proof and compact range supply history. The
-                // compact record retains no body, signed header or full burn authorization.
-                crate::request_close::compact(ctx.tx, &key)?;
-                ctx.tx.delete(kind::MESSAGE, &key)?;
-            }
-            Ok(compacted.len())
+            Ok(count)
         })
         .await
     }
