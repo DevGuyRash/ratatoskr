@@ -66,7 +66,7 @@ impl Signer {
         rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut random);
         let seed = zeroize::Zeroizing::new(data_encoding::HEXLOWER.encode(&random).into_bytes());
         let canary = Canary::generate(&mut rand_core::OsRng);
-        let mut fixture = secret::Fixture::with_features(
+        let fixture = secret::Fixture::with_features(
             common::Backend::Sqlite,
             &canary,
             &["adapter-crypto", "adapter-reference"],
