@@ -981,7 +981,7 @@ async fn detached_openpgp_recovery_uses_the_enrolled_role_at_the_authority() {
     let mandate = RecoveryMandate {
         authorization,
         evidence,
-        action: RecoveryAction::Admit(certificate.clone()),
+        action: RecoveryAction::Admit(Box::new(certificate.clone())),
         delegate: delegate.verifying_key(),
         next: Some(next.verifying_key()),
     };

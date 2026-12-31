@@ -498,7 +498,7 @@ impl SpentCode {
         if rotation.controllers.is_some()
             || rotation.role.as_ref().is_some_and(|role| {
                 role.mandate.delegate != self.signer
-                    || role.mandate.action != crate::RecoveryAction::Admit(device.clone())
+                    || !matches!(&role.mandate.action, crate::RecoveryAction::Admit(cert) if cert.as_ref() == device)
                     || role.mandate.next != Some(rotation.new_key)
             })
         {
@@ -1845,11 +1845,9 @@ impl Replay<'_, '_> {
                     |(by, _): &&(Option<DeviceId>, _)| by.and_then(through) == Some(device);
                 let codes = self.codes.iter().filter(brought).map(|(_, code)| *code);
                 self.void_codes.extend(codes);
-                if self.codes.last().is_some_and(|last| brought(&last)) {
-                    if !self.void_active {
-                        self.voids.push(point.position);
-                        self.void_active = true;
-                    }
+                if !self.void_active && self.codes.last().is_some_and(|last| brought(&last)) {
+                    self.voids.push(point.position);
+                    self.void_active = true;
                 }
                 return;
             }

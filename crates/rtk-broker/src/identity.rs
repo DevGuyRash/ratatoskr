@@ -500,7 +500,8 @@ impl Recoveries {
         let in_force = if let Some(role) = &rotation.role {
             // A role is independent of the code. Its temporary delegate never becomes
             // the code in force and may be used only for this exact announcement.
-            let action = rtk_identity::RecoveryAction::Admit(certificate.statement.clone());
+            let action =
+                rtk_identity::RecoveryAction::Admit(Box::new(certificate.statement.clone()));
             self.checked.is_some()
                 && directory.and_then(|entry| recovery_delegate(entry, role, &action, at))
                     == Some(code.signer)

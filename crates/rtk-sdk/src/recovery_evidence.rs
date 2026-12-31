@@ -95,7 +95,7 @@ pub(crate) fn merged(ctx: &Ctx<'_>, space: SpaceId, epoch: u64) -> Result<()> {
     ctx.tx
         .put(MERGED, space.as_bytes(), &(space, generation, epoch))?;
     rtk_env::log::note!(
-        Change,
+        Info,
         rtk_env::log::Step::Reception,
         "queued generation of a received MLS commit",
         space,

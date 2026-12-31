@@ -1093,7 +1093,7 @@ async fn authorize(
         .transpose()?;
     let role = old
         .mandate(
-            rtk_identity::RecoveryAction::Admit(certificate.clone()),
+            rtk_identity::RecoveryAction::Admit(Box::new(certificate.clone())),
             Some(signer(&next)?.verifying_key()),
         )
         .await?;
@@ -1210,12 +1210,13 @@ pub async fn replace(state: &Path, sealed: Option<&Sealed>, provider: Option<&Pa
         rtk_env::log::note!(
             Refused,
             rtk_env::log::Step::Enrollment,
-            "replacement settings were not confirmed"
+            "replacement settings were not confirmed",
+            principal
         );
         return Err(error);
     }
     rtk_env::log::note!(
-        Change,
+        Info,
         rtk_env::log::Step::Enrollment,
         "person confirmed the comparison of replacement settings",
         principal

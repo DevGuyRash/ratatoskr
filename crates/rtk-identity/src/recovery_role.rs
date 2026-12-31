@@ -20,7 +20,7 @@ pub const RECOVERY_MANDATE: StatementClass =
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RecoveryAction {
-    Admit(DeviceCertificate),
+    Admit(Box<DeviceCertificate>),
     Remove(DeviceId),
     Object([u8; 32]),
 }

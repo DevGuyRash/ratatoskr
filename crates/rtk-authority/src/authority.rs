@@ -2181,7 +2181,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             let set = credential.controller_set.as_ref().ok_or_else(denied)?;
             let grant = role.required_role(
                 c.principal,
-                &rtk_identity::RecoveryAction::Admit(c.clone()),
+                &rtk_identity::RecoveryAction::Admit(Box::new(c.clone())),
                 now,
                 set,
             )?;

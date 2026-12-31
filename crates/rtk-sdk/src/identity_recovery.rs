@@ -174,7 +174,8 @@ fn checked(
         rtk_env::log::note!(
             Refused,
             rtk_env::log::Step::Admission,
-            "recovery waits for the owner to check an unexpected first code"
+            "recovery waits for the owner to check an unexpected first code",
+            principal = facts.principal()
         );
         return Err(SdkError::RecoveryStep {
             outcome: Outcome::NotAdmitted,

@@ -566,7 +566,8 @@ fn require_current(ctx: &Ctx<'_>, principal: PrincipalId, key: VerifyingKey) -> 
         rtk_env::log::note!(
             Refused,
             rtk_env::log::Step::Enrollment,
-            "recovery handoff no longer names the confirmed signer"
+            "recovery handoff no longer names the confirmed signer",
+            principal
         );
         return Err(Outcome::NotAdmitted.into());
     }

@@ -777,7 +777,7 @@ impl DeviceSet {
             }
             self.role_for(
                 role,
-                &crate::RecoveryAction::Admit(certificate.clone()),
+                &crate::RecoveryAction::Admit(Box::new(certificate.clone())),
                 certificate.issued_at,
             )?;
             proof.verify(&signed, signer)?;

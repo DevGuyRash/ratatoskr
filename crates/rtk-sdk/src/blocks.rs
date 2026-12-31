@@ -53,7 +53,7 @@ pub(crate) fn installed(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<()> {
         ctx.tx
             .put(RECOVERED, principal.as_bytes(), &(device, true))?;
         rtk_env::log::note!(
-            Change,
+            Info,
             rtk_env::log::Step::Consent,
             "recovered device waits for a controller reset before reopening contact",
             principal,
@@ -87,9 +87,10 @@ fn reconcile_recovery(ctx: &Ctx<'_>, state: &IdentityState) -> Result<()> {
             Change,
             rtk_env::log::Step::Consent,
             "rechecked controller reset after device recovery",
+            from = held,
+            to = waiting,
             principal,
-            device,
-            waiting
+            device
         );
     }
     Ok(())
