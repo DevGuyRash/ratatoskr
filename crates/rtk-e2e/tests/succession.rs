@@ -461,6 +461,68 @@ fn a_transparent_group_protects_bundles_after_restart_without_its_home() {
     });
 }
 
+/// §7.9, §8.8, §18.4. Losing its quote does not change which server signed the reply.
+#[test]
+fn a_redacted_reply_in_a_backup_survives_succession() {
+    run_journey(|| async {
+        let world = World::new().await;
+        let first = world.start(world.env.seed, None).await.unwrap();
+        let a = Seat::new(&world.env, &world.pki, &first, 9269).await;
+        let owner = &a.member.endpoint;
+        let template = world.pki.template(rtk_policy::SpaceTemplate::Team);
+        let space = owner
+            .create_space(template, SpaceKind::Group)
+            .await
+            .unwrap();
+        owner.publish_space(&a.client, space).await.unwrap();
+        let thread = owner.space_info(space).await.unwrap().main_thread;
+        let send = owner
+            .send_text(space, thread, "original".into())
+            .await
+            .unwrap();
+        let seq = a.client.wait_accepted(send, sdk::WAIT).await.unwrap();
+        a.sees(space, seq, &["original"]).await;
+        let original = owner.sent_ref(send).await.unwrap();
+        let id = owner
+            .reply(original, thread, "answer".into(), Some("original".into()))
+            .await
+            .unwrap();
+        let seq = a.client.wait_accepted(id, sdk::WAIT).await.unwrap();
+        a.sees(space, seq, &["original", "answer"]).await;
+        let reply = owner.sent_ref(id).await.unwrap();
+        owner.burn_own_copy(original).await.unwrap();
+        assert_eq!(
+            owner.reply_state(reply).await.unwrap(),
+            rtk_sdk::ReplyState::TargetBurned
+        );
+
+        let recovery = rtk_crypto::X25519Secret::generate(&mut rand_core::OsRng);
+        let plan = rtk_sdk::BackupPlan {
+            space,
+            history: vec![reply],
+            recovery: Some(recovery.public_key()),
+            expires: owner
+                .now()
+                .saturating_add(rtk_types::DurationMs::from_days(1)),
+        };
+        let backup = owner.create_backup(plan, None).await.unwrap();
+        name_successor(&a, space).await;
+        a.client.register_endpoint_state().await.unwrap();
+        a.client.stop().await.unwrap();
+        first.shutdown().await;
+        let second = moves(&world, &a, space, SECOND).await;
+        let opened = owner.open_backup(backup.envelope, recovery).await.unwrap();
+        assert_eq!(opened.messages(), [reply]);
+        assert_eq!(owner.restore_backup(opened).await.unwrap().messages, 1);
+        let restored = owner.restored_messages(None, 2).await.unwrap();
+        assert_eq!(restored[0].message, reply);
+        assert!(
+            matches!(&restored[0].body.payload, rtk_proto::Payload::Text(text) if text.text == "answer")
+        );
+        second.shutdown().await;
+    });
+}
+
 /// §18.4, §7.11: the custodian of a member's secrets knows its organization's server and nobody else.
 /// It takes the move by what the member's device kept of the former server and of the vote. That the
 /// secrets are then used on the successor's word is

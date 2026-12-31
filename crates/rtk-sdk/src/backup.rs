@@ -858,7 +858,7 @@ fn verify_history(ctx: &crate::endpoint::Ctx<'_>, held: &BackedUpMessage) -> Res
     let signer = crate::evidence::historical_signer(ctx, header.statement.sender_device, header)?;
     rtk_proto::UnvalidatedMessage::new(held.annotation.clone(), header.clone(), Vec::new())
         .open_redacted(
-            &crate::sequencer::key(ctx, held.source.space)?,
+            &crate::sequencer::key_at(ctx, header.statement.space, held.annotation.statement.seq)?,
             &signer,
             &header.aad()?,
             &held.body,
