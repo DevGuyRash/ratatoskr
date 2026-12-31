@@ -328,6 +328,28 @@ pub(super) async fn run(
         .linked(&incoming.account)
         .await?
         .ok_or(Error::Malformed)?;
+    // H-RPL-6. An unlinked sender tries a real linked account and an
+    // unknown token. The link alone grants no visibility to this sender.
+    let probe = br#"{"team_id":"team","event_id":"probe","event":{"user":"visitor","channel":"channel","ts":"post5","text":"<@human> <@unknown>"}}"#;
+    let assertion = verify(probe, &slack_headers(probe, now)?, now)
+        .await?
+        .message()?;
+    let candidates = ids
+        .slack_mentions(&assertion.account.workspace, &assertion.text)
+        .await?;
+    let resolve = |member, appeared| {
+        let named = candidates
+            .iter()
+            .any(|m| m.target == rtk_proto::MentionTarget::Principal(linked.principal));
+        rtk_wake::MentionResult::scoped(named && member, appeared)
+    };
+    results.entry("H-RPL-6").or_default().push(check(
+        "a bridge-asserted identity probing a linked account sees only members who appeared in scope",
+        assertion.trust == Trust::BridgeAsserted && ids.linked(&assertion.account).await?.is_none()
+            && candidates.len() == 1 && resolve(true, true) == rtk_wake::MentionResult::Valid
+            && resolve(true, false) == resolve(false, true)
+            && resolve(true, false).outcome() == Some(Outcome::MentionUnresolved)
+    ));
     // NG-15. A linked account's opt-in cannot authorize a later author.
     let later = now.saturating_add(DurationMs::from_secs(1));
     let late = p(2);
