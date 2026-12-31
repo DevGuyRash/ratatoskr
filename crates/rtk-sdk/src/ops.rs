@@ -610,23 +610,55 @@ fn register_key(space: SpaceId, name: &str) -> Vec<u8> {
 // The space-scoped digest allows matching a later name without listing old names.
 pub(crate) type RegisterSnapshot = std::collections::BTreeMap<[u8; 32], BTreeSet<Seq>>;
 const INHERITED: &str = "register-inherited";
+const INHERITED_ENDS: &str = "register-inherited-ends";
+pub(crate) type RegisterEnds = std::collections::BTreeMap<Seq, Timestamp>;
 
 fn inherited(tx: &Tx<'_>, space: SpaceId) -> Result<RegisterSnapshot> {
     Ok(tx.get(INHERITED, space.as_bytes())?.unwrap_or_default())
 }
 
-pub(crate) fn register_snapshot(tx: &Tx<'_>, space: SpaceId) -> Result<RegisterSnapshot> {
+pub(crate) fn register_snapshot(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+) -> Result<(RegisterSnapshot, RegisterEnds)> {
+    let tx = ctx.tx;
     let mut snapshot = inherited(tx, space)?;
+    let mut ends: RegisterEnds = tx
+        .get(INHERITED_ENDS, space.as_bytes())?
+        .unwrap_or_default();
+    let record = space::load(tx, space)?;
+    for &seq in snapshot.values().flatten() {
+        if let Some(end) = replacement_deadline(ctx, &seq_key(space, seq))? {
+            ends.entry(seq)
+                .and_modify(|at| *at = (*at).min(end))
+                .or_insert(end);
+        }
+    }
     for name in register_names(tx, space)? {
         let key = register_key(space, &name);
         let tag = rtk_crypto::sha256(&key);
         for (seq, _, burned) in register_log(tx, &key)?.writes {
             if !burned {
                 snapshot.entry(tag).or_default().insert(seq);
+                if let Some(held) = receive::message(tx, space, seq)? {
+                    let header = &held.header.statement;
+                    let envelope = crate::space_management::message_envelope(tx, &record, header)?;
+                    let class =
+                        crate::dispatch::effective_burn(ctx, &record, held.reference(), header)?;
+                    if let Some(at) = rtk_retention::policy::next_deadline(
+                        &envelope,
+                        &class,
+                        held.annotation.statement.delivered_at,
+                        None,
+                        None,
+                    )? {
+                        ends.insert(seq, at);
+                    }
+                }
             }
         }
     }
-    Ok(snapshot)
+    Ok((snapshot, ends))
 }
 
 pub(crate) fn inherit_registers(
@@ -634,6 +666,7 @@ pub(crate) fn inherit_registers(
     space: SpaceId,
     commit: Seq,
     mut snapshot: RegisterSnapshot,
+    mut ends: RegisterEnds,
 ) -> Result<()> {
     let mut seen = BTreeSet::new();
     for versions in snapshot.values() {
@@ -650,26 +683,56 @@ pub(crate) fn inherit_registers(
         if let Some(versions) = snapshot.get_mut(&rtk_crypto::sha256(&key)) {
             for (seq, _, _) in register_log(tx, &key)?.writes {
                 versions.remove(&seq);
+                ends.remove(&seq);
             }
         }
     }
     snapshot.retain(|_, versions| !versions.is_empty());
+    if !ends.keys().all(|seq| seen.contains(seq)) {
+        return Err(Outcome::HeaderMismatch.into());
+    }
+    tx.put(INHERITED_ENDS, space.as_bytes(), &ends)?;
     tx.put(INHERITED, space.as_bytes(), &snapshot)
 }
 
 pub(crate) fn forget_inherited(tx: &Tx<'_>, space: SpaceId, seq: Seq) -> Result<()> {
     let mut snapshot = inherited(tx, space)?;
     if snapshot.values_mut().any(|versions| versions.remove(&seq)) {
+        if let Some(mut ends) = tx.get::<RegisterEnds>(INHERITED_ENDS, space.as_bytes())?
+            && ends.remove(&seq).is_some()
+        {
+            tx.put(INHERITED_ENDS, space.as_bytes(), &ends)?;
+        }
         snapshot.retain(|_, versions| !versions.is_empty());
         tx.put(INHERITED, space.as_bytes(), &snapshot)?;
     }
     Ok(())
 }
 
-fn inherited_head(tx: &Tx<'_>, space: SpaceId, key: &[u8]) -> Result<Option<Seq>> {
-    Ok(inherited(tx, space)?
-        .get(&rtk_crypto::sha256(key))
-        .and_then(|versions| versions.last().copied()))
+fn inherited_head(ctx: &Ctx<'_>, space: SpaceId, key: &[u8]) -> Result<Option<Seq>> {
+    let snapshot = inherited(ctx.tx, space)?;
+    if let Some(versions) = snapshot.get(&rtk_crypto::sha256(key)) {
+        let ends: RegisterEnds = ctx
+            .tx
+            .get(INHERITED_ENDS, space.as_bytes())?
+            .unwrap_or_default();
+        for &seq in versions.iter().rev() {
+            // There is no local message for the usual retention gate to expire.
+            if ends.get(&seq).is_none_or(|end| *end > ctx.now)
+                && replacement_deadline(ctx, &seq_key(space, seq))?.is_none_or(|end| end > ctx.now)
+            {
+                return Ok(Some(seq));
+            }
+            rtk_env::log::note!(
+                Debug,
+                rtk_env::log::Step::Message,
+                "the retention deadline for an inherited register position passed",
+                space,
+                seq
+            );
+        }
+    }
+    Ok(None)
 }
 
 // A fallback can be replaced repeatedly (§6.13). Keep the earliest known deadline
@@ -704,6 +767,13 @@ pub(crate) fn retire_by(
             &key,
             &(BurnTrigger::AtTime { at: deadline }, deadline, replacement),
         )?;
+        rtk_env::log::note!(
+            Debug,
+            rtk_env::log::Step::Message,
+            "a replacement set an earlier deadline for the previous register write",
+            space = replacement.space,
+            seq = prior
+        );
     }
     Ok(())
 }
@@ -724,7 +794,7 @@ fn register_through(
     ctx: &Ctx<'_>,
     space: SpaceId,
     register: &str,
-    through: Option<Seq>,
+    mut through: Option<Seq>,
 ) -> Result<std::result::Result<Option<RegisterValue>, Outcome>> {
     if let Err(outcome) = receive::verdict(crate::withdrawal::require_named(ctx.tx, "register"))? {
         return Ok(Err(outcome));
@@ -754,11 +824,20 @@ fn register_through(
         let Some(current) = current else {
             return Ok(Ok(None));
         };
-        if inherited_head(ctx.tx, space, &key)?.is_some_and(|seq| seq > current.seq) {
+        if inherited_head(ctx, space, &key)?.is_some_and(|seq| seq > current.seq) {
             return Ok(Ok(None));
         }
         let decision = match receive::message(ctx.tx, space, current.seq)? {
-            Some(held) => crate::dispatch::retention_gate(ctx, held.reference())?,
+            Some(held) => crate::dispatch::retention_gate(ctx, held.reference())?
+                .and_then(|()| crate::dispatch::uncounted_read(&held)),
+            // Original register logs could stand alone. An indexed write must
+            // still have its message to establish the applicable burn class.
+            None if ctx
+                .tx
+                .exists(kind::REGISTER_INDEX, &seq_key(space, current.seq))? =>
+            {
+                Err(Outcome::NotVisible)
+            }
             None => Ok(()),
         };
         match decision {
@@ -768,7 +847,8 @@ fn register_through(
                     value: current.value,
                 })));
             }
-            Err(Outcome::TargetBurned) => continue,
+            // A preview evaluates expiry without changing the stored log.
+            Err(Outcome::TargetBurned) => through = Some(Seq(current.seq.0.saturating_sub(1))),
             Err(outcome) => return Ok(Err(outcome)),
         }
     }
@@ -1506,7 +1586,17 @@ pub(crate) fn apply_sequenced(
             let key = register_key(record.space, &write.register);
             let mut log = register_log(ctx.tx, &key)?;
             let mut register = register_state(&log, &write.register);
-            if let Some(seq) = inherited_head(ctx.tx, record.space, &key)?
+            // Expiry does not depend on whether somebody read the register
+            // between the deadline and this conditional write.
+            while let Some(prior) = register.current()
+                && let Some(held) = receive::message(ctx.tx, record.space, prior.seq)?
+                && let Err(Outcome::TargetBurned) =
+                    crate::dispatch::retention_gate(ctx, held.reference())?
+            {
+                register.burn(prior.seq)?;
+                log = register_log(ctx.tx, &key)?;
+            }
+            if let Some(seq) = inherited_head(ctx, record.space, &key)?
                 && register.current().is_none_or(|current| seq > current.seq)
             {
                 // A comparison base only. Never persist or expose a synthetic value.
@@ -1535,7 +1625,7 @@ pub(crate) fn apply_sequenced(
             let mode: rtk_delivery::RegisterHistory = ctx
                 .tx
                 .get(
-                    "register-history-mode",
+                    crate::coordination::HISTORY,
                     &rtk_codec::to_vec(&(record.space, &write.register))?,
                 )?
                 .unwrap_or(rtk_delivery::RegisterHistory::All);

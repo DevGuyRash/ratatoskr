@@ -320,7 +320,9 @@ The sealed welcome carries active standalone notices beside the signed handoff. 
 
 ## Conditional register writes (§6.13)
 
-With history set to none, a newcomer cannot read a previous register value. It can still check the next write's `if_seq`. The signed, sealed handoff carries the sequence numbers of valid, unburned versions grouped by a space-specific digest of the name. The digest lets a member match a known or guessed name. It carries no value and creates no history entry. Earlier positions allow fallback after a global burn. A returning member keeps values it already holds. These positions count towards the Welcome size limit. They depend on local erasure and are vouched for by the admitting device, outside the comparison of authority documents.
+The sealed handoff also names each register configured for latest-only history and its replacement trigger, including registers with no writes yet. These rules are space policy and participate in the state digest. Admission and readmission replace the device's previous rules, so a replacement after joining starts the same retirement process on each device.
+
+With history set to none, a newcomer cannot read a previous register value. It can still check the next write's `if_seq`. The signed, sealed handoff carries the sequence numbers of valid, unburned versions grouped by a space-specific digest of the name, together with their known deadlines. A member skips an expired comparison position even when it never had the corresponding message. The digest lets a member match a known or guessed name. It carries no value and creates no history entry. Earlier positions allow fallback after a global burn. A returning member keeps values it already holds. These positions count towards the Welcome size limit. They depend on local erasure and are vouched for by the admitting device, outside the comparison of authority documents.
 
 ## Consent refusals (§12.9)
 

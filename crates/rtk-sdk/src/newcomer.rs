@@ -157,6 +157,8 @@ impl Doubt {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct State {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    register_history: crate::coordination::HistoryRules,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     archive_periods: crate::space_archive::Periods,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     requests: crate::request_close::Snapshot,
@@ -207,6 +209,8 @@ struct Handoff {
     /// committer's signature but do not decide the authority-state digest.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     registers: crate::ops::RegisterSnapshot,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    register_ends: crate::ops::RegisterEnds,
     /// The identity facts of principals who signed a document in the state and left since: the
     /// newcomer could not check their signatures without them. Each authenticates itself.
     departed: Vec<PrincipalFacts>,
@@ -338,6 +342,7 @@ fn capture(ctx: &Ctx<'_>, space: SpaceId) -> Result<State> {
         }
     }
     Ok(State {
+        register_history: crate::coordination::histories(ctx.tx, space)?,
         archive_periods: crate::space_archive::periods(ctx.tx, space)?,
         requests: crate::request_close::snapshot(ctx.tx, space)?,
         paired_at: record.paired_at,
@@ -398,6 +403,7 @@ pub(crate) fn restore(ctx: &mut Ctx<'_>, space: SpaceId, cut: &Cut) -> Result<()
 }
 /// Hold `state` from now on, but for its bridges, its call and its admissions.
 fn install(ctx: &mut Ctx<'_>, space: SpaceId, state: &State) -> Result<()> {
+    crate::coordination::replace_histories(ctx.tx, space, &state.register_history)?;
     crate::space_archive::install(ctx.tx, space, &state.archive_periods)?;
     crate::andon::replace(ctx.tx, space, &state.andons)?;
     crate::space_management::replace_pending(ctx.tx, space, &state.pending)?;
@@ -681,9 +687,11 @@ fn mandatory(
         labels
     };
     let roots = crate::trust::rotations(ctx, roster)?;
+    let (registers, register_ends) = crate::ops::register_snapshot(ctx, space)?;
     Ok((
         Handoff {
-            registers: crate::ops::register_snapshot(ctx.tx, space)?,
+            registers,
+            register_ends,
             notice_digest: rtk_proto::tagged_digest("ratatoskr.sdk.standing-notices", &notices)?,
             space,
             commit,
@@ -915,7 +923,13 @@ pub(crate) fn accept(
         confirmed_return,
     )?;
     // Whatever this device kept from an earlier stay in the space is not the space's state now.
-    crate::ops::inherit_registers(ctx.tx, space, commit, handoff.registers.clone())?;
+    crate::ops::inherit_registers(
+        ctx.tx,
+        space,
+        commit,
+        handoff.registers.clone(),
+        handoff.register_ends.clone(),
+    )?;
     crate::request_close::install(ctx.tx, space, &state.requests)?;
     install(ctx, space, &state)?;
     crate::ops::install_notices(ctx, space, commit, &notices)?;

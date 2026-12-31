@@ -20,15 +20,14 @@ use serde::{Deserialize, Serialize};
 /// The command with which a platform user chooses what they are told.
 pub const UPDATES: &str = "updates";
 /// What a user is told who got the command wrong.
-pub const USAGE: &str = "Say `updates every` to hear of each new person at once, `updates hourly` or `updates daily` for a summary, `updates mentions` for nothing but the answers to what you write, or `updates off`.";
+pub const USAGE: &str = "Say `updates every` to hear of each new person at once, `updates hourly` or `updates daily` for a summary, or `updates off` to stop summaries. Messages still come as they are said. For personal mention and reply notices, use `rtk notify add` on your own device.";
 /// What a user is told who shares no conversation with this bridge yet.
 pub const NO_CONVERSATION: &str =
     "You have no conversation here yet. Say `talk name@org` to start one with someone.";
 /// What a user is told of their choice.
 pub const EVERY: &str =
     "You will hear here of each new person at once. Messages come as they are said.";
-pub const MENTIONS: &str =
-    "You will get no summaries. When somebody answers what you wrote, it comes as an answer to it.";
+pub const MENTIONS: &str = "Summaries are off for this conversation. All mirrored messages still arrive. For notices about mentions and replies only, use `rtk notify add` on your own device and opt in to both events derived from sealed content.";
 pub const HOURLY: &str = "You will get a summary of new people, new messages and open requests here every hour in which there was something new. Messages still come as they are said.";
 pub const DAILY: &str = "You will get a summary of new people, new messages and open requests here every day on which there was something new. Messages still come as they are said.";
 pub const OFF: &str = "You will get no more summaries.";
@@ -172,6 +171,12 @@ impl<T> Bridge<T> {
         for id in conversations {
             let Some(choice) = choice else {
                 self.store.delete(chosen_key(*id)?).await?;
+                note!(
+                    Debug,
+                    Step::Bridge,
+                    "stopped conversation summaries by platform request, mirror unchanged",
+                    registration = *id
+                );
                 continue;
             };
             let space = self.registration(*id).await?.config().space;

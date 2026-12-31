@@ -1654,6 +1654,7 @@ async fn unopened_messages_hide_no_wake_and_repeat_no_briefing() {
         .unwrap();
     let read: Value = serde_json::from_slice(&read.stdout).unwrap();
     assert_eq!(read["reply"]["result"]["text"], json!(long));
+    until(async || w.told(once).await == [(ReceiptKind::DispatchAttempted, WakeTier::E)]).await;
 
     // However many lines a text has, the agent is shown its beginning and goes on once for it.
     next_wake_window().await;

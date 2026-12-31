@@ -217,15 +217,14 @@ impl WakeRuntime {
 
 /// Kinds that are applied to local state and never offered to a model. Introductions and join
 /// requests are airlock content: never injected, never a prompt (§12.9, §13.9).
-fn applied_only(kind: &Kind) -> bool {
+fn applied_only(header: &rtk_proto::PublicHeader) -> bool {
+    // A counted register value can only be opened as an explicit inbox view.
+    if header.kind == Kind::State {
+        return !header.burn_class.is_per_principal();
+    }
     matches!(
-        kind,
-        Kind::Control
-            | Kind::Receipt
-            | Kind::Checkpoint
-            | Kind::State
-            | Kind::Introduction
-            | Kind::JoinRequest
+        header.kind,
+        Kind::Control | Kind::Receipt | Kind::Checkpoint | Kind::Introduction | Kind::JoinRequest
     )
 }
 
@@ -322,7 +321,7 @@ pub(crate) fn enqueue(
 ) -> Result<()> {
     let history_only = bundle_state == Some(InboxState::HistoryOnly);
     let header = validated.header().statement.clone();
-    if applied_only(&header.kind) && !announced(&validated.body().payload)
+    if applied_only(&header) && !announced(&validated.body().payload)
         || crate::reshare::announces(validated.body())?
     {
         return Ok(());
@@ -372,7 +371,7 @@ pub(crate) fn enqueue(
     let bundled = bundle_state.is_some();
     let state = if let Some(state) = bundle_state {
         state
-    } else if header.kind.never_wakes() {
+    } else if header.kind.never_wakes() || header.kind == Kind::State {
         InboxState::InboxOnly
     } else {
         InboxState::Pending
@@ -1198,6 +1197,27 @@ pub(crate) fn settle_local(ctx: &Ctx<'_>) -> Result<()> {
     }
 }
 
+/// A replacement adds a time trigger to the replaced register write (§6.13).
+/// Opening a counted view and handing off the comparison base honor it too.
+pub(crate) fn effective_burn(
+    ctx: &Ctx<'_>,
+    record: &SpaceRecord,
+    message: MessageRef,
+    header: &rtk_proto::PublicHeader,
+) -> Result<rtk_proto::HeaderBurnClass> {
+    let mut class =
+        rtk_retention::policy::timed_class(&record.policy.tightenings, message.seq, header);
+    if header.kind == Kind::State
+        && let Some(at) =
+            crate::ops::replacement_deadline(ctx, &seq_key(message.space, message.seq))?
+    {
+        let mut triggers = class.triggers.triggers().to_vec();
+        triggers.push(rtk_types::BurnTrigger::AtTime { at });
+        class.triggers = rtk_types::BurnClass::new(triggers);
+    }
+    Ok(class)
+}
+
 /// The retention decision in force for a held message now (§8.3–§8.5), at every boundary that
 /// shows its content or acts on it: a global burn from the burn feed, the ceiling, and elapsed
 /// time triggers burn this endpoint's copy here and now (committed by the caller's
@@ -1280,16 +1300,7 @@ fn check_retention(
         .tx
         .get(kind::COPY, &key)?
         .unwrap_or_else(|| RecipientCopy::new(message, me, held.annotation.statement.delivered_at));
-    let mut effective_burn = rtk_retention::policy::timed_class(
-        &record.policy.tightenings,
-        message.seq,
-        &held.header.statement,
-    );
-    if let Some(at) = crate::ops::replacement_deadline(ctx, &key)? {
-        let mut triggers = effective_burn.triggers.triggers().to_vec();
-        triggers.push(rtk_types::BurnTrigger::AtTime { at });
-        effective_burn.triggers = rtk_types::BurnClass::new(triggers);
-    }
+    let effective_burn = effective_burn(ctx, &record, message, &held.header.statement)?;
     let envelope =
         crate::space_management::message_envelope(ctx.tx, &record, &held.header.statement)?;
     let decision = evaluate_copy(
@@ -1599,7 +1610,7 @@ fn attempt(
 
 /// Steps 6 and 7 for one pending entry. `explicit` is a read of this one message; otherwise
 /// only a wakeful level dispatches, and an inbox-only message consumes nothing.
-/// `tier` is the wake tier of an agent outside this process. It is given the wake alone: whether
+/// For automatic dispatch, a named tier receives the wake alone: whether
 /// there is room for the content is known only later, so no limited view is spent on it (§8.4).
 /// Report a settled refusal on both automatic and explicit dispatch (§6.4).
 /// A pending dependency and a quiet inbox are not refusals.
@@ -1744,7 +1755,7 @@ fn evaluate_gate(
         &header,
         &mut copy,
         &envelope,
-        &rtk_retention::policy::timed_class(&record.policy.tightenings, message.seq, &header),
+        &effective_burn(ctx, &record, message, &header)?,
         true,
     )?;
     if let rtk_retention::policy::BurnDecision::Hide { .. } = decision.burn {
@@ -2017,10 +2028,11 @@ fn evaluate_gate(
         return Err(Outcome::PolicyDenied.into());
     }
     let limited = validated.requires_dispatch_record();
-    if tier.is_some() && limited && !view_available(ctx, message)? {
+    let wake_only = !explicit && tier.is_some();
+    if wake_only && limited && !view_available(ctx, message)? {
         return Ok(Gate::Settled(InboxState::ViewConsumedUnconfirmed));
     }
-    let recorded = if tier.is_some() && limited {
+    let recorded = if wake_only && limited {
         None
     } else if validated.requires_dispatch_record() && active {
         // Text and attachments are components of the same unacknowledged view. The
@@ -2051,7 +2063,7 @@ fn evaluate_gate(
                         ctx,
                         ReceiptKind::DispatchAttempted,
                         message,
-                        None,
+                        tier.unwrap_or(rtk_types::WakeTier::A),
                     )?,
                 )
             }
@@ -2144,7 +2156,7 @@ fn evaluate_gate(
     } else {
         rtk_policy::InheritedConstraints::default()
     };
-    if tier.is_some() {
+    if wake_only {
         crate::handling::dispatch_succeeded(ctx, message)?;
         return Ok(Gate::Wake(Box::new(WokenMessage {
             message,
@@ -2310,6 +2322,15 @@ pub(crate) fn component(
     message: MessageRef,
     part: u64,
 ) -> Result<std::result::Result<Dispatched, Outcome>> {
+    component_for(ctx, message, part, rtk_types::WakeTier::A)
+}
+
+pub(crate) fn component_for(
+    ctx: &mut Ctx<'_>,
+    message: MessageRef,
+    part: u64,
+    tier: rtk_types::WakeTier,
+) -> Result<std::result::Result<Dispatched, Outcome>> {
     crate::recovery_evidence::require_ready(ctx)?;
     crate::withdrawal::require_mandatory(ctx.tx)?;
     let mut entry = inbox_entry(ctx.tx, message)?.ok_or(SdkError::Outcome(Outcome::NotFound))?;
@@ -2340,7 +2361,7 @@ pub(crate) fn component(
     if let Some(outcome) = refused {
         return Ok(Err(outcome));
     }
-    let gated = match attempt(ctx, &mut entry, true, part, None)? {
+    let gated = match attempt(ctx, &mut entry, true, part, Some(tier))? {
         Ok(gated) => gated,
         Err(outcome) => return Ok(Err(outcome)),
     };
@@ -2661,8 +2682,8 @@ impl Endpoint {
                 Ok(read) => read,
                 Err(outcome) => return Ok(Err(outcome)),
             };
-            if views_limited(&held) {
-                return Ok(Err(Outcome::NotVisible));
+            if let Err(outcome) = uncounted_read(&held) {
+                return Ok(Err(outcome));
             }
             sealed_view(ctx, message, &body).map(Ok)
         })
@@ -2695,6 +2716,21 @@ pub(crate) fn readable(
 /// device sent itself is not.
 pub(crate) fn views_limited(held: &receive::MessageRecord) -> bool {
     held.header.statement.burn_class.is_per_principal() && held.status != MessageStatus::Own
+}
+
+/// A projection of a message, including a register value, cannot spend a view on
+/// the reader's behalf. The reader opens the message through the counted path.
+pub(crate) fn uncounted_read(held: &receive::MessageRecord) -> std::result::Result<(), Outcome> {
+    if views_limited(held) {
+        rtk_env::log::note!(
+            Refused,
+            rtk_env::log::Step::Message,
+            "reading this message requires a counted view",
+            outcome = Outcome::NotVisible
+        );
+        return Err(Outcome::NotVisible);
+    }
+    Ok(())
 }
 
 /// Whether this device knows of a permitted view that is still to be taken, and none that waits

@@ -2133,6 +2133,34 @@ fn regression_unsigned_template_tampering_must_not_load() {
 }
 
 #[test]
+fn a_signed_template_must_load_before_its_defaults_can_be_edited() {
+    let mut rng = SeededRng::from_u64(312);
+    let key = SigningKey::generate(&mut rng, KeyClass::ReleaseSigner);
+    let load = |document: TemplateDocument| {
+        document
+            .sign(&key)
+            .unwrap()
+            .load(&key.verifying_key(), Timestamp::UNIX_EPOCH)
+    };
+    for template in SpaceTemplate::ALL {
+        load(TemplateDocument::builtin(template)).unwrap();
+    }
+    let mut direct = TemplateDocument::builtin(SpaceTemplate::Direct);
+    direct.policy.discoverability = rtk_types::Discoverability::Listed;
+    let mut forum = TemplateDocument::builtin(SpaceTemplate::Forum);
+    forum.policy.min_label = rtk_types::ConfidentialityLabel::HostConfidential;
+    for document in [direct, forum] {
+        assert!(matches!(
+            load(document),
+            Err(PolicyError::ProhibitedCombination(_))
+        ));
+    }
+    let mut team = TemplateDocument::builtin(SpaceTemplate::Team);
+    team.policy.checkpoint_before.insert("a".repeat(257));
+    assert!(matches!(load(team), Err(PolicyError::InvalidTemplate)));
+}
+
+#[test]
 fn template_load_verifies_signature_and_preserves_f1_floor() {
     let mut rng = SeededRng::from_u64(311);
     let key = SigningKey::generate(&mut rng, KeyClass::ReleaseSigner);
