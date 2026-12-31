@@ -257,7 +257,7 @@ async fn an_update_of_the_daemon_brings_the_cell_init_of_the_same_package() {
         .unwrap();
     let mut log = RecordLog::open("release.example/log".into(), MemoryStore::new()).unwrap();
     let first = package(&mut log, 1, b"release one", None);
-    let mut channel = Channel::start(&first).await;
+    let channel = Channel::start(&first).await;
     let directory = rtk_testkit::private_tempdir().unwrap();
     let channels = directory.path().join("channels");
     std::fs::create_dir(&channels).unwrap();

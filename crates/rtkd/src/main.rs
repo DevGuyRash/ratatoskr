@@ -6,7 +6,7 @@ use clap::{Parser, Subcommand};
 use rtk_env::log::{self, Program, Step};
 use rtk_types::{HasOutcome, Outcome};
 use rtkd_core::{Error, Result, process::ProcessRole, service::Service};
-use std::{io::Read, path::PathBuf, sync::Arc};
+use std::{io::Read, path::PathBuf, sync::Arc, time::Duration};
 
 #[cfg(any(unix, windows))]
 mod release;
