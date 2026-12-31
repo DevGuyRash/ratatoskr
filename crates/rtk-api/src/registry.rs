@@ -872,7 +872,7 @@ catalogue! {
     SpaceLabelsSet: "space.labels.set", 1, LabelPolicyRequest => Committed, Identity, false, "Sequence admission and approved-destination policy before it affects labels or admissions.";
     EgressPrepareJoin: "egress.prepare_join", 1, EgressPublishRequest => Empty, Write, false, "Prepare the member declaration carried by a signed join offer, before approved-destination admission.";
     EgressPublish: "egress.publish", 1, EgressPublishRequest => Committed, Write, false, "Sign and sequence the local member's complete plaintext declaration before using new destinations.";
-    EgressRefresh: "egress.refresh", 1, EgressRefreshRequest => Committed, Write, false, "Declare anew where the content of a space goes from this device, from what runs here. State the providers of the models that read here in models. This device renews the declaration by itself afterwards.";
+    EgressRefresh: "egress.refresh", 1, EgressRefreshRequest => EgressRefreshResult, Write, false, "Declare anew where the content of a space goes from this device, from what runs here. State the providers of the models that read here in models. This device renews the declaration by itself afterwards.";
     EgressAcknowledge: "egress.acknowledge", 1, SpaceRequest => ProposalView, Identity, false, "Prepare the exact sequenced destination growth for a separated confirmation.";
     AdmissionReattest: "admission.reattest", 1, AdmissionReattestRequest => Committed, Identity, false, "Record an inviter's signed out-of-band re-attestation; historical ranges remain immutable.";
     DisclosureDetail: "disclosure.detail", 1, DisclosureDetailRequest => DisclosureDetailResult, Read, false, "Read authorized sink detail while its per-entry data key remains live.";

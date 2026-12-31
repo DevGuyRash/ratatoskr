@@ -306,7 +306,10 @@ async fn an_organizations_signature_is_renewed_and_ends_with_the_confinement_or_
         ..declared.clone()
     });
     let refused = sdk.declare_egress(space, None, vec![other.clone()]).await;
-    assert_eq!(refused.unwrap_err().outcome(), Outcome::PolicyDenied);
+    let refused = refused.unwrap_err();
+    assert_eq!(refused.outcome(), Outcome::PolicyDenied);
+    let why = refused.explanation().unwrap();
+    assert!(why.contains("something else than what was signed"), "{why}");
     // One file can carry the signatures for several spaces.
     let sent = sdk
         .declare_egress(space, None, vec![other, sign(&declared)])

@@ -470,8 +470,9 @@ enum OrgRootStep {
         key_dir: Option<PathBuf>,
         #[arg(long, conflicts_with = "key_dir")]
         state_dir: Option<PathBuf>,
-        /// How long the signature counts, up to 90 days.
-        #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..=90))]
+        /// How long the signature counts, up to 30 days. Nothing takes it back earlier except a new
+        /// root, so keep it short and sign again.
+        #[arg(long, default_value_t = 7, value_parser = clap::value_parser!(u64).range(1..=30))]
         days: u64,
         /// Where to write the signatures, for `rtk egress declare --signed`.
         #[arg(long)]

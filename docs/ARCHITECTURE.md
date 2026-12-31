@@ -195,7 +195,7 @@ For a compromised installation, `rtkd org-root replace --state-dir STATE` lists 
 
 ### What an organization signs of its devices' egress (§7.5, §12.6)
 
-`rtkd org-root declaration` signs the content of a member's declaration under the org root, without its date and policy generation, for 1 to 90 days. The device renews the declaration under that signature while it says the same. Each reader judges the signature when it reads: "locally-enforced" needs the present root's signature over exactly this content, unexpired, and the device's own word in its journaled standing that its agents run confined (X2). Where any of this ends, the declaration itself stays and reads "declared" with the reason. [Operations](operations.md#sign-what-a-managed-device-declares) has the steps.
+`rtkd org-root declaration` signs the content of a member's declaration under the org root, without its date and policy generation, for 1 to 30 days (7 by default). Nothing withdraws such a signature: only its end or a new root stops it. The device renews the declaration under that signature while it says the same. Each reader judges the signature when it reads: "locally-enforced" needs the present root's signature over exactly this content, unexpired, and the device's own word in its journaled standing that its agents run confined (X2). Where any of this ends, the declaration itself stays and reads "declared" with the reason. [Operations](operations.md#sign-what-a-managed-device-declares) has the steps.
 
 ### Separately hosted identity authority (§4.2, §4.7, §13.9)
 

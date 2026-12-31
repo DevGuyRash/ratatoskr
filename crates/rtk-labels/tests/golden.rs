@@ -66,7 +66,7 @@ fn owned_signed_wire_records_match_golden_vectors() {
             OrgId::from_bytes([4; 16]),
             &declaration,
             declaration.issued_at,
-            DurationMs::from_days(30),
+            DurationMs::from_days(7),
         )
         .unwrap(),
         &org_key,

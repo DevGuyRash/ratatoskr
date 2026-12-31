@@ -313,7 +313,7 @@ pub struct OrgEgressAttestation {
 }
 impl OrgEgressAttestation {
     /// The longest an organization can sign for at once.
-    pub const LONGEST: DurationMs = DurationMs::from_days(90);
+    pub const LONGEST: DurationMs = DurationMs::from_days(30);
 
     pub fn sign_for(
         org: OrgId,
@@ -322,7 +322,7 @@ impl OrgEgressAttestation {
         lifetime: DurationMs,
     ) -> Result<Self, Error> {
         if lifetime == DurationMs::ZERO || lifetime > Self::LONGEST {
-            return Err(Error::invalid("an organization signs for 1 to 90 days"));
+            return Err(Error::invalid("an organization signs for 1 to 30 days"));
         }
         Ok(Self {
             org_managed_policy: true,

@@ -573,11 +573,7 @@ fn org_signed(
             expired = standing == OrgSignature::Expired,
             says_the_same = standing != OrgSignature::OtherContent
         );
-        return Err(match standing {
-            OrgSignature::Expired => Outcome::PolicyInputStale,
-            _ => Outcome::PolicyDenied,
-        }
-        .into());
+        return Err(SdkError::OrgSignature(standing));
     }
     let held: Option<Signed<OrgEgressAttestation>> = ctx.tx.get(ORG_SIGNED, space.as_bytes())?;
     if let Some(held) = &held {

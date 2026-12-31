@@ -1175,15 +1175,7 @@ async fn an_organization_signs_what_the_device_of_a_confined_agent_declares() {
     let signed = state.join("signed-declarations.json");
     let signed = signed.to_str().unwrap();
     let state_text = state.to_str().unwrap();
-    let args = [
-        "declaration",
-        "--state-dir",
-        state_text,
-        "--days",
-        "30",
-        "--out",
-        signed,
-    ];
+    let args = ["declaration", "--state-dir", state_text, "--out", signed];
     let printed = step(
         &rtkd,
         &[&args[..], &[text(&declaration)]].concat(),
@@ -1212,6 +1204,12 @@ async fn an_organization_signs_what_the_device_of_a_confined_agent_declares() {
     let elsewhere = [&declare[..], &["--model", "Example AI"]].concat();
     let refused = reply(&operator, &[&elsewhere[..], &["--signed", signed]].concat()).await;
     assert!(refused.to_string().contains("policy-denied"), "{refused}");
+    assert!(
+        refused
+            .to_string()
+            .contains("the device declares something else than what was signed"),
+        "{refused}"
+    );
     done(&operator, &elsewhere).await;
     let other = inventory(&operator, space).await;
     assert_eq!(read(&other), (Some("declared"), Some("other-content")));
@@ -1231,6 +1229,10 @@ async fn an_organization_signs_what_the_device_of_a_confined_agent_declares() {
         "{}",
         ended.declared_destinations
     );
+    // The signature still covers the content, so it is taken, and the reply says what is missing.
+    let taken = done(&operator, &[&declare[..], &["--signed", signed]].concat()).await;
+    let next = text(&taken["next_step"]);
+    assert!(next.contains("does not count yet"), "{next}");
 }
 
 /// PRD §4.1. The operator takes the root away and later uses it to replace the online key.

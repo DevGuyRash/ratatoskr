@@ -131,7 +131,7 @@ fn locally_enforced_declarations_require_org_binding_and_show_stale_and_missing_
     .unwrap();
     let endless = Signed::sign(
         OrgEgressAttestation {
-            expires: d.issued_at.saturating_add(DurationMs::from_days(91)),
+            expires: d.issued_at.saturating_add(DurationMs::from_days(31)),
             ..statement
         },
         &org_key,
@@ -195,7 +195,7 @@ fn locally_enforced_declarations_require_org_binding_and_show_stale_and_missing_
         assert_eq!(declaration.org_signature(), Some(expected));
         assert_eq!(declaration.assurance(), EgressAssurance::Declared);
     }
-    for lifetime in [DurationMs::ZERO, DurationMs::from_days(91)] {
+    for lifetime in [DurationMs::ZERO, DurationMs::from_days(31)] {
         assert!(OrgEgressAttestation::sign_for(org, &d, d.issued_at, lifetime).is_err());
     }
     let generations = BTreeMap::from([((d.member, d.device), Generation(1))]);

@@ -39,6 +39,18 @@ pub struct EgressRefreshRequest {
     #[schemars(length(max = 256))]
     pub org_attestations: Vec<Rce<rtk_proto::Signed<rtk_labels::inventory::OrgEgressAttestation>>>,
 }
+/// The declaration is out.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct EgressRefreshResult {
+    #[schemars(with = "Via<Generation>")]
+    pub generation: Generation,
+    #[schemars(with = "Via<Seq>")]
+    pub seq: Seq,
+    /// What is still to change on this device before the organization's signature counts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_step: Option<String>,
+}
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct SpaceInventoryResult {
     pub operator_statements: Vec<String>,

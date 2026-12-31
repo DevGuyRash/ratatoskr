@@ -241,6 +241,7 @@ pub(super) async fn dispatch(
                 .map(|signed| signed.decode())
                 .collect::<std::result::Result<Vec<_>, _>>()
                 .map_err(domain)?;
+            let given = !signed.is_empty();
             let outbox = endpoint
                 .declare_egress(input.space, models, signed)
                 .await
@@ -251,7 +252,19 @@ pub(super) async fn dispatch(
                 .wait_accepted(outbox, std::time::Duration::from_secs(30))
                 .await
                 .map_err(domain)?;
-            committed(operation, endpoint, input.space, seq).await
+            let confined = runtime
+                .device_classes()
+                .await
+                .is_some_and(|classes| classes.enforcement == rtk_types::EnforcementClass::X2);
+            let info = endpoint.space_info(input.space).await.map_err(domain)?;
+            crate::api::completed(
+                operation,
+                rtk_api::dto::EgressRefreshResult {
+                    generation: info.policy_generation,
+                    seq,
+                    next_step: (given && !confined).then(|| UNCONFINED.to_owned()),
+                },
+            )
         }
         Request::EgressAcknowledge(input) => {
             let id = endpoint
@@ -300,6 +313,9 @@ pub(super) async fn dispatch(
         _ => Err(Error::malformed("label operation mismatch")),
     }
 }
+/// What the signer of a declaration hears where the device cannot say that its agents are confined.
+const UNCONFINED: &str = "The declaration is out, but the organization's signature does not count yet: this device's agents are not known to run confined (class X2), so the members read \"declared\". On a Linux user install, give each agent of this account a command and a workspace in its daemon.toml, leave confined at its default, set neither terminal nor file_drop, and restart the daemon. If a program outside confinement ever acted as one of them, run rtk custodian rotate after that. The device then says so by itself within about two minutes, and nothing has to be signed again. Check org_signature in rtk space inventory.";
+
 async fn committed(
     operation: OperationId,
     endpoint: &rtk_sdk::Endpoint,
