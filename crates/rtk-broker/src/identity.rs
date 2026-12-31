@@ -587,15 +587,21 @@ impl Recoveries {
                 {
                     return;
                 }
-                if let Some(held) = settlement {
-                    self.settled.insert(held.removed());
-                }
                 if self.codes.may_follow(statement) && self.codes.has_room(self.announced.len()) {
                     self.codes.record(statement, index);
-                    if settlement.is_none() {
+                    if let Some(held) = settlement {
+                        self.settled.insert(held.removed());
+                    } else {
                         self.brought.push((statement.new_key, by));
                     }
                     waiting.wake([Awaits::Code(statement.new_key)]);
+                } else if let Some(held) = settlement {
+                    rtk_env::log::note!(
+                        Refused,
+                        rtk_env::log::Step::Admission,
+                        "settlement requires a fresh recovery signer",
+                        principal = held.principal()
+                    );
                 }
             }
         }

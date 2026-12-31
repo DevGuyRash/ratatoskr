@@ -5639,3 +5639,20 @@ async fn a_controller_threshold_replaces_a_lost_code_and_the_chain_replays_alone
     );
     client.close().await;
 }
+
+/// A signed settlement trying to reinstate the first signer consumes no
+/// authorization. Only the second settlement takes effect (§4.6).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_settlement_cannot_remove_a_device_without_retiring_the_code() {
+    let j = Journal::new(31_601, |_| vec![]).await;
+    let current = other_code(31_602);
+    let entries = j.listed(vec![
+        IdentityRecord::DeviceSet(j.recoded(&j.code, 31_602, &j.key, 10)),
+        j.settled(&j.phone, &j.key, (&current, 9_921), 20),
+        j.settled(&j.tablet, &j.key, (&current, 31_603), 30),
+    ]);
+    j.met.broker.keep_journal(entries);
+    let held = j.met.read_by(0).await;
+    assert_eq!(gone(&held), [j.tablet.id]);
+    assert_eq!(counting(&held).1, Some(other_code(31_603).verifying_key()));
+}

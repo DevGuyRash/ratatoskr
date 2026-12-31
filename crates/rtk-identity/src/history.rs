@@ -1105,8 +1105,8 @@ impl<'a> History<'a> {
         }
     }
 
-    /// Take on what a device and the recovery code decided together. The removal stands also where the
-    /// code cannot change any more. The code never changes where that device was removed before.
+    /// The code and a surviving device agreed to a single decision (§4.6).
+    /// Neither half counts if the code cannot rotate or the removal fails.
     fn settle(&mut self, settlement: &RecoverySettlement) -> Tried {
         let target = settlement.removed();
         let gone = (self.set.device(target))
@@ -1126,10 +1126,15 @@ impl<'a> History<'a> {
         if code.is_none_or(|code| settlement.check(&self.set, &code).is_err()) {
             return Tried::Never;
         }
+        let before = self.clone();
+        for change in &settlement.changes() {
+            if !matches!(self.checked(change, None), Tried::Counts) {
+                *self = before;
+                return Tried::Never;
+            }
+        }
         self.used_code = Some(self.position);
-        let [rotation, removal] = settlement.changes();
-        self.change(&rotation, None);
-        self.change(&removal, None)
+        Tried::Counts
     }
 
     /// Let in the device that the recovery `record` brings, and put the next code in force with it.
