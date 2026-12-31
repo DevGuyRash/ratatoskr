@@ -422,6 +422,7 @@ async fn an_unauthorized_role_version_is_refused_at_every_member() {
 }
 
 /// The body of a role edit by Alice, as a modified client that signs it itself writes it.
+#[cfg(feature = "test-support")]
 fn edit_by_alice(t: &Team, version: u64, mutation: RoleMutation, names: &[&str]) -> Compose {
     use rtk_crypto::KeyStore;
     let edit = rtk_sdk::RoleEdit {
@@ -455,6 +456,7 @@ fn edit_by_alice(t: &Team, version: u64, mutation: RoleMutation, names: &[&str])
 
 /// §7.11: a custodian takes the word of a change of rights for what it takes away until there are new
 /// grants. Whoever may edit roles can write something else there, and then nobody applies the edit.
+#[cfg(feature = "test-support")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_edit_that_hides_from_the_custodians_what_it_does_counts_for_nobody() {
     use rtk_proto::custody::Shift;
