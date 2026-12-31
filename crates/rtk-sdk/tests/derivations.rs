@@ -197,6 +197,7 @@ async fn derivatives<P, J>(
     })
     .await;
     let mut plan = ExportSelection {
+        separate_export: false,
         sources: vec![message],
         destination,
         thread,

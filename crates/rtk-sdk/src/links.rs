@@ -971,6 +971,23 @@ pub(crate) fn resolve_sources(
     })
 }
 
+/// Re-open the exact copy this creator committed to when making a projection ticket.
+pub(crate) fn projection_seed(
+    ctx: &Ctx<'_>,
+    link: LinkId,
+) -> Result<Option<crate::ExportSelection>> {
+    let held = saved(ctx, link)?;
+    let Some(digest) = crate::join_link::projection(&held.draft) else {
+        return Ok(None);
+    };
+    let join = held.input.join.as_ref().ok_or(Outcome::TargetMismatch)?;
+    let manifest = projected(ctx, held.input.space, join)?.ok_or(Outcome::TargetMismatch)?;
+    if crate::join_link::manifest_digest(&manifest)? != digest {
+        return Err(Outcome::TargetMismatch.into());
+    }
+    Ok(Some(manifest.statement.selection))
+}
+
 /// The manifest of the projection a join link opens, as this endpoint made it.
 fn projected(
     ctx: &Ctx<'_>,

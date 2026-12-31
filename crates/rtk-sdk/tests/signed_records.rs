@@ -1295,6 +1295,7 @@ async fn narrowing_export_gate_checks_the_stored_signature() {
     client.wait_accepted(id, WAIT).await.unwrap();
     client.close().await;
     let selection = rtk_sdk::ExportSelection {
+        separate_export: false,
         sources: vec![source],
         destination,
         thread: member

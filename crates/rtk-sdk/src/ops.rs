@@ -1072,6 +1072,13 @@ pub(crate) fn apply_sequenced(
                     bytes,
                 )?;
             }
+            crate::bridge_support::PAIR_LINK_CONTROL if !history_only => {
+                if let Err(error) =
+                    crate::bridge_support::receive_pair_link(ctx, record, sender, bytes)
+                {
+                    return Ok(Some(void(error)?));
+                }
+            }
             crate::external::INGEST_DECLARED_CONTROL => {
                 crate::external::record_ingest(
                     ctx,

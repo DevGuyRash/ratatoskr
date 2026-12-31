@@ -682,6 +682,7 @@ async fn copies(
         .await
         .unwrap();
     let selection = rtk_sdk::ExportSelection {
+        separate_export: false,
         sources: vec![original],
         destination,
         thread: by.space_info(destination).await.unwrap().main_thread,

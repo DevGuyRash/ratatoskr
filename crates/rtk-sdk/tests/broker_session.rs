@@ -1164,6 +1164,7 @@ async fn a_cross_post_accepted_unheard_is_deleted_with_its_source() {
     let granted = bob.endpoint.publish_authority(from, bob.principal, rules);
     b.wait_accepted(granted.await.unwrap(), WAIT).await.unwrap();
     let plan = rtk_sdk::ExportSelection {
+        separate_export: false,
         sources: vec![source],
         destination: to,
         thread: there.main_thread,

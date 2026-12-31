@@ -127,6 +127,7 @@ pub fn evaluate(
 pub struct ConsentView {
     /// These obligations hold even when no consent rule is published.
     pub non_waivable: &'static str,
+    derivative_enforcement: &'static str,
     principal: PrincipalId,
     action: ConsentAction,
     outcome: Option<Outcome>,
@@ -185,6 +186,7 @@ impl ConsentView {
         };
         Self {
             non_waivable: "Consent can only restrict what others may do. It cannot veto andon, cancellation, revocation, removal or safety notices from space:admin. These protect members and stop unsafe work. The audit and envelope duties disclosed before joining are conditions of membership. To leave, use `rtk space leave SPACE`. If already removed, you need not leave again.",
+            derivative_enforcement: rtk_policy::DERIVATIVE_ENFORCEMENT,
             principal,
             action,
             outcome,

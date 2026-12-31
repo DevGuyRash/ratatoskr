@@ -28,6 +28,7 @@ pub enum Control {
     #[cfg(feature = "test-support")]
     SetVoice(Voice),
     SetMuted(bool),
+    MuteSources(std::collections::BTreeSet<DeviceId>),
     /// Media process only: write the decoded plaintext of every stream, this endpoint's own
     /// included, into a new private directory. The daemon sends this only after the
     /// declared, ledgered and announced recording (§6.14); the forwarder always refuses it.
@@ -37,6 +38,7 @@ pub enum Control {
     RecordingStatus,
     /// Drain the bounded playback queue. Each frame identifies its sender and RTP time.
     ReadAudio,
+    ReadVideo,
     /// Forwarder only: bind the UDP socket so its address can be announced with the call
     /// before the call's identity (which `StartForwarder` needs) exists. A forwarder that
     /// somebody else runs binds where its operator says and leaves `bind` aside.
@@ -62,6 +64,7 @@ pub enum Command {
     InstallEpoch(EpochKeys),
     /// Production capture input; PCM only, so codec parsing stays in the media process.
     Audio(PcmFrame),
+    Video(Zeroizing<Vec<u8>>),
 }
 
 impl Command {
@@ -75,6 +78,13 @@ impl Command {
             Self::InstallEpoch(keys) => {
                 bytes.push(1);
                 bytes.extend_from_slice(&keys.encode_handoff()?);
+            }
+            Self::Video(pixels) => {
+                if !pixels.is_empty() && pixels.len() != crate::video::I420_BYTES {
+                    return Err(Error::Malformed);
+                }
+                bytes.push(3);
+                bytes.extend_from_slice(pixels);
             }
             Self::Audio(frame) => {
                 bytes.push(2);
@@ -97,6 +107,9 @@ impl Command {
                 rtk_codec::from_slice_with_limits(bytes, limits()).map_err(|_| Error::Malformed)?,
             )),
             Some((1, bytes)) => Ok(Self::InstallEpoch(EpochKeys::decode_handoff(bytes)?)),
+            Some((3, bytes)) if bytes.is_empty() || bytes.len() == crate::video::I420_BYTES => {
+                Ok(Self::Video(Zeroizing::new(bytes.to_vec())))
+            }
             Some((2, bytes)) => Ok(Self::Audio(
                 rtk_codec::from_slice_with_limits(bytes, limits()).map_err(|_| Error::Malformed)?,
             )),
@@ -122,6 +135,7 @@ pub enum Response {
     Answer(String),
     Stats(Stats),
     Audio(Vec<ReceivedAudio>),
+    Video(Vec<crate::video::Picture>),
     /// Frames written so far; a failed sink is `Refused`, independent of live playback.
     Recording {
         frames: u64,
@@ -133,16 +147,29 @@ pub enum Response {
     },
 }
 impl Response {
+    fn bounded(&self) -> bool {
+        match self {
+            Self::Audio(frames) => frames.len() <= MAX_PLAYBACK_FRAMES,
+            Self::Video(frames) => {
+                frames.len() <= crate::video::MAX_BATCH
+                    && frames
+                        .iter()
+                        .all(|frame| frame.pixels.len() == crate::video::I420_BYTES)
+            }
+            _ => true,
+        }
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>, Error> {
-        if matches!(self, Self::Audio(frames) if frames.len() > MAX_PLAYBACK_FRAMES) {
+        if !self.bounded() {
             return Err(Error::Malformed);
         }
         rtk_codec::to_vec(self).map_err(|_| Error::Malformed)
     }
     pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
-        let response =
+        let response: Self =
             rtk_codec::from_slice_with_limits(bytes, limits()).map_err(|_| Error::Malformed)?;
-        if matches!(&response, Self::Audio(frames) if frames.len() > MAX_PLAYBACK_FRAMES) {
+        if !response.bounded() {
             return Err(Error::Malformed);
         }
         Ok(response)

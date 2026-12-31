@@ -2086,12 +2086,22 @@ impl Endpoint {
                 let record = load(ctx.tx, source)?;
                 require_sendable(&record)?;
                 let MembershipLock::BridgedPair {
-                    linked_principal: Some(linked),
+                    linked_principal,
                     counterpart,
                     ..
                 } = record.group.membership
                 else {
                     return Err(Outcome::NotAdmitted.into());
+                };
+                let linked = match linked_principal {
+                    Some(original) => original,
+                    None => ctx
+                        .tx
+                        .get::<PrincipalId>(
+                            crate::bridge_support::PAIR_LINK_CONTROL,
+                            source.as_bytes(),
+                        )?
+                        .ok_or(Outcome::NotAdmitted)?,
                 };
                 let me = ctx.principal()?;
                 let peer = if me == counterpart {
@@ -5680,6 +5690,13 @@ pub(crate) fn admit_device(
         introduced,
         until,
     } = stage(ctx, &offer, readmission)?;
+    if let Some(redemption) = &admission.redemption {
+        crate::derivation::projection_guest(
+            ctx,
+            redemption.statement.link,
+            Some(&admission.certificate.statement),
+        )?;
+    }
     admission.bridge = bridge;
     let replaces = readmission.then_some(offer.certificate.statement.device);
     let space = record.space;
@@ -6462,6 +6479,26 @@ pub(crate) fn commit_accepted(
         crate::blocks::pass_on(ctx, space)?;
         crate::reputation::pass_on(ctx, space)?;
         crate::availability::pass_on(ctx, space)?;
+        if let CommitPurpose::Add { invitation, .. } = &**purpose
+            && let Some(link) = invitation.statement.link
+        {
+            // The Add has already committed. A source burn or consent withdrawal racing
+            // admission must stop the copy without rolling back membership or its Welcome.
+            ctx.tx.raw().execute_batch("SAVEPOINT projection_seed")?;
+            let seeded = crate::derivation::projection_guest(ctx, link, None);
+            if seeded.is_err() {
+                ctx.tx.raw().execute_batch("ROLLBACK TO projection_seed")?;
+            }
+            ctx.tx.raw().execute_batch("RELEASE projection_seed")?;
+            if let Err(outcome) = crate::receive::verdict(seeded)? {
+                rtk_env::log::note!(
+                    Refused,
+                    rtk_env::log::Step::Disclosure,
+                    "projection no longer permitted at guest admission",
+                    outcome = outcome
+                );
+            }
+        }
     }
     Ok(joined)
 }

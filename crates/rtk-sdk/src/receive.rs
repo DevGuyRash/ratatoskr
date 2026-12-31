@@ -2853,6 +2853,7 @@ fn applies_in_order(payload: &Payload) -> bool {
             crate::effect::RECONCILIATION_CONTROL,
             crate::egress::LINK_CREATED_CONTROL,
             crate::egress::REATTEST_CONTROL,
+            crate::bridge_support::PAIR_LINK_CONTROL,
             crate::external::INGEST_DECLARED_CONTROL,
             crate::registrations::NOTIFY_CONTROL,
             crate::gateway_inventory::CONTROL,

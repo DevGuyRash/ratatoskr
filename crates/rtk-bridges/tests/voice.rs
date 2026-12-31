@@ -324,3 +324,51 @@ proptest! {
         let _ = from.frame();
     }
 }
+
+#[test]
+fn twilio_call_and_stream_are_bound_to_the_account_and_leg() {
+    let callback = "AccountSid=account&CallSid=leg&Direction=inbound&CallStatus=ringing&From=%2B123456789&To=%2B123456780";
+    let (_, incoming) = rtk_bridges::voice::twilio_event(callback, "account").unwrap();
+    assert_eq!(
+        incoming,
+        Event::Incoming(Incoming {
+            leg: "leg".into(),
+            from: "+123456789".into(),
+            to: "+123456780".into()
+        })
+    );
+    assert!(rtk_bridges::voice::twilio_event(callback, "other").is_err());
+    let mut sid = None;
+    let media = json!({"event":"media","streamSid":"s","media":{"track":"inbound","chunk":"1","payload":"AQID"}}).to_string();
+    assert!(Frame::twilio(&media, &mut sid).is_err());
+    let start = json!({"event":"start","streamSid":"s","start":{"callSid":"leg","streamSid":"s","mediaFormat":{"encoding":"audio/x-mulaw","sampleRate":8000,"channels":1}}});
+    assert_eq!(
+        Frame::twilio(&start.to_string(), &mut sid),
+        Ok(Frame::Started { leg: "leg".into() })
+    );
+    assert_eq!(
+        Frame::twilio(&media, &mut sid),
+        Ok(Frame::Audio {
+            chunk: 1,
+            payload: vec![1, 2, 3]
+        })
+    );
+    let digit =
+        |stream| json!({"event":"dtmf","streamSid":stream,"dtmf":{"digit":"1"}}).to_string();
+    assert!(Frame::twilio(&digit("other"), &mut sid).is_err());
+    assert_eq!(Frame::twilio(&digit("s"), &mut sid), Ok(Frame::Key('1')));
+    let play: serde_json::Value =
+        serde_json::from_str(&Frame::twilio_play("s", &[1, 2, 3])).unwrap();
+    assert_eq!(
+        play,
+        json!({"event":"media","streamSid":"s","media":{"payload":"AQID"}})
+    );
+}
+
+proptest! {
+    #[test]
+    fn twilio_event_and_stream_inputs_are_bounded(text in ".{0,4096}") {
+        let _ = rtk_bridges::voice::twilio_event(&text,"account");
+        let _ = Frame::twilio(&text,&mut None);
+    }
+}

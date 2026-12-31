@@ -615,10 +615,10 @@ When a platform user starts a conversation with one member, the invitation says 
 
 **They have met no real provider,** and nobody has run them on a system install ([what is open](../../docs/FOLLOWUPS.md#rtk-calls)). In a build without the feature `voice` every way in answers `capability-absent`.
 
-`rtkd bridge voice` lets the person who holds one telephone take part in one space's calls (feature `voice`); `spaces` names that space alone. The bridge's device joins the call like any member's device, through its own media process, so the forwarder and the broker hold no key. The provider is Telnyx, the reference provider of PRD §25 E3. It signs its reports and the connection that carries the audio with one public key, so no shared secret is needed to judge either, and its audio stream needs no media server.
+`rtkd bridge voice` lets the person who holds one telephone take part in one space's calls (feature `voice`); `spaces` names that space alone. The bridge's device joins the call like any member's device, through its own media process, so the forwarder and the broker hold no key. Telnyx is the reference provider of PRD §25 E3. It signs its reports and the connection that carries the audio with one public key, so no shared secret is needed to judge either, and its audio stream needs no media server.
 
 1. The person dials the bridge's number. Caller ID proves nothing, so that call is turned away. If the space has a call and the bridge holds `call:join`, the bridge rings the number its attachment names: whoever answers holds that telephone. Whoever dials while the bridge is still ending the previous call is only turned away and has to dial again. Anybody can claim the number and so make it ring: after three times in a row in which nobody pressed the key, it is left alone for ten minutes.
-2. They are told that the bridge's operator, Telnyx and the carriers hear everything, and press 1 to join. A voicemail box does not. Until then nothing crosses in either direction.
+2. They are told that the bridge's operator, the named provider and the carriers hear everything, and press 1 to join. A voicemail box does not. Until then nothing crosses in either direction.
 3. The bridge joins and tells the space whose voice it carries. `call.media_status` lists the telephone under `phones` with who hears the call on the way, and the space's declared destinations have named them since the attachment.
 4. The telephone plays only the members whose own consent names this attachment, or this platform and operator. The person is told how many they cannot hear, and that the call is recorded. From the moment the bridge learns of a recording, nothing the person says goes into the call until the provider has reported that this sentence was spoken to its end; when that takes longer than 45 seconds, for whatever reason, they are let go. What was already on its way when the recording began can still be in it, as with every participant.
 
@@ -643,6 +643,12 @@ key = "/etc/rtkd/bridge.key"
 ```
 
 Set the application's webhook to `url`. The audio stream comes to the same listener, under `url` followed by `/media/`. The credential is a Telnyx API key with the one bound use `send`: its `account` is the application's ID, a slash and the calling number, and its `gateway` is `wss://` and the host and port of `url`. The custodian streams a call nowhere else. `daemon.toml` needs the `[calls]` section any participant needs. On a [system install](#linux-system-install), which is what gives the bridge the custodian it needs, the installer places `rtkd` alone: put `rtk-calls-media` into a directory only root can write to, and name it as `component_directory` in the `[calls]` section of the service's own `daemon.toml`.
+
+The caller hears when they are muted or when the bridge can listen but cannot speak. Each participant without a current voice opt-in sees that the telephone cannot hear them.
+
+For Twilio use the Account SID as `workspace`, omit `public_key`, set the incoming voice webhook to POST to `url` and let the custodian use the Auth Token for `send` and `verify`. Use platform `voice`, account `<Account SID>/<calling number>`, the exact HTTPS callback as `gateway` and Twilio’s API origin. Give the bridge a directly reachable TLS listener on port 443. The bridge plays announcements with TwiML and only resumes after a fresh signed stream starts. See [provider profiles](../../docs/notes/calls-media.md).
+
+For spoken notices select platform `voice` and an E.164 target in `notify.add`. The credential needs the separate `notify` use. Bind a Telnyx TeXML application ID or Twilio Account SID and a calling number as above. The phone may play notices to voicemail. A notice reads the recipient’s own aliases and bucketed activity or the fixed secret placeholder, followed by its locator. No attachment to a call is needed.
 
 ## Authority service
 

@@ -205,6 +205,14 @@ async fn muting_and_leaving_do_not_wait_for_the_sequencer() {
     );
     assert!(asked.elapsed() < Duration::from_secs(5));
     assert_eq!(muted.awaiting, Some(Outcome::DurablyQueued));
+    let listed = completed(
+        b.call::<api_ops::CallList>(&PageRequest {
+            space: Some(t.space),
+            ..Default::default()
+        })
+        .await,
+    );
+    assert_eq!(listed.items[0].awaiting, Some(Outcome::DurablyQueued));
     assert_eq!(status(&b, &request).await.voice, CallVoice::Muted);
     drain(&a, &request).await;
     assert!(!hears_within(SILENCE, &b, &a, &request, t.b.device).await);

@@ -6471,6 +6471,7 @@ dependencies = [
  "rtk-testkit",
  "rtk-types",
  "serde",
+ "serde_bytes",
  "sframe",
  "str0m",
  "tempfile",

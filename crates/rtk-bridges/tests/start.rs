@@ -459,6 +459,10 @@ async fn a_user_with_an_enrolled_device_is_offered_a_direct_space_and_chooses_th
     let told = j.told("U-bob");
     assert_eq!(told.len(), said + 1);
     assert!(told[said].starts_with(NATIVE_OFFER), "{}", told[said]);
+    assert!(told[said].contains(&format!(
+        "rtk dm {} --notify slack TARGET HANDLE",
+        j.s.carol.principal
+    )));
     assert_eq!(j.counterpart(&j.s.carol).await, Default::default());
     // Keeping to the platform makes the pair that names the linked principal.
     j.talks("U-bob", &format!("{CAROL_HANDLE} here")).await;
@@ -1406,5 +1410,50 @@ fn retry_after_welcome_acceptance_does_not_send_it_twice() {
         let messages = j.read_by_the_bridge().await;
         assert_eq!(messages.iter().filter(|msg| matches!(msg, Dialogue::PairWelcome { registration, .. } if *registration == pair)).count(), 1);
         j.joined(&j.s.bob).await;
+    });
+}
+
+#[test]
+fn linking_after_join_offers_a_fresh_invitation_without_unlocking_the_old_pair() {
+    world::on_large_stack(|| async {
+        let _serial = SERIAL.lock().await;
+        let j = Journey::new().await;
+        j.talks("U-bob", CAROL_HANDLE).await;
+        let pair = j.joined(&j.s.carol).await;
+        let endpoint = &j.s.carol.endpoint;
+        let before = endpoint.space_info(pair).await.unwrap();
+        assert!(matches!(
+            before.kind,
+            rtk_sdk::SpaceKind::BridgedPair {
+                linked_principal: None,
+                ..
+            }
+        ));
+        let template = || j.s.world.pki.template(rtk_policy::SpaceTemplate::Direct);
+        assert!(
+            endpoint
+                .open_direct_from_bridged(pair, template())
+                .await
+                .is_err()
+        );
+        world::link_bob(&j.s).await;
+        let direct = until(endpoint, || async {
+            j.service.round().await;
+            endpoint
+                .open_direct_from_bridged(pair, template())
+                .await
+                .ok()
+        })
+        .await;
+        let rtk_sdk::DirectSpace::Proposed { space, invitation } = direct else {
+            panic!("fresh direct invitation")
+        };
+        assert_ne!(space, pair);
+        assert_eq!(invitation.statement.invitee, j.s.bob.principal);
+        assert!(endpoint.space_info(space).await.is_err());
+        let after = endpoint.space_info(pair).await.unwrap();
+        assert_eq!(after.kind, before.kind);
+        assert_eq!(after.members, before.members);
+        assert_eq!(after.epoch, before.epoch);
     });
 }

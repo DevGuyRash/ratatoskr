@@ -1,5 +1,5 @@
 //! Process drivers (PRD §6.14, §25 B4). A single bounded ComputePool job owns the RTC state
-//! at a time; all codec/DTLS/SFrame work runs there, off the Tokio executor. A pending IPC
+//! at a time; Opus/DTLS/SFrame work runs there, off the Tokio executor. A pending IPC
 //! read is pinned across UDP and timer events, so partial key frames cannot be cancelled.
 use crate::{
     Error,
@@ -46,10 +46,14 @@ struct State {
     audio: VecDeque<ReceivedAudio>,
     stats: Stats,
     role: Role,
+    video: crate::vp8::Codecs,
     recording: Option<crate::recording::Recording>,
 }
 impl State {
-    fn collect_media(&mut self, out: EndpointOutput) -> Vec<Datagram> {
+    fn collect_media(&mut self, out: EndpointOutput, now: Instant) -> Vec<Datagram> {
+        for frame in out.video {
+            self.video.receive(now, frame);
+        }
         if let Some(recording) = self.recording.as_mut() {
             for audio in &out.captured {
                 recording.write(audio);
@@ -78,11 +82,12 @@ impl State {
         match &mut self.engine {
             Engine::Empty => Ok(Vec::new()),
             Engine::Media(endpoint) => {
+                self.video.tick(endpoint, now);
                 let out = match self.voice {
                     Some(voice) => endpoint.tick(now, voice)?,
                     None => endpoint.tick_audio(now)?,
                 };
-                Ok(self.collect_media(out))
+                Ok(self.collect_media(out, now))
             }
             Engine::Forwarder(forwarder) => {
                 let out = forwarder.tick(now)?;
@@ -100,7 +105,7 @@ impl State {
             Engine::Empty => Ok(Vec::new()),
             Engine::Media(endpoint) => {
                 let out = endpoint.receive(now, source, bytes)?;
-                Ok(self.collect_media(out))
+                Ok(self.collect_media(out, now))
             }
             Engine::Forwarder(forwarder) => {
                 let out = forwarder.receive(now, source, bytes)?;
@@ -116,6 +121,13 @@ impl State {
     ) -> Result<(Response, Vec<Datagram>), Error> {
         let mut packets = Vec::new();
         let response = match command {
+            Command::Video(pixels) => {
+                let Engine::Media(endpoint) = &mut self.engine else {
+                    return Err(Error::PolicyDenied);
+                };
+                self.video.capture(endpoint, now, pixels)?;
+                Response::Ack
+            }
             Command::Audio(frame) => {
                 let Engine::Media(endpoint) = &mut self.engine else {
                     return Err(Error::PolicyDenied);
@@ -129,7 +141,10 @@ impl State {
                     return Err(Error::PolicyDenied);
                 }
                 match &mut self.engine {
-                    Engine::Media(endpoint) => endpoint.install_epoch(keys)?,
+                    Engine::Media(endpoint) => {
+                        endpoint.install_epoch(keys)?;
+                        self.video.reset();
+                    }
                     Engine::Empty => {
                         if self.keys.is_some() {
                             return Err(Error::Conflict);
@@ -154,7 +169,7 @@ impl State {
                     let local = local.ok_or(Error::Inactive)?;
                     let (endpoint, offer, out) =
                         Endpoint::new(keys, cap, mode, local, forwarder, now)?;
-                    packets = self.collect_media(out);
+                    packets = self.collect_media(out, now);
                     self.engine = Engine::Media(Box::new(endpoint));
                     Response::Ready {
                         local,
@@ -183,7 +198,7 @@ impl State {
                         return Err(Error::PolicyDenied);
                     };
                     let out = endpoint.accept_answer(&sdp, now)?;
-                    packets = self.collect_media(out);
+                    packets = self.collect_media(out, now);
                     Response::Ack
                 }
                 #[cfg(feature = "test-support")]
@@ -204,12 +219,33 @@ impl State {
                 Control::RecordingStatus => Response::Recording {
                     frames: self.recording.as_ref().ok_or(Error::Inactive)?.status()?,
                 },
+                Control::MuteSources(muted) => {
+                    let Engine::Media(endpoint) = &mut self.engine else {
+                        return Err(Error::PolicyDenied);
+                    };
+                    self.audio.retain(|frame| !muted.contains(&frame.sender));
+                    self.video.discard(&muted);
+                    endpoint.mute_sources(muted);
+                    Response::Ack
+                }
                 Control::SetMuted(muted) => {
                     let Engine::Media(endpoint) = &mut self.engine else {
                         return Err(Error::PolicyDenied);
                     };
+                    if muted {
+                        self.video.stop();
+                    }
                     endpoint.set_muted(muted);
                     Response::Ack
+                }
+                Control::ReadVideo => {
+                    let Engine::Media(endpoint) = &mut self.engine else {
+                        return Err(Error::PolicyDenied);
+                    };
+                    if !endpoint.video_enabled() {
+                        return Err(Error::VideoUnavailable);
+                    }
+                    Response::Video(self.video.read()?)
                 }
                 Control::ReadAudio => {
                     if !matches!(self.engine, Engine::Media(_)) {
@@ -252,6 +288,7 @@ impl State {
                     self.keys = None;
                     self.recording = None;
                     self.audio.clear();
+                    self.video.reset();
                     Response::Ack
                 }
             },
@@ -333,6 +370,7 @@ pub(crate) async fn run(
         audio: VecDeque::new(),
         stats: Stats::default(),
         role,
+        video: crate::vp8::Codecs::new(tokio::runtime::Handle::current()),
         recording: None,
     };
     // The socket, with the address that the others send to.
@@ -420,7 +458,7 @@ pub(crate) async fn run(
         };
         // The SFU rejects the key opcode before interpreting any secret-bearing
         // payload. It never constructs EpochKeys even for a hostile controller.
-        if role == Role::Forwarder && matches!(bytes.first(), Some(1 | 2)) {
+        if role == Role::Forwarder && matches!(bytes.first(), Some(1..=3)) {
             return Err(Error::PolicyDenied);
         }
         let command = Command::decode(&bytes)?;
@@ -519,6 +557,9 @@ async fn transmit(
             let _ = sleep_precisely(rest).await;
         }
     }
+    // One shared socket wait per batch. A burst of video must not consume
+    // a full voice interval per fragment when the socket is congested.
+    let deadline = tokio::time::Instant::now() + NETWORK_PAUSE;
     for packet in packets {
         let (socket, local) = socket.as_ref().ok_or(Error::Inactive)?;
         if *local != packet.source {
@@ -526,8 +567,8 @@ async fn transmit(
         }
         // A datagram the host cannot send is a lost datagram, as on any path: a network that
         // comes and goes, or one participant's unreachable address, never ends the process.
-        let _ = tokio::time::timeout(
-            NETWORK_PAUSE,
+        let _ = tokio::time::timeout_at(
+            deadline,
             socket.send_to(&packet.contents, packet.destination),
         )
         .await;

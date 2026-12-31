@@ -234,6 +234,41 @@ impl Notice {
 /// Validate the frozen notice at the outbound boundary. A caller can
 /// inspect the event and alias flag but cannot create a Notice this way.
 pub fn validate(bytes: &[u8]) -> Result<(Event, bool)> {
+    let notice = checked(bytes)?;
+    Ok((notice.event(), notice.has_sender_alias()))
+}
+
+/// Read the frozen fields on a telephone. Only the recipient’s own aliases enter the text.
+pub fn spoken(bytes: &[u8]) -> Result<String> {
+    Ok(match checked(bytes)?.0 {
+        Fields::Secret {
+            placeholder,
+            locator,
+        } => format!("{placeholder}. Locator {}", locator.as_str()),
+        Fields::Activity {
+            event,
+            space_alias,
+            count,
+            locator,
+            sender_alias,
+        } => {
+            let count = match count {
+                CountBucket::One => "one",
+                CountBucket::TwoToFive => "two to five",
+                CountBucket::SixToTwenty => "six to twenty",
+                CountBucket::More => "more than twenty",
+            };
+            let sender = sender_alias.map_or_else(String::new, |s| format!(" From {s}."));
+            format!(
+                "Ratatoskr. {} in {space_alias}. Count {count}.{sender} Locator {}",
+                event.as_str(),
+                locator.as_str()
+            )
+        }
+    })
+}
+
+fn checked(bytes: &[u8]) -> Result<Notice> {
     if bytes.len() > MAX_NOTICE_BYTES {
         return Err(Error::malformed());
     }
@@ -264,5 +299,5 @@ pub fn validate(bytes: &[u8]) -> Result<(Event, bool)> {
     if notice.bytes()? != bytes {
         return Err(Error::malformed());
     }
-    Ok((notice.event(), notice.has_sender_alias()))
+    Ok(notice)
 }

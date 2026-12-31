@@ -846,8 +846,9 @@ async fn dispatch_scoped(
         NotifyAdd | NotifyRemove | NotifyList => {
             apart(move || notify::dispatch(operation, request, context))
         }
-        CallList | CallMediaStatus | CallAudioWrite | CallAudioRead | CallStart | CallJoin
-        | CallLeave | CallEnd | CallMute | CallRecord | CallSetSpeakingMode => {
+        CallList | CallMediaStatus | CallAudioWrite | CallAudioRead | CallVideoWrite
+        | CallVideoRead | CallSpeechRead | CallStart | CallJoin | CallLeave | CallEnd
+        | CallMute | CallRecord | CallSetSpeakingMode => {
             apart(move || call::dispatch(operation, request, context))
         }
         BlobWrite | BlobRead | BlobRemove | BundleExport | BundleImport => {

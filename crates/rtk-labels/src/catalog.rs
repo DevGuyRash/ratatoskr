@@ -126,7 +126,7 @@ pub const HOST_VISIBLE_METADATA: &[&str] = &[
     "Burn notices: sequence number, header digest, trigger class of every burned message (§8.5).",
     "Link records and every fetch or redemption of a link (time, IP address, user agent), and the registry of broker-emitted webhooks including their sink URLs.",
     "Join requests to Listed and Unlisted spaces: who asked to join which space, and when (§13.9).",
-    "For calls: which devices are connected to the media forwarder, packet timing and sizes, and, where a space enables it, speaking activity (§6.14).",
+    "For calls: which devices are connected to the media forwarder, packet timing and sizes, and, where a space enables visible mode, speaking activity and video stream sizes and times (§6.14).",
     "Any consent rule a principal chose to have the broker enforce (§12.9).",
     "Connection IP addresses and session timing, except for unauthenticated reads made through an oblivious relay (§5).",
 ];

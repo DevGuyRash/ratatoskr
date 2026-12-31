@@ -156,7 +156,7 @@ fn platform(name: &str) -> Result<(&'static str, OutboundKind)> {
         "teams" => ("Microsoft Teams", BridgeChat),
         // A call is heard by whoever carries it, and the label names them (§6.14).
         "voice" => (
-            "Phone calls through Telnyx and the telephone carriers",
+            "Phone calls through Telnyx and the telephone carriers, or Twilio and the telephone carriers",
             BridgePhone,
         ),
         "matrix" => ("Matrix", BridgeChat),

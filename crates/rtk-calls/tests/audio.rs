@@ -36,6 +36,25 @@ fn cbr_speech_silence_and_pcm_ipc_have_fixed_sizes() {
     }
 }
 
+#[test]
+fn full_video_frames_and_an_independent_stop_fit_local_ipc() {
+    use rtk_calls::video::Picture;
+    let mut bytes = vec![3];
+    assert!(Command::decode(&bytes).is_ok());
+    bytes.resize(345_601, 127);
+    let command = Command::decode(&bytes).unwrap();
+    assert_eq!(&*command.encode().unwrap(), &bytes);
+    let frame = Picture {
+        sender: rtk_types::DeviceId::from_bytes([3; 16]),
+        timestamp: 90000,
+        pixels: vec![235; 345600],
+    };
+    let reply = Response::Video(vec![frame.clone(); 2]).encode().unwrap();
+    assert!(
+        matches!(Response::decode(&reply),Ok(Response::Video(p)) if p.len()==2 && p[1].pixels==frame.pixels)
+    );
+    assert!(Response::Video(vec![frame; 3]).encode().is_err());
+}
 proptest! {
     #[test]
     fn hostile_opus_packets_never_escape_the_decoder(bytes in prop::collection::vec(any::<u8>(), 80)) {
@@ -43,6 +62,12 @@ proptest! {
         if let Ok(frame) = decoder.decode(&bytes) {
             prop_assert_eq!(frame.samples().len(), 960);
         }
+    }
+    #[test]
+    fn only_a_whole_picture_is_accepted(length in 0usize..700_000) {
+        let mut input = vec![3];
+        input.resize(1 + length, 7);
+        prop_assert_eq!(Command::decode(&input).is_ok(), length == 0 || length == 345_600);
     }
     #[test]
     fn hostile_audio_ipc_is_bounded(bytes in prop::collection::vec(any::<u8>(), 0..4096)) {

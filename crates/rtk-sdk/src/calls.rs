@@ -53,7 +53,7 @@ pub enum CallCommand {
         id: CallId,
         forwarder: SocketAddr,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        forwarded_by: Option<OperatingParty>,
+        forwarded_by: Option<Box<rtk_calls::service::Logging>>,
         bandwidth: Bandwidth,
         mode: SpeakingMode,
     },
@@ -183,7 +183,7 @@ pub fn announcement(payload: &Payload) -> Option<Cow<'static, str>> {
             forwarded_by: Some(operator),
             ..
         } => format!(
-            "started a call that {operator} forwards: they see which devices join, their network addresses and when they send, and hear nothing"
+            "started a call that {} forwards: they see which devices join, their network addresses and when they send, and hear nothing. {}", operator.operator(), operator.description()
         )
         .into(),
         CallCommand::Start { .. } => "started a call".into(),
@@ -236,10 +236,10 @@ pub struct CallSession {
     pub announcement: MessageRef,
     pub call: Call,
     pub forwarder: SocketAddr,
-    /// Who runs the forwarder, by the starter's word, if the starter's own daemon does not. They
+    /// Who runs the forwarder, by its signed statement, if the starter's own daemon does not. They
     /// see who connects, from where and when packets flow (§3.7).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub forwarded_by: Option<OperatingParty>,
+    pub forwarded_by: Option<Box<rtk_calls::service::Logging>>,
     pub thread: ThreadId,
     pub offers: BTreeMap<DeviceId, Sdp>,
     pub answers: BTreeMap<DeviceId, Sdp>,
@@ -568,6 +568,9 @@ fn apply(
             bandwidth,
             mode,
         } => {
+            if let Some(logging) = &forwarded_by {
+                logging.verify(forwarder.ip()).map_err(error)?;
+            }
             if forwarder.port() == 0
                 || forwarder.ip().is_unspecified()
                 || forwarder.ip().is_multicast()
@@ -761,7 +764,16 @@ fn apply(
                     {
                         return Err(Outcome::PolicyDenied.into());
                     }
-                    let heard_by = carrier(ctx, space, device)?;
+                    let provider = if caller.starts_with("voice:AC") {
+                        "Twilio"
+                    } else {
+                        "Telnyx"
+                    };
+                    let heard_by = format!(
+                        "{} for this call. {}",
+                        provider,
+                        carrier(ctx, space, device)?
+                    );
                     state.phones.insert(device, CallPhone { caller, heard_by });
                 }
                 CallCommand::Mute {
@@ -838,6 +850,39 @@ fn carrier(ctx: &Ctx<'_>, space: SpaceId, device: DeviceId) -> Result<String> {
             _ => None,
         })
         .ok_or(Outcome::PolicyDenied.into())
+}
+
+/// Local explanation only. Never persist this member-specific text in shared state.
+fn explain_phones(ctx: &mut Ctx<'_>, mut state: CallSession) -> Result<CallSession> {
+    if !state.phones.is_empty() {
+        let space = state.call.space();
+        let me = ctx.principal()?;
+        let roster = space::shown_roster(ctx, space)?;
+        let attachments = crate::bridge_approval::standing(ctx, space)?;
+        for (device, phone) in &mut state.phones {
+            let registration = roster
+                .iter()
+                .find(|m| m.device == *device)
+                .and_then(|member| {
+                    attachments
+                        .iter()
+                        .map(|row| &row.attachment)
+                        .find(|a| a.bridge == member.principal && a.platform == "voice")
+                        .map(|a| a.registration)
+                });
+            let allowed = match registration {
+                Some(id) => crate::bridge_support::phone_speakers(ctx, space, id, [me].into())?
+                    .contains(&me),
+                None => false,
+            };
+            if !allowed {
+                phone.heard_by.push_str(
+                    ". This telephone cannot hear you without your current voice opt-in.",
+                );
+            }
+        }
+    }
+    Ok(state)
 }
 
 /// What the human confirms: this call, this recorder and this local destination.
@@ -1275,6 +1320,7 @@ impl Endpoint {
                 ..
             } = &command
             {
+                let operator = operator.operator();
                 let prepared: Option<(CallId, OperatingParty)> =
                     ctx.tx.get(FORWARDING, space.as_bytes())?;
                 if prepared
@@ -1361,13 +1407,55 @@ impl Endpoint {
         .await
     }
 
+    /// Authorize agent playback for one unambiguous hosted speech recipient (§6.14, §7.5).
+    pub async fn authorize_call_speech(
+        &self,
+        announcement: MessageRef,
+        provider: String,
+    ) -> Result<()> {
+        use rtk_labels::inventory::{DestinationKind, Placement};
+        self.run(move |ctx| {
+            let space = announcement.space;
+            reference(&load(ctx.tx, space)?, announcement)?;
+            require_released(ctx, space)?;
+            let declarations = crate::egress::declarations(ctx, space)?;
+            let mut matches = declarations
+                .iter()
+                .map(|d| d.declaration())
+                .filter(|d| d.device == ctx.inner.device)
+                .flat_map(|d| &d.destinations)
+                .filter(|d| {
+                    d.name == provider
+                        && matches!(d.placement, Placement::Service { .. })
+                        && matches!(
+                            d.kind,
+                            DestinationKind::ModelProvider {
+                                speech_or_realtime: true,
+                                ..
+                            }
+                        )
+                });
+            let Some(target) = matches.next().filter(|_| matches.next().is_none()) else {
+                rtk_env::log::note!(
+                    Refused,
+                    rtk_env::log::Step::Media,
+                    "speech recipient missing or ambiguous",
+                    declared = false
+                );
+                return Err(Outcome::PolicyDenied.into());
+            };
+            crate::egress::authorize(ctx, space, target.id)
+        })
+        .await
+    }
+
     /// The call `announcement` names, as this member derives it.
     pub async fn call_session(&self, announcement: MessageRef) -> Result<CallSession> {
         self.run(move |ctx| {
             ready(ctx, announcement.space)?;
             let state = load(ctx.tx, announcement.space)?;
             reference(&state, announcement)?;
-            Ok(state)
+            explain_phones(ctx, state)
         })
         .await
     }
@@ -1463,7 +1551,9 @@ impl Endpoint {
                 .into_iter()
                 .filter_map(|key| {
                     let space = SpaceId::from_bytes(key.as_slice().try_into().ok()?);
-                    let state = readable(ctx, space).and_then(|()| load(ctx.tx, space));
+                    let state = readable(ctx, space)
+                        .and_then(|()| load(ctx.tx, space))
+                        .and_then(|s| explain_phones(ctx, s));
                     Some((space, state))
                 })
                 .collect())

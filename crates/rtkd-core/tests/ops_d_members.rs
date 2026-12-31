@@ -1502,7 +1502,12 @@ async fn preflight_is_read_only_and_unknown_consent_and_read_rights_are_preserve
         })
         .await,
     );
-    assert!(consent.detail.is_some());
+    assert!(
+        consent.detail.as_ref().unwrap()["consent"]["derivative_enforcement"]
+            .as_str()
+            .unwrap()
+            .contains("advisory at X0")
+    );
     assert_eq!(
         consent.detail.as_ref().unwrap()["consent"]["principal"],
         serde_json::json!(team.alice.principal)
@@ -1722,6 +1727,15 @@ async fn the_sender_can_explain_a_delayed_wake_before_dispatch() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cross_post_needs_a_scoped_export_grant_and_a_bound_human_approval() {
+    approved_copy(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_an_explicit_separately_approved_export_outlives_source_burn() {
+    approved_copy(true).await;
+}
+
+async fn approved_copy(separate_export: bool) {
     let team = Team::new().await;
     let destination = team
         .alice
@@ -1753,6 +1767,7 @@ async fn cross_post_needs_a_scoped_export_grant_and_a_bound_human_approval() {
     team.settle().await;
     let (a, b) = team.sockets().await;
     let input = MessageCopyRequest {
+        separate_export,
         sources: vec![source],
         destination,
         thread: Some(destination_info.main_thread),
@@ -1817,6 +1832,10 @@ async fn cross_post_needs_a_scoped_export_grant_and_a_bound_human_approval() {
         .await
         .unwrap();
     let rendered = team.alice.endpoint.proposal(proposal).await.unwrap();
+    assert_eq!(
+        rendered.text.contains("may outlive the source"),
+        separate_export
+    );
     let confirmation = team
         .alice
         .endpoint
@@ -1928,6 +1947,27 @@ async fn cross_post_needs_a_scoped_export_grant_and_a_bound_human_approval() {
     assert!(
         matches!(&content.payloads[0], Payload::Text(text) if text.text == "explicitly selected source")
     );
+    assert_eq!(
+        content.manifest.statement.selection.separate_export,
+        separate_export
+    );
+    assert_eq!(
+        content.manifest.statement.binding.is_none(),
+        separate_export
+    );
+    if separate_export {
+        assert!(content.manifest.statement.declassified);
+        let request = team.alice.endpoint.request_burn(source).await.unwrap();
+        team.a.burn(request).await.unwrap();
+        eventually(&team.bob.endpoint, || async {
+            team.bob.endpoint.body(source).await.is_err()
+        })
+        .await;
+        let kept = team.bob.endpoint.derived_content(copy).await.unwrap();
+        assert!(
+            matches!(&kept.payloads[0], Payload::Text(text) if text.text == "explicitly selected source")
+        );
+    }
     a.close().await;
     b.close().await;
     close_broker_client(team.a).await;
@@ -2105,6 +2145,7 @@ async fn transparent_copy(moderator: bool, reader: bool, direct: bool) {
             .unwrap();
         team.a.wait_accepted(id, WAIT).await.unwrap();
         let input = MessageCopyRequest {
+            separate_export: false,
             sources: vec![message],
             destination: forum,
             thread: Some(destination.main_thread),
@@ -2158,6 +2199,7 @@ async fn transparent_copy(moderator: bool, reader: bool, direct: bool) {
     let id = team.alice.endpoint.send(state).await.unwrap();
     team.a.wait_accepted(id, WAIT).await.unwrap();
     let state = MessageCopyRequest {
+        separate_export: false,
         sources: vec![team.alice.endpoint.sent_ref(id).await.unwrap()],
         idempotency_key: RequestId::from_bytes([130; 16]),
         ..input.clone()

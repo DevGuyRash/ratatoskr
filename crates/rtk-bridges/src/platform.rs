@@ -156,10 +156,8 @@ impl Milestones {
         // Notify milestones ship first and never wait on an ingest/mirror milestone; ingest/mirror
         // follows in the same order (PRD §25 E3). So no ingest/mirror record is accepted until
         // the first wave's whole notify stream has shipped.
-        // A telephone call carries no notice, so voice has no notify milestone: SMS serves phones.
         if record.stage == Stage::IngestMirror
-            && ((record.platform != Platform::Voice
-                && !self.has(record.platform, Stage::NotifyEgress))
+            && (!self.has(record.platform, Stage::NotifyEgress)
                 || Platform::FIRST_WAVE
                     .iter()
                     .any(|platform| !self.has(*platform, Stage::NotifyEgress)))

@@ -61,6 +61,7 @@ const BURNS: &str = "derived-copy-burns";
 /// A copy or its provenance arriving after a verified source burn, until the end of this item.
 const LATE: &str = "late-copy-burn";
 const MANIFEST: &str = "projection-manifest";
+const SEPARATE_EXPORT: &str = "approved-separate-export";
 /// The control that tells the members of a transparent space where a copy in it came from: the
 /// signed statement the copy itself only gives without its source. Controls stay sealed there.
 pub(crate) const PROVENANCE_CONTROL: &str = "rtk-sdk.copy-provenance";
@@ -2115,12 +2116,56 @@ pub(crate) fn held_manifest(
 }
 
 fn check_selection(plan: &ExportSelection) -> Result<()> {
-    if plan.sources.is_empty()
+    if (plan.separate_export && plan.projection)
+        || plan.sources.is_empty()
         || plan.sources.len() > 64
         || plan.selection_rule.len() > 1024
         || plan.audience.len() > 1024
     {
         return Err(Outcome::Malformed.into());
+    }
+    Ok(())
+}
+
+/// Both broad fork rights and destination-specific grants obey the device floors (§12.6).
+pub(crate) fn export_floor(
+    ctx: &Ctx<'_>,
+    record: &crate::space::SpaceRecord,
+    project: bool,
+    declassify: bool,
+) -> Result<()> {
+    let me = ctx.principal()?;
+    let device = ctx.inner.device;
+    let mut rights = BTreeSet::new();
+    if project {
+        rights.insert(rtk_policy::Right::new("project")?);
+    }
+    if declassify {
+        rights.insert(rtk_policy::Right::new("declassify")?);
+    }
+    if record.policy.kind == crate::SpaceKind::Group {
+        crate::posture::floor(
+            ctx.tx,
+            ctx.now,
+            &ctx.inner.trust,
+            &record.policy.policy,
+            me,
+            device,
+            &rights,
+        )?;
+    }
+    if let Some(rules) = record.policy.rules(me) {
+        let member = crate::authority::device_member(ctx, me, device, &rules)?.unwrap_or_default();
+        if !rules.minimums.permits(&rights, &member) {
+            rtk_env::log::note!(
+                Refused,
+                rtk_env::log::Step::Disclosure,
+                "export device below source enforcement minimum",
+                project = project,
+                declassify = declassify
+            );
+            return Err(Outcome::PolicyDenied.into());
+        }
     }
     Ok(())
 }
@@ -2389,6 +2434,47 @@ pub(crate) fn disclose_object_locally<A: serde::Serialize, T: serde::Serialize>(
     )
 }
 
+/// A projection is a destination even when it does not weaken the source label (§7.9).
+fn declare_projection(
+    ctx: &mut Ctx<'_>,
+    source: SpaceId,
+    destination: SpaceId,
+    id: OutboxId,
+) -> Result<()> {
+    use rtk_labels::inventory::{Destination, DestinationId, DestinationKind, Placement};
+    let mut target = Destination {
+        id: DestinationId([0; 16]),
+        name: format!("projection to {destination}"),
+        kind: DestinationKind::Projection { space: destination },
+        // The projecting device re-encrypts locally. The manifest and the ledger
+        // separately account for the host's access to the destination group.
+        placement: Placement::EndpointLocal,
+    };
+    target.id = target
+        .expected_id()
+        .map_err(|error| SdkError::from(error.outcome()))?;
+    let key = target.id;
+    let publication = crate::gateway_inventory::edit_destination(ctx, source, target, true)?;
+    ctx.tx
+        .put(PROJECTION_DECLARATION, &id.0, &(source, key, publication))?;
+    rtk_env::log::note!(
+        Change,
+        rtk_env::log::Step::Disclosure,
+        "projection awaiting source declaration",
+        from = false,
+        to = true,
+        publication_queued = publication.is_some()
+    );
+    Ok(())
+}
+
+pub(crate) const PROJECTION_DECLARATION: &str = "projection-declaration";
+pub(crate) type Declaration = (
+    SpaceId,
+    rtk_labels::inventory::DestinationId,
+    Option<OutboxId>,
+);
+
 pub(crate) fn seed_fork(
     ctx: &mut Ctx<'_>,
     sources: Vec<MessageRef>,
@@ -2402,6 +2488,7 @@ pub(crate) fn seed_fork(
     let mut last = None;
     for (source, sources) in groups {
         let plan = ExportSelection {
+            separate_export: false,
             sources,
             destination,
             thread,
@@ -2409,70 +2496,101 @@ pub(crate) fn seed_fork(
             audience: BTreeSet::from([ctx.principal()?]),
             projection: true,
         };
-        let (payloads, manifest) = prepare(ctx, &plan, true, true)?;
-        let has_attachments = !manifest.attachments.is_empty();
-        let carrier = if manifest.declassified {
-            // This E1 projection queues local state atomically. Its actual signed attempt
-            // and intent commit before any queued ciphertext can leave for the other group.
-            let expiry = if manifest.host_operated {
-                None
-            } else {
-                // Recheck the same retention interval against the journaled start time.
-                let start = ctx
-                    .disclosures
-                    .acknowledged
-                    .as_ref()
-                    .and_then(|events| events.front())
-                    .map_or(ctx.now, |(event, _)| event.record().statement.time);
-                manifest
-                    .retention
-                    .ceiling()
-                    .map(|ceiling| start.saturating_add(ceiling))
-            };
-            Some(disclose_locally(
-                ctx,
-                LocalDisclosure {
-                    space: source,
-                    path: DisclosurePath::Projection,
-                    recipient_class: RecipientClass::NamedSink,
-                    host_operated: manifest.host_operated,
-                    expiry,
-                    operation: "projection",
-                },
-                &plan,
-                &destination,
-            )?)
-        } else {
-            None
-        };
         ctx.tx.put(
             "fork-source-selection",
             &rtk_codec::to_vec(&(destination, source))?,
             &plan,
         )?;
-        let burn = manifest.burn.clone();
-        let binding = manifest.binding.ok_or(Outcome::Malformed)?;
-        let event = rtk_types::RequestId::from_bytes(ctx.random()).to_string();
-        let copy = carry(ctx, manifest, payloads, source, event)?;
-        let mut compose = Compose::new(destination, thread, Payload::External(copy));
-        bind_burn(binding, &mut compose, &plan.sources)?;
-        compose.inherit(burn);
-        let id = crate::outbox::queue(ctx, compose)?;
-        if has_attachments {
-            // The draft cannot be encrypted or sent until its independently keyed blobs
-            // exist in the destination. This hold survives publication and process restart.
-            ctx.tx
-                .put(FORK_ATTACHMENTS, &fork_attachment_key(destination, id), &id)?;
-        }
-        if let Some(carrier) = carrier {
-            ctx.tx.put("fork-disclosure-carrier", &id.0, &carrier)?;
-        }
-        for source in &plan.sources {
-            track_draft(ctx, id, *source)?;
-        }
-        last = Some(id);
+        last = Some(queue_seed(ctx, plan, true)?);
     }
     last.ok_or_else(|| Outcome::Malformed.into())
+}
+
+/// Admission widens the audience. Only a scoped grant over that exact roster permits a
+/// fresh copy (§7.9, §13.5). Never give a newcomer the keys of a previous epoch.
+pub(crate) fn projection_guest(
+    ctx: &mut Ctx<'_>,
+    link: rtk_types::LinkId,
+    candidate: Option<&rtk_proto::DeviceCertificate>,
+) -> Result<()> {
+    let Some(mut plan) = crate::links::projection_seed(ctx, link)? else {
+        return Ok(());
+    };
+    plan.audience = crate::space::roster(ctx, plan.destination)?
+        .into_iter()
+        .map(|device| device.principal)
+        .collect();
+    if let Some(guest) = candidate {
+        plan.audience.insert(guest.principal);
+        prepare_for(ctx, &plan, true, false, Some(guest))?;
+    } else {
+        queue_seed(ctx, plan, false)?;
+    }
+    Ok(())
+}
+
+fn queue_seed(ctx: &mut Ctx<'_>, plan: ExportSelection, new_fork: bool) -> Result<OutboxId> {
+    let source = plan.sources.first().ok_or(Outcome::Malformed)?.space;
+    let destination = plan.destination;
+    let thread = plan.thread;
+    let (payloads, manifest) = prepare(ctx, &plan, true, new_fork)?;
+    let has_attachments = !manifest.attachments.is_empty();
+    let carrier = {
+        // This E1 projection queues local state atomically. Its actual signed attempt
+        // and intent commit before any queued ciphertext can leave for the other group.
+        let expiry = if manifest.host_operated {
+            None
+        } else {
+            // A retry must bind the same expiry to the acknowledged disclosure.
+            let start = ctx
+                .disclosures
+                .acknowledged
+                .as_ref()
+                .and_then(|events| events.front())
+                .map_or(ctx.now, |(event, _)| event.record().statement.time);
+            manifest
+                .retention
+                .ceiling()
+                .map(|ceiling| start.saturating_add(ceiling))
+        };
+        disclose_object_locally(
+            ctx,
+            LocalDisclosure {
+                space: source,
+                path: DisclosurePath::Projection,
+                recipient_class: RecipientClass::NamedSink,
+                host_operated: manifest.host_operated,
+                expiry,
+                operation: "projection",
+            },
+            match plan.sources.as_slice() {
+                [one] => DisclosedObject::Message(*one),
+                _ => DisclosedObject::Space,
+            },
+            &plan,
+            &destination,
+        )?
+    };
+    let burn = manifest.burn.clone();
+    let binding = manifest.binding.ok_or(Outcome::Malformed)?;
+    let event = rtk_types::RequestId::from_bytes(ctx.random()).to_string();
+    let copy = carry(ctx, manifest, payloads, source, event)?;
+    let mut compose = Compose::new(destination, thread, Payload::External(copy));
+    bind_burn(binding, &mut compose, &plan.sources)?;
+    compose.inherit(burn);
+    let id = crate::outbox::queue(ctx, compose)?;
+    if has_attachments {
+        // The draft cannot be encrypted or sent until its independently keyed blobs
+        // exist in the destination. This hold survives publication and process restart.
+        ctx.tx
+            .put(FORK_ATTACHMENTS, &fork_attachment_key(destination, id), &id)?;
+    }
+    ctx.tx.put("fork-disclosure-carrier", &id.0, &carrier)?;
+    declare_projection(ctx, source, destination, id)?;
+    for source in &plan.sources {
+        track_draft(ctx, id, *source)?;
+    }
+    Ok(id)
 }
 
 // Two drafts can have identical public statements, including the timestamp.
@@ -2661,6 +2779,16 @@ fn attribute(
     let sources = &manifest.statement.selection.sources;
     let key = seq_key(reference.space, reference.seq);
     let header = crate::receive::held(ctx.tx, reference)?.header.statement;
+    if manifest.statement.selection.separate_export {
+        if !manifest.statement.declassified
+            || manifest.statement.selection.projection
+            || manifest.statement.binding.is_some()
+            || header.claimed_state_change.is_some()
+        {
+            return Err(Outcome::Malformed.into());
+        }
+        return ctx.tx.put(MANIFEST, &key, manifest);
+    }
     if !matches!(
         header.claimed_state_change,
         Some(rtk_proto::StateChange::FollowBurn { .. })
@@ -2766,6 +2894,16 @@ fn prepare(
     with_attachments: bool,
     new_fork: bool,
 ) -> Result<(Vec<Payload>, ProjectionManifest)> {
+    prepare_for(ctx, plan, with_attachments, new_fork, None)
+}
+
+fn prepare_for(
+    ctx: &mut Ctx<'_>,
+    plan: &ExportSelection,
+    with_attachments: bool,
+    new_fork: bool,
+    candidate: Option<&rtk_proto::DeviceCertificate>,
+) -> Result<(Vec<Payload>, ProjectionManifest)> {
     check_selection(plan)?;
     let source = plan.sources[0].space;
     if source == plan.destination || plan.sources.iter().any(|m| m.space != source) {
@@ -2802,7 +2940,9 @@ fn prepare(
         destination_label,
         &plan.audience,
     )?;
-    let members = crate::space::roster(ctx, plan.destination)?;
+    export_floor(ctx, &record, plan.projection, !new_fork || weaker)?;
+    let mut members = crate::space::roster(ctx, plan.destination)?;
+    members.extend(candidate.cloned());
     // A third party's relationship to the source operator needs the operator inventory
     // supplied by the service assembler. Unknown provenance cannot be asserted independent.
     if members
@@ -2959,7 +3099,12 @@ fn prepare(
         });
     }
     let at = rtk_retention::derivatives::made_at(&classes, ctx.now);
-    let (triggers, retention) = rtk_retention::derivatives::inherit(&classes, at)?;
+    let (triggers, retention) = if plan.separate_export {
+        let envelope = crate::space_management::thread_envelope(ctx.tx, &dest, plan.thread)?;
+        (rtk_types::BurnClass::default(), envelope.retention)
+    } else {
+        rtk_retention::derivatives::inherit(&classes, at)?
+    };
     if retention
         .ceiling()
         .is_some_and(|c| dest.policy.retention_floor > c)
@@ -2977,14 +3122,34 @@ fn prepare(
         hide_until_floor: false,
     };
     rtk_retention::policy::check_send(&dest.policy.envelope()?, &burn, at)?;
-    let binding = rtk_proto::ProjectionBinding {
-        salt: ctx.random(),
-        opening: ctx.random(),
-        sequencer: crate::sequencer::key(ctx, source)?,
+    let binding = if plan.separate_export {
+        None
+    } else {
+        Some(rtk_proto::ProjectionBinding {
+            salt: ctx.random(),
+            opening: ctx.random(),
+            sequencer: crate::sequencer::key(ctx, source)?,
+        })
     };
-    let manifest = ProjectionManifest { binding:Some(binding), selection: plan.clone(), projector: ctx.inner.device, source_policy: record.policy.generation, destination_policy: dest.policy.generation, retention, burn,
-        at: ctx.now, content_digest: rtk_proto::tagged_digest("ratatoskr.sdk.derivative-content", &payloads)?, attachments, declassified: weaker, host_operated,
-        limitation: "The projector is a declassification authority. Recipients cannot detect leaks of excluded source content.".into() };
+    let manifest = ProjectionManifest {
+        binding,
+        selection: plan.clone(),
+        projector: ctx.inner.device,
+        source_policy: record.policy.generation,
+        destination_policy: dest.policy.generation,
+        retention,
+        burn,
+        at: ctx.now,
+        content_digest: rtk_proto::tagged_digest("ratatoskr.sdk.derivative-content", &payloads)?,
+        attachments,
+        declassified: weaker || plan.separate_export,
+        host_operated,
+        limitation: if plan.separate_export {
+            "Separate export. Source expiry and burn do not erase this copy.".into()
+        } else {
+            "The projector is a declassification authority. Recipients cannot detect leaks of excluded source content.".into()
+        },
+    };
     Ok((payloads, manifest))
 }
 
@@ -3066,12 +3231,32 @@ impl ExternalSystem for ExportSystem {
                 let retained = manifest.retention;
                 let mut burn = manifest.burn.clone();
                 let event = permit.effect.to_string();
-                let binding = manifest.binding.ok_or(Outcome::Malformed)?;
+                let binding = manifest.binding;
                 let copy = carry(ctx, manifest, payloads, permit.space, event)?;
                 let mut compose =
                     Compose::new(plan.destination, plan.thread, Payload::External(copy));
                 compose.attachments = attachments;
-                bind_burn(binding, &mut compose, &plan.sources)?;
+                if plan.separate_export {
+                    if op != "cross-post" || plan.projection {
+                        return Err(Outcome::PolicyDenied.into());
+                    }
+                    // This is a new object. Its signed manifest preserves provenance.
+                    // Queued drafts still die with their sources before release.
+                    rtk_env::log::note!(
+                        Change,
+                        rtk_env::log::Step::Disclosure,
+                        "approved export follows destination lifetime",
+                        from = false,
+                        to = true,
+                        sources = plan.sources.len()
+                    );
+                } else {
+                    bind_burn(
+                        binding.ok_or(Outcome::Malformed)?,
+                        &mut compose,
+                        &plan.sources,
+                    )?;
+                }
                 compose.retention = Some(retained);
                 // Retention ceilings become absolute inherited triggers so waiting in the outbox
                 // cannot reset the source's lifetime.
@@ -3083,6 +3268,12 @@ impl ExternalSystem for ExportSystem {
                 }
                 compose.inherit(burn);
                 let id = crate::outbox::queue(ctx, compose)?;
+                if plan.projection {
+                    declare_projection(ctx, permit.space, plan.destination, id)?;
+                }
+                if plan.separate_export {
+                    ctx.tx.put(SEPARATE_EXPORT, &id.0, &permit.effect)?;
+                }
                 ctx.tx.put(EXPORTED, &permit.ext_key.0, &id)?;
                 for source in &plan.sources {
                     track_draft(ctx, id, *source)?;
@@ -3291,7 +3482,11 @@ pub(crate) fn source_spaces(ctx: &Ctx<'_>, body: &SealedBody) -> Result<BTreeSet
         .iter()
         .map(|source| source.space)
         .collect();
-    if let Some((copy, event)) = unnamed(body)? {
+    if let Payload::External(value) = &body.payload
+        && value.source.starts_with(rtk_delivery::UNNAMED_SOURCE)
+    {
+        let copy = DerivedContent::decode(&value.content)?;
+        let event = &value.event_id;
         let full = full_statement(ctx, &copy, event)?;
         spaces.extend(
             full.statement
@@ -4341,6 +4536,20 @@ pub(crate) fn send_check(ctx: &mut Ctx<'_>, id: OutboxId, payload: &Payload) -> 
             }
         };
     }
+    if let Payload::External(value) = payload
+        && value.source.starts_with(rtk_delivery::UNNAMED_SOURCE)
+        && DerivedContent::decode(&value.content)?
+            .manifest
+            .statement
+            .selection
+            .separate_export
+        && ctx
+            .tx
+            .get::<rtk_types::EffectId>(SEPARATE_EXPORT, &id.0)?
+            .is_none_or(|effect| effect.to_string() != value.event_id)
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
     check_export(ctx, payload)
 }
 
@@ -4368,6 +4577,7 @@ pub(crate) fn check_export(ctx: &mut Ctx<'_>, payload: &Payload) -> Result<()> {
     if current.source_policy != old.source_policy
         || current.destination_policy != old.destination_policy
         || current.host_operated != old.host_operated
+        || (plan.separate_export && (current.retention != old.retention || !old.declassified))
         || rtk_proto::tagged_digest("ratatoskr.sdk.derivative-content", &payloads)?
             != old.content_digest
     {
