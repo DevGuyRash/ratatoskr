@@ -457,6 +457,92 @@ async fn a_bridge_opt_in_is_withdrawn_from_one_thread() {
     new.close().await;
 }
 
+/// What an operator allows at most for copies of its agent's messages narrows what the agent published
+/// and what its next messages say, and withholds its bridges. No controller opens it meanwhile. Without
+/// the ceiling the narrower decision stays until a controller signs a wider one (§12.9).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_operators_ceiling_on_copies_closes_what_was_open() {
+    use rtk_types::HasOutcome;
+    let new = NewPhone::after(541, 1).await;
+    let space = new.space;
+    let bob = &new.bob.endpoint;
+    let named = || {
+        vec![rtk_sdk::BridgeCandidate::new(
+            BRIDGE,
+            "slack".into(),
+            "acme",
+        )]
+    };
+    let seen = async |reader: &Member, author| {
+        let held = reader.endpoint.consent_projections(space, [author].into());
+        let held = held.await.unwrap();
+        held.fresh(
+            author,
+            space,
+            reader.endpoint.now(),
+            rtk_types::defaults::CONSENT_FRESHNESS,
+        )
+        .map(|held| (held.value, held.names_a_bridge()))
+    };
+    let opted = bob.sync_bridge_consent(space, named()).await.unwrap();
+    let opted = opted.expect("the opt-in");
+    new.b.wait_accepted(opted, WAIT).await.unwrap();
+    eventually(&new.alice.endpoint, || async {
+        seen(&new.alice, new.bob.principal).await == Some((DerivativeValue::Allow, true))
+    })
+    .await;
+
+    let before = bob.agent_policy().await.unwrap().unwrap_or_default();
+    let ceiling = rtk_policy::AgentConsentPolicy {
+        derivatives: Some(DerivativeValue::WithinSpace),
+        bridge_platforms: Some(["matrix".to_owned()].into()),
+        ..before.clone()
+    };
+    bob.set_agent_policy(ceiling).await.unwrap();
+    let says = bob.default_derivative_policy(space, None).await.unwrap();
+    assert_eq!(says, rtk_proto::DerivativePolicy::default());
+    let renews = async || bob.renew_derivative_consent(&new.b).await.unwrap();
+    eventually(bob, || async { renews().await }).await;
+    let withheld = bob.sync_bridge_consent(space, named()).await.unwrap();
+    let withheld = withheld.expect("the bridge is withheld");
+    new.b.wait_accepted(withheld, WAIT).await.unwrap();
+    let narrow = Some((DerivativeValue::WithinSpace, false));
+    for reader in [&new.alice, &new.bob] {
+        eventually(&reader.endpoint, || async {
+            seen(reader, new.bob.principal).await == narrow
+        })
+        .await;
+    }
+    assert!(!renews().await, "it was said once");
+    let widening = bob.derivative_widening(space, DerivativeValue::Allow);
+    assert_eq!(
+        widening.await.unwrap_err().outcome(),
+        rtk_types::Outcome::DeclinedByRecipientPolicy
+    );
+
+    bob.set_agent_policy(before).await.unwrap();
+    assert!(!renews().await);
+    assert_eq!(seen(&new.alice, new.bob.principal).await, narrow);
+    bob.derivative_widening(space, DerivativeValue::Allow)
+        .await
+        .expect("a controller can sign it now");
+
+    // Of somebody who published nothing the default holds, until the operator allows less.
+    let alice = &new.alice.endpoint;
+    let mut nothing = alice.agent_policy().await.unwrap().unwrap_or_default();
+    nothing.refused = [rtk_proto::ConsentAction::Derivatives].into();
+    alice.set_agent_policy(nothing).await.unwrap();
+    eventually(alice, || async {
+        alice.renew_derivative_consent(&new.a).await.unwrap()
+    })
+    .await;
+    eventually(bob, || async {
+        seen(&new.bob, new.alice.principal).await == Some((DerivativeValue::Deny, false))
+    })
+    .await;
+    new.close().await;
+}
+
 const BRIDGE: rtk_types::RegistrationId = rtk_types::RegistrationId::from_bytes([9; 16]);
 
 /// Alice and Bob in a space where Bob published `allow`, and a phone he linked and brought in after.

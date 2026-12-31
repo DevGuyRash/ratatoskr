@@ -1340,6 +1340,7 @@ fn bridge_permission(
     impl Fn(Option<ThreadId>, Option<rtk_types::RegistrationId>, Option<&BridgeCandidate>) -> bool,
 > {
     let decision = crate::consent::for_decision(ctx)?;
+    let ceiling = decision.policy;
     let rules = decision
         .manifest
         .map_or_else(Vec::new, |manifest| manifest.rules);
@@ -1348,7 +1349,8 @@ fn bridge_permission(
         .map(|pair| pair.registration);
     Ok(
         move |thread: Option<ThreadId>, id: Option<_>, candidate: Option<&BridgeCandidate>| {
-            if decision.withdrawn {
+            let platform = candidate.map(|candidate| candidate.platform.as_str());
+            if decision.withdrawn || !ceiling.as_ref().is_none_or(|c| c.allows_bridge(platform)) {
                 return false;
             }
             let mut allowed = id.is_some() && accepted == id;

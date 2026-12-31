@@ -193,6 +193,15 @@ pub struct ConsentConfig {
     /// The highest level at which anybody may wake these agents.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wake_ceiling: Option<rtk_types::WakeLevel>,
+    /// What nobody may be allowed, whatever an agent's controller signs.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub refuse: BTreeSet<rtk_proto::ConsentAction>,
+    /// The most others may do with these agents' messages, apart from bridges.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub derivatives: Option<rtk_proto::DerivativeValue>,
+    /// The only platforms whose bridges these agents may opt in to.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bridge_platforms: Option<BTreeSet<String>>,
 }
 /// A principal's role in its org: the kind its credential certifies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -212,6 +221,9 @@ impl Default for ConsentConfig {
             approved_destinations: BTreeSet::new(),
             contained_secrets_from: BTreeSet::new(),
             wake_ceiling: None,
+            refuse: BTreeSet::new(),
+            derivatives: None,
+            bridge_platforms: None,
         }
     }
 }
@@ -220,7 +232,19 @@ impl ConsentConfig {
         *self == Self::default()
     }
     fn validate(&self) -> Result<()> {
-        let texts = || self.operations.iter().chain(&self.approved_destinations);
+        let texts = || {
+            self.operations
+                .iter()
+                .chain(&self.approved_destinations)
+                .chain(self.bridge_platforms.iter().flatten())
+        };
+        // The conditions under which an agent stays are its own, and `approved_destinations` caps them.
+        if self
+            .refuse
+            .contains(&rtk_proto::ConsentAction::SpacePosture)
+        {
+            return Err(Error::malformed("consent.refuse: space-posture"));
+        }
         if self.partner_orgs.len() > 64
             || self.contained_secrets_from.len() > 256
             || texts().count() > 512
@@ -264,6 +288,9 @@ impl ConsentConfig {
             operation_allow_list: self.operations.clone(),
             approved_destinations: self.approved_destinations.clone(),
             wake_ceiling: self.wake_ceiling,
+            refused: self.refuse.clone(),
+            derivatives: self.derivatives,
+            bridge_platforms: self.bridge_platforms.clone(),
         }
     }
 }
