@@ -25,6 +25,7 @@ fn member(byte: u8, freshness: DeclarationFreshness, age: DurationMs) -> Declara
         freshness,
         age: Some(age),
         assurance: None,
+        org_signature: None,
         unknown_paths: vec![],
     }
 }

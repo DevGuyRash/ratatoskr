@@ -1707,8 +1707,12 @@ pub enum EgressCommand {
         space: rtk_types::SpaceId,
         /// Who runs the model that reads here, such as `Anthropic`. `local` for one on this machine,
         /// `none`, alone, if no model reads here. Repeat for several.
-        #[arg(long = "model", required = true)]
+        #[arg(long = "model", required_unless_present = "signed")]
         models: Vec<String>,
+        /// The file your organization wrote with `rtkd org-root declaration` after this device
+        /// declared. It has to cover exactly what is declared now, for one or more spaces.
+        #[arg(long, value_name = "FILE")]
+        signed: Option<PathBuf>,
     },
     #[command(flatten)]
     Operation(EgressOperation),
@@ -1721,8 +1725,12 @@ impl EgressCommand {
         }
     }
     fn invocation(&self) -> Result<Invocation, SurfaceError> {
-        let (space, models) = match self {
-            Self::Declare { space, models } => (*space, models),
+        let (space, models, signed) = match self {
+            Self::Declare {
+                space,
+                models,
+                signed,
+            } => (*space, models, signed),
             Self::Operation(command) => return generic(self.operation(), command.request().1),
         };
         let none = models.iter().any(|model| model == "none");
@@ -1731,7 +1739,14 @@ impl EgressCommand {
         }
         plain::<ops::EgressRefresh>(&EgressRefreshRequest {
             space,
-            models: Some(if none { Vec::new() } else { models.clone() }),
+            models: (!models.is_empty()).then(|| if none { Vec::new() } else { models.clone() }),
+            org_attestations: match signed {
+                Some(path) => serde_json::from_slice(
+                    &std::fs::read(path).map_err(|_| SurfaceError::Malformed)?,
+                )
+                .map_err(|_| SurfaceError::Malformed)?,
+                None => Vec::new(),
+            },
         })
     }
 }

@@ -102,7 +102,6 @@ pub fn delegate_principal(holder: &VerifyingKey) -> Result<PrincipalId> {
 pub(crate) fn reconcile(
     ctx: &Ctx<'_>,
     declaration: &mut rtk_labels::EgressDeclaration,
-    attested: bool,
 ) -> Result<()> {
     let destinations = &mut declaration.destinations;
     for (_, delegate) in ctx.tx.scan::<LocalDelegate>(RECORD, &[])? {
@@ -115,10 +114,6 @@ pub(crate) fn reconcile(
         let found = destinations.iter().position(|d| d.id == destination.id);
         if found.is_some() == live {
             continue;
-        }
-        // A third party's signature covers the exact list.
-        if attested {
-            return Err(Outcome::PolicyDenied.into());
         }
         if let Some(index) = found {
             destinations.remove(index);

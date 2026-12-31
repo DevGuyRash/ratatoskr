@@ -55,6 +55,14 @@ pub struct EndpointRuntime {
     // The live adapter view also supplies the signed member declaration (§17.1).
     pub(crate) handover: Arc<std::sync::Mutex<Option<crate::device_handover::Pages>>>,
     pub(crate) adapters: Arc<std::sync::Mutex<Option<Arc<crate::agent::Adapters>>>>,
+    /// What this daemon saw of its agents' confinement, where it starts them itself (§12.6).
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        windows
+    ))]
+    confinement: Arc<std::sync::OnceLock<Arc<crate::custody::ConfinedPeer>>>,
     device: DeviceId,
     release: SigningKey,
     /// The installation provisions addresses and pins for all its agents.
@@ -1059,6 +1067,13 @@ impl EndpointRuntime {
             enrollment: None,
             enrolls_as: EnrollAs::Agent,
             adapters: Default::default(),
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "freebsd",
+                windows
+            ))]
+            confinement: Default::default(),
             handover: Default::default(),
             device: endpoint.device(),
             endpoint,
@@ -1142,6 +1157,11 @@ impl EndpointRuntime {
             windows
         )))]
         let installed = false;
+        // Before it connects, so that it says nothing of its class until somebody has looked.
+        #[cfg(target_os = "linux")]
+        if let crate::custody::Separated::Confined(peer) = &custodian {
+            self.watch_confinement(peer.clone());
+        }
         // A runtime has one custodian for its life.
         let _ = self.custodian.set(custodian);
         Self {
@@ -1538,23 +1558,51 @@ impl EndpointRuntime {
     pub(crate) fn state_directory(&self) -> &Path {
         &self.state_dir
     }
-    pub(crate) fn device_classes(&self) -> rtk_identity::DeviceClasses {
+    /// Judge this device's class from now on by what `peer` sees of the agents of this account.
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        windows
+    ))]
+    pub(crate) fn watch_confinement(&self, peer: Arc<crate::custody::ConfinedPeer>) {
+        let _ = self.confinement.set(peer);
+    }
+    /// The classes this device publishes of itself (§12.6). None while this daemon has not looked at
+    /// its agents yet, or starts none itself: what was published before stands until then.
+    pub(crate) async fn device_classes(&self) -> Option<rtk_identity::DeviceClasses> {
         let mut classes = crate::platform::device_classes(self.device);
-        if matches!(self.enrolls_as, EnrollAs::Agent) {
-            let adapters = self
-                .adapters
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let view = adapters.as_ref().map(|a| a.view(self.principal));
-            classes.wake_tier = view
-                .as_ref()
-                .map_or(rtk_types::WakeTier::E, |v| v.wake_tier);
-            // Confinement of a single invocation never certifies this whole device.
-            if view.is_none_or(|v| v.enforcement == rtk_types::EnforcementClass::X0) {
-                classes.enforcement = rtk_types::EnforcementClass::X0;
-            }
+        if !matches!(self.enrolls_as, EnrollAs::Agent) {
+            return Some(classes);
         }
-        classes
+        let adapters = self
+            .adapters
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let view = adapters.map(|adapters| adapters.view(self.principal));
+        classes.wake_tier = view
+            .as_ref()
+            .map_or(rtk_types::WakeTier::E, |v| v.wake_tier);
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "freebsd",
+            windows
+        ))]
+        if let Some(peer) = self.confinement.get()
+            && peer.confines(self.principal).await?
+        {
+            view?;
+            classes.enforcement = rtk_types::EnforcementClass::X2;
+            classes.unmediated_paths.clear();
+            return Some(classes);
+        }
+        // Confinement of a single invocation never certifies this whole device.
+        if view.is_none_or(|v| v.enforcement == rtk_types::EnforcementClass::X0) {
+            classes.enforcement = rtk_types::EnforcementClass::X0;
+        }
+        Some(classes)
     }
     pub fn device(&self) -> DeviceId {
         self.device

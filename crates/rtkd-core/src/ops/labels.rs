@@ -162,6 +162,7 @@ pub(super) async fn dispatch(
                                 }
                                 .into()
                             }),
+                            org_signature: d.org_signature.map(|s| s.as_str().to_owned()),
                         })
                         .collect(),
                     reductions: inventory
@@ -234,8 +235,14 @@ pub(super) async fn dispatch(
                     })
                     .collect()
             });
+            let signed = input
+                .org_attestations
+                .into_iter()
+                .map(|signed| signed.decode())
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(domain)?;
             let outbox = endpoint
-                .declare_egress(input.space, models)
+                .declare_egress(input.space, models, signed)
                 .await
                 .map_err(domain)?;
             let seq = runtime

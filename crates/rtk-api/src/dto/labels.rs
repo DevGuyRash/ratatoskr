@@ -33,6 +33,11 @@ pub struct EgressRefreshRequest {
     /// was said before. The first declaration needs it, because this program cannot know it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub models: Option<Vec<String>>,
+    /// What this device's organization signed with `rtkd org-root declaration`: one of them has to
+    /// cover exactly what is declared here now. Later renewals carry it by themselves.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(length(max = 256))]
+    pub org_attestations: Vec<Rce<rtk_proto::Signed<rtk_labels::inventory::OrgEgressAttestation>>>,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct SpaceInventoryResult {
@@ -56,6 +61,11 @@ pub struct DeclarationStatus {
     #[schemars(with = "Option<Via<DurationMs>>")]
     pub age: Option<DurationMs>,
     pub assurance: Option<String>,
+    /// What the signature of the member's organization is worth, if there is one: `counts`, which
+    /// makes the declaration locally enforced, or why it does not (`invalid`, `other-content`,
+    /// `expired`, `unconfined`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org_signature: Option<String>,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]

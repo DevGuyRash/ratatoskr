@@ -281,12 +281,126 @@ impl Statement for EgressDeclaration {
         StatementClass::new("ratatoskr.egress-declaration", KeyClass::Device)
     }
 }
+impl EgressDeclaration {
+    /// What the declaration says, apart from when it was said and under which policy generation.
+    /// The device repeats that many times a month (§7.5); what an organization signs stays the same.
+    pub fn content_digest(&self) -> Result<[u8; 32], Error> {
+        let mut content = Self {
+            policy_generation: Generation(0),
+            issued_at: Timestamp::UNIX_EPOCH,
+            ..self.clone()
+        };
+        content
+            .destinations
+            .sort_by_key(|destination| destination.id);
+        content.unmediated_paths.sort();
+        content.unknown_paths.sort();
+        rtk_proto::tagged_digest("ratatoskr.egress-declaration.content", &content)
+            .map_err(|_| Error::invalid("declaration digest"))
+    }
+}
+/// An organization's signature under what a device it manages declares (§7.5 "Locally enforced").
+/// The device renews its declaration under it for as long as it says the same.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OrgEgressAttestation {
     /// The org attests that it manages the endpoint's egress policy (§7.5).
     pub org_managed_policy: bool,
     pub org: OrgId,
+    /// [`EgressDeclaration::content_digest`], which names the space and the device too.
     pub declaration_digest: [u8; 32],
+    pub issued_at: Timestamp,
+    pub expires: Timestamp,
+}
+impl OrgEgressAttestation {
+    /// The longest an organization can sign for at once.
+    pub const LONGEST: DurationMs = DurationMs::from_days(90);
+
+    pub fn sign_for(
+        org: OrgId,
+        declaration: &EgressDeclaration,
+        now: Timestamp,
+        lifetime: DurationMs,
+    ) -> Result<Self, Error> {
+        if lifetime == DurationMs::ZERO || lifetime > Self::LONGEST {
+            return Err(Error::invalid("an organization signs for 1 to 90 days"));
+        }
+        Ok(Self {
+            org_managed_policy: true,
+            org,
+            declaration_digest: declaration.content_digest()?,
+            issued_at: now,
+            expires: now.saturating_add(lifetime),
+        })
+    }
+}
+/// What a reader checks an organization's signature against.
+pub struct OrgEvidence<'a> {
+    pub attestation: &'a Signed<OrgEgressAttestation>,
+    /// The organization of the declaring member, and its present root.
+    pub org: OrgId,
+    pub key: &'a VerifyingKey,
+    /// What the member's device runs its agents in now, if anybody said.
+    pub class: Option<EnforcementClass>,
+    pub now: Timestamp,
+}
+impl OrgEvidence<'_> {
+    /// Whether the signature makes `declaration` locally enforced now, or why not.
+    pub fn standing(&self, declaration: &EgressDeclaration) -> Result<OrgSignature, Error> {
+        let Ok(a) = self.attestation.verify(self.key) else {
+            return Ok(OrgSignature::Invalid);
+        };
+        Ok(
+            if a.org != self.org
+                || !a.org_managed_policy
+                || a.expires > a.issued_at.saturating_add(OrgEgressAttestation::LONGEST)
+            {
+                OrgSignature::Invalid
+            } else if a.declaration_digest != declaration.content_digest()? {
+                OrgSignature::OtherContent
+            } else if a.expires <= self.now {
+                OrgSignature::Expired
+            } else if self.class != Some(EnforcementClass::X2) {
+                OrgSignature::Unconfined
+            } else {
+                OrgSignature::Counts
+            },
+        )
+    }
+}
+/// What an organization's signature under a declaration is worth now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum OrgSignature {
+    /// It makes the declaration locally enforced.
+    Counts,
+    /// The member's organization did not sign it with its present key.
+    Invalid,
+    /// The device declares something else than what was signed.
+    OtherContent,
+    Expired,
+    /// The device does not say that all its agents run confined (X2).
+    Unconfined,
+}
+impl OrgSignature {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Counts => "counts",
+            Self::Invalid => "invalid",
+            Self::OtherContent => "other-content",
+            Self::Expired => "expired",
+            Self::Unconfined => "unconfined",
+        }
+    }
+    /// Why the signature does not count, for the room to read.
+    pub fn shortfall(self) -> Option<&'static str> {
+        match self {
+            Self::Counts => None,
+            Self::Invalid => Some("it is not from the member's organization as it is now"),
+            Self::OtherContent => Some("the device declares something else than what was signed"),
+            Self::Expired => Some("it has expired"),
+            Self::Unconfined => Some("the device's agents are not known to run confined"),
+        }
+    }
 }
 // PRD §4.2 / §22.8: this changed record has an explicit version. RCE defaults cannot
 // migrate a signed field layout; legacy records are refused before decoding the payload.
@@ -296,6 +410,8 @@ struct OrgEgressAttestationFieldsV2 {
     org_managed_policy: bool,
     org: OrgId,
     declaration_digest: [u8; 32],
+    issued_at: Timestamp,
+    expires: Timestamp,
 }
 #[derive(Serialize)]
 struct OrgEgressAttestationRef<'a>(
@@ -372,22 +488,17 @@ pub enum DeclarationFreshness {
 pub struct SequencedDeclaration {
     declaration: Signed<EgressDeclaration>,
     sequence: Seq,
-    assurance: EgressAssurance,
+    signature: Option<OrgSignature>,
 }
 impl SequencedDeclaration {
     /// Call only after the declaration's sealed control message has been sequenced.
-    /// The key-to-device binding and optional org's authority come from the identity driver.
+    /// The key-to-device binding and optional org's authority come from the identity driver. An
+    /// organization's signature that does not count leaves the member's own statement as it is.
     pub fn verify(
         declaration: Signed<EgressDeclaration>,
         key: &VerifyingKey,
         sequence: Seq,
-        local: Option<(
-            &Signed<OrgEgressAttestation>,
-            &VerifyingKey,
-            EnforcementClass,
-            bool,
-            &OrgId,
-        )>,
+        org: Option<OrgEvidence<'_>>,
     ) -> Result<Self, Error> {
         let d = declaration
             .verify(key)
@@ -437,32 +548,11 @@ impl SequencedDeclaration {
         {
             return Err(Error::invalid("declaration path is invalid"));
         }
-        let assurance =
-            if let Some((attestation, org_key, class, org_managed, managing_org)) = local {
-                let a = attestation
-                    .verify(org_key)
-                    .map_err(|_| Error::new(Outcome::SignatureInvalid, "org egress attestation"))?;
-                let digest = rtk_proto::tagged_digest("ratatoskr.egress-declaration", d)
-                    .map_err(|_| Error::invalid("declaration digest"))?;
-                if a.org != *managing_org
-                    || a.declaration_digest != digest
-                    || class != EnforcementClass::X2
-                    || !org_managed
-                    || !a.org_managed_policy
-                {
-                    return Err(Error::new(
-                        Outcome::PolicyDenied,
-                        "locally-enforced needs X2 and an org-managed policy co-signed by that org",
-                    ));
-                }
-                EgressAssurance::LocallyEnforced
-            } else {
-                EgressAssurance::Declared
-            };
+        let signature = org.map(|org| org.standing(d)).transpose()?;
         Ok(Self {
             declaration,
             sequence,
-            assurance,
+            signature,
         })
     }
     pub fn declaration(&self) -> &EgressDeclaration {
@@ -476,7 +566,14 @@ impl SequencedDeclaration {
         self.sequence
     }
     pub fn assurance(&self) -> EgressAssurance {
-        self.assurance
+        match self.signature {
+            Some(OrgSignature::Counts) => EgressAssurance::LocallyEnforced,
+            _ => EgressAssurance::Declared,
+        }
+    }
+    /// What the signature of the member's organization is worth, if there is one.
+    pub fn org_signature(&self) -> Option<OrgSignature> {
+        self.signature
     }
     pub fn freshness(&self, generation: Generation, now: Timestamp) -> DeclarationFreshness {
         let d = self.declaration();
@@ -566,6 +663,8 @@ pub struct DeclarationView {
     pub freshness: DeclarationFreshness,
     pub age: Option<DurationMs>,
     pub assurance: Option<EgressAssurance>,
+    /// What the signature of the member's organization is worth, if there is one.
+    pub org_signature: Option<OrgSignature>,
     pub unknown_paths: Vec<String>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -658,6 +757,11 @@ impl PlaintextInventory {
                 " Member {}/{}: {state} ({age}); {assurance}.",
                 m.member, m.device
             ));
+            if let Some(why) = m.org_signature.and_then(OrgSignature::shortfall) {
+                text.push_str(&format!(
+                    " Its organization's signature does not count: {why}."
+                ));
+            }
             if !m.unknown_paths.is_empty() {
                 text.push_str(&format!(
                     " Unknown paths for {}: {}.",
@@ -715,6 +819,7 @@ pub fn plaintext_inventory(
             freshness: DeclarationFreshness::Missing,
             age: None,
             assurance: None,
+            org_signature: None,
             unknown_paths: vec![],
         };
         if let Some(d) = current {
@@ -723,7 +828,8 @@ pub fn plaintext_inventory(
                 .get(&(member, device))
                 .map_or(DeclarationFreshness::Stale, |g| d.freshness(*g, now));
             view.age = now.checked_since(raw.issued_at);
-            view.assurance = Some(d.assurance);
+            view.assurance = Some(d.assurance());
+            view.org_signature = d.org_signature();
             view.unknown_paths = raw.unknown_paths.clone();
             // Stale declarations remain visible, explicitly marked stale, never silently erase paths.
             let stale = view.freshness == DeclarationFreshness::Stale;

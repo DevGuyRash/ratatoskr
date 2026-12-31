@@ -350,7 +350,8 @@ async fn ordinary_installs_share_a_secret_while_every_agent_is_confined() {
                 .clone()
                 .with_custodian(Separated::Confined(peer.clone())),
         );
-        peer.watch(runtime.clone(), own.agents.clone(), own.config.clone());
+        peer.watch(runtime.clone(), own.agents.clone(), own.config.clone())
+            .await;
         assert!(own.lifecycle.confinement.set(peer).is_ok());
         runtime
     };
@@ -361,11 +362,13 @@ async fn ordinary_installs_share_a_secret_while_every_agent_is_confined() {
             .clone()
             .with_custodian(Separated::Confined(confined.clone())),
     );
-    confined.watch(
-        runtime.clone(),
-        context.agents.clone(),
-        context.config.clone(),
-    );
+    confined
+        .watch(
+            runtime.clone(),
+            context.agents.clone(),
+            context.config.clone(),
+        )
+        .await;
     assert!(context.lifecycle.confinement.set(confined).is_ok());
     let class = async || context.current_classes().await;
     let first = class().await;

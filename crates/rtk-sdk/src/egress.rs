@@ -2,7 +2,7 @@
 use crate::{Compose, Endpoint, OutboxId, Result, SdkError, endpoint::Ctx};
 use rtk_labels::inventory::{
     Destination, DestinationId, DestinationKind, EgressDeclaration, OrgEgressAttestation,
-    Placement, SequencedDeclaration,
+    OrgEvidence, Placement, SequencedDeclaration,
 };
 use rtk_proto::{ControlPayload, Payload, Signed};
 use rtk_types::{DeviceId, HasOutcome, Outcome, Seq, SpaceId};
@@ -40,10 +40,7 @@ pub struct StandingPath {
     pub description: String,
 }
 /// Local diagnostic recipients are visible before the member signs (§7.5).
-pub(crate) fn with_diagnostics(
-    mut d: EgressDeclaration,
-    attested: bool,
-) -> Result<EgressDeclaration> {
+pub(crate) fn with_diagnostics(mut d: EgressDeclaration) -> Result<EgressDeclaration> {
     let mut recipient = Destination {
         id: DestinationId([0; 16]),
         name: rtk_env::log::NOTICE.into(),
@@ -54,10 +51,6 @@ pub(crate) fn with_diagnostics(
     let declared = d.destinations.iter().any(|v| {
         v.id == recipient.id || (v.kind == DestinationKind::Telemetry && v.name == recipient.name)
     });
-    // The organization signed the exact declaration, including persistence.
-    if attested && (!declared || (rtk_env::log::DEVELOPMENT && !d.persists_plaintext_to_disk)) {
-        return Err(Outcome::PolicyDenied.into());
-    }
     if !declared {
         d.destinations.push(recipient);
     }
@@ -102,39 +95,50 @@ pub(crate) fn declarations(ctx: &Ctx<'_>, space: SpaceId) -> Result<Vec<Sequence
             continue;
         };
         let key = device.certificate.statement.device_key;
-        // Assurance is recomputed from authenticated org posture, never from a stored label.
+        // Assurance is recomputed from what is known now, never from a stored label. The org vouches
+        // for the policy and for what is declared under it. Whether the device's agents are confined
+        // changes from one minute to the next, and only the device can say so (§7.5, §12.6).
         let org = member.credential.statement.org;
-        // A locally enforced egress policy is the org's to declare (§7.5): what the device says of
-        // its own class does not establish one.
-        let posture = crate::posture::declared(ctx.tx, &ctx.inner.trust, d.device, ctx.now)?;
         let attestation: Option<Signed<OrgEgressAttestation>> = ctx.tx.get(
             "egress-org-attestation",
             &[space.as_bytes().as_slice(), d.device.as_bytes()].concat(),
         )?;
-        let org_key = crate::trust::root(ctx, org)?.key();
-        let local = attestation
+        let class = match attestation {
+            Some(_) => crate::posture::current(ctx.tx, &ctx.inner.trust, d.device, ctx.now)?
+                .map(|posture| posture.declaration.enforcement),
+            None => None,
+        };
+        // Without a pinned root of the member's org nothing it signed counts here.
+        let org_key = match attestation {
+            Some(_) => crate::receive::verdict(crate::trust::root(ctx, org))?
+                .ok()
+                .map(|root| root.key()),
+            None => None,
+        };
+        let evidence = attestation
             .as_ref()
-            .zip(posture.as_ref())
-            .filter(|(_, p)| p.declaration.enforcement == rtk_types::EnforcementClass::X2)
-            .map(|(a, p)| {
-                (
-                    a,
-                    &org_key,
-                    p.declaration.enforcement,
-                    a.statement.org_managed_policy,
-                    &org,
-                )
+            .zip(org_key.as_ref())
+            .map(|(attestation, key)| OrgEvidence {
+                attestation,
+                org,
+                key,
+                class,
+                now: ctx.now,
             });
         // Cache only verified statements, keyed by every authenticated assurance input.
-        // Posture expiration changes `local`, so cached assurance cannot outlive its evidence.
         let digest = rtk_crypto::sha256(&rtk_codec::to_vec(&(
             seq,
             &signed,
             &key,
-            &attestation,
-            local
-                .as_ref()
-                .map(|(_, _, class, managed, org)| (*class, *managed, **org)),
+            evidence.as_ref().map(|e| {
+                (
+                    e.attestation,
+                    e.org,
+                    e.key,
+                    e.class,
+                    e.attestation.statement.expires <= e.now,
+                )
+            }),
         ))?);
         let cache_key = (space, d.device);
         let cached = ctx
@@ -150,7 +154,7 @@ pub(crate) fn declarations(ctx: &Ctx<'_>, space: SpaceId) -> Result<Vec<Sequence
             None => {
                 tracing::trace!(target: "rtk_sdk::egress::verify", "verify declaration");
                 let value =
-                    SequencedDeclaration::verify(signed, &key, seq, local).map_err(error)?;
+                    SequencedDeclaration::verify(signed, &key, seq, evidence).map_err(error)?;
                 let mut cache = ctx
                     .inner
                     .verified_egress
@@ -620,7 +624,7 @@ impl Endpoint {
     }
     /// Repeat the current member declaration at a new issue time and policy generation.
     pub async fn refresh_egress_declaration(&self, space: SpaceId) -> Result<OutboxId> {
-        self.declare_egress(space, None).await
+        self.declare_egress(space, None, Vec::new()).await
     }
     pub async fn authorize_egress_destination(
         &self,
@@ -740,7 +744,7 @@ impl Endpoint {
                 return Err(Outcome::PolicyDenied.into());
             }
             let signed = Signed::sign(
-                crate::egress::with_diagnostics(declaration, false)?,
+                crate::egress::with_diagnostics(declaration)?,
                 ctx.inner.keys().signing(),
             )?;
             SequencedDeclaration::verify(

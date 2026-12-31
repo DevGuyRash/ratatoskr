@@ -3,13 +3,15 @@
 mod common;
 use common::{Member, Pki, WAIT};
 use rtk_labels::inventory::{
-    Destination, DestinationId, DestinationKind, EgressDeclaration, Placement,
+    Destination, DestinationId, DestinationKind, EgressAssurance, EgressDeclaration,
+    OrgEgressAttestation, OrgSignature, Placement,
 };
 use rtk_policy::SpaceTemplate;
-use rtk_proto::{ControlPayload, Payload, PrincipalKind, TextPayload};
+use rtk_proto::{ControlPayload, Payload, PrincipalKind, Signed, TextPayload};
 use rtk_sdk::{AuthorityRules, BrokerClient, Compose, Endpoint, SpaceKind, StatedModel};
 use rtk_types::{
-    DurationMs, Generation, HasOutcome, Outcome, RegistrationId, Seq, SpaceId, ThreadId,
+    DurationMs, EnforcementClass, Generation, HasOutcome, Outcome, RegistrationId, Seq, SpaceId,
+    ThreadId,
 };
 use std::sync::Arc;
 
@@ -83,7 +85,10 @@ async fn a_declaration_is_renewed_from_what_still_runs_and_keeps_what_was_stated
     // Nobody stated anything, so nothing is claimed for them.
     let missing = sdk.undeclared_egress(space).await.unwrap().unwrap();
     assert!(missing.never);
-    let refused = sdk.declare_egress(space, None).await.unwrap_err();
+    let refused = sdk
+        .declare_egress(space, None, Vec::new())
+        .await
+        .unwrap_err();
     assert_eq!(refused.outcome(), Outcome::PolicyInputStale);
     sdk.maintain_declarations().await.unwrap();
     assert!(sdk.undeclared_egress(space).await.unwrap().unwrap().never);
@@ -92,7 +97,10 @@ async fn a_declaration_is_renewed_from_what_still_runs_and_keeps_what_was_stated
         StatedModel::Provider("Example AI".into()),
         StatedModel::Local,
     ];
-    let sent = sdk.declare_egress(space, Some(stated)).await.unwrap();
+    let sent = sdk
+        .declare_egress(space, Some(stated), Vec::new())
+        .await
+        .unwrap();
     client.wait_accepted(sent, WAIT).await.unwrap();
     let info = sdk.space_info(space).await.unwrap();
     let registered = rtk_sdk::BridgeDeclaration {
@@ -157,7 +165,10 @@ async fn a_declaration_is_renewed_from_what_still_runs_and_keeps_what_was_stated
     assert!(!renewed.destinations.contains(&chat()));
 
     // Somebody's new word replaces the old one. No model at all is a statement too.
-    let sent = sdk.declare_egress(space, Some(vec![])).await.unwrap();
+    let sent = sdk
+        .declare_egress(space, Some(vec![]), Vec::new())
+        .await
+        .unwrap();
     client.wait_accepted(sent, WAIT).await.unwrap();
     common::eventually(sdk, || async {
         held(sdk, space, alice.device)
@@ -187,7 +198,7 @@ async fn after_a_policy_change_the_declaration_goes_out_before_what_the_device_s
     common::join(&pki, &alice, &a, &bob, space).await;
     let sent = bob
         .endpoint
-        .declare_egress(space, Some(vec![StatedModel::Local]))
+        .declare_egress(space, Some(vec![StatedModel::Local]), Vec::new())
         .await
         .unwrap();
     b.wait_accepted(sent, WAIT).await.unwrap();
@@ -237,4 +248,133 @@ async fn after_a_policy_change_the_declaration_goes_out_before_what_the_device_s
     assert!(held(&alice.endpoint, space, alice.device).await.is_none());
     a.close().await;
     b.close().await;
+}
+
+/// What `reader` makes of the signature of `device`'s organization.
+async fn signature(
+    reader: &Endpoint,
+    space: SpaceId,
+    device: rtk_types::DeviceId,
+) -> Option<OrgSignature> {
+    let inventory = reader.space_inventories(space).await.unwrap();
+    let members = inventory.plaintext.members;
+    let view = members.into_iter().find(|m| m.device == device).unwrap();
+    // The room never reads "locally enforced" for another reason, and never misses it.
+    assert_eq!(
+        view.assurance == Some(EgressAssurance::LocallyEnforced),
+        view.org_signature == Some(OrgSignature::Counts)
+    );
+    view.org_signature
+}
+
+/// PRD §7.5 "Locally enforced": the organization signs once what a device it manages declares, and
+/// the device renews it. Whether it counts is for each reader to find anew.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_organizations_signature_is_renewed_and_ends_with_the_confinement_or_the_content() {
+    let clock = Arc::new(rtk_env::ManualClock::new(rtk_env::Clock::now(
+        &rtk_env::SystemClock,
+    )));
+    let pki = Pki::new(clock.clone());
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 12905, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 12906, PrincipalKind::Human).await;
+    common::introduce(&alice, &bob).await;
+    let (sdk, reader, device) = (&alice.endpoint, &bob.endpoint, alice.device);
+    let a = BrokerClient::start(sdk.clone(), broker.connector());
+    let b = BrokerClient::start(reader.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    let space = sdk
+        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    common::join(&pki, &alice, &a, &bob, space).await;
+    let sent = sdk
+        .declare_egress(space, Some(vec![StatedModel::Local]), Vec::new())
+        .await
+        .unwrap();
+    a.wait_accepted(sent, WAIT).await.unwrap();
+    let (_, declared) = held(sdk, space, device).await.unwrap();
+    let sign = |declaration: &EgressDeclaration| {
+        let days = DurationMs::from_days(2);
+        let statement =
+            OrgEgressAttestation::sign_for(pki.org, declaration, pki.now(), days).unwrap();
+        Signed::sign(statement, &pki.root).unwrap()
+    };
+    let other = sign(&EgressDeclaration {
+        user_backup: true,
+        ..declared.clone()
+    });
+    let refused = sdk.declare_egress(space, None, vec![other.clone()]).await;
+    assert_eq!(refused.unwrap_err().outcome(), Outcome::PolicyDenied);
+    // One file can carry the signatures for several spaces.
+    let sent = sdk
+        .declare_egress(space, None, vec![other, sign(&declared)])
+        .await
+        .unwrap();
+    a.wait_accepted(sent, WAIT).await.unwrap();
+    let reads = async |expected| {
+        common::eventually(reader, || async {
+            signature(reader, space, device).await == expected
+        })
+        .await;
+    };
+    // Bob knows nothing of the device's agents yet, and the member's own word stands.
+    reads(Some(OrgSignature::Unconfined)).await;
+    let confined = pki.posture(sdk, 3, EnforcementClass::X2).await;
+    reader.record_posture(confined).await.unwrap();
+    reads(Some(OrgSignature::Counts)).await;
+
+    // The device renews without the organization.
+    a.close().await;
+    b.close().await;
+    clock.advance(DurationMs::from_hours(19));
+    for endpoint in [sdk, reader] {
+        endpoint.apply_feeds(pki.feeds(20)).await.unwrap();
+    }
+    sdk.maintain_declarations().await.unwrap();
+    let a = BrokerClient::start(sdk.clone(), broker.connector());
+    let b = BrokerClient::start(reader.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    common::eventually(reader, || async {
+        held(reader, space, device)
+            .await
+            .is_some_and(|(_, d)| d.issued_at > declared.issued_at)
+    })
+    .await;
+    assert_eq!(
+        signature(reader, space, device).await,
+        Some(OrgSignature::Counts)
+    );
+
+    // An agent of the device got out of its confinement, and later all are confined again.
+    let mediated = pki.posture(sdk, 4, EnforcementClass::X1).await;
+    reader.record_posture(mediated).await.unwrap();
+    reads(Some(OrgSignature::Unconfined)).await;
+    let confined = pki.posture(sdk, 5, EnforcementClass::X2).await;
+    reader.record_posture(confined).await.unwrap();
+    reads(Some(OrgSignature::Counts)).await;
+
+    // The member can send elsewhere, and the room sees that the organization did not sign that.
+    for (removed, expected) in [
+        (false, OrgSignature::OtherContent),
+        (true, OrgSignature::Counts),
+    ] {
+        let sent = sdk.publish_notify_destination(space, chat(), removed);
+        a.wait_accepted(sent.await.unwrap(), WAIT).await.unwrap();
+        reads(Some(expected)).await;
+    }
+    a.close().await;
+    b.close().await;
+    clock.advance(DurationMs::from_hours(30));
+    assert_eq!(
+        signature(reader, space, device).await,
+        Some(OrgSignature::Expired)
+    );
+    for endpoint in [sdk, reader] {
+        endpoint.apply_feeds(pki.feeds(21)).await.unwrap();
+    }
+    let late = sdk.declare_egress(space, None, vec![sign(&declared)]).await;
+    late.unwrap();
 }

@@ -7758,7 +7758,7 @@ async fn one_round_declares_a_device_and_publishes_its_custodian() {
             .state_standing(
                 client,
                 rtkd_core::second_device::host_mark(principal),
-                rtkd_core::platform::device_classes(endpoint.device()),
+                Some(rtkd_core::platform::device_classes(endpoint.device())),
                 vec![daemon.working.clone()],
             )
             .await

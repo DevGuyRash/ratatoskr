@@ -176,9 +176,20 @@ An agent checks peer destinations against `approved_destinations` in the operato
 
 ### Limit admission across your organization
 
-Use the encoded destination IDs from the inventory's `egress_changes[].added`. On the stopped founding installation run `rtkd org-root destinations --state-dir STATE --generation 1 --out LIST ID...`. For an offline root use `--key-dir KEYS` instead and supply the org trust as for certification. Review and confirm the list. Distribute the signed file as `approved-destinations.rce` in each installation's state directory and restart its daemon. Each endpoint checks its own organization's list when joining or admitting a member, in addition to the space list. An empty list requires a declaration with no destination IDs. This build includes local diagnostics in a published declaration, so review that ID too. An organization co-signing the declaration must include it before signing and declare disk persistence for development logs. A declaration describes what the member says it does. It cannot prove that no other destination exists.
+Use the encoded destination IDs from the inventory's `egress_changes[].added`. On the stopped founding installation run `rtkd org-root destinations --state-dir STATE --generation 1 --out LIST ID...`. For an offline root use `--key-dir KEYS` instead and supply the org trust as for certification. Review and confirm the list. Distribute the signed file as `approved-destinations.rce` in each installation's state directory and restart its daemon. Each endpoint checks its own organization's list when joining or admitting a member, in addition to the space list. An empty list requires a declaration with no destination IDs. This build includes local diagnostics in a published declaration, so review that ID too. A declaration describes what the member says it does. It cannot prove that no other destination exists.
 
 Publish a higher generation to replace a list. Removing the file does not clear a restriction an endpoint has installed. Re-sign with the current root after a rotation.
+
+### Sign what a managed device declares
+
+A member's declaration is their own word. If your organization controls the configuration of the device and the agent on it runs confined, your organization can sign the declaration. The members then read "locally-enforced" beside that device.
+
+1. In the device's `daemon.toml`, give the agent a `command` and a `workspace`, leave `confined` at its default, and set neither `terminal` nor `file_drop`. Every other agent of the same account needs the same. A Linux user install then publishes class X2 for the device within about two minutes.
+2. On the device, run `rtk egress declare --space SPACE --model PROVIDER` and take `egress_declarations[].declaration` of this device from `rtk --json space inventory --args '{"space":"SPACE"}'`.
+3. On the stopped founding installation run `rtkd org-root declaration --state-dir STATE --days 30 --out SIGNED DECLARATION...`. For an offline root use `--key-dir KEYS` and supply the org trust as for certification. You can give the declarations of several devices and spaces at once. Compare the devices and the destinations before you confirm.
+4. On the device, run `rtk egress declare --space SPACE --signed SIGNED` for each space.
+
+The device renews the declaration under this signature by itself while it says the same. Sign again before the 30 days are over (90 at most), after the root was rotated, and whenever the device is to declare something else. Until then the room reads "declared" and why: the signature expired, the device declares something else, the organization has another key, or the device's agents are not known to run confined. If a program outside confinement ever acted as one of the agents, start it confined again and give the custodian a new key with `rtk custodian rotate`. The signature shows that your organization vouches for the device. Nobody outside can verify that content goes nowhere else.
 
 ### Review agent consent
 
