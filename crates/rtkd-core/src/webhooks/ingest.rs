@@ -91,8 +91,8 @@ pub(crate) enum ProviderKeyKind {
 
 impl Ingest {
     /// Where the provider posts. The registrant alone is shown it.
-    pub(crate) fn callback(&self, now: Timestamp) -> Result<String> {
-        let url = self.registration(now)?.url();
+    pub(crate) fn callback(&self, bounds: &rtk_types::SecurityBounds, now: Timestamp) -> Result<String> {
+        let url = self.registration(bounds, now)?.url();
         Ok(match &self.address {
             Some(address) => format!("{url}/{address}"),
             None => url,
@@ -103,7 +103,11 @@ impl Ingest {
         self.provider.source(self.id)
     }
     /// The verifier as of `now`, with the keys still accepted.
-    pub(crate) fn registration(&self, now: Timestamp) -> Result<IngestRegistration> {
+    pub(crate) fn registration(
+        &self,
+        bounds: &rtk_types::SecurityBounds,
+        now: Timestamp,
+    ) -> Result<IngestRegistration> {
         let profile = self.provider.profile(self.source()).map_err(domain)?;
         let keys = self
             .keys
@@ -146,7 +150,7 @@ impl Ingest {
             // A host-confidential space refused an I-2 registration before it was made.
             false,
             Ok(()),
-            defaults::DEDUP_RETENTION,
+            bounds.dedup_retention(),
             keys,
         )
         .map_err(domain)
@@ -363,7 +367,12 @@ async fn accept<G: Gate + 'static>(
         _ => Secrets::None(NoMac),
     };
     rtk_webhooks::ingest::receive(
-        &ingest.registration(now).map_err(failed)?,
+        &ingest
+            .registration(
+                &context.endpoint().map_err(failed)?.endpoint().security_bounds().await.map_err(|e| failed(domain(e)))?,
+                now,
+            )
+            .map_err(failed)?,
         headers,
         zeroize::Zeroizing::new(body.to_vec()),
         now,
@@ -610,7 +619,7 @@ pub(super) async fn collect(
         };
         let key = event.key;
         let asserted = ingest
-            .registration(now)?
+            .registration(&runtime.endpoint().security_bounds().await.map_err(domain)?, now)?
             .host_asserted(
                 event.event_id,
                 zeroize::Zeroizing::new(event.body),

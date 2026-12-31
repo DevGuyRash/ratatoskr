@@ -39,6 +39,7 @@ pub struct BrokerBuilder<P, J> {
     leases: Leases,
     clock: Arc<dyn Clock>,
     limits: Limits,
+    bounds: rtk_types::SecurityBounds,
     rates: RateLimits,
     relay_lookups: std::collections::BTreeMap<std::net::IpAddr, crate::config::Rate>,
     trust: Vec<TrustAnchor>,
@@ -134,6 +135,7 @@ where
             leases,
             clock,
             limits: Limits::default(),
+            bounds: rtk_types::SecurityBounds::default(),
             rates: RateLimits::default(),
             relay_lookups: Default::default(),
             trust: Vec::new(),
@@ -291,6 +293,12 @@ where
     /// Operational limits.
     pub fn limits(mut self, limits: Limits) -> Self {
         self.limits = limits;
+        self
+    }
+
+    /// The security bounds of this deployment (§3.9).
+    pub fn bounds(mut self, bounds: rtk_types::SecurityBounds) -> Self {
+        self.bounds = bounds;
         self
     }
 
@@ -575,6 +583,7 @@ where
                         id,
                         settings,
                         clock,
+                        self.bounds.kt_max_staleness(),
                         sessions,
                         router,
                         own_statement,
@@ -610,6 +619,7 @@ where
             journals,
             keys: Arc::new(self.keys),
             limits: self.limits,
+            bounds: self.bounds,
             rates: self.rates,
             leases: self.leases,
             clock: self.clock,

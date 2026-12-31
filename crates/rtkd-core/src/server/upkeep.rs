@@ -252,7 +252,7 @@ pub async fn check(layout: &Layout) -> Result<(Connection, Vec<Finding>)> {
             &[],
             witnesses,
             now,
-            rtk_types::defaults::KT_MAX_STALENESS,
+            config.security_bounds().map_err(domain)?.kt_max_staleness(),
             &connection.kt.origin,
             &connection.kt.log_key,
         )

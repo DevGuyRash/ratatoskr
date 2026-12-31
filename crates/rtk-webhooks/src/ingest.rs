@@ -436,9 +436,12 @@ impl IngestRegistration {
             .unwrap_or_default()
             .checked_add(operational.signature_freshness)
             .ok_or_else(|| Error::bound(Param::DedupRetention))?;
-        let retention = deployment_retention
-            .max(defaults::DEDUP_RETENTION)
-            .max(required);
+        // Where the source does not say for how long it sends again, the shipped retention is the least.
+        let least = match profile.0.retry_and_redrive_horizon {
+            Some(_) => defaults::DEDUP_RETENTION_FLOOR,
+            None => defaults::DEDUP_RETENTION,
+        };
+        let retention = deployment_retention.max(least).max(required);
         defaults::check_dedup_retention(
             retention,
             profile.0.retry_and_redrive_horizon.unwrap_or_default(),

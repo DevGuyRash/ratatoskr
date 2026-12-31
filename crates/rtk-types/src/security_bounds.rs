@@ -59,6 +59,7 @@ security_bounds! {
     burn_sync_max_staleness: Duration(DurationMs) = defaults::BURN_SYNC_MAX_STALENESS, BurnSyncMaxStaleness;
     external_key_status_polling: Duration(DurationMs) = defaults::EXTERNAL_KEY_STATUS_POLLING, ExternalKeyStatusPolling;
     controller_objection_window: Duration(DurationMs) = defaults::CONTROLLER_OBJECTION_WINDOW, ControllerObjectionWindow;
+    dedup_retention: Duration(DurationMs) = defaults::DEDUP_RETENTION, DedupRetention;
 }
 
 impl SecurityBounds {
@@ -69,7 +70,15 @@ impl SecurityBounds {
         if value == Value::Duration(DurationMs::ZERO) {
             return Err(violated);
         }
-        parameter.check(value)?;
+        match (parameter, value) {
+            // The rule of this row needs the longest time that anything here is sent again for.
+            (Param::DedupRetention, Value::Duration(retention)) => defaults::check_dedup_retention(
+                retention,
+                defaults::RETRY_HORIZON.saturating_add(defaults::REDRIVE_WINDOW),
+                defaults::SIGNATURE_FRESHNESS,
+            )?,
+            _ => parameter.check(value)?,
+        }
         if self.store(parameter, value) {
             Ok(())
         } else {

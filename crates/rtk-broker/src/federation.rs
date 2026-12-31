@@ -779,6 +779,7 @@ impl Federation {
         id: BrokerId,
         settings: FederationSettings,
         clock: Arc<dyn rtk_env::Clock>,
+        kt_max_staleness: DurationMs,
         sessions: Arc<Sessions>,
         router: Arc<Router>,
         own_statement: crate::wire::Forwarder,
@@ -799,7 +800,7 @@ impl Federation {
                     .kt
                     .get(org)
                     .ok_or_else(|| BrokerError::refused(Outcome::PolicyInputStale))?;
-                if let Some(head) = kt.starting(clock.now())? {
+                if let Some(head) = kt.starting(clock.now(), kt_max_staleness)? {
                     peer_heads.insert((peer.id(), *org), head);
                 }
                 if let Some(source) = &kt.source {
@@ -4189,10 +4190,12 @@ impl Fetch {
         let peer = pin.id();
         let url = pin.url();
         let clock = Arc::new(rtk_env::SystemClock);
+        let max_staleness = config.security_bounds()?.kt_max_staleness();
         let links = Federation::new(
             keys.broker_id(),
             settings,
             clock.clone(),
+            max_staleness,
             Arc::new(Sessions::new(1)),
             Arc::new(Router::default()),
             crate::wire::Forwarder {
@@ -4208,7 +4211,7 @@ impl Fetch {
                 let (mut pin, old) = links.checkpoint_input(peer, *org)?;
                 let (note, proof) = source.head_after(network, old.head()).await?;
                 pin.checkpoint = note;
-                let fresh = pin.verify(Some(&old), &proof, clock.now())?;
+                let fresh = pin.verify(Some(&old), &proof, clock.now(), max_staleness)?;
                 links.update_checkpoint(peer, *org, &old, fresh)?;
             }
             links.require_trust(peer)?;

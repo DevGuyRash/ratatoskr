@@ -556,6 +556,7 @@ async fn attend<G: Gate + 'static>(
         let judge = Judge {
             registration: registration(
                 &assembled.runtime,
+                &assembled.runtime.endpoint().security_bounds().await.map_err(crate::ops::domain)?,
                 role,
                 inbound,
                 VerifiedProfile::telnyx(format!("voice/{}", role.config.workspace)),

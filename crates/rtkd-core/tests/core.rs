@@ -138,7 +138,7 @@ fn real_toml_files_use_canonical_handles_bounds_and_closed_fields() {
     }
     // PRD §3.9: what the file states is what the endpoints are held to.
     let strict = DaemonConfig::from_toml(
-        "[bounds]\nkt-max-staleness=\"10m\"\nburn-sync-max-staleness=\"1m\"\nkt-witness-k=\"3\"\ncontroller-objection-window=\"24h\"\n",
+        "[bounds]\nkt-max-staleness=\"10m\"\nburn-sync-max-staleness=\"1m\"\nkt-witness-k=\"3\"\ncontroller-objection-window=\"24h\"\ndedup-retention=\"60d\"\n",
     )
     .unwrap()
     .security_bounds()
@@ -152,6 +152,10 @@ fn real_toml_files_use_canonical_handles_bounds_and_closed_fields() {
         rtk_types::DurationMs::from_mins(1)
     );
     assert_eq!(strict.kt_witness_k(), 3);
+    assert_eq!(
+        strict.dedup_retention(),
+        rtk_types::DurationMs::from_days(60)
+    );
     assert_eq!(
         strict.controller_objection_window(),
         rtk_types::DurationMs::from_hours(24)

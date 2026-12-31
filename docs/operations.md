@@ -938,6 +938,9 @@ controller-objection-window = "96h"
 A value outside the limit, or a bound that a deployment cannot set, stops the start with `bound-violated` and the name of the bound.
 
 - `controller-objection-window` is how long a person can object to a change of their controllers or to a recovery. It is 72 hours, and at least 24. The founder's `rtkd` writes it into the credentials that it issues, and members follow their credential. A principal gets the new value within a day where the founder's `rtkd` keeps the keys, and with the next renewal, after 20 days at the latest, where an authority service does. What was journaled before keeps the window it began with. For an authority service the value stands in its own configuration, in milliseconds: `"bounds": {"controller-objection-window": 345600000}`.
+- `dedup-retention` is how long an event of an incoming webhook is remembered, so that the source can send it again without a second message. It is 30 days, and at least 8 days and 5 minutes, for a source sends again for up to 8 days. A source that does not say for how long it sends again is remembered for at least 30 days.
+
+The server has a `[bounds]` section of its own in `broker.toml`. It takes `kt-max-staleness`, for the logs of partners' organizations, and `dedup-retention`, for the webhooks it takes in for members.
 
 ## What is not there yet
 

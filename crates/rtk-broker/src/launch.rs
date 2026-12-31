@@ -942,6 +942,7 @@ where
     )
     .limits(config.limits)
     .rates(config.rate)
+    .bounds(config.security_bounds()?)
     .trust(trust(config)?)
     .allowed_origins(config.server.allowed_origins.clone())
     .behind_proxy(config.server.proxy_ca.is_some())

@@ -268,6 +268,35 @@ impl Param {
         self.spec().check(value)
     }
 
+    /// Its value as a configuration writes it, with the unit: `3`, `96bits`, `256MiB`, `24h`, `5/1h`.
+    pub fn read(self, text: &str) -> Option<Value> {
+        if text.len() > 80 {
+            return None;
+        }
+        Some(match self.spec().unit {
+            Unit::Count => Value::Count(text.parse().ok()?),
+            Unit::Bits => Value::Bits(text.strip_suffix("bits")?.parse().ok()?),
+            Unit::Bytes => Value::Bytes(quantity(
+                text,
+                &[
+                    ("GiB", 1 << 30),
+                    ("MiB", 1 << 20),
+                    ("KiB", 1 << 10),
+                    ("B", 1),
+                ],
+            )?),
+            Unit::Duration => Value::Duration(duration(text)?),
+            Unit::Coverage => Value::Coverage(text.parse().ok()?),
+            Unit::Rate => {
+                let (count, per) = text.split_once('/')?;
+                Value::Rate {
+                    count: count.parse().ok()?,
+                    per: duration(per)?,
+                }
+            }
+        })
+    }
+
     /// The fixed default, when there is one.
     pub fn default_value(self) -> Option<Value> {
         match self.spec().default {
@@ -275,6 +304,31 @@ impl Param {
             DefaultValue::Declared(_) | DefaultValue::Derived(_) => None,
         }
     }
+}
+
+/// A duration as a configuration writes it: `250ms`, `30s`, `10m`, `24h`, `30d`.
+pub fn duration(text: &str) -> Option<DurationMs> {
+    quantity(
+        text,
+        &[
+            ("ms", 1),
+            ("s", 1000),
+            ("m", 60_000),
+            ("h", 3_600_000),
+            ("d", 86_400_000),
+        ],
+    )
+    .map(DurationMs::from_millis)
+}
+
+fn quantity(text: &str, units: &[(&str, u64)]) -> Option<u64> {
+    let (n, multiplier) = units
+        .iter()
+        .find_map(|(unit, multiplier)| Some((text.strip_suffix(unit)?, multiplier)))?;
+    if n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    n.parse::<u64>().ok()?.checked_mul(*multiplier)
 }
 
 /// Every registry row, in declaration order (§3.9 rows, then §25 C1).

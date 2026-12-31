@@ -76,7 +76,11 @@ impl Hook {
             kept,
         }
     }
-    fn registration(&self, now: Timestamp) -> BrokerResult<IngestRegistration> {
+    fn registration(
+        &self,
+        bounds: &rtk_types::SecurityBounds,
+        now: Timestamp,
+    ) -> BrokerResult<IngestRegistration> {
         let keys = self
             .keys
             .iter()
@@ -99,7 +103,7 @@ impl Hook {
             Placement::Host,
             false,
             Ok(()),
-            defaults::DEDUP_RETENTION,
+            bounds.dedup_retention(),
             keys,
         )
         .map_err(mapped)
@@ -252,7 +256,7 @@ where
             let (key, secret) = hook.next_key(shared, Generation(1), *key)?;
             hook.keys.push((key, None));
             // Refused here if anything of it could not be verified under later.
-            hook.registration(now)?;
+            hook.registration(&shared.bounds, now)?;
             partner_hook::declare(shared, place, *registration, Kind::Ingest, caller).await?;
             hook.save(shared, kept, None, true, None).await?;
             shared.member_hooks.open_ingest(*registration, kept);
@@ -434,7 +438,7 @@ where
     }
     let now = shared.now();
     rtk_webhooks::ingest::receive(
-        &hook.registration(now)?,
+        &hook.registration(&shared.bounds, now)?,
         headers,
         body,
         now,

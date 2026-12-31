@@ -61,6 +61,7 @@ pub(crate) struct Shared<P, J> {
     pub(crate) journals: Journals<P, J>,
     pub(crate) keys: Arc<BrokerKeys>,
     pub(crate) limits: Limits,
+    pub(crate) bounds: rtk_types::SecurityBounds,
     pub(crate) rates: RateLimits,
     pub(crate) leases: Leases,
     pub(crate) clock: Arc<dyn Clock>,

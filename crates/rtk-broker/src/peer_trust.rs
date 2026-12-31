@@ -1,7 +1,7 @@
 //! Witnessed KT inputs for explicit peering (§18.1). The operator pins the log and witness
 //! policy independently of the peer. A peer supplies only checkpoints and consistency proofs.
 //!
-//! A head counts for an hour ([`KT_MAX_STALENESS`]), so a running broker reads each one again from
+//! A head counts for an hour ([`KT_MAX_STALENESS`]), or as long as `[bounds]` says, so a running broker reads each one again from
 //! the org's own public log ([`LogSource`], [`watch`]). It does not ask over the peer link, which
 //! carries nothing without a current head, and whose other end may keep another log.
 //!
@@ -154,9 +154,10 @@ impl rtk_net::Dns for LogDns {
     }
 }
 
-/// How often a peer org's head is read: several tries fit into the hour one counts for.
-const REFRESH: Duration =
-    Duration::from_millis(rtk_types::defaults::KT_MAX_STALENESS.as_millis() / 6);
+/// How often a peer org's head is read: several tries fit into the time one counts for.
+fn refresh(max_staleness: rtk_types::DurationMs) -> Duration {
+    Duration::from_millis(max_staleness.as_millis() / 6)
+}
 /// How often while there is none that counts, and the peer carries nothing for it.
 const RETRY: Duration = Duration::from_secs(15);
 
@@ -190,7 +191,11 @@ pub(crate) async fn watch<P, J>(
                     .federation
                     .as_ref()
                     .is_some_and(|federation| federation.require_trust(peer).is_ok());
-                if trusted { REFRESH } else { RETRY }
+                if trusted {
+                    refresh(shared.bounds.kt_max_staleness())
+                } else {
+                    RETRY
+                }
             }
             () = shared.cancel.cancelled() => return,
         };
@@ -222,8 +227,9 @@ where
     input.checkpoint = checkpoint;
     let previous = old.clone();
     let now = shared.now();
+    let max_staleness = shared.bounds.kt_max_staleness();
     let fresh = crate::space::run_compute(shared, move || {
-        input.verify(Some(&previous), &consistency, now)
+        input.verify(Some(&previous), &consistency, now, max_staleness)
     })
     .await?;
     federation.update_checkpoint(peer, org, &old, fresh)
@@ -233,8 +239,8 @@ impl PeerKt {
     /// The head this broker starts from. One that counts no longer is no reason not to start where
     /// the log can be read: the peer carries nothing until it was. A head that another key signed is
     /// refused all the same.
-    pub(crate) fn starting(&self, now: Timestamp) -> BrokerResult<Option<rtk_kt::FreshHead>> {
-        match self.verify(None, &[], now) {
+    pub(crate) fn starting(&self, now: Timestamp, max_staleness: rtk_types::DurationMs) -> BrokerResult<Option<rtk_kt::FreshHead>> {
+        match self.verify(None, &[], now, max_staleness) {
             Ok(head) => Ok(Some(head)),
             Err(error)
                 if self.source.is_some()
@@ -251,6 +257,7 @@ impl PeerKt {
         previous: Option<&rtk_kt::CheckpointNote>,
         consistency: &[u8],
         now: Timestamp,
+        max_staleness: rtk_types::DurationMs,
     ) -> BrokerResult<rtk_kt::FreshHead> {
         self.witnesses
             .validate()
@@ -261,7 +268,7 @@ impl PeerKt {
             consistency,
             &self.witnesses,
             now,
-            rtk_types::defaults::KT_MAX_STALENESS,
+            max_staleness,
             &self.origin,
             &self.log_key,
         )

@@ -33,6 +33,11 @@ pub struct BrokerConfig {
     /// Bounded operational limits.
     #[serde(default)]
     pub limits: Limits,
+    /// The security bounds this server is held to where they differ from the shipped ones (§3.9),
+    /// written as in a daemon's configuration: `kt-max-staleness` for the logs of partners' orgs and
+    /// `dedup-retention` for the events of webhooks it takes in for members.
+    #[serde(default)]
+    pub bounds: std::collections::BTreeMap<rtk_types::Param, String>,
     /// Rate limits and abuse controls (§13.3).
     #[serde(default)]
     pub rate: RateLimits,
@@ -93,8 +98,30 @@ impl BrokerConfig {
         Ok(config)
     }
 
+    /// The security bounds that `[bounds]` states. One that this server follows nothing of is refused,
+    /// so that no setting is without effect.
+    pub fn security_bounds(&self) -> BrokerResult<rtk_types::SecurityBounds> {
+        use rtk_types::Param;
+        let mut chosen = rtk_types::SecurityBounds::default();
+        for (parameter, text) in &self.bounds {
+            if !matches!(parameter, Param::KtMaxStaleness | Param::DedupRetention) {
+                return Err(BrokerError::Config(format!(
+                    "bounds.{parameter}: the server follows no setting of this bound; remove it"
+                )));
+            }
+            let value = parameter.read(text).ok_or_else(|| {
+                BrokerError::Config(format!("bounds.{parameter} is no value with a unit"))
+            })?;
+            chosen
+                .set(*parameter, value)
+                .map_err(|outcome| BrokerError::Config(format!("bounds: {outcome}")))?;
+        }
+        Ok(chosen)
+    }
+
     fn validate(&self) -> BrokerResult<()> {
         self.limits.validate()?;
+        self.security_bounds()?;
         if self
             .operator
             .backup_retention_days
@@ -862,6 +889,27 @@ transparency_report_cadence = "yearly"
         assert_eq!(config.lease, LeaseConfig::Single);
         assert_eq!(config.limits, Limits::default());
         assert!(config.state.bootstrap_kt.is_empty());
+    }
+
+    /// PRD §3.9: a server may be stricter, never looser, and says of no bound that it follows it
+    /// where it does not.
+    #[test]
+    fn takes_the_security_bounds_that_it_follows() {
+        let with = |line: &str| BrokerConfig::parse(&format!("{BASE}\n[bounds]\n{line}"));
+        let bounds = with("kt-max-staleness = \"30m\"\ndedup-retention = \"60d\"")
+            .unwrap()
+            .security_bounds()
+            .unwrap();
+        assert_eq!(bounds.kt_max_staleness(), DurationMs::from_mins(30));
+        assert_eq!(bounds.dedup_retention(), DurationMs::from_days(60));
+        for refused in [
+            "kt-max-staleness = \"25h\"",
+            "dedup-retention = \"8d\"",
+            "dedup-retention = \"60\"",
+            "consent-freshness = \"10m\"",
+        ] {
+            assert!(with(refused).is_err(), "{refused}");
+        }
     }
 
     #[test]
