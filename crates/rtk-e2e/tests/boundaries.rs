@@ -2780,6 +2780,139 @@ async fn an_exchange_whose_answer_was_lost_is_finished_from_custody_after_a_rest
     fixture.stop().await;
 }
 
+/// §7.11 "exchange" and AF5, §20.1, through the shipped programs: a person puts a cloud account's
+/// key, and then has a token issued with it. Every token is their own decision on their separate
+/// device: without it, or without the controller's grant that names the key, the issuer hears
+/// nothing. The token works like any other secret and never reaches the endpoint. When the daemon
+/// dies with the answer, the token is fetched from custody and none is issued again.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_person_has_each_cloud_token_issued_with_a_key_in_custody() {
+    use rtk_testkit::credential_api::ASSERTING_ACCOUNT;
+    let canaries = [(); 2].map(|()| Canary::generate(&mut rand_core::OsRng));
+    let scanner = CanaryScanner::new(
+        canaries
+            .iter()
+            .map(|canary| Canary::new(canary.value().to_vec()).unwrap()),
+    )
+    .unwrap();
+    let mut fixture = secret::Fixture::fleet(
+        common::Backend::Sqlite,
+        &[&canaries],
+        None,
+        &["adapter-cloud"],
+    )
+    .await
+    .pop()
+    .unwrap();
+    let made = std::process::Command::new("/usr/bin/openssl")
+        .args(["genpkey", "-algorithm", "RSA", "-outform", "DER"])
+        .args(["-pkeyopt", "rsa_keygen_bits:2048"])
+        .output()
+        .unwrap();
+    assert!(made.status.success());
+    let origin = fixture.api.origin();
+    let one = |value: &str| serde_json::json!({"kind": "enumeration", "values": [value]});
+    let (key, proposal) = fixture
+        .import_value(&zeroize::Zeroizing::new(made.stdout), |metadata| {
+            metadata["kind"] = "signing-key".into();
+            let policy = &mut metadata["policy"];
+            policy["contained_uses"] = serde_json::json!([]);
+            policy["bound_uses"] = serde_json::json!([{
+                "adapter": "assertion-exchange",
+                "operation": "exchange",
+                "parameters": {
+                    "profile": one("gcp"),
+                    "token_path": one("/oauth/token"),
+                    "client_id": one(ASSERTING_ACCOUNT),
+                    "scope": one("read"),
+                    "kid": one("key1"),
+                },
+                "charged": false,
+                "twin": null,
+                "destination": {"kind": "origin", "origin": origin},
+                "rate": {"uses": 4, "per": 60_000},
+            }]);
+        })
+        .await;
+    let confirmation = fixture.confirm(&proposal).await;
+    completed(fixture.daemon.call::<ops::Confirm>(&confirmation).await);
+
+    let refused = fixture.mint(key, 600).await;
+    assert_eq!(refused["reply"]["outcome"], "policy-denied", "{refused}");
+    let asked = fixture.mint(key, 50).await;
+    assert_eq!(asked["reply"]["outcome"], "ceremony-required", "{asked}");
+    let (handle, proposal) = fixture.proposal(&asked).await;
+    // The grants of the new secret's own uses are not a decision to issue it.
+    let grants = fixture.grants(&proposal);
+    let (shown, digest) = rtkd_core::ops::secret::render_activation(&proposal, &grants).unwrap();
+    for named in [ASSERTING_ACCOUNT, &origin, "Nobody can list or revoke it"] {
+        assert!(shown.contains(named), "{shown}");
+    }
+    let without = secret::Fixture::crafted(
+        &proposal,
+        &fixture.keys.confirming_device,
+        fixture.confirming,
+        digest,
+        rtk_proto::CeremonyChannel::SeparateDevice,
+        rtk_proto::CeremonyDecision::Confirm,
+        rtk_env::Clock::now(&rtk_env::SystemClock),
+        &grants,
+    );
+    let answer = fixture.daemon.call::<ops::Confirm>(&without).await;
+    assert!(
+        matches!(
+            answer.reply,
+            Reply::Reported {
+                outcome: rtk_types::Outcome::CeremonyRequired,
+                ..
+            }
+        ),
+        "{:?}",
+        answer.reply
+    );
+    assert_eq!(fixture.api.redeemed(), 0, "the issuer heard nothing");
+    let confirmation = fixture.confirm(&proposal).await;
+    completed(fixture.daemon.call::<ops::Confirm>(&confirmation).await);
+    assert_eq!(fixture.api.redeemed(), 1);
+    let again = fixture.daemon.call::<ops::Confirm>(&confirmation).await;
+    assert!(
+        matches!(again.reply, Reply::Reported { .. }),
+        "{:?}",
+        again.reply
+    );
+    assert_eq!(fixture.api.redeemed(), 1, "one decision, one token");
+    let response = use_once(&fixture, handle).await;
+    assert!(ran(&response), "a use of the issued token: {response}");
+    secret::scan_endpoint(
+        &scanner,
+        fixture.daemon.process.as_ref().unwrap().child.id(),
+    );
+
+    fixture.restart(Some("executor.pb3=crash")).await;
+    let asked = fixture.mint(key, 50).await;
+    let (next, proposal) = fixture.proposal(&asked).await;
+    let confirmation = fixture.confirm(&proposal).await;
+    let crashed = fixture
+        .daemon
+        .client
+        .call::<ops::Confirm>(&confirmation, support::WAIT)
+        .await;
+    assert!(crashed.is_err(), "the daemon died with the answer");
+    assert_eq!(fixture.api.redeemed(), 2);
+    fixture.restart(None).await;
+    settled(&fixture.daemon).await;
+    tokio::time::timeout(support::WAIT, async {
+        while !ran(&use_once(&fixture, next).await) {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
+    })
+    .await
+    .expect("the second token works without another decision");
+    assert_eq!(fixture.api.redeemed(), 2, "and none was issued again");
+    fixture.stop().await;
+}
+
 /// §10.6, the secret creation row: the issuer issues, and its answer is lost. One that offers to
 /// close an exchange is asked to, and revokes the credential nobody holds. The secret is then not
 /// there, and nothing is left to reconcile.

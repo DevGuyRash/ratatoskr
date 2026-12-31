@@ -666,6 +666,25 @@ impl Fixture {
             .await;
         self.pending(status, response).await
     }
+    /// Ask for a token the fixture API issues with `key` (§7.11 "exchange"), usable for `minutes`,
+    /// through `rtk secret put`: nothing is uploaded.
+    #[allow(dead_code)] // Only the program about cloud keys builds the adapter.
+    pub async fn mint(&self, key: SecretHandleId, minutes: u64) -> serde_json::Value {
+        let metadata = self.metadata(0, |metadata| {
+            metadata["origin"] = "exchange".into();
+            metadata["policy"]["expiry"] = serde_json::json!(
+                rtk_env::Clock::now(&rtk_env::SystemClock)
+                    .saturating_add(DurationMs::from_mins(minutes))
+            );
+        });
+        let request = serde_json::json!({"metadata": metadata, "mint": {"key": key}});
+        let (status, response) = self
+            .daemon
+            .cli(&["secret", "put", "--metadata", &request.to_string()], None)
+            .await;
+        assert!(!status.success(), "{response}");
+        response
+    }
     /// The proposal a put named.
     pub async fn proposal(
         &self,

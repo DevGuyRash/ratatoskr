@@ -38,6 +38,8 @@ struct ApiState {
 pub const AUTHORIZATION_CODE: &str = "e2e-authorization-code";
 /// The client the code was issued to.
 pub const OAUTH_CLIENT: &str = "ratatoskr-e2e";
+/// The account whose signed assertions the token endpoint answers.
+pub const ASSERTING_ACCOUNT: &str = "robot@e2e.example";
 pub struct CredentialApi {
     server: HttpsServer,
     state: Arc<ApiState>,
@@ -250,13 +252,37 @@ async fn wait_for_completion(state: &ApiState) {
 }
 
 /// An OAuth 2.0 token endpoint: [`AUTHORIZATION_CODE`] for [`OAUTH_CLIENT`] is redeemed once,
-/// for the expected value as a bearer access token; every other request is `invalid_grant`.
+/// for the expected value as a bearer access token. An assertion of [`ASSERTING_ACCOUNT`] (RFC 7523
+/// §2.1) is answered with that value too, and further ones with the additional values in order.
+/// Every other request is `invalid_grant`.
 async fn token(State(state): State<Arc<ApiState>>, headers: HeaderMap, body: String) -> Json {
     let json = [(CONTENT_TYPE, "application/json")];
     let fields: std::collections::BTreeMap<&str, &str> = body
         .split('&')
         .filter_map(|field| field.split_once('='))
         .collect();
+    if fields.get("grant_type") == Some(&"urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer") {
+        let issued_for = fields
+            .get("assertion")
+            .and_then(|assertion| assertion.split('.').nth(1))
+            .and_then(|claims| {
+                data_encoding::BASE64URL_NOPAD
+                    .decode(claims.as_bytes())
+                    .ok()
+            })
+            .and_then(|claims| serde_json::from_slice::<serde_json::Value>(&claims).ok());
+        if issued_for.is_some_and(|claims| claims["iss"] == ASSERTING_ACCOUNT)
+            && let Some(value) = std::iter::once(&state.expected)
+                .chain(state.workload.iter().map(|(value, _)| value))
+                .nth(state.redeemed.fetch_add(1, Ordering::SeqCst))
+                .and_then(|value| std::str::from_utf8(value).ok())
+        {
+            let body = serde_json::json!({
+                "access_token": value, "token_type": "Bearer", "expires_in": 3599
+            });
+            return (StatusCode::OK, json, body.to_string());
+        }
+    }
     let valid = fields.get("grant_type") == Some(&"authorization_code")
         && fields.get("code") == Some(&AUTHORIZATION_CODE)
         && fields.get("client_id") == Some(&OAUTH_CLIENT);

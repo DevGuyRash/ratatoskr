@@ -1054,6 +1054,18 @@ On the creating device, run `rtk secret retire --args '{"handle":"HANDLE","gener
 
 Use `rtk explain secret HANDLE` to check what this device knows, even if you gave away every use. A missing ledger leaves other devices’ activity unknown. Neither `rtk secret revoke HANDLE` nor burning the message undoes disclosure. If an agent could use it in containment, a destination echoed it, scrubbing matched it, it was readable, or you are unsure, rotate the credential at its source.
 
+## Have a cloud provider issue a token
+
+A build with `adapter-cloud`, as the released one is, keeps the private key of a Google Cloud service account or a Microsoft Entra application in custody and has the provider issue access tokens with it. Neither provider can list or revoke such a token ([what they document](notes/cloud-token-issuers.md)), so a person confirms each one on their separate device.
+
+1. **Put the key.** Import it as a `signing-key` in DER with one bound use: adapter `assertion-exchange`, operation `exchange`, the provider's token endpoint as `destination`, and exactly one value for each of `profile` (`gcp` or `azure`), `token_path`, `client_id`, `scope` and `kid`. The operator pins that origin like every other destination. Confirm the import. For another account or scope put the key again.
+2. **Ask for a token.** Run `rtk secret put` with `origin` `exchange`, `kind` `token`, `value_len` 0 and `"mint": {"key": "KEY"}` beside the metadata. Its policy is the new secret's own: who may use it, where and how often. It ends within 59 minutes. The answer is `ceremony-required` with a proposal. No token exists yet.
+3. **Confirm the proposal.** The separate device shows the provider, the account, the scope and what the token may be used for. It signs a grant to use the key for this one token. The custodian checks the confirmation and only then asks the provider.
+
+The token stays in custody and works like any other secret. `secret use` on the key itself is refused and names this way. Ending the secret drops the copy in custody. The token itself lives until it expires at the provider.
+
+If the answer is lost, the daemon fetches the sealed token from the custodian by itself. If the custodian doesn't know the outcome either, a token may exist that nobody holds. It expires by itself within 28 hours. Settle the request as `abandoned` with `rtk reconcile` and put a new secret.
+
 ## When an exchange ends without an answer
 
 An `exchange` has the custodian redeem an authorization code at an issuer, once. If the answer is lost, the issuer may have made a credential that nobody holds. The daemon first asks its custodian, which keeps what arrived, and finishes the secret if it is there. Otherwise only the issuer knows. After installation the daemon acknowledges the sealed answer so custody can discard its recovery copy. The attempt and its spent key remain on record. Losing that acknowledgement cannot redeem the code again.
