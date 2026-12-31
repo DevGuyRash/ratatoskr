@@ -134,7 +134,7 @@ fn create_new(path: &Path, mut options: OpenOptions) -> io::Result<File> {
 
 #[cfg(windows)]
 pub use windows::{
-    canonical, check_directory, check_file, check_parent, directory, in_container, lock_file, open,
+    CONTAINERS, canonical, check_directory, check_file, check_parent, directory, in_container, lock_file, open,
     restrict_empty_directory,
 };
 
@@ -155,7 +155,7 @@ mod windows {
 
     /// Every AppContainer. An installed service's account runs one container and nothing else in
     /// any, and an access needs the account and the container both.
-    const CONTAINERS: &str = "S-1-15-2-1";
+    pub const CONTAINERS: &str = "S-1-15-2-1";
 
     fn deny() -> io::Error {
         io::ErrorKind::PermissionDenied.into()

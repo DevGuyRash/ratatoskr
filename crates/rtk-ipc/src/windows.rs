@@ -333,20 +333,23 @@ pub(super) async fn bind(path: impl AsRef<Path>, accounts: &[u32]) -> Result<Lis
     };
     let owner = format!("O:{own}D:P(A;;GA;;;{own})");
     let container = entry("GA", own_container(&own));
+    // The supervisor and VM launcher can be above their clients' integrity level.
+    let label = |contained: bool| if contained { "S:(ML;;NW;;;LW)" } else { "" };
     let mut policies = Vec::new();
     for (place, &account) in accounts.iter().enumerate() {
         if accounts[..place].contains(&account) {
             continue;
         }
         policies.push(if account == super::current_user_id() {
-            (name.clone(), format!("{owner}{container}"), None)
+            (name.clone(), format!("{owner}{container}{}", label(!container.is_empty())), None)
         } else {
             let sid = account_sid(account)?;
+            let client = entry(&format!("{CLIENT_ACCESS:#x}"), container_of(&sid));
+            let label = label(!container.is_empty() || !client.is_empty());
             (
                 name_for(&name, &sid),
                 format!(
-                    "{owner}(A;;{CLIENT_ACCESS:#x};;;{sid}){container}{}",
-                    entry(&format!("{CLIENT_ACCESS:#x}"), container_of(&sid))
+                    "{owner}(A;;{CLIENT_ACCESS:#x};;;{sid}){container}{client}{label}"
                 ),
                 Some(account),
             )
