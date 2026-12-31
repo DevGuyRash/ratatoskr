@@ -6,7 +6,8 @@
 //! It proves itself against the pinned root, is an authority event of the org's scope, and is
 //! handed to every device that asks, so a member that shares no space with whoever published it
 //! still learns of it. From its commit on, every credential, certificate and authority signature
-//! is checked under the live root.
+//! is checked under the live root for admission. A revocation may identify
+//! an earlier credential through a rotation followed from this very pin.
 //!
 //! While a root is compromised, whoever holds it can certify an authority of its own, so nothing
 //! new is accepted in the org's name: a principal already in this broker's transparency log keeps
@@ -36,6 +37,9 @@ pub(crate) fn key(org: OrgId) -> DedupKey {
 #[derive(Clone)]
 pub(crate) struct OrgTrust {
     root: OrgRoot,
+    // Only the forward path authenticated from the operator's pin. In
+    // particular a manual replacement cannot resurrect the abandoned root.
+    earlier: Vec<(OrgRoot, Timestamp)>,
     authorities: Vec<IdentityAuthorityKeyCertificate>,
     /// Since when the root is declared compromised, if it is.
     compromised: Option<Timestamp>,
@@ -48,6 +52,7 @@ impl OrgTrust {
             root: anchor.org_root().map_err(|_| {
                 BrokerError::Failed("its pinned trust does not verify under its pinned root")
             })?,
+            earlier: Vec::new(),
             authorities: anchor.authorities.clone(),
             compromised: None,
         })
@@ -134,7 +139,7 @@ impl OrgTrust {
                 }
                 Ok(news)
             }
-            OrgRootStatement::Rotation { .. } => {
+            OrgRootStatement::Rotation { rotation } => {
                 if self.compromised.is_some() || !root.apply(statement, now).map_err(refused)? {
                     return if self.compromised.is_some() {
                         Err(BrokerError::refused(Outcome::PolicyInputStale))
@@ -143,6 +148,8 @@ impl OrgTrust {
                     };
                 }
                 self.authorities = root.authorities().cloned().collect();
+                self.earlier
+                    .push((self.root.clone(), rotation.rotation.issued_at));
                 self.root = root;
                 Ok(true)
             }
@@ -163,6 +170,17 @@ impl OrgTrust {
                 self.authorities.push(later);
             }
         }
+    }
+
+    /// Only for identifying the subject of a withdrawal from the currently
+    /// authenticated home. A retired key grants no new access (§18.6).
+    pub(crate) fn revocation_roots(&self, issued: Timestamp) -> impl Iterator<Item = &OrgRoot> {
+        let mut start = Timestamp::UNIX_EPOCH;
+        self.earlier.iter().filter_map(move |(root, end)| {
+            let valid = self.compromised.is_none() && issued >= start && issued <= *end;
+            start = *end;
+            valid.then_some(root)
+        })
     }
 
     /// The org's online keys, as certified now.
