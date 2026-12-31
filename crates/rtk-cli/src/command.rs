@@ -5089,10 +5089,12 @@ fn typed_form(args: &[std::ffi::OsString]) -> Option<String> {
         .filter(|sub| sub.get_name() != "help" && !sub.is_hide_set())
         .map(|sub| sub.get_name().to_owned())
         .collect();
-    let own = command.get_arguments().any(|arg| {
-        !arg.is_global_set() && !matches!(arg.get_id().as_str(), "args" | "help" | "version")
-    });
-    if !own && choices.is_empty() {
+    let own: Vec<_> = command
+        .get_arguments()
+        .filter(|arg| !arg.is_global_set() && !matches!(arg.get_id().as_str(), "help" | "version"))
+        .map(|arg| arg.get_id().as_str())
+        .collect();
+    if own == ["args"] {
         return None;
     }
     let usage = command.render_usage().to_string();

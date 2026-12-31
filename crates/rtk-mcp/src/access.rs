@@ -4,7 +4,6 @@ use http::{HeaderMap, StatusCode, header};
 use rtk_env::{Clock, SystemClock};
 use rtk_net::introspection::{Introspection, bearer};
 use rtk_types::Timestamp;
-use serde_json::Value;
 use std::{collections::BTreeSet, io, sync::Arc, time::Duration};
 use url::Url;
 use zeroize::Zeroizing;
