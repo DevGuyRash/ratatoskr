@@ -813,6 +813,7 @@ impl EndpointRuntime {
         }
         let endpoint =
             open_endpoint(state_dir, &keystore, trust.clone(), operations, clock).await?;
+        crate::server::upkeep::take_changes(state_dir, &endpoint).await?;
         let who = match endpoint.identity().await {
             Ok(identity) => EnrollAs::standing(asked, &identity)?,
             // Nobody yet. Any other fault leaves open whose state this is.

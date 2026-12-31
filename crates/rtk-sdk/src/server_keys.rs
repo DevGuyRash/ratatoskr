@@ -22,6 +22,8 @@ use crate::{Endpoint, Result, SdkError};
 const CHANGES: &str = "server-key-change";
 /// A position that a retired key had vouched for, as its change says.
 const VOUCHED: &str = "server-key-vouched";
+/// What the home server last showed of its key changes, for the custodians this endpoint feeds.
+const NEWS: &str = "server-key-news";
 /// A position to ask the server about, because a retired key signed what was shown for it.
 const ASKED: &str = "server-key-asked";
 
@@ -142,7 +144,10 @@ fn vouched(ctx: &Ctx<'_>, change: &KeyChange, item: &CutItem) -> Result<bool> {
     }
     Ok(ctx
         .tx
-        .get::<CutItem>(VOUCHED, &vouched_key(&change.previous, item.space, item.seq))?
+        .get::<CutItem>(
+            VOUCHED,
+            &vouched_key(&change.previous, item.space, item.seq),
+        )?
         .is_some_and(|known| known == *item))
 }
 
@@ -220,6 +225,24 @@ impl Endpoint {
             self.inner.trust.follow(change);
         }
         Ok(())
+    }
+
+    /// Keep what the home server shows of its changes, once its challenge was checked.
+    pub(crate) async fn keep_key_news(&self, news: Vec<u8>) -> Result<()> {
+        self.run(move |ctx| ctx.tx.put(NEWS, b"home", &serde_bytes::ByteBuf::from(news)))
+            .await
+    }
+
+    /// The home server's changes with its log's witnessed head, to show to a part of the
+    /// installation that keeps pins of its own. None where the server never changed its keys.
+    pub async fn server_key_news(&self) -> Result<Option<Vec<u8>>> {
+        self.run(|ctx| {
+            Ok(ctx
+                .tx
+                .get::<serde_bytes::ByteBuf>(NEWS, b"home")?
+                .map(serde_bytes::ByteBuf::into_vec))
+        })
+        .await
     }
 
     /// Follow the home server's signed key changes, which it sends to whoever connects with an

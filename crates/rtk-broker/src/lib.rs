@@ -137,12 +137,15 @@ pub use directory::Directory;
 pub use error::{BrokerError, BrokerResult};
 pub use journal::{Acceptance, RestoreReport, SPACE_CLOSED, ServingMode, WitnessedHeads};
 pub use journal_move::move_journals;
-pub use keys::{BrokerKeys, KeyChange, KeyLine, KeyNews, ServerKeyRotation, cut, export_journal_key};
+pub use keys::{
+    BrokerKeys, KeyChange, KeyLine, KeyNews, ServerKeyRotation, cut, export_journal_key,
+};
 pub use kt::{KtLog, logged_principals};
 pub use launch::{
-    KT_KEY_NAME, KT_ORIGIN, accept_fresh_agreements, accept_loss, check_fresh_appointment, launch,
-    launch_with_enrollment, launch_with_metadata, open_successor, operator_statement, retire_vote,
-    selected_succession, succession_offer, succession_status, take_over,
+    KT_KEY_NAME, KT_ORIGIN, accept_fresh_agreements, accept_loss, change_keys,
+    check_fresh_appointment, launch, launch_with_enrollment, launch_with_metadata, open_successor,
+    operator_statement, retire_vote, selected_succession, succession_offer, succession_status,
+    take_over,
 };
 pub use lease::Leases;
 pub use metadata::MetadataExtension;

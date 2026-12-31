@@ -95,6 +95,7 @@ pub(crate) struct Inner {
     pub pins: std::sync::RwLock<Option<crate::KeyPins>>,
     /// The spaces followed to another server, as the committed state has them.
     pub followed: std::sync::RwLock<crate::follow::Spaces>,
+    pub server_keys: std::sync::RwLock<Vec<rtk_broker::ServerKeyRotation>>,
     #[cfg(feature = "test-support")]
     recipients_vouched: std::sync::atomic::AtomicBool,
     pub cells: CellBackend,
@@ -273,6 +274,7 @@ impl Custodian {
                     remote_backup: Default::default(),
                     pins: Default::default(),
                     followed: Default::default(),
+                    server_keys: Default::default(),
                     feed_key: Default::default(),
                     partners: Default::default(),
                     #[cfg(feature = "test-support")]
@@ -325,6 +327,7 @@ impl Custodian {
         // require another write against the retiring set.
         let halted = durable.halted.is_some() || durable.handover.is_some();
         let followed = std::sync::RwLock::new(durable.state.meta.followed.clone());
+        let server_keys = std::sync::RwLock::new(durable.state.meta.server_keys.clone());
         let inner = Arc::new(Inner {
             counter,
             #[cfg(feature = "adapter-platform")]
@@ -350,6 +353,7 @@ impl Custodian {
             remote_backup: Default::default(),
             pins: Default::default(),
             followed,
+            server_keys,
             feed_key: Default::default(),
             partners: Default::default(),
             #[cfg(feature = "test-support")]

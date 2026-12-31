@@ -414,7 +414,11 @@ impl Endpoint {
             )?;
             if let Some(tombstone) = &tombstone {
                 tombstone
-                    .verify(&crate::sequencer::kept_key(ctx, reference.space, tombstone)?)
+                    .verify(&crate::sequencer::kept_key(
+                        ctx,
+                        reference.space,
+                        tombstone,
+                    )?)
                     .map_err(|_| crate::store::corrupt("burn tombstone"))?;
             }
             Ok(tombstone

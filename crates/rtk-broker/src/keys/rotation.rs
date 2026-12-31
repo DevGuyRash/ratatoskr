@@ -5,8 +5,8 @@
 //! What a retired key signed counts only as far as the change says so: the change commits to
 //! everything the key had vouched for when it was retired (its cut, [`super::cut`]). A date in a
 //! signature proves nothing, because whoever holds the key writes the date.
-use super::*;
 use super::cut::Cut;
+use super::*;
 use rtk_crypto::{Signature, StatementClass};
 use rtk_kt::{CheckpointNote, MemoryStore, RecordLog, TransparencyPublicKey, VrfPublicKey};
 use rtk_types::Outcome;
@@ -113,6 +113,11 @@ impl KeyLine {
 
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
+    }
+
+    /// The key that the oldest change retired.
+    pub fn first(&self) -> Option<VerifyingKey> {
+        self.0.first().map(|step| step.change.previous)
     }
 
     pub fn decode(bytes: &[u8]) -> BrokerResult<Self> {

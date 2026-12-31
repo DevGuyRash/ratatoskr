@@ -702,6 +702,9 @@ pub enum GateCall {
     Feed { handle: SecretHandleId },
     /// A scheduled refresh, as distinct from a foreground request for a challenge.
     RefreshFeed { handle: SecretHandleId },
+    /// Show the signed changes of a server's keys ([`rtk_broker::KeyNews`]). They prove themselves:
+    /// the custodian takes them by its own pins, never on the caller's word.
+    FollowKeys(#[serde(with = "serde_bytes")] Vec<u8>),
     /// Show the votes that moved a space from this organization's server to a successor (§18.4).
     Follow {
         space: rtk_types::SpaceId,
@@ -909,6 +912,7 @@ impl GateCall {
                 | Self::RefreshFeed { .. }
                 | Self::ApplyFeed { .. }
                 | Self::Follow { .. }
+                | Self::FollowKeys(_)
                 | Self::Inventory { .. }
                 | Self::Explain { .. }
                 | Self::ExplainPage { .. }

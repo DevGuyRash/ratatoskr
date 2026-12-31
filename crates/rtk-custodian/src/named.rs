@@ -139,7 +139,7 @@ impl Custodian {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(pins);
     }
 
-    fn pins(&self) -> Option<KeyPins> {
+    pub(crate) fn pins(&self) -> Option<KeyPins> {
         self.inner
             .pins
             .read()
@@ -192,7 +192,8 @@ impl Custodian {
             now,
             self.inner.bounds.kt_max_staleness(),
             &pins.origin,
-            &pins.log_key,
+            // The log's server may have replaced its key since the pins were installed.
+            &self.newest_log(&pins.log_key),
         )
         .map_err(kt)?;
         let entry = rtk_kt::principal_entry_at_fresh_head(

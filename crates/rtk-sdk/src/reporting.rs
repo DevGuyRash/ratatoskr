@@ -623,7 +623,11 @@ pub(crate) fn verify(ctx: &Ctx<'_>, packet: &EncryptedReport) -> Result<Verified
         .tx
         .get::<Signed<rtk_broker::report_tag::Check>>(TAG_CHECK, &digest)?
         .ok_or(Outcome::PolicyInputStale)?;
-    let checked = check.verify(&crate::sequencer::kept_key(ctx, packet.source.space, &check)?)?;
+    let checked = check.verify(&crate::sequencer::kept_key(
+        ctx,
+        packet.source.space,
+        &check,
+    )?)?;
     if checked.annotation_digest != digest || !checked.valid {
         return Err(Outcome::SignatureInvalid.into());
     }

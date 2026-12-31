@@ -46,9 +46,9 @@
 //! [`BurnRequest`](rtk_proto::BurnRequest) the broker's burn path consumes.
 #![forbid(unsafe_code)]
 
+pub mod calls;
 #[cfg(feature = "calls")]
 mod server_keys;
-pub mod calls;
 
 pub mod public_fetch;
 mod push;

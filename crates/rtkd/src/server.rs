@@ -27,6 +27,18 @@ pub enum Step {
         #[arg(long)]
         resume: bool,
     },
+    /// Replace the keys of one node of a cluster. Stop all its nodes first and change each one.
+    RotateNodeKeys {
+        /// The node's broker.toml.
+        #[arg(long)]
+        config: PathBuf,
+        /// The new cluster.seed that the first node's change made. Leave it out on the first node.
+        #[arg(long)]
+        cluster_seed: Option<PathBuf>,
+        /// Finish publishing the last step without generating more keys.
+        #[arg(long, conflicts_with = "cluster_seed")]
+        resume: bool,
+    },
     /// Follow a signed key change on a stopped member or witness.
     FollowKeys {
         #[arg(long)]
@@ -348,9 +360,21 @@ pub async fn run(step: Step) -> Result<()> {
         Step::Init(args) => init(args.setup()?).await,
         Step::Run { dir } => serve(&dir).await,
         Step::RotateKeys { dir, resume } => {
-            let file = upkeep::rotate_keys(&Layout::new(&dir)?, resume)?;
+            let file = upkeep::rotate_keys(&Layout::new(&dir)?, resume).await?;
             println!(
-                "Give {} to existing members and witnesses for `rtkd server follow-keys`. Keep each step in order. Issue the new connection file to new members.",
+                "Give {} to every independent witness for `rtkd server follow-keys --witness`, and start the server once they have it. Members follow by themselves when they connect. Keep each step in order. Issue the new connection file to new members.",
+                file.display()
+            );
+            Ok(())
+        }
+        Step::RotateNodeKeys {
+            config,
+            cluster_seed,
+            resume,
+        } => {
+            let file = upkeep::rotate_node(&config, cluster_seed.as_deref(), resume).await?;
+            println!(
+                "Wrote the signed change {}. After the first node, copy its new cluster.seed privately to each other node and name it there with --cluster-seed. Give the change to every independent witness before you start the nodes. Members follow by themselves when they connect.",
                 file.display()
             );
             Ok(())

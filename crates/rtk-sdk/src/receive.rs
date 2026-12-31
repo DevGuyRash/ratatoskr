@@ -1563,7 +1563,8 @@ fn equivocation(
     if ctx.tx.exists(kind::EQUIVOCATION, &key)? {
         return Ok(());
     }
-    first.verify(&crate::sequencer::key_of(ctx, first)?)
+    first
+        .verify(&crate::sequencer::key_of(ctx, first)?)
         .map_err(|_| crate::store::corrupt("sequenced annotation"))?;
     // Kept also where the space stopped for something else: on a broker that signed two histories
     // no other way out holds.

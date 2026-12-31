@@ -14,7 +14,7 @@ fn domain(error: impl HasOutcome) -> Error {
     Error::refused(error.outcome(), "connection file")
 }
 
-fn optional(path: &Path) -> Result<Option<Vec<u8>>> {
+pub(crate) fn optional(path: &Path) -> Result<Option<Vec<u8>>> {
     use std::io::Read;
     let file = match std::fs::File::open(path) {
         Ok(file) => file,

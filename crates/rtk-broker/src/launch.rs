@@ -609,7 +609,7 @@ enum Job {
     Install(Box<crate::succession::Appointment>),
     Retire(Box<rtk_proto::Signed<crate::succession::RetireVote>>),
     Open(Box<rtk_proto::Signed<fresh::Opening>>),
-    ChangeKeys(Option<PathBuf>),
+    ChangeKeys(Option<std::path::PathBuf>),
 }
 enum Opened {
     Changed(Box<crate::ServerKeyRotation>),
@@ -667,21 +667,22 @@ async fn offline(config: &BrokerConfig, job: Job) -> BrokerResult<Opened> {
 /// Replace the signing and log keys of a stopped server, or of one node of a stopped cluster
 /// (§7.6). The change says what the old key had vouched for, so the stores have to be whole.
 /// `cluster` is the new `cluster.seed` that the first node's change made; that node gives none.
+/// The caller holds the broker's directory, so that nothing serves from it meanwhile.
 pub async fn change_keys(
     config: &BrokerConfig,
-    cluster: Option<&Path>,
+    cluster: Option<&std::path::Path>,
+    _held: &place::Held,
 ) -> BrokerResult<crate::ServerKeyRotation> {
     if config.state.successor.is_some() {
         return Err(BrokerError::refused(rtk_types::Outcome::CapabilityAbsent));
     }
-    let _held = hold(&config.state.dir).await?;
     config.check_primary_layout().await?;
     let mut copied = standing(config, false)?;
     if copied.is_some() {
         return Err(BrokerError::refused(rtk_types::Outcome::Fenced));
     }
     let personal = succession_progress(config)?;
-    let job = Job::ChangeKeys(cluster.map(Path::to_path_buf));
+    let job = Job::ChangeKeys(cluster.map(std::path::Path::to_path_buf));
     match launch_stores(
         config,
         &mut copied,
@@ -1368,7 +1369,10 @@ where
     scopes.dedup();
     for scope in scopes {
         for (head, of) in [
-            (journals.authority.head(scope).await?, Vouched::Authority as fn(_) -> _),
+            (
+                journals.authority.head(scope).await?,
+                Vouched::Authority as fn(_) -> _,
+            ),
             (journals.evidence.head(scope).await?, Vouched::Evidence),
         ] {
             if head.position != 0 {

@@ -128,7 +128,7 @@ impl Custodian {
     // The delivery's asserted sequencer is only a selector. A partner cannot
     // advance even the first cursor without the completed admission below.
     fn reader_key(&self, record: &HandleRecord, home: VerifyingKey) -> Result<VerifyingKey> {
-        let key = record.sequencer.unwrap_or(home);
+        let key = self.newest_key(record.sequencer.unwrap_or(home));
         // Of a space that moved, only the successor speaks, and nobody else for the successor.
         if let Some(followed) = self.followed(&record.space) {
             return if key == followed.key {
@@ -142,7 +142,7 @@ impl Custodian {
                 .inner
                 .partners
                 .get()
-                .is_some_and(|p| p.listed.iter().any(|(k, _)| *k == key))
+                .is_some_and(|p| p.listed.iter().any(|(k, _)| self.newest_key(*k) == key))
         {
             return Err(Outcome::NotAdmitted.into());
         }
@@ -151,7 +151,8 @@ impl Custodian {
 
     /// Pin at process setup only. There is no gate request for changing trust.
     pub fn pin_feed(&self, key: VerifyingKey) -> Result<()> {
-        if self.inner.feed_key.get_or_init(|| key) != &key {
+        // After a key change either end of it may be what is installed.
+        if self.newest_key(*self.inner.feed_key.get_or_init(|| key)) != self.newest_key(key) {
             return Err(Error::denied("conflicting authority feed keys"));
         }
         Ok(())
@@ -159,7 +160,7 @@ impl Custodian {
 
     pub(crate) fn feed_key(&self) -> Result<Option<VerifyingKey>> {
         if let Some(key) = self.inner.feed_key.get() {
-            return Ok(Some(*key));
+            return Ok(Some(self.newest_key(*key)));
         }
         // An isolated installation never falls back to gate timestamps,
         // even if its conformance class is temporarily withheld.

@@ -16,7 +16,13 @@ fn each_new_signer_retires_without_revealing_its_seed_or_changing_the_index() {
     let vrf = current.transparency_vrf();
     for _ in 0..2 {
         let step = current
-            .rotate(dir, None, None, &cut(&current), Timestamp::from_millis(1000))
+            .rotate(
+                dir,
+                None,
+                None,
+                &cut(&current),
+                Timestamp::from_millis(1000),
+            )
             .unwrap();
         let c = step.verify().unwrap();
         assert_eq!(c.previous, current.verifying_key());
@@ -25,7 +31,13 @@ fn each_new_signer_retires_without_revealing_its_seed_or_changing_the_index() {
         assert_ne!(c.previous_log, c.log);
         assert!(
             current
-                .rotate(dir, None, None, &cut(&current), Timestamp::from_millis(1001))
+                .rotate(
+                    dir,
+                    None,
+                    None,
+                    &cut(&current),
+                    Timestamp::from_millis(1001)
+                )
                 .is_err()
         );
         current = BrokerKeys::load_or_create(dir, KT_KEY_NAME).unwrap();
@@ -50,7 +62,7 @@ fn item(seq: u64) -> CutItem {
         seq: Seq(seq),
         generation: Generation(1),
         digest: HeaderDigest::from_bytes([seq as u8; 32]),
-        at: Timestamp::from_millis(seq as i64),
+        at: Timestamp::from_millis(seq),
         epoch: 0,
     }
 }

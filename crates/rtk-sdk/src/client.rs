@@ -1772,6 +1772,7 @@ async fn handshake<T: FrameTransport>(
     transport.send(Frame::wrap(0, &hello)?).await?;
     let frame = recv_within(&mut transport, HANDSHAKE_DEADLINE).await?;
     let challenge: Signed<BrokerChallenge> = frame.open()?;
+    let key_changes = challenge.statement.key_changes.clone();
     // The home server replaced the key this endpoint pins. Only the signed changes it shows lead
     // to the new one; without them the check below refuses it as before.
     let broker_key = if broker_key == endpoint.inner.trust.broker
@@ -1796,6 +1797,9 @@ async fn handshake<T: FrameTransport>(
         })?
         .await??;
     hello_at.finish(None);
+    if broker_key == endpoint.inner.trust.broker && !key_changes.is_empty() {
+        endpoint.keep_key_news(key_changes).await?;
+    }
     // The broker builds its signed store.e1 offer from primary durability.
     // Selection alone could reflect a client-side withdrawal.
     endpoint.inner.async_only.store(

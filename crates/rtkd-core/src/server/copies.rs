@@ -47,10 +47,16 @@ pub enum Standing {
 }
 
 /// Held by whatever runs or moves the server, so that neither happens twice at once.
-pub struct Lock(
-    #[allow(dead_code)] std::fs::File,
-    #[allow(dead_code)] Vec<Held>,
-);
+pub struct Lock(#[allow(dead_code)] std::fs::File, Vec<Held>);
+
+impl Lock {
+    /// The hold on the broker's directory, where the whole server was taken.
+    pub(super) fn broker(&self) -> Result<&Held> {
+        self.1
+            .first()
+            .ok_or_else(|| Error::refused(Outcome::PolicyDenied, RUNNING))
+    }
+}
 
 impl Layout {
     /// Take the server for this process, or say that something else has it. Its broker and its
@@ -67,6 +73,7 @@ impl Layout {
     }
 
     /// Take all of it, also from a broker or a daemon that somebody started by itself.
+    /// The broker's directory comes first ([`Lock::broker`]).
     pub(super) fn lock_whole(&self) -> Result<Lock> {
         let mut lock = self.lock()?;
         for part in [self.broker(), self.operator()] {

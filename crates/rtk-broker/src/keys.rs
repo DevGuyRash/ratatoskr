@@ -123,10 +123,7 @@ impl BrokerKeys {
             instance_lock: kept(own, b"personal-instance-lock")?,
             signing: Arc::new(signing),
             franking,
-            file_state: Arc::new(rtk_crypto::AeadKey::from_bytes(kept(
-                own,
-                b"file-state/1",
-            )?)),
+            file_state: Arc::new(rtk_crypto::AeadKey::from_bytes(kept(own, b"file-state/1")?)),
             member_journal: kept(server, b"member-journal-anchor")?,
             kt_vrf,
             kt_journal: kept(server, b"kt-journal")?,

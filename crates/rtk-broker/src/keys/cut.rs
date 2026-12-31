@@ -10,13 +10,11 @@
 //! The server keeps the leaves and shows a member the path of a position in one of its spaces.
 
 use super::*;
-use rtk_kt::{LogHead, MemoryStore, RecordLog};
 use rtk_crypto::StatementClass;
-use rtk_proto::{
-    DeliveryAnnotation, Frame, JournalHead, MessageRef, Signed, SignedAnnotation, Statement,
-};
+use rtk_kt::{LogHead, MemoryStore, RecordLog};
+use rtk_proto::{DeliveryAnnotation, Frame, JournalHead, Signed, SignedAnnotation, Statement};
 use rtk_store::{JournalApplier, JournalStore, PrimaryStore};
-use rtk_types::{Generation, HeaderDigest, Outcome, Seq, SpaceId, Timestamp};
+use rtk_types::{Generation, HeaderDigest, MessageRef, Outcome, Seq, SpaceId, Timestamp};
 use serde::{Deserialize, Serialize};
 
 const ORIGIN: &str = "rtk.broker/key-cut/1";
@@ -27,10 +25,7 @@ pub const PATHS: usize = 256;
 
 pub(super) fn origin(retired: &VerifyingKey) -> String {
     let id = BrokerId::from_key(retired);
-    format!(
-        "{ORIGIN}/{}",
-        data_encoding::HEXLOWER.encode(id.as_bytes())
-    )
+    format!("{ORIGIN}/{}", data_encoding::HEXLOWER.encode(id.as_bytes()))
 }
 
 /// One sequenced position, as every recipient's annotation states it. Wake grants and franking tags
@@ -256,7 +251,8 @@ where
         return Err(BrokerError::not_found());
     }
     let (state, keys) = (shared.state_directory.clone(), shared.keys.clone());
-    let paths = crate::space::run_compute(shared, move || Cut::paths(&state, &keys, &query)).await?;
+    let paths =
+        crate::space::run_compute(shared, move || Cut::paths(&state, &keys, &query)).await?;
     Ok(Frame {
         body: rtk_codec::to_vec(&paths)?,
         ..frame.clone()
