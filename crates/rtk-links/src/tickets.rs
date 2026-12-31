@@ -574,6 +574,53 @@ async fn write(tx: &mut impl ApplyTxn, key: DedupKey, value: &impl Serialize) ->
         .await?;
     Ok(())
 }
+/// The authenticated redeemer cancels this exchange (§13.8). The caller
+/// holds the same space fence as an Add. The holder stays as a tombstone
+/// for a late copy of the redemption, including after the device reconnects.
+pub async fn withdraw_guest(
+    tx: &mut impl rtk_store::SequencedTxn,
+    space: SpaceId,
+    exchange: RequestId,
+    principal: PrincipalId,
+    device: DeviceId,
+) -> StoreResult<bool> {
+    let table = StateTable::Registers;
+    let Some(bytes) = tx.get(table, holder_key(exchange)).await? else {
+        return Ok(false);
+    };
+    let holder: Holder = decode(&bytes)?;
+    let r = &holder.redemption.statement;
+    if r.key_package.is_none() || r.device != device || r.principal != principal || holder.consumed
+    {
+        return Ok(false);
+    }
+    let key = state_key(r.link);
+    let Some(bytes) = tx.get(table, key).await? else {
+        return Ok(false);
+    };
+    let mut state: TicketState = decode(&bytes)?;
+    if state.holders.get(&exchange) == Some(&false) {
+        state.holders.remove(&exchange);
+        state.reserved.remove(&exchange);
+        tx.put(table, key, encode(&state)?).await?;
+        let key = waiting_key(space);
+        if let Some(bytes) = tx.get(table, key).await? {
+            let mut waiting: Waiting = decode(&bytes)?;
+            waiting.remove(&exchange);
+            tx.put(table, key, encode(&waiting)?).await?;
+        }
+        rtk_env::log::note!(
+            Info,
+            rtk_env::log::Step::Admission,
+            "redeemer released an unused reservation",
+            space,
+            device,
+            request = exchange
+        );
+    }
+    Ok(true)
+}
+
 /// Whether the use that `device` reserved with the redemption of `exchange` is over. An ordinary
 /// request has no ticket. A spent reservation may already have produced an Add, so delivery
 /// continues.

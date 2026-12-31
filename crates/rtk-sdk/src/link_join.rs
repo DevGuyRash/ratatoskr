@@ -1,6 +1,6 @@
 //! Joining by link (PRD §13.5, §13.8; docs/notes/join-links.md): the redeemer opens the ticket box
 //! and redeems it with a KeyPackage of its own, and the link's creator approves that device,
-//! consumes the ticket and admits it. Between the redemption and the Add runs the exchange a join
+//! admits it and spends the ticket with that Add. Between the redemption and the Add runs the exchange a join
 //! request runs ([`crate::join_flow`]), so a restart on either side resumes where it stood.
 //!
 //! What the space's members check is [`crate::join_link`]'s. This module is the two parties.
@@ -931,6 +931,22 @@ impl BrokerClient {
         self.endpoint.run_changed(lapse_unanswered).await?;
         for space in spaces {
             // One space that does not answer keeps no other one's redeemers waiting.
+            // Only retire proposals that already existed before this complete poll.
+            // A concurrent collection can have picked up a later reservation.
+            let before = self
+                .endpoint
+                .run(move |ctx| {
+                    Ok(ctx
+                        .tx
+                        .scan::<Waiting>(WAITING, &[])?
+                        .into_iter()
+                        .filter(|(_, held)| {
+                            held.declaration.space == space && held.decision.is_none()
+                        })
+                        .map(|(key, _)| key)
+                        .collect::<BTreeSet<_>>())
+                })
+                .await?;
             let tasks = match self.poll_tickets(space).await {
                 Ok(tasks) => tasks,
                 Err(error) => {
@@ -939,6 +955,31 @@ impl BrokerClient {
                 }
             };
             rtk_env::failpoint!("link.after_collection")?;
+            let mut gone = before;
+            for task in &tasks {
+                let r = &task.redemption.statement;
+                gone.remove(&waiting_key(r.link, r.exchange().map_err(mapped)?));
+            }
+            if !gone.is_empty() {
+                self.endpoint
+                    .run_changed(move |ctx| {
+                        for key in gone {
+                            if let Some(held) = ctx.tx.get::<Waiting>(WAITING, &key)?
+                                && held.decision.is_none()
+                            {
+                                decide(ctx, held, Decision::Lapsed)?;
+                                rtk_env::log::note!(
+                                    Info,
+                                    rtk_env::log::Step::Admission,
+                                    "retired a comparison for a released reservation",
+                                    space
+                                );
+                            }
+                        }
+                        Ok(())
+                    })
+                    .await?;
+            }
             for task in tasks {
                 let redemption = task.redemption.statement.clone();
                 let Some(declaration) = tickets

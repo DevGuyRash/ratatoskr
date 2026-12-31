@@ -7738,6 +7738,56 @@ where
         if !self.exists() || self.closure.is_some() {
             return Err(BrokerError::not_found());
         }
+        #[cfg(feature = "gateway-links")]
+        if sealed.is_empty()
+            && response.as_deref() == Some(crate::wire::CANCEL_GUEST)
+            && recipient.is_none()
+        {
+            let lease = self.writable().await?;
+            let mut txn = self.begin(lease).await?;
+            self.sync(&mut txn).await?;
+            if !rtk_links::tickets::withdraw_guest(
+                &mut txn,
+                self.space,
+                request,
+                caller.principal,
+                caller.device,
+            )
+            .await?
+            {
+                return Err(BrokerError::not_found());
+            }
+            let key = join_pending_key(request);
+            if let Some(bytes) = txn.get(StateTable::Registers, key).await? {
+                let mut pending: JoinPending = decode(&bytes)?;
+                if !pending.asked_by(&caller)
+                    || !pending.sealed.is_empty()
+                    || pending.readmission
+                    || matches!(pending.phase, JoinPhase::Complete | JoinPhase::AwaitWelcome)
+                {
+                    return Err(BrokerError::not_found());
+                }
+                pending.phase = JoinPhase::Declined;
+                if let Some(creator) = pending.approver_device {
+                    pending.responses.insert(creator, DECLINED.to_vec());
+                }
+                pending.responses.insert(caller.device, DECLINED.to_vec());
+                txn.put(StateTable::Registers, key, encode(&pending)?)
+                    .await?;
+                let index = join_pending_index_key();
+                if let Some(bytes) = txn.get(StateTable::Registers, index).await? {
+                    let mut active: BTreeMap<RequestId, (Timestamp, bool)> = decode(&bytes)?;
+                    active.insert(request, (pending.expires, false));
+                    txn.put(StateTable::Registers, index, encode(&active)?)
+                        .await?;
+                }
+            }
+            txn.commit().await?;
+            return Ok(Accepted {
+                seq: None,
+                data: None,
+            });
+        }
         let key = join_pending_key(request);
         // A private space answers an outsider as one that does not exist, whatever it asks
         // (§13.9), unless the outsider has a request open here.

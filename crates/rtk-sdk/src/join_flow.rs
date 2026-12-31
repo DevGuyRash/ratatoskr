@@ -14,6 +14,8 @@ use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
 use tokio::{sync::watch, task::JoinSet};
 
+/// A cancellation that may have overtaken its reservation on the way to the broker.
+const CANCELLED: &str = "join-cancelled";
 const FLOW: &str = "join-flow";
 const SUBJECT: &str = "join-request-subject";
 const DECLINED: &[u8] = b"ratatoskr.join.declined";
@@ -514,6 +516,23 @@ fn cancel(ctx: &Ctx<'_>, space: SpaceId, request: RequestId) -> Result<Option<Jo
     if !undecided {
         return Err(Outcome::CasConflict.into());
     }
+    let until = flow
+        .progress
+        .expires
+        .min(ctx.now.saturating_add(rtk_links::tickets::PATIENCE));
+    ctx.tx.put(
+        CANCELLED,
+        request.as_bytes(),
+        &(space, request, until, ctx.now),
+    )?;
+    rtk_env::log::note!(
+        Info,
+        rtk_env::log::Step::Admission,
+        "cancelled locally and queued release of the original reservation",
+        space,
+        request,
+        until
+    );
     terminal(ctx, &mut flow, JoinStatus::NotAdmitted)?;
     Ok(Some(flow.progress))
 }
@@ -902,6 +921,53 @@ impl Endpoint {
     pub async fn join_progress(&self, request: RequestId) -> Result<Option<JoinProgress>> {
         self.run(move |ctx| progress(ctx, request)).await
     }
+    async fn release_cancelled(&self, client: &BrokerClient) -> Result<()> {
+        let cancelled = self
+            .run(|ctx| {
+                ctx.tx
+                    .scan::<(SpaceId, RequestId, Timestamp, Timestamp)>(CANCELLED, &[])
+            })
+            .await?;
+        for (key, (space, request, until, next)) in cancelled {
+            let now = self.now();
+            if now < until {
+                if now < next {
+                    continue;
+                }
+                let cancel = rtk_broker::wire::CANCEL_GUEST.to_vec();
+                if let Err(error) = client
+                    .join_request(
+                        space,
+                        request,
+                        Vec::new(),
+                        Some(cancel),
+                        None,
+                        Duration::from_secs(5),
+                    )
+                    .await
+                {
+                    let next = now.saturating_add(rtk_types::DurationMs::from_mins(1));
+                    rtk_env::log::note!(
+                        Info,
+                        rtk_env::log::Step::Admission,
+                        "cancellation may precede the reservation, retrying",
+                        space,
+                        request,
+                        next,
+                        outcome = error.outcome()
+                    );
+                    self.run(move |ctx| {
+                        ctx.tx.put(CANCELLED, &key, &(space, request, until, next))
+                    })
+                    .await?;
+                    continue;
+                }
+            }
+            self.run(move |ctx| ctx.tx.delete(CANCELLED, &key)).await?;
+        }
+        Ok(())
+    }
+
     /// Advance the pending exchanges once. It is safe to call after reopening the endpoint or
     /// reconnecting its broker session; no phase depends on a process-local flag.
     pub async fn drive_pending_joins(&self, client: &BrokerClient) -> Result<()> {
@@ -924,6 +990,7 @@ impl Endpoint {
         client: &BrokerClient,
         kt: Option<&crate::KtSource>,
     ) -> Result<()> {
+        self.release_cancelled(client).await?;
         // A redemption of this device's own join links starts an exchange like any other.
         if let Err(error) = client.collect_redemptions().await {
             tracing::debug!(outcome = %error.outcome(), "join link redemptions deferred");

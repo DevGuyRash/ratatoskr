@@ -1044,10 +1044,41 @@ async fn link_order_an_earlier_revocation_is_not_an_automatic_ending() {
     shutdown(world).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancelling_frees_the_reservation_for_another_guest_without_a_creator_decision() {
+    let _turn = turn().await;
+    let world = world().await;
+    let (space, thread, _bob, bob_client) = room(&world).await;
+    let (carol, client) = stranger(&world, 429).await;
+    let alice = &world.alice.endpoint;
+    let (link, url) = create(&world, request(&world, space, &[thread], true)).await;
+    let first = redeem(&world, &carol, &url).await.unwrap();
+    drive(
+        &[(&carol.endpoint, &client), (alice, &world.client)],
+        "the redemption",
+        || async { !alice.link_redeemers(link).await.unwrap().is_empty() },
+    )
+    .await;
+    carol
+        .endpoint
+        .cancel_redemption(space, first.request)
+        .await
+        .unwrap()
+        .unwrap();
+    carol.endpoint.drive_pending_joins(&client).await.unwrap();
+    alice.drive_pending_joins(&world.client).await.unwrap();
+    assert!(alice.link_redeemers(link).await.unwrap().is_empty());
+    let (dave, waiting) = stranger(&world, 430).await;
+    admit(&world, link, &url, &dave, &waiting).await;
+    for client in [client, waiting, bob_client] {
+        client.stop().await.ok();
+    }
+    shutdown(world).await;
+}
+
 /// The person cancels while the server's answer to the redemption is under way. The cancel holds: the
-/// answer does not undo it, nor a restart, nor an invitation of the creator, who knows of no cancel.
-/// Opening the link anew is a new redemption, and it comes in although the creator still says yes to
-/// the first one.
+/// answer does not undo it, nor a restart. The creator hears the cancellation even if an
+/// invitation crossed it. Opening the link anew starts a new redemption.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cancel_holds_against_an_answer_that_is_under_way() {
     let _turn = turn().await;
@@ -1086,7 +1117,12 @@ async fn a_cancel_holds_against_an_answer_that_is_under_way() {
         let now = status(&carol.endpoint, &first).await;
         assert_eq!(now, JoinStatus::NotAdmitted);
     }
-    assert_eq!(status(alice, &first).await, JoinStatus::Pending);
+    drive(
+        &[(alice, &world.client)],
+        "the cancellation arrives",
+        || async { status(alice, &first).await == JoinStatus::NotAdmitted },
+    )
+    .await;
 
     // Set back, so that this one would look like the earlier one.
     clock.set(-30_000);

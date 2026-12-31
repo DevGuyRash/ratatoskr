@@ -694,6 +694,10 @@ pub struct BudgetSettled {
 /// before that (§4.3): it is a member, and nothing else brings it in.
 pub const WELCOME_KEPT: rtk_types::DurationMs = rtk_types::DurationMs::from_days(14);
 
+/// A requester cancels a guest reservation before sending its offer.
+/// Sent as the response of a JoinRequestSubmit without a recipient.
+pub const CANCEL_GUEST: &[u8] = b"ratatoskr.join.cancel-guest";
+
 /// A join request into a Listed or Unlisted space (§13.9), sealed to the admission key.
 fn zero_request_id() -> rtk_types::RequestId {
     rtk_types::RequestId::from_bytes([0; 16])
