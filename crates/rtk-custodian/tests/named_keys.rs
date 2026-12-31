@@ -1088,7 +1088,7 @@ async fn share(across: bool) {
     };
     let activate = async |acceptance| activate_at(acceptance, now).await;
     // The log's word was signed 25 minutes ago.
-    let logged = now.saturating_sub(DurationMs::from_mins(25));
+    let logged = now.checked_sub(DurationMs::from_mins(25)).unwrap();
     let accepted = Signed::sign(consent.clone(), &desk.key).unwrap();
     assert_eq!(
         activate_at(Some(accepted), logged).await,
@@ -1099,7 +1099,7 @@ async fn share(across: bool) {
         IngestAnswer::Refused(Outcome::PolicyInputStale)
     );
     let mut old = consent.clone();
-    old.at = now.saturating_sub(DurationMs::from_mins(40));
+    old.at = now.checked_sub(DurationMs::from_mins(40)).unwrap();
     assert_eq!(
         activate(Some(Signed::sign(old, &desk.key).unwrap())).await,
         IngestAnswer::Refused(Outcome::PolicyInputStale)
