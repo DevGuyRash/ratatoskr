@@ -6,10 +6,21 @@ use rtk_labels::inventory::{
     Destination, DestinationId, DestinationKind, EgressDeclaration, Placement,
 };
 use rtk_policy::SpaceTemplate;
-use rtk_proto::{ControlPayload, Payload, PrincipalKind};
+use rtk_proto::{ControlPayload, Payload, PrincipalKind, TextPayload};
 use rtk_sdk::{AuthorityRules, BrokerClient, Compose, Endpoint, SpaceKind, StatedModel};
-use rtk_types::{DurationMs, Generation, HasOutcome, Outcome, RegistrationId, Seq, SpaceId};
+use rtk_types::{DurationMs, Generation, HasOutcome, Outcome, RegistrationId, Seq, SpaceId, ThreadId};
 use std::sync::Arc;
+
+fn text(space: SpaceId, thread: ThreadId, text: &str) -> Compose {
+    Compose::new(
+        space,
+        thread,
+        Payload::Text(TextPayload {
+            text: text.into(),
+            supersedes: None,
+        }),
+    )
+}
 
 /// What the space holds of `device`, with its place in the space's order.
 async fn held(
@@ -209,11 +220,7 @@ async fn after_a_policy_change_the_declaration_goes_out_before_what_the_device_s
     let info = bob.endpoint.space_info(space).await.unwrap();
     let said = bob
         .endpoint
-        .send(common::join_links::text(
-            space,
-            info.main_thread,
-            "after the change",
-        ))
+        .send(text(space, info.main_thread, "after the change"))
         .await
         .unwrap();
     let said = b.wait_accepted(said, WAIT).await.unwrap();
