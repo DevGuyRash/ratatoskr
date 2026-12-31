@@ -713,6 +713,38 @@ async fn enroll_by_code() {
     let members = alice.space_info(space).await.unwrap().members;
     assert_eq!(members, BTreeSet::from([world.alice.principal]));
 
+    // A later window signed by the authority must survive the issuer's inventory for
+    // replacement of the org root. Restoring the ticket's initial window would change replay.
+    let now = world.pki.now();
+    let authority = world
+        .pki
+        .authority_cert
+        .renewed(&world.pki.root, now)
+        .unwrap();
+    let renewal = rtk_identity::CredentialRenewal::sign(
+        &credential,
+        authority,
+        &world.pki.authority,
+        DurationMs::from_hours(48),
+        now,
+    )
+    .unwrap();
+    let mut facts = alice.identity_facts(principal).await.unwrap();
+    facts.credential = renewal.credential.clone();
+    facts.authority = renewal.authority;
+    alice.record_principal(facts).await.unwrap();
+    let inventory = alice
+        .issued_credentials(world.pki.authority.verifying_key())
+        .await
+        .unwrap();
+    let held = inventory
+        .issued
+        .iter()
+        .find(|held| held.credential.principal_id == principal)
+        .unwrap();
+    assert!(!held.altered);
+    assert_eq!(held.credential, renewal.credential.statement);
+
     // The ticket is used up for everybody else.
     let other = Member::enroll(&world.pki, 363, PrincipalKind::Agent).await;
     let late = other
