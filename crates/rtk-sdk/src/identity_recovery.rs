@@ -398,8 +398,8 @@ impl Endpoint {
                 issued_at: certificate.statement.issued_at,
             };
             if certificate.statement != expected
-                || certificate.statement.issued_at > ctx.now
-                || rotation.statement.rotated_at > ctx.now
+                || certificate.statement.issued_at.is_ahead_of(ctx.now)
+                || rotation.statement.rotated_at.is_ahead_of(ctx.now)
                 || rotation.statement.new_key == key
             {
                 return Err(Outcome::PolicyDenied.into());
@@ -649,7 +649,7 @@ impl Endpoint {
                     .recovery_key()
                     .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
                 let rotated_at = proof.rotation.statement.rotated_at;
-                if rotated_at > facts.next_change_at(ctx.now) {
+                if rotated_at.is_ahead_of(facts.next_change_at(ctx.now)) {
                     return Err(Outcome::PolicyInputStale.into());
                 }
                 let removal = rtk_identity::DeviceSetRemoval {
@@ -773,7 +773,7 @@ impl Endpoint {
                 }
                 let (mut tried, _) = changeable(ctx)?;
                 let at = rotation.statement.rotated_at;
-                if at > tried.next_change_at(ctx.now)
+                if at.is_ahead_of(tried.next_change_at(ctx.now))
                     || at < tried.next_change_at(Timestamp::UNIX_EPOCH)
                 {
                     return Err(Outcome::PolicyInputStale.into());

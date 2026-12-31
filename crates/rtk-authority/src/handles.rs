@@ -164,7 +164,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         signatures: Vec<(VerifyingKey, Signature)>,
     ) -> Result<HandleEvent> {
         let mut tx = self.begin_kt().await?;
-        if request.issued_at > self.clock.now()
+        if request.issued_at.is_ahead_of(self.clock.now())
             || request.expiry <= self.clock.now()
             || request.expiry <= request.issued_at
             || request.expiry.saturating_since(request.issued_at) > DurationMs::from_hours(1)
@@ -385,7 +385,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         let now = self.clock.now();
         self.controller_signatures(request.principal, &request, &signatures, false)
             .await?;
-        if request.issued_at > now
+        if request.issued_at.is_ahead_of(now)
             || request.target.until <= now
             || request.target.until.saturating_since(request.issued_at) > DurationMs::from_days(90)
         {

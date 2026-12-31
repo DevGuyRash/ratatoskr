@@ -486,7 +486,7 @@ pub fn recovery_event(
     sequenced_at: Timestamp,
     window: DurationMs,
 ) -> Result<RecoveryEvent, IdentityError> {
-    if proposed_at > sequenced_at {
+    if proposed_at.is_ahead_of(sequenced_at) {
         return Err(IdentityError::PolicyDenied);
     }
     rtk_types::defaults::Param::ControllerObjectionWindow
@@ -502,6 +502,7 @@ pub fn recovery_event(
         proposed_at,
         sequenced_at,
         window_ends: sequenced_at
+            .max(proposed_at)
             .checked_add(window)
             .ok_or(IdentityError::Invalid("recovery window"))?,
     })

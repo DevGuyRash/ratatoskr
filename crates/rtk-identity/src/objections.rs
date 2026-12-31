@@ -234,11 +234,19 @@ fn journals(entry: &JournaledIdentity, kind: &DeviceSetEntryKind) -> bool {
             certificate: Some(certificate),
             code: Some(code),
             ..
-        }) if announcement.statement.proposed_at <= entry.sequenced_at => match kind {
-            DeviceSetEntryKind::Certificate(held) => held == certificate,
-            DeviceSetEntryKind::RecoveryKeyRotation { recovery, .. } => *recovery == code.rotation,
-            _ => false,
-        },
+        }) if !announcement
+            .statement
+            .proposed_at
+            .is_ahead_of(entry.sequenced_at) =>
+        {
+            match kind {
+                DeviceSetEntryKind::Certificate(held) => held == certificate,
+                DeviceSetEntryKind::RecoveryKeyRotation { recovery, .. } => {
+                    *recovery == code.rotation
+                }
+                _ => false,
+            }
+        }
         _ => false,
     }
 }

@@ -136,7 +136,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             return Err(denied());
         };
         let now = self.clock.now();
-        if request.issued_at > now
+        if request.issued_at.is_ahead_of(now)
             || request.expiry <= now
             || request.expiry <= request.issued_at
             || request.expiry.saturating_since(request.issued_at)

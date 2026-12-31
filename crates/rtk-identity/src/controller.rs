@@ -853,8 +853,8 @@ pub fn evaluate_controller_change(
     let sequenced_at = sequenced.at;
     if statement.statement.principal != owner
         || *base_version != set.version()
-        || *proposed_at > sequenced_at
-        || statement.statement.signed_at > sequenced_at
+        || proposed_at.is_ahead_of(sequenced_at)
+        || statement.statement.signed_at.is_ahead_of(sequenced_at)
     {
         return Err(IdentityError::PolicyDenied);
     }
@@ -1028,7 +1028,9 @@ pub fn evaluate_high_risk_statement(
     }
     let sequenced = sequenced_at.into();
     let sequenced_at = sequenced.at;
-    if statement.statement.principal != owner || statement.statement.signed_at > sequenced_at {
+    if statement.statement.principal != owner
+        || statement.statement.signed_at.is_ahead_of(sequenced_at)
+    {
         return Err(IdentityError::PolicyDenied);
     }
     let signer_ids = valid_controller_signers(

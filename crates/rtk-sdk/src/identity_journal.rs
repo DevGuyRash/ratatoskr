@@ -601,9 +601,6 @@ pub(crate) fn entries(
     Ok(entries)
 }
 
-/// How far the clock of the broker that dates a journal may be ahead of this device's.
-const JOURNAL_LEAD: rtk_types::DurationMs = rtk_types::DurationMs::from_mins(1);
-
 /// The time to judge `entries` at: `now`, or a little later where the journal already came further.
 /// The broker dates each entry after the one before it and by its own clock. What this device just
 /// journaled there would otherwise not have happened yet.
@@ -611,7 +608,7 @@ fn present(entries: &[JournaledIdentity], now: Timestamp) -> Timestamp {
     entries
         .iter()
         .map(|entry| entry.sequenced_at)
-        .filter(|at| *at <= now.saturating_add(JOURNAL_LEAD))
+        .filter(|at| !at.is_ahead_of(now))
         .fold(now, Timestamp::max)
 }
 
@@ -1581,7 +1578,7 @@ fn replay(
     // quiet journal. Give it the same bounded lead as a signed receipt.
     let now = present(&entries, ctx.now);
     let now = completed_at(ctx, principal)?
-        .filter(|at| *at <= ctx.now.saturating_add(JOURNAL_LEAD))
+        .filter(|at| !at.is_ahead_of(ctx.now))
         .map_or(now, |read| now.max(read));
     let through = read_through(ctx, principal)?;
     let trust = &ctx.inner.trust;

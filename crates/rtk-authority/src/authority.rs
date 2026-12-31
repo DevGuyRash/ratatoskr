@@ -592,7 +592,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         let now = self.clock.now();
         if c.org != self.config.org
             || !self.config.operators.contains(&c.signer)
-            || c.issued_at > now
+            || c.issued_at.is_ahead_of(now)
             || c.expiry <= now
             || c.expiry <= c.issued_at
             || c.expiry.saturating_since(c.issued_at) > DurationMs::from_hours(1)
@@ -1033,7 +1033,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             || confirmed.device != claim.device
             || confirmed.decision != CeremonyDecision::Confirm
             || confirmed.confirmed_at < proposal.created_at
-            || confirmed.confirmed_at > now
+            || confirmed.confirmed_at.is_ahead_of(now)
             || confirmed.confirmed_at >= proposal.expiry
             || now >= proposal.expiry
             || proposal.created_at < record.ticket.issued_at
@@ -2186,9 +2186,9 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         if c.admitted_by != Admitter::RecoverySigner(c.principal)
             || c.client_class != ClientClass::Native
             || c.key_custody != KeyCustody::PrincipalHeld
-            || c.issued_at > now
+            || c.issued_at.is_ahead_of(now)
             || rotation.principal != c.principal
-            || rotation.rotated_at > now
+            || rotation.rotated_at.is_ahead_of(now)
             || rotation.new_key == c.device_key
         {
             return Err(denied());

@@ -423,7 +423,7 @@ pub(crate) fn wake_limits(
             };
             for grant in &issuance.grants {
                 if !matches!(grant.target, rtk_policy::GrantTarget::Space(_))
-                    || grant.issued_at > now
+                    || grant.issued_at.is_ahead_of(now)
                     || now > grant.expiry
                     || !names.iter().any(|name| {
                         policy.permitted(principal, name)

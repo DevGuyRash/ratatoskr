@@ -281,7 +281,7 @@ fn announced_device(
         return None;
     };
     (certificate.statement.principal == principal
-        && announcement.statement.proposed_at <= at
+        && !announcement.statement.proposed_at.is_ahead_of(at)
         && code.check(certificate).is_ok()
         && rtk_identity::RecoveryAnnouncement::of_recovered(
             announcement,

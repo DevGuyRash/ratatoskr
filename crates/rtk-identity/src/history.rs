@@ -926,7 +926,10 @@ impl<'a> History<'a> {
             }
             Some(IdentityRecord::Settlement(settlement)) => self.settle(settlement),
             Some(record @ IdentityRecord::Recovery { announcement, .. })
-                if announcement.statement.proposed_at <= entry.sequenced_at =>
+                if !announcement
+                    .statement
+                    .proposed_at
+                    .is_ahead_of(entry.sequenced_at) =>
             {
                 self.recover(record)
             }

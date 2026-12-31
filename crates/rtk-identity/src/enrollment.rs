@@ -526,7 +526,7 @@ impl RecoveryAdmission {
             certificate,
             self.controllers.as_ref(),
         )?;
-        if certificate.issued_at > now {
+        if certificate.issued_at.is_ahead_of(now) {
             return Err(IdentityError::PolicyDenied);
         }
         Ok(())
@@ -817,7 +817,7 @@ impl EnrollmentTicket {
         };
         if *certificate != expected
             || certificate.issued_at < self.issued_at
-            || certificate.issued_at > now
+            || certificate.issued_at.is_ahead_of(now)
         {
             return Err(IdentityError::NotAdmitted);
         }
@@ -933,7 +933,7 @@ fn verify_first_device_ceremony(
         || confirmed.device != proof.device
         || confirmed.confirmed_at < proposal.created_at
         || confirmed.confirmed_at >= proposal.expiry
-        || confirmed.confirmed_at > now
+        || confirmed.confirmed_at.is_ahead_of(now)
         || !matches!(
             confirmed.channel,
             CeremonyChannel::SeparateDevice | CeremonyChannel::HardwareAuthenticator

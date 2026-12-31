@@ -897,7 +897,9 @@ async fn budget_repeat_checks_the_stored_signature_and_preserves_valid_conflicts
                 .await
                 .unwrap()
                 .policy_generation,
-            reserved_at: pki.now(),
+            reserved_at: pki
+                .now()
+                .saturating_add(rtk_types::DurationMs::from_millis(500)),
             expires: pki
                 .now()
                 .saturating_add(rtk_types::DurationMs::from_mins(10)),

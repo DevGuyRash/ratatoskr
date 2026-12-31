@@ -240,3 +240,23 @@ fn a_sole_fido_recovery_method_needs_a_ceremony_bound_to_its_exact_loss_scope() 
         Ok(FidoRecoveryDecision::SecondMethodAvailable)
     );
 }
+
+#[test]
+fn a_fast_recovery_signer_never_shortens_the_time_to_object() {
+    let event = |lead| {
+        recovery_event(
+            PrincipalId::from_bytes([1; 16]),
+            RecoveryEventKind::IdentityReissued,
+            None,
+            None,
+            at(lead),
+            at(0),
+            DurationMs::from_hours(72),
+        )
+    };
+    assert_eq!(
+        event(60_000).unwrap().window_ends(),
+        at(60_000 + 72 * 3_600_000)
+    );
+    assert!(event(60_001).is_err());
+}
