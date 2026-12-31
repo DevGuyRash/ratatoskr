@@ -1243,6 +1243,8 @@ fn windows_service(command: &Command) -> Result<Option<(String, Option<Service>)
     })
 }
 fn entry() -> Result<()> {
+    #[cfg(unix)]
+    rtkd_core::process::without_core_dumps()?;
     rtk_api::register_diagnostics();
     let cli = Cli::try_parse().unwrap_or_else(|error| {
         rtk_crypto::log::init(Program::Daemon, None);
