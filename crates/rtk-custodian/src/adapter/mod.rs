@@ -26,6 +26,7 @@ pub mod packages;
 pub mod platform;
 #[cfg(feature = "adapter-postgres")]
 pub mod postgres;
+pub mod reflection;
 pub(crate) mod registry;
 pub mod review;
 pub mod schema;

@@ -1965,6 +1965,82 @@ async fn a_reflecting_destination_is_sealed_after_one_reissue() {
     }
 }
 
+/// §7.11, baseline control: a mismatch alone never touches the adapter. A person's verdict does, once
+/// the custodian saw the mismatch with two of the principals they call independent.
+#[tokio::test]
+async fn an_adapter_is_quarantined_only_by_a_verdict_on_a_reproduced_mismatch() {
+    use rtk_secrets::twin::Escalation;
+    let mut world = World::start(true).await;
+    world.acme.lock().unwrap().reflect = true;
+    let state = world.env.dir.path().to_owned();
+    let verdict = |baseline: &str, reviewer: &str| {
+        let verdict = serde_json::json!([{
+            "adapter": "acme-http", "field": "total_cents",
+            "principals": [common::principal(1), common::principal(2)],
+            "baseline": baseline, "reviewer": reviewer, "date": "2026-01-01",
+        }]);
+        std::fs::write(
+            state.join(rtk_custodian::adapter::reflection::FILE),
+            verdict.to_string(),
+        )
+        .unwrap();
+    };
+    for (n, reproduced) in [(1, false), (2, true)] {
+        world.creator = Creator::new(n);
+        let (primary, _) = exchanged_pair(&world).await;
+        let cell = Cell::register(&world.custodian, world.env.now()).await;
+        let read = |order: &str| {
+            cell.call(
+                &world.creator,
+                &primary,
+                "bound:acme-http:get_order",
+                &params(&[("order", text(order))]),
+                UseEffect::Internal,
+                None,
+                world.env.now(),
+            )
+        };
+        let output = done(&world.custodian.use_secret(read("o1")).await);
+        assert_eq!(output, rtk_custodian::protocol::SEALED);
+        if !reproduced {
+            verdict("value-rotation-changed", "a reviewer");
+            assert_eq!(
+                world.custodian.judge_reflection(&state).await.unwrap(),
+                [Escalation::HumanReviewAlarm],
+                "one principal is no reproduction"
+            );
+            continue;
+        }
+        for (baseline, reviewer) in [
+            ("undetermined", "a reviewer"),
+            ("value-rotation-changed", " "),
+        ] {
+            verdict(baseline, reviewer);
+            assert_eq!(
+                world.custodian.judge_reflection(&state).await.unwrap(),
+                [Escalation::HumanReviewAlarm]
+            );
+        }
+        verdict("value-rotation-unchanged", "a reviewer");
+        assert_eq!(
+            world.custodian.judge_reflection(&state).await.unwrap(),
+            [Escalation::BenignDrop]
+        );
+        let answer = world.custodian.use_secret(read("o2")).await;
+        if let UseResult::Done { output, .. } = &answer.result {
+            assert!(!String::from_utf8_lossy(output).contains("total_cents"));
+        }
+        verdict("value-rotation-changed", "a reviewer");
+        assert_eq!(
+            world.custodian.judge_reflection(&state).await.unwrap(),
+            [Escalation::AdapterQuarantined]
+        );
+        let sent = world.fake.seen().len();
+        refusal(&world.custodian.use_secret(read("o3")).await);
+        assert_eq!(world.fake.seen().len(), sent, "nothing is sent any more");
+    }
+}
+
 /// A key whose estimated min-entropy is 84 bits: Q_L = min(48, 84 − 80) = 4 bits.
 fn low_entropy_key() -> Vec<u8> {
     let mut value = b"0a".to_vec();

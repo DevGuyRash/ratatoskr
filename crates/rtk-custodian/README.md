@@ -75,6 +75,21 @@ The signed records are a JSON list of `{"review", "signatures"}`. Those known at
 
 An accepted adapter review gives its operations their own class, at most MRA-3 for a comparable read without a twin. An accepted surface moves a contained use there from MRA-4 to MRA-3. Without the `custody` review a handle's counts and spend are labeled as reported, not enforced.
 
+## Reflection verdicts
+
+When the two credentials of a pair get different answers, the custodian seals the result, drops the field for that one secret and logs `orp-reflection-suspected`. It never draws a conclusion about the adapter by itself. At every start it logs the suspected fields that nobody has judged, with the number of principals each differed for.
+
+A person who has looked into one records the verdict as a JSON list in `reflection-verdicts.json` in the custodian's directory and restarts the custodian: `{"adapter", "field", "principals", "baseline", "reviewer", "date"}`. `principals` are ones the reviewer knows to be independent of each other; the custodian must have seen the mismatch with at least two of them. `baseline` is one of these:
+
+| `baseline` | Found | Effect |
+|---|---|---|
+| `recurring-per-key-alphabet` | The field takes a few values that recur across independent principals | The field is dropped for every use of the adapter |
+| `value-rotation-unchanged` | It stayed the same when only the value was replaced | The same |
+| `value-rotation-changed` | It changed when only the value was replaced, so it depends on the secret | Every use of the adapter is refused |
+| `undetermined` | Nothing that tells the two apart | None; the warning stays |
+
+A verdict stays in force when the file is removed. It can only take away, so it needs no release signature.
+
 ## Paired bearer reads (§7.11 and §25 D3)
 
 No production read is accepted yet. A twin request returns `capability-absent` until the build includes both the release trust set and log in `src/adapter/twin-signers.json` and a matching threshold-signed independent review in `twin-reviews.json`. The signatures cover the tagged review, including the adapter build, operation, HTTPS destination and exact token URL. Keep them outside the source digest they attest to. An adapter setting cannot supply them. The Appendix G loopback fixture uses test signers only for its reference operation.

@@ -1882,14 +1882,19 @@ impl Custodian {
                     let provenance = output_provenance(class, admitted.charged());
                     delivered = self.deliver_into_cell(cell_id, record, provenance).await;
                     // Fields a persistent twin mismatch dropped for this secret never leave,
-                    // including through the MRA-3 fallback the quarantine leaves the read at.
+                    // including through the MRA-3 fallback the quarantine leaves the read at. Nor
+                    // do the ones a review dropped for the whole adapter.
                     let dropped = self
                         .read(|state, _| {
-                            Ok(state
+                            let mut dropped = state
                                 .twins
                                 .get(&request.handle)
                                 .map(|gate| gate.dropped().clone())
-                                .unwrap_or_default())
+                                .unwrap_or_default();
+                            if let UseForm::Bound { adapter, .. } = &prepared.clause.form {
+                                dropped.extend(state.reflection.dropped(adapter).cloned());
+                            }
+                            Ok(dropped)
                         })
                         .await?;
                     Ok(projection.release(|name| !dropped.contains(name)))

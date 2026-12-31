@@ -2196,6 +2196,10 @@ async fn open_role(
         &directory,
     )
     .await?;
+    custodian
+        .judge_reflection(&directory)
+        .await
+        .map_err(domain)?;
     let restores = Restores {
         staged: Default::default(),
         directory: directory.clone(),
