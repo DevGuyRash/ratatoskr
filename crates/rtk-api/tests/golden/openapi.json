@@ -13580,7 +13580,7 @@
         "type": "object"
       },
       "MentionReport": {
-        "description": "How one mention in a message of the caller's ended (PRD §6.8). It never says why a mention\nwas not notified.",
+        "description": "Result for an explicitly mentioned principal (PRD §6.8).",
         "properties": {
           "offer": {
             "anyOf": [
@@ -13602,10 +13602,17 @@
                 "type": "null"
               }
             ],
-            "description": "Nothing for a mention that reached its target, `valid, not delivered` for a member that\ndoes not follow the thread, `mention-unresolved` for everything else."
+            "description": "Refusals are uniform unless the recipient chose to disclose its rule."
           },
           "principal": {
             "$ref": "#/components/schemas/PrincipalId"
+          },
+          "published_reason": {
+            "description": "The recipient's explanation, only with explicit disclosure.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [

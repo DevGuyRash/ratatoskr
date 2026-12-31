@@ -454,6 +454,37 @@ pub(crate) fn record_result(
     tx.put(kind::MENTION_RESULT, &result_key(message, target), &result)
 }
 
+const FEEDBACK: &[u8] = b"ratatoskr.mention-feedback";
+
+/// The space can read a control even when addressed to only one member. Seal the
+/// volunteered reason to the mentioning device as for dispatch feedback (§12.9).
+pub(crate) fn seal_reason(
+    ctx: &Ctx<'_>,
+    validated: &rtk_proto::ValidatedMessage,
+    consent: &rtk_policy::ConsentResult,
+) -> Result<Option<rtk_crypto::HpkeEnvelope>> {
+    let rtk_policy::ConsentResult::Deny {
+        revealed_rule: Some(rule),
+    } = consent
+    else {
+        return Ok(None);
+    };
+    let Some(key) = validated.body().mention_feedback else {
+        return Ok(None);
+    };
+    let message = validated.annotation().statement.message_ref();
+    let aad = rtk_codec::to_vec(&(message, ctx.principal()?))?;
+    // An unusable return key cannot turn the refusal into a failed delivery.
+    let sealed = rtk_crypto::hpke_seal(&key, FEEDBACK, &aad, &rtk_codec::to_vec(rule)?).ok();
+    rtk_env::log::note!(
+        Debug,
+        rtk_env::log::Step::Policy,
+        "mention rule permits a private explanation to the sending device",
+        message
+    );
+    Ok(sealed)
+}
+
 /// Record a target's report on one of this principal's mentions: only a principal the message
 /// mentioned reports on it, and only to the message's author.
 pub(crate) fn record_report(
@@ -462,7 +493,17 @@ pub(crate) fn record_report(
     reporter: PrincipalId,
     body: &[u8],
 ) -> Result<()> {
-    let (message, result): (MessageRef, MentionResult) = rtk_codec::from_slice(body)?;
+    let (message, result, sealed) = match rtk_codec::from_slice::<(MessageRef, MentionResult)>(body)
+    {
+        // Reasons never travel in clear, including in a transparent space.
+        Ok((_, MentionResult::Revealed { .. })) => return Err(Outcome::Malformed.into()),
+        Ok((message, result)) => (message, result, None),
+        Err(_) => {
+            let (message, sealed): (MessageRef, rtk_crypto::HpkeEnvelope) =
+                rtk_codec::from_slice(body)?;
+            (message, MentionResult::Unresolved, Some(sealed))
+        }
+    };
     let me = ctx.principal()?;
     let mine = message.space == space
         && crate::receive::message(ctx.tx, message.space, message.seq)?
@@ -473,6 +514,25 @@ pub(crate) fn record_report(
             .tx
             .exists(kind::MENTION_RESULT, &result_key(message, reporter))?
     {
+        let mut result = result;
+        if let Some(sealed) = sealed
+            && let Some(secret) = ctx
+                .inner
+                .keystore
+                .agreement_key(crate::request::FEEDBACK_KEY)?
+            && let Ok(bytes) = rtk_crypto::hpke_open(
+                &secret,
+                FEEDBACK,
+                &rtk_codec::to_vec(&(message, reporter))?,
+                &sealed,
+            )
+            && let Ok(rule) = rtk_codec::from_slice::<rtk_policy::RuleRef>(&bytes)
+            && rule.action == rtk_proto::ConsentAction::Mention
+        {
+            result = MentionResult::Revealed {
+                reason: format!("Mention denied for {} ({})", rule.subject, rule.scope),
+            };
+        }
         record_result(ctx.tx, message, reporter, result)?;
     }
     Ok(())
@@ -844,7 +904,10 @@ pub(crate) fn resolve_mentions(
             continue;
         }
         let result = held_result(ctx.tx, message, &mention.target)?;
-        if result == MentionResult::Unresolved {
+        if matches!(
+            result,
+            MentionResult::Unresolved | MentionResult::Revealed { .. }
+        ) {
             continue;
         }
         if let rtk_proto::MentionTarget::Principal(principal) = mention.target {
@@ -860,7 +923,9 @@ pub(crate) fn resolve_mentions(
         mention.state = match result {
             MentionResult::Valid => MentionStateView::Valid,
             MentionResult::ValidNotDelivered => MentionStateView::ValidNotDelivered,
-            MentionResult::Unresolved => MentionStateView::MentionUnresolved,
+            MentionResult::Unresolved | MentionResult::Revealed { .. } => {
+                MentionStateView::MentionUnresolved
+            }
         };
     }
     Ok(())

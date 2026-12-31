@@ -538,21 +538,25 @@ pub(crate) const SUBSCRIPTION_CONTROL: &str = "rtk-sdk.subscription";
 pub(crate) const SUBSCRIPTION_OFFER_CONTROL: &str = "rtk-sdk.subscription-offer";
 
 /// Tell a mentioner, sealed and addressed to it alone, how its mention of this principal ended:
-/// one uniform result for every refusal, `valid, not delivered` for an unfollowed thread.
+/// a uniform refusal unless the target explicitly revealed its rule (§12.9).
 pub(crate) fn report_mention(
     ctx: &mut Ctx<'_>,
     record: &SpaceRecord,
     mentioner: PrincipalId,
     message: MessageRef,
     status: rtk_wake::MentionStatus,
+    reason: Option<rtk_crypto::HpkeEnvelope>,
 ) -> Result<()> {
-    let result = MentionResult::from(status);
+    let body = match reason {
+        Some(sealed) => rtk_codec::to_vec(&(message, sealed))?,
+        None => rtk_codec::to_vec(&(message, MentionResult::from(status)))?,
+    };
     let mut compose = Compose::new(
         record.space,
         record.main_thread,
         Payload::Control(ControlPayload::Domain {
             name: MENTION_RESULT_CONTROL.into(),
-            body: rtk_codec::to_vec(&(message, result))?,
+            body,
         }),
     );
     compose.audience = Audience::Principals(BTreeSet::from([mentioner]));
@@ -2518,7 +2522,7 @@ impl Endpoint {
     /// stays plain text and its result is `mention-unresolved`. A roster member who does not
     /// follow the thread is `valid, not delivered` (offer it a subscription with
     /// [`offer_subscription`](Self::offer_subscription)). A target whose consent blocks the
-    /// mention reports `mention-unresolved` too, the same result whatever the cause, through
+    /// mention reports `mention-unresolved` unless its denying rule opts into disclosure, through
     /// [`mention_results`](Self::mention_results). A mention never grants wake.
     pub async fn send_mentions(
         &self,

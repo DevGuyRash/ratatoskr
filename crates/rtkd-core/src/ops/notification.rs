@@ -51,6 +51,10 @@ pub(super) async fn dispatch(
                 .map(|(principal, result)| rtk_api::dto::MentionReport {
                     principal,
                     outcome: result.outcome(),
+                    published_reason: match &result {
+                        rtk_sdk::MentionResult::Revealed { reason } => Some(reason.clone()),
+                        _ => None,
+                    },
                     offer: (result == rtk_sdk::MentionResult::ValidNotDelivered).then_some(
                         rtk_api::dto::SubscriptionRequest {
                             space: input.message.space,

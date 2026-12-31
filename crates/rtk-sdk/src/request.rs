@@ -61,7 +61,7 @@ pub(crate) struct RequestRecord {
     pub history_only: bool,
 }
 
-const FEEDBACK_KEY: &str = "rtk-sdk.consent-feedback";
+pub(crate) const FEEDBACK_KEY: &str = "rtk-sdk.consent-feedback";
 const FEEDBACK: &[u8] = b"ratatoskr.consent-feedback";
 const RULE: &str = "dispatch-refusal-rule";
 

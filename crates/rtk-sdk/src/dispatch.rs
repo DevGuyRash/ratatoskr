@@ -539,6 +539,7 @@ fn mention_flag(
     let mut notified = false;
     let mut ceiling = header.wake_requested;
     let mut local = BTreeMap::new();
+    let mut reported = false;
     for (index, target) in mine {
         let target = match target {
             rtk_proto::MentionTarget::Principal(p) => rtk_wake::MentionTarget::Principal(*p),
@@ -590,10 +591,13 @@ fn mention_flag(
             local.insert(index, status);
         }
         // Even an empty report from a role holder would identify them to the sender.
-        if matches!(target, rtk_wake::MentionTarget::Principal(_))
+        if !reported
+            && matches!(target, rtk_wake::MentionTarget::Principal(_))
             && (status != rtk_wake::MentionStatus::Notified || !recipient.subscribed)
         {
-            crate::ops::report_mention(ctx, record, sender, message, status)?;
+            let reason = crate::mention::seal_reason(ctx, validated, &consent)?;
+            crate::ops::report_mention(ctx, record, sender, message, status, reason)?;
+            reported = true;
         }
         notified |= status == rtk_wake::MentionStatus::Notified;
     }

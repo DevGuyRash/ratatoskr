@@ -290,6 +290,75 @@ async fn a_role_request_keeps_its_receipt_after_membership_changes() {
     );
 }
 
+/// §6.8 and §12.9. Only a named target that chose disclosure explains a refusal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_private_mention_refusal_can_explain_the_recipients_chosen_rule() {
+    let p = Pair::new().await;
+    let (alice, bob) = (p.principal(0), p.principal(1));
+    let endpoint = p.fixture.members[1].endpoint();
+    let mut manifest = endpoint
+        .consent_manifest(bob)
+        .await
+        .unwrap()
+        .unwrap()
+        .statement;
+    manifest.base_version = Some(manifest.version);
+    manifest.version += 1;
+    manifest.issued_at = endpoint.now();
+    manifest.rules.push(
+        rtk_proto::ConsentRule::new(
+            rtk_proto::ConsentSubject::Principal(alice),
+            rtk_proto::ConsentAction::Mention,
+            rtk_proto::ConsentDecision::Deny,
+            None,
+            rtk_proto::ConsentScope::Global,
+            None,
+            true,
+            None,
+            None,
+        )
+        .unwrap(),
+    );
+    endpoint
+        .configure_consent(Some(manifest), None)
+        .await
+        .unwrap();
+    let mut named = p.message(p.main, "ask @member privately");
+    named.mentions.push(rtk_proto::Mention {
+        target: rtk_proto::MentionTarget::Principal(bob),
+        start: 4,
+        end: 11,
+    });
+    let message = p.send(&named).await;
+    let report = eventually(async || {
+        p.results(message)
+            .await
+            .into_iter()
+            .find(|r| r.outcome.is_some())
+    })
+    .await;
+    assert_eq!(report.principal, bob);
+    assert_eq!(report.outcome, Some(Outcome::NotNotifiedRecipientPolicy));
+    assert_eq!(
+        report.published_reason,
+        Some(format!("Mention denied for {alice} (global)"))
+    );
+    assert!(report.offer.is_none());
+    assert!(!p.mentioned(message).await);
+    let received = endpoint.body(message).await.unwrap();
+    assert_eq!(
+        received.mentions[0].state,
+        MentionStateView::MentionUnresolved
+    );
+    assert!(received.mentions[0].org.is_none());
+    p.role(0, "reviewers", &[], vec![bob]).await;
+    let mut role = p.message(p.main, "ask @reviewers privately");
+    role.role_mentions = vec![mention("reviewers", &role.text)];
+    let message = p.send(&role).await;
+    assert!(p.results(message).await.is_empty());
+    assert!(!p.mentioned(message).await);
+}
+
 /// §6.8: role flags are private. Explicit mentions can lead to a subscription offer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn role_holders_stay_private_and_a_named_member_can_be_offered_the_thread() {
@@ -356,6 +425,7 @@ async fn role_holders_stay_private_and_a_named_member_can_be_offered_the_thread(
         vec![MentionReport {
             principal: bob,
             outcome: Some(Outcome::ValidNotDelivered),
+            published_reason: None,
             offer: Some(offer.clone()),
         }]
     );

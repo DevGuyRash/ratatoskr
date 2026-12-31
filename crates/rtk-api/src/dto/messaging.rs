@@ -565,19 +565,20 @@ pub struct RoleMention {
     pub end: u32,
 }
 
-/// How one mention in a message of the caller's ended (PRD §6.8). It never says why a mention
-/// was not notified.
+/// Result for an explicitly mentioned principal (PRD §6.8).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct MentionReport {
     #[schemars(with = "Via<PrincipalId>")]
     pub principal: PrincipalId,
-    /// Nothing for a mention that reached its target, `valid, not delivered` for a member that
-    /// does not follow the thread, `mention-unresolved` for everything else.
+    /// Refusals are uniform unless the recipient chose to disclose its rule.
     #[schemars(with = "Option<Via<Outcome>>")]
     pub outcome: Option<Outcome>,
     /// What to send with `subscription.request` to offer the member the thread. Sending it is
     /// a separate act that the host can see.
     pub offer: Option<SubscriptionRequest>,
+    /// The recipient's explanation, only with explicit disclosure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub published_reason: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
