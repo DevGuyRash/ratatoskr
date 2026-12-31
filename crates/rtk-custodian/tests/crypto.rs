@@ -1734,6 +1734,7 @@ async fn an_excluded_spend_names_its_own_outside_attempt() {
                 class: ExternalClass::E3,
                 attempt_id,
                 ext_key: ExtKey(random32()),
+                claim_generation: None,
             },
             None,
             env.now(),

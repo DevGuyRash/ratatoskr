@@ -2364,6 +2364,7 @@ async fn a_lost_charged_answer_is_handed_out_again_under_its_key() {
                 class: ExternalClass::E2,
                 attempt_id: AttemptId::from_bytes(random16()),
                 ext_key,
+                claim_generation: None,
             },
             None,
             now,
