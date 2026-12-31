@@ -348,10 +348,7 @@ fn private(agent: &Agent<'_>, other: &str) {
     assert!(keys.len() >= 3);
     keys.push(state.join("server.key"));
     let mut held = Vec::new();
-    files(
-        Path::new("/var/lib/rtk-gateway-custodian/gateway"),
-        &mut held,
-    );
+    files(Path::new("/var/lib/rtk-custodian-gateway"), &mut held);
     assert!(held.len() >= 2);
     #[cfg(target_os = "linux")]
     keys.push("/etc/ratatoskr/credentials/gateway.link".into());
@@ -603,7 +600,7 @@ async fn weakened(
     broker: &common::TestBroker,
     entry: rtk_kt::KtEntry,
 ) {
-    let root = Path::new("/var/lib/rtk-gateway-custodian");
+    let root = Path::new("/var/lib/rtk-custodian-gateway");
     struct Restore<'a>(&'a Path, fs::Permissions);
     impl Drop for Restore<'_> {
         fn drop(&mut self) {

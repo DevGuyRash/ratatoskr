@@ -26,7 +26,7 @@ const WAIT: Duration = Duration::from_secs(180);
 const RESTART: &str = "restart it";
 const PRIVATE: [&str; 4] = [
     "/var/lib/rtk-endpoint",
-    "/var/lib/rtk-custodian",
+    "/var/lib/rtk-custodian-endpoint",
     "/etc/ratatoskr/credentials",
     // Everybody may list this one; what is in it is each reader's alone.
     "/etc/ratatoskr/handed",
@@ -205,7 +205,11 @@ fn change(pid: &str, seed: &str, restart: bool) -> Vec<String> {
         "open a directory to itself",
         quiet(
             "/bin/chmod",
-            &["+a", "everyone allow list,search", "/var/lib/rtk-custodian"],
+            &[
+                "+a",
+                "everyone allow list,search",
+                "/var/lib/rtk-custodian-endpoint",
+            ],
         ),
     );
     let target = format!("system/{custodian}");
@@ -233,7 +237,7 @@ fn change(pid: &str, seed: &str, restart: bool) -> Vec<String> {
             .block_on(rtk_ipc::connect_with_server_uid(
                 Service::Endpoint.custodian_socket(),
                 &token,
-                uid("rtk-custodian"),
+                uid("rtk-custodian-endpoint"),
             ))
             .is_ok()
     });
@@ -790,10 +794,10 @@ fn nothing_is_there() {
     for path in [
         "/opt/ratatoskr",
         "/etc/ratatoskr",
-        "/var/lib/rtk-custodian",
+        "/var/lib/rtk-custodian-endpoint",
         "/var/lib/rtk-endpoint",
         "/var/lib/rtk-gateway",
-        "/var/lib/rtk-gateway-custodian",
+        "/var/lib/rtk-custodian-gateway",
         "/var/lib/rtk-run",
         "/var/lib/rtk-installer",
         "/var/log/ratatoskr",
@@ -996,12 +1000,12 @@ fn steps(proof: &mut Proof, created: &mut Vec<Person>) {
     proof.cut_off(&rtkd, "install.files_in_place", &first);
     result(proof.install(&first));
     for (label, user) in [
-        (&custodian, "rtk-custodian"),
+        (&custodian, "rtk-custodian-endpoint"),
         (&endpoint, "rtk-endpoint"),
         (&Service::Gateway.launchd_label(), "rtk-gateway"),
         (
             &Service::Gateway.custodian_launchd_label(),
-            "rtk-gateway-custodian",
+            "rtk-custodian-gateway",
         ),
     ] {
         let owner = tool("/bin/ps", &["-o", "uid=", "-p", &pid(label)]);
@@ -1104,7 +1108,7 @@ fn steps(proof: &mut Proof, created: &mut Vec<Person>) {
     // Nor does one service's account read what the other was handed.
     for (user, file) in [
         (
-            "rtk-custodian",
+            "rtk-custodian-endpoint",
             format!("/etc/ratatoskr/handed/{endpoint}/api"),
         ),
         (
@@ -1133,7 +1137,10 @@ fn steps(proof: &mut Proof, created: &mut Vec<Person>) {
             .rfind(|line| line.starts_with("com.apple."))
             .unwrap_or_else(|| panic!("no snapshot: {taken}"));
         let mut keys = Vec::new();
-        files(Path::new("/private/var/lib/rtk-custodian"), &mut keys);
+        files(
+            Path::new("/private/var/lib/rtk-custodian-endpoint"),
+            &mut keys,
+        );
         let key = keys[0].strip_prefix("/").unwrap().to_str().unwrap();
         let agent = must(as_user(OPERATOR, &program).args(["snapshot", taken, key]));
         proof.snapshot = serde_json::from_str(agent.trim()).unwrap();
@@ -1163,7 +1170,7 @@ fn steps(proof: &mut Proof, created: &mut Vec<Person>) {
         ("user:ratatoskr-other allow add_file", "/opt/ratatoskr"),
         (
             "user:ratatoskr-operator allow list,search",
-            "/var/lib/rtk-custodian",
+            "/var/lib/rtk-custodian-endpoint",
         ),
         ("group:staff allow write", "/opt/ratatoskr/rtkd"),
         (
@@ -1194,18 +1201,6 @@ fn steps(proof: &mut Proof, created: &mut Vec<Person>) {
     proof.step("launchd starts a killed custodian again, and it still has the secret");
 
     // ---- Upgrades ----
-    let broken = proof.program("rtkd-broken");
-    fs::copy("/usr/bin/true", &broken).unwrap();
-    let failed = proof.install(&release.options(2, &broken, true));
-    assert!(
-        failed["reply"]["reason"]
-            .as_str()
-            .unwrap()
-            .contains("the previous version is installed again"),
-        "{failed}"
-    );
-    assert_eq!(proof.up(), principal);
-    proof.earns_sc2();
     let next = proof.program("rtkd-next");
     fs::copy(&rtkd, &next).unwrap();
     // Another signature makes other bytes of the same program.
@@ -1222,6 +1217,38 @@ fn steps(proof: &mut Proof, created: &mut Vec<Person>) {
     );
     assert_ne!(fs::read(&next).unwrap(), fs::read(&rtkd).unwrap());
     let options = release.options(3, &next, true);
+    // The endpoint of the new version fails before it serves, and goes back by itself. The gateway
+    // served with the new version and stays with it.
+    let endpoint_runs = Service::Endpoint.program();
+    let was = fs::read(&endpoint_runs).unwrap();
+    let new = fs::read(&next).unwrap();
+    tool(
+        "/bin/launchctl",
+        &["setenv", "RTK_FAILPOINTS", "agents.open=error"],
+    );
+    let failed = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for expected in [&new, &was] {
+                eventually("the endpoint's program", || {
+                    let now = fs::read(&endpoint_runs).unwrap_or_default();
+                    (now == *expected).then_some(()).ok_or("another one")
+                });
+            }
+            tool("/bin/launchctl", &["unsetenv", "RTK_FAILPOINTS"]);
+        });
+        proof.install(&options)
+    });
+    assert!(
+        failed["reply"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("the new version is installed, but not for endpoint:"),
+        "{failed}"
+    );
+    assert_eq!(fs::read(&endpoint_runs).unwrap(), was);
+    assert_eq!(fs::read(Service::Gateway.program()).unwrap(), new);
+    assert_eq!(proof.up(), principal);
+    proof.earns_sc2();
     let own = rtkd_core::service::own_installer().unwrap();
     proof.cut_off(&own, "install.files_in_place", &options);
     refused(&proof.endpoint(&["daemon", "status"]), "target-unavailable");
@@ -1233,10 +1260,30 @@ fn steps(proof: &mut Proof, created: &mut Vec<Person>) {
     assert_eq!(proof.up(), principal);
     proof.earns_sc2();
     proof.uses(&secret);
-    proof.step("an upgrade keeps the identity and the secret, one that does not come up is taken back, and one that was cut off is settled by the next run");
+    proof.step("an upgrade keeps the identity and the secret, a service that does not come up with it goes back by itself, and an upgrade that was cut off is settled by the next run");
 
     large_runtime(crate::installed_gateway::journey(OPERATOR, OTHER));
     proof.step(crate::installed_gateway::PROOF);
+
+    // ---- One service goes ----
+    let before = pid(&custodian);
+    result(proof.install(&["--remove".into(), "gateway".into()]));
+    for path in [
+        "/opt/ratatoskr/gateway",
+        "/opt/ratatoskr/rtk-gateway",
+        "/var/lib/rtk-gateway",
+        "/var/lib/rtk-custodian-gateway",
+        "/etc/ratatoskr/credentials/gateway.link",
+    ] {
+        assert!(!Path::new(path).exists(), "{path} is left");
+    }
+    assert!(!launchd(&Service::Gateway.launchd_label()).0);
+    assert!(!launchd(&Service::Gateway.custodian_launchd_label()).0);
+    assert_eq!(pid(&custodian), before, "the endpoint's custodian ran on");
+    assert_eq!(proof.up(), principal);
+    proof.earns_sc2();
+    proof.uses(&secret);
+    proof.step("one service is removed with its accounts, keys and files while the others run on");
 
     // ---- Removal ----
     // Without an image there is nothing to start machines from, so no launcher runs as root.
