@@ -155,7 +155,6 @@ async fn maintain_endpoint(
     // Each member learns renames from the home log, without telling the issuer which
     // spaces they share. The same bounded refresh serves bridge member lookups.
     if let Ok(spaces) = runtime.endpoint().spaces().await
-        && !spaces.is_empty()
         && let Ok(source) = runtime.kt_reader().await
     {
         let _ = runtime

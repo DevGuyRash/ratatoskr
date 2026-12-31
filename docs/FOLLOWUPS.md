@@ -251,7 +251,6 @@ What was only shown against stand-ins is in the [release notes](RELEASE-NOTES.md
   - *A member who states something false* still stops everybody who missed nothing, as PRD §7.7 asks. The members go on without them in a new space, not by removing them.
 - **A broker can date an item back as far as the last one in a quiet space** (`well_dated` in `rtk-sdk/src/receive.rs`), working with a member that held a right or a device then. Nothing a member sees proves it. Whatever is sequenced next closes the window.
 - **A partner organization's space that comes back while the device goes through that partner's spaces** (PRD §4.6 step 5, §18.1; by reading; `follow` in `rtk-sdk/src/client.rs`, `return_to_partner` in `rejoin.rs`). Its hold can end by feeds that were read before it came back and say nothing of its revocations. The next reading, minutes later, brings them. To do: ask for the partner's feeds again when a space came back since the question.
-- **A renewed credential reaches members of shared spaces only** (PRD §4.1; `sync_member_identities` in `rtk-sdk/src/identity_journal.rs`). Somebody known as a contact, without a shared space, shows it with their next card or introduction. Until then what is held of them counts as lapsed, and what rests on it waits.
 - **What else a clock that ran ahead leaves** (PRD §4.1, §4.3, §4.6, §8.6, §18.6):
   - A consent review given then lasts longer by as much. `rtk consent review` replaces it.
   - A certificate from `rtkd org-root certify` is refused until it begins. Run the step again with the right clock.

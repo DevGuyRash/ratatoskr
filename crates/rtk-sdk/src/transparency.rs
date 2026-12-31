@@ -30,7 +30,10 @@ fn expected_entry(ctx: &crate::endpoint::Ctx<'_>) -> Result<KtEntry> {
     crate::identity_kt::include_enrollment(ctx, expected.principal, &mut expected.attributes)?;
     // This device knows its own certificate, whichever key rotation it is on.
     let identity = ctx.identity()?;
-    crate::identity_kt::include_credential_signature(&mut expected, identity.credential.signature);
+    expected.credential_proof(
+        identity.credential.signature,
+        rtk_codec::to_vec(&identity.authority)?,
+    );
     let own = identity.certificate.statement;
     if !expected.devices.contains(&own) {
         expected.devices.push(own);
@@ -1062,6 +1065,16 @@ impl Endpoint {
                             }
                             Err(outcome) => {
                                 tracing::debug!(%space, %outcome, "members' names not read again");
+                            }
+                        }
+                    }
+                    // A contact may share no space. Use the same rate-limited KT
+                    // reader only when their credential needs renewal.
+                    if !grown {
+                        for (_, facts) in ctx.tx.scan::<crate::PrincipalFacts>(kind::PEER, &[])? {
+                            let held = &facts.credential.statement;
+                            if rtk_identity::to_renew(held.issued_at,held.expiry,now) {
+                                members.insert(facts.principal());
                             }
                         }
                     }

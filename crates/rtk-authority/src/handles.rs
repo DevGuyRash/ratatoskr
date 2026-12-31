@@ -313,6 +313,10 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         credential.handle = new.clone();
         record.enrollment.credential = self.sign(credential).await?;
         entry.credentials = vec![record.enrollment.credential.statement.clone()];
+        entry.credential_proof(
+            record.enrollment.credential.signature,
+            rtk_codec::to_vec(&self.config.authority)?,
+        );
         tx.changes.push(self.db.change(pk, &record).await?);
         identifiers.push(LookupIdentifier::Principal(principal));
         self.stage_kt(

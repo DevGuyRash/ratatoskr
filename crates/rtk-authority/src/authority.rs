@@ -1576,6 +1576,10 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         let principal = next.principal_id;
         record.enrollment.credential = renewal.credential;
         record.authority_certificate = renewal.authority;
+        entry.credential_proof(
+            record.enrollment.credential.signature,
+            rtk_codec::to_vec(&record.authority_certificate)?,
+        );
         tx.changes.push(self.db.change(pk, &record).await?);
         let renewed_at = self.clock.now();
         tx.changes.push(

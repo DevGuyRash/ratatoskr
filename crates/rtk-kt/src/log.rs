@@ -84,6 +84,20 @@ impl KtAttribute {
 }
 
 impl KtEntry {
+    /// Publish the signed credential together with the RCE authority certificate.
+    /// A contact needs no access to the principal's journal to follow a renewal (§4.1).
+    pub fn credential_proof(&mut self, signature: rtk_crypto::Signature, issuer: Vec<u8>) {
+        self.attributes.retain(|a| {
+            !matches!(
+                a,
+                KtAttribute::CredentialSignature(_) | KtAttribute::CredentialIssuer(_)
+            )
+        });
+        self.attributes
+            .push(KtAttribute::CredentialSignature(signature));
+        self.attributes.push(KtAttribute::CredentialIssuer(issuer));
+    }
+
     /// Replace the §20.1 decision markers from the same journal replay as
     /// the active device list. No earlier marker survives a new publication.
     pub fn set_deciding_devices(
@@ -123,6 +137,8 @@ pub enum KtAttribute {
     /// The signature on the sole listed credential. A restored authority can attest
     /// membership to peers before the member reconnects (§4.7, §19).
     CredentialSignature(rtk_crypto::Signature),
+    /// Canonical IdentityAuthorityKeyCertificate for the listed credential (§4.1).
+    CredentialIssuer(#[serde(with = "serde_bytes")] Vec<u8>),
     /// The authority's original admission, retained across rotations and removals
     /// so a broker can start journal replay at enrollment (§4.6).
     EnrollmentCertificate(Box<rtk_proto::Signed<DeviceCertificate>>),

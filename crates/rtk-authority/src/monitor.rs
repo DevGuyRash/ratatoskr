@@ -438,9 +438,10 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             .sort_by_key(|r| (r.key.0, r.role.kt_name(), r.valid_from));
         record.enrollment.credential = self.sign(next.clone()).await?;
         entry.credentials = vec![next];
-        entry
-            .attributes
-            .retain(|a| !matches!(a, rtk_kt::KtAttribute::CredentialSignature(_)));
+        entry.credential_proof(
+            record.enrollment.credential.signature,
+            rtk_codec::to_vec(&self.config.authority)?,
+        );
         rtk_env::log::note!(
             Info,
             rtk_env::log::Step::Admission,
