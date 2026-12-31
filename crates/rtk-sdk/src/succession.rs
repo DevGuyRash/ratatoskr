@@ -200,6 +200,32 @@ fn require_complete(tx: &Tx<'_>, record: &space::SpaceRecord, tip: Seq) -> Resul
     Ok(())
 }
 
+fn own_slot(ctx: &Ctx<'_>, space: SpaceId) -> Result<rtk_types::DeviceId> {
+    crate::chain::slot(ctx.tx, space, ctx.principal()?, ctx.inner.device)
+}
+
+fn can_vote(ctx: &Ctx<'_>, space: SpaceId, devices: &Devices) -> Result<bool> {
+    let device =
+        rtk_broker::succession::voting_device(devices, ctx.principal()?).map_err(refused)?;
+    Ok(device == own_slot(ctx, space)?)
+}
+
+fn require_voting_device(ctx: &Ctx<'_>, space: SpaceId, devices: &Devices) -> Result<()> {
+    let device =
+        rtk_broker::succession::voting_device(devices, ctx.principal()?).map_err(refused)?;
+    if device != own_slot(ctx, space)? {
+        rtk_env::log::note!(
+            Refused,
+            rtk_env::log::Step::Admission,
+            "another current device holds this principal's vote",
+            space,
+            device
+        );
+        return Err(HistoryGap::VotingDevice { device }.into());
+    }
+    Ok(())
+}
+
 fn membership(
     ctx: &mut Ctx<'_>,
     proposal: &Proposal,
@@ -220,7 +246,7 @@ fn membership(
     {
         return Err(Outcome::Fenced.into());
     }
-    let policy: rtk_broker::SpacePolicy = ctx
+    let mut policy: rtk_broker::SpacePolicy = ctx
         .tx
         .get(crate::join::BROKER_POLICY, space.as_bytes())?
         .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
@@ -229,10 +255,11 @@ fn membership(
     {
         return Err(Outcome::PolicyInputStale.into());
     }
-    if let Some(group) = policy.succession.as_ref().and_then(|p| p.group.as_ref())
-        && group.principals != administrators(ctx, record, decided_at.unwrap_or(ctx.now))?
+    if let Some(plan) = policy.succession.as_mut()
+        && plan.group.is_some()
     {
-        return Err(Outcome::PolicyInputStale.into());
+        plan.electorate(administrators(ctx, record, decided_at.unwrap_or(ctx.now))?)
+            .map_err(refused)?;
     }
     if policy.succession.as_ref().is_some_and(|p| p.pair.is_some())
         && (crate::pair_service::space(ctx.tx)? != Some(space)
@@ -242,9 +269,14 @@ fn membership(
     }
     let devices: Devices = space::shown_roster(ctx, space)?
         .into_iter()
-        .map(|cert| (cert.device, (cert.principal, cert.device_key)))
-        .collect();
-    if devices.get(&ctx.inner.device)
+        .map(|cert| {
+            Ok((
+                crate::chain::slot(ctx.tx, space, cert.principal, cert.device)?,
+                (cert.principal, cert.device_key),
+            ))
+        })
+        .collect::<Result<_>>()?;
+    if devices.get(&own_slot(ctx, space)?)
         != Some(&(ctx.principal()?, ctx.inner.keys().signing().verifying_key()))
     {
         return Err(Outcome::NotAdmitted.into());
@@ -309,6 +341,15 @@ fn check_history(
     inspection: Option<&Offer>,
 ) -> Result<(rtk_broker::SpacePolicy, Devices, SuccessionStatement)> {
     let space = proposal.space;
+    if crate::sequencer::partner(ctx.tx, space)?.is_some() {
+        rtk_env::log::note!(
+            Refused,
+            rtk_env::log::Step::Admission,
+            "a partner's server orders this conversation, and this device could not reach its replacement",
+            space
+        );
+        return Err(HistoryGap::PartnerServer.into());
+    }
     crate::contradiction::require_consistent_broker(ctx, space)?;
     crate::contradiction::require_whole(ctx.tx, space)?;
     let record = space::load(ctx.tx, space)?;
@@ -439,6 +480,25 @@ impl Endpoint {
         .await
     }
 
+    /// How many people of partner organizations a replacement of this conversation's server would
+    /// leave behind. They are told before the server is lost, while everyone can still agree on
+    /// another conversation.
+    pub async fn left_behind_by_succession(&self, space: SpaceId) -> Result<usize> {
+        self.run(move |ctx| {
+            let mut people = std::collections::BTreeSet::new();
+            for cert in space::shown_roster(ctx, space)? {
+                let org = crate::facts::load(ctx.tx, cert.principal)?
+                    .map(|facts| facts.credential.statement.org);
+                let roots = &ctx.inner.trust.org_roots;
+                if org.is_some_and(|org| roots.iter().all(|root| root.org() != org)) {
+                    people.insert(cert.principal);
+                }
+            }
+            Ok(people.len())
+        })
+        .await
+    }
+
     /// A member who did not vote may carry the verified decision to their
     /// daemon. This starts only its challenge and installation checks.
     pub async fn follow_succession(
@@ -459,7 +519,9 @@ impl Endpoint {
                 Some(inspected),
             )?;
             ctx.tx.put(INSPECTED, &statement.anchor.hash, &offer)?;
-            if matches!(policy.lock, rtk_identity::MembershipLock::Pair { .. }) {
+            if matches!(policy.lock, rtk_identity::MembershipLock::Pair { .. })
+                && can_vote(ctx, proposal.space, &devices)?
+            {
                 return Err(Outcome::PolicyDenied.into());
             }
             proposal
@@ -557,18 +619,25 @@ impl Endpoint {
                 let shown = taken.into_iter().map_while(|step| step.proof);
                 Ok((count, shown.collect()))
             };
-            // One that was opened in another's place: the way of that one, and then the opening.
-            if let Some((source, opening)) = fresh::opened(ctx, space)? {
-                let (count, mut steps) = shown(source)?;
-                if steps.len() != count {
+            // Walk back to the original group. Every earlier move must have its proof.
+            let mut current = space;
+            let mut seen = std::collections::BTreeSet::from([space]);
+            let mut steps = shown(space)?.1;
+            steps.reverse();
+            while let Some((source, opening)) = fresh::opened(ctx, current)? {
+                if !seen.insert(source) {
+                    return Err(Outcome::Fenced.into());
+                }
+                let (count, earlier) = shown(source)?;
+                if earlier.len() != count {
                     return Ok(Vec::new());
                 }
                 steps.push(opening);
-                // The archive stays with the new group through later intact appointments.
-                steps.extend(shown(space)?.1);
-                return Ok(steps);
+                steps.extend(earlier.into_iter().rev());
+                current = source;
             }
-            Ok(shown(space)?.1)
+            steps.reverse();
+            Ok(steps)
         })
         .await
     }
@@ -597,7 +666,9 @@ impl Endpoint {
             }
             for (_, active) in ctx.tx.scan::<fresh::Active>(fresh::ACTIVE, &[])? {
                 routes.remove(&active.plan.statement.space);
-                routes.insert(active.plan.destination);
+                if !retired(ctx.tx, active.plan.destination)? {
+                    routes.insert(active.plan.destination);
+                }
             }
             for (_, entries) in ctx.tx.scan::<Vec<Move>>(MOVES, &[])? {
                 if let Some(entry) = entries.last()
@@ -620,7 +691,8 @@ impl Endpoint {
         confirmation: Option<Signed<CeremonyConfirmation>>,
     ) -> Result<SuccessionVote> {
         self.run_changed(move |ctx| {
-            let (policy, _, statement) = check(ctx, &proposal, None)?;
+            let (policy, devices, statement) = check(ctx, &proposal, None)?;
+            require_voting_device(ctx, proposal.space, &devices)?;
             // Only another signature needs retirement. A different quorum
             // can include this member without using their vote.
             fresh::require_uncommitted(ctx.tx, statement.space, statement.generation)?;
@@ -732,7 +804,9 @@ impl Endpoint {
             if approved.as_ref() != Some(&proposal) {
                 return Err(Outcome::PolicyDenied.into());
             }
-            if matches!(policy.lock, rtk_identity::MembershipLock::Pair { .. }) {
+            if matches!(policy.lock, rtk_identity::MembershipLock::Pair { .. })
+                && can_vote(ctx, proposal.space, &devices)?
+            {
                 let voted: SuccessionVote = ctx
                     .tx
                     .get(VOTE, space.as_bytes())?
@@ -759,6 +833,10 @@ impl Endpoint {
                 }
             }
             let previous = sequencer::key(ctx, space)?;
+            // The signed grants bind the published plan. The custodian derives the
+            // electorate at installation from those grants, just as we did locally.
+            let mut policy = policy;
+            policy.succession = space::load(ctx.tx, space)?.policy.succession;
             moves.push(Move {
                 votes: decision.votes.clone(),
                 eligible: policy
@@ -813,10 +891,22 @@ pub(crate) fn archive(
     if active.plan.statement.space != source || active.plan.destination != dest {
         return Err(Outcome::Fenced.into());
     }
+    let mut seen = std::collections::BTreeSet::from([source]);
+    let mut holder = dest;
+    while let Some(next) = tx.get::<SpaceId>(fresh::RETIRED, holder.as_bytes())? {
+        let successor = fresh::live(tx, next)?.ok_or(Outcome::Fenced)?;
+        if !seen.insert(holder)
+            || successor.plan.statement.space != holder
+            || successor.plan.destination != next
+        {
+            return Err(Outcome::Fenced.into());
+        }
+        holder = next;
+    }
     Ok(Some((
-        dest,
+        holder,
         active.plan.statement.anchor.seq,
-        current(tx, dest)?.ok_or(Outcome::Fenced)?,
+        current(tx, holder)?.ok_or(Outcome::Fenced)?,
     )))
 }
 
@@ -866,11 +956,8 @@ impl Endpoint {
         lost: rtk_broker::blob::FileRecovery,
     ) -> Result<()> {
         self.run(move |ctx| {
-            let holder = Route::load(ctx, Some(space))?
-                .0
-                .archive
-                .map_or(space, |(source, _)| source);
-            for kept in [space, holder] {
+            let route = Route::load(ctx, Some(space))?.0;
+            for kept in std::iter::once(space).chain(route.archive.into_keys()) {
                 if lost == Default::default() {
                     ctx.tx.delete(LOST, kept.as_bytes())?;
                 } else {
@@ -909,14 +996,14 @@ pub(crate) fn maintains(tx: &Tx<'_>, only: Option<SpaceId>, space: SpaceId) -> R
 #[derive(Clone, Default)]
 pub(crate) struct Route {
     pub space: Option<SpaceId>,
-    pub archive: Option<(SpaceId, Seq)>,
+    pub archive: std::collections::BTreeMap<SpaceId, Seq>,
     moved: std::collections::BTreeSet<SpaceId>,
 }
 
 impl Route {
     pub fn load(ctx: &Ctx<'_>, space: Option<SpaceId>) -> Result<(Self, VerifyingKey)> {
         let mut moved = std::collections::BTreeSet::new();
-        let mut archive = None;
+        let mut archive = std::collections::BTreeMap::new();
         moved.extend(crate::pair_service::space(ctx.tx)?);
         for (id, ()) in ctx.tx.scan::<()>(fresh::FROZEN, &[])? {
             moved.insert(SpaceId::from_bytes(crate::store::exact(
@@ -925,11 +1012,12 @@ impl Route {
             )?));
         }
         for (_, active) in ctx.tx.scan::<fresh::Active>(fresh::ACTIVE, &[])? {
-            if space == Some(active.plan.destination) {
-                archive = Some((
-                    active.plan.statement.space,
-                    active.plan.statement.anchor.seq,
-                ));
+            if space.is_some()
+                && let Some((holder, through, _)) =
+                    self::archive(ctx.tx, active.plan.statement.space)?
+                && space == Some(holder)
+            {
+                archive.insert(active.plan.statement.space, through);
             }
             moved.insert(active.plan.statement.space);
             moved.insert(active.plan.destination);
@@ -971,7 +1059,8 @@ impl Route {
     pub fn permits(&self, frame: &rtk_proto::Frame) -> bool {
         if self
             .archive
-            .is_some_and(|(source, _)| rtk_broker::archive_request(frame, source))
+            .keys()
+            .any(|source| rtk_broker::archive_request(frame, *source))
         {
             return true;
         }
@@ -1142,7 +1231,7 @@ pub(crate) fn ballot_ready(
     }
     let generation = *inspection
         .generations
-        .get(&ctx.inner.device)
+        .get(&own_slot(ctx, space)?)
         .ok_or(Outcome::NotAdmitted)?;
     let local = crate::recovery_evidence::one_space(ctx, space)?;
     if crate::contradiction::device_lost(ctx.tx)?

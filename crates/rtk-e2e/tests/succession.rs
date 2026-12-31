@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use common::{Backend, Env, Start, Stores};
 use rtk_broker::succession::{Appointment, Proposal, propose};
-use rtk_broker::{Broker, BrokerBuilder, BrokerKeys, Leases};
+use rtk_broker::{Broker, BrokerBuilder, BrokerKeys, Leases, wire};
 use rtk_crypto::{KeyStore, SigningKey};
 use rtk_env::failpoints::{self, Action};
 use rtk_proto::{CeremonyChannel, CeremonyDecision, Scope};
@@ -207,8 +207,6 @@ struct World<P, J> {
     primary: P,
     authority: J,
     evidence: J,
-    /// The replacements that the next server asks about originals it does not have.
-    replacements: Vec<rtk_broker::LogSource>,
 }
 
 impl World<SqlitePrimaryStore, SqliteJournalStore> {
@@ -238,7 +236,6 @@ impl<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 'static> Wor
             clock,
             push: Arc::new(rtk_broker::RecordingPush::new()),
             pki,
-            replacements: Vec::new(),
         }
     }
 
@@ -276,7 +273,6 @@ impl<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 'static> Wor
             }),
         )
         .postgres(self.env.pg.is_some())
-        .replacements(self.replacements.clone())
         .trust(trusting(&self.pki).trust.unwrap());
         if seed != self.env.seed {
             builder = builder.surviving_files(self.env.path("first"));
@@ -421,7 +417,9 @@ async fn invite_after_move<
     let first = world.start(world.env.seed, None).await.unwrap();
     let mut a = Seat::new(&world.env, &world.pki, &first, 9301).await;
     let mut b = Seat::new(&world.env, &world.pki, &first, 9302).await;
+    let late = Seat::new(&world.env, &world.pki, &first, 9303).await;
     sdk::introduce(&a.member, &b.member).await;
+    sdk::introduce(&a.member, &late.member).await;
     let owner = &a.member.endpoint;
     let space = owner
         .create_space(
@@ -432,19 +430,45 @@ async fn invite_after_move<
         .unwrap();
     owner.publish_space(&a.client, space).await.unwrap();
     name_successor(&a, space).await;
+    // A second conversation shares the disk and audit chain. Its policy
+    // grants this server no authority to serve it.
+    let other = owner
+        .create_space(
+            world.pki.template(rtk_policy::SpaceTemplate::Team),
+            SpaceKind::Group,
+        )
+        .await
+        .unwrap();
+    owner.publish_space(&a.client, other).await.unwrap();
+    a.say(other, "kept at home").await;
     a.say(space, "before admission").await;
     a.client.register_endpoint_state().await.unwrap();
     b.client.refresh_authority().await.unwrap();
+    late.client.stop().await.unwrap();
     b.client.stop().await.unwrap();
     a.client.stop().await.unwrap();
     first.shutdown().await;
     let second = moves(&world, &a, space, SECOND).await;
     a.connect(&world, space, second.local_addr()).await;
     a.client.refresh_authority().await.unwrap();
+    assert!(second.installed(other).await.is_err());
     joins(&a, &b, space).await;
     b.connect(&world, space, second.local_addr()).await;
     let after = a.say(space, "after admission").await;
     b.sees(space, after, &["after admission"]).await;
+    // Whom the lost home server did not confirm in time cannot come in any more. The inviter
+    // hears that, and what to do, before anything is sent.
+    let host = &a.member.endpoint;
+    let asked = host.invite(space, late.member.principal).await.unwrap();
+    let guest = &late.member.endpoint;
+    let offer = match guest.consider_invitation(asked).await.unwrap() {
+        rtk_sdk::JoinDecision::Offer(offer) => *offer,
+        rtk_sdk::JoinDecision::Held { .. } => sdk::accept_from_airlock(&late.member, space).await,
+        rtk_sdk::JoinDecision::Declined => panic!("their manifest allows it"),
+    };
+    let refused = host.admit(offer).await.unwrap_err();
+    assert_eq!(refused.outcome(), Outcome::PolicyInputStale);
+    assert!(refused.explanation().unwrap().contains("Start a new one"));
     a.client.stop().await.unwrap();
     b.client.stop().await.unwrap();
     second.shutdown().await;
@@ -691,8 +715,8 @@ fn one_missing_file_is_withheld_alone_on_postgresql() {
 /// §18.4 AT-SUC-11. One file is missing. Another one had ended by its own time and was swept
 /// while its message lives. The last message was deleted with its file. The takeover goes on
 /// with the rest, wherever it is interrupted.
-/// The original and its copy get different replacements. The person who made the copy never comes
-/// back, and the only other reader of the copy has never seen the original's space.
+/// The original and its copy move to the replacement one after the other. The person who made the
+/// copy never comes back, and the only other reader of the copy has never seen the original's space.
 #[test]
 fn a_copy_ends_with_its_original_after_both_spaces_moved() {
     run_journey(|| copy_follows(true));
@@ -703,14 +727,101 @@ fn a_copy_stays_when_the_former_key_is_lost() {
     run_journey(|| copy_follows(false));
 }
 
+/// Every group of a lost server has its own members and its own vote (§18.4).
+#[test]
+fn every_group_of_a_lost_server_goes_on_at_one_replacement() {
+    run_journey(groups_move_one_by_one);
+}
+
+async fn groups_move_one_by_one() {
+    let world = World::new().await;
+    let first = world.start(world.env.seed, None).await.unwrap();
+    let mut a = Seat::new(&world.env, &world.pki, &first, 9311).await;
+    let mut b = Seat::new(&world.env, &world.pki, &first, 9312).await;
+    let mut groups = Vec::new();
+    for owner in [&a, &b] {
+        let endpoint = &owner.member.endpoint;
+        let template = world.pki.template(rtk_policy::SpaceTemplate::Team);
+        let space = endpoint
+            .create_space(template, SpaceKind::Group)
+            .await
+            .unwrap();
+        endpoint.publish_space(&owner.client, space).await.unwrap();
+        name_successors_of(owner, space, &[SECOND, THIRD]).await;
+        owner.say(space, "before").await;
+        groups.push(space);
+    }
+    let [ours, theirs] = <[_; 2]>::try_from(groups).unwrap();
+    for seat in [&a, &b] {
+        seat.client.register_endpoint_state().await.unwrap();
+        seat.client.stop().await.unwrap();
+    }
+    first.shutdown().await;
+
+    // The second group's vote comes later. Until then it stays closed.
+    let second = moves(&world, &a, ours, SECOND).await;
+    a.connect(&world, ours, second.local_addr()).await;
+    a.say(ours, "at the second").await;
+    a.client.stop().await.unwrap();
+    assert!(second.installed(theirs).await.is_err());
+    second.shutdown().await;
+    let second = moves(&world, &b, theirs, SECOND).await;
+    a.connect(&world, ours, second.local_addr()).await;
+    b.connect(&world, theirs, second.local_addr()).await;
+    let seq = a.say(ours, "beside the others").await;
+    a.sees(ours, seq, &["before", "at the second", "beside the others"])
+        .await;
+    b.say(theirs, "at the second").await;
+    // Being served by the same replacement opens nobody else's group.
+    let snooped = b
+        .client
+        .request::<_, wire::SpaceSearchResults>(
+            &wire::SpaceSearch {
+                space: ours,
+                query: String::new(),
+                order: wire::PostOrder::Newest,
+                before: None,
+                limit: 1,
+            },
+            sdk::WAIT,
+        )
+        .await;
+    assert_eq!(snooped.unwrap_err().outcome(), Outcome::NotAdmitted);
+    for seat in [&a, &b] {
+        seat.client.stop().await.unwrap();
+    }
+    second.shutdown().await;
+
+    // That server is lost, too. Both groups wait and move again, in the other order.
+    let third = moves(&world, &b, theirs, THIRD).await;
+    b.connect(&world, theirs, third.local_addr()).await;
+    b.say(theirs, "at the third").await;
+    b.client.stop().await.unwrap();
+    third.shutdown().await;
+    let returned = world.start(SECOND, None).await;
+    assert_eq!(returned.err().unwrap().outcome(), Outcome::Fenced);
+    let third = moves(&world, &a, ours, THIRD).await;
+    a.connect(&world, ours, third.local_addr()).await;
+    let seq = a.say(ours, "at the third").await;
+    let said = [
+        "before",
+        "at the second",
+        "beside the others",
+        "at the third",
+    ];
+    a.sees(ours, seq, &said).await;
+    a.client.stop().await.unwrap();
+    third.shutdown().await;
+}
+
 async fn copy_follows(predecessor: bool) {
-    let mut world = World::new().await;
+    let world = World::new().await;
     let first = world.start(world.env.seed, None).await.unwrap();
     let mut author = Seat::new(&world.env, &world.pki, &first, 9265).await;
     let copier = Seat::new(&world.env, &world.pki, &first, 9266).await;
     let mut reader = Seat::new(&world.env, &world.pki, &first, 9267).await;
     let mut spaces = Vec::new();
-    for (owner, seed) in [(&author, SECOND), (&reader, THIRD)] {
+    for owner in [&author, &reader] {
         let endpoint = &owner.member.endpoint;
         let template = world.pki.template(rtk_policy::SpaceTemplate::Team);
         let space = endpoint
@@ -719,7 +830,7 @@ async fn copy_follows(predecessor: bool) {
             .unwrap();
         endpoint.publish_space(&owner.client, space).await.unwrap();
         joins(owner, &copier, space).await;
-        name_successor_of(owner, space, seed).await;
+        name_successor(owner, space).await;
         spaces.push(space);
     }
     let [source, destination] = <[_; 2]>::try_from(spaces).unwrap();
@@ -733,20 +844,20 @@ async fn copy_follows(predecessor: bool) {
         std::fs::remove_file(world.env.path("first/broker.seed")).unwrap();
     }
 
-    let second = moves(&world, &author, source, SECOND).await;
-    world.replacements.push(rtk_broker::LogSource {
-        origin: format!("https://{}", second.local_addr()),
-        ca: world.env.ca.cert_der().to_vec(),
-        addresses: vec![second.local_addr().ip()],
-    });
-    let third = moves(&world, &reader, destination, THIRD).await;
+    // One server takes both, one after the other. The reader of the copy never belonged to the
+    // original's space.
+    moves(&world, &author, source, SECOND)
+        .await
+        .shutdown()
+        .await;
+    let second = moves(&world, &reader, destination, SECOND).await;
     author.connect(&world, source, second.local_addr()).await;
     let burn = author.member.endpoint.request_burn(original).await.unwrap();
     author.client.burn(burn).await.unwrap();
     // The first question about a copy is due by now.
     world.clock.set(120_000);
     reader
-        .connect(&world, destination, third.local_addr())
+        .connect(&world, destination, second.local_addr())
         .await;
     let holds = &reader.member.endpoint;
     if predecessor {
@@ -776,7 +887,6 @@ async fn copy_follows(predecessor: bool) {
     for seat in [author, reader] {
         seat.client.stop().await.unwrap();
     }
-    third.shutdown().await;
     second.shutdown().await;
 }
 
@@ -1481,20 +1591,25 @@ fn postgres_pending_transfer_requires_quorum() {
 }
 
 async fn name_successor(a: &Seat, space: SpaceId) {
-    name_successor_of(a, space, SECOND).await;
+    name_successors_of(a, space, &[SECOND]).await;
 }
 
-async fn name_successor_of(a: &Seat, space: SpaceId, seed: [u8; 32]) {
+async fn name_successors_of(a: &Seat, space: SpaceId, seeds: &[[u8; 32]]) {
     let owner = &a.member.endpoint;
-    let successor = BrokerKeys::from_seed(&seed, "rtk.broker.kt")
-        .unwrap()
-        .broker_id();
+    let successors = seeds
+        .iter()
+        .map(|seed| {
+            BrokerKeys::from_seed(seed, "rtk.broker.kt")
+                .unwrap()
+                .broker_id()
+        })
+        .collect();
     let (id, _) = owner
         .change_space_policy(
             space,
             owner.space_info(space).await.unwrap().policy_generation,
             rtk_sdk::space_management::PolicyChange {
-                successors: Some([successor].into()),
+                successors: Some(successors),
                 ..Default::default()
             },
         )
@@ -1511,13 +1626,12 @@ async fn name_successor_of(a: &Seat, space: SpaceId, seed: [u8; 32]) {
         .unwrap();
 }
 
-/// PRD §4.7, §18.4. A nonvoting member has two admissions. The
-/// administrator stops after the first commit, before preparing the second.
-async fn interrupted_removal(before_loss: bool) {
-    let world = World::new().await;
-    let first = world.start(world.env.seed, None).await.unwrap();
+async fn linked_members(
+    world: &World<SqlitePrimaryStore, SqliteJournalStore>,
+    first: &Broker<SqlitePrimaryStore, SqliteJournalStore>,
+) -> (Seat, Vec<Seat>, SpaceId) {
     let pki = &world.pki;
-    let a = Seat::new(&world.env, pki, &first, 9271).await;
+    let a = Seat::new(&world.env, pki, first, 9271).await;
     let mut desk = sdk::Member::enroll(pki, 9272, rtk_proto::PrincipalKind::Human).await;
     let phone = desk.link_device(pki, 9273).await;
     let mut entry = common::kt_entry_of(
@@ -1573,6 +1687,137 @@ async fn interrupted_removal(before_loss: bool) {
     for seat in &other {
         joins(&a, seat, space).await;
     }
+    (a, other, space)
+}
+
+/// The second administrator has two enrolled leaves. Only one can vote
+/// while both are active. After its journaled retirement, the other votes.
+#[test]
+fn an_administrators_replacement_leaf_can_vote_once() {
+    run_journey(|| async {
+        use rtk_identity::{DeviceSetChange, DeviceSetRemoval, IdentityRecord};
+        let world = World::new().await;
+        let first = world.start(world.env.seed, None).await.unwrap();
+        let (a, mut other, space) = linked_members(&world, &first).await;
+        let home = &other[0];
+        let linked = home.member.facts.chain.last().unwrap().clone();
+        home.member
+            .endpoint
+            .submit_identity_record(
+                &home.client,
+                IdentityRecord::DeviceSet(DeviceSetChange::Admitted {
+                    proof: linked.proof,
+                    certificate: linked.certificate,
+                    signer: linked.signer,
+                }),
+            )
+            .await
+            .unwrap();
+        let principal = home.member.principal;
+        let role = rtk_sdk::RoleWrite {
+            role: "deputy".into(),
+            expected: Generation(0),
+            rights: [rtk_policy::Right::new("space:admin").unwrap()].into(),
+            constraints: Default::default(),
+            holders: [principal].into(),
+            parents: Vec::new(),
+            expires: None,
+            reason: "second voter".into(),
+            stop: Default::default(),
+        };
+        let e = &a.member.endpoint;
+        let id = e
+            .write_role(space, role, rtk_sdk::RoleMutation::Create)
+            .await
+            .unwrap();
+        a.client.wait_accepted(id, sdk::WAIT).await.unwrap();
+        name_successor(&a, space).await;
+        let mark = a.say(space, "before replacement").await;
+        for seat in &other {
+            seat.sees(space, mark, &["before replacement"]).await;
+        }
+        other.sort_by_key(|seat| seat.member.device);
+        let old = other.remove(0);
+        let mut new = other.remove(0);
+        let initial = world.propose(space, SECOND).await.unwrap();
+        assert!(matches!(
+            new.member.endpoint.approve_succession(initial, None).await,
+            Err(SdkError::SuccessionHistory(
+                rtk_broker::succession::HistoryGap::VotingDevice { .. }
+            ))
+        ));
+        old.client.stop().await.unwrap();
+        let id = e
+            .remove_member_device(space, principal, old.member.device)
+            .await
+            .unwrap();
+        let seq = a.client.wait_accepted(id, sdk::WAIT).await.unwrap();
+        new.sees(space, seq, &["before replacement"]).await;
+        assert_eq!(
+            world.propose(space, SECOND).await.unwrap_err().outcome(),
+            Outcome::Fenced
+        );
+        let signer = new
+            .member
+            .keystore
+            .signing_key(rtk_sdk::DEVICE_KEY)
+            .unwrap()
+            .unwrap();
+        new.member
+            .endpoint
+            .submit_identity_record(
+                &new.client,
+                IdentityRecord::DeviceSet(DeviceSetChange::Removed {
+                    removal: rtk_proto::Signed::sign(
+                        DeviceSetRemoval {
+                            ground: None,
+                            principal,
+                            device: old.member.device,
+                            removed_at: world.pki.now(),
+                        },
+                        &signer,
+                    )
+                    .unwrap(),
+                    signer: signer.verifying_key(),
+                }),
+            )
+            .await
+            .unwrap();
+        let tip = a.say(space, "retired").await;
+        new.sees(space, tip, &["before replacement", "retired"])
+            .await;
+        new.client.stop().await.unwrap();
+        a.client.stop().await.unwrap();
+        first.shutdown().await;
+        let proposal = world.propose(space, SECOND).await.unwrap();
+        let votes = vec![a.vote(&proposal).await, new.vote(&proposal).await];
+        let decision = Appointment {
+            continuity: None,
+            statement: votes[0].statement.decision.clone(),
+            votes,
+        };
+        let second = world.start(SECOND, Some(decision.clone())).await.unwrap();
+        let installed = second.installed(space).await.unwrap();
+        new.member
+            .endpoint
+            .adopt_succession(proposal, decision, installed)
+            .await
+            .unwrap();
+        new.connect(&world, space, second.local_addr()).await;
+        assert!(new.say(space, "from the replacement").await > tip);
+        new.client.stop().await.unwrap();
+        second.shutdown().await;
+    });
+}
+
+/// PRD §4.7, §18.4. A nonvoting member has two admissions. The
+/// administrator stops after the first commit, before preparing the second.
+async fn interrupted_removal(before_loss: bool) {
+    let world = World::new().await;
+    let first = world.start(world.env.seed, None).await.unwrap();
+    let (a, other, space) = linked_members(&world, &first).await;
+    let pki = &world.pki;
+    let e = a.member.endpoint.clone();
     name_successor(&a, space).await;
     let before = e.space_info(space).await.unwrap();
     assert_eq!(before.devices.len(), 3);
@@ -2687,7 +2932,6 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
 ) {
     let World {
         listen: _,
-        replacements: _,
         push,
         clock,
         env,
@@ -3936,4 +4180,36 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
     assert!(
         matches!(reopened.fork_response(space).await.unwrap(), rtk_sdk::ForkResponse::BrokerSuccession { broker, .. } if broker == signer(&THIRD).verifying_key())
     );
+}
+
+#[test]
+fn an_electorate_change_preserves_the_approved_threshold() {
+    use rtk_broker::succession::{AdministratorVote, Plan};
+    use rtk_types::PrincipalId;
+    let [a, b, c, d] = [1, 2, 3, 4].map(|n| PrincipalId::from_bytes([n; 16]));
+    let mut plan = Plan {
+        origin: signer(&SECOND).verifying_key(),
+        brokers: [rtk_proto::BrokerId::from_key(
+            &signer(&THIRD).verifying_key(),
+        )]
+        .into(),
+        group: Some(AdministratorVote {
+            principals: [a, b].into(),
+            required: 2,
+        }),
+        pair: None,
+    };
+    plan.electorate([a, c, d].into()).unwrap();
+    let held = plan.clone();
+    assert_eq!(held.group.as_ref().unwrap().principals, [a, c, d].into());
+    assert_eq!(held.group.as_ref().unwrap().required, 2);
+    for invalid in [vec![a], vec![a, b, c, d]] {
+        assert_eq!(
+            plan.electorate(invalid.into_iter().collect())
+                .unwrap_err()
+                .outcome(),
+            Outcome::PolicyDenied
+        );
+        assert_eq!(plan, held);
+    }
 }

@@ -106,15 +106,32 @@ impl Followed {
             .iter()
             .map(|(&device, member)| (device, (member.principal, member.key)))
             .collect();
-        // Use the member verifier, including the exact electorate, vote count, history
-        // commitment, retirement evidence and (for a bridged pair) the bridge's continuity.
-        plan.check_administrators(&step.policy, &devices, installed.1)
+        // The courier cannot grant votes. Use only live administrators from the
+        // signed grants who still have a device on this page. Keep the published k.
+        let mut policy = step.policy.clone();
+        let plan = policy.succession.as_mut().ok_or(Outcome::PolicyDenied)?;
+        if plan.group.is_some() {
+            let administrators = head
+                .members
+                .values()
+                .map(|member| member.principal)
+                .filter(|p| rtk_proto::custody::holds(&step.grants.administrators, *p, installed.1))
+                .collect();
+            plan.electorate(administrators)
+                .map_err(|_| refused("the current electorate"))?;
+        }
+        // Use the member verifier for the projected rights, votes, history and bridge continuity.
+        policy
+            .succession
+            .as_ref()
+            .ok_or(Outcome::PolicyDenied)?
+            .check_administrators(&policy, &devices, installed.1)
             .and_then(|()| match step.opening {
                 Some(binding) => {
                     step.proposal
-                        .verify_opening(&step.policy, &devices, &step.decision, &binding)
+                        .verify_opening(&policy, &devices, &step.decision, &binding)
                 }
-                None => step.proposal.verify(&step.policy, &devices, &step.decision),
+                None => step.proposal.verify(&policy, &devices, &step.decision),
             })
             .map_err(|_| refused("the votes for the successor"))?;
         let mut former = self.former;
@@ -128,115 +145,6 @@ impl Followed {
 }
 
 impl Custodian {
-    /// Follow a space to `opened`, the one its members opened in its place. The votes name it, so the
-    /// same check decides. What was given in the old one is then held in the new one, with every use
-    /// already spent. A count that the old space's own log kept can't be read there, so such a
-    /// secret stays behind and is of no more use.
-    async fn follow_opening(
-        &self,
-        opened: SpaceId,
-        moves: Vec<Moved>,
-        later: Vec<Moved>,
-    ) -> Result<GateAnswer> {
-        let last = moves.last().ok_or(Outcome::Malformed)?;
-        let decision = &last.decision.statement;
-        let source = decision.space;
-        let named = last.opening.as_ref().map(rtk_delivery::opened_space);
-        if opened == source
-            || named.transpose().map_err(|_| Outcome::Malformed)?
-                != Some((opened, decision.anchor.hash))
-        {
-            return Err(Error::new(
-                Outcome::SignatureInvalid,
-                "the votes open another space",
-            ));
-        }
-        if let Some(at) = self.followed(&opened) {
-            // A replay still names the first server of the opened space.
-            let first = at.former.first().map_or(at.key, |(_, key)| *key);
-            if first != last.proposal.successor {
-                return Err(Outcome::Fenced.into());
-            }
-            return self.follow_intact(opened, later).await;
-        }
-        let home = self.feed_key()?.ok_or(Outcome::PolicyInputStale)?;
-        let held = self.followed(&source);
-        let from = held.clone().unwrap_or(Followed {
-            key: home,
-            generation: Generation(0),
-            former: Vec::new(),
-        });
-        let generation = decision.generation;
-        let (left, there) = self
-            .compute(move || {
-                let (opening, earlier) = moves.split_last().ok_or(Outcome::Malformed)?;
-                let at = earlier
-                    .iter()
-                    .try_fold(from, |at, step| at.step(source, step))?;
-                // A step that was already taken passes without a look at its votes.
-                if generation <= at.generation {
-                    return Err(Outcome::Fenced.into());
-                }
-                let left = at.step(source, opening)?;
-                // Verify the complete path before changing either space or any handle.
-                let first = Followed {
-                    key: left.key,
-                    generation: left.generation,
-                    former: Vec::new(),
-                };
-                let there = later
-                    .iter()
-                    .try_fold(first, |at, step| at.step(opened, step))?;
-                Ok::<_, Error>((left, there))
-            })
-            .await??;
-        self.transact(|txn, durable| {
-            // Another caller may have followed further.
-            if durable.state.meta.followed.get(&source) != held.as_ref()
-                || durable.state.meta.followed.contains_key(&opened)
-            {
-                return Err(Outcome::PolicyInputStale.into());
-            }
-            txn.meta_mut().followed.insert(source, left.clone());
-            txn.meta_mut().followed.insert(opened, there.clone());
-            let moving: Vec<_> = durable
-                .state
-                .handles
-                .iter()
-                .filter(|(_, record)| {
-                    record.space == source
-                        && record.bundle.policy.budget.mode
-                            != rtk_secrets::budget::BudgetMode::Sequenced
-                })
-                .map(|(id, _)| *id)
-                .collect();
-            for id in moving {
-                let record = txn.handle_mut(&id).ok_or(Outcome::NotFound)?;
-                record.space = opened;
-                record.sequencer = Some(there.key);
-                // Another log, which begins anew.
-                record.spend = None;
-                record.feed = None;
-            }
-            Ok(())
-        })
-        .await?;
-        let mut followed = self
-            .inner
-            .followed
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        followed.insert(source, left);
-        followed.insert(opened, there);
-        drop(followed);
-        rtk_env::log::note!(
-            Info,
-            rtk_env::log::Step::Custodian,
-            "a space's secrets follow it to the one its members opened in its place"
-        );
-        Ok(GateAnswer::Done)
-    }
-
     /// The successor of `space`'s first server, once this custodian followed the space to it.
     pub(crate) fn followed(&self, space: &SpaceId) -> Option<Followed> {
         self.inner
@@ -250,39 +158,111 @@ impl Custodian {
     /// Follow `space` through `moves`, the first of them away from this organization's server.
     /// The space's secrets then wait for the successor's word, as they do after a start.
     pub(crate) async fn follow(&self, space: SpaceId, moves: Vec<Moved>) -> Result<GateAnswer> {
-        let mut moves = moves;
-        if let Some(index) = moves.iter().position(|step| step.opening.is_some()) {
-            let later = moves.split_off(index + 1);
-            if later.iter().any(|step| step.opening.is_some()) {
-                return Err(Outcome::Fenced.into());
+        // Skip a prefix already installed, even when its destination has since moved.
+        let mut start = 0;
+        let mut source = moves.first().map_or(space, |step| step.proposal.space);
+        for (index, step) in moves.iter().enumerate() {
+            let Some(binding) = step.opening.as_ref() else {
+                continue;
+            };
+            let (opened, hash) =
+                rtk_delivery::opened_space(binding).map_err(|_| Outcome::Malformed)?;
+            if hash != step.decision.statement.anchor.hash {
+                return Err(Outcome::SignatureInvalid.into());
             }
-            return self.follow_opening(space, moves, later).await;
+            if let Some(at) = self.followed(&opened) {
+                let first = at.former.first().map_or(at.key, |(_, key)| *key);
+                if first != step.proposal.successor {
+                    return Err(Outcome::Fenced.into());
+                }
+                start = index + 1;
+                source = opened;
+            }
         }
-        self.follow_intact(space, moves).await
-    }
-
-    async fn follow_intact(&self, space: SpaceId, moves: Vec<Moved>) -> Result<GateAnswer> {
         let home = self.feed_key()?.ok_or(Outcome::PolicyInputStale)?;
-        let held = self.followed(&space);
+        let held = self.followed(&source);
         let from = held.clone().unwrap_or(Followed {
             key: home,
             generation: Generation(0),
             former: Vec::new(),
         });
-        let now = self
-            .compute(move || moves.iter().try_fold(from, |at, step| at.step(space, step)))
+        // Check all ballots before changing even the first handle. A fresh
+        // space starts a new log, while an intact move keeps the old intervals.
+        let (retired, now) = self
+            .compute(move || {
+                let mut current = source;
+                let mut at = from;
+                let mut retired = Spaces::new();
+                for step in &moves[start..] {
+                    if step.proposal.space != current {
+                        return Err(Outcome::SignatureInvalid.into());
+                    }
+                    if let Some(binding) = &step.opening {
+                        let (opened, _) =
+                            rtk_delivery::opened_space(binding).map_err(|_| Outcome::Malformed)?;
+                        if step.decision.statement.generation <= at.generation
+                            || opened == current
+                            || retired.contains_key(&opened)
+                        {
+                            return Err(Outcome::Fenced.into());
+                        }
+                        let left = at.step(current, step)?;
+                        at = Followed {
+                            key: left.key,
+                            generation: left.generation,
+                            former: Vec::new(),
+                        };
+                        retired.insert(current, left);
+                        current = opened;
+                    } else {
+                        at = at.step(current, step)?;
+                    }
+                }
+                if current != space {
+                    return Err(Outcome::SignatureInvalid.into());
+                }
+                Ok::<_, Error>((retired, at))
+            })
             .await??;
-        let Some((end, _)) = now.former.last().copied() else {
+        if retired.is_empty() && now.former.is_empty() {
             return Ok(GateAnswer::Done);
-        };
+        }
         self.transact(|txn, durable| {
-            // Another caller may have followed further.
-            if durable.state.meta.followed.get(&space) != held.as_ref() {
+            let followed = &durable.state.meta.followed;
+            if followed.get(&source) != held.as_ref()
+                || retired
+                    .keys()
+                    .chain([&space])
+                    .any(|id| *id != source && followed.contains_key(id))
+            {
                 return Err(Outcome::PolicyInputStale.into());
             }
-            if held.as_ref() != Some(&now) {
+            if !retired.is_empty() || held.as_ref() != Some(&now) {
+                txn.meta_mut().followed.extend(retired.clone());
                 txn.meta_mut().followed.insert(space, now.clone());
             }
+            // A sequenced budget belongs to the creating log. It cannot follow an opening.
+            let moving: Vec<_> = durable
+                .state
+                .handles
+                .iter()
+                .filter(|(_, record)| {
+                    retired.contains_key(&record.space)
+                        && record.bundle.policy.budget.mode
+                            != rtk_secrets::budget::BudgetMode::Sequenced
+                })
+                .map(|(id, _)| *id)
+                .collect();
+            for id in moving {
+                let record = txn.handle_mut(&id).ok_or(Outcome::NotFound)?;
+                record.space = space;
+                record.sequencer = Some(now.key);
+                record.spend = None;
+                record.feed = None;
+            }
+            let Some((end, _)) = now.former.last().copied() else {
+                return Ok(());
+            };
             let behind: Vec<_> = durable
                 .state
                 .handles
@@ -304,14 +284,17 @@ impl Custodian {
             Ok(())
         })
         .await?;
-        if held.as_ref() == Some(&now) {
+        if retired.is_empty() && held.as_ref() == Some(&now) {
             return Ok(GateAnswer::Done);
         }
-        self.inner
+        let mut followed = self
+            .inner
             .followed
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(space, now);
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        followed.extend(retired);
+        followed.insert(space, now);
+        drop(followed);
         rtk_env::log::note!(
             Info,
             rtk_env::log::Step::Custodian,

@@ -244,6 +244,18 @@ pub async fn separated(
     device: rtk_types::DeviceId,
     proposal: &Value,
 ) -> String {
+    let (rendered, reply) = decided(person, key, device, proposal).await;
+    assert_eq!(reply["status"], "completed", "{reply}");
+    rendered
+}
+
+/// What the separate device showed, and the daemon's answer to its decision.
+pub async fn decided(
+    person: &Daemon,
+    key: &rtk_crypto::SigningKey,
+    device: rtk_types::DeviceId,
+    proposal: &Value,
+) -> (String, Value) {
     let (_, rendered, yes) = provisioned::confirmed(
         person,
         key,
@@ -257,8 +269,8 @@ pub async fn separated(
         secret_grants: vec![],
     })
     .unwrap();
-    done(person, &["confirm", "--args", &args]).await;
-    rendered
+    let (_, answer) = person.cli(&["confirm", "--args", &args], None).await;
+    (rendered, answer["reply"].clone())
 }
 
 // A reconnecting daemon may accept a plain send durably before the

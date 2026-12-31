@@ -26,7 +26,8 @@ use rtk_store::{JournalApplier, JournalKind};
 use rtk_types::{DeviceId, PrincipalId, Timestamp};
 
 on_both! {
-    a_retired_issuer_requires_the_current_roots_signature => carried_issuer;
+    a_retired_issuer_requires_a_proven_root => carried_issuer;
+    a_revocation_survives_a_verified_root_rotation => earlier_root;
     an_unproven_revocation_waits_through_restarts_for_the_key => waits_for_the_key;
     revocations_past_the_bound_are_asked_for_again => past_the_bound;
     a_new_key_fetches_what_was_turned_away => fetched_by_its_key;
@@ -345,6 +346,27 @@ async fn wait_in_force(broker: &TestBroker, principal: PrincipalId) {
     })
     .await
     .expect("the revocation takes effect");
+}
+
+async fn earlier_root(env: Env) {
+    let partner = Partner::new(&env);
+    let broker = partner.start(&env, partner.org.anchor.clone()).await;
+    let mut entry = partner.proven();
+    let PeerMessage::Authority { issuer, .. } = &mut entry.message else {
+        unreachable!()
+    };
+    *issuer = Some(Box::new(partner.org.anchor.authorities[0].clone()));
+    let mut client = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    partner.rotate(&mut client).await;
+    client.close().await;
+    broker.stop().await;
+    // Recover the rotation from the journal before the first replay.
+    let broker = partner.start(&env, partner.org.anchor.clone()).await;
+    let principal = entry.principal;
+    let peer = partner.replay(&broker, &[entry]).await;
+    wait_in_force(&broker, principal).await;
+    drop(peer);
+    broker.stop().await;
 }
 
 async fn carried_issuer(env: Env) {

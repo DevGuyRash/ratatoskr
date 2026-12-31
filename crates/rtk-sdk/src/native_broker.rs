@@ -160,7 +160,14 @@ pub(crate) fn membership_commit(
             replaces,
             ..
         } => {
-            commit.removes.extend(replaces);
+            if let Some(old) = replaces {
+                commit.removes.push(crate::chain::slot(
+                    ctx.tx,
+                    commit.header.statement.space,
+                    candidate,
+                    old,
+                )?);
+            }
             let facts = crate::facts::load(ctx.tx, candidate)?.ok_or(Outcome::PolicyInputStale)?;
             let certificate = facts
                 .chain

@@ -1894,6 +1894,10 @@ impl EndpointRuntime {
         self.sequencer().await
     }
 
+    pub(crate) async fn appointed_clients(&self) -> Vec<Arc<rtk_sdk::BrokerClient>> {
+        self.successors.lock().await.values().cloned().collect()
+    }
+
     /// Follow a confirmed vote independently of a home connection. A closed
     /// daemon recovers the same work from its database at startup (§18.4).
     pub async fn follow_successors(&self, stop: tokio_util::sync::CancellationToken) {

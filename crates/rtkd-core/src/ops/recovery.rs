@@ -20,7 +20,10 @@ const MAX_TEXT: usize = 768 * 1024;
 pub(super) fn text<T: Serialize>(value: &T) -> Result<String> {
     let text = data_encoding::BASE64.encode(&rtk_codec::to_vec(value).map_err(domain)?);
     if text.len() > MAX_TEXT {
-        return Err(Error::refused(Outcome::Overloaded, "recovery text size"));
+        return Err(Error::refused(
+            Outcome::Overloaded,
+            "This recovery handover exceeds 768 KiB. Keep the complete records. Do not truncate a signed report or omit a voter.",
+        ));
     }
     Ok(text)
 }
@@ -548,7 +551,8 @@ async fn recover(
             };
             let text = serde_json::json!({"source":space, "destination":plan.destination, "through":review.through,
                 "remaining_at_anchor":review.remaining, "outcome_unknown":review.unknown,
-                "guidance":"Review each excluded reservation with its executor. No use was authorized or refunded."}).to_string();
+                "reservation_attempts":review.attempts,
+                "guidance":"The balance belongs to the retired space and cannot be spent here. No use was refunded. Match each listed position and attempt to the signed work report. Reconcile it as an unknown outside call. A position without a local attempt stays unknown. Do not repeat it."}).to_string();
             crate::api::completed(
                 operation,
                 SpaceRecoverResult {
@@ -571,10 +575,50 @@ async fn recover(
         } => {
             runtime.require_succession_route()?;
             let report = parse(&work, "Give the original operator’s signed work report.")?;
-            let proposal = rtk_sdk::EffectRunner::new(endpoint.clone())
+            let runner = rtk_sdk::EffectRunner::new(endpoint.clone());
+            let settled = |error: rtk_sdk::SdkError| match error.outcome() {
+                Outcome::CasConflict => Error::refused(
+                    Outcome::CasConflict,
+                    "This attempt is already settled another way, and that decision stands. Do not repeat the action.",
+                ),
+                _ => fresh_error(error),
+            };
+            if runner
+                .decided_original(space, attempt)
+                .await
+                .map_err(domain)?
+                && let Some(destination) =
+                    endpoint.archive_holder(space).await.map_err(fresh_error)?
+            {
+                let client = runtime.sequencer_for(destination).await?;
+                let receipt = runner
+                    .resend_original(&client, space, request, attempt, resolution)
+                    .await
+                    .map_err(settled)?;
+                return crate::api::completed(
+                    operation,
+                    SpaceRecoverResult {
+                        voters: vec![],
+                        space,
+                        proposal: None,
+                        handovers: handovers(vec![(runtime.principal(), receipt)])?,
+                    },
+                );
+            }
+            let proposal = runner
                 .review_original(space, request, attempt, resolution, report)
                 .await
-                .map_err(fresh_error)?;
+                .map_err(|error| match error.outcome() {
+                    Outcome::NotFound => Error::refused(
+                        Outcome::NotFound,
+                        "This page of the work report does not list the attempt. Give the page that the operator's list names beside it.",
+                    ),
+                    Outcome::PolicyDenied => Error::refused(
+                        Outcome::PolicyDenied,
+                        "You need permission to reconcile in both conversations, and only an action that cannot be looked up is decided by a person. Use the reconcile step for the others.",
+                    ),
+                    _ => settled(error),
+                })?;
             crate::api::reported(
                 operation,
                 Outcome::CeremonyRequired,
@@ -614,10 +658,8 @@ async fn recover(
                 })
                 .await
                 .map_err(fresh_error)?;
-            let handovers = if let Some(destination) = endpoint
-                .retired_destination(space)
-                .await
-                .map_err(fresh_error)?
+            let handovers = if let Some(destination) =
+                endpoint.archive_holder(space).await.map_err(fresh_error)?
             {
                 let client = runtime.sequencer_for(destination).await?;
                 let receipt = runner
@@ -1354,6 +1396,16 @@ async fn succession(
             )
         })
         .unwrap_or_default();
+    let left_behind = endpoint
+        .left_behind_by_succession(space)
+        .await
+        .map_err(domain)?;
+    let rule = match left_behind {
+        0 => rule,
+        n => format!(
+            "{rule} People of partner organizations here: {n}. They cannot reach a replacement server. Agree with them now on where to go on if this server is lost, for example a conversation on their server."
+        ),
+    };
     let eligible = policy.succession.as_ref().is_some_and(|plan| {
         plan.group
             .as_ref()

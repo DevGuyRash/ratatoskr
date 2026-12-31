@@ -37,16 +37,16 @@ fn refusal(error: BrokerError) -> Error {
                 "Resolve the outstanding evidence gaps on the original server before transferring this space. Do not repeat the outside actions."
             }
             Outcome::CapabilityAbsent => {
-                "The operator must provide live E1 durability, one conversation or group plus any private notebooks, the original local or PostgreSQL journals, and single coordination. Remove bootstrap_kt for the new server. Object journals, federation, external witnesses and operator inclusion proofs cannot move with this command."
+                "The operator must provide live E1 durability, the original local or PostgreSQL journals, and single coordination. Remove bootstrap_kt for the new server. Object journals, federation, external witnesses and operator inclusion proofs cannot move with this command."
             }
             Outcome::Fenced | Outcome::JournalUnavailable => {
                 "The storage operator must supply the live primary, both complete journals, the original place and the current generation. A backup, a missing position or a conflicting history cannot be used."
             }
             Outcome::NotAdmitted => {
-                "The operator must retain the organization's trust and one original unrevoked device per member."
+                "Keep the organization’s original trust. Restore a lost authority and its complete journals before attempting new admissions. An appointment cannot replace a missing root or establish that a device is current."
             }
             Outcome::PolicyDenied => {
-                "A direct chat needs both votes. A group needs the published number of distinct current administrators. Ask the voters for the same named server and checkpoint. An expired role or a change of administrators requires a fresh list published by a current administrator before loss."
+                "A direct chat needs both votes. A group needs the published number of distinct current administrators. Ask the voters for the same named server and checkpoint. Check the current administrator set and the published threshold. If the threshold no longer gives an attainable strict majority, a current administrator must publish a new one."
             }
             _ => {
                 "The operator must check the replacement configuration, TLS, exclusive use of the original state directory and access to both journals."
@@ -228,7 +228,7 @@ pub async fn appointment(
         .flat_map(|(page, batch)| batch.statement.attempts.iter().map(move |item| (page, item)))
         .map(|(page, item)| {
             serde_json::json!({
-                "work_page":page + 1, "space":plan.statement.space, "request":item.request, "attempt":item.attempt,
+                "work_page":page + 1,"request_part":work[page].statement.part, "space":plan.statement.space, "request":item.request, "attempt":item.attempt,
                 "class":item.class, "recorded":item.recorded, "resolution":item.resolution,
                 "epoch":item.epoch, "claim_generation":item.claim_generation,
                 "review":if item.class == rtk_types::EffectClass::E3 ||

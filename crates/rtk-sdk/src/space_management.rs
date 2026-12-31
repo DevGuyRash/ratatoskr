@@ -1817,18 +1817,20 @@ fn pending_native(tx: &crate::store::Tx<'_>, space: SpaceId) -> Result<Option<Ou
 pub(crate) fn queue_removal(
     ctx: &mut Ctx<'_>,
     space: SpaceId,
+    principal: PrincipalId,
     device: DeviceId,
 ) -> Result<OutboxId> {
+    let slot = crate::chain::slot(ctx.tx, space, principal, device)?;
     if let Some(id) = pending_native(ctx.tx, space)? {
         let entry = crate::outbox::load(ctx.tx, id)?
             .ok_or_else(|| crate::store::missing("pending commit entry"))?;
         if let crate::outbox::EntryKind::Commit(purpose) = entry.kind
-            && matches!(*purpose, space::CommitPurpose::Remove { device: target } if target == device)
+            && matches!(*purpose, space::CommitPurpose::Remove { device: target } if target == slot)
         {
             return Ok(id);
         }
     }
-    let id = space::remove_device(ctx, space, device)?;
+    let id = space::remove_device(ctx, space, principal, device)?;
     ctx.tx
         .put(NATIVE_COMMIT, &id.0, &NativeCommit { carrier: None })?;
     Ok(id)
@@ -1886,12 +1888,16 @@ fn resume_order(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Option<OutboxId>> {
             || !members
                 .iter()
                 .any(|m| (m.principal, m.device) == (order.principal, order.device))
-            || crate::acknowledgment::member_since(ctx.tx, space, order.device)? != order.since
+            || crate::acknowledgment::member_since(
+                ctx.tx,
+                space,
+                crate::chain::slot(ctx.tx, space, order.principal, order.device)?,
+            )? != order.since
         {
             ctx.tx.delete(ORDERED, &key)?;
             continue;
         }
-        return queue_removal(ctx, space, order.device).map(Some);
+        return queue_removal(ctx, space, order.principal, order.device).map(Some);
     }
     Ok(None)
 }
@@ -1912,12 +1918,13 @@ impl Endpoint {
                 .into_iter()
                 .filter(|d| only.is_none_or(|(id, _)| id == *d))
             {
-                if device == ctx.inner.device {
+                if device == ctx.inner.device && ctx.principal()? == principal {
                     return Err(Outcome::PolicyDenied.into());
                 }
-                let since = crate::acknowledgment::member_since(ctx.tx, space, device)?;
+                let slot = crate::chain::slot(ctx.tx, space, principal, device)?;
+                let since = crate::acknowledgment::member_since(ctx.tx, space, slot)?;
                 if let Some((_, expected)) = only
-                    && space::seen_since(ctx.tx, &space::load(ctx.tx, space)?, device)? != expected
+                    && space::seen_since(ctx.tx, &space::load(ctx.tx, space)?, slot)? != expected
                 {
                     rtk_env::log::note!(
                         Refused,
@@ -1934,11 +1941,11 @@ impl Endpoint {
             if let Some(&(first, _)) = members.first() {
                 crate::permission::end(ctx, space, crate::permission::Which::Person(principal))?;
                 let joined = space::load(ctx.tx, space)?.joined_at;
-                queue_removal(ctx, space, first)?;
+                queue_removal(ctx, space, principal, first)?;
                 for &(device, since) in &members {
                     ctx.tx.put(
                         ORDERED,
-                        &pending_key(space, device),
+                        &pending_key(space, crate::chain::slot(ctx.tx, space, principal, device)?),
                         &OrderedRemoval {
                             joined,
                             principal,
@@ -1956,12 +1963,11 @@ impl Endpoint {
     /// Whether the order still covers any of the given devices.
     pub async fn removal_pending(&self, space: SpaceId, devices: Vec<DeviceId>) -> Result<bool> {
         self.run(move |ctx| {
-            for device in devices {
-                if ctx.tx.exists(ORDERED, &pending_key(space, device))? {
-                    return Ok(true);
-                }
-            }
-            Ok(false)
+            Ok(ctx
+                .tx
+                .scan::<OrderedRemoval>(ORDERED, space.as_bytes())?
+                .iter()
+                .any(|(_, order)| devices.contains(&order.device)))
         })
         .await
     }
@@ -1969,8 +1975,11 @@ impl Endpoint {
     /// Queue a native broker removal atomically with its wire-binding marker. The generic
     /// outbox driver cannot send this commit as an ordinary application message.
     pub async fn queue_native_removal(&self, space: SpaceId, device: DeviceId) -> Result<OutboxId> {
-        self.run_changed(move |ctx| queue_removal(ctx, space, device))
-            .await
+        self.run_changed(move |ctx| {
+            let owner = space::unique_owner(ctx, space, device)?.ok_or(Outcome::NotFound)?;
+            queue_removal(ctx, space, owner, device)
+        })
+        .await
     }
     /// The commit that let `device` into `space`, if this endpoint was there then. What was decided
     /// about a member holds for that admission, not for a later one of the same device.
@@ -1986,16 +1995,37 @@ impl Endpoint {
         device: DeviceId,
         since: Option<Seq>,
     ) -> Result<Option<OutboxId>> {
+        self.queue_member_removal(space, None, device, since).await
+    }
+    /// Match both the principal and the original admission on each retry.
+    pub async fn queue_member_removal(
+        &self,
+        space: SpaceId,
+        principal: Option<PrincipalId>,
+        device: DeviceId,
+        since: Option<Seq>,
+    ) -> Result<Option<OutboxId>> {
         self.run_changed(move |ctx| {
             space::require_sendable(&space::load(ctx.tx, space)?)?;
-            let members = space::roster(ctx, space)?;
-            if !members.iter().any(|member| member.device == device) {
-                return Ok(None);
-            }
-            if crate::acknowledgment::member_since(ctx.tx, space, device)? != since {
+            let owner = match principal {
+                Some(p)
+                    if space::roster(ctx, space)?
+                        .iter()
+                        .any(|m| m.principal == p && m.device == device) =>
+                {
+                    p
+                }
+                None => match space::unique_owner(ctx, space, device)? {
+                    Some(p) => p,
+                    None => return Ok(None),
+                },
+                Some(_) => return Ok(None),
+            };
+            let slot = crate::chain::slot(ctx.tx, space, owner, device)?;
+            if crate::acknowledgment::member_since(ctx.tx, space, slot)? != since {
                 return Err(Outcome::CasConflict.into());
             }
-            queue_removal(ctx, space, device).map(Some)
+            queue_removal(ctx, space, owner, device).map(Some)
         })
         .await
     }
@@ -2480,10 +2510,12 @@ pub(crate) fn drop_left(
     roster: &[rtk_proto::DeviceCertificate],
     removes: &[rtk_proto::DeviceCertificate],
 ) -> Result<()> {
-    let among = |devices: &[rtk_proto::DeviceCertificate], device: &DeviceId| {
-        devices.iter().any(|member| member.device == *device)
-    };
     for (principal, mut request) in leaving(tx, space)? {
+        let among = |devices: &[rtk_proto::DeviceCertificate], device: &DeviceId| {
+            devices
+                .iter()
+                .any(|member| member.principal == principal && member.device == *device)
+        };
         let asked = request.devices.len();
         request
             .devices
@@ -2712,13 +2744,16 @@ pub(crate) fn queue_self_removes(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()
     for (request, refused) in due {
         let remaining = members
             .iter()
-            .filter(|member| request.devices.contains(&member.device))
+            .filter(|member| {
+                member.principal == request.principal && request.devices.contains(&member.device)
+            })
             .collect::<Vec<_>>();
         // Each device asks the sequencer for itself: after a refusal it is another one's turn.
         let turn = usize::try_from(refused).unwrap_or(0) % remaining.len().max(1);
         if let Some(member) = remaining.get(turn) {
-            let id = space::remove_device(ctx, space, member.device)?;
-            ctx.tx.put(SELF_REMOVE, &id.0, &member.device)?;
+            let id = space::remove_device(ctx, space, member.principal, member.device)?;
+            let slot = crate::chain::slot(ctx.tx, space, member.principal, member.device)?;
+            ctx.tx.put(SELF_REMOVE, &id.0, &slot)?;
             return Ok(());
         }
     }
@@ -2733,7 +2768,13 @@ pub(crate) fn self_remove_refused(ctx: &Ctx<'_>, space: SpaceId, id: OutboxId) -
     };
     ctx.tx.delete(SELF_REMOVE, &id.0)?;
     for (principal, request) in leaving(ctx.tx, space)? {
-        if request.devices.contains(&device) {
+        if request
+            .devices
+            .iter()
+            .map(|d| crate::chain::slot(ctx.tx, space, principal, *d))
+            .collect::<Result<Vec<_>>>()?
+            .contains(&device)
+        {
             let key = leave_key(space, principal);
             let before = ctx.tx.get::<RefusedRemoval>(LEAVING_REFUSED, &key)?;
             let times = before.map_or(0, |before| before.times).saturating_add(1);

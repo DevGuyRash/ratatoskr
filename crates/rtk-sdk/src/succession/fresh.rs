@@ -103,6 +103,11 @@ fn local(
             return Err(HistoryGap::Unverified { position }.into());
         }
         let result = page.observe(proposal, at).map_err(refused)?;
+        rtk_broker::succession::check_capacity(
+            "uncompacted history records",
+            records.len() + 1,
+            2048,
+        )?;
         records.push(signed);
         if let Some((_, valid)) = result {
             matches &= valid;
@@ -121,7 +126,7 @@ fn local(
         &(&record.policy, &record.group),
     )?;
     let history = History {
-        device: ctx.inner.device,
+        device: super::own_slot(ctx, source)?,
         inspection: statement.anchor.hash,
         settings,
         verified_through,
@@ -276,7 +281,7 @@ fn examine(ctx: &mut Ctx<'_>, review: &FreshDraft) -> Result<(Plan, Option<Signe
             review.reports.clone(),
         )
         .map_err(refused)?;
-    let own = comparison.reports.get(&ctx.inner.device);
+    let own = comparison.reports.get(&here.history.device);
     if own.is_some_and(|report| report.statement != here.history)
         || comparison.settings != here.history.settings
     {
@@ -351,7 +356,7 @@ fn checked(
     if let Some(own) = certificate
         .ballots
         .iter()
-        .find(|b| b.vote.statement.device == ctx.inner.device)
+        .find(|b| b.vote.statement.device == here.history.device)
         && own.report.statement != here.history
     {
         return Err(Outcome::Fenced.into());
@@ -363,6 +368,7 @@ impl Endpoint {
     pub async fn succession_history(&self, offer: Signed<Offer>) -> Result<Signed<History>> {
         self.run(move |ctx| {
             let here = local(ctx, &offer, None)?;
+            super::require_voting_device(ctx, offer.statement.proposal.space, &here.devices)?;
             fresh(ctx, &offer.statement)?;
             Ok(Signed::sign(here.history, ctx.inner.keys().signing())?)
         })
@@ -458,6 +464,12 @@ impl Endpoint {
     /// A prepared archive has no authority to settle old work.
     pub async fn retired_destination(&self, source: SpaceId) -> Result<Option<SpaceId>> {
         self.run(move |ctx| ctx.tx.get(RETIRED, source.as_bytes()))
+            .await
+    }
+
+    /// Current holder of the retired space's evidence and file duties.
+    pub async fn archive_holder(&self, source: SpaceId) -> Result<Option<SpaceId>> {
+        self.run(move |ctx| Ok(super::archive(ctx.tx, source)?.map(|(holder, _, _)| holder)))
             .await
     }
 

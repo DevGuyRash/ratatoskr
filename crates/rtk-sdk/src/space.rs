@@ -1233,7 +1233,7 @@ pub(crate) enum CommitPurpose {
         #[serde(default)]
         replaces: Option<DeviceId>,
     },
-    /// Removes a device.
+    /// The stable roster slot, including the principal on a collision.
     Remove { device: DeviceId },
     /// A self-update that advances the epoch, so the keys of a burned message's epoch are
     /// erased (§8.1, §7.4).
@@ -1821,7 +1821,11 @@ fn member_classes(
     let declaration = declared_classes(ctx, member.principal, member.device, &member.device_key)?;
     Ok(MemberClasses {
         join_notice: crate::contact::join_notice(ctx, record.space, member.device)?,
-        since: seen_since(ctx.tx, record, member.device)?,
+        since: seen_since(
+            ctx.tx,
+            record,
+            crate::chain::slot(ctx.tx, record.space, member.principal, member.device)?,
+        )?,
         comparison: crate::verification::member_view(ctx, record.space, epoch, member.device)?,
         principal: member.principal,
         device: member.device,
@@ -2586,7 +2590,21 @@ impl Endpoint {
     /// Remove a device from a space with a commit (§7.4). Requires `space:admin`, except that a
     /// principal may remove its own devices.
     pub async fn remove_device(&self, space: SpaceId, device: DeviceId) -> Result<OutboxId> {
-        self.run_changed(move |ctx| remove_device(ctx, space, device))
+        self.run_changed(move |ctx| {
+            let principal = unique_owner(ctx, space, device)?.ok_or(Outcome::NotFound)?;
+            remove_device(ctx, space, principal, device)
+        })
+        .await
+    }
+
+    /// Remove one exact MLS leaf even when two homes issued the same number.
+    pub async fn remove_member_device(
+        &self,
+        space: SpaceId,
+        principal: PrincipalId,
+        device: DeviceId,
+    ) -> Result<OutboxId> {
+        self.run_changed(move |ctx| remove_device(ctx, space, principal, device))
             .await
     }
 
@@ -3901,10 +3919,14 @@ pub(crate) fn removal_under_way(
     let CommitPurpose::Remove { device } = *purpose else {
         return Ok(None);
     };
-    let theirs = roster(ctx, record.space)?
-        .iter()
-        .any(|member| member.device == device && member.principal == person);
-    Ok(theirs.then_some(permission::Ordered::Commit(commit)))
+    for member in roster(ctx, record.space)? {
+        if member.principal == person
+            && crate::chain::slot(ctx.tx, record.space, person, member.device)? == device
+        {
+            return Ok(Some(permission::Ordered::Commit(commit)));
+        }
+    }
+    Ok(None)
 }
 /// By which way an invitation lets its invitee in.
 enum Way {
@@ -5570,6 +5592,27 @@ fn stage(ctx: &mut Ctx<'_>, offer: &JoinOffer, readmission: bool) -> Result<Stag
         {
             return Err(Outcome::NotAdmitted.into());
         }
+        // A replacement takes nobody whose home has not just confirmed the device (§4.3). Say so
+        // before the Add goes out: its refusal could not tell what to do.
+        if !offer.invitation.statement.appointments.is_empty()
+            && permission
+                .statement
+                .home
+                .as_ref()
+                .is_none_or(|home| home.statement.listed(ctx.now).is_none())
+        {
+            rtk_env::log::note!(
+                Refused,
+                rtk_env::log::Step::Admission,
+                "the new device brought no current confirmation of its home server",
+                space = space,
+                principal = permission.statement.principal
+            );
+            return Err(SdkError::RecoveryStep {
+                outcome: Outcome::PolicyInputStale,
+                reason: "The new device brought no current confirmation from its home server. Ask its person to connect there and to answer the invitation again. If that home server is gone, nobody can be added to this conversation. Start a new one on a server that works and invite everybody there.",
+            });
+        }
         // This runs twice for a guest of a link, before the use of its ticket and for the Add.
         let own = crate::native_broker::permission_key(&offer.consent)?;
         let pending = ctx
@@ -5974,9 +6017,35 @@ pub(crate) fn removal_right(
     }
 }
 
+pub(crate) fn unique_owner(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    device: DeviceId,
+) -> Result<Option<PrincipalId>> {
+    let mut owners = roster(ctx, space)?
+        .into_iter()
+        .filter(|m| m.device == device);
+    let first = owners.next().map(|m| m.principal);
+    if owners.next().is_some() {
+        rtk_env::log::note!(
+            Refused,
+            rtk_env::log::Step::Admission,
+            "more than one member holds this device number",
+            space,
+            device
+        );
+        return Err(SdkError::RecoveryStep {
+            outcome: Outcome::PolicyDenied,
+            reason: "More than one person has this device number. Name the principal and device together.",
+        });
+    }
+    Ok(first)
+}
+
 pub(crate) fn remove_device(
     ctx: &mut Ctx<'_>,
     space: SpaceId,
+    target_principal: PrincipalId,
     device: DeviceId,
 ) -> Result<OutboxId> {
     let identity = ctx.identity()?;
@@ -5988,15 +6057,13 @@ pub(crate) fn remove_device(
     }
     outbox::prepare_membership(ctx, space, None)?;
     record = load(ctx.tx, space)?;
-    let target_principal = crate::endpoint::with_space_mls(ctx, space, |p, v| {
-        let snapshot = Group::from_space(space).info(p, v)?;
-        Ok(snapshot
-            .members
-            .iter()
-            .find(|m| m.device == device)
-            .map(|m| m.principal))
-    })?
-    .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+    if !roster(ctx, space)?
+        .iter()
+        .any(|m| (m.principal, m.device) == (target_principal, device))
+    {
+        return Err(Outcome::NotFound.into());
+    }
+    let slot = crate::chain::slot(ctx.tx, space, target_principal, device)?;
     let right = match removal_right(ctx, &record, me, (target_principal, device)) {
         Err(SdkError::Outcome(Outcome::PolicyDenied)) => {
             crate::departure::announce(ctx, &record, target_principal, device)?;
@@ -6012,9 +6079,21 @@ pub(crate) fn remove_device(
     let keys = ctx.inner.keys();
     let signer = keys.mls();
     let commit = crate::endpoint::with_space_mls(ctx, space, |p, v| {
-        Ok(Group::from_space(space).remove_member(p, signer, &header, device, v)?)
+        Ok(Group::from_space(space).remove_leaf(
+            p,
+            signer,
+            &header,
+            (Some(target_principal), device),
+            v,
+        )?)
     })?;
-    let id = outbox::queue_commit(ctx, space, header, commit, CommitPurpose::Remove { device })?;
+    let id = outbox::queue_commit(
+        ctx,
+        space,
+        header,
+        commit,
+        CommitPurpose::Remove { device: slot },
+    )?;
     if right.is_some() {
         outbox::commit_rests_on(ctx, &record, id, right, None)?;
     }
@@ -6490,7 +6569,8 @@ pub(crate) fn commit_accepted(
     record.cursor = record.cursor.max(seq);
     // The committer acknowledges only its own change. Maintenance must not silently
     // acknowledge another member's earlier growth while payloads are held (§4.3).
-    if !matches!(&**purpose, CommitPurpose::Remove { device } if *device == me.device) {
+    let own_slot = crate::chain::slot(ctx.tx, space, me.principal, me.device)?;
+    if !matches!(&**purpose, CommitPurpose::Remove { device } if *device == own_slot) {
         let members = roster(ctx, space)?;
         crate::chain::remember(ctx.tx, space, &members)?;
         let current = roster_devices(ctx, space)?;
@@ -6569,14 +6649,20 @@ pub(crate) fn commit_accepted(
             });
         }
         CommitPurpose::Remove { device } => {
-            let mut removal = (*device == me.device).then_some((me.principal, RemovalCause::Left));
-            if matches!(record.group.membership, MembershipLock::Pair(..))
-                && let Some(principal) = facts::principal_of(ctx.tx, *device)?
-                && crate::space_management::self_remove_requested(
-                    ctx.tx, space, principal, *device,
-                )?
-            {
-                removal.get_or_insert((principal, RemovalCause::Ended));
+            let mut removal = (*device == own_slot).then_some((me.principal, RemovalCause::Left));
+            if matches!(record.group.membership, MembershipLock::Pair(..)) {
+                for m in &roster_before {
+                    if crate::chain::slot(ctx.tx, space, m.principal, m.device)? == *device
+                        && crate::space_management::self_remove_requested(
+                            ctx.tx,
+                            space,
+                            m.principal,
+                            m.device,
+                        )?
+                    {
+                        removal.get_or_insert((m.principal, RemovalCause::Ended));
+                    }
+                }
             }
             if let Some((by, cause)) = removal {
                 crate::removal::note(ctx, space, by, cause, at)?;
@@ -6606,23 +6692,42 @@ pub(crate) fn commit_accepted(
         let snapshot = crate::endpoint::with_space_mls(ctx, space, |p, v| {
             Ok(Group::from_space(space).info(p, v)?)
         })?;
-        let current: BTreeSet<DeviceId> = snapshot.members.iter().map(|m| m.device).collect();
+        let current: BTreeSet<_> = snapshot
+            .members
+            .iter()
+            .map(|m| (m.principal, m.device))
+            .collect();
         // A readmitted device is in the group before and after, with another leaf.
         let replaced = match &**purpose {
-            CommitPurpose::Add { replaces, .. } => *replaces,
+            CommitPurpose::Add {
+                candidate,
+                replaces,
+                ..
+            } => replaces.map(|device| (*candidate, device)),
             _ => None,
         };
-        let adds: Vec<DeviceId> = current
-            .difference(&before)
-            .copied()
-            .chain(replaced)
-            .collect();
-        let removes: Vec<DeviceCertificate> = roster_before
+        let mut adds = Vec::new();
+        for &(principal, device) in &current {
+            if replaced == Some((principal, device))
+                || !before.contains(&crate::chain::slot(ctx.tx, space, principal, device)?)
+            {
+                adds.push(device);
+            }
+        }
+        let removes: Vec<_> = roster_before
             .into_iter()
-            .filter(|member| !current.contains(&member.device) || replaced == Some(member.device))
+            .filter(|member| {
+                let id = (member.principal, member.device);
+                !current.contains(&id) || replaced == Some(id)
+            })
             .collect();
         for removed in &removes {
-            crate::removal::departed(ctx.tx, space, removed.device, seq)?;
+            crate::removal::departed(
+                ctx.tx,
+                space,
+                crate::chain::slot(ctx.tx, space, removed.principal, removed.device)?,
+                seq,
+            )?;
         }
         let at = annotation.statement.delivered_at;
         #[cfg(feature = "calls")]
@@ -6630,6 +6735,14 @@ pub(crate) fn commit_accepted(
             let removes: Vec<DeviceId> = removes.iter().map(|m| m.device).collect();
             crate::calls::commit_applied(ctx, space, snapshot.epoch, at, &adds, &removes)?;
         }
+        let slots = match &**purpose {
+            CommitPurpose::Add { candidate, .. } => adds
+                .iter()
+                .map(|device| crate::chain::slot(ctx.tx, space, *candidate, *device))
+                .collect::<Result<Vec<_>>>()?,
+            _ => Vec::new(),
+        };
+        crate::acknowledgment::members_changed(ctx.tx, space, seq, &slots, &removes)?;
         crate::newcomer::epoch_started(
             ctx,
             space,
@@ -6887,7 +7000,12 @@ pub(crate) fn record_commit(
         }
     }
     for removed in &summary.removes {
-        crate::removal::departed(ctx.tx, space, removed.device, seq)?;
+        crate::removal::departed(
+            ctx.tx,
+            space,
+            crate::chain::slot(ctx.tx, space, removed.principal, removed.device)?,
+            seq,
+        )?;
     }
     let me = ctx.inner.device;
     let mut ended_by = None;
@@ -6947,6 +7065,14 @@ pub(crate) fn record_commit(
     } else {
         let at = (seq, admitted_at);
         let removes = &summary.removes;
+        let slots = summary
+            .adds
+            .iter()
+            .map(|a| {
+                crate::chain::slot(ctx.tx, space, a.certificate.principal, a.certificate.device)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        crate::acknowledgment::members_changed(ctx.tx, space, seq, &slots, removes)?;
         crate::newcomer::epoch_started(ctx, space, at, &summary.committer, None, &adds, removes)?;
         if !adds.is_empty() && record.policy.kind == SpaceKind::Solo {
             crate::reputation::pass_on(ctx, space)?;

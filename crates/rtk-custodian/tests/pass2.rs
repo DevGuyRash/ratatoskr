@@ -2153,6 +2153,61 @@ impl AppointmentFixture {
     }
 }
 
+/// The published threshold stands when the second administrator changes.
+#[cfg(feature = "remote-custodian")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_custodian_takes_current_voters_from_the_signed_grants() {
+    use rtk_broker::succession::AdministratorVote;
+    use rtk_custodian::{
+        protocol::{GateAnswer, GateCall},
+        serve::answer_gate,
+    };
+    let env = Env::new();
+    let custodian = Custodian::open(env.config()).await.unwrap();
+    let server =
+        || rtk_crypto::SigningKey::generate(&mut rtk_crypto::OsRng, rtk_crypto::KeyClass::Broker);
+    let (former, successor) = (server(), server());
+    custodian.pin_feed(former.verifying_key()).unwrap();
+    let mut fixture = AppointmentFixture::new(&former, &successor);
+    let mut published = fixture.policy.succession.take().unwrap();
+    published.group = Some(AdministratorVote {
+        principals: [principal(1), principal(3)].into(),
+        required: 2,
+    });
+    let mut policy = rtk_broker::SpacePolicy::new_private(principal(1));
+    let owner = policy.assignments[&principal(1)].clone();
+    policy.assignments.insert(principal(2), owner);
+    fixture.signed.grants.succession = Some(published.custody_commitment(&policy.lock).unwrap());
+    let mut current = published.clone();
+    current
+        .electorate([principal(1), principal(2)].into())
+        .unwrap();
+    policy.succession = Some(current);
+    let query = rtk_proto::endpoint_feeds::FeedQuery {
+        control_after: None,
+        nonce: random32(),
+        device: device_of(1),
+        spaces: vec![space()],
+        cursors: vec![],
+    };
+    for end in [Some(env.now()), None] {
+        fixture.signed.grants.administrators = [(principal(1), None), (principal(2), end)].into();
+        policy.custody = Some(fixture.signed.head(space(), None).anchor);
+        fixture.policy = policy.clone();
+        let mut call = fixture.follow(&query, env.now(), &former, &successor, &[1, 2], None);
+        let GateCall::Follow { moves, .. } = &mut call else {
+            unreachable!()
+        };
+        moves[0].policy.succession = Some(published.clone());
+        let expected = if end.is_some() {
+            GateAnswer::Refused(Outcome::SignatureInvalid)
+        } else {
+            GateAnswer::Done
+        };
+        assert_eq!(answer_gate(&custodian, call).await, expected);
+    }
+}
+
 /// §18.4, §7.11. A space's server is replaced by its members' votes. The custodian, which was set up
 /// with the former one, takes no word for that but the votes of those the former server's last page
 /// names. The secret is then used on the successor's word, and never again on the former one's, also
@@ -2292,17 +2347,23 @@ async fn a_secret_follows_its_space_to_the_server_its_members_appointed() {
 #[cfg(feature = "remote-custodian")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_secret_follows_its_space_to_the_one_its_members_opened_in_its_place() {
-    follow_reopened(false).await;
+    follow_reopened(None).await;
 }
 
 #[cfg(feature = "remote-custodian")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_custodian_can_catch_up_across_an_opening_and_an_intact_move() {
-    follow_reopened(true).await;
+    follow_reopened(Some(false)).await;
 }
 
 #[cfg(feature = "remote-custodian")]
-async fn follow_reopened(together: bool) {
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_custodian_checks_both_openings_before_moving_a_secret() {
+    follow_reopened(Some(true)).await;
+}
+
+#[cfg(feature = "remote-custodian")]
+async fn follow_reopened(second_opening: Option<bool>) {
     use rtk_custodian::{
         protocol::{GateAnswer, GateCall},
         serve::answer_gate,
@@ -2358,7 +2419,7 @@ async fn follow_reopened(together: bool) {
     }
     assert_eq!(asked(&custodian).await.spaces, [space()]);
     let follow = opens(opened, opening, &[1, 2]);
-    if !together {
+    let Some(reopen) = second_opening else {
         for _ in 0..2 {
             assert_eq!(
                 answer_gate(&custodian, follow.clone()).await,
@@ -2371,24 +2432,30 @@ async fn follow_reopened(together: bool) {
         custodian.pin_feed(former.verifying_key()).unwrap();
         assert_eq!(asked(&custodian).await.spaces, [opened]);
         return;
-    }
+    };
     let third = server();
     let mut next = AppointmentFixture::new(&successor, &third);
     next.generation = rtk_types::Generation(2);
     let mut new_query = query.clone();
     new_query.spaces = vec![opened];
+    let fresh = reopen.then(|| {
+        let binding = random32();
+        let (id, hash) = rtk_delivery::opened_space(&binding).unwrap();
+        (id, binding, hash)
+    });
+    let destination = fresh.map_or(opened, |(id, _, _)| id);
     let chain = |voters: &[u8]| {
         let GateCall::Follow { mut moves, .. } = follow.clone() else {
             unreachable!()
         };
         let GateCall::Follow { moves: tail, .. } =
-            next.follow(&new_query, env.now(), &successor, &third, voters, None)
+            next.follow(&new_query, env.now(), &successor, &third, voters, fresh)
         else {
             unreachable!()
         };
         moves.extend(tail);
         GateCall::Follow {
-            space: opened,
+            space: destination,
             moves,
         }
     };
@@ -2399,14 +2466,14 @@ async fn follow_reopened(together: bool) {
             answer_gate(&custodian, chain(&[1, 2])).await,
             GateAnswer::Done
         );
-        assert_eq!(asked(&custodian).await.spaces, [opened]);
+        assert_eq!(asked(&custodian).await.spaces, [destination]);
     }
     drop(custodian);
     // It starts with the same first server as ever.
     let custodian = Custodian::open(env.config()).await.unwrap();
     custodian.pin_feed(former.verifying_key()).unwrap();
     let query = asked(&custodian).await;
-    assert_eq!(query.spaces, [opened]);
+    assert_eq!(query.spaces, [destination]);
     let page =
         |key: &rtk_crypto::SigningKey| next.signed.page(handle, query.clone(), key, env.now());
     assert_eq!(answer_gate(&custodian, page(&successor)).await, refused);

@@ -4652,3 +4652,84 @@ async fn a_deployment_describes_the_postgresql_server_it_runs_on() {
         assert!(!format!("{servers:?}").contains("marker"));
     }
 }
+
+#[test]
+fn one_request_can_prove_its_attempts_across_signed_work_pages() {
+    use rtk_broker::succession::fresh::{OriginalAttempt, Work, WorkProgress};
+    use rtk_types::{AttemptId, DeviceId, EffectId, RequestId, SpaceId};
+    let request = RequestId::from_bytes(random16());
+    let effect = EffectId::from_bytes([4; 32]);
+    let attempts: Vec<_> = (0..257_u128)
+        .map(|id| OriginalAttempt {
+            request,
+            effect,
+            attempt: AttemptId::from_bytes(id.to_be_bytes()),
+            class: EffectClass::E2,
+            executor: DeviceId::from_bytes([3; 16]),
+            claim_generation: Generation(2),
+            digest: [9; 32],
+            epoch: 0,
+            recorded: None,
+            resolution: None,
+        })
+        .collect();
+    let required: Vec<_> = attempts.iter().map(|a| a.attempt).collect();
+    let work = Work {
+        page: None,
+        part: None,
+        appointment: [1; 32],
+        head: rtk_proto::JournalHead::genesis(Scope::Space(SpaceId::from_bytes(random16()))),
+        attempts,
+    };
+    let pages = work.pages();
+    assert_eq!(pages.len(), 3);
+    let mut progress = WorkProgress::default();
+    assert!(
+        !progress
+            .include(&pages[0], request, effect, &required)
+            .unwrap()
+    );
+    assert!(
+        progress
+            .include(&pages[2], request, effect, &required)
+            .is_err()
+    );
+    assert!(
+        !progress
+            .include(&pages[1], request, effect, &required)
+            .unwrap()
+    );
+    let mut resumed: WorkProgress =
+        rtk_codec::from_slice(&rtk_codec::to_vec(&progress).unwrap()).unwrap();
+    assert!(
+        resumed
+            .include(&pages[2], request, effect, &required)
+            .unwrap()
+    );
+    assert!(
+        resumed
+            .include(&pages[2], request, effect, &required)
+            .unwrap()
+    );
+    assert!(
+        resumed
+            .include(
+                &pages[2],
+                request,
+                effect,
+                &[AttemptId::from_bytes([9; 16])]
+            )
+            .is_err()
+    );
+}
+
+#[test]
+fn an_overfull_recovery_index_reports_the_limit_and_keeps_the_journals() {
+    use rtk_broker::succession::check_capacity;
+    use rtk_types::HasOutcome;
+    check_capacity("execution attempts", 65_536, 65_536).unwrap();
+    let error = check_capacity("execution attempts", 65_537, 65_536).unwrap_err();
+    assert_eq!(error.outcome(), Outcome::Overloaded);
+    assert!(error.to_string().contains("65536 execution attempts"));
+    assert!(error.to_string().contains("Do not trim"));
+}

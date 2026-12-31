@@ -126,6 +126,7 @@ pub(super) async fn load(
                     return Err(HistoryGap::Unverified { position: seq.0 }.into());
                 }
             };
+            check_capacity("burn records", erased.messages.len() + 1, 1_048_576)?;
             if erased.messages.insert(seq, digest).is_some() {
                 return Err(fenced());
             }

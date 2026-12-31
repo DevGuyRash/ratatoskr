@@ -31,7 +31,7 @@ use tokio::sync::mpsc;
 /// settled native order concerns just its own space.
 pub(crate) type Affected = std::sync::Arc<[SpaceId]>;
 
-/// When this device first knew that a device has to leave a space, by `space ‖ device`.
+/// When this device first knew that a device has to leave a space, by space and scoped device slot.
 const KNOWN: &str = "departure-known";
 /// The expulsions an org signed again when its root was replaced, by principal.
 const REISSUED: &str = "expulsion-reissued";
@@ -365,7 +365,7 @@ pub(crate) fn announce(
     Ok(())
 }
 
-fn proof_key(space: SpaceId, sender: DeviceId) -> Vec<u8> {
+fn device_key(space: SpaceId, sender: DeviceId) -> Vec<u8> {
     [space.as_bytes().as_slice(), sender.as_bytes().as_slice()].concat()
 }
 
@@ -412,7 +412,7 @@ pub(crate) fn receive(
     }
     ctx.tx.put(
         PROVED,
-        &proof_key(record.space, sender),
+        &device_key(record.space, sender),
         &(
             record.joined_at,
             record.membership_generation,
@@ -439,7 +439,18 @@ pub(crate) fn proved(
         member.principal,
         member.device,
     );
-    Ok(tx.get(PROVED, &proof_key(record.space, summary.committer.device))? == Some(expected))
+    Ok(tx.get(
+        PROVED,
+        &device_key(
+            record.space,
+            crate::chain::slot(
+                tx,
+                record.space,
+                summary.committer.principal,
+                summary.committer.device,
+            )?,
+        ),
+    )? == Some(expected))
 }
 
 /// The place of this device among the members of `roster` that may remove `target`, if it is one.
@@ -453,7 +464,10 @@ fn turn(
 ) -> Result<Option<u64>> {
     let mut before = 0u64;
     for member in roster {
-        if leaving.iter().any(|other| other.device == member.device) {
+        if leaving
+            .iter()
+            .any(|other| other.principal == member.principal && other.device == member.device)
+        {
             continue;
         }
         if target.reason == DepartureReason::AttachmentEnded
@@ -467,7 +481,7 @@ fn turn(
         {
             continue;
         }
-        if member.device == ctx.inner.device {
+        if member.principal == ctx.principal()? && member.device == ctx.inner.device {
             // A bridge still reads new messages until it is out. Do not wait minutes for
             // an earlier administrator that may be offline.
             return Ok(Some(if target.reason == DepartureReason::AttachmentEnded {
@@ -608,22 +622,23 @@ fn turns(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<(Option<Departure>, Option
     let roster = space::roster(ctx, space)?;
     let leaving = departures(ctx, space, &roster)?;
     // Whoever is out or stays after all is forgotten, so that a later departure waits anew.
+    let keys = leaving
+        .iter()
+        .map(|gone| {
+            let slot = crate::chain::slot(ctx.tx, space, gone.principal, gone.device)?;
+            Ok(device_key(space, slot))
+        })
+        .collect::<Result<Vec<_>>>()?;
     for (key, _) in ctx.tx.scan::<Timestamp>(KNOWN, space.as_bytes())? {
-        let device = &key[space.as_bytes().len()..];
-        if !leaving.iter().any(|gone| gone.device.as_bytes() == device) {
+        if !keys.contains(&key) {
             ctx.tx.delete(KNOWN, &key)?;
         }
     }
     let (mut due, mut soonest) = (None, None);
-    for departure in &leaving {
+    for (departure, key) in leaving.iter().zip(keys) {
         let Some(turn) = turn(ctx, &record, &roster, &leaving, departure)? else {
             continue;
         };
-        let key = [
-            space.as_bytes().as_slice(),
-            departure.device.as_bytes().as_slice(),
-        ]
-        .concat();
         let known = match ctx.tx.get::<Timestamp>(KNOWN, &key)? {
             Some(known) => known,
             None => {
@@ -677,7 +692,13 @@ impl Endpoint {
     ) -> Result<Option<crate::OutboxId>> {
         self.run_changed(move |ctx| {
             let members = space::roster(ctx, space)?;
-            let Some(member) = members.iter().find(|member| member.device == device) else {
+            let Some(owner) = space::unique_owner(ctx, space, device)? else {
+                return Ok(None);
+            };
+            let Some(member) = members
+                .iter()
+                .find(|member| member.device == device && member.principal == owner)
+            else {
                 return Ok(None);
             };
             if reason(ctx, space, member)? != Some(DepartureReason::AttachmentEnded) {
@@ -688,7 +709,7 @@ impl Endpoint {
             if crate::newcomer::confirmation(ctx, space)? != crate::StateConfirmation::Confirmed {
                 return Err(rtk_types::Outcome::PolicyInputStale.into());
             }
-            crate::space_management::queue_removal(ctx, space, device).map(Some)
+            crate::space_management::queue_removal(ctx, space, member.principal, device).map(Some)
         })
         .await
     }
@@ -708,6 +729,49 @@ impl Endpoint {
             soonest = soonest.into_iter().chain(turn).min();
         }
         Ok(soonest.map(|left| Duration::from_millis(left.as_millis())))
+    }
+
+    /// After a maintenance pass, recheck each removal due before the next pass (§4.7).
+    pub async fn take_departure_turns(&self, client: &BrokerClient, interval: Duration) {
+        use rtk_env::log::{Step, note};
+        let until = tokio::time::Instant::now() + interval;
+        loop {
+            let left = match self.next_departure_turn().await {
+                Ok(Some(left)) => left,
+                Ok(None) => return,
+                Err(error) => {
+                    note!(
+                        Warn,
+                        Step::Enrollment,
+                        "could not determine the next removal turn",
+                        outcome = error.outcome()
+                    );
+                    return;
+                }
+            };
+            let began = tokio::time::Instant::now();
+            if left > until.saturating_duration_since(began) || left.is_zero() {
+                return;
+            }
+            tokio::time::sleep_until(began + left).await;
+            note!(
+                Wait,
+                Step::Enrollment,
+                "next eligible member removal",
+                limit = left,
+                elapsed = began.elapsed()
+            );
+            if let Err(error) = self.remove_departed(client).await {
+                note!(
+                    Warn,
+                    Step::Enrollment,
+                    "member removal pass failed",
+                    outcome = error.outcome()
+                );
+            }
+            // This pass can change both the roster and our place in another removal.
+            // Recompute through the end of this interval, even after a refusal.
+        }
     }
 
     /// One daemon pass (§4.7). A second trigger shares the ongoing work. The
@@ -753,7 +817,7 @@ impl Endpoint {
                 {
                     return Err(rtk_types::Outcome::PolicyInputStale.into());
                 }
-                space::remove_device(ctx, space, departure.device).map(Some)
+                space::remove_device(ctx, space, departure.principal, departure.device).map(Some)
             })
             .await?;
         if queued.is_some() {

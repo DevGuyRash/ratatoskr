@@ -3022,7 +3022,7 @@ impl Custodian {
         cut: &crate::protocol::SpendCut,
         items: &[ReserveProofItem],
     ) -> Result<crate::protocol::SpendReview> {
-        self.transact(|txn, _| {
+        self.transact(|txn, durable| {
             let mut record = txn.handle(&cut.handle).cloned().ok_or(Outcome::NotFound)?;
             let policy = &record.bundle.policy;
             if record.space != cut.source
@@ -3053,6 +3053,32 @@ impl Custodian {
             } else {
                 Vec::new()
             };
+            // The open debit is committed before any outside call. Closing
+            // moves it to the ledger. Never infer an attempt by timestamp,
+            // slot number alone or a match on another policy generation.
+            let mut attempts = std::collections::BTreeSet::new();
+            if !unknown.is_empty() {
+                let state = &durable.state;
+                for entry in state
+                    .open_uses
+                    .values()
+                    .chain(state.ledger.values().map(|e| &e.statement))
+                {
+                    if entry.handle == cut.handle
+                        && entry.event == LedgerEvent::Use
+                        && entry.scope.is_some_and(|scope| {
+                            scope.space == cut.source
+                                && scope.generation == policy.generation
+                                && scope.principal == cut.principal
+                        })
+                        && let Some(SpendStamp::Sequenced { seq, .. }) = entry.stamp
+                        && unknown.binary_search(&seq).is_ok()
+                        && let Some(attempt) = entry.attempt
+                    {
+                        attempts.insert((seq, attempt));
+                    }
+                }
+            }
             let remaining = complete.then(|| projection.remaining());
             if !items.is_empty() {
                 record.projection = Some((cut.clone(), projection));
@@ -3070,6 +3096,7 @@ impl Custodian {
                 through,
                 remaining,
                 unknown,
+                attempts: attempts.into_iter().collect(),
             })
         })
         .await

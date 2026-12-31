@@ -827,7 +827,11 @@ pub(crate) fn heard(ctx: &Ctx<'_>, space: SpaceId, device: DeviceId, seq: Seq) -
     };
     let since = match held.at {
         Some(at) => Some(at),
-        None => crate::acknowledgment::member_since(ctx.tx, space, device)?,
+        None => crate::acknowledgment::member_since(
+            ctx.tx,
+            space,
+            crate::chain::slot(ctx.tx, space, held.recipient, device)?,
+        )?,
     };
     match since {
         Some(since) if since < seq => note_word(ctx, space, device, Word::Joined),
@@ -847,9 +851,16 @@ fn unjoined(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Vec<(DeviceId, Admitted
     let mut unjoined = Vec::new();
     for (key, admitted) in admitted {
         let (_, device) = admitted_place(&key)?;
-        let since = crate::acknowledgment::member_since(ctx.tx, space, device)?;
+        let since = crate::acknowledgment::member_since(
+            ctx.tx,
+            space,
+            crate::chain::slot(ctx.tx, space, admitted.recipient, device)?,
+        )?;
         if let_in_again(&admitted, since)
-            || !(arrives(&record, &admitted) || roster.iter().any(|of| of.device == device))
+            || !(arrives(&record, &admitted)
+                || roster
+                    .iter()
+                    .any(|of| of.device == device && of.principal == admitted.recipient))
             || joined(ctx, space, device, &admitted)?
         {
             continue;
@@ -953,7 +964,11 @@ fn settle_admissions(ctx: &mut Ctx<'_>) -> Result<()> {
                 let left = !arrives(&record, &admitted)
                     && is_member(ctx, space)?
                     && !members_of(ctx, space, admitted.recipient)?.contains(&device);
-                let since = crate::acknowledgment::member_since(ctx.tx, space, device)?;
+                let since = crate::acknowledgment::member_since(
+                    ctx.tx,
+                    space,
+                    crate::chain::slot(ctx.tx, space, admitted.recipient, device)?,
+                )?;
                 left || let_in_again(&admitted, since) || joined(ctx, space, device, &admitted)?
             }
         };
@@ -2635,7 +2650,7 @@ impl Endpoint {
                     return Ok(None);
                 };
                 let recipient = admitted.recipient;
-                let commit = crate::space_management::queue_removal(ctx, space, device)?;
+                let commit = crate::space_management::queue_removal(ctx, space, recipient, device)?;
                 // An invitation that was made since stands: it is for after this removal.
                 let sent = ctx.tx.get::<Sent>(SENT, &sent_key(space, recipient))?;
                 if let Some(sent) = sent {

@@ -35,6 +35,9 @@ pub struct UseGrants {
     /// Who may put another server in the place of this one, where the space says so (§18.4).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub succession: Option<[u8; 32]>,
+    /// Group voters and the ends of their rights, independent of the published threshold (§18.4).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub administrators: BTreeMap<PrincipalId, Option<Timestamp>>,
 }
 
 /// Who stands behind a grant: its issuer, and the issuer's device where the grant is signed with a

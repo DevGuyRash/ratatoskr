@@ -10,6 +10,8 @@ mod live_links;
 mod provisioned;
 #[path = "support/replacement.rs"]
 mod replacement;
+#[path = "support/secret_box.rs"]
+mod secret_box;
 #[path = "support/succession_signer.rs"]
 mod succession_signer;
 mod support;
@@ -787,6 +789,7 @@ async fn group_journey(env: Env) {
         true
     })
     .await;
+    let secret_url = secret_box::create(group, &a, owner.principal, 1).await;
     let url = created["share_url"].as_str().unwrap();
     let link = serde_json::from_value(created["link"].clone()).unwrap();
     let opened = rtk_links::urls::OpenUrl::parse(url).unwrap();
@@ -794,7 +797,44 @@ async fn group_journey(env: Env) {
         env.ca.cert_der().to_vec(),
         opened.fragment.origin().as_str(),
     );
-    done(&a, &["send", "--space", space, "--text", "before loss"]).await;
+    // The deputy receives reports. One is sent before the loss and read only after it.
+    let expires = rtk_env::Clock::now(&rtk_env::SystemClock)
+        .saturating_add(rtk_types::DurationMs::from_days(30));
+    let offer = json!({
+        "space":group, "retention":rtk_types::DurationMs::from_days(7), "expires":expires,
+        "onward_policy":"nobody else"
+    })
+    .to_string();
+    let (_, offered) = b.cli(&["report", "offer", "--args", &offer], None).await;
+    assert_eq!(offered["reply"]["outcome"], "durably-queued", "{offered}");
+    let declare = json!({"space":group,"moderator":deputy.principal}).to_string();
+    until("the deputy's offer arrives", async || {
+        let (_, reply) = a
+            .cli(&["report", "declare", "--args", &declare], None)
+            .await;
+        reply["reply"]["outcome"] == "durably-queued"
+    })
+    .await;
+    let asked = json!({"space":group}).to_string();
+    until("the member knows who receives reports", async || {
+        done(&d, &["report", "recipients", "--args", &asked]).await["moderator"]["principal"]
+            == json!(deputy.principal)
+    })
+    .await;
+    succession::send_once(&a, space, "a remark to report").await;
+    receives(&d, "a remark to report").await;
+    let remark = dropbox::search(&d, group, "a remark to report").await[0].message;
+    let report = json!({
+        "messages":[remark], "context":[], "moderator":deputy.principal, "reason":"see for yourself"
+    })
+    .to_string();
+    let reported = done(&d, &["report", "--args", &report]).await["message"].clone();
+    let listed = json!({"space":group,"limit":8}).to_string();
+    until("the deputy has the report", async || {
+        done(&b, &["report", "list", "--args", &listed]).await["items"][0]["report"] == reported
+    })
+    .await;
+    succession::send_once(&a, space, "before loss").await;
     for member in [&b, &c, &d] {
         receives(member, "before loss").await;
     }
@@ -1084,6 +1124,17 @@ async fn group_journey(env: Env) {
     receives(&a, "moved together").await;
     receives(&b, "moved together").await;
     assert!(!still_inside(&a).await && !still_inside(&b).await);
+    // The key behind the lost server's stamp is gone with it. Its signature still proves the
+    // report, and the deputy can read it.
+    let read = json!({"message":reported}).to_string();
+    let read = done(&b, &["report", "read", "--args", &read]).await;
+    assert_eq!(read["reason"], "see for yourself");
+    assert_eq!(read["messages"][0]["message"], json!(remark), "{read}");
+    assert_eq!(read["messages"][0]["verified"], true, "{read}");
+    assert_eq!(
+        read["messages"][0]["content"]["text"], "a remark to report",
+        "{read}"
+    );
     let (_, denied) = former
         .cli(&["send", "--space", space, "--text", "after leaving"], None)
         .await;
@@ -1107,6 +1158,21 @@ async fn group_journey(env: Env) {
         received[0].text.as_deref(),
         Some("delivered after takeover")
     );
+    // The depositor and the creator both followed the vote. Only the
+    // replacement can redeem this box and sequence the custodian's notice.
+    let value = data_encoding::HEXLOWER.encode(&rtk_crypto::sha256(b"held after the vote"));
+    let state_dir = b.state.path().to_str().unwrap();
+    let post = ["--state-dir", state_dir, "link", "post", &secret_url];
+    let (status, answer) = b.cli(&post, Some(value.as_bytes())).await;
+    assert!(status.success(), "{answer}");
+    let notices = dropbox::search(&b, group, "custodian").await;
+    assert_eq!(notices.len(), 1);
+    let text = notices[0].text.as_deref().unwrap();
+    assert!(!text.contains(&value));
+    let other = data_encoding::HEXLOWER.encode(&rtk_crypto::sha256(b"past the limit"));
+    let (status, answer) = b.cli(&post, Some(other.as_bytes())).await;
+    assert!(!status.success());
+    assert!(answer.to_string().contains("not-found"), "{answer}");
     c.restart().await;
     replacement::receipt(&poster, &certificate, url, link, &c, &d, group).await;
     // The administrator's daemon dies after queuing the first Remove.
@@ -1567,7 +1633,13 @@ async fn one_unavailable_directory_entry_only_holds_its_own_add() {
     fresh_journey(Env::new(Backend::Sqlite).await.unwrap(), Loss::TwoPending).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_fresh_groups_keep_the_original_deletion_route() {
+    fresh_journey(Env::new(Backend::Sqlite).await.unwrap(), Loss::Again).await;
+}
+
 enum Loss {
+    Again,
     Pair,
     Team,
     Fork,
@@ -1620,7 +1692,7 @@ async fn renew_answer(
 
 async fn fresh_journey(env: Env, loss: Loss) {
     let team = !matches!(loss, Loss::Pair);
-    let different = matches!(loss, Loss::Fork);
+    let different = matches!(loss, Loss::Fork | Loss::Again);
     let two_pending = matches!(loss, Loss::TwoPending);
     let delayed = team && !different;
     let (mut people, mut old, remote) = if delayed {
@@ -2824,6 +2896,10 @@ async fn fresh_journey(env: Env, loss: Loss) {
             answer["reply"]["result"]["successors"][0]["broker"] == serving_id.as_str()
         })
         .await;
+        if matches!(loss, Loss::Again) {
+            drop(b.process.take());
+            succession::send_once(&a, dest, "another unshared end").await;
+        }
         succession::wait_for_audit(&state, dest.parse().unwrap()).await;
         drop(_serving);
         let (_, offer) = a
@@ -2833,6 +2909,104 @@ async fn fresh_journey(env: Env, loss: Loss) {
             )
             .await;
         assert_eq!(offer["broker"], serving_id, "{offer}");
+        if matches!(loss, Loss::Again) {
+            b.restart().await;
+            let history = json!({"step":"history","offer":offer["offer"]});
+            let handover = |reply: Value| {
+                let text = &reply["result"]["handovers"][0]["text"];
+                assert!(text.is_string(), "{reply}");
+                text.clone()
+            };
+            let left = handover(recovery_step(&a, history.clone()).await);
+            let right = handover(recovery_step(&b, history).await);
+            let appoint = json!({"step":"appoint","offer":offer["offer"],"reports":[left,right],"members":[alice.principal,bob.principal]});
+            let draft = recovery_step(&a, appoint.clone()).await;
+            let final_space = draft["result"]["space"].clone();
+            let approve = json!({"step":"agree","certificate":handover(draft)});
+            let mut votes = Vec::new();
+            let mut agreements = Vec::new();
+            for request in [approve, appoint.clone()] {
+                let mut request = request;
+                if !votes.is_empty() {
+                    request["agreements"] = json!(votes);
+                    agreements = std::mem::take(&mut votes);
+                }
+                for (person, key, device) in [(&a, &ka, alice.device), (&b, &kb, bob.device)] {
+                    let pending = recovery_step(person, request.clone()).await;
+                    separated(person, key, device, &pending["result"]["proposal"]).await;
+                    votes.push(handover(recovery_step(person, request.clone()).await));
+                }
+            }
+            let certificate = handover(
+                recovery_step(
+                    &a,
+                    json!({"step":"certify","offer":offer["offer"],"ballots":votes}),
+                )
+                .await,
+            );
+            let assembly =
+                json!({"step":"assemble","certificate":certificate,"agreements":agreements});
+            for person in [&a, &b] {
+                let result = recovery_step(person, assembly.clone()).await;
+                assert_eq!(result["result"]["space"], final_space, "{result}");
+                fs::write(&file, json!({"reply":result}).to_string()).unwrap();
+            }
+            let accepted = a
+                .cli(
+                    &[
+                        "operator",
+                        "succession",
+                        "--config",
+                        third,
+                        "--agreements",
+                        file.to_str().unwrap(),
+                    ],
+                    None,
+                )
+                .await
+                .1;
+            assert_eq!(accepted["agreed_destination"], final_space, "{accepted}");
+            let invitation = handover(
+                recovery_step(&a, json!({"step":"invitations","space":final_space})).await,
+            );
+            let consent = handover(
+                recovery_step(&b, json!({"step":"consent","invitation":invitation})).await,
+            );
+            let _home = succession::home_service(&env, &a, 0).await;
+            let ready =
+                succession::open_after_stops(&mut a, dest, &final_space, &file, third).await;
+            let (_last, _, _) =
+                Process::broker(&alternate, &env.path("captures"), None, false).await;
+            let welcome = succession::admit_after_stop(&mut a, bob.principal, consent, None).await;
+            let entered = recovery_step(
+                &b,
+                json!({"step":"enter","welcome":welcome,"receipt":ready["receipt"]}),
+            )
+            .await;
+            assert_eq!(entered["result"]["space"], final_space, "{entered}");
+            b.restart().await;
+            succession::send_after_growth(
+                &a,
+                &ka,
+                alice.device,
+                final_space.as_str().unwrap(),
+                "after two fresh groups",
+            )
+            .await;
+            receives(&b, "after two fresh groups").await;
+            done(
+                &a,
+                &["burn", "--args", &json!({"message":agreed}).to_string()],
+            )
+            .await;
+            until("the oldest archive follows both retirements", async || {
+                let search =
+                    json!({"space":space,"query":"agreed stretch","page":{"limit":8}}).to_string();
+                done(&b, &["message", "search", "--args", &search]).await["items"] == json!([])
+            })
+            .await;
+            return;
+        }
         let path = env.path("next-offer.json");
         fs::write(&path, serde_json::to_vec(&offer).unwrap()).unwrap();
         let file = path.to_str().unwrap();
