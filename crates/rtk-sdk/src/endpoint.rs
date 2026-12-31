@@ -389,8 +389,18 @@ pub(crate) fn with_space_mls<T>(
     space: SpaceId,
     apply: impl FnOnce(&Provider<'_, &Tx<'_>>, &rtk_mls::Validation<'_>) -> Result<T>,
 ) -> Result<T> {
+    with_space_mls_judged(ctx, space, |_, p, v| apply(p, v))
+}
+
+/// [`with_space_mls`] for a commit whose admissions are judged by what this endpoint holds. MLS has
+/// the endpoint's randomness meanwhile, and judging draws none.
+pub(crate) fn with_space_mls_judged<T>(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    apply: impl FnOnce(&Ctx<'_>, &Provider<'_, &Tx<'_>>, &rtk_mls::Validation<'_>) -> Result<T>,
+) -> Result<T> {
     crate::succession::require_ready(ctx, space)?;
-    with_mls_read(ctx, apply)
+    with_mls(ctx, apply)
 }
 
 /// Inspect public group state while startup comparison is pending. Callers must not encrypt,
@@ -398,6 +408,13 @@ pub(crate) fn with_space_mls<T>(
 pub(crate) fn with_mls_read<T>(
     ctx: &mut Ctx<'_>,
     apply: impl FnOnce(&Provider<'_, &Tx<'_>>, &rtk_mls::Validation<'_>) -> Result<T>,
+) -> Result<T> {
+    with_mls(ctx, |_, p, v| apply(p, v))
+}
+
+fn with_mls<T>(
+    ctx: &mut Ctx<'_>,
+    apply: impl FnOnce(&Ctx<'_>, &Provider<'_, &Tx<'_>>, &rtk_mls::Validation<'_>) -> Result<T>,
 ) -> Result<T> {
     let tx = ctx.tx;
     let now = ctx.now;
@@ -409,8 +426,11 @@ pub(crate) fn with_mls_read<T>(
         profiles: &inner.profiles,
         verify_certificate: &check,
     };
-    let p = Provider::new(&inner.crypto, &mut *ctx.rng, tx);
-    apply(&p, &v)
+    // A type without a size: nothing is allocated, and nothing leaks.
+    let lent = std::mem::replace(&mut ctx.rng, Box::leak(Box::new(rand_core::OsRng)));
+    let result = apply(ctx, &Provider::new(&inner.crypto, &mut *lent, tx), &v);
+    ctx.rng = lent;
+    result
 }
 
 /// The capabilities this build supports: every active mandatory-security capability plus the

@@ -497,6 +497,8 @@ pub struct CustodyRecords {
     pub standings: BTreeMap<DeviceId, Vec<DeviceStanding>>,
     /// The devices that served no agent when they said so, on a machine where none was known.
     apart: BTreeMap<DeviceId, HostMark>,
+    /// The devices whose custodian has stated that no agent reaches the person's session there.
+    were_apart: std::collections::BTreeSet<DeviceId>,
     /// The org's latest statement.
     pub org: Option<OrgControllerCustody>,
     /// The custodian each device stated last.
@@ -574,6 +576,21 @@ impl CustodyRecords {
         self.custodians
             .get(&device)
             .is_some_and(DeviceCustodian::agents_apart)
+    }
+
+    /// Take on the custodian that `device` states, in the order of the journal.
+    pub(crate) fn state_custodian(&mut self, device: DeviceId, stated: DeviceCustodian) {
+        if stated.agents_apart() {
+            self.were_apart.insert(device);
+        }
+        self.custodians.insert(device, stated);
+    }
+
+    /// Whether the custodian of `device` has ever stated that no agent there reaches the person's
+    /// session. For what was sequenced already: whoever reads it later, after the custodian took
+    /// that back, has to judge it as the others did.
+    pub fn were_agents_apart(&self, device: DeviceId) -> bool {
+        self.were_apart.contains(&device)
     }
 
     /// What a decision on `device` is worth that a person confirmed by touching a security key

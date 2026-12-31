@@ -3002,7 +3002,7 @@ fn foreign_delivery(
         } else {
             record.policy.policy.min_label
         };
-        crate::endpoint::with_space_mls(ctx, space_id, |p, v| {
+        crate::endpoint::with_space_mls_judged(ctx, space_id, |ctx, p, v| {
             let group = Group::from_space(space_id);
             match group.process(p, frame, &header, v)? {
                 rtk_mls::Processed::Application(app) => {
@@ -3033,9 +3033,8 @@ fn foreign_delivery(
                         .collect::<std::collections::BTreeSet<_>>()
                         .len() as u64;
                     let consents = space::process_commit(
-                        tx,
+                        ctx,
                         (now, at),
-                        &inner.trust,
                         (record, label),
                         header.statement.policy_generation,
                         &before,

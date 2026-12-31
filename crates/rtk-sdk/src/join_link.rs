@@ -570,6 +570,7 @@ pub(crate) fn may_remove(policy: &SpacePolicy, principal: PrincipalId, guest: Pr
 /// every member at `at`, the time the Add was sequenced (§13.8). `request` and `policy` are the
 /// ones of checks (a)–(f), which run here too.
 pub(crate) fn check(
+    ctx: &Ctx<'_>,
     committer: &rtk_identity::DeviceSet,
     policy: &SpacePolicy,
     signed: &Signed<Redemption>,
@@ -592,7 +593,7 @@ pub(crate) fn check(
     }
     let context = redemption.context(link);
     let ceremony = approval
-        .map(|approval| approval.verify(committer, &context, at))
+        .map(|approval| approval.verify_sequenced(ctx, committer, &context, at))
         .transpose()?;
     rtk_links::ticket::approve_join(
         link,

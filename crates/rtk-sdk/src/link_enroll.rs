@@ -277,7 +277,7 @@ impl Waiting {
                     .ok_or(Outcome::NotAdmitted)?
                     .device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
                 let context = self.redemption.statement.context(&self.declaration);
-                approval.verify(&devices, &context, ctx.now)
+                approval.verify(ctx, &devices, &context, ctx.now)
             })
             .transpose()
     }

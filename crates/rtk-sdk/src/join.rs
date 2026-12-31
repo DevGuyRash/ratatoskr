@@ -214,7 +214,7 @@ pub(crate) fn comparison_proof(
     let devices = crate::facts::load(ctx.tx, ctx.principal()?)?
         .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?
         .device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
-    approval.verify(&devices, &context_of(ctx, &asked)?, ctx.now)?;
+    approval.verify(ctx, &devices, &context_of(ctx, &asked)?, ctx.now)?;
     Ok(approval)
 }
 

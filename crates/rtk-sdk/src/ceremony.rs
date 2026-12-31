@@ -125,19 +125,53 @@ impl AdmissionApproval {
     /// of theirs that is not known here yet is an input to wait for: they may have linked it since.
     pub(crate) fn verify(
         &self,
+        ctx: &Ctx<'_>,
         devices: &DeviceSet,
         context: &rtk_links::admission::AdmissionContext,
         now: Timestamp,
     ) -> Result<rtk_links::admission::VerifiedCeremony> {
+        let confirmed = &self.confirmation.statement;
+        let separate = !matches!(confirmed.channel, CeremonyChannel::HardwareAuthenticator(_))
+            || touched(ctx, devices.principal(), confirmed, now)? != ControllerSeparation::Cc3;
+        self.verified(devices, context, now, separate)
+    }
+
+    /// [`Self::verify`] for an Add that the space sequenced at `at`, by every member, whenever it
+    /// reads it. A touch that this one cannot verify is an input to wait for too: the human's
+    /// device admitted nobody before it could, and their journal may not have come this far here.
+    pub(crate) fn verify_sequenced(
+        &self,
+        ctx: &Ctx<'_>,
+        devices: &DeviceSet,
+        context: &rtk_links::admission::AdmissionContext,
+        at: Timestamp,
+    ) -> Result<rtk_links::admission::VerifiedCeremony> {
+        let confirmed = &self.confirmation.statement;
+        if matches!(confirmed.channel, CeremonyChannel::HardwareAuthenticator(_))
+            && !touched_by(ctx, devices.principal(), confirmed, at)?
+        {
+            return Err(Outcome::PolicyInputStale.into());
+        }
+        self.verified(devices, context, at, true)
+    }
+
+    fn verified(
+        &self,
+        devices: &DeviceSet,
+        context: &rtk_links::admission::AdmissionContext,
+        now: Timestamp,
+        separate: bool,
+    ) -> Result<rtk_links::admission::VerifiedCeremony> {
         if devices.device(self.confirmation.statement.device).is_none() {
             return Err(Outcome::PolicyInputStale.into());
         }
-        rtk_links::admission::verify_ceremony(
+        rtk_links::admission::verify_separated(
             &self.proposal,
             Some(&self.confirmation),
             devices,
             context,
             now,
+            separate,
         )
         .map_err(|_| Outcome::NotAdmitted.into())
     }
@@ -1118,6 +1152,42 @@ fn touched(
         separate = worth != ControllerSeparation::Cc3
     );
     Ok(worth)
+}
+
+/// Whether a security key that was a controller of `principal` at `at` signed exactly this
+/// confirmation, on a device whose custodian had stated that no agent reaches the person there.
+/// Later changes, such as the loss of that key, do not alter what was sequenced before them.
+fn touched_by(
+    ctx: &Ctx<'_>,
+    principal: PrincipalId,
+    confirmed: &CeremonyConfirmation,
+    at: Timestamp,
+) -> Result<bool> {
+    let CeremonyChannel::HardwareAuthenticator(presence) = &confirmed.channel else {
+        return Ok(false);
+    };
+    let mut bindings = crate::identity_bindings::live(ctx, principal)?;
+    bindings.retain(|binding| {
+        binding.key().id().is_ok_and(|id| id == presence.key)
+            && binding.revocation().is_none_or(|revoked| revoked.at > at)
+    });
+    let Some(key) = bindings.first().map(|binding| binding.key().clone()) else {
+        return Ok(false);
+    };
+    let verified = rtk_identity::verify_presence(
+        &rtk_proto::ControllerSet::new(1, vec![key], 1, 1)?,
+        principal,
+        confirmed,
+        &bindings,
+        at,
+        at,
+        // The controllers were read with the journal, up to here.
+        at,
+        ctx.bounds()?.kt_max_staleness(),
+        Some(ctx.inner.webauthn()),
+    );
+    let (records, _) = crate::identity_journal::custody(ctx, principal)?;
+    Ok(verified.is_ok() && records.were_agents_apart(confirmed.device))
 }
 
 /// On which channel `confirmed` separates the decision of `principal` from their agents, or
