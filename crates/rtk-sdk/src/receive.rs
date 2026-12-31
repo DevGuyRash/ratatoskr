@@ -3570,9 +3570,9 @@ fn take_opened(
         return Ok(Processed::Done(refused));
     }
     ctx.tx.raw().execute_batch("RELEASE received_apply")?;
-    // A grant that applies here may be void for the others ([`crate::missed::lacks_key_of`]).
+    // Keys and the room left in the shared state can depend on earlier missing controls.
     if crate::state_control::of(&validated.body().payload)
-        .is_none_or(|(name, _)| name != crate::governance::GRANT_CONTROL)
+        .is_none_or(|(name, _)| !crate::state_control::changes_authority(name))
     {
         ctx.unjudged.set(false);
     }

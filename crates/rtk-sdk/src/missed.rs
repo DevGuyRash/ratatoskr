@@ -17,8 +17,8 @@
 //!   restrict anybody is no hole. Everything else that rights follow from is one. A wider consent to
 //!   derivatives that the controllers known here did not sign is no gap: the state holds the decision
 //!   with what counts until it is verified, the same for everybody. So as long as there
-//!   is no hole, this device knows everybody's rights as the members do, but for the two cases that the
-//!   notes name under *Limits*. What somebody without a right sends is void whatever is missing, and
+//!   is no hole, this device knows everybody's rights as the members do. A missing change can
+//!   also alter which rights fit the size limit. What somebody without a right sends is void whatever is missing, and
 //!   holds up nobody.
 //! * **Only the content ends it.** The signed header commits to it, so a copy proves itself, whoever
 //!   hands it over. Nobody's word does, nor silence, nor time, nor that all say they lack it too.
@@ -359,6 +359,10 @@ struct Gap {
     epoch: u64,
     /// Whose header it is, if the header is that member's.
     sender: Option<PrincipalId>,
+    /// A frame the sender did not supply, with a possible effect on shared state.
+    /// Keep its author through handoffs even after the header is out of reach.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unread: Option<DeviceId>,
     /// Whether it may have taken something away.
     takes_away: bool,
     /// A signed audience omitted a member at this position. A copy restriction
@@ -577,13 +581,9 @@ pub(crate) fn lacks(tx: &Tx<'_>, space: SpaceId, seq: Seq) -> Result<bool> {
 /// here only if nothing was missing before `certified`. Then only an earlier certificate of the issuer's
 /// own may be missing, and what others sent says nothing about it.
 ///
-/// A member who may only send must not be able to hold anybody's agents. So a gap that a handoff named
-/// does not count for either, because it does not say whose it is, nor one that a holder who lacks
-/// nothing has settled. Nor does it unsettle a key that something of a known sender reached this device
-/// before and did not open: where the host is honest it opened for nobody, and no copy would end it.
-///
-/// Where it is not settled, every gap counts, whoever sent it: it may be the certificate by which the key
-/// is somebody else's.
+/// A full audience frame withheld by the host may have been the first certificate,
+/// even if a handoff already carried a later key. A broken frame signed by a
+/// send-only member cannot create that uncertainty for other issuers.
 pub(crate) fn lacks_key_of(
     tx: &Tx<'_>,
     space: SpaceId,
@@ -591,22 +591,37 @@ pub(crate) fn lacks_key_of(
     seq: Seq,
 ) -> Result<bool> {
     let gaps = gaps(tx, space)?;
-    let open = |gap: &Gap| !gap.agreed && gap.epoch != 0;
+    let open = |gap: &Gap| !gap.agreed && (gap.epoch != 0 || gap.unread.is_some()) && !gap.partial;
     let unread = |gap: &Gap| open(gap) && !(gap.by_sender && gap.sender.is_some());
     let settled = certified.is_some_and(|at| !gaps.range(..at).any(|(_, gap)| unread(gap)));
     let mut earlier = gaps.range(..seq);
+    if tx.exists(UNREAD_MORE, space.as_bytes())? {
+        return Ok(true);
+    }
     if !settled {
         return Ok(earlier.next().is_some() || tx.exists(MORE, space.as_bytes())?);
     }
     for (at, gap) in earlier.filter(|(_, gap)| open(gap)) {
-        let sent =
-            receive::message(tx, space, *at)?.map(|held| held.header.statement.sender_device);
-        if gap.sender.is_none() || sent == Some(issuer) {
+        let sent = match gap.unread {
+            Some(device) => Some(device),
+            None if gap.sender.is_none() => return Ok(true),
+            None => receive::message(tx, space, *at)?.map(|held| held.header.statement.sender_device),
+        };
+        if sent == Some(issuer) {
             return Ok(true);
         }
     }
     Ok(false)
 }
+/// State is capped on its encoded size. A missing whole-space edit can
+/// consume or free room. A sender's own undecodable frame consumes none.
+pub(crate) fn uncertain_size(tx: &Tx<'_>, space: SpaceId, before: Seq) -> Result<bool> {
+    Ok(gaps(tx, space)?.range(..before).any(|(_, gap)| {
+        !gap.agreed && !gap.partial && (gap.unread.is_some() || gap.epoch != 0 && (!gap.by_sender || gap.sender.is_none()))
+    }) || tx.exists(UNREAD_MORE, space.as_bytes())?)
+}
+const UNREAD_MORE: &str = "unlisted-state-changes";
+
 /// A holder that lacks nothing stated the state this device held at the start of `epoch`. What was
 /// missing before that made no difference, unless it is a hole: that one ends by its content alone.
 pub(crate) fn agreed(tx: &Tx<'_>, space: SpaceId, epoch: u64) -> Result<()> {
@@ -616,6 +631,7 @@ pub(crate) fn agreed(tx: &Tx<'_>, space: SpaceId, epoch: u64) -> Result<()> {
             tx.put(MISSED, &seq_key(space, seq), &gap)?;
         }
     }
+    tx.delete(UNREAD_MORE, space.as_bytes())?;
     tx.delete(MORE, space.as_bytes())
 }
 
@@ -851,6 +867,7 @@ pub(crate) fn note(
     let gap = Gap {
         epoch: with_mls_read(ctx, |p, v| Ok(Group::from_space(space).info(p, v)?.epoch))?,
         sender,
+        unread: (signed && !received && !partial).then_some(header.statement.sender_device),
         takes_away,
         partial,
         restricts,
@@ -948,12 +965,16 @@ pub(crate) fn epoch_started(tx: &Tx<'_>, space: SpaceId) -> Result<()> {
 pub(crate) struct Missed {
     named: BTreeSet<Seq>,
     more: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    unread: BTreeMap<Seq, DeviceId>,
+    #[serde(default)]
+    unread_more: bool,
 }
 impl Missed {
     /// What a test makes a device say.
     #[cfg(feature = "test-support")]
     pub(crate) fn naming(named: BTreeSet<Seq>) -> Self {
-        Self { named, more: false }
+        Self { named, ..Self::default() }
     }
     pub(crate) fn is_empty(&self) -> bool {
         self.named.is_empty() && !self.more
@@ -996,15 +1017,21 @@ impl Missed {
 /// What this device lacks of the state at the start of `epoch`.
 pub(crate) fn stated(tx: &Tx<'_>, space: SpaceId, epoch: u64) -> Result<Missed> {
     let gaps = gaps(tx, space)?;
-    let mut before = gaps
-        .into_iter()
-        .filter(|(_, gap)| gap.epoch < epoch && !gap.agreed)
-        .map(|(seq, _)| seq);
-    let named = before.by_ref().take(NAMED).collect();
-    Ok(Missed {
-        named,
-        more: before.next().is_some() || tx.exists(MORE, space.as_bytes())?,
-    })
+    let mut before = gaps.into_iter().filter(|(_, gap)| gap.epoch < epoch && !gap.agreed);
+    let mut said = Missed::default();
+    for (seq, gap) in before.by_ref().take(NAMED) {
+        said.named.insert(seq);
+        if let Some(device) = gap.unread {
+            said.unread.insert(seq, device);
+        }
+    }
+    said.more = tx.exists(MORE, space.as_bytes())?;
+    said.unread_more = tx.exists(UNREAD_MORE, space.as_bytes())?;
+    for (_, gap) in before {
+        said.more = true;
+        said.unread_more |= gap.unread.is_some();
+    }
+    Ok(said)
 }
 /// This device takes the state its committer handed it at `commit`, and what is `handed` as missing in
 /// it, a `hole` among that if the committer had one: its newcomer may lack the same stop. What it went
@@ -1036,12 +1063,18 @@ pub(crate) fn replace(
         true => ctx.tx.put(MORE, space.as_bytes(), &())?,
         false => ctx.tx.delete(MORE, space.as_bytes())?,
     }
+    if handed.more && handed.unread_more {
+        ctx.tx.put(UNREAD_MORE, space.as_bytes(), &())?;
+    } else {
+        ctx.tx.delete(UNREAD_MORE, space.as_bytes())?;
+    }
     let named = handed.named.iter().take(NAMED).copied();
     for seq in named.chain(hole).filter(|seq| *seq < commit) {
         let hole = hole == Some(seq);
         let gap = Gap {
             epoch: 0,
             sender: None,
+            unread: handed.unread.get(&seq).copied(),
             takes_away: hole,
             partial: false,
             restricts: hole,

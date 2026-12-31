@@ -9396,6 +9396,21 @@ async fn whoever_waited_for_what_was_no_certificate_goes_on() {
 /// key. It cannot tell that the second is void, but that an earlier one of Bob's may be missing, and
 /// waits for it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_role_that_might_not_have_fit_waits_for_a_withheld_entry() {
+    let w = Working::start(13_408, None).await;
+    let t = &w.t;
+    let first = harmless(t, &t.bob).await;
+    let lead = write("lead", 0, &["andon"], &[w.dave.principal]);
+    t.role(RoleMutation::Create, lead, &[&t.alice, &t.bob, &w.dave]).await;
+    deliver_altered(t, &w.agent, &[first], withhold).await;
+    assert!(t.held(&w.agent).await);
+    let client = t.connect(&w.agent).await;
+    t.works_it_out(&w.clock, &w.all(), async || !t.held(&w.agent).await).await;
+    let Working { t, d, .. } = w;
+    t.close(vec![client, d]).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_grant_under_the_second_key_of_an_issuer_waits_for_the_first() {
     use rtk_policy::CapabilityIssuer;
     let w = Working::start(13_401, None).await;

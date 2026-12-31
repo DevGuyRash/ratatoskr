@@ -419,6 +419,11 @@ pub(crate) fn apply(
     }
     if matches!(effect, Effect::Added) {
         let after = crate::newcomer::state_size(ctx, space)?;
+        if changes_rights && (after > before || after > MAX_STATE)
+            && crate::missed::uncertain_size(ctx.tx, space, seq)? {
+            ctx.unjudged.set(true);
+            rtk_env::log::note!(Debug, rtk_env::log::Step::Control, "missing state could change whether this right fits", space, seq, before, after);
+        }
         if after > MAX_STATE && after > before {
             return Err(Outcome::Overloaded.into());
         }
