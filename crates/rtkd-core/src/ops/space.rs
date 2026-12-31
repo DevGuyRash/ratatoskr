@@ -1226,9 +1226,9 @@ async fn remove(
                     Wait,
                     rtk_env::log::Step::Admission,
                     "waited for the removal after the broker could not find our membership",
-                    space,
-                    limit,
+                    limit = limit,
                     elapsed = started.elapsed(),
+                    space,
                     timed_out = result.is_err(),
                     removed = current
                         .as_ref()

@@ -555,7 +555,8 @@ pub(super) async fn join(
         rtk_env::log::note!(
             Refused,
             rtk_env::log::Step::Admission,
-            "the ticket creator and the server serving the box disagree"
+            "the ticket creator and the server serving the box disagree",
+            partner
         );
         return Err(domain(Outcome::TargetMismatch));
     }
