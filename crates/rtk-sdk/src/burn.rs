@@ -139,6 +139,7 @@ pub(crate) fn derived(
     tx.delete(kind::TOOK_EFFECT, &key)?;
     tx.delete(crate::ops::VERIFIED_DEPTH, &key)?;
     tx.delete_prefix(kind::MENTION_RESULT, &key)?;
+    tx.delete(crate::mention::LOCAL, &key)?;
     tx.delete_prefix(kind::REACTION, &key)?;
     if let Some(rtk_proto::Payload::Reaction(reaction)) = body.map(|b| &b.payload) {
         let mut slot = seq_key(reaction.target.space, reaction.target.seq);
@@ -337,6 +338,7 @@ pub(crate) fn remaining(tx: &Tx<'_>, record: &MessageRecord) -> Result<bool> {
             .is_empty()
         || tx.exists(kind::REGISTER_INDEX, &key)?
         || tx.exists(kind::NOTICE, &key)?
+        || tx.exists(crate::mention::LOCAL, &key)?
         || crate::dispatch::replied_to(tx, message)?
         || tx.exists(kind::ANSWERED, &key)?
         || !tx

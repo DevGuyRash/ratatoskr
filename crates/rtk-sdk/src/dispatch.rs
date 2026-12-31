@@ -476,9 +476,9 @@ fn mention_flag(
     let mentions = &validated.body().mentions;
     let me = ctx.principal()?;
     let mut mine = Vec::new();
-    for mention in mentions {
+    for (index, mention) in mentions.iter().enumerate() {
         if crate::mention::members(ctx, record, &mention.target)?.contains(&me) {
-            mine.push(&mention.target);
+            mine.push((index, &mention.target));
         }
     }
     if mine.is_empty() {
@@ -487,7 +487,7 @@ fn mention_flag(
     let claimant = if header.wake_targets.contains(&me)
         && mine
             .iter()
-            .any(|target| matches!(target, rtk_proto::MentionTarget::Role { .. }))
+            .any(|(_, target)| matches!(target, rtk_proto::MentionTarget::Role { .. }))
     {
         let candidates = crate::mention::eligible(
             ctx,
@@ -538,7 +538,8 @@ fn mention_flag(
     let wake = WakeRequest::new(header.wake_requested, header.wake_targets.iter().copied())?;
     let mut notified = false;
     let mut ceiling = header.wake_requested;
-    for target in mine {
+    let mut local = BTreeMap::new();
+    for (index, target) in mine {
         let target = match target {
             rtk_proto::MentionTarget::Principal(p) => rtk_wake::MentionTarget::Principal(*p),
             rtk_proto::MentionTarget::Role { role, .. }
@@ -586,15 +587,28 @@ fn mention_flag(
             .copied()
             .unwrap_or(rtk_wake::MentionStatus::NotNotified);
         if status != rtk_wake::MentionStatus::Notified {
-            // A mention this principal's consent blocks is plain text here too (§6.8).
-            crate::mention::record_result(ctx.tx, message, me, status.into())?;
+            local.insert(index, status);
         }
-        // The mentioner takes a member that does not follow the thread for not reached, so one
-        // it was allowed to pull in says that it was.
-        if status != rtk_wake::MentionStatus::Notified || !recipient.subscribed {
+        // Even an empty report from a role holder would identify them to the sender.
+        if matches!(target, rtk_wake::MentionTarget::Principal(_))
+            && (status != rtk_wake::MentionStatus::Notified || !recipient.subscribed)
+        {
             crate::ops::report_mention(ctx, record, sender, message, status)?;
         }
         notified |= status == rtk_wake::MentionStatus::Notified;
+    }
+    if !local.is_empty() {
+        ctx.tx.put(
+            crate::mention::LOCAL,
+            &seq_key(message.space, message.seq),
+            &local,
+        )?;
+        rtk_env::log::note!(
+            Change,
+            rtk_env::log::Step::Delivery,
+            "kept recipient mention decisions for local rendering",
+            message
+        );
     }
     Ok((notified, Some(ceiling)))
 }

@@ -290,11 +290,9 @@ async fn a_role_request_keeps_its_receipt_after_membership_changes() {
     );
 }
 
-/// §6.8: a role mention addresses the holders of the role's current version; a holder that does
-/// not follow the thread is `valid, not delivered`, and the sender is handed the subscription to
-/// offer; the member sees the offer and settles it.
+/// §6.8: role flags are private. Explicit mentions can lead to a subscription offer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_role_mention_reports_an_unfollowed_thread_and_offers_it() {
+async fn role_holders_stay_private_and_a_named_member_can_be_offered_the_thread() {
     let p = Pair::new().await;
     let (alice, bob) = (p.principal(0), p.principal(1));
     let thread = completed(
@@ -334,19 +332,20 @@ async fn a_role_mention_reports_an_unfollowed_thread_and_offers_it() {
     p.role(0, "reviewers", &[], vec![alice, bob]).await;
     let first = p.send(&first).await;
     assert!(p.mentioned(first).await);
-    assert_eq!(
-        p.results(first).await,
-        vec![MentionReport {
-            principal: bob,
-            outcome: None,
-            offer: None,
-        }],
-        "it reached the other holder of the role"
-    );
+    assert!(p.results(first).await.is_empty());
 
     let mut second = p.message(thread, "now @reviewers in the thread");
     second.role_mentions = vec![mention("reviewers", &second.text)];
     let second = p.send(&second).await;
+    assert!(p.results(second).await.is_empty());
+    assert!(!p.mentioned(second).await);
+    let mut named = p.message(thread, "ask @member");
+    named.mentions.push(rtk_proto::Mention {
+        target: rtk_proto::MentionTarget::Principal(bob),
+        start: 4,
+        end: 11,
+    });
+    let second = p.send(&named).await;
     let offer = SubscriptionRequest {
         space: p.space,
         thread,
@@ -382,6 +381,7 @@ async fn a_role_mention_reports_an_unfollowed_thread_and_offers_it() {
     p.role(0, "announcer", &["mention:all"], vec![alice]).await;
     let group = p.send(&group).await;
     assert!(p.mentioned(group).await);
+    assert!(p.results(group).await.is_empty());
     let mut all = p.message(p.main, "calling @reviewers");
     all.role_mentions = vec![mention("reviewers", &all.text)];
     all.role_mentions[0].multicast = true;

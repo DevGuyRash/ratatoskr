@@ -24,6 +24,8 @@ const PULL_DECISION: &str = "mention-pull-decision";
 /// How long an allowance lasts (§12.9: every one has an end).
 pub const PULL_LIFETIME: rtk_types::DurationMs = rtk_types::DurationMs::from_days(30);
 const APPEARED: &str = "thread-participant";
+/// Local notification decisions by position in the sealed mention list (§6.8).
+pub(crate) const LOCAL: &str = "mention-local";
 /// Authenticated author/thread metadata, independent of content or mention text. Retaining
 /// this does not retain content after a burn: headers already retain author and thread.
 pub(crate) fn track(
@@ -365,31 +367,28 @@ pub(crate) fn record_sent(
     mentions: &[Mention],
     message: MessageRef,
 ) -> Result<()> {
-    let me = ctx.principal()?;
     for mention in mentions {
+        // A role or group names no individual to whom the sender can offer a subscription.
+        let MentionTarget::Principal(principal) = mention.target else {
+            continue;
+        };
         let members = members(ctx, record, &mention.target)?;
-        if let MentionTarget::Principal(principal) = mention.target
-            && !members.contains(&principal)
-        {
+        if !members.contains(&principal) {
             record_result(ctx.tx, message, principal, MentionResult::Unresolved)?;
+            continue;
         }
-        for target in members {
-            if target == me && !matches!(mention.target, MentionTarget::Principal(_)) {
-                continue;
+        let delivered = match &header.audience {
+            Audience::Principals(principals) => principals.contains(&principal),
+            Audience::ThreadSubscribers => {
+                subscribed(ctx.tx, header.space, header.thread, principal)?
             }
-            let delivered = match &header.audience {
-                Audience::Principals(principals) => principals.contains(&target),
-                Audience::ThreadSubscribers => {
-                    subscribed(ctx.tx, header.space, header.thread, target)?
-                }
-            };
-            let result = if delivered {
-                MentionResult::Valid
-            } else {
-                MentionResult::ValidNotDelivered
-            };
-            record_result(ctx.tx, message, target, result)?;
-        }
+        };
+        let result = if delivered {
+            MentionResult::Valid
+        } else {
+            MentionResult::ValidNotDelivered
+        };
+        record_result(ctx.tx, message, principal, result)?;
     }
     Ok(())
 }
@@ -597,9 +596,8 @@ impl Endpoint {
         .await
     }
 
-    /// The results of this principal's mentions in one of its own messages, per mentioned
-    /// principal: valid unless the target does not follow the thread, is outside the roster, or
-    /// its endpoint reported otherwise (§6.8).
+    /// Results for explicitly named principals only. Roles and groups never report their
+    /// holders or how many of them received a flag (§6.8).
     pub async fn mention_results(
         &self,
         message: MessageRef,
@@ -613,17 +611,22 @@ impl Endpoint {
                 return Ok(Err(outcome));
             }
             let prefix = seq_key(message.space, message.seq);
-            let rows: Vec<(Vec<u8>, MentionResult)> = ctx.tx.scan(kind::MENTION_RESULT, &prefix)?;
-            rows.into_iter()
-                .map(|(key, result)| {
-                    let principal = crate::store::exact(
-                        key.get(prefix.len()..).unwrap_or_default(),
-                        "mention result key",
-                    )?;
-                    Ok((PrincipalId::from_bytes(principal), result))
-                })
-                .collect::<Result<Vec<_>>>()
-                .map(Ok)
+            // Older stores also have rows for individual role holders. Only return
+            // results whose principal the original message explicitly addressed.
+            let Some(bytes) = ctx.tx.get_secret(kind::MESSAGE, &prefix)? else {
+                return Ok(Ok(Vec::new()));
+            };
+            let mut results = std::collections::BTreeMap::new();
+            for mention in crate::store::stored_body(&bytes)?.mentions {
+                if let MentionTarget::Principal(principal) = mention.target
+                    && let Some(result) = ctx
+                        .tx
+                        .get(kind::MENTION_RESULT, &result_key(message, principal))?
+                {
+                    results.insert(principal, result);
+                }
+            }
+            Ok(Ok(results.into_iter().collect()))
         })
         .await?
         .map_err(SdkError::Outcome)
@@ -832,7 +835,14 @@ pub(crate) fn resolve_mentions(
     message: MessageRef,
     mentions: &mut [MentionView],
 ) -> Result<()> {
-    for mention in mentions {
+    let local: std::collections::BTreeMap<usize, rtk_wake::MentionStatus> = ctx
+        .tx
+        .get(LOCAL, &seq_key(message.space, message.seq))?
+        .unwrap_or_default();
+    for (index, mention) in mentions.iter_mut().enumerate() {
+        if local.get(&index) == Some(&rtk_wake::MentionStatus::NotNotified) {
+            continue;
+        }
         let result = held_result(ctx.tx, message, &mention.target)?;
         if result == MentionResult::Unresolved {
             continue;
