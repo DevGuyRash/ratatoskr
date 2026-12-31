@@ -16,6 +16,7 @@ rtk-sdk.admission
 rtk-sdk.admission-key
 rtk-sdk.admission-reattest
 rtk-sdk.admission-receiver
+rtk-sdk.admission-requests
 rtk-sdk.admissions-ended/1
 rtk-sdk.andon
 rtk-sdk.andon/2
