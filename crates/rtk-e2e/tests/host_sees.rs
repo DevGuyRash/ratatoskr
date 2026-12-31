@@ -1,4 +1,5 @@
 //! PRD §3.3. Inspect attempted SDK submissions, logical stores and surviving files and output.
+#![cfg(unix)]
 #[path = "support/broker_rows.rs"]
 mod broker_rows;
 #[path = "../../rtk-broker/tests/common/mod.rs"]
