@@ -191,6 +191,16 @@ pub fn restore(env: &Env, backup: &Path) {
     objects::copy_directory(backup, &state);
 }
 
+/// The database's volume lost what it had acknowledged since the backup. The broker's own
+/// directory is on another one and keeps everything, so the broker sees itself as the same server.
+pub fn lose_writes(env: &Env, backup: &Path) {
+    fs::copy(
+        backup.join("broker.toml"),
+        env.path(STATE).join("broker.toml"),
+    )
+    .unwrap();
+}
+
 pub async fn restart(
     env: &Env,
     address: SocketAddr,

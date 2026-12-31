@@ -102,6 +102,7 @@ fn run(
             },
             attempt_id: AttemptId::from_bytes([n; 16]),
             ext_key: ExtKey([n; 32]),
+            claim_generation: None,
         };
     }
     let req = Signed::sign(req, &key).unwrap();
@@ -1516,6 +1517,7 @@ fn sequenced_admission_preflights_before_writing_the_register() {
         class: ExternalClass::E2,
         attempt_id: AttemptId::from_bytes([1; 16]),
         ext_key: ExtKey([1; 32]),
+        claim_generation: None,
     };
     let req = Signed::sign(req, &key).unwrap();
     let mut book = PassportBook::default();
@@ -1866,12 +1868,12 @@ fn carried_rotation_cannot_change_budget_mode() {
         assert!(
             labels
                 .iter()
-                .any(|l| l == labels::count_claim(old.budget.mode))
+                .any(|l| l == labels::count_claim(old.budget.mode, false))
         );
         assert!(
             !labels
                 .iter()
-                .any(|l| l == labels::count_claim(next.budget.mode))
+                .any(|l| l == labels::count_claim(next.budget.mode, false))
         );
         assert!(
             labels

@@ -397,6 +397,7 @@ impl Attempt {
                 _ => rtk_proto::ExternalClass::E3,
             },
             attempt_id,
+            claim_generation: Some(Generation(1)),
             ext_key: ExtKey(rtk_crypto::ext_key(&key, &effect, self.epoch)),
         };
         call.passport = Signed::sign(call.passport.statement, &cell.key).unwrap();

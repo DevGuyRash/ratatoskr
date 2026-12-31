@@ -182,6 +182,7 @@ impl EffectPermit {
             class: self.class,
             attempt_id: self.attempt,
             ext_key: self.ext_key,
+            claim_generation: Some(self.claim_generation),
         }
     }
 }
@@ -492,6 +493,9 @@ struct AttemptLog {
     /// past attempt's key to a new lookup service.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     extension: Option<settlement::ExtensionLookup>,
+    /// The extension whose call this is (§16.2c).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    made_by: Option<rtk_proto::ExtensionOrigin>,
     /// The result message.
     result: Option<OutboxId>,
     /// First attempt under this key, including an earlier holder's (§10.2).
@@ -534,6 +538,7 @@ impl AttemptLog {
 /// Runs E2/E3 effects journal-first (§10.3).
 pub struct EffectRunner {
     endpoint: Endpoint,
+    pub(crate) made_by: Option<rtk_proto::ExtensionOrigin>,
 }
 
 /// How long a claim's lease lasts once taken.
@@ -1037,7 +1042,10 @@ impl EffectRunner {
     }
     /// A runner for `endpoint`.
     pub fn new(endpoint: Endpoint) -> Self {
-        EffectRunner { endpoint }
+        EffectRunner {
+            endpoint,
+            made_by: None,
+        }
     }
 
     async fn lock(&self, space: SpaceId, request: RequestId) -> tokio::sync::OwnedMutexGuard<()> {
@@ -1095,6 +1103,7 @@ impl EffectRunner {
         thread: ThreadId,
         generation: Generation,
     ) -> Result<()> {
+        let made_by = self.made_by.clone();
         self.endpoint
             .run(move |ctx| {
                 let effect = crate::outbound::effect_id(ctx.tx, space, request)?;
@@ -1108,6 +1117,9 @@ impl EffectRunner {
                 let key = log_key(space, request);
                 let mut log = match read_log(ctx, &key)? {
                     Some(mut log) => {
+                        if made_by.is_some() {
+                            log.made_by = made_by;
+                        }
                         log.claim_generation = generation;
                         log.lease_expires = lease_expires;
                         log
@@ -1137,6 +1149,7 @@ impl EffectRunner {
                         response: None,
                         answer_shown: false,
                         extension: None,
+                        made_by,
                         result: None,
                         key_started: None,
                         duplicates: 0,
@@ -1149,6 +1162,21 @@ impl EffectRunner {
                     .checked_add(1)
                     .ok_or(SdkError::Outcome(Outcome::Fenced))?;
                 ctx.tx.put(kind::ATTEMPT, &key, &log)
+            })
+            .await
+    }
+
+    pub(crate) async fn never_left(&self, space: SpaceId, request: RequestId) -> Result<bool> {
+        self.endpoint
+            .run(move |ctx| {
+                let log = read_log(ctx, &log_key(space, request))?;
+                Ok(log.is_some_and(|log| {
+                    let last = log
+                        .record
+                        .as_ref()
+                        .map(|record| record.statement.attempt_id);
+                    last.is_some_and(|attempt| log.outcome.is_none() && log.never_left(attempt))
+                }))
             })
             .await
     }
@@ -4642,6 +4670,44 @@ fn held_answer(ctx: &Ctx<'_>, log: &AttemptLog) -> Result<Option<rtk_labels::ux:
     Ok((!settled).then_some(answer))
 }
 
+/// Where the message with what `sender` says `attempt` was answered is held.
+pub(crate) fn details_key(attempt: AttemptId, sender: DeviceId) -> Vec<u8> {
+    [&attempt.as_bytes()[..], &sender.as_bytes()[..]].concat()
+}
+
+/// How much of a late answer is shown with the effect.
+const LATE_ANSWER: usize = 4096;
+
+/// What another executor was answered to `attempt` and sent into the space, where the journal has
+/// no outcome of it (§10.4). A former holder's answer decides nothing here.
+fn late_answer(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    attempt: Option<&AttemptRecord>,
+) -> Result<Option<rtk_labels::ux::LateAnswer>> {
+    let Some(attempt) = attempt.filter(|attempt| attempt.executor != ctx.inner.device) else {
+        return Ok(None);
+    };
+    let Some((told_at, response)) = settlement::sent_answer(ctx, space, attempt)? else {
+        return Ok(None);
+    };
+    let shown = &response.body[..response.body.len().min(LATE_ANSWER)];
+    // A cut through the last character leaves the rest readable.
+    let text = match std::str::from_utf8(shown) {
+        Ok(text) => Some(text),
+        Err(error) if error.error_len().is_none() => {
+            std::str::from_utf8(&shown[..error.valid_up_to()]).ok()
+        }
+        Err(_) => None,
+    };
+    Ok(Some(rtk_labels::ux::LateAnswer {
+        device: attempt.executor,
+        told_at,
+        status: response.status,
+        text: text.filter(|text| !text.is_empty()).map(str::to_owned),
+    }))
+}
+
 /// Where this device's own attempt stands. A process killed between the call and its record
 /// leaves a journaled attempt without an outcome, and nothing else says so: such an attempt is
 /// unknown as soon as no run of this process holds the effect.
@@ -4843,6 +4909,7 @@ impl Endpoint {
                     evidence_gap: true,
                     call_started: None,
                     held_answer,
+                    late_answer: late_answer(ctx, id, attempt)?,
                     may_reconcile,
                 });
             }
@@ -4907,6 +4974,7 @@ impl Endpoint {
                         .filter(|attempt| attempt.executor == ctx.inner.device)
                         .map(|attempt| log.call_started == Some(attempt.attempt_id)),
                     held_answer: held_answer(ctx, &log)?,
+                    late_answer: late_answer(ctx, id, attempt)?,
                     may_reconcile,
                 });
             }
@@ -5007,6 +5075,7 @@ impl Endpoint {
                         evidence_gap: gap,
                         call_started: None,
                         held_answer: None,
+                        late_answer: late_answer(ctx, id, Some(attempt))?,
                         may_reconcile,
                     });
                 }

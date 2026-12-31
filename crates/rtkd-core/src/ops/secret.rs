@@ -219,7 +219,7 @@ pub(super) async fn dispatch(
 }
 
 /// One bound use, for the caller itself or for its local delegate `behalf` (§12.5).
-pub(super) async fn use_secret(
+pub(crate) async fn use_secret(
     input: rtk_api::dto::SecretUseRequest,
     context: Arc<DispatchContext>,
     behalf: Option<Arc<crate::delegates::Live>>,
@@ -1763,6 +1763,30 @@ pub(super) async fn classify(
     }
 }
 
+/// Give each use the class the custodian's recorded reviews allow (§7.11, §22.3). The custodian
+/// that is asked is the one that admits the uses; another with fewer reviews refuses them.
+pub(super) async fn classed(
+    custodian: &crate::custody::CustodianPeer,
+    mut uses: Vec<UseClause>,
+) -> Result<Vec<UseClause>> {
+    use rtk_custodian::protocol::{GateAnswer, GateCall};
+    if uses.iter().all(|clause| clause.form.is_veiled()) {
+        return Ok(uses);
+    }
+    let classes = match custodian
+        .gate(GateCall::AdmissibleClasses { uses: uses.clone() })
+        .await?
+    {
+        GateAnswer::AdmissibleClasses(classes) if classes.len() == uses.len() => classes,
+        GateAnswer::Refused(outcome) => return Err(Error::refused(outcome, "use classes")),
+        _ => return Err(Error::malformed("use classes reply")),
+    };
+    for (clause, class) in uses.iter_mut().zip(classes) {
+        clause.class = class;
+    }
+    Ok(uses)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn policy_from_input(
     input: &rtk_api::dto::SecretMetadataInput,
@@ -1783,7 +1807,11 @@ async fn policy_from_input(
         ));
     }
     let handle = slot.handle;
-    let uses = use_clauses(&input.policy, Some(slot.generation))?;
+    let uses = classed(
+        custodian,
+        use_clauses(&input.policy, Some(slot.generation))?,
+    )
+    .await?;
     let budget = match &input.policy.budget {
         rtk_api::dto::SecretBudgetInput::Carry {} => {
             let old = previous.filter(|p| p.budget.mode == BudgetMode::Partitioned
@@ -1943,8 +1971,8 @@ pub(crate) fn sent_to(clause: &UseClause) -> Option<&str> {
 
 /// A bound use of an adapter built into this binary (§7.11 "Bound uses"): its operation, effect
 /// and typed grammar come from the adapter's schema, and the creator only narrows parameters.
-/// Only a threshold-accepted paired read can leave the daemon's ordinary
-/// reveal-equivalent classification (§25 E1). No such review ships yet.
+/// It starts as reveal-equivalent, which [`classed`] raises where the custodian has a review of
+/// the adapter recorded (§25 E1). A paired read needs a review of its own.
 fn bound_clause(
     input: &rtk_api::dto::BoundUseInput,
     generation: Option<Generation>,

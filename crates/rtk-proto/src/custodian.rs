@@ -69,6 +69,9 @@ pub enum UseEffect {
         attempt_id: AttemptId,
         /// The external idempotency key for this attempt epoch.
         ext_key: ExtKey,
+        /// The generation of the claim it is made under, for outside systems that check fences.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        claim_generation: Option<rtk_types::Generation>,
     },
 }
 

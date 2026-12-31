@@ -24,17 +24,23 @@ use rtk_types::{
 };
 use rtk_wasm::{
     Capability, E2_SENDS, GatewayExecution, InvocationScope, OperationDescriptor,
-    ipc::{EffectAnswer, EffectCall},
+    ipc::{EffectAnswer, EffectCall, SecretCall},
     lookup_origin,
 };
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use zeroize::Zeroizing;
+
+/// How often a call that provably never left is tried again in one invocation, and the first wait.
+const UNSENT_RETRIES: u32 = 3;
+const UNSENT_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// What the endpoint admitted for one invocation. The child's effect call must match it.
 pub(crate) struct Admitted {
     pub instance: RegistrationId,
     pub generation: Generation,
     pub scope: InvocationScope,
+    /// The extension as what comes of the invocation names it (§16.2c).
+    pub origin: rtk_proto::ExtensionOrigin,
     pub message: MessageRef,
     /// The operation as the module's verified manifest defines it.
     pub operation: OperationDescriptor,
@@ -222,6 +228,10 @@ pub(super) async fn resume(
     let admitted = Admitted {
         instance: grant.instance,
         generation: grant.generation,
+        origin: rtk_proto::ExtensionOrigin {
+            operation: scope.operation.clone(),
+            module: None,
+        },
         scope,
         message: verified.message,
         operation: original,
@@ -379,7 +389,11 @@ async fn authorized(endpoint: &Endpoint, admitted: &Admitted, origin: &str) -> R
     {
         named = true;
         endpoint
-            .verified_request(admitted.scope.space, grant.source)
+            .verified_grant(
+                admitted.scope.space,
+                grant.source,
+                Some((admitted.scope.operation.to_string(), Vec::new())),
+            )
             .await
             .map_err(|error| error.outcome())?;
     }
@@ -396,6 +410,42 @@ async fn authorized(endpoint: &Endpoint, admitted: &Admitted, origin: &str) -> R
     Ok(())
 }
 
+/// Run an effect, and again a bounded number of times while the journal proves that nothing left
+/// (§10.2: a failure before the call is no attempt at the effect, so it is retried whatever the
+/// class). Each run journals its own attempt. The invocation's deadline ends the wait.
+async fn run_unsent<S: ExternalSystem>(
+    runner: &EffectRunner,
+    client: &BrokerClient,
+    space: rtk_types::SpaceId,
+    request: RequestId,
+    system: &S,
+    class: EffectClass,
+) -> rtk_sdk::Result<EffectOutcome> {
+    let mut wait = UNSENT_WAIT;
+    for again in 1..=UNSENT_RETRIES {
+        let result = runner.run(client, space, request, system).await;
+        let retry = class == EffectClass::E3
+            && matches!(&result, Err(error) if error.outcome() == Outcome::TargetUnavailable)
+            && runner.last_never_left(space, request).await?;
+        if !retry {
+            return result;
+        }
+        rtk_env::log::note!(
+            Info,
+            rtk_env::log::Step::Extension,
+            "extension call not sent; trying again",
+            space = space,
+            request = request,
+            again = again
+        );
+        let mut jitter = [0];
+        rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut jitter);
+        tokio::time::sleep(wait + wait * u32::from(jitter[0]) / 512).await;
+        wait *= 2;
+    }
+    runner.run(client, space, request, system).await
+}
+
 /// Perform the effect the child asked for, or refuse it. Refusal is always typed.
 pub(crate) async fn perform(
     endpoint: &Endpoint,
@@ -410,6 +460,103 @@ pub(crate) async fn perform(
     }
 }
 
+/// Whether the child asks for what this invocation was admitted to do.
+fn matches_admission(admitted: &Admitted, context: &rtk_wasm::EffectContext) -> bool {
+    context.instance == admitted.instance
+        && context.generation == admitted.generation
+        && context.scope == admitted.scope
+        && context.class == admitted.operation.effective_class()
+        && context.stance == admitted.operation.effective_stance()
+        && context.class != EffectClass::E1
+}
+
+/// Use a credential for the guest through the custodian's gate, as this device's principal would
+/// (§7.11, §16.1): under the secret's own policy, class and counts, journaled as an effect of its
+/// own. The guest gets the projection, never the value. A repeated invocation of the request reads
+/// how a journaled use ended and makes no second one.
+pub(crate) async fn use_secret(
+    context: &std::sync::Arc<crate::ops::DispatchContext>,
+    endpoint: &Endpoint,
+    admitted: &Admitted,
+    call: SecretCall,
+) -> EffectAnswer {
+    match gated(context, endpoint, admitted, call).await {
+        Ok(output) => EffectAnswer::Used(output),
+        Err(outcome) => EffectAnswer::Refused(outcome),
+    }
+}
+
+async fn gated(
+    context: &std::sync::Arc<crate::ops::DispatchContext>,
+    endpoint: &Endpoint,
+    admitted: &Admitted,
+    call: SecretCall,
+) -> Result<Zeroizing<Vec<u8>>, Outcome> {
+    if !matches_admission(admitted, &call.context) {
+        return Err(Outcome::PolicyDenied);
+    }
+    let (space, request) = (admitted.scope.space, admitted.scope.request);
+    let wanted = Capability::SecretUse {
+        handle: call.secret.handle,
+        use_name: call.secret.use_name.clone(),
+    };
+    let grant = admitted
+        .grants
+        .iter()
+        .find(|grant| grant.capability == wanted)
+        .ok_or(Outcome::CapabilityAbsent)?;
+    if !admitted.holds(&wanted, endpoint.now()) {
+        return Err(Outcome::PolicyDenied);
+    }
+    endpoint
+        .verified_request(space, request)
+        .await
+        .map_err(|error| error.outcome())?;
+    endpoint
+        .verified_grant(
+            space,
+            grant.source,
+            Some((admitted.scope.operation.to_string(), Vec::new())),
+        )
+        .await
+        .map_err(|error| error.outcome())?;
+    let args = if call.secret.parameters.is_empty() {
+        serde_json::json!({})
+    } else {
+        serde_json::from_slice(&call.secret.parameters).map_err(|_| Outcome::Malformed)?
+    };
+    let digest = rtk_proto::tagged_digest("ratatoskr.extension.secret-use/1", &request)
+        .map_err(|error| error.outcome())?;
+    let mut id = [0; 16];
+    id.copy_from_slice(&digest[..16]);
+    let input = rtk_api::dto::SecretUseRequest {
+        space,
+        request: RequestId::from_bytes(id),
+        handle: call.secret.handle,
+        use_name: call.secret.use_name.clone(),
+        args,
+        deadline: grant.expires_at,
+    };
+    let used = crate::ops::secret::use_secret(input, context.clone(), None)
+        .await
+        .map_err(|error| error.outcome())?;
+    let output = used
+        .pointer("/reply/result/output")
+        // A person has to confirm the use, or the gate said no.
+        .ok_or_else(|| {
+            used.pointer("/reply/outcome")
+                .and_then(|outcome| serde_json::from_value(outcome.clone()).ok())
+                .unwrap_or(Outcome::PolicyDenied)
+        })?;
+    let output = Zeroizing::new(serde_json::to_vec(output).map_err(|_| Outcome::Malformed)?);
+    if output.len() > call.secret.response_limit as usize {
+        return Err(Outcome::ExtensionBudgetExceeded {
+            axis: rtk_types::MeterAxis::Output,
+        });
+    }
+    Ok(output)
+}
+
 async fn run(
     endpoint: &Endpoint,
     client: &BrokerClient,
@@ -419,13 +566,7 @@ async fn run(
     resume: Option<(&EffectPermit, u32)>,
 ) -> Result<GatewayExecution, Outcome> {
     let context = &call.context;
-    if context.instance != admitted.instance
-        || context.generation != admitted.generation
-        || context.scope != admitted.scope
-        || context.class != admitted.operation.effective_class()
-        || context.stance != admitted.operation.effective_stance()
-        || context.class == EffectClass::E1
-    {
+    if !matches_admission(admitted, context) {
         return Err(Outcome::PolicyDenied);
     }
     let destination = rtk_net::Destination::parse(&call.network.destination)
@@ -497,7 +638,7 @@ async fn run(
         sends: AtomicU32::new(sends),
         earlier_open: AtomicBool::new(resume.is_some()),
     };
-    let runner = EffectRunner::new(endpoint.clone());
+    let runner = EffectRunner::for_extension(endpoint.clone(), admitted.origin.clone());
     // A sink that forgets its keys before this endpoint's retries and redrives end is not E2
     // (§10.2). Nothing is journaled or sent under a class it does not have.
     let class = runner
@@ -515,7 +656,7 @@ async fn run(
     let result = if let Some((asked, _)) = resume {
         runner.resume_extension(client, asked, &system).await
     } else {
-        runner.run(client, space, request, &system).await
+        run_unsent(&runner, client, space, request, &system, class).await
     }
     .map_err(|error| error.outcome())?;
     let (status, outcome, output) = match result {

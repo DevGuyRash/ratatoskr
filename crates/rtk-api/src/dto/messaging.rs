@@ -351,6 +351,10 @@ pub struct SpaceUpdateRequest {
     /// name can be written by every member that may send.
     #[serde(default)]
     pub register_writers: Option<std::collections::BTreeMap<String, RegisterWriters>>,
+    /// The rights a message from a linked platform account may carry above a guest's, as the
+    /// complete list (PRD §17.6). `wake:normal` lets it wake the members it mentions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked_ceiling: Option<Vec<String>>,
 }
 
 /// The holders of the named roles and the named members; each still needs `send` (PRD §6.13).

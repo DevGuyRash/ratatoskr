@@ -53,10 +53,10 @@ pub struct CustodianConfig {
     pub bounds: rtk_types::SecurityBounds,
     /// Operator-installed origin and issuer scope classifications (§25 F2).
     pub designations: crate::Designations,
-    /// Exact `adapter::review_identity` keys with a recorded independent review (§22.3, §22.4). Empty in this build: every
-    /// adapter is `unreviewed`, so its uses are admitted only as signed MRA-4 and never labeled
-    /// opaque.
-    pub reviewed_adapters: std::collections::BTreeSet<String>,
+    /// The independent reviews the release threshold accepted for this build (§22.3, §22.4). A
+    /// component without one is `unreviewed`: an adapter's uses are then admitted only as signed
+    /// MRA-4 and never labeled opaque, and counts are called unproven.
+    pub reviewed_adapters: crate::adapter::review::Reviews,
 }
 
 pub(crate) struct Inner {

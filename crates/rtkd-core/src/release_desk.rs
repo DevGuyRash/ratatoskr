@@ -8,7 +8,9 @@
 
 use crate::{
     Error, Result,
-    release::{MAX_PACKAGE, ReleaseConfiguration, ReleasePackage, ReleaseRecord},
+    release::{
+        ListingRecord, MAX_PACKAGE, ReleaseConfiguration, ReleasePackage, ReleaseRecord, in_force,
+    },
 };
 pub use rtk_broker::witnessing::WitnessNetwork;
 use rtk_crypto::{
@@ -47,6 +49,13 @@ pub struct SignedRelease {
     pub signature: ReleaseSignature,
     /// Present when installations of this later version may go back to this release.
     pub downgrade: Option<(u64, ReleaseSignature)>,
+}
+/// One signer's part of a tier C listing, carried to the log's operator.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignedListing {
+    pub listing: rtk_adapters::pty::TierCListing,
+    pub signature: ReleaseSignature,
 }
 /// One remaining signer's part of a change of signers.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -729,16 +738,6 @@ impl History {
     }
 }
 
-/// The signers after `rotations`, each of which the ones before it allowed.
-fn in_force(first: &ReleaseSignerSet, rotations: &Rotations) -> Result<ReleaseSignerSet> {
-    let mut signers = first.clone();
-    for (next, signatures) in rotations {
-        signers.accept_rotation(next, signatures).map_err(domain)?;
-        signers = next.clone();
-    }
-    Ok(signers)
-}
-
 /// The broker operator gives only this public digest to the release desk (§3.8).
 pub fn operator_digest(config: &Path) -> Result<String> {
     let config = rtk_broker::config::BrokerConfig::load(config).map_err(domain)?;
@@ -801,6 +800,119 @@ pub async fn publish_operator(
     };
     std::fs::write(output, rtk_codec::to_vec(&release).map_err(domain)?)?;
     Ok(())
+}
+
+/// Sign, as a release signer, that the harness in `listing` passed the tier C suite in the
+/// environment it names (PRD §17.1, §25 E2). `artifact` is the harness this signer tested.
+pub fn sign_listing(
+    state: &Path,
+    listing: rtk_adapters::pty::TierCListing,
+    artifact: &Path,
+) -> Result<SignedListing> {
+    listing.verify_artifact(artifact).map_err(domain)?;
+    let signature = listing
+        .statement()
+        .map_err(domain)?
+        .sign(&signer(state)?)
+        .map_err(domain)?;
+    Ok(SignedListing { listing, signature })
+}
+
+/// Log a listing the signers in force signed, and write the record a daemon takes. Run again with
+/// the same signatures it only has the witnesses confirm the log once more: a record is taken for
+/// as long as the channel lets a witnessed head count.
+pub async fn log_listing(
+    state: &Path,
+    configuration: &Path,
+    network: WitnessNetwork,
+    parts: Vec<SignedListing>,
+    output: &Path,
+) -> Result<()> {
+    let trust = read::<ReleaseConfiguration>(configuration)?.trust;
+    check_trust(&trust)?;
+    let listing = parts
+        .first()
+        .ok_or_else(|| Error::malformed("a listing without signatures"))?
+        .listing
+        .clone();
+    if parts.iter().any(|part| part.listing != listing) {
+        return Err(Error::malformed("signatures for different listings"));
+    }
+    let signatures: Vec<_> = parts.into_iter().map(|part| part.signature).collect();
+    let statement = listing.statement().map_err(domain)?;
+    let directory = line(state, &trust.origin)?;
+    // An installation takes a release only from the end of its log.
+    if stored::<Current>(&directory, CURRENT)?.is_some() {
+        return Err(Error::denied(
+            "listings need a line of their own, which releases no package",
+        ));
+    }
+    let rotations = History::read(&directory)?.rotations;
+    let signers = in_force(&trust.signers, &rotations)?;
+    statement.verify(&signers, &signatures).map_err(domain)?;
+    let leaf = statement.digest().map_err(domain)?.to_vec();
+    let key = own_log_key(state, &trust)?;
+    let (mut log, _, _) = replay(&directory, &trust.origin)?;
+    let log_index = match entry(&directory, &trust.origin, &leaf)? {
+        Some(index) => index,
+        None => log.append(leaf.clone()).map_err(domain)?,
+    };
+    let checkpoint = log.checkpoint(&key).map_err(domain)?;
+    let clock: Arc<dyn Clock> = Arc::new(rtk_env::SystemClock);
+    let (log, checkpoint) =
+        cosign(network, &trust, &trust.log_key, log, checkpoint, &clock).await?;
+    let inclusion_proof = log
+        .lock()
+        .map_err(|_| Error::refused(Outcome::Failed, "release log lock"))?
+        .inclusion(log_index)
+        .map_err(domain)?;
+    let release = rtk_kt::TestedListing {
+        component: statement.component,
+        build_digest: statement.build_digest,
+        envelope_digest: statement.envelope_digest,
+        hosted: statement.hosted,
+        last_pass: statement.last_pass,
+        signatures,
+        log_leaf: leaf,
+        log_index,
+        inclusion_proof,
+        checkpoint,
+    };
+    // Exactly the rule a daemon applies.
+    release
+        .verify(
+            &signers,
+            &trust.witnesses,
+            clock.now(),
+            trust.max_staleness,
+            &trust.origin,
+            &trust.log_key,
+        )
+        .map_err(domain)?;
+    let record = ListingRecord {
+        listing,
+        release,
+        rotations,
+    };
+    std::fs::write(output, rtk_codec::to_vec(&record).map_err(domain)?)?;
+    Ok(())
+}
+
+/// Where the log at `directory` has `leaf`.
+fn entry(directory: &Path, origin: &str, leaf: &[u8]) -> Result<Option<u64>> {
+    use rtk_kt::LogStore;
+    let (mut at, mut found) = (0, None);
+    SqliteStore::open(directory.join("log.db"))
+        .map_err(domain)?
+        .visit_leaves(origin, &mut |held| {
+            if held == leaf {
+                found.get_or_insert(at);
+            }
+            at += 1;
+            Ok(())
+        })
+        .map_err(domain)?;
+    Ok(found)
 }
 
 fn consistency_proofs(

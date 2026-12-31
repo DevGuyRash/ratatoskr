@@ -517,6 +517,15 @@ fn mention_flag(
         }
         _ => rtk_wake::NotificationLevel::Delivered,
     };
+    let max_level = match &validated.body().payload {
+        Payload::External(payload)
+            if matches!(max_level, rtk_wake::NotificationLevel::Wake(_))
+                && !crate::external::may_wake(&record.policy, payload, ctx.now) =>
+        {
+            rtk_wake::NotificationLevel::Flag
+        }
+        _ => max_level,
+    };
     let recipient = rtk_wake::MentionRecipient {
         principal: me,
         in_roster: true,
@@ -791,6 +800,7 @@ fn ask_again(ctx: &mut Ctx<'_>, entry: &InboxEntry) -> Result<Option<InboxState>
                 thread,
                 result,
                 Some(claim.generation),
+                None,
                 None,
             ))?
             .is_ok()

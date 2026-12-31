@@ -2912,6 +2912,24 @@ async fn preflight_other(
                 .map(|error| error.outcome());
             let mut channels = Vec::new();
             let peer = context.custodian.as_ref();
+            // The class `secret.put` gives each use under the reviews this custodian has recorded.
+            let mut bound_classes = Vec::new();
+            let mut contained_classes = Vec::new();
+            if let Some(peer) = peer
+                && let Ok(uses) = super::secret::use_clauses(&metadata.policy, None)
+            {
+                for clause in super::secret::classed(peer, uses).await? {
+                    match clause.form {
+                        rtk_secrets::policy::UseForm::Bound { .. } => {
+                            bound_classes.push(clause.class);
+                        }
+                        rtk_secrets::policy::UseForm::Contained { .. } => {
+                            contained_classes.push(clause.class);
+                        }
+                        _ => {}
+                    }
+                }
+            }
             if !metadata.policy.bound_uses.is_empty()
                 && let Some(peer) = peer
             {
@@ -2931,10 +2949,10 @@ async fn preflight_other(
                 if classes.len() != metadata.policy.bound_uses.len() {
                     return Err(Error::malformed("adapter metadata count"));
                 }
-                for class in classes {
+                for (index, class) in classes.into_iter().enumerate() {
                     channels.push((
                         SecretMode::Bound,
-                        class.map(|(class, _)| class),
+                        class.map(|(class, _)| bound_classes.get(index).copied().unwrap_or(class)),
                         class.is_none().then_some(Outcome::SecretUseDenied {
                             reason: Some(rtk_types::SecretUseDeniedReason::OutsideAdapter),
                         }),
@@ -2950,12 +2968,12 @@ async fn preflight_other(
                         .map(|_| (SecretMode::Bound, None, None)),
                 );
             }
-            channels.extend(metadata.policy.contained_uses.iter().map(|_| {
-                (
-                    SecretMode::Contained,
-                    Some(rtk_types::UseClass::Mediated(rtk_types::MraClass::Mra4)),
-                    unbound.clone(),
-                )
+            channels.extend((0..metadata.policy.contained_uses.len()).map(|index| {
+                let class = contained_classes
+                    .get(index)
+                    .copied()
+                    .unwrap_or(rtk_types::UseClass::Mediated(rtk_types::MraClass::Mra4));
+                (SecretMode::Contained, Some(class), unbound.clone())
             }));
             if !metadata.policy.veiled_uses.is_empty() {
                 // Veiled uses run only where this host constructs T-CELL (§7.11).

@@ -85,6 +85,7 @@ async fn lifecycle(visibility: Discoverability) {
                 verified_within: None,
                 goes_public: false,
                 register_writers: None,
+                linked_ceiling: None,
             })
             .await,
     );

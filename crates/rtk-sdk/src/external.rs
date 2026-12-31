@@ -229,6 +229,28 @@ pub(crate) fn names_bridge(payload: &ExternalPayload) -> bool {
     )
 }
 
+/// Whether what `payload` says may wake whom it mentions. What came through a bridge carries no
+/// more than a guest may (§13.5, §17.6), unless the space lets linked accounts wake and the linked
+/// principal may do so itself.
+pub(crate) fn may_wake(
+    policy: &crate::SpacePolicy,
+    payload: &ExternalPayload,
+    at: Timestamp,
+) -> bool {
+    const WAKE: &str = "wake:normal";
+    match claimed(payload).1 {
+        Voucher::LinkedAccount { principal, .. } => {
+            policy
+                .linked_ceiling
+                .iter()
+                .any(|right| right.as_str() == WAKE)
+                && policy.holds_at(principal, WAKE, at)
+        }
+        Voucher::Bridge { .. } | Voucher::MemberSignature { .. } => false,
+        _ => true,
+    }
+}
+
 /// The provenance `body` has for this reader (PRD §14.8). What a bridge says of a platform user is
 /// one step above `external` (§17.6), and only from a bridge the space approved.
 pub(crate) fn floor(

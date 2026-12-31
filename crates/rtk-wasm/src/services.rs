@@ -101,6 +101,16 @@ pub trait HostGateway: Send + Sync {
     ) -> Option<HostFuture<'a, GatewayExecution>> {
         None
     }
+    /// A gateway in another process that uses a credential for the guest: it authorizes the use,
+    /// journals it as an effect of its own and returns only the scrubbed projection. A gateway
+    /// that returns `None` serves the use with `begin`, `use_secret` and `finish`.
+    fn gate<'a>(
+        &'a self,
+        _context: &'a EffectContext,
+        _request: &'a SecretRequest,
+    ) -> Option<HostFuture<'a, Zeroizing<Vec<u8>>>> {
+        None
+    }
     fn begin<'a>(
         &'a self,
         context: &'a EffectContext,

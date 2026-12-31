@@ -458,7 +458,7 @@ fn non_independent_rotation_and_appendix_g_exact_strings() {
         "never given to your agent, but not secret from it if it tries"
     );
     assert_eq!(
-        carry_assurance(custody::CarryMode::S3),
+        carry_assurance(custody::CarryMode::S3, false),
         "Advisory, no bound."
     );
 }

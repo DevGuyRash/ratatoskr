@@ -210,7 +210,7 @@ impl World {
         std::fs::write(env.dir.path().join("ca.der"), ca.cert_der().as_ref()).unwrap();
         std::fs::write(env.dir.path().join("origin"), &fake.origin).unwrap();
         if reviewed {
-            config.reviewed_adapters = BTreeSet::from([common::reviewed("acme-http")]);
+            config.reviewed_adapters = [common::reviewed("acme-http")].into();
         }
         let custodian = Custodian::open(config).await.unwrap();
         if reviewed {
@@ -303,6 +303,7 @@ fn journaled() -> UseEffect {
         class: ExternalClass::E3,
         attempt_id: AttemptId::from_bytes(random16()),
         ext_key: ExtKey(random32()),
+        claim_generation: Some(rtk_types::Generation(3)),
     }
 }
 
@@ -362,6 +363,9 @@ async fn a_bound_http_use_places_the_credential_at_the_pinned_origin_and_returns
         request.idempotency.as_deref(),
         Some(data_encoding::HEXLOWER.encode(&ext_key.0).as_str())
     );
+    // An outside system that checks fences can refuse whoever held an earlier claim.
+    let fence = ("fencing-token".to_owned(), "3".to_owned());
+    assert!(request.headers.contains(&fence), "{:?}", request.headers);
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&request.body).unwrap(),
         json!({"sku": "widget", "quantity": 2})
@@ -1971,6 +1975,94 @@ async fn a_reflecting_destination_is_sealed_after_one_reissue() {
     }
 }
 
+/// §7.11, baseline control: a mismatch alone never touches the adapter. A person's verdict does, once
+/// the custodian saw the mismatch with two of the principals they call independent.
+#[tokio::test]
+async fn an_adapter_is_quarantined_only_by_a_verdict_on_a_reproduced_mismatch() {
+    use rtk_secrets::twin::Escalation;
+    let mut world = World::start(true).await;
+    world.acme.lock().unwrap().reflect = true;
+    let state = world.env.dir.path().to_owned();
+    let verdict = |baseline: &str, reviewer: &str| {
+        let verdict = serde_json::json!([{
+            "adapter": "acme-http", "field": "total_cents",
+            "principals": [common::principal(1), common::principal(2)],
+            "baseline": baseline, "reviewer": reviewer, "date": "2026-01-01",
+        }]);
+        std::fs::write(
+            state.join(rtk_custodian::adapter::reflection::FILE),
+            verdict.to_string(),
+        )
+        .unwrap();
+    };
+    for (n, reproduced) in [(1, false), (2, true)] {
+        world.creator = Creator::new(n);
+        let (primary, _) = exchanged_pair(&world).await;
+        let cell = Cell::register(&world.custodian, world.env.now()).await;
+        let read = |order: &str| {
+            cell.call(
+                &world.creator,
+                &primary,
+                "bound:acme-http:get_order",
+                &params(&[("order", text(order))]),
+                UseEffect::Internal,
+                None,
+                world.env.now(),
+            )
+        };
+        let output = done(&world.custodian.use_secret(read("o1")).await);
+        assert_eq!(output, rtk_custodian::protocol::SEALED);
+        let advice = world
+            .custodian
+            .explain(primary.handle)
+            .await
+            .unwrap()
+            .advice;
+        assert!(
+            advice
+                .iter()
+                .any(|a| a.contains("total_cents") && a.contains("reflection-verdicts.json")),
+            "{advice:?}"
+        );
+        if !reproduced {
+            verdict("value-rotation-changed", "a reviewer");
+            assert_eq!(
+                world.custodian.judge_reflection(&state).await.unwrap(),
+                [Escalation::HumanReviewAlarm],
+                "one principal is no reproduction"
+            );
+            continue;
+        }
+        for (baseline, reviewer) in [
+            ("undetermined", "a reviewer"),
+            ("value-rotation-changed", " "),
+        ] {
+            verdict(baseline, reviewer);
+            assert_eq!(
+                world.custodian.judge_reflection(&state).await.unwrap(),
+                [Escalation::HumanReviewAlarm]
+            );
+        }
+        verdict("value-rotation-unchanged", "a reviewer");
+        assert_eq!(
+            world.custodian.judge_reflection(&state).await.unwrap(),
+            [Escalation::BenignDrop]
+        );
+        let answer = world.custodian.use_secret(read("o2")).await;
+        if let UseResult::Done { output, .. } = &answer.result {
+            assert!(!String::from_utf8_lossy(output).contains("total_cents"));
+        }
+        verdict("value-rotation-changed", "a reviewer");
+        assert_eq!(
+            world.custodian.judge_reflection(&state).await.unwrap(),
+            [Escalation::AdapterQuarantined]
+        );
+        let sent = world.fake.seen().len();
+        refusal(&world.custodian.use_secret(read("o3")).await);
+        assert_eq!(world.fake.seen().len(), sent, "nothing is sent any more");
+    }
+}
+
 /// A key whose estimated min-entropy is 84 bits: Q_L = min(48, 84 − 80) = 4 bits.
 fn low_entropy_key() -> Vec<u8> {
     let mut value = b"0a".to_vec();
@@ -2573,7 +2665,7 @@ async fn af5_watches_every_destination_and_a_slow_issuer_delays_no_other() {
         &[fast.origin.as_str(), slow.origin.as_str()],
         env.clock.clone(),
     ));
-    config.reviewed_adapters = BTreeSet::from([common::reviewed("acme-http")]);
+    config.reviewed_adapters = [common::reviewed("acme-http")].into();
     let custodian = Custodian::open(config).await.unwrap();
     let creator = Creator::new(1);
     let mut handles = Vec::new();
@@ -2838,7 +2930,7 @@ async fn af5_lists_a_healthy_destination_within_its_cadence_behind_the_longest_p
         &[fast.origin.as_str(), slow.origin.as_str()],
         env.clock.clone(),
     ));
-    config.reviewed_adapters = BTreeSet::from([common::reviewed("acme-http")]);
+    config.reviewed_adapters = [common::reviewed("acme-http")].into();
     let custodian = Custodian::open(config).await.unwrap();
     let key = custodian.identity().custodian_key;
     let creator = Creator::new(1);
@@ -3572,6 +3664,7 @@ mod untrusted_responses {
                 now: Timestamp::from_millis(0),
                 expires: Timestamp::from_millis(1000),
                 ext_key: None,
+                fence: None,
             };
             // Always exercise a successful projection, even when the arbitrary input is invalid.
             let example = serde_json::to_vec(&json!({"outcome":"created","id":"ord-7","extra":body})).unwrap();
@@ -4902,6 +4995,16 @@ async fn only_the_journals_receipt_for_this_very_use_proves_its_attempt() {
     let mut moved = judged.claimed();
     moved.attempt = judged.proven().attempt;
     judged.refused(moved, Outcome::PolicyDenied).await;
+    // A valid cell signature cannot omit or change the journaled claim fence.
+    for fence in [None, Some(Generation(2))] {
+        let mut wrong = judged.proven();
+        let UseEffect::Journaled { claim_generation, .. } = &mut wrong.passport.statement else {
+            unreachable!()
+        };
+        *claim_generation = fence;
+        wrong.passport = Signed::sign(wrong.passport.statement, &judged.cell.key).unwrap();
+        judged.refused(wrong, Outcome::PolicyDenied).await;
+    }
     // Real receipts for something else: another member's, another order, another secret or class.
     let handle = rtk_types::SecretHandleId::from_bytes(random16());
     let name = "bound:acme-http:create_order";
@@ -6264,6 +6367,137 @@ async fn a_mismatch_is_remembered_when_the_reissue_fails() {
         assert_eq!(
             world.custodian.explain(handle).await.unwrap().spent_bits,
             1.0
+        );
+    }
+}
+
+/// §22.3, §25 E1: a review counts only for this build, complete and signed by the release
+/// threshold. Then the custodian offers the operation's own class, and counts are called enforced
+/// only once the custodian itself was reviewed.
+#[tokio::test]
+async fn a_component_review_counts_with_its_threshold_its_build_and_its_rehearsal() {
+    use rtk_custodian::adapter::review::{Acceptance, Component, Review, Reviews};
+    use rtk_custodian::protocol::{GateAnswer, GateCall};
+
+    let first = rtk_crypto::SigningKey::generate(
+        &mut rtk_crypto::OsRng,
+        rtk_crypto::KeyClass::ReleaseSigner,
+    );
+    let second = rtk_crypto::SigningKey::generate(
+        &mut rtk_crypto::OsRng,
+        rtk_crypto::KeyClass::ReleaseSigner,
+    );
+    let signers =
+        rtk_kt::ReleaseSignerSet::new(vec![first.verifying_key(), second.verifying_key()], 2)
+            .unwrap();
+    let log = "fixture/log";
+    let passed = |component| Review {
+        reviewer: "fixture".into(),
+        date: "2026-01-01".into(),
+        declaration_reviewed: true,
+        reflection_rehearsed: true,
+        ..Review::of(component)
+    };
+    let sign = |review: &Review, keys: &[&rtk_crypto::SigningKey]| Acceptance {
+        review: review.clone(),
+        signatures: keys
+            .iter()
+            .map(|key| rtk_kt::sign_release(key, log, 0, &review.artifact().unwrap()).unwrap())
+            .collect(),
+    };
+    let both = [&first, &second];
+    let adapter = passed(Component::Adapter {
+        id: "acme-http".into(),
+    });
+
+    let clause = create_order(Destination::Origin {
+        origin: "https://acme.example".into(),
+        identity_pin: [0; 32],
+    });
+    let mut contained = clause.clone();
+    contained.form = rtk_secrets::policy::UseForm::Contained {
+        form: rtk_secrets::policy::ContainedForm::HttpHeader,
+        position: "authorization".into(),
+        method: Some("GET".into()),
+        path_prefix: Some("/orders".into()),
+    };
+    contained.class = UseClass::Mediated(MraClass::Mra4);
+    let surface = passed(Component::Surface {
+        origin: "https://acme.example".into(),
+        method: "GET".into(),
+        path_prefix: "/orders".into(),
+    });
+    let classes = async |reviews: Reviews| {
+        let env = Env::new();
+        let mut config = env.config();
+        config.reviewed_adapters = reviews;
+        let custodian = Custodian::open(config).await.unwrap();
+        let mut proposed = clause.clone();
+        proposed.class = UseClass::Mediated(MraClass::Mra4);
+        match rtk_custodian::serve::answer_gate(
+            &custodian,
+            GateCall::AdmissibleClasses {
+                uses: vec![proposed, contained.clone()],
+            },
+        )
+        .await
+        {
+            GateAnswer::AdmissibleClasses(classes) => classes,
+            other => panic!("{other:?}"),
+        }
+    };
+    let pass_through = UseClass::Mediated(MraClass::Mra4);
+    let reviewed = UseClass::Mediated(MraClass::Mra3);
+
+    let mut unrehearsed = adapter.clone();
+    unrehearsed.reflection_rehearsed = false;
+    let mut other_build = adapter.clone();
+    other_build.build = "acme-http@00".into();
+    let mut open = adapter.clone();
+    open.open_findings.push("one".into());
+    for refused in [
+        sign(&adapter, &[&first]),
+        sign(&unrehearsed, &both),
+        sign(&other_build, &both),
+        sign(&open, &both),
+    ] {
+        let reviews = Reviews::verified(&[refused], &signers, log);
+        assert_eq!(classes(reviews).await, [pass_through, pass_through]);
+    }
+    let reviews = Reviews::verified(&[sign(&adapter, &both)], &signers, log);
+    assert_eq!(classes(reviews).await, [reviewed, pass_through]);
+    let reviews = Reviews::verified(&[sign(&surface, &both)], &signers, log);
+    assert_eq!(classes(reviews).await, [pass_through, reviewed]);
+
+    // What the handle says of a count follows the custodian's own review.
+    let custody = sign(&passed(Component::Custody), &both);
+    for (records, enforced) in [(vec![], false), (vec![custody], true)] {
+        let env = Env::new();
+        let mut config = env.config();
+        config.reviewed_adapters = Reviews::verified(&records, &signers, log);
+        let custodian = Custodian::open(config).await.unwrap();
+        let creator = Creator::new(1);
+        let mut clause = clause.clone();
+        clause.class = pass_through;
+        let policy = policy(
+            &creator,
+            custodian.identity().custodian_key,
+            SecretKind::Token,
+            vec![clause],
+            Some(3),
+            env.now(),
+        );
+        let handle = import(&custodian, &creator, &policy, &bearer(), env.now()).await;
+        let labels = handle.labels().join("\n");
+        assert_eq!(
+            labels.contains("Enforced-conditional"),
+            enforced,
+            "{labels}"
+        );
+        assert_eq!(
+            labels.contains("unproven in this build"),
+            !enforced,
+            "{labels}"
         );
     }
 }

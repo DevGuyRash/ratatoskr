@@ -89,6 +89,232 @@ async fn signs(
     }
 }
 
+/// AT-EXT-12 (PRD §7.11, §16.1): a module on the laptop asks for `handle`'s own use. Without a grant
+/// of it nothing is signed. With one, the module gets what the use returned: the token.
+async fn signed_by_an_extension(
+    laptop: &mut Daemon,
+    space: rtk_types::SpaceId,
+    handle: SecretHandleId,
+) -> String {
+    use rtk_wasm::{Capability, OperationDescriptor, SecretRequest, Side};
+    let use_name = "bound:jwt:sign_jwt";
+    let ask = rtk_codec::to_vec(&SecretRequest {
+        handle,
+        use_name: use_name.into(),
+        parameters: json!({"parameters": {
+            "iss": "https://issuer.example", "aud": "api.example", "kid": "k1",
+            "sub": "extension", "scope": "read", "lifetime_s": 60,
+        }})
+        .to_string()
+        .into_bytes(),
+        response_limit: 4096,
+    })
+    .unwrap();
+    let data: String = ask.iter().map(|byte| format!("\\{byte:02x}")).collect();
+    let wasm = wat::parse_str(format!(
+        r#"(module
+          (import "rtk" "secret_use" (func $use (param i64 i64 i64) (result i64)))
+          (import "rtk" "buffer_read" (func $read (param i64 i64 i64) (result i64)))
+          (import "rtk" "emit" (func $emit (param i64 i64 i64) (result i64)))
+          (memory (export "memory") 1)
+          (data (i32.const 0) "{data}")
+          (func (export "run") (result i32) (local $n i64)
+            (local.set $n (call $read
+              (call $use (i64.const 0) (i64.const {}) (i64.const 0))
+              (i64.const 8192) (i64.const 4096)))
+            (drop (call $emit (i64.const 8192) (local.get $n) (i64.const 0)))
+            (i32.const 0))
+          (func (export "health_check") (result i32) i32.const 0))"#,
+        ask.len()
+    ))
+    .unwrap();
+    let manifest = rtk_wasm::Manifest {
+        namespace: "test.sign".into(),
+        side: Side::Endpoint,
+        capabilities: [
+            Capability::SecretUse {
+                handle,
+                use_name: use_name.into(),
+            },
+            Capability::Output,
+        ]
+        .into(),
+        kinds: Default::default(),
+        operations: vec![OperationDescriptor {
+            name: "test.sign.token".parse().unwrap(),
+            export: "run".into(),
+            arguments_schema: "{}".into(),
+            required_rights: ["test:run".to_owned()].into(),
+            op_class: rtk_types::OpClass::Act,
+            effect_class: None,
+            e3_stance: rtk_types::E3Stance::AtMostOnce,
+            duplicate_tolerant: false,
+            external_retention: None,
+            outcome_lookup: None,
+            approval_required: false,
+            human_ceremony: false,
+            completion: Default::default(),
+        }],
+        state: None,
+        reentrant: false,
+        output_destinations: ["request-result".to_owned()].into(),
+        log_destinations: Default::default(),
+    };
+    // The registry is fixed when the daemon starts, and only its owner may let an operation with an
+    // outside effect run unasked.
+    drop(laptop.process.take());
+    let signer = rtk_crypto::SigningKey::generate(
+        &mut rand_core::OsRng,
+        rtk_crypto::KeyClass::ReleaseSigner,
+    );
+    let mut budgets = rtk_wasm::Budgets::default();
+    budgets.invocation.wall_clock = rtk_types::DurationMs::from_secs(20);
+    let provision = rtkd_core::extension::EndpointProvision {
+        signer: signer.verifying_key(),
+        runtime: rtk_wasm::Runtime::Wasmi,
+        budgets,
+        packages: vec![rtkd_core::extension::PinnedPackage {
+            pin: rtk_crypto::sha256(&wasm),
+            package: rtk_wasm::ExtensionPackage::sign(manifest, wasm, &signer).unwrap(),
+        }],
+        network: Default::default(),
+    };
+    support::private(
+        &laptop.state.path().join("extensions.rce"),
+        &rtk_codec::to_vec(&provision).unwrap(),
+    );
+    {
+        let runtime = rtkd_core::endpoint::EndpointRuntime::open(laptop.state.path())
+            .await
+            .unwrap();
+        let now = runtime.endpoint().now();
+        let rule = rtk_proto::ConsentRule::new(
+            rtk_proto::ConsentSubject::Anyone,
+            rtk_proto::ConsentAction::Dispatch,
+            rtk_proto::ConsentDecision::Allow,
+            None,
+            rtk_proto::ConsentScope::Global,
+            Some(now.saturating_add(rtk_types::DurationMs::from_days(1))),
+            false,
+            None,
+            None,
+        )
+        .unwrap();
+        let manifest = rtk_proto::ConsentManifest {
+            principal: runtime.principal(),
+            version: 1,
+            base_version: None,
+            rules: vec![rule],
+            issued_at: now,
+        };
+        runtime
+            .endpoint()
+            .configure_consent(Some(manifest), None)
+            .await
+            .unwrap();
+    }
+    laptop.restart().await;
+    reports(laptop, CustodianClass::Sc1).await;
+
+    let own = laptop.public_bootstrap().identity.certificate.statement;
+    let rights = [
+        "test:run",
+        "ext:install",
+        "ext:grant:secret-use",
+        "ext:grant:output",
+    ];
+    completed(
+        laptop
+            .call::<ops::ExtAuthorize>(&ExtensionAuthorizeRequest {
+                space,
+                principal: own.principal,
+                rights: rights.iter().map(|right| right.parse().unwrap()).collect(),
+            })
+            .await,
+    );
+    let installed = completed(
+        laptop
+            .call::<ops::ExtInstall>(&ExtensionInstallRequest {
+                space,
+                namespace: "test.sign".into(),
+            })
+            .await,
+    );
+    let declared = format!("gate:{use_name}");
+    assert!(installed.destinations.contains(&declared), "{installed:?}");
+    let threads = laptop
+        .call::<ops::ThreadList>(&PageRequest {
+            space: Some(space),
+            ..Default::default()
+        })
+        .await;
+    let thread = completed(threads).items[0].thread;
+    let soon = || {
+        rtk_env::Clock::now(&rtk_env::SystemClock)
+            .saturating_add(rtk_types::DurationMs::from_mins(5))
+    };
+    let submit = async |tag: u8| {
+        let input = json!({
+            "space": space, "thread": thread,
+            "request": rtk_types::RequestId::from_bytes([tag; 16]),
+            "operation": "test.sign.token", "args": {}, "deadline": soon(),
+            "wake": "none", "targets": [],
+            "idempotency_key": rtk_types::RequestId::from_bytes([tag + 1; 16]),
+        });
+        let input = serde_json::from_value(input).unwrap();
+        completed(laptop.call::<ops::RequestSubmit>(&input).await).request
+    };
+    let grant = async |tag: u8, capability, request| {
+        let input = ExtensionGrantRequest {
+            space,
+            thread,
+            request: rtk_types::RequestId::from_bytes([tag; 16]),
+            instance: installed.instance,
+            generation: installed.generation,
+            principal: own.principal,
+            operation: "test.sign.token".into(),
+            capability,
+            invocation: Some(request),
+            expires_at: soon(),
+            capability_ref: None,
+        };
+        let granted = completed(laptop.call::<ops::ExtGrant>(&input).await);
+        (granted.grant.request, granted.disclosure)
+    };
+    let invoke = async |request, grants| {
+        let input = ExtensionInvokeRequest {
+            space,
+            request,
+            grants,
+        };
+        laptop.call::<ops::ExtInvoke>(&input).await.reply
+    };
+
+    let request = submit(120).await;
+    let (output, _) = grant(122, ExtensionCapability::Output, request).await;
+    let refused = invoke(request, vec![output]).await;
+    let Reply::Reported { outcome, .. } = refused else {
+        panic!("a use nobody granted: {refused:?}")
+    };
+    assert_eq!(outcome, rtk_types::Outcome::CapabilityAbsent);
+
+    let request = submit(130).await;
+    let (output, _) = grant(132, ExtensionCapability::Output, request).await;
+    let secret = ExtensionCapability::SecretUse {
+        handle,
+        use_name: use_name.into(),
+    };
+    let (secret, disclosure) = grant(134, secret, request).await;
+    assert!(disclosure.unwrap().contains("never sees the secret itself"));
+    let result = match invoke(request, vec![output, secret]).await {
+        Reply::Completed { result } => result,
+        refused => panic!("a granted use: {refused:?}"),
+    };
+    assert!(result.completion.is_some(), "the request has its result");
+    let output: Value = serde_json::from_slice(&result.output[0].bytes).unwrap();
+    output["token"].as_str().unwrap().to_owned()
+}
+
 /// A custodian the laptop's own machine runs works, and is no separation: SC-3, with the reason.
 /// One on another machine is SC-1 once the person's KT entry carries its statement, and only then
 /// takes the key and signs. What the desk takes back ends there too.
@@ -216,6 +442,21 @@ async fn journey(driver: &str) {
     assert!(reason.contains("clocks of this machine"), "{refused}");
     set_clock(400);
     signed(true).await;
+
+    // ---- An extension signs with it under a grant of that use, and is handed the token alone ----
+    if driver == "machine" {
+        let token = signed_by_an_extension(&mut laptop, space, handle).await;
+        let (signed, signature) = token.rsplit_once('.').unwrap();
+        let signature = data_encoding::BASE64URL_NOPAD
+            .decode(signature.as_bytes())
+            .unwrap();
+        verifying
+            .verify_strict(
+                signed.as_bytes(),
+                &ed25519_dalek::Signature::from_slice(&signature).unwrap(),
+            )
+            .expect("the key on the other machine signed it for the extension");
+    }
 
     // ---- Nothing the laptop keeps holds it ----
     let scanner = CanaryScanner::new([Canary::new(seed.to_vec()).unwrap()]).unwrap();

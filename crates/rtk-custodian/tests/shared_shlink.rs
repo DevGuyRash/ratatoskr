@@ -172,6 +172,7 @@ impl Instance {
                 },
                 attempt_id: AttemptId::from_bytes(random16()),
                 ext_key: ExtKey(random32()),
+                claim_generation: None,
             },
             _ => UseEffect::Internal,
         };

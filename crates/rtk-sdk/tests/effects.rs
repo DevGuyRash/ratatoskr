@@ -2093,7 +2093,7 @@ impl rtk_sdk::ExternalSystem for DelayedSystem {
         args: &[u8],
     ) -> rtk_sdk::CallResult {
         assert!(
-            matches!(permit.custodian_effect(), rtk_proto::UseEffect::Journaled { class: rtk_proto::ExternalClass::E3, attempt_id, ext_key } if attempt_id == permit.attempt && ext_key == permit.ext_key)
+            matches!(permit.custodian_effect(), rtk_proto::UseEffect::Journaled { class: rtk_proto::ExternalClass::E3, attempt_id, ext_key, claim_generation } if attempt_id == permit.attempt && ext_key == permit.ext_key && claim_generation == Some(permit.claim_generation))
         );
         self.inner.call(permit, op, args).await
     }
@@ -3559,6 +3559,33 @@ async fn whoever_returned_can_still_take_an_approval_back() {
     c.close().await;
 }
 
+/// Whoever gave a grant narrowed it, and the device that is to use it missed that for good (§14.9). It
+/// can't say what is left of the grant, so nothing is started with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_grant_that_may_have_been_narrowed_starts_nothing() {
+    let _serial = FAILPOINTS.lock().await;
+    let t = team(366, PrincipalKind::Human).await;
+    let grant = effect_request(&t.alice, &[&t.carol], &t.a, t.space, CHARGE_E2, 5).await;
+    let starts = async || {
+        let operation = Some((CHARGE_E2.to_owned(), Vec::new()));
+        let verified = t.carol.endpoint.verified_grant(t.space, grant, operation);
+        verified.await.map(drop).map_err(|error| error.outcome())
+    };
+    assert_eq!(starts().await, Ok(()));
+    t.c.close().await;
+    miss_a_limit(
+        &t.pki,
+        &t.broker,
+        (&t.alice, &t.a),
+        &t.carol,
+        (t.space, grant),
+    )
+    .await;
+    assert_eq!(starts().await, Err(Outcome::PolicyInputStale));
+    t.a.close().await;
+    t.b.close().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_human_approval_needs_a_ceremony_from_a_verified_client_on_a_separated_channel() {
     let _serial = FAILPOINTS.lock().await;
@@ -3994,12 +4021,14 @@ impl rtk_sdk::ExternalSystem for CustodianUseContract {
             class,
             attempt_id,
             ext_key,
+            claim_generation,
         } = received.effect
         else {
             panic!("an external use needs journal evidence")
         };
         assert_eq!(attempt_id, record.attempt_id);
         assert_eq!(ext_key, permit.ext_key);
+        assert_eq!(claim_generation, Some(record.claim_generation));
         assert_eq!(
             class,
             if self.class == rtk_types::EffectClass::E2 {
@@ -8378,6 +8407,18 @@ async fn a_device_shows_the_answer_the_journal_did_not_take() {
             [(request, device, Some(answer), marked)]
         );
         assert_eq!(held(&t.alice).await, [(request, device, None, marked)]);
+        // Bob's device also told the space, too late for the journal. Alice reads by whom.
+        eventually(&t.alice.endpoint, || async {
+            let inbox = t.alice.endpoint.unknown_effects(None).await.unwrap();
+            inbox.effects[0].late_answer.is_some()
+        })
+        .await;
+        let inbox = t.alice.endpoint.unknown_effects(None).await.unwrap();
+        let late = inbox.effects[0].late_answer.clone().unwrap();
+        assert_eq!(late.device, t.bob.device);
+        assert_eq!(late.status == Some(422), answer == HeldAnswer::Refused);
+        let own = t.bob.endpoint.unknown_effects(None).await.unwrap();
+        assert_eq!(own.effects[0].late_answer, None);
         if answer == HeldAnswer::Done && !marked {
             reconcile(&t.alice, &t.a, space, request, Resolution::ConfirmedDone)
                 .await

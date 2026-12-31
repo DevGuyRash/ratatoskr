@@ -22,6 +22,10 @@ fn capability(input: &ExtensionCapability) -> Capability {
         ExtensionCapability::Network { origin } => Capability::Network {
             origin: origin.clone(),
         },
+        ExtensionCapability::SecretUse { handle, use_name } => Capability::SecretUse {
+            handle: *handle,
+            use_name: use_name.clone(),
+        },
     }
 }
 
@@ -131,8 +135,7 @@ async fn run(
         }
         Request::ExtGrant(input) => {
             let client = runtime.sequencer_for(input.space).await?;
-            let name = crate::extension::grant_name(&capability(&input.capability))
-                .ok_or_else(|| Error::absent("extension capability"))?;
+            let name = crate::extension::grant_name(&capability(&input.capability));
             let op = format!("ext:grant:{name}");
             let operation_name = input
                 .operation
@@ -213,8 +216,11 @@ async fn run(
                 .ok_or_else(|| {
                     Error::refused(Outcome::OutcomeUnknown { reason: None }, "grant projection")
                 })?;
-            let disclosure = matches!(input.capability, ExtensionCapability::Network { .. })
-                .then(|| "While the outcome is open, the request’s audience (all thread subscribers if the request names nobody) can read the address and content of outgoing calls saved for retry. An extension can send more than the request contained.".to_owned());
+            let disclosure = match &input.capability {
+                ExtensionCapability::Network { .. } => Some("While the outcome is open, the request’s audience (all thread subscribers if the request names nobody) can read the address and content of outgoing calls saved for retry. An extension can send more than the request contained.".to_owned()),
+                ExtensionCapability::SecretUse { .. } => Some("The extension decides what this secret is used for within the named use and reads what the use returns. It never sees the secret itself. The grant counts only on your own devices and only while the secret's policy allows the use.".to_owned()),
+                _ => None,
+            };
             crate::api::completed(
                 operation,
                 dto::ExtensionGrantView {
@@ -226,7 +232,14 @@ async fn run(
         Request::ExtInvoke(input) => {
             let client = runtime.sequencer_for(input.space).await?;
             let invoked = extensions
-                .invoke(endpoint, &client, input.space, input.request, input.grants)
+                .invoke(
+                    &context,
+                    endpoint,
+                    &client,
+                    input.space,
+                    input.request,
+                    input.grants,
+                )
                 .await?;
             let module = |p: &rtk_wasm::Provenance| dto::ExtensionProvenance {
                 instance: p.instance,

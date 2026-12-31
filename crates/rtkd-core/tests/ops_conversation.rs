@@ -529,6 +529,7 @@ async fn only_the_named_writers_write_a_restricted_register() {
                 verified_within: None,
                 goes_public: false,
                 register_writers: Some([("plan".to_owned(), writers)].into()),
+                linked_ceiling: None,
             })
             .await
     };

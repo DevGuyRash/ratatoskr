@@ -569,7 +569,9 @@ pub(crate) fn authorized_report(
     principal: rtk_types::PrincipalId,
     kind: ReceiptKind,
 ) -> Result<bool> {
-    let identity = if kind.acknowledges() || kind == ReceiptKind::ActedUpon {
+    let identity = if kind.acknowledges()
+        || matches!(kind, ReceiptKind::ActedUpon | ReceiptKind::WrittenToPty)
+    {
         if principal == ctx.principal()? {
             Some(ctx.identity()?.credential.statement.kind)
         } else {
@@ -845,6 +847,70 @@ impl Endpoint {
             self.notify();
         }
         Ok(wakes)
+    }
+
+    /// Take the next wake that is due for the agent in this process's terminal (tier C, §17.1).
+    /// The caller writes it now and says so with [`written_to_terminal`](Self::written_to_terminal)
+    /// or [`not_written`](Self::not_written). Without either it is due again a minute later. One
+    /// with limited views is left to the agent, who opens it itself (§8.4).
+    pub async fn take_terminal_wake(&self) -> Result<Option<WokenMessage>> {
+        let mut after = None;
+        loop {
+            let from = after.take();
+            let pass = self
+                .run(move |ctx| {
+                    reclaim(ctx)?;
+                    let pass = dispatch::next(ctx, from, Some(WakeTier::C))?;
+                    let Pass::Woken(wake) = &pass else {
+                        return Ok(pass);
+                    };
+                    let key = seq_key(wake.message.space, wake.message.seq);
+                    if wake.limited_views {
+                        release(ctx, wake.message)?;
+                        let lane = if ctx.tx.exists(dispatch::PRIORITY, &key)? {
+                            dispatch::PRIORITY
+                        } else {
+                            kind::INBOX_PENDING
+                        };
+                        return Ok(Pass::More((lane, key)));
+                    }
+                    ctx.tx.put(HANDED, &key, &ctx.now)?;
+                    attempted(ctx, wake.message, WakeTier::C)?;
+                    Ok(pass)
+                })
+                .await?;
+            match pass {
+                Pass::Woken(wake) => {
+                    self.notify();
+                    return Ok(Some(*wake));
+                }
+                Pass::Dispatched(_) => return Err(Outcome::Failed.into()),
+                Pass::Exhausted => return Ok(None),
+                Pass::More(key) => after = Some(key),
+            }
+        }
+    }
+
+    /// Report that `message` was written to the agent's terminal. That is no claim that the agent
+    /// read it: it stays unread until the agent says so.
+    pub async fn written_to_terminal(&self, message: MessageRef) -> Result<()> {
+        self.run_changed(move |ctx| {
+            handed_over(ctx.tx, message)?;
+            let receipt =
+                dispatch_receipt(ctx, ReceiptKind::WrittenToPty, message, Some(WakeTier::C))?;
+            dispatch::queue_receipt(ctx, receipt)
+        })
+        .await
+    }
+
+    /// Put back a wake that the terminal did not take, for another tier or a later try.
+    pub async fn not_written(&self, message: MessageRef) -> Result<()> {
+        self.run_changed(move |ctx| {
+            ctx.tx
+                .delete(HANDED, &seq_key(message.space, message.seq))?;
+            release(ctx, message)
+        })
+        .await
     }
 
     /// Report that the content of `messages` reached the agent's context through `tier`, and

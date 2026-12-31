@@ -299,7 +299,9 @@ async fn blocked_host_call_obeys_deadline_and_swap_cancels_it() {
 #[test]
 fn instance_output_budget_survives_invocation_cleanup() {
     let mut b = Budgets::default();
-    b.instance.output = 7;
+    // Each run spends five bytes that it emits and the four of the value it returns (§16.3): both
+    // runs' emissions fit, and the second value does not.
+    b.instance.output = 16;
     let instance = install(
         &WasmiHost::new(),
         manifest([Capability::Output]),

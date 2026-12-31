@@ -431,7 +431,11 @@ impl Custodian {
                         (child.budget.mode != BudgetMode::None).then_some(decided.transferred),
                         child.expires,
                         vec![
-                            rtk_secrets::labels::count_claim(child.budget.mode).to_owned(),
+                            rtk_secrets::labels::count_claim(
+                                child.budget.mode,
+                                self.inner.adapters.reviews().custody(),
+                            )
+                            .to_owned(),
                             rtk_secrets::custody::KindBasis::observed(record.recognized)
                                 .label()
                                 .to_owned(),

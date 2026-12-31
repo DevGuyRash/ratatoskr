@@ -126,6 +126,7 @@ pub fn check_reflection(
             now: Timestamp::from_millis(0),
             expires: Timestamp::from_millis(u64::MAX / 2),
             ext_key: None,
+            fence: None,
         };
         let projection = project_http(adapter, &input, credential, &mut fake)?;
         projections.push((credential, projection));

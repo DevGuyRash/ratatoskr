@@ -711,6 +711,7 @@ impl Custodian {
             class,
             attempt_id,
             ext_key,
+            claim_generation,
         } = &request.effect
         else {
             return Ok(false);
@@ -744,6 +745,7 @@ impl Custodian {
                 | (rtk_proto::ExternalClass::E3, EffectClass::E3)
         );
         if principal != caller
+            || *claim_generation != Some(attempt.claim_generation)
             || attempt.attempt_id != *attempt_id
             || attempt.request_id != request.request_id
             || !same_class

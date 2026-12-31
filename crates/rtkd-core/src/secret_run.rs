@@ -1248,17 +1248,6 @@ pub(crate) mod implementation {
         .map_err(domain)?;
         let pass_through = |clause: &&UseClause| clause.class == UseClass::Mediated(MraClass::Mra4);
         let policy_keys = endpoint.policy_keys(false).await?;
-        if clauses
-            .iter()
-            .any(|clause| !pass_through(&clause) && clause.class != UseClass::Veiled)
-        {
-            return Err(Error::refused(
-                Outcome::SecretUseDenied {
-                    reason: Some(rtk_types::SecretUseDeniedReason::OutsideAdapter),
-                },
-                "tool adapter grammar",
-            ));
-        }
         if !clauses
             .iter()
             .filter(pass_through)

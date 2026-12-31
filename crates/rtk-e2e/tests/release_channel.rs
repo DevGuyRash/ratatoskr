@@ -637,6 +637,97 @@ fn separate_signers_a_log_and_running_witnesses_publish_what_an_installation_acc
         "refusals are not logged"
     );
 
+    // A harness that two signers tested, listed on a line that releases nothing (§17.1, §25 E2).
+    let harness = b"a tested harness";
+    std::fs::write(path("harness"), harness).unwrap();
+    let listing = rtk_adapters::pty::TierCListing {
+        harness: "test-harness".into(),
+        version: "1".into(),
+        build_digest: rtk_crypto::sha256(harness),
+        envelope: rtk_adapters::pty::TierCEnvelope::new("C", Vec::new()).unwrap(),
+        idle_screen: rtk_adapters::pty::ScreenPattern::literal("READY").unwrap(),
+        signed_at: rtk_env::Clock::now(&rtk_env::SystemClock),
+    };
+    std::fs::write(path("listing.json"), serde_json::to_vec(&listing).unwrap()).unwrap();
+    let list = |party: &str, artifact: &str| {
+        run(&[
+            "release",
+            "sign-listing",
+            "--state-dir",
+            &path(party),
+            "--listing",
+            &path("listing.json"),
+            "--artifact",
+            &path(artifact),
+        ])
+        .map(|printed| {
+            let file = path(&format!("{party}.listing"));
+            std::fs::write(&file, printed).unwrap();
+            file
+        })
+    };
+    assert!(list("s1", "package1").is_err(), "not the harness it names");
+    let tested = ["s1", "s2"].map(|party| list(party, "harness").unwrap());
+    let log_listing = |channel: &str, signatures: &[&str]| {
+        let mut arguments: Vec<String> = [
+            "release",
+            "log-listing",
+            "--state-dir",
+            &path("log"),
+            "--channel",
+            &path(channel),
+            "--witness-ca",
+            &path("ca.der"),
+            "--witness-address",
+            &addresses[0],
+            "--witness-address",
+            &addresses[1],
+            "--output",
+            &path("listing.rce"),
+        ]
+        .map(str::to_owned)
+        .into();
+        for signature in signatures {
+            arguments.extend(["--signature".to_owned(), (*signature).to_owned()]);
+        }
+        run(&arguments.iter().map(String::as_str).collect::<Vec<_>>())
+    };
+    assert!(
+        log_listing("gateway.rce", &[&tested[0]]).is_err(),
+        "one of two"
+    );
+    assert!(log_listing("gateway.rce", &[&tested[0], &tested[0]]).is_err());
+    assert!(
+        log_listing("channel.rce", &[&tested[0], &tested[1]]).is_err(),
+        "the package's line keeps its release at the end"
+    );
+    assert!(!std::path::Path::new(&path("listing.rce")).exists());
+    // Once more, and the witnesses only confirm the same entry again.
+    for _ in 0..2 {
+        log_listing("gateway.rce", &[&tested[0], &tested[1]]).unwrap();
+        let record: rtkd_core::release::ListingRecord =
+            rtk_codec::from_slice(&std::fs::read(path("listing.rce")).unwrap()).unwrap();
+        let trust = rtk_codec::from_slice::<ReleaseConfiguration>(
+            &std::fs::read(path("gateway.rce")).unwrap(),
+        )
+        .unwrap()
+        .trust;
+        assert_eq!(record.listing, listing);
+        assert_eq!(record.release.log_index, 0);
+        assert_eq!(record.release.checkpoint.head().size, 1);
+        record
+            .release
+            .verify(
+                &record.signers(&trust.signers).unwrap(),
+                &trust.witnesses,
+                rtk_env::Clock::now(&rtk_env::SystemClock),
+                trust.max_staleness,
+                &trust.origin,
+                &trust.log_key,
+            )
+            .unwrap();
+    }
+
     // An installation that fetches what is served, over HTTPS.
     let served = path("out/package.rce");
     let identity = rtk_net::tls::TlsIdentity::from_pkcs8(

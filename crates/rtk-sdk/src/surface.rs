@@ -367,6 +367,7 @@ pub(crate) fn held_view(
         }
         payload => content(&ctx.inner.registry, Some(header), payload)?,
     };
+    let made_by = view.lineage.extension.as_ref().map(by_extension);
     let state = match held.status {
         MessageStatus::Own => MessageStateView::Own,
         MessageStatus::HistoryOnly => MessageStateView::HistoryOnly,
@@ -375,7 +376,7 @@ pub(crate) fn held_view(
     };
     Ok(MessageView {
         text: content.text,
-        provenance: content.provenance,
+        provenance: content.provenance.or(made_by),
         content: content.content,
         secret: content.secret,
         reply_to: view.reply_to,
@@ -762,6 +763,23 @@ fn content(
         },
         Payload::Introduction(bytes) => introduced(&bytes),
     })
+}
+
+/// What a reader is told of content an extension made (§16.2c).
+fn by_extension(origin: &rtk_proto::ExtensionOrigin) -> String {
+    let module = origin
+        .module
+        .map_or_else(String::new, |(hash, generation)| {
+            format!(
+                " (module {}, generation {})",
+                data_encoding::HEXLOWER.encode(&hash),
+                generation.0
+            )
+        });
+    format!(
+        "made by the extension {}{module}, which the sender ran; the sender did not write it",
+        origin.operation.namespace()
+    )
 }
 
 fn derived(bytes: &[u8]) -> Content {

@@ -66,6 +66,7 @@ fn journaled() -> UseEffect {
         class: ExternalClass::E3,
         attempt_id: AttemptId::from_bytes(random16()),
         ext_key: ExtKey(random32()),
+        claim_generation: None,
     }
 }
 
@@ -111,7 +112,7 @@ async fn github_actions_dispatches_reads_and_cancels_only_the_pinned_workflow() 
     .await;
     let mut config = env.config();
     config.network = Some(network(&ca, &[fake.origin.as_str()], env.clock.clone()));
-    config.reviewed_adapters = BTreeSet::from([reviewed("github-actions")]);
+    config.reviewed_adapters = [reviewed("github-actions")].into();
     let custodian = rtk_custodian::Custodian::open(config).await.unwrap();
     let creator = Creator::new(1);
     let uses = ["dispatch", "get_run", "cancel_run"]

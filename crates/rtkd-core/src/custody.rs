@@ -2309,11 +2309,16 @@ async fn open_role(
                 .map(|provision| provision.bounds)
                 .unwrap_or_default(),
             designations: rtk_custodian::Designations::load(&directory).map_err(domain)?,
-            reviewed_adapters: Default::default(),
+            reviewed_adapters: rtk_custodian::adapter::review::Reviews::load(&directory)
+                .map_err(domain)?,
         },
         &directory,
     )
     .await?;
+    custodian
+        .judge_reflection(&directory)
+        .await
+        .map_err(domain)?;
     let restores = Restores {
         staged: Default::default(),
         directory: directory.clone(),

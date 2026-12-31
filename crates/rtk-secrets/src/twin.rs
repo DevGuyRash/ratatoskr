@@ -198,7 +198,10 @@ pub struct ReflectionBook {
     quarantined: BTreeSet<String>,
     dropped: BTreeMap<String, BTreeSet<String>>,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// What the comparison of a suspect field across independent principals, or a rotation of the value
+/// alone, showed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum Baseline {
     RecurringPerKeyAlphabet,
     Undetermined,
@@ -252,6 +255,23 @@ impl ReflectionBook {
             }
             Baseline::Undetermined => Escalation::HumanReviewAlarm,
         }
+    }
+    /// The suspected fields no person has judged yet, with the number of principals each differed
+    /// for.
+    pub fn unjudged(&self) -> Vec<(String, String, usize)> {
+        self.suspicions
+            .iter()
+            .filter(|((adapter, field), _)| {
+                !self.is_quarantined(adapter) && !self.field_dropped(adapter, field)
+            })
+            .map(|((adapter, field), principals)| {
+                (adapter.clone(), field.clone(), principals.len())
+            })
+            .collect()
+    }
+    /// The fields a review dropped for every use of `adapter`.
+    pub fn dropped(&self, adapter: &str) -> impl Iterator<Item = &String> {
+        self.dropped.get(adapter).into_iter().flatten()
     }
     pub fn field_dropped(&self, adapter: &str, field: &str) -> bool {
         self.dropped.get(adapter).is_some_and(|f| f.contains(field))

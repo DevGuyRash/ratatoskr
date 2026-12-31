@@ -2685,7 +2685,6 @@ async fn acknowledged_queues(env: Env) {
                 BridgePosted,
                 SecretUsed,
                 OutcomeUnknown,
-                WrittenToPty,
                 NoticeSent,
                 WebhookDelivered,
             ] {
@@ -2696,11 +2695,6 @@ async fn acknowledged_queues(env: Env) {
                     now(),
                 )
                 .unwrap();
-                let claim = if kind == WrittenToPty {
-                    claim.delivered_by(rtk_types::WakeTier::C).unwrap()
-                } else {
-                    claim
-                };
                 let batch = rtk_proto::Receipts {
                     receipts: vec![Signed::sign(claim, &bob_id.key).unwrap()],
                 };

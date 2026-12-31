@@ -356,7 +356,7 @@ impl Env {
             rng: Box::new(OsRng),
             bounds: Default::default(),
             designations: rtk_custodian::Designations::load(self.dir.path()).unwrap(),
-            reviewed_adapters: BTreeSet::new(),
+            reviewed_adapters: Default::default(),
         }
     }
 
@@ -1078,7 +1078,10 @@ pub fn child_config(dir: &std::path::Path, clock: Arc<ManualClock>) -> Custodian
         rng: Box::new(OsRng),
         bounds: Default::default(),
         designations: rtk_custodian::Designations::load(dir).unwrap(),
-        reviewed_adapters: BTreeSet::from([reviewed("acme-http"), reviewed("assertion-exchange")]),
+        #[cfg(feature = "test-support")]
+        reviewed_adapters: [reviewed("acme-http"), reviewed("assertion-exchange")].into(),
+        #[cfg(not(feature = "test-support"))]
+        reviewed_adapters: Default::default(),
     }
 }
 

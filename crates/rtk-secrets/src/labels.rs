@@ -34,8 +34,16 @@ pub fn opacity(class: UseClass, cap: u32, colluding: bool) -> String {
         _ => DESTINATION_HOLDS_VALUE.into(),
     }
 }
-pub fn carry_assurance(mode: CarryMode) -> &'static str {
+/// `reviewed` is whether an independent review of the custodian is recorded for this build:
+/// until then nothing here is called enforced (§22.3).
+pub fn carry_assurance(mode: CarryMode, reviewed: bool) -> &'static str {
     match mode {
+        CarryMode::S2Bound if reviewed => {
+            "Containment enforced; opacity by MRA class. Both conditional on the custodian and enforcement class on the path of use."
+        }
+        CarryMode::S2Contained if reviewed => {
+            "Containment; opacity none: reveal-equivalent against an agent that tries."
+        }
         CarryMode::S1 => "Enforced, cryptographically. The carrier could never read it.",
         CarryMode::S2Bound => "Containment and opacity by MRA class; unreviewed.",
         CarryMode::S2Contained => {
@@ -44,8 +52,16 @@ pub fn carry_assurance(mode: CarryMode) -> &'static str {
         CarryMode::S3 => "Advisory, no bound.",
     }
 }
-pub fn count_claim(mode: BudgetMode) -> &'static str {
+/// The count's claim. Without a recorded independent review of the custodian it names what the
+/// count is built on and claims no enforcement (§22.3).
+pub fn count_claim(mode: BudgetMode, reviewed: bool) -> &'static str {
     match mode {
+        BudgetMode::Partitioned if !reviewed => {
+            "Counted, but unproven in this build: the custodian is unreviewed. The count relies on no undetected custodian rollback; duplicate slice ordinals contradict the space. Offline only within revocation-feed freshness."
+        }
+        BudgetMode::Sequenced if !reviewed => {
+            "Counted, but unproven in this build: the custodian is unreviewed. The count relies on the sequencer not equivocating; two winning reservations for a slot contradict the space. Requires the sequencer for every use."
+        }
         BudgetMode::None => "No count; expiry and per-custodian rate apply.",
         BudgetMode::Partitioned => {
             "Enforced-conditional on no undetected custodian rollback; duplicate slice ordinals contradict the space. Offline only within revocation-feed freshness."
@@ -127,6 +143,8 @@ pub struct HandleEvidence<'a> {
     pub recovery: Option<&'a crate::registry::Recovery>,
     pub version: Option<&'a crate::registry::VersionRecord>,
     pub authority_possibly_live: bool,
+    /// Whether an independent review of the custodian is recorded for this build (§22.3).
+    pub custody_reviewed: bool,
 }
 pub const AUTHORITY_POSSIBLY_LIVE: &str = "authority possibly live.";
 pub const PROBE_EVIDENCED: &str = "probe-evidenced, not issuer-confirmed";
@@ -149,9 +167,9 @@ pub fn handle_panel(
     // The count claim follows the counts this custodian enforces, not whichever policy the
     // caller renders: a refused rotation never shows the newer policy's claim.
     let mut labels = vec![
-        carry_assurance(mode).into(),
+        carry_assurance(mode, evidence.custody_reviewed).into(),
         CHARGED_SCOPE.into(),
-        count_claim(state.counts().mode()).into(),
+        count_claim(state.counts().mode(), evidence.custody_reviewed).into(),
         rtk_types::SECRET_END_NOTICE.into(),
     ];
     if state.held_generation() != state.generation() {
@@ -332,7 +350,11 @@ pub fn handle_panel(
         handle,
         mode,
         custody,
-        evidence: EvidenceStatus::Unreviewed,
+        evidence: if evidence.custody_reviewed {
+            EvidenceStatus::Reviewed
+        } else {
+            EvidenceStatus::Unreviewed
+        },
         kind_basis,
         lineage: l.id(),
         spent_bits: l.spent_bits(),

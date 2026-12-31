@@ -332,6 +332,26 @@ fn queue_ingest(
     );
     compose.attachments = attachments;
     compose.mentions = resolved;
+    // Only what a linked account says wakes anybody, and only where the space allows it and both
+    // the person and this bridge may wake here (§17.6). Every reader checks the first two again.
+    let policy = &crate::space::load(ctx.tx, route.space)?.policy;
+    if let Payload::External(payload) = &compose.payload
+        && crate::external::names_bridge(payload)
+        && crate::external::may_wake(policy, payload, ctx.now)
+        && policy.holds_at(ctx.principal()?, "wake:normal", ctx.now)
+    {
+        compose.wake_targets = compose
+            .mentions
+            .iter()
+            .filter_map(|mention| match mention.target {
+                rtk_proto::MentionTarget::Principal(principal) => Some(principal),
+                rtk_proto::MentionTarget::Role { .. } => None,
+            })
+            .collect();
+        if !compose.wake_targets.is_empty() {
+            compose.wake = rtk_types::WakeLevel::Normal;
+        }
+    }
     let id = crate::outbox::queue(ctx, compose)?;
     ctx.tx.put(EVENT, &key, &(digest, id))?;
     let history_key = rtk_codec::to_vec(&(route.space, value.registration))?;

@@ -24,6 +24,7 @@ fn effect() -> UseEffect {
         class: ExternalClass::E3,
         attempt_id: AttemptId::from_bytes(random16()),
         ext_key: ExtKey(random32()),
+        claim_generation: None,
     }
 }
 fn content_params(
@@ -1072,6 +1073,7 @@ async fn provider_keys_stay_in_custody_and_usage_settles_the_reserved_budget() {
                 class: ExternalClass::E3,
                 attempt_id: AttemptId::from_bytes(random16()),
                 ext_key,
+                claim_generation: None,
             },
         );
         retry.facts.model_reservation = Some(permit);

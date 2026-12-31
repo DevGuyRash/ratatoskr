@@ -143,7 +143,7 @@ required-features = ["cell-hypervisor"]
 
 [[test]]
 name = "http_use"
-required-features = ["adapter-reference"]
+required-features = ["adapter-reference", "test-support"]
 
 [[test]]
 name = "crypto"
@@ -167,7 +167,15 @@ required-features = ["test-support"]
 
 [[test]]
 name = "ci"
-required-features = ["adapter-ci"]
+required-features = ["adapter-ci", "test-support"]
+
+[[test]]
+name = "shared_shlink"
+required-features = ["adapter-http", "test-support"]
+
+[[test]]
+name = "platform"
+required-features = ["test-support"]
 
 [[test]]
 name = "postgres"
@@ -183,7 +191,7 @@ required-features = ["cell-hypervisor"]
 
 [[test]]
 name = "pass2"
-required-features = ["adapter-aws", "adapter-llm", "adapter-git", "adapter-registry", "egress-proxy", "remote-custodian", "adapter-reference", "adapter-crypto"]
+required-features = ["adapter-aws", "adapter-llm", "adapter-git", "adapter-registry", "egress-proxy", "remote-custodian", "adapter-reference", "adapter-crypto", "test-support"]
 
 [lints]
 workspace = true

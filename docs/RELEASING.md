@@ -9,8 +9,8 @@ A release is a set of packages that a threshold of signers signed and a witnesse
 | Party | Holds | Runs |
 |---|---|---|
 | Release workflow | No key | [`release.yml`](../.github/workflows/release.yml), on request, for a tag |
-| Each release signer | One signing key, on a machine of their own | `rtkd release signer-key`, `sign`, `sign-conformance`, `sign-rotation`, `sign-trust` |
-| Log operator | The log key, and no signing key | `rtkd release log-key`, `channel`, `publish`, `change-trust` |
+| Each release signer | One signing key, on a machine of their own | `rtkd release signer-key`, `sign`, `sign-conformance`, `sign-rotation`, `sign-trust`, `sign-listing` |
+| Log operator | The log key, and no signing key | `rtkd release log-key`, `channel`, `publish`, `change-trust`, `log-listing` |
 | Each witness | One witness key | `rtkd witness-configure`, `rtkd witness` |
 
 No signer may also operate a broker for others or a witness. No witness may share its owner, administrators, hosting account, state storage or infrastructure with another witness or with the log operator. What passes between the parties is public: keys, records and signatures, as the JSON that the commands print.
@@ -62,6 +62,18 @@ If the copy of the key is lost as well, go on as after a theft.
 2. [Change the log](#change-the-log-or-the-witnesses) of every line, with a new log key in a state directory of its own.
 3. Tell every user to update. Until an installation has taken on the new log, a thief who also controls what it downloads can keep it on an older signed release.
 4. Then ask the witnesses to stop co-signing the old logs. No installation needs that to follow the change. No command does that for one log yet. A witness can only be stopped as a whole, which also ends its service to every other log.
+
+## List a harness for tier C
+
+The daemon types into the terminal of an interactive harness only if the release signers listed exactly that build in exactly that environment (PRD §17.1, §25 E2). No harness has been listed yet.
+
+1. The log operator sets up one more line for the listings, for example `releases.example.org/harnesses`, with its own channel file. No package is ever published on it, because a package has to be the last entry of its log.
+2. Each signer installs the harness, runs the tier C suite against it and writes `listing.json`: `harness`, `version`, `build_digest` (the SHA-256 of the program), `envelope` with the terminal, locale, geometry, authentication mode and exact arguments, `idle_screen`, which describes the whole idle screen, and `signed_at`, when it passed. The signers agree on one file.
+3. Each signer runs `rtkd release sign-listing --state-dir DIR --listing listing.json --artifact HARNESS > NAME.listing`. The command refuses a program with another digest than the listing's.
+4. The log operator runs `rtkd release log-listing --state-dir LOG --channel HARNESSES.rce --signature A.listing --signature B.listing --output listing.rce` with the same witness options as for `publish`.
+5. Serve `listing.rce` beside the channel file. Run step 4 again at least every twelve hours: a daemon starts the harness only under a witnessed head as fresh as the channel demands.
+
+To withdraw a listing, stop renewing it. Daemons then no longer start that harness once the last head is too old. One that already runs goes on until its daemon or the harness stops. A new build of the harness needs a new listing.
 
 ## Change the log or the witnesses
 

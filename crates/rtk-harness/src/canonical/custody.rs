@@ -208,6 +208,7 @@ impl<B: PrimaryFixture> World<B> {
             now: self.clock.now(),
             expires: Timestamp::from_millis(3_600_000),
             ext_key: key,
+            fence: None,
         };
         let c = &mut self.custody;
         let actor = c.actor;

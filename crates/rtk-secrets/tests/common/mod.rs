@@ -135,6 +135,7 @@ pub fn context<'a>(dest: &'a Destination, a: &'a AdapterAdmission<'a>) -> UseCon
         revocation_as_of: now(),
         grant: None,
         veiled_cell_available: true,
+        surface_reviewed: false,
         count_slice: SliceId([1; 16]),
         register: None,
         count_epoch: 0,

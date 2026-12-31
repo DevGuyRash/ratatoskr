@@ -35,6 +35,25 @@ pub fn witness(seed: u8) -> WitnessRecord {
     .sign_declaration(&declaration)
     .unwrap()
 }
+/// The log's head as both witnesses confirmed it at `now`.
+pub fn witnessed(log: &RecordLog<MemoryStore>, now: rtk_types::Timestamp) -> CheckpointNote {
+    let log_key =
+        TransparencySigningKey::from_seed("release-log", NoteRole::Log, &[9; 32]).unwrap();
+    let mut checkpoint = log.checkpoint(&log_key).unwrap();
+    for seed in [1, 2] {
+        let key = TransparencySigningKey::from_seed(
+            format!("release-w{seed}"),
+            NoteRole::Witness,
+            &[seed; 32],
+        )
+        .unwrap();
+        let sig = Cosignature::sign(&key, &checkpoint, now)
+            .unwrap()
+            .to_note_signature(&key.public_key());
+        checkpoint = checkpoint.with_signature(sig).unwrap();
+    }
+    checkpoint
+}
 pub fn package(
     log: &mut RecordLog<MemoryStore>,
     version: u64,
@@ -53,21 +72,7 @@ pub fn package(
     .encode()
     .unwrap();
     let index = log.append(leaf.clone()).unwrap();
-    let log_key =
-        TransparencySigningKey::from_seed("release-log", NoteRole::Log, &[9; 32]).unwrap();
-    let mut checkpoint = log.checkpoint(&log_key).unwrap();
-    for seed in [1, 2] {
-        let key = TransparencySigningKey::from_seed(
-            format!("release-w{seed}"),
-            NoteRole::Witness,
-            &[seed; 32],
-        )
-        .unwrap();
-        let sig = Cosignature::sign(&key, &checkpoint, now)
-            .unwrap()
-            .to_note_signature(&key.public_key());
-        checkpoint = checkpoint.with_signature(sig).unwrap();
-    }
+    let checkpoint = witnessed(log, now);
     ReleasePackage {
         update: ReleaseUpdate {
             signatures: vec![

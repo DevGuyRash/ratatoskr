@@ -554,6 +554,7 @@ async fn content_waits_for_a_recent_verification_and_leaves_with_it() {
         verified_within: Some(VerifiedWithinPolicy::Within(minute)),
         goes_public: false,
         register_writers: None,
+        linked_ceiling: None,
     };
     let other = pair.view(&pair.bob).await;
     assert!(

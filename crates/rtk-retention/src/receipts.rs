@@ -38,10 +38,11 @@ impl IssuerRole {
 }
 
 /// The message report channel authenticates a member endpoint and its credential.
-/// Effect, wrapper and custody observations require their own evidence elsewhere.
+/// An agent's own endpoint runs the tier C wrapper that reports what it wrote (§17.1). Effect and
+/// custody observations require their own evidence elsewhere.
 pub fn member_report(kind: ReceiptKind, principal: Option<rtk_proto::PrincipalKind>) -> bool {
     match kind {
-        ReceiptKind::AcknowledgedByAgent | ReceiptKind::ActedUpon => {
+        ReceiptKind::AcknowledgedByAgent | ReceiptKind::ActedUpon | ReceiptKind::WrittenToPty => {
             principal == Some(rtk_proto::PrincipalKind::Agent)
         }
         ReceiptKind::AcknowledgedByEndpoint => {

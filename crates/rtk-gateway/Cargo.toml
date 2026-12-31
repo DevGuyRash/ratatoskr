@@ -41,6 +41,7 @@ rusqlite.workspace = true
 nix = { workspace = true, features = ["fs"] }
 
 [dev-dependencies]
+rtk-custodian = { workspace = true, features = ["test-support"] }
 h2.workspace = true
 sha2.workspace = true
 rtk-types.workspace = true

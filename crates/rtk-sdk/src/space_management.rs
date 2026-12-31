@@ -116,6 +116,8 @@ pub struct PolicyChange {
     pub size_buckets: Option<Vec<u32>>,
     /// Who may write which register (§6.13): the complete table.
     pub register_writers: Option<BTreeMap<String, crate::RegisterWriters>>,
+    /// The rights messages from linked platform accounts may carry (§17.6): the complete set.
+    pub linked_ceiling: Option<BTreeSet<rtk_policy::Right>>,
     /// The auto-admit rule to set, with the label its author was shown for it (§13.2). It sets
     /// the join mode with it; any other join mode ends the rule.
     pub auto_admit: Option<(crate::AutoAdmitRule, rtk_types::ConfidentialityLabel)>,
@@ -204,6 +206,13 @@ pub(crate) fn policy_shape(ctx: &Ctx<'_>, policy: &SpacePolicy, group: &GroupPol
         })
     {
         return Err(Outcome::Malformed.into());
+    }
+    if policy
+        .linked_ceiling
+        .iter()
+        .any(|right| !rtk_policy::LINKED_CEILING.contains(&right.as_str()))
+    {
+        return Err(Outcome::PolicyDenied.into());
     }
     let envelope = policy.envelope()?;
     envelope.validate_audit_floor(policy.auditor)?;
@@ -789,6 +798,9 @@ impl Endpoint {
                     return Err(Outcome::NotFound.into());
                 }
                 next.register_writers = value;
+            }
+            if let Some(value) = options.linked_ceiling {
+                next.linked_ceiling = value;
             }
             let lists = |policy: &TemplatePolicy| {
                 policy.discoverability == rtk_types::Discoverability::Listed

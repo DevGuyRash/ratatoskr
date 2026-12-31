@@ -536,10 +536,15 @@ pub async fn run_custodian(state: PathBuf, principal: PrincipalId) -> Result<()>
         bounds: Default::default(),
         designations: custodian::Designations::load(&state)
             .map_err(|e| Error::from(e.outcome()))?,
-        reviewed_adapters: Default::default(),
+        reviewed_adapters: custodian::adapter::review::Reviews::load(&state)
+            .map_err(|e| Error::from(e.outcome()))?,
     })
     .await
     .map_err(|e| Error::from(e.outcome()))?;
+    service
+        .judge_reflection(&state)
+        .await
+        .map_err(|e| Error::from(e.outcome()))?;
     // This separate process has no independent broker provision. It
     // provides conformance, never authority to use on a gateway timestamp.
     service.stand_apart();

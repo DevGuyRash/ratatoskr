@@ -58,6 +58,7 @@ pub(crate) fn queue_result(
     result: ResultPayload,
     expected: Option<Generation>,
     reply_to: Option<MessageRef>,
+    extension: Option<rtk_proto::ExtensionOrigin>,
 ) -> Result<OutboxId> {
     let request = result.request;
     let held = crate::request::require(ctx.tx, space, request)?;
@@ -69,6 +70,7 @@ pub(crate) fn queue_result(
         .ok_or(SdkError::Outcome(Outcome::Fenced))?;
     let mut compose = Compose::new(space, thread, Payload::Result(result));
     compose.reply_to = reply_to;
+    compose.extension = extension;
     if reply_to.is_some() && ctx.delegate.is_some() {
         compose.automatic = Some(true);
     }
@@ -1417,8 +1419,13 @@ pub(crate) fn apply_sequenced(
             )?;
         }
         Payload::Control(ControlPayload::OutcomeDetails { attempt_id, .. }) => {
-            ctx.tx
-                .put(kind::OUTCOME_DETAILS, attempt_id.as_bytes(), &message)?;
+            // By sender, so that nobody else's message takes the place of the executor's.
+            let sender = header.statement.sender_device;
+            ctx.tx.put(
+                kind::OUTCOME_DETAILS,
+                &crate::effect::details_key(*attempt_id, sender),
+                &message,
+            )?;
         }
         Payload::DefectReport(_) if own && !history_only => {
             crate::reputation::defect_reported(ctx, message, &header.statement.audience)?;
@@ -2661,6 +2668,7 @@ impl Endpoint {
                 },
                 None,
                 None,
+                None,
             )
         })
         .await
@@ -2676,7 +2684,7 @@ impl Endpoint {
         reply_to: Option<MessageRef>,
     ) -> Result<OutboxId> {
         self.run_changed(move |ctx| {
-            queue_result(ctx, space, thread, result, Some(generation), reply_to)
+            queue_result(ctx, space, thread, result, Some(generation), reply_to, None)
         })
         .await
     }
@@ -3624,6 +3632,22 @@ impl Endpoint {
         key: RequestId,
         intent: [u8; 32],
     ) -> Result<OutboxId> {
+        self.report_defect_by(space, thread, report, recurring, None, key, intent)
+            .await
+    }
+
+    /// [`Self::report_defect`] of what an extension found, tagged as that extension's (§16.2c).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn report_defect_by(
+        &self,
+        space: SpaceId,
+        thread: Option<ThreadId>,
+        report: DefectReport,
+        recurring: bool,
+        extension: Option<rtk_proto::ExtensionOrigin>,
+        key: RequestId,
+        intent: [u8; 32],
+    ) -> Result<OutboxId> {
         self.run_changed(move |ctx| {
             crate::outbox::submit_idempotent(ctx, space, key, intent, |ctx| {
                 let record = space::load(ctx.tx, space)?;
@@ -3633,6 +3657,7 @@ impl Endpoint {
                     thread.unwrap_or(record.main_thread),
                     Payload::DefectReport(report),
                 );
+                compose.extension = extension;
                 // Defects have no request lease. Pick one stable owner other than
                 // the reporter, keeping the full role as the report's audience.
                 let me = ctx.principal()?;

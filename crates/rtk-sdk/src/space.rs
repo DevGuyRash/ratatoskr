@@ -285,6 +285,9 @@ pub struct SpacePolicy {
     pub succession: Option<rtk_broker::succession::Plan>,
     /// Who may write a register, where not every member that may send does (§6.13), by name.
     pub register_writers: BTreeMap<String, RegisterWriters>,
+    /// The rights messages from linked platform accounts may carry above the guest ceiling, as far
+    /// as their principal holds them (§17.6), out of [`rtk_policy::LINKED_CEILING`].
+    pub linked_ceiling: BTreeSet<Right>,
     /// What the space's directory card says beside what follows from its state (§13.1).
     pub card: crate::directory::SpaceCard,
     /// Who admits by rule, and whom (§13.2), in the auto-admit mode only.
@@ -379,6 +382,8 @@ struct SpacePolicyFieldsV2 {
     join_links: crate::JoinLinks,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     register_writers: BTreeMap<String, RegisterWriters>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    linked_ceiling: BTreeSet<Right>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     succession: Option<rtk_broker::succession::Plan>,
     #[serde(default, skip_serializing_if = "crate::directory::SpaceCard::is_empty")]
@@ -3135,6 +3140,7 @@ fn initial_policy(
         recovery: None,
         roles: BTreeMap::new(),
         register_writers: BTreeMap::new(),
+        linked_ceiling: BTreeSet::new(),
         grants: Vec::new(),
         grant_wake_bounds: BTreeMap::new(),
         replacement: None,
@@ -3537,6 +3543,9 @@ fn describe(ctx: &mut Ctx<'_>, space: SpaceId, strict: bool) -> Result<SpaceInfo
     if record.policy.kind == SpaceKind::Group {
         label_text.push('\n');
         label_text.push_str(&controller_label(&record.policy));
+    }
+    if !record.policy.linked_ceiling.is_empty() {
+        label_text.push_str("\nWhoever writes from a linked platform account may wake the members they mention, if they may do so here themselves. Anyone who controls that platform account can do the same. Commands from a platform still need a confirmation.");
     }
     if roster
         .iter()

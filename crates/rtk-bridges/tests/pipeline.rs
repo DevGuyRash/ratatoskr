@@ -1363,6 +1363,58 @@ where
             on_behalf_of: bob.principal,
         }
     );
+    // §17.6: what a linked account says wakes nobody until the space's policy names that ceiling,
+    // and what an unlinked one says never does.
+    let mention = async |event: &str, user: &str| {
+        let body = serde_json::to_vec(&serde_json::json!({
+            "event_id": event, "team_id": "team",
+            "event": {"user": user, "channel": "channel", "ts": event, "text": "look <@U123>"},
+        }))
+        .unwrap();
+        let event = verifier
+            .verify(
+                "slack/team",
+                &slack_headers(&body, pki.now()),
+                zeroize::Zeroizing::new(body.clone()),
+                pki.now(),
+                &ProviderMac,
+                &pki.pool,
+            )
+            .await
+            .unwrap();
+        let id = ingest
+            .accept(&alice.endpoint, event, "team", pki.now())
+            .await
+            .unwrap();
+        a.wait_accepted(id, sdk::WAIT).await.unwrap();
+        alice.endpoint.wake_granted(id).await.unwrap()
+    };
+    assert_eq!(mention("guest-ceiling", "U123").await, WakeLevel::None);
+    let before = alice.endpoint.space_info(group).await.unwrap();
+    let ceiling = |right: &str| rtk_sdk::space_management::PolicyChange {
+        linked_ceiling: Some([rtk_policy::Right::new(right).unwrap()].into()),
+        ..Default::default()
+    };
+    let refused = alice
+        .endpoint
+        .change_space_policy(group, before.policy_generation, ceiling("space:admin"))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.outcome(), Outcome::PolicyDenied);
+    let (changed, _) = alice
+        .endpoint
+        .change_space_policy(group, before.policy_generation, ceiling("wake:normal"))
+        .await
+        .unwrap();
+    let changed = a.wait_accepted(changed, sdk::WAIT).await.unwrap();
+    sdk::eventually(&alice.endpoint, || async {
+        alice.endpoint.space_info(group).await.unwrap().cursor >= changed
+    })
+    .await;
+    let described = alice.endpoint.space_info(group).await.unwrap().label_text;
+    assert!(described.contains("linked platform account"), "{described}");
+    assert_eq!(mention("named-ceiling", "U123").await, WakeLevel::Normal);
+    assert_eq!(mention("unlinked", "U999").await, WakeLevel::None);
     let presence = bob
         .endpoint
         .send_text(

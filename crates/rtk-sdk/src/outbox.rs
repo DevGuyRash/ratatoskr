@@ -175,6 +175,8 @@ pub struct Compose {
     /// sender's, so the space's list of triggers its members may choose does not apply to them.
     pub(crate) inherited: rtk_types::BurnClass,
     pub(crate) parent_constraints: Vec<u8>,
+    /// The extension that made the content (§16.2c); it lowers the trust floor to the lowest.
+    pub(crate) extension: Option<rtk_proto::ExtensionOrigin>,
     /// Message-level tightening of the enclosing thread/space envelope (PRD §8.2).
     pub retention: Option<rtk_types::RetentionClass>,
     /// The request lineage and authority, for typed requests and their results.
@@ -207,6 +209,7 @@ impl Compose {
             burn: None,
             inherited: rtk_types::BurnClass::default(),
             parent_constraints: Vec::new(),
+            extension: None,
             retention: None,
             request: None,
             state_change: None,

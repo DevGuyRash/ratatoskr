@@ -34,6 +34,17 @@ pub(crate) fn compose(
     compose: &mut Compose,
     burn: &mut HeaderBurnClass,
 ) -> Result<MessageLineage> {
+    // An extension's kind is sent by the module that declares it, or by whoever declared it here
+    // (§6.1).
+    if let Payload::Extension { kind, .. } = &compose.payload
+        && !ctx.inner.registry.declares_kind(kind)
+        && compose
+            .extension
+            .as_ref()
+            .is_none_or(|origin| origin.operation.namespace() != kind.namespace())
+    {
+        return Err(Outcome::CapabilityAbsent.into());
+    }
     let mut sources = direct(ctx.tx, compose)?;
     // A bare reply references its target without copying content (§6.7).
     if compose.quote.is_some() {
@@ -48,7 +59,9 @@ pub(crate) fn compose(
         trust_floor: ceiling(
             &compose.payload,
             ctx.identity()?.certificate.statement.client_class,
+            compose.extension.is_some(),
         ),
+        extension: compose.extension.clone(),
     };
     let mut classes = Vec::new();
     for reference in sources {
@@ -97,13 +110,14 @@ pub(crate) fn compose(
 }
 
 /// The highest floor a message of its own may state: what its payload is, and which kind of device
-/// sealed it.
-fn ceiling(payload: &Payload, device: rtk_types::ClientClass) -> TrustFloor {
+/// sealed it. What an extension made is as untrusted as anything from outside (§16.2c).
+fn ceiling(payload: &Payload, device: rtk_types::ClientClass, extension: bool) -> TrustFloor {
     match payload {
         Payload::External(value) if crate::external::names_bridge(value) => {
             TrustFloor::BridgeAsserted
         }
         Payload::External(_) => TrustFloor::External,
+        _ if extension => TrustFloor::External,
         _ if device == rtk_types::ClientClass::HostTrusting => TrustFloor::HostAsserted,
         _ => TrustFloor::MemberVerified,
     }
@@ -192,7 +206,14 @@ pub(crate) fn check(
     if body.lineage.derived_from.len() > 1024 {
         return Err(Outcome::Malformed.into());
     }
-    if body.lineage.trust_floor > ceiling(&body.payload, sender.client_class) {
+    let extension = body.lineage.extension.as_ref();
+    if body.lineage.trust_floor > ceiling(&body.payload, sender.client_class, extension.is_some()) {
+        return Err(Outcome::HeaderMismatch.into());
+    }
+    // A module emits only the kinds of its own namespace (§6.1, §16.2).
+    if let (Payload::Extension { kind, .. }, Some(origin)) = (&body.payload, extension)
+        && kind.namespace() != origin.operation.namespace()
+    {
         return Err(Outcome::HeaderMismatch.into());
     }
     let header = &opened.header().statement;

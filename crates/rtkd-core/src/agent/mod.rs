@@ -3,9 +3,9 @@
 //! Each configured agent has one task that waits for its wakes. With tier D it starts the
 //! operator's command for them, one run at a time, under one bound for the whole daemon. With a
 //! file drop it keeps the agent's directory in step with its inbox. Tier B needs no task: the
-//! harness asks through `inbox.hook`. Tier C is listed only for harness configurations with a
-//! signed release record (§25 E2). This build has none, so it is `capability-absent` and the
-//! agent falls back to tier D or E.
+//! harness asks through `inbox.hook`. Tier C runs a harness in a [`terminal`] of the daemon's own,
+//! only where a signed release record lists it as it is installed (§25 E2). Without one it is
+//! `capability-absent`, and the agent falls back to tier D or E.
 //!
 //! The SDK decides what is due and what a run's end means for its wakes. The keeper process
 //! owns the agent. This module connects the two and settles what an earlier daemon left. On a
@@ -20,6 +20,8 @@ pub mod keeper;
     windows
 ))]
 pub mod starter;
+#[cfg(unix)]
+mod terminal;
 
 use crate::api::RunBinding;
 use crate::config::AgentConfig;
@@ -31,6 +33,7 @@ use rtk_adapters::activation::{
 };
 use rtk_adapters::briefing::{Occasion, RUN_LIMIT};
 use rtk_api::dto;
+use rtk_env::log::{Step, note};
 use rtk_sdk::{ActivationEnd, WokenMessage};
 use rtk_types::{
     ActivationId, CustodianClass, EnforcementClass, HasOutcome, Outcome, PrincipalId, ReachClass,
@@ -398,6 +401,12 @@ impl AgentWorker {
             ));
         }
         let (context, slots, stop) = (context.clone(), slots.clone(), self.stop.clone());
+        #[cfg(unix)]
+        let terminal = agent
+            .host
+            .is_here()
+            .then(|| terminal::Terminal::of(&agent.config))
+            .flatten();
         self.tasks.spawn(async move {
             settle_earlier(
                 &context.lifecycle.adapters,
@@ -407,7 +416,15 @@ impl AgentWorker {
                 &stop,
             )
             .await;
+            #[cfg(unix)]
+            if let Some(terminal) = terminal {
+                activate(context, agent, slots, stop, Some(terminal), activates).await;
+                return;
+            }
             if activates {
+                #[cfg(unix)]
+                activate(context, agent, slots, stop, None, true).await;
+                #[cfg(not(unix))]
                 activate(context, agent, slots, stop).await;
             }
         });
@@ -481,8 +498,12 @@ fn no_tier_c(config: &AgentConfig) -> Option<dto::AdapterRefusal> {
     (config.wake_tier == WakeTier::C).then(|| {
         refusal(
             config,
-            "no signed release record lists a harness configuration for tier C in this build"
-                .to_owned(),
+            if config.terminal.is_some() {
+                "the terminal is not open yet; only a user install on Linux, macOS or FreeBSD opens one"
+            } else {
+                "tier C needs `terminal`: a harness, a release channel's file and the signed release record that lists the harness"
+            }
+            .to_owned(),
         )
     })
 }
@@ -606,12 +627,15 @@ fn discard(directory: &Path) {
     }
 }
 
-/// Wait for wakes and start the agent for them, until the daemon stops.
+/// Wait for wakes and start the agent for them, until the daemon stops. A `terminal` has them
+/// first. Without `runs` nothing else takes what it leaves: the agent reads that itself.
 async fn activate(
     context: Arc<DispatchContext>,
     agent: Agent,
     slots: Arc<Semaphore>,
     stop: CancellationToken,
+    #[cfg(unix)] mut terminal: Option<terminal::Terminal>,
+    #[cfg(unix)] runs: bool,
 ) {
     let endpoint = agent.runtime.endpoint();
     let principal = agent.runtime.principal();
@@ -631,6 +655,11 @@ async fn activate(
         if !agent.until_startable(&adapters, &stop).await {
             return;
         }
+        #[cfg(unix)]
+        if let Some(terminal) = &mut terminal {
+            let below = if runs { WakeTier::D } else { WakeTier::E };
+            terminal.keep_open(&agent, &adapters, below).await;
+        }
         let waiting = endpoint.dispatch_waiting().await.unwrap_or_else(|error| {
             tracing::warn!(outcome = %error.outcome(), "an agent's inbox is not readable");
             false
@@ -642,6 +671,29 @@ async fn activate(
                 () = tokio::time::sleep(TICK) => {}
             }
             continue;
+        }
+        #[cfg(unix)]
+        if let Some(terminal) = &mut terminal {
+            let delivered = tokio::select! {
+                () = stop.cancelled() => return,
+                delivered = terminal.deliver(&agent) => delivered,
+            };
+            match delivered {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(error) => {
+                    note!(
+                        Warn,
+                        Step::Agent,
+                        "an agent's terminal delivery failed",
+                        outcome = error.outcome()
+                    );
+                }
+            }
+            if !runs {
+                pause(&stop, &mut changes).await;
+                continue;
+            }
         }
         // Ordinary arrivals share one fixed window. An urgent grant closes
         // it immediately, including one arriving while we collect (§11.5).

@@ -82,6 +82,8 @@ The local operations are `approval.status`, `approval.ask`, `approval.list`, `ap
 
 ## Files the operator writes
 
+A `secret-use` grant names one secret and one of its uses. The extension decides what it asks of that use and reads the answer, but never gets the secret. Such a grant counts only on devices of whoever sent it, and the secret's own policy, class and limits still apply.
+
 `rtk ext grant` can allow an extension to send more than the original request contained. When you grant network access, the request’s audience (all thread subscribers if the request names nobody) can read the address and content of outgoing calls saved for retry while the outcome is open. The grant answer includes this disclosure.
 
 `rtk operator show KIND` prints one of this machine's provisioning files as JSON: its `value`, in which a byte string is `base64:…`, and the `digest` of the file. Save that, edit `value` and give it back with `rtk operator write KIND --from FILE`. It replaces the file once the program that reads it accepts it. If somebody changed the file since you read it, the answer is `cas-conflict` and nothing is written. For a file that does not exist yet `digest` is `null`. For one that the programs cannot read `value` is `null` and `unreadable` says so: put a whole new `value` beside its `digest` and write it. The kinds are `kt-trust`, `monitoring`, `public-fetch`, `public-fetch-proof`, `monitor-network`, `extensions`, `metadata-extension`, `custodian-network` and `journal-witnessing`. Files are found in the state directory; an identity authority and a separate broker keep theirs elsewhere, so give `--file PATH` for `monitor-network` and `journal-witnessing`. To start a `monitoring` file, use the `value` of `rtk operator show kt-trust` as its `kt`. Restart the program to use a new file.
@@ -185,7 +187,24 @@ The service never names a program, and a `command` in its configuration starts n
 
 Hooks and file drop work with both kinds of install. For file drop choose a protected parent directory the daemon can write to. It mirrors up to 256 eligible messages at once, skips limited views and removes acknowledged or burned entries. Check the inbox for the rest.
 
-`rtk adapter status` shows each agent's wake tier, classes, current state, last run and file drop. Tier C is `capability-absent`: no harness configuration has a signed release record.
+`rtk adapter status` shows each agent's wake tier, classes, current state, last run and file drop.
+
+In tier C the daemon runs an interactive harness in a terminal of its own and types a wake into it when the harness shows its idle prompt. It does this only for a build of a harness that the release signers tested and listed, in the environment they tested. No harness is listed yet, so tier C is `capability-absent` and wakes take tier D or E. With a listing, a user install on Linux, macOS or FreeBSD is set up like this:
+
+```toml
+[agent]
+wake_tier = "C"
+wake = "urgent"
+workspace = "/home/me/agent"
+command = ["/usr/bin/claude", "-p"]   # tier D, for when the terminal cannot take a wake; optional
+
+[agent.terminal]
+harness = "/usr/bin/claude"           # the program itself, whose digest the listing names
+listing = "/home/me/listing.rce"      # the signed record; replace it before it is too old
+channel = "/home/me/harnesses.rce"    # the release channel that lists harnesses
+```
+
+A sender is told `written-to-pty`, which does not say that the agent read the message. It stays unread until the agent acknowledges it. An interrupt never reaches a terminal; it arrives as an urgent wake. A harness that has ended is started again.
 
 To brief an agent you run interactively, install its lifecycle hooks (tier B).
 

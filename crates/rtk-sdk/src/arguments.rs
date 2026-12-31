@@ -86,7 +86,13 @@ impl Endpoint {
     /// Encode the JSON arguments of `op` for [`crate::RequestSpec::args`]: as the type the
     /// operation declares, or as self-describing JSON. `malformed` when they do not fit the type.
     pub fn encode_arguments(&self, op: &str, arguments: &Value) -> Result<Vec<u8>> {
-        let schema = self.inner.registry.resolve(op).args_schema_id;
+        let descriptor = self.inner.registry.resolve(op);
+        if let Some(schema) = &descriptor.arguments_schema
+            && !matches(schema, arguments)
+        {
+            return Err(SdkError::Outcome(Outcome::Malformed));
+        }
+        let schema = descriptor.args_schema_id;
         let Some(codec) = codec(op, &schema) else {
             return encode_json(arguments);
         };
@@ -100,6 +106,32 @@ impl Endpoint {
     /// against a type.
     pub fn decode_arguments(&self, op: &str, bytes: &[u8]) -> DecodedValue {
         decode(&self.inner.registry, op, bytes)
+    }
+}
+
+/// Whether `value` matches the JSON schema a module declares. A schema that is none matches nothing.
+fn matches(schema: &str, value: &Value) -> bool {
+    serde_json::from_str(schema)
+        .ok()
+        .and_then(|schema| jsonschema::validator_for(&schema).ok())
+        .is_some_and(|validator| validator.is_valid(value))
+}
+
+/// Whether `schema` can check arguments: a JSON schema that refers to nothing outside itself.
+pub fn is_arguments_schema(schema: &str) -> bool {
+    serde_json::from_str(schema)
+        .is_ok_and(|schema: Value| jsonschema::validator_for(&schema).is_ok())
+}
+
+/// Whether the arguments of a request for `op` are what the operation's module declares (§6.4).
+/// An operation without a declared schema takes any, as the bytes its owner decodes.
+pub(crate) fn fit(registry: &rtk_policy::OperationRegistry, op: &str, bytes: &[u8]) -> bool {
+    let Some(schema) = registry.resolve(op).arguments_schema else {
+        return true;
+    };
+    match decode(registry, op, bytes) {
+        DecodedValue::Typed { value, .. } | DecodedValue::Json(value) => matches(&schema, &value),
+        DecodedValue::Opaque(_) => false,
     }
 }
 

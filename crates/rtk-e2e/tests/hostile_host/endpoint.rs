@@ -24,7 +24,13 @@ use rtk_wasm::{
     SwapStatus,
     ipc::{Command, EffectAnswer, EffectCall, Response, decode_command, encode_response},
 };
-use rtkd_core::{endpoint::EndpointRuntime, process::ProcessRole, supervisor::RoleContext};
+use rtkd_core::{
+    config::{ConfigStore, DaemonConfig},
+    endpoint::EndpointRuntime,
+    ops::DispatchContext,
+    process::ProcessRole,
+    supervisor::RoleContext,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
@@ -310,6 +316,7 @@ async fn forged_body(mut context: RoleContext) -> rtkd_core::Result<()> {
                     &directory,
                     &match answer {
                         EffectAnswer::Refused(outcome) => format!("answered refused:{outcome}"),
+                        EffectAnswer::Used(_) => "answered with a secret's use".to_owned(),
                         EffectAnswer::Executed(execution) => {
                             if execution.status == rtk_proto::OutcomeStatus::Unknown {
                                 let (_, generation, _) = installed.as_ref().expect("installed");
@@ -468,6 +475,8 @@ fn package(origins: &[String], tag: u8, logs: bool, at_least_once: bool) -> Exte
 
 struct Fixture {
     runtime: Arc<EndpointRuntime>,
+    /// The daemon around the endpoint. It has no custodian, so no secret can be used.
+    daemon: Arc<DispatchContext>,
     client: Arc<rtk_sdk::BrokerClient>,
     state: tempfile::TempDir,
     space: SpaceId,
@@ -478,6 +487,40 @@ struct Fixture {
     next_hash: [u8; 32],
     /// The pinned hash of the module installed first, which a second swap returns to.
     first_hash: [u8; 32],
+}
+
+fn daemon(runtime: &Arc<EndpointRuntime>, state: &Path) -> Arc<DispatchContext> {
+    let one = std::num::NonZeroUsize::MIN;
+    let pool = Arc::new(rtk_crypto::ComputePool::new(one, one).unwrap());
+    Arc::new(DispatchContext {
+        endpoint: Some(runtime.clone()),
+        config: ConfigStore::open(state.join("daemon.toml"), DaemonConfig::default(), pool)
+            .unwrap(),
+        classes: rtk_api::dto::ClassReport {
+            construction_id: None,
+            enforcement: "X0".parse().unwrap(),
+            custodian: "SC-3".parse().unwrap(),
+            controller: "CC-3".parse().unwrap(),
+            delegate: "D2".parse().unwrap(),
+            basis: rtk_api::dto::ClassBasis::Declared,
+            s2_guidance: None,
+            x2_unavailable: None,
+            unavailable: Vec::new(),
+        },
+        running: vec![rtk_api::dto::DaemonRole::Endpoint],
+        peers: Vec::new(),
+        custodian: None,
+        state_dir: state.to_owned(),
+        embedded_broker: true,
+        gateway: Default::default(),
+        delegates: Default::default(),
+        join_driver: Default::default(),
+        changes: tokio::sync::watch::channel(0).0,
+        tokens: rtk_ipc::TokenRegistry::new(),
+        agents: Default::default(),
+        caller: None,
+        lifecycle: Default::default(),
+    })
 }
 
 impl Fixture {
@@ -597,8 +640,10 @@ impl Fixture {
             .install(runtime.endpoint(), &client, principal, space, NAMESPACE)
             .await
             .unwrap();
+        let daemon = daemon(&runtime, state.path());
         Self {
             runtime,
+            daemon,
             client,
             state,
             space,
@@ -717,6 +762,7 @@ impl Fixture {
             .extensions()
             .unwrap()
             .invoke(
+                &self.daemon,
                 self.runtime.endpoint(),
                 &self.client,
                 self.space,

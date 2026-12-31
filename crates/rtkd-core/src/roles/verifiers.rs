@@ -183,7 +183,7 @@ async fn open(state: &Path, gateway: bool, pins: &Installation) -> Result<Custod
         rng: Box::new(rtk_crypto::OsRng),
         bounds: Default::default(),
         designations: rtk_custodian::Designations::load(&dir).map_err(domain)?,
-        reviewed_adapters: Default::default(),
+        reviewed_adapters: rtk_custodian::adapter::review::Reviews::load(&dir).map_err(domain)?,
     })
     .await
     .map_err(domain)
