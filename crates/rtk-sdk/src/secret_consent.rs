@@ -566,6 +566,52 @@ pub(crate) fn grants_consent(ctx: &Ctx<'_>, name: &str, bytes: &[u8]) -> Result<
         .is_some_and(|given| given.statement.sender != me || given.statement.creator != me))
 }
 
+/// Why a secret that waited unsent may not go to its recipients any more (§12.9): this installation
+/// withdrew the consent mechanism, or the yes to a secret made here is older than a yes counts. The
+/// maker then asks again. A relay settles its own, whose uses are reserved already.
+pub(crate) fn unsent_refusal(ctx: &Ctx<'_>, secret: &SecretPayload) -> Result<Option<Outcome>> {
+    let Some(authority) = &secret.authority else {
+        return Ok(None);
+    };
+    let gift = crate::SecretGift::new(&authority.statement, secret.handle.expiry())?;
+    let me = ctx.principal()?;
+    for envelope in &secret.envelopes {
+        if envelope.device == ctx.inner.device
+            || crate::facts::principal_of(ctx.tx, envelope.device)? == Some(me)
+        {
+            continue;
+        }
+        if let Err(outcome) =
+            crate::receive::verdict(crate::withdrawal::require_named(ctx.tx, "consent.manifest"))?
+        {
+            return Ok(Some(outcome));
+        }
+        if gift.creator != me {
+            continue;
+        }
+        let mut said = false;
+        let mut stands = false;
+        for (_, held) in ctx.tx.scan::<SecretConsent>(CONSENT, &[])? {
+            if let Some(yes) = &held.acceptance
+                && yes.statement.device == envelope.device
+                && yes.statement.handle == gift.handle
+                && yes.statement.generation == gift.generation
+            {
+                said = true;
+                stands |= held.at.is_fresh(ctx.now, defaults::CONSENT_FRESHNESS)
+                    && yes
+                        .statement
+                        .at
+                        .is_fresh(ctx.now, defaults::CONSENT_FRESHNESS);
+            }
+        }
+        if said && !stands {
+            return Ok(Some(Outcome::PolicyInputStale));
+        }
+    }
+    Ok(None)
+}
+
 fn standing(
     ctx: &Ctx<'_>,
     space: SpaceId,

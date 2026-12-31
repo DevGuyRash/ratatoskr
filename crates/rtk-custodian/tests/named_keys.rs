@@ -1759,7 +1759,12 @@ impl CounterDriver for Chip {
         check(root, &attestation[..64], &attestation[64..128])?;
         check(
             &attestation[..32],
-            &[challenge.as_slice(), &attestation[32..64], &attestation[128..136]].concat(),
+            &[
+                challenge.as_slice(),
+                &attestation[32..64],
+                &attestation[128..136],
+            ]
+            .concat(),
             &attestation[136..],
         )?;
         Ok(Reading {
@@ -1899,7 +1904,9 @@ async fn a_hardware_counter_counts_for_others_once_the_log_has_its_identity() {
     }
     let counter = attach(&chip, chip.pin()).unwrap();
     assert!(counter.record().whole_history);
-    let custodian = Custodian::open_counted(env.config(), counter).await.unwrap();
+    let custodian = Custodian::open_counted(env.config(), counter)
+        .await
+        .unwrap();
     custodian.pin_keys(org.pins());
     let mut laptop = Device::new(20, Some(custodian.identity().custodian_key));
     let provision = async |custodian: &Custodian, org: &Org, laptop: &Device| {
@@ -1916,12 +1923,7 @@ async fn a_hardware_counter_counts_for_others_once_the_log_has_its_identity() {
         custodian_key: custodian.identity().custodian_key,
         statement_key: custodian.identity().statement_key,
         earlier: vec![],
-        digest: custodian
-            .statement()
-            .unwrap()
-            .statement
-            .digest()
-            .unwrap(),
+        digest: custodian.statement().unwrap().statement.digest().unwrap(),
     };
     org.publish(me, &[&laptop], &controller, now);
     assert!(!provision(&custodian, &org, &laptop).await);

@@ -499,7 +499,7 @@ async fn held_at<T: std::fmt::Debug>(
 /// §7.11, §12.9, §23.4: a recipient's yes stands on its consent manifest. Where that mechanism is
 /// withdrawn after the yes and before the value is sealed, nothing is sealed to somebody else's
 /// device: not by an activated import, not by an exchange, whose issuer is then not asked, and not
-/// by a relay, of which no use moves.
+/// by a relay, of which no use moves. A value that was sealed before stays here.
 #[test]
 fn nothing_is_sealed_to_somebody_whose_yes_was_withdrawn_meanwhile() {
     on_a_large_stack(withdrawn_meanwhile);
@@ -582,6 +582,8 @@ async fn withdrawn_meanwhile() {
     let mut metadata = credential(space, VALUE_LEN, &[(who(&b), 4)], &[]);
     let import = put(&person, metadata.clone()).await.unwrap();
     staged(&import, &value()).await;
+    let sealed = put(&person, metadata.clone()).await.unwrap();
+    staged(&sealed, &value()).await;
     metadata["origin"] = "exchange".into();
     let reply = person
         .daemon
@@ -618,19 +620,29 @@ async fn withdrawn_meanwhile() {
     let reserved_goes = held_at("secret.relay.reserved", &mut reserved).await;
     let mut import = Box::pin(confirm(&person, &phone, import.proposal.unwrap()));
     let import_goes = held_at(AGREED, &mut import).await;
+    // This one is sealed and has only to go out.
+    let mut sealed = Box::pin(confirm(&person, &phone, sealed.proposal.unwrap()));
+    let sealed_goes = held_at("secret.sealed", &mut sealed).await;
     // The exchange waits for the space to sequence its request and its claim.
     let mut exchange = Box::pin(confirm(&person, &phone, exchange.proposal.unwrap()));
     let exchange_goes = held_at("secret.exchange.claimed", &mut exchange).await;
     for party in [&person, &b] {
         party.member.withdraw_manifest(&world.pki).await;
     }
-    for go in [relay_goes, reserved_goes, import_goes, exchange_goes] {
+    for go in [
+        relay_goes,
+        reserved_goes,
+        import_goes,
+        sealed_goes,
+        exchange_goes,
+    ] {
         go.send(()).unwrap();
     }
-    let (relay, reserved, import, exchange) = tokio::join!(relay, reserved, import, exchange);
+    let (relay, reserved, import, sealed, exchange) =
+        tokio::join!(relay, reserved, import, sealed, exchange);
     let outcomes = [relay.map(drop), reserved.map(drop)]
         .into_iter()
-        .chain([import.1, exchange.1].map(|reply| match reply {
+        .chain([import.1, sealed.1, exchange.1].map(|reply| match reply {
             Reply::Completed { .. } => Ok(()),
             Reply::Reported { outcome, .. } => Err(outcome),
         }))
@@ -640,8 +652,8 @@ async fn withdrawn_meanwhile() {
     });
     assert_eq!(
         outcomes,
-        vec![refused; 4],
-        "a relay, a relay with its uses reserved, an import and an exchange"
+        vec![refused; 5],
+        "a relay, a relay with its uses reserved, an import, one sealed before and an exchange"
     );
     assert_eq!(b.remaining(passed).await, Some(8), "no use moved");
     for party in [person, b, d] {

@@ -106,8 +106,10 @@ impl Custodian {
     }
 
     pub(crate) async fn v_quorum(&self) -> Result<bool> {
-        self.read(|_, durable| Ok(self.rollback_protection(durable) == OperatorGuarantee::Available))
-            .await
+        self.read(
+            |_, durable| Ok(self.rollback_protection(durable) == OperatorGuarantee::Available),
+        )
+        .await
     }
 
     /// Inventory only handles this principal is named to receive; pending imports remain

@@ -109,7 +109,9 @@ fn recorded(directory: &Path) -> Result<Option<CounterRecord>> {
             .map(Some)
             .map_err(Error::unreadable),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(_) => Err(Error::failed("the hardware counter's binding is unreadable")),
+        Err(_) => Err(Error::failed(
+            "the hardware counter's binding is unreadable",
+        )),
     }
 }
 
@@ -293,9 +295,7 @@ impl HardwareCounter {
     /// What it proves against the custodian's operator, once its identity is witnessed.
     pub(crate) fn evidence(&self) -> Option<HardwareCounterEvidence> {
         let seen = self.seen();
-        seen.binding
-            .as_ref()
-            .map(|_| self.evidence_of(seen.value))
+        seen.binding.as_ref().map(|_| self.evidence_of(seen.value))
     }
 }
 

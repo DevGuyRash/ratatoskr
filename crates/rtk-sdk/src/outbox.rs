@@ -2640,8 +2640,10 @@ fn secret_refusal(ctx: &Ctx<'_>, entry: &OutboxEntry) -> Result<Option<Outcome>>
     if rtk_env::failpoint!("secret.message.before_release").is_err() {
         return Ok(Some(Outcome::PolicyDenied));
     }
-    Ok(crate::secret_standing::over_unsent(ctx, secret)?
-        .then_some(Outcome::SecretUseDenied { reason: None }))
+    if crate::secret_standing::over_unsent(ctx, secret)? {
+        return Ok(Some(Outcome::SecretUseDenied { reason: None }));
+    }
+    crate::secret_consent::unsent_refusal(ctx, secret)
 }
 
 // Both inner signatures have to match the key recipients check at
@@ -3617,8 +3619,8 @@ impl Endpoint {
         .await
     }
 
-    #[cfg(feature = "secret-driver")]
-    pub(crate) async fn requeue_relay(
+    /// The same for a message that failed before it was sent: it is queued anew under its key.
+    pub async fn requeue_idempotent(
         &self,
         compose: Compose,
         key: RequestId,

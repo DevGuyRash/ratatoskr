@@ -208,9 +208,7 @@ impl Starter {
         // The pulse has no shorter limit here: a question that is given up closes the connection it
         // was asked on, and that ends the runs of the starter that is there.
         let admitted = match admitted {
-            Ok(whom) if self.pulse(whom).await.is_ok() => {
-                Err("another agent starter is connected")
-            }
+            Ok(whom) if self.pulse(whom).await.is_ok() => Err("another agent starter is connected"),
             admitted => admitted,
         };
         let whom = match admitted {
@@ -253,7 +251,10 @@ impl Starter {
             *held = Some(stream);
         } else {
             self.links.send_modify(|links| {
-                if links.get(&whom).is_some_and(|known| Arc::ptr_eq(known, &link)) {
+                if links
+                    .get(&whom)
+                    .is_some_and(|known| Arc::ptr_eq(known, &link))
+                {
                     links.remove(&whom);
                 }
             });

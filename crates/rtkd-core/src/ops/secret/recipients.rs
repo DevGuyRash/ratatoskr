@@ -287,6 +287,57 @@ pub(crate) async fn evidence(
     }
 }
 
+/// The yes of everybody else a made secret is for. It asks again where the last one lapsed while a
+/// person decided or the secret waited. The recipient's device signature, not a status from this
+/// endpoint, travels.
+async fn asked(
+    endpoint: &crate::endpoint::EndpointRuntime,
+    record: &crate::secret_state::Record,
+) -> Result<Option<(Vec<rtk_sdk::SecretConsent>, Agreed)>> {
+    let policy = &record.policy;
+    let devices = policy
+        .recipients
+        .iter()
+        .filter(|recipient| recipient.principal != policy.creator)
+        .map(|recipient| {
+            recipient
+                .device
+                .map(|device| (recipient.principal, device))
+                .ok_or_else(|| {
+                    Error::refused(Outcome::CeremonyRequired, "confirm the recipient device")
+                })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    if devices.is_empty() {
+        return Ok(None);
+    }
+    let authority = record
+        .authority
+        .as_ref()
+        .ok_or_else(|| Error::refused(Outcome::PolicyInputStale, "missing secret authority"))?;
+    let client = endpoint.sequencer().await?;
+    consents(
+        &client,
+        record.space,
+        policy,
+        authority.statement.nonce,
+        devices,
+        None,
+        None,
+    )
+    .await
+    .map(Some)
+}
+
+/// Whether a sealed secret may go out to those it is for: it may have waited for the server, or for
+/// its exchange, since they said yes (§12.9).
+pub(crate) async fn still_agreed(
+    endpoint: &crate::endpoint::EndpointRuntime,
+    record: &crate::secret_state::Record,
+) -> Result<()> {
+    asked(endpoint, record).await.map(drop)
+}
+
 /// Evidence for the deciding device and each remote recipient. An installed
 /// custodian can use its own admission for imports that stay with the creator.
 /// Recheck the recipients’ consent immediately before sealing.
@@ -322,35 +373,9 @@ pub(super) async fn activation_evidence(
         }
         check_import_device(endpoint, custodian).await?;
     }
-    // Refresh an offer that expired while the person was deciding. The
-    // recipient's device signature, not a status from this endpoint, travels.
-    let devices = others
-        .iter()
-        .filter(|r| r.principal != policy.creator)
-        .map(|r| {
-            r.device.map(|id| (r.principal, id)).ok_or_else(|| {
-                Error::refused(Outcome::CeremonyRequired, "confirm the recipient device")
-            })
-        })
-        .collect::<Result<Vec<_>>>()?;
     let mut proofs = BTreeMap::new();
     let mut agreed = None;
-    if !devices.is_empty() {
-        let authority = record
-            .authority
-            .as_ref()
-            .ok_or_else(|| Error::refused(Outcome::PolicyInputStale, "missing secret authority"))?;
-        let client = endpoint.sequencer().await?;
-        let (answers, yes) = consents(
-            &client,
-            record.space,
-            policy,
-            authority.statement.nonce,
-            devices,
-            None,
-            None,
-        )
-        .await?;
+    if let Some((answers, yes)) = asked(endpoint, record).await? {
         agreed = Some(yes);
         for consent in answers {
             if let Some(proof) = consent.acceptance {

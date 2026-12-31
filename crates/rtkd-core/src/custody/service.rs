@@ -263,8 +263,9 @@ async fn serve_call(
             .map_err(domain)?;
     // A client whose processes this custodian could see would see its processes as well (§17.5).
     #[cfg(target_os = "linux")]
-    let evidence =
-        evidence && (!installation.in_container() || crate::service::container::hidden(&stream.peer_credentials()));
+    let evidence = evidence
+        && (!installation.in_container()
+            || crate::service::container::hidden(&stream.peer_credentials()));
     let mut established = evidence;
     if established {
         let installation = installation.clone();
