@@ -63,9 +63,9 @@ impl Script<'_> {
             String::new()
         };
         InstallFile {
-            relative_path: name.into(),
+            relative_path: format!("rc.d/{name}").into(),
             text: format!(
-                "#!/bin/sh\n#\n# PROVIDE: {name}\n# REQUIRE: NETWORKING{after}\n# KEYWORD: shutdown\n\n. /etc/rc.subr\n\nname=\"{name}\"\ndesc=\"Ratatoskr {description}\"\nrcvar=\"{name}_enable\"\n\nload_rc_config \"$name\"\n: ${{{name}_enable:=\"YES\"}}\n\n{environment}pidfile=\"/var/run/{name}.pid\"\ncommand=\"/usr/sbin/daemon\"\ncommand_args=\"-c -f -R 5 -P $pidfile -o {} -u {user} {command}\"\n\nrun_rc_command \"$1\"\n",
+                "#!/bin/sh\n#\n# PROVIDE: {name}\n# REQUIRE: NETWORKING{after}\n# KEYWORD: shutdown\n\n. /etc/rc.subr\n\nname=\"{name}\"\ndesc=\"Ratatoskr {description}\"\nrcvar=\"{name}_enable\"\n\nload_rc_config \"$name\"\n: ${{{name}_enable:=\"YES\"}}\n\n{environment}pidfile=\"/var/run/{name}.pid\"\ncommand=\"/usr/sbin/daemon\"\ncommand_args=\"-c -f -H -R 5 -P $pidfile -o {} -u {user} {command}\"\n\nrun_rc_command \"$1\"\n",
                 log(name).display()
             ),
             service,
@@ -73,8 +73,29 @@ impl Script<'_> {
     }
 }
 
+/// What `newsyslog(8)`, which FreeBSD runs every hour, does with the logs of `names`, each beside the
+/// account it belongs to: past one megabyte it starts a new file, keeps the one before and has
+/// `daemon` open the new one (PRD §16.2 (d)).
+fn log_limits(names: &[(String, &str)], service: Option<Service>) -> InstallFile {
+    let text = names
+        .iter()
+        .map(|(name, owner)| {
+            format!(
+                "{} {owner} 600 1 1024 * - /var/run/{name}.pid\n",
+                log(name).display()
+            )
+        })
+        .collect();
+    let named = service.map_or_else(String::new, |service| format!("-{}", service.name()));
+    InstallFile {
+        relative_path: format!("newsyslog.conf.d/ratatoskr{named}.conf").into(),
+        text,
+        service,
+    }
+}
+
 /// The scripts of `services` and their custodians, of the sandbox launcher and of `operator`'s
-/// starter, relative to `/usr/local/etc/rc.d`.
+/// starter, with what limits their logs, relative to `/usr/local/etc`.
 pub(super) fn definitions(
     executable: &str,
     services: &BTreeSet<Service>,
@@ -104,11 +125,28 @@ pub(super) fn definitions(
             command: format!("{executable} agent-starter"),
         }
         .file(None),
+        log_limits(
+            &[
+                (LAUNCHER.into(), "root:wheel"),
+                (STARTER.into(), "root:wheel"),
+            ],
+            None,
+        ),
     ];
     for service in services {
         let (name, user) = (service.name(), service.user());
         let account = service.custody_account();
         let program = program(executable, *service);
+        files.push(log_limits(
+            &[
+                (
+                    service.custodian_rcd_name(),
+                    &format!("{account}:{account}"),
+                ),
+                (service.rcd_name(), &format!("{user}:{user}")),
+            ],
+            Some(*service),
+        ));
         files.push(
             Script {
                 name: service.custodian_rcd_name(),

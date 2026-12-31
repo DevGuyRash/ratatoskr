@@ -310,9 +310,13 @@ fn begin(manager: &ServiceManager, name: &str) -> Result<()> {
         service.start(&[] as &[&OsStr]).map_err(managed)?;
     }
     wait_until_serving(&service).inspect_err(|_| {
+        // Going back to the version before takes this file away with the rest.
+        let log = service_directory(name).join("service.log");
+        let said = fs::read_to_string(&log).unwrap_or_default();
         eprintln!(
-            "rtkd: {name} did not start; see {}",
-            service_directory(name).join("service.log").display()
+            "rtkd: {name} did not start; {} ends with: {}",
+            log.display(),
+            said.lines().last().unwrap_or_default()
         );
     })
 }

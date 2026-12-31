@@ -18,9 +18,9 @@ use nix::unistd::{Group, User};
 use rtk_types::Outcome;
 use std::{collections::BTreeSet, path::Path, time::Duration};
 
-/// Where rc.d reads the scripts of what is not part of the system.
-pub(super) const DEFINITIONS: &str = "/usr/local/etc/rc.d";
-pub(super) const SCRIPTS: &str = DEFINITIONS;
+/// Where the configuration of what is not part of the system is, and the scripts rc.d reads there.
+pub(super) const DEFINITIONS: &str = "/usr/local/etc";
+pub(super) const SCRIPTS: &str = "/usr/local/etc/rc.d";
 /// `ls` marks a file that has an access control list beyond its mode with a `+`.
 pub(super) const LISTS: &str = "-ld";
 pub(super) const GRANTED: &str = "an installed file or a directory above it has an access control list, which can let another account in; `getfacl` shows it and `setfacl -b` removes it";

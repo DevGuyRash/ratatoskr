@@ -1284,7 +1284,7 @@ fn mode(path: &Path) -> u32 {
     let program = path.starts_with(PREFIX)
         && *path != super::agent_image()
         && path.extension().is_none_or(|extension| extension != "rce");
-    if program || cfg!(target_os = "freebsd") && path.starts_with(manager::DEFINITIONS) {
+    if program || cfg!(target_os = "freebsd") && path.starts_with("/usr/local/etc/rc.d") {
         0o755
     } else {
         0o644

@@ -5,6 +5,7 @@
 //! directories (`macos`). What a definition holds is static text and the checked path of the
 //! executable, so nothing in it needs escaping.
 use super::{InstallFile, Service, program};
+use crate::kept_small::LOG_FILE;
 use std::{collections::BTreeSet, path::PathBuf};
 
 /// The seeds each service reads, in a directory for each reader.
@@ -82,9 +83,10 @@ impl Daemon<'_> {
             .map(|argument| format!("<string>{argument}</string>"))
             .collect();
         format!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n<key>Label</key><string>{label}</string>\n<key>ProgramArguments</key><array>{arguments}</array>\n<key>UserName</key><string>{user}</string>\n<key>GroupName</key><string>{group}</string>\n<key>EnvironmentVariables</key><dict><key>CREDENTIALS_DIRECTORY</key><string>{}</string><key>HOME</key><string>{}</string></dict>\n<key>RunAtLoad</key><true/>\n<key>KeepAlive</key><true/>\n<key>ThrottleInterval</key><integer>5</integer>\n<key>ExitTimeOut</key><integer>20</integer>\n<key>ProcessType</key><string>Interactive</string>\n<key>Umask</key><integer>63</integer>\n<key>SoftResourceLimits</key><dict><key>Core</key><integer>0</integer><key>NumberOfFiles</key><integer>8192</integer></dict>\n<key>HardResourceLimits</key><dict><key>Core</key><integer>0</integer></dict>\n<key>StandardErrorPath</key><string>{}</string>\n</dict></plist>\n",
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n<key>Label</key><string>{label}</string>\n<key>ProgramArguments</key><array>{arguments}</array>\n<key>UserName</key><string>{user}</string>\n<key>GroupName</key><string>{group}</string>\n<key>EnvironmentVariables</key><dict><key>CREDENTIALS_DIRECTORY</key><string>{}</string><key>HOME</key><string>{}</string><key>{LOG_FILE}</key><string>{}</string></dict>\n<key>RunAtLoad</key><true/>\n<key>KeepAlive</key><true/>\n<key>ThrottleInterval</key><integer>5</integer>\n<key>ExitTimeOut</key><integer>20</integer>\n<key>ProcessType</key><string>Interactive</string>\n<key>Umask</key><integer>63</integer>\n<key>SoftResourceLimits</key><dict><key>Core</key><integer>0</integer><key>NumberOfFiles</key><integer>8192</integer></dict>\n<key>HardResourceLimits</key><dict><key>Core</key><integer>0</integer></dict>\n<key>StandardErrorPath</key><string>{}</string>\n</dict></plist>\n",
             handed(label).display(),
             home.display(),
+            log(label).display(),
             log(label).display(),
         )
     }

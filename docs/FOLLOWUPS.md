@@ -505,7 +505,6 @@ Open:
 - **No release ships the C library or its bindings.** Build and generate them as the [README](../crates/rtk-ffi/README.md#other-languages) says.
 - **App Sandbox doesn't confine our own services** (PRD §17.5). It needs a signature with entitlements, on a program apart from the one of user installs. See the [note](notes/service-confinement.md#macos).
 - **Reports of a crash** go to `/Library/Logs/DiagnosticReports`, where an administrator's programs may read them. They hold the registers of the crashed process, and nobody has looked whether a piece of a key can be among them. Core dumps are off.
-- **Logs in `/var/log/ratatoskr` are not rotated.**
 - **Not in the proof:** a bridge, a restart of the machine, an organization's broker, an Intel Mac, and a person's second device on another Mac (the proof plays that one).
 
 ## Links

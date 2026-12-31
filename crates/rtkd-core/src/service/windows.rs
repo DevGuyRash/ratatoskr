@@ -737,6 +737,9 @@ fn service_main(_: Vec<OsString>) {
         let _ = SERVING.set(service);
     }
     report(ServiceState::StartPending, 0);
+    // The administrator reads why a service does not run here: its own state is closed to them.
+    let log = service_directory(&work.name).join("service.log");
+    let _ = crate::kept_small::add(&log, &"started");
     let ended = std::thread::Builder::new()
         .stack_size(rtk_env::STACK)
         .spawn(work.body)
@@ -746,7 +749,7 @@ fn service_main(_: Vec<OsString>) {
                 .unwrap_or_else(|_| Err(Error::refused(Outcome::Failed, "service thread")))
         });
     if let Err(error) = &ended {
-        tracing::error!(target: "rtk_service", %error, "the service ended");
+        let _ = crate::kept_small::add(&log, error);
     }
     // One that ends without being told to is started again, also after a clean end: a service ends
     // to serve an identity it was just given (§4.2).

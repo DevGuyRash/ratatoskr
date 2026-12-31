@@ -291,13 +291,23 @@ pub(super) fn take_back(_root: &Path, service: Service) -> Result<()> {
             remove(&directory.join(name))?;
         }
         remove_if_empty(&directory)?;
-        remove(&log(&label))?;
+        remove_log(&label)?;
     }
     Ok(())
 }
 
+/// Delete the log of `label`, and the one before it that FreeBSD keeps.
+fn remove_log(label: &str) -> Result<()> {
+    let log = log(label);
+    let mut before = log.clone().into_os_string();
+    before.push(".0");
+    remove(Path::new(&before))?;
+    remove(&log)
+}
+
 pub(super) fn clear(_root: &Path) -> Result<()> {
-    remove(&log(manager::LAUNCHER))?;
+    remove_log(manager::LAUNCHER)?;
+    remove_log(manager::STARTER)?;
     remove_tree(&Path::new(RUNTIME).join("rtk-launcher"))?;
     for directory in [HANDED, RUNTIME, LOGS] {
         remove_if_empty(Path::new(directory))?;

@@ -1110,6 +1110,7 @@ fn main() {
             std::process::exit(rtk_api::outcomes::exit_code(&error.outcome()) as i32);
         }
     }
+    rtkd_core::kept_small::watch();
     let code = match rtk_env::on_main_stack(entry) {
         Ok(()) => 0,
         Err(error) => {
@@ -2880,6 +2881,7 @@ async fn run(
     }
     // With a remote custodian and no authority, nothing is supervised.
     let supervisor = std::sync::OnceLock::new();
+    let bridged = bridge.is_some();
     let supervise = || -> Result<()> {
         if plan.children.is_empty() {
             return Ok(());
@@ -2892,7 +2894,7 @@ async fn run(
             },
             Arc::new(rtk_env::SystemClock),
             state_dir.clone(),
-            bridge.is_some(),
+            bridged,
         )?);
         Ok(())
     };

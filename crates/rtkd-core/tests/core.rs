@@ -595,6 +595,11 @@ fn launchd_definitions_give_each_service_and_custodian_its_own_user_and_seeds() 
             format!(
                 "<key>CREDENTIALS_DIRECTORY</key><string>/etc/ratatoskr/handed/{label}</string>"
             ),
+            // The service itself keeps its log small: launchd never opens it again (§16.2 (d)).
+            format!(
+                "<key>RTKD_LOG_FILE</key><string>/var/log/ratatoskr/{label}.log</string></dict>"
+            ),
+            format!("<key>StandardErrorPath</key><string>/var/log/ratatoskr/{label}.log</string>"),
             "<key>RunAtLoad</key><true/>".into(),
             "<key>KeepAlive</key><true/>".into(),
         ] {
@@ -637,7 +642,30 @@ fn rcd_scripts_give_each_service_and_custodian_its_own_user_and_seeds() {
         .into_iter()
         .map(|file| (file.relative_path.to_str().unwrap().to_owned(), file.text))
         .collect();
-    assert_eq!(files.len(), 6);
+    // Each log starts anew past a megabyte, and `daemon` opens the new one (§16.2 (d)).
+    let mut limited = 0;
+    for name in ["", "-endpoint", "-bridge-slack"] {
+        let text = &files[&format!("newsyslog.conf.d/ratatoskr{name}.conf")];
+        for line in text.lines() {
+            let fields: Vec<_> = line.split(' ').collect();
+            let [log, owner, "600", "1", "1024", "*", "-", pid] = fields[..] else {
+                panic!("{line}");
+            };
+            let script = pid
+                .strip_prefix("/var/run/")
+                .and_then(|name| name.strip_suffix(".pid"))
+                .unwrap();
+            assert_eq!(log, format!("/var/log/ratatoskr/{script}.log"));
+            let user = owner.split(':').next().unwrap();
+            assert!(files.contains_key(&format!("rc.d/{script}")), "{script}");
+            // The starter's file is made by the `daemon` that root starts.
+            if script != "rtkd_starter" {
+                assert!(files[&format!("rc.d/{script}")].contains(&format!("-u {user} ")));
+            }
+            limited += 1;
+        }
+    }
+    assert_eq!((files.len(), limited), (9, 6));
     for (name, user, command, after, seeded) in [
         ("rtkd_launcher", "root", "sandbox-launcher", "", false),
         (
@@ -682,7 +710,7 @@ fn rcd_scripts_give_each_service_and_custodian_its_own_user_and_seeds() {
             "rtkd_bridge_slack" | "rtkd_custodian_bridge_slack" => "/opt/ratatoskr/bridge-slack",
             _ => "/opt/ratatoskr",
         };
-        let text = &files[name];
+        let text = &files[&format!("rc.d/{name}")];
         assert!(text.starts_with("#!/bin/sh\n"));
         assert!(text.ends_with("\nrun_rc_command \"$1\"\n"));
         for expected in [
@@ -691,7 +719,7 @@ fn rcd_scripts_give_each_service_and_custodian_its_own_user_and_seeds() {
             format!("\nrcvar=\"{name}_enable\"\n"),
             format!("\n: ${{{name}_enable:=\"YES\"}}\n"),
             format!(
-                "\ncommand_args=\"-c -f -R 5 -P $pidfile -o /var/log/ratatoskr/{name}.log -u {user} {directory}/rtkd {command}\"\n"
+                "\ncommand_args=\"-c -f -H -R 5 -P $pidfile -o /var/log/ratatoskr/{name}.log -u {user} {directory}/rtkd {command}\"\n"
             ),
         ] {
             assert!(text.contains(&expected), "{expected} in {text}");
