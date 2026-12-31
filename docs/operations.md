@@ -1264,7 +1264,7 @@ Without a `settlement_url`, the exchange stays in `rtk reconcile`. Look through 
 
 ## Run a shared Shlink server
 
-Use a [listed Shlink release](../crates/rtk-links/README.md#shared-shlink-releases) on every replica. Publish the HTTPS origin and TLS public key pin. Issue each person a separate author-only key and follow the [custodian setup](../crates/rtk-custodian/README.md#shared-shlink) for all three operations. The key needs separated custody. The shortener sees clicks and can redirect a browser. Open links natively to keep the fragment out of the destination page.
+Use a [listed Shlink release](../crates/rtk-links/README.md#shared-shlink-releases) on every replica. Publish the HTTPS origin and TLS public key pin. Write the origin as `shared_shortener = "https://s.example"` at the top of each member's `daemon.toml`, before the first `[section]`. `rtk config get` then shows people which server is yours, and their daemon refuses to put a key for it, or to shorten a link with one, as a key for a server of their own, which would skip the check of the release. Issue each person a separate author-only key and follow the [custodian setup](../crates/rtk-custodian/README.md#shared-shlink) for all three operations. The key needs separated custody. The shortener sees clicks and can redirect a browser. Open links natively to keep the fragment out of the destination page.
 
 Keep the TLS public key when renewing a certificate. Wait for the new Shlink version to be listed before upgrading. A changed key, an unavailable health endpoint and an unlisted release all give `secret-use-denied: unlisted shlink version`. If you must change keys, plan for manual cleanup of old mappings. The signed policies still pin the previous key.
 

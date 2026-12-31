@@ -109,6 +109,9 @@ struct RawConfig {
     install: InstallType,
     socket_directory: Option<PathBuf>,
     broker_endpoint: Option<String>,
+    /// The origin of the short-link server this deployment's operator shares (PRD §25 E5).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    shared_shortener: Option<String>,
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     required_proven_broker: BTreeSet<rtk_types::CapabilityId>,
     credentials: BTreeMap<String, SecretHandleId>,
@@ -719,16 +722,21 @@ impl DaemonConfig {
         Ok(())
     }
     /// Refuse a new configuration, written through an installed service's local API, that changes
-    /// who may sign in as a person or where webhooks reach (§17.5): the operator's agents can
-    /// call that API. The administrator writes those sections in the service's own file.
+    /// who may sign in as a person, where webhooks reach or which short-link server is shared
+    /// (§17.5): the operator's agents can call that API. The administrator writes those settings in
+    /// the service's own file.
     pub fn require_reach_of(&self, current: &Self) -> Result<()> {
         let reach = |config: &Self| {
-            serde_json::to_value((&config.0.webauthn, &config.0.webhooks))
-                .map_err(|_| Error::malformed("daemon configuration"))
+            serde_json::to_value((
+                &config.0.webauthn,
+                &config.0.webhooks,
+                &config.0.shared_shortener,
+            ))
+            .map_err(|_| Error::malformed("daemon configuration"))
         };
         if reach(self)? != reach(current)? {
             return Err(Error::denied(
-                "on a system install the webauthn and webhooks settings are the administrator's, in the service's daemon.toml",
+                "on a system install the webauthn, webhooks and shared_shortener settings are the administrator's, in the service's daemon.toml",
             ));
         }
         Ok(())
@@ -856,6 +864,13 @@ impl DaemonConfig {
                 || ingest.origin.trim_end_matches('/') != origin.origin().as_str()
             {
                 return Err(Error::malformed("webhook ingest origin"));
+            }
+        }
+        if let Some(shared) = &self.0.shared_shortener {
+            let origin = rtk_net::Destination::parse(shared)
+                .map_err(|_| Error::malformed("shared shortener origin"))?;
+            if origin.protocol() != rtk_net::Protocol::Https || shared != origin.origin().as_str() {
+                return Err(Error::malformed("shared shortener origin"));
             }
         }
         self.0.calls.validate()?;
@@ -1092,6 +1107,25 @@ impl ConfigStore {
             .config
             .webhooks()
             .clone())
+    }
+    /// Refuse a use of the short-link server the operator shares under a policy that calls it the
+    /// person's own (PRD §25 E5): nothing would ask whether that server keeps people's links apart.
+    pub(crate) fn require_shared_hosting(
+        &self,
+        clause: &rtk_secrets::policy::UseClause,
+    ) -> Result<()> {
+        use rtk_secrets::policy::{Destination, ParameterRule};
+        let shared = self.active()?.0.shared_shortener;
+        if clause.name.starts_with("bound:shlink:")
+            && matches!(&clause.destination, Destination::Origin { origin, .. } if Some(origin) == shared.as_ref())
+            && !matches!(clause.parameters.get("hosting"), Some(ParameterRule::Enumeration(modes)) if modes.iter().all(|mode| mode == "shared-operator"))
+        {
+            return Err(Error::refused(
+                rtk_types::Outcome::PolicyDenied,
+                "your operator shares this short-link server: put the key with `hosting` fixed to `shared-operator`",
+            ));
+        }
+        Ok(())
     }
     pub fn active_calls(&self) -> Result<CallConfig> {
         Ok(self.active()?.calls().clone())

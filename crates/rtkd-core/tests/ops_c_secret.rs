@@ -1903,6 +1903,67 @@ async fn a_policy_that_charges_every_answer_declares_each_whole_alphabet() {
     daemon.stop().await;
 }
 
+/// §25 E5: the operator publishes the short-link server they share. A key for it that is put as the
+/// person's own would never be asked whether that server keeps people apart, so it is refused. A key
+/// for another server is the person's own business.
+#[tokio::test]
+async fn a_key_for_the_operators_short_link_server_is_not_put_as_a_personal_one() {
+    let state = tempfile::tempdir().unwrap();
+    rtk_ipc::ensure_secure_socket_dir(state.path()).unwrap();
+    std::fs::write(
+        state.path().join("daemon.toml"),
+        "shared_shortener = \"https://short.example\"\n",
+    )
+    .unwrap();
+    let daemon = Daemon::start(state.path()).await;
+    let mut metadata = import_metadata(&up(&daemon).await);
+    metadata.policy.contained_uses.clear();
+    let bound = |origin: &str, parameters: serde_json::Value| {
+        vec![
+            serde_json::from_value::<BoundUseInput>(serde_json::json!({
+                "adapter":"shlink","operation":"delete","charged":false,
+                "parameters":parameters,
+                "destination":{"kind":"origin","origin":origin},
+                "rate":{"uses":10,"per":60000}
+            }))
+            .unwrap(),
+        ]
+    };
+    let own = serde_json::json!({
+        "hosting":{"kind":"enumeration","values":["principal-own-instance"]}
+    });
+    metadata.policy.bound_uses = bound("https://short.example", own.clone());
+    let refused = reported(
+        daemon
+            .client
+            .call::<ops::SecretPut>(
+                &SecretPutRequest {
+                    mint: None,
+                    source: Default::default(),
+                    metadata: metadata.clone(),
+                    generate: None,
+                    exchange: None,
+                    rotates: None,
+                },
+                DEADLINE,
+            )
+            .await,
+    );
+    assert_eq!(refused, Outcome::PolicyDenied);
+
+    metadata.policy.bound_uses = bound(
+        "https://short.example",
+        serde_json::json!({
+            "hosting":{"kind":"enumeration","values":["shared-operator"]},
+            "identity_pin":{"kind":"enumeration","values":["ab".repeat(32)]}
+        }),
+    );
+    uploaded_policy(&daemon, metadata.clone()).await;
+    metadata.policy.bound_uses = bound("https://mine.example", own);
+    uploaded_policy(&daemon, metadata).await;
+    daemon.stop().await;
+}
+
 async fn uploaded_policy(daemon: &Daemon, metadata: SecretMetadataInput) -> UsePolicy {
     use http_body_util::{BodyExt, Full};
     use hyper_util::rt::TokioIo;
