@@ -325,8 +325,38 @@ async fn an_organizations_signature_is_renewed_and_ends_with_the_confinement_or_
     // Bob knows nothing of the device's agents yet, and the member's own word stands.
     reads(Some(OrgSignature::Unconfined)).await;
     let confined = pki.posture(sdk, 3, EnforcementClass::X2).await;
+    sdk.record_posture(confined.clone()).await.unwrap();
     reader.record_posture(confined).await.unwrap();
     reads(Some(OrgSignature::Counts)).await;
+
+    // The device knows when its agents lose confinement, even before the organization
+    // publishes a new posture. The same declaration and signature stay on file.
+    assert_eq!(
+        signature(sdk, space, device).await,
+        Some(OrgSignature::Counts)
+    );
+    for (enforcement, expected) in [
+        (EnforcementClass::X1, OrgSignature::Unconfined),
+        (EnforcementClass::X2, OrgSignature::Counts),
+    ] {
+        sdk.state_standing(
+            &a,
+            rtk_identity::HostMark::new(alice.principal, Some(b"machine"), None),
+            Some(rtk_identity::DeviceClasses {
+                device,
+                enforcement,
+                unmediated_paths: Default::default(),
+                wake_tier: rtk_types::WakeTier::E,
+            }),
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+        common::eventually(sdk, || async {
+            signature(sdk, space, device).await == Some(expected)
+        })
+        .await;
+    }
 
     // The device renews without the organization.
     a.close().await;

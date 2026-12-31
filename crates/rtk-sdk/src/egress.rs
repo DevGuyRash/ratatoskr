@@ -106,7 +106,7 @@ pub(crate) fn declarations(ctx: &Ctx<'_>, space: SpaceId) -> Result<Vec<Sequence
             &[space.as_bytes().as_slice(), d.device.as_bytes()].concat(),
         )?;
         let class = match attestation {
-            Some(_) => crate::posture::current(ctx.tx, &ctx.inner.trust, d.device, ctx.now)?
+            Some(_) => crate::posture::enforced(ctx, d.member, d.device)?
                 .map(|posture| posture.declaration.enforcement),
             None => None,
         };
