@@ -845,10 +845,7 @@ impl<T: PlatformTransport> Bridge<T> {
     ) -> Result<()> {
         let config = registration.config();
         let now = self.clock.now();
-        let outcome = match self
-            .enrolled(record.sender, confirmation.statement.device)
-            .await
-        {
+        let outcome = match self.enrolled(record.sender, &confirmation.statement).await {
             Ok(device) => self
                 .identities()
                 .confirm_link(proposal, code, Some(&confirmation), &device, now)
@@ -876,11 +873,12 @@ impl<T: PlatformTransport> Bridge<T> {
     async fn enrolled(
         &self,
         principal: PrincipalId,
-        device: rtk_types::DeviceId,
+        confirmation: &rtk_proto::CeremonyConfirmation,
     ) -> Result<EnrolledDevice> {
+        let device = confirmation.device;
         let (key, valid_until) = self
             .endpoint
-            .confirming_device(principal, device)
+            .confirming_device(principal, confirmation)
             .await
             .map_err(mapped)?;
         Ok(EnrolledDevice {
@@ -1174,7 +1172,7 @@ impl BridgeStore {
                 // A missing device is not proof of zero enrollment. In particular
                 // never reduce a linked pair to a one-person vote on that basis.
                 let (key, valid_until) = endpoint
-                    .confirming_device(link.principal, link.device)
+                    .confirming_device(link.principal, &signature.statement)
                     .await
                     .map_err(mapped)?;
                 if endpoint.now() >= valid_until {

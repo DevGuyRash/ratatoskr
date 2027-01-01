@@ -51,6 +51,17 @@ pub struct JoinRequestView {
     pub proposal: Option<ProposalId>,
 }
 
+/// The requests that wait for the caller's decision.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct JoinRequestPage {
+    pub items: Vec<JoinRequestView>,
+    pub next_cursor: Option<String>,
+    /// Earlier requests may wait that this device cannot read: how many, into which space, and who
+    /// can decide them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unread: Option<String>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum RequesterKind {

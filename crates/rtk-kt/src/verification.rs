@@ -393,7 +393,7 @@ pub fn respond_to_fork(
         || confirmation.class != proposal.class
         || confirmation.decision != CeremonyDecision::Confirm
         || confirmation.device != owner.device
-        || confirmation.channel == CeremonyChannel::SharedShell
+        || confirmation.channel != CeremonyChannel::SeparateDevice
         || confirmation.confirmed_at < proposal.created_at
         || confirmation.confirmed_at >= proposal.expiry
         || confirmation.confirmed_at > now

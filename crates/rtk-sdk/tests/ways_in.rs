@@ -749,6 +749,85 @@ async fn a_second_administrator_leaves_the_key_that_requests_are_sealed_to() {
     }
 }
 
+/// §13.9: whoever could decide a request leaves while a new administrator was not online yet. The
+/// key ends with that, and the next one goes to whoever is there. The new administrator is told of
+/// the request it cannot read, and gets it with the first key that it can read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_administrator_gets_the_requests_that_came_before() {
+    let asking = Asking::new(9871).await;
+    let (world, space) = (&asking.world, asking.space);
+    let (bob, bobs) = second_member(world, space, 9872).await;
+    let (dave, daves) = second_member(world, space, 9873).await;
+    for member in [&bob, &dave] {
+        let rights = [Right::new("invite").unwrap()].into();
+        let given = asking
+            .alice()
+            .extend_authority(&world.client, space, member.principal, rights)
+            .await
+            .unwrap();
+        asking.applied(given).await;
+    }
+    let named = async || {
+        let card = asking
+            .client
+            .space_join_key(&asking.carol.endpoint, space, None)
+            .await;
+        card.ok().map(|key| key.public)
+    };
+    let first = named().await.expect("the space can be asked");
+    // Bob gets the key. Dave's device takes no step yet, so his receiving key is known to nobody.
+    eventually(asking.alice(), || async {
+        let _ = bob.endpoint.maintain_admission_keys(&bobs).await;
+        let _ = asking.alice().maintain_admission_keys(&world.client).await;
+        named().await.is_some_and(|key| key != first)
+    })
+    .await;
+    let second = named().await.unwrap();
+    let request = asking.asked(1).await;
+    eventually(&dave.endpoint, || async {
+        let unread = dave.endpoint.unread_join_requests(Some(space)).await;
+        unread.unwrap().is_some()
+    })
+    .await;
+    let told = dave.endpoint.unread_join_requests(Some(space)).await;
+    let told = told.unwrap().unwrap();
+    assert!(told.contains("may still wait: 1."), "{told}");
+    assert_eq!(
+        dave.endpoint.admission_notice(Some(space)).await.unwrap(),
+        Some(told)
+    );
+    let listed = dave.endpoint.join_requests(space).await.unwrap();
+    assert!(listed.is_empty());
+
+    remove(&world.alice, &world.client, space, &bob).await;
+    eventually(asking.alice(), || async {
+        let _ = asking.alice().maintain_admission_keys(&world.client).await;
+        named().await.is_some_and(|key| key != second)
+    })
+    .await;
+    let still = dave.endpoint.unread_join_requests(Some(space)).await;
+    assert!(still.unwrap().is_some(), "only Alice can read it");
+
+    eventually(&dave.endpoint, || async {
+        let _ = dave.endpoint.maintain_admission_keys(&daves).await;
+        let _ = asking.alice().maintain_admission_keys(&world.client).await;
+        let listed = dave.endpoint.join_requests(space).await.unwrap();
+        listed.iter().any(|waiting| waiting.request == request)
+    })
+    .await;
+    let read = dave.endpoint.join_request(request).await.unwrap();
+    assert_eq!(
+        (read.requester, read.note.as_str()),
+        (asking.carol.principal, "please")
+    );
+    let told = dave.endpoint.unread_join_requests(Some(space)).await;
+    assert_eq!(told.unwrap(), None);
+    for client in [bobs, daves] {
+        client.stop().await.ok();
+    }
+    asking.close().await;
+}
+
 /// Carol asked to come in, and was invited as well. The invitation is withdrawn; what she asked was
 /// decided by nobody yet, so it waits on, and can be approved.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

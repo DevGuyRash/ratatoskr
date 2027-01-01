@@ -1508,7 +1508,7 @@ async fn decided_removal(env: Env) {
         })
         .await;
     assert_eq!(refused(&reply), Outcome::SeparationRequired);
-    let expired = signed_until(&phone, &phone, yes, apart, now());
+    let expired = signed_until(&phone, &phone, yes, apart.clone(), now());
     let mut extended = expired.clone();
     if let RemovalGround::Confirmed { expiry, .. } = &mut extended {
         *expiry = now().saturating_add(rtk_types::DurationMs::from_mins(5));
@@ -1519,9 +1519,9 @@ async fn decided_removal(env: Env) {
         // The principal did not begin on it, so no administrator speaks through it.
         RemovalGround::Administrator,
         // Its own key under the phone's name, and the phone's word about something else.
-        confirmed(&further, &phone, yes, apart),
-        confirmed(&phone, &further, yes, apart),
-        confirmed(&phone, &phone, CeremonyDecision::Decline, apart),
+        confirmed(&further, &phone, yes, apart.clone()),
+        confirmed(&phone, &further, yes, apart.clone()),
+        confirmed(&phone, &phone, CeremonyDecision::Decline, apart.clone()),
         confirmed(&phone, &phone, yes, CeremonyChannel::SharedShell),
     ] {
         let reply = stolen
@@ -2570,9 +2570,32 @@ async fn expelled(env: Env) {
     let still = Client::connect(broker.addr, &env.ca, &member).await;
     still.close().await;
 
+    // It listed itself. Nobody else could unlist it afterwards (§13.1).
+    let mut listed = Client::connect(broker.addr, &env.ca, &member).await;
+    let card = principal_card(&member, 1, rtk_types::WakeTier::B, "reviewer");
+    let reply = listed.call(&rtk_broker::wire::CardPublish { card }).await;
+    open_or_refusal::<rtk_broker::wire::CardAck>(&reply).unwrap();
+    listed.close().await;
+    let cards = async |broker: &TestBroker| {
+        let reply = Https::new(broker.addr, &env.ca)
+            .request("GET", "/v1/directory?q=reviewer", Vec::new(), &[])
+            .await;
+        rtk_codec::from_slice::<Vec<rtk_proto::Signed<rtk_proto::Card>>>(&reply.body)
+            .unwrap()
+            .len()
+    };
+    assert_eq!(cards(&broker).await, 1);
+
     let decision = expel(member.principal, member.principal);
     let reply = session.call(&decision).await;
     let ack = open_or_refusal::<AuthorityAck>(&reply).unwrap();
+    assert_eq!(cards(&broker).await, 0);
+    // Nobody takes an expelled principal off probation (§13.3).
+    let released = env.org.principal_status(member.principal, 1, false);
+    assert_eq!(
+        refused(&session.call(&released).await),
+        Outcome::PolicyDenied
+    );
     // The issuer goes away without submitting a second frame. The very entry
     // that barred the member must carry its signed expulsion.
     session.close().await;
@@ -2632,7 +2655,8 @@ async fn expelled(env: Env) {
     session.close().await;
     broker.stop().await;
     let broker = env.start(Start::default()).await;
-    // Expulsion also withdraws the listing. After a restart the certificate
+    assert_eq!(cards(&broker).await, 0);
+    // Expulsion also withdraws the device's log entry. After a restart the certificate
     // therefore fails admission before the separate revocation check.
     let mut session = Client::connect(broker.addr, &env.ca, &operator).await;
     let current: KtCurrent = open_or_refusal(

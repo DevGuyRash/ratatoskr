@@ -45,8 +45,12 @@
     "operation": "andon",
     "reply": {
       "result": {
-        "generation": 3,
-        "seq": 7
+        "scopes": [
+          "space",
+          {
+            "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+          }
+        ]
       },
       "status": "completed"
     },
@@ -11351,6 +11355,15 @@
             "scope": "space",
             "pause_dispatch": true,
             "stop_execution": false
+          }
+        ],
+        "joined_later": [
+          {
+            "role": "reviewers",
+            "control": "stop-execution",
+            "principals": [
+              "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+            ]
           }
         ]
       },

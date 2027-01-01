@@ -114,6 +114,8 @@ pub struct Followed {
     pub through: u64,
     /// What it says of the principal now, once it has read all of it and that was due.
     pub news: Option<News>,
+    /// Whether it is on probation (§13.3), by the authority's latest word.
+    pub status: Option<rtk_proto::Signed<crate::wire::PrincipalStatus>>,
 }
 
 /// What the authority says of a principal whose journal it read.

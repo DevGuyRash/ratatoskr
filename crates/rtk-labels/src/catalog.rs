@@ -129,10 +129,11 @@ pub const HOST_VISIBLE_METADATA: &[&str] = &[
     "For calls: which devices are connected to the media forwarder, packet timing and sizes, and, where a space enables visible mode, speaking activity and video stream sizes and times (§6.14).",
     "Any consent rule a principal chose to have the broker enforce (§12.9).",
     "Connection IP addresses and session timing, except for unauthenticated reads made through an oblivious relay (§5).",
+    "Push providers (APNs, FCM), where a device uses one: which broker sent a ping to that device, and when. A ping carries nothing else (§11.4).",
 ];
 
 pub const HOST_INVISIBLE: &[&str] = &[
-    "Message bodies, operation arguments, attachment contents and filenames, thread titles, reply references, and mentions.",
+    "Message bodies, operation arguments, attachment contents, keys, names and media types, thread titles, reply references, and mentions.",
     "Sealed locator targets, register names and values, secret values, secret use policies and secret use budgets.",
     "Call media, consent manifests except for the broker-enforced subset, and member egress declarations.",
     "Egress webhook and notify payloads, sealed outcome details, and the private fields inside encrypted envelopes.",

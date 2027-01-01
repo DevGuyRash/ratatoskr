@@ -4207,7 +4207,21 @@ async fn an_enrollment_link_hands_an_orgs_ticket_to_the_machine_its_creator_comp
         )
     };
     assert!(paste()["result"]["share_url"].is_string());
-    assert_eq!(paste()["outcome"], "overloaded");
+    let refused = paste();
+    assert_eq!(refused["outcome"], "overloaded");
+    let reason = refused["reason"].as_str().unwrap();
+    assert!(reason.contains("org-root end-probation"), "{reason}");
+    // The org's operator ends it at the authority. The broker and the machine hear of it there.
+    let end = org.command(rtk_authority::EndProbation { principal: agent });
+    let (AuthorityResponse::ProbationEnded(ended), _) = service
+        .call(AuthorityRequest::EndProbation(end))
+        .await
+        .unwrap()
+    else {
+        panic!("the end of the probation")
+    };
+    assert!(!ended.statement.probationary);
+    wait_for(|| async { paste()["result"]["share_url"].is_string().then_some(()) }).await;
     for daemon in [new, host, service] {
         daemon.stop().await;
     }

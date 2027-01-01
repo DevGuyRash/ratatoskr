@@ -173,7 +173,20 @@ async fn exchange(
                     .map_err(|_| Error::refused(Outcome::TargetUnavailable, "gateway executable"))?
             };
             crate::release::installed(&directory(state), &executable).await?;
-            let mut child = Command::new(&executable)
+            // Linux starts the verified copy itself, whatever is put in its place meanwhile.
+            #[cfg(target_os = "linux")]
+            let sealed = crate::release::sealed(&directory(state), &executable).await?;
+            #[cfg(target_os = "linux")]
+            let image = match &sealed {
+                Some(copy) => {
+                    use std::os::fd::AsRawFd;
+                    format!("/proc/self/fd/{}", copy.as_raw_fd()).into()
+                }
+                None => executable.clone(),
+            };
+            #[cfg(not(target_os = "linux"))]
+            let image = &executable;
+            let mut child = Command::new(image)
                 .arg("managed")
                 .arg(state.join("gateway.json"))
                 .env_clear()

@@ -4425,6 +4425,7 @@ where
             settle.request,
             caller.principal,
             &settle.settlement,
+            shared.trace.get().map(|sink| (sink.as_ref(), now)),
         )
         .await?;
         let record = LogRecord::Notice(NoticeRecord {

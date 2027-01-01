@@ -2212,9 +2212,11 @@ where
 /// has not read, and do what it says then: journal its declarations of the principal's devices, and
 /// list the devices that the journal admits (§4.1, §4.6, §12.9). Every member that reads the journal
 /// and a daemon that is its org's authority come to the same device set. The word on a principal the
-/// authority revoked is returned, for [`crate::authority::expel`].
+/// authority revoked is returned, for [`crate::authority::expel`]. With `sessions` a later word on
+/// the principal's probation is journaled too (§13.3), and its devices connect anew.
 pub(crate) async fn follow<P, J>(
     shared: &Arc<Shared<P, J>>,
+    sessions: Option<&crate::session::Sessions>,
     principal: rtk_types::PrincipalId,
 ) -> BrokerResult<Vec<crate::router::Expelled>>
 where
@@ -2236,6 +2238,9 @@ where
         let Some(followed) = service.follow(principal, page).await? else {
             return Ok(Vec::new());
         };
+        if let (Some(sessions), Some(status)) = (sessions, followed.status) {
+            crate::authority::later_status(shared, sessions, status).await?;
+        }
         if let Some(news) = followed.news {
             for declaration in news.declarations {
                 let event = rtk_identity::IdentityEvent::Record(declaration)
@@ -2260,12 +2265,15 @@ where
 
 /// [`follow`] after `principal`'s journal changed. The change itself stands, so what stops this now
 /// is left to the next round of [`crate::session::Sessions::watch_authority`].
-pub(crate) async fn followed<P, J>(shared: &Arc<Shared<P, J>>, principal: rtk_types::PrincipalId)
-where
+pub(crate) async fn followed<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    sessions: Option<&crate::session::Sessions>,
+    principal: rtk_types::PrincipalId,
+) where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
-    if let Err(error) = follow(shared, principal).await {
+    if let Err(error) = follow(shared, sessions, principal).await {
         tracing::info!(%principal, outcome = %error.outcome(), "the organization's authority reads a journal in a later round");
     }
 }

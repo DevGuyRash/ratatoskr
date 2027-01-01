@@ -103,6 +103,10 @@ pub struct OperatorStatementEffects {
     pub declares_release_signer: bool,
     pub declares_enrollment_service: bool,
     pub declares_plaintext_services: Vec<String>,
+    /// Whether a signed statement of the server that runs the space is held here. Without one
+    /// nothing is known of what the host runs beside it.
+    #[serde(default)]
+    pub held: bool,
 }
 /// Explicit current inputs. Past marks are deliberately absent from this type.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -152,6 +156,20 @@ impl LabelDecision {
         } else {
             Some(self.label)
         }
+    }
+    /// Every way by which this decision lets the host read content through something it runs
+    /// (§3.4, path 4). The answer about host confidentiality reads the same list as the label.
+    pub fn host_paths(&self) -> impl Iterator<Item = &str> {
+        // The reductions and the wait for an epoch carry no path of their own.
+        const READS: [&str; 2] = ["LR-03: ", "LR-14: "];
+        self.open_paths
+            .iter()
+            .filter(|open| {
+                open.path == Some(DisclosurePath::HostOperatedPlaintextService)
+                    || open.description == AWAITING_EPOCH
+                    || READS.iter().any(|rule| open.description.starts_with(rule))
+            })
+            .map(|open| open.description.as_str())
     }
     pub fn render(&self) -> String {
         let mut rendered = self.render_base();
@@ -253,6 +271,8 @@ pub struct RenderedLabel {
 }
 const WITNESS_SHORTFALL: &str =
     "fewer than k independent witnesses; host confidentiality unavailable";
+
+const AWAITING_EPOCH: &str = "MLS epoch must advance after removal of the weakening cause";
 
 pub fn evaluate(input: &LabelInputs, now: Timestamp) -> LabelDecision {
     let mut paths = vec![];
@@ -664,7 +684,7 @@ impl LabelHistory {
             decision.label = ConfidentialityLabel::Sealed;
             decision.open_paths.push(OpenPath {
                 path: None,
-                description: "MLS epoch must advance after removal of the weakening cause".into(),
+                description: AWAITING_EPOCH.into(),
             });
         }
         self.last_advance = Some((from, generation, observed_at));
@@ -713,7 +733,7 @@ impl LabelHistory {
             decision.label = ConfidentialityLabel::Sealed;
             decision.open_paths.push(OpenPath {
                 path: None,
-                description: "MLS epoch must advance after removal of the weakening cause".into(),
+                description: AWAITING_EPOCH.into(),
             });
         }
     }

@@ -432,7 +432,7 @@ fn grant(
             &record.set,
             earlier,
             &record.authorization,
-            verifier.ok_or(SdkError::Outcome(Outcome::CapabilityAbsent))?,
+            verifier.unwrap_or(&rtk_identity::SecurityKeysOnly),
             record.installed_at,
             owner.authorized(at),
             record.kt_head_at,
@@ -700,7 +700,7 @@ fn renew(
             &renewal.set,
             earlier,
             &renewal.authorization,
-            verifier.ok_or(SdkError::Outcome(Outcome::CapabilityAbsent))?,
+            verifier.unwrap_or(&rtk_identity::SecurityKeysOnly),
             renewal.at,
             owner.authorized(at),
             renewal.kt_head_at,
@@ -798,7 +798,7 @@ fn verified(
         },
         records,
         &histories,
-        ctx.inner.webauthn(),
+        Some(ctx.inner.webauthn()),
     ))
 }
 
@@ -916,7 +916,7 @@ pub(crate) fn publication(
         &records,
         &histories,
         None,
-        ctx.inner.webauthn(),
+        Some(ctx.inner.webauthn()),
     );
     let mut installed = Vec::new();
     let mut voided = Vec::new();
@@ -1127,7 +1127,7 @@ fn binding_record(
         kt_head_at,
         &records,
         &histories,
-        ctx.inner.webauthn(),
+        Some(ctx.inner.webauthn()),
     )
 }
 
@@ -1596,7 +1596,7 @@ impl Endpoint {
                                 ctx.now.max(requested_at),
                                 requested_at,
                                 ctx.bounds()?.kt_max_staleness(),
-                                ctx.inner.webauthn(),
+                                Some(ctx.inner.webauthn()),
                             )?;
                             statement.clone()
                         }

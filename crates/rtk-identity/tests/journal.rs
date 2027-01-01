@@ -2517,6 +2517,25 @@ impl Recovered {
     }
 }
 
+/// §4.6, §12.9: somebody whose only controller was a security key and who lost it comes back with the
+/// recovery code: until the window closed the key decides as before, and then the keys of the new
+/// device do and the lost one no longer.
+#[test]
+fn a_recovery_takes_the_place_of_a_lost_security_key() {
+    let p = Principal::new();
+    let lost = KeyMaterial::Passkey {
+        credential_id: vec![7; 16],
+        cose_key: vec![9; 77],
+    };
+    let set = ControllerSet::new(1, vec![lost.clone()], 1, 1).unwrap();
+    let new = Recovered::new(&p);
+    let entries = [(10 * HOUR, new.announced(Some(new.named(&p, &p.recovery))))];
+    let open = p.replay_with(&new.devices, &set, &entries, &[], 82 * HOUR - 1);
+    assert_eq!(open.controller_set.unwrap().keys(), [lost]);
+    let closed = p.replay_with(&new.devices, &set, &entries, &[], 82 * HOUR);
+    assert_eq!(closed.controller_set.unwrap().keys(), new.set().keys());
+}
+
 /// A recovery brings the controllers made on the new device once nobody objected for 72 hours of
 /// the journal's time, whatever the holder of the lost keys changed meanwhile (§4.6, §12.9).
 #[test]
@@ -3048,6 +3067,7 @@ fn a_device_whose_recovery_met_an_objection_names_no_custodian() {
             statement_key: key.verifying_key(),
             earlier: Vec::new(),
             conformance: [9; 32],
+            apart: None,
         };
         IdentityEvent::Record(IdentityRecord::Custodian(
             Signed::sign(statement, key).unwrap(),
@@ -4032,6 +4052,8 @@ fn standalone(
     rotation: Signed<RecoveryKeyRotation>,
 ) -> Result<DeviceSet, IdentityError> {
     let credential = PrincipalCredential {
+        agent_of: None,
+        may_add_agents: false,
         principal_id: p.id,
         kind: PrincipalKind::Human,
         org: p.org,

@@ -47,7 +47,7 @@ async fn hosted_playback_requires_the_named_speech_destination() {
     destination.id = destination.expected_id().unwrap();
     let id =
         t.a.endpoint
-            .update_egress_destinations(t.space, vec![], vec![destination.clone()], None)
+            .update_egress_destinations(t.space, vec![], vec![destination.clone()])
             .await
             .unwrap();
     t.ac.wait_accepted(id, common::WAIT).await.unwrap();
@@ -79,7 +79,7 @@ async fn hosted_playback_requires_the_named_speech_destination() {
     .expect("authorized speech playback receives the other member");
     let id =
         t.a.endpoint
-            .update_egress_destinations(t.space, vec![destination.id], vec![], None)
+            .update_egress_destinations(t.space, vec![destination.id], vec![])
             .await
             .unwrap();
     let seq = t.ac.wait_accepted(id, common::WAIT).await.unwrap();
@@ -403,13 +403,16 @@ async fn call_rights_and_the_speaking_policy_are_enforced_through_the_api() {
     // A visible call cannot be started while the space policy is hidden.
     assert!(reported(
         &a.call::<api_ops::CallStart>(&CallStartRequest {
-            hidden_speaking: false,
+            hidden_speaking: Some(false),
             ..start.clone()
         })
         .await,
         Outcome::PolicyDenied
     ));
-    let request = call_of(&a, &t, true).await;
+    // Nobody chose anything, so who speaks stays hidden from the forwarder.
+    let request = call_of(&a, &t, None).await;
+    let unasked = completed(a.call::<api_ops::CallMediaStatus>(&request).await);
+    assert!(unasked.call.hidden_speaking);
     assert!(reported(
         &b.call::<api_ops::CallJoin>(&request).await,
         Outcome::PolicyDenied
@@ -495,8 +498,13 @@ async fn call_rights_and_the_speaking_policy_are_enforced_through_the_api() {
         Outcome::TargetUnavailable
     ));
     completed(a.call::<api_ops::CallEnd>(&request).await);
-    // With the policy now visible, a new call may be visible.
-    let again = call_of(&a, &t, false).await;
+    // A caller may still ask for more than the space does, and one who asks for nothing gets what
+    // the space chose.
+    let hidden = call_of(&a, &t, true).await;
+    let view = completed(a.call::<api_ops::CallMediaStatus>(&hidden).await);
+    assert!(view.call.hidden_speaking);
+    completed(a.call::<api_ops::CallEnd>(&hidden).await);
+    let again = call_of(&a, &t, None).await;
     let view = completed(a.call::<api_ops::CallMediaStatus>(&again).await);
     assert!(view.call.active && !view.call.hidden_speaking);
     completed(a.call::<api_ops::CallJoin>(&again).await);

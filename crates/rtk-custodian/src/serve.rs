@@ -317,6 +317,10 @@ pub async fn answer_gate(custodian: &Custodian, call: GateCall) -> GateAnswer {
         GateCall::Follow { space, moves } => {
             custodian.follow(space, moves).await.unwrap_or_else(refused)
         }
+        GateCall::EndpointRestored { at } => custodian
+            .endpoint_restored(at)
+            .await
+            .map_or_else(refused, |()| GateAnswer::Done),
         GateCall::Standing(proof) => custodian.standing(&proof).await.unwrap_or_else(refused),
         GateCall::ApplyFeed {
             handle,

@@ -122,6 +122,10 @@ pub mod serve;
 pub mod settle;
 #[cfg(feature = "egress-proxy")]
 pub mod sidecar;
+#[cfg(feature = "test-support")]
+pub mod spend_register;
+#[cfg(not(feature = "test-support"))]
+mod spend_register;
 mod state;
 mod store;
 #[cfg(feature = "postgres")]

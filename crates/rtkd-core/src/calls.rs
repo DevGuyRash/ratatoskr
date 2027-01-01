@@ -1083,6 +1083,14 @@ impl Worker {
         if let Some(state) = running {
             return Err(self.occupied(&state).await);
         }
+        let speaking = match input.hidden_speaking {
+            Some(hidden) => mode(hidden),
+            None => self
+                .endpoint()
+                .call_speaking_default(input.space)
+                .await
+                .map_err(domain)?,
+        };
         let id = nonce();
         let (mut forwarder, bind_ip, forwarded_by) = self.forwarder(input.space, id).await?;
         let bound = forwarder
@@ -1107,7 +1115,7 @@ impl Worker {
                         forwarder: local,
                         forwarded_by,
                         bandwidth,
-                        mode: mode(input.hidden_speaking),
+                        mode: speaking,
                     },
                     input.wake,
                     input.wake_targets.into_iter().collect(),

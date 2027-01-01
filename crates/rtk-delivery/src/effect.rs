@@ -226,7 +226,7 @@ pub struct RecoveredOutcome {
     pub binding: SignerBinding,
 }
 /// A device identity and the verifying key admitted for that device.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SignerBinding {
     pub device: DeviceId,
     pub key: VerifyingKey,

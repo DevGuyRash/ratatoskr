@@ -97,6 +97,10 @@ pub struct MemberClassView {
     pub comparison: Option<VerificationView>,
     #[schemars(with = "Via<PrincipalId>")]
     pub principal: PrincipalId,
+    /// The member that added this agent (§4.2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Via<PrincipalId>>")]
+    pub agent_of: Option<PrincipalId>,
     #[schemars(with = "Via<DeviceId>")]
     pub device: DeviceId,
     /// Established by MLS membership for this endpoint alone, never for its delegates.
@@ -189,6 +193,10 @@ pub struct SpaceView {
     /// Why this device's agents start nothing in the space, if this device may have missed a change
     /// there. People read and write as before.
     pub agents_held: Option<String>,
+    /// What the members are not told of this device: where what it reads goes. Says what follows for
+    /// the space's label, and what to run. Shown when one space is asked for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undeclared: Option<String>,
     pub verification: SpaceVerification,
     /// Set once the space is closed (PRD §8.4). Nothing new is sent or admitted there. What its
     /// members hold stays readable under the space's retention policy.
@@ -1156,7 +1164,31 @@ pub struct ReminderView {
     pub late: bool,
 }
 
-/// Scoped pause/resume/force-close control interpreted by the domain evaluator.
+/// Whose work an andon holds (§14.5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum AndonScope {
+    /// The whole space's.
+    Space,
+    /// One member's.
+    Principal(#[schemars(with = "Via<PrincipalId>")] PrincipalId),
+}
+
+/// Whom one andon command names. It holds single members: whoever gets the role later is not held.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum AndonTarget {
+    /// The whole space, whoever joins it later included.
+    Space,
+    /// One member.
+    Principal(#[schemars(with = "Via<PrincipalId>")] PrincipalId),
+    /// Several members, 256 at most.
+    Principals(#[schemars(with = "Vec<Via<PrincipalId>>")] Vec<PrincipalId>),
+    /// Whoever holds this named role now.
+    Role(String),
+}
+
+/// Pause new work or stop work that runs, or lift that again, for everybody named or nobody.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AndonRequest {
@@ -1164,16 +1196,20 @@ pub struct AndonRequest {
     pub space: SpaceId,
     #[schemars(with = "Via<rtk_proto::AndonControl>")]
     pub control: rtk_proto::AndonControl,
-    #[schemars(with = "Via<rtk_proto::AndonScope>")]
-    pub scope: rtk_proto::AndonScope,
+    pub scope: AndonTarget,
     pub raised: bool,
+}
+
+/// Whom an andon command was sent out for. It holds once `andon.list` shows it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AndonSent {
+    pub scopes: Vec<AndonScope>,
 }
 
 /// One scope's andon in force (§14.5): which of the two controls are raised.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct AndonView {
-    #[schemars(with = "Via<rtk_proto::AndonScope>")]
-    pub scope: rtk_proto::AndonScope,
+    pub scope: AndonScope,
     /// No new work starts.
     pub pause_dispatch: bool,
     /// Work already running is interrupted.
@@ -1184,6 +1220,18 @@ pub struct AndonView {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct AndonsInForce {
     pub andons: Vec<AndonView>,
+    /// Who got a role after a control was raised for it from this device, and is not held by it.
+    pub joined_later: Vec<AndonJoinedLater>,
+}
+
+/// Members who hold a role now and are not held by a control that was raised for the role before.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AndonJoinedLater {
+    pub role: String,
+    #[schemars(with = "Via<rtk_proto::AndonControl>")]
+    pub control: rtk_proto::AndonControl,
+    #[schemars(with = "Vec<Via<PrincipalId>>")]
+    pub principals: Vec<PrincipalId>,
 }
 
 /// Cooperative two-phase interrupt, with a required deadline.

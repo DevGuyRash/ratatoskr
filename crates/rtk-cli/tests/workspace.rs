@@ -249,5 +249,12 @@ fn hook_installers_explain_workspace_selection() {
         for selector in ["RTK_AGENT", "RTK_API_TOKEN", "workspace"] {
             assert!(step.contains(selector), "{harness}: {step}");
         }
+        // The harness names who reads what its agent reads, and the person says it to the space.
+        let provider = [("claude-code", "Anthropic"), ("codex", "OpenAI")]
+            .into_iter()
+            .find_map(|(name, provider)| (name == harness).then_some(provider))
+            .unwrap();
+        let declare = format!("rtk egress declare --space SPACE --model {provider}`");
+        assert!(step.contains(&declare), "{harness}: {step}");
     }
 }

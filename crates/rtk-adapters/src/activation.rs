@@ -240,6 +240,9 @@ pub enum RunEnd {
     TimeLimit,
     /// The daemon stopped or failed while the command ran, and the command was stopped.
     Interrupted,
+    /// A stop of execution was raised over the command's work, and the daemon ended it (§14.5).
+    /// The keeper only knows that it was told to end; whoever told it says this.
+    Stopped,
 }
 
 impl RunEnd {
@@ -266,6 +269,10 @@ impl RunEnd {
             Self::BriefingUnread => "the command did not read the briefing".into(),
             Self::TimeLimit => "the command ran past its time limit".into(),
             Self::Interrupted => "the daemon stopped while the command ran".into(),
+            Self::Stopped => {
+                "work was stopped in a space it was woken from; the wakes wait for the stop to be lifted"
+                    .into()
+            }
         }
     }
 }
@@ -362,6 +369,7 @@ enum ExitCode {
     BriefingUnread,
     TimeLimit,
     Interrupted,
+    Stopped,
 }
 
 impl RecoveryInput {

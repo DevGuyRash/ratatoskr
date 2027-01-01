@@ -15,7 +15,7 @@ The daemon's optional `calls` feature (on by default; `rtkd --no-default-feature
 | Operation | What it does |
 |---|---|
 | `call.list` | The calls running in the caller's spaces: the announcement the other operations take, the starter, who forwards it if the starter's daemon does not, who takes part, who is muted and who records. |
-| `call.start` | Announce a call and serve it. `wake` and `wake_targets` ask to wake whom it is for (everyone else in the space when nobody is named). It needs `call:start`; the wake itself is granted by the caller's wake rights and each recipient's policy (PRD §11), and the reply says why it was reduced. |
+| `call.start` | Announce a call and serve it. `wake` and `wake_targets` ask to wake whom it is for (everyone else in the space when nobody is named). It needs `call:start`; the wake itself is granted by the caller's wake rights and each recipient's policy (PRD §11), and the reply says why it was reduced. Without `hidden_speaking` the call follows the space's speaking policy, which hides who speaks until an administrator shows it. |
 | `call.join` | Take part, with a fresh media process. Joining again after the connection was lost negotiates it anew. |
 | `call.leave`, `call.mute` of oneself, `call.end` of one's own call | Take effect on this device before anything is sent. `awaiting` in the reply says why the others do not know yet, if they do not. |
 | `call.mute` of another device, `call.set_speaking_mode` | `space:admin` moderation, done once the sequencer accepted it. |
@@ -37,7 +37,7 @@ measured_downlink_bps = 160000   # example only: use your own measurement
 
 Both systems exchange samples. Neither `rtk` nor `rtkd` opens a microphone or a loudspeaker. For live conversation you need a local audio client to capture and play the samples. An agent can produce and consume them directly through the local API. The commands below let you check each step with files. Run them in a shell or PowerShell, using a private working directory because the audio is plaintext.
 
-1. To start a hidden call, put `{"space":"SPACE","thread":"THREAD","hidden_speaking":true}` in `start.json` with the actual IDs. Run `rtk --json call start --args '@start.json'`. Take `reply.result.call.announcement` from the answer. For an existing call, take the item's `announcement` from `rtk --json call list`.
+1. To start a hidden call, put `{"space":"SPACE","thread":"THREAD"}` in `start.json` with the actual IDs. Run `rtk --json call start --args '@start.json'`. Take `reply.result.call.announcement` from the answer. For an existing call, take the item's `announcement` from `rtk --json call list`.
 2. Put that whole value under the single key `announcement` in `call.json`. Everyone who wants audio, including the starter, runs `rtk --json call join --args '@call.json'`. Check `rtk --json call media-status --args '@call.json'` for `connected` and `voice.state`.
 3. To send, copy the object into `capture.json` and add `samples`, a JSON array of signed 16-bit integers in mono at 48 kHz. Each 20 ms frame has 960 samples. Run `rtk --json call audio-write --args '@capture.json'`. Only `sending` queues speech. A full queue reports `overloaded`.
 4. At the other end run `rtk --json call audio-read --args '@call.json'`. Each entry in `reply.result.frames` has a sender, timestamp and samples to play. For continuous audio, keep feeding `call.audio_write` and draining `call.audio_read` in your client. Old playback frames are dropped if it falls behind.

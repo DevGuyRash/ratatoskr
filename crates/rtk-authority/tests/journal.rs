@@ -1145,3 +1145,55 @@ async fn a_device_that_starts_serving_agents_stops_deciding_in_the_log() {
         );
     }
 }
+
+/// §20.1, §25 B3: this authority's entry says of a device that a touch separates a decision on it only
+/// while its custodian states that no agent reaches the person there.
+#[tokio::test]
+async fn the_log_says_where_a_touch_counts_while_the_custodian_does() {
+    let mut f = Fixture::new();
+    let a = open(&f).await;
+    let (mut person, _) = Person::new(&mut f, &a, 2).await;
+    let (principal, device) = (person.principal, person.device());
+    let custodian = SigningKey::generate(&mut f.rng, KeyClass::Device);
+    let custodian_key = rtk_crypto::X25519Public::from_bytes([8; 32]);
+    for (class, apart, counts) in [
+        (rtk_types::CustodianClass::Sc2, false, false),
+        (rtk_types::CustodianClass::Sc2, true, true),
+        // It takes its word back, and one that agents could be never gave a word that counts.
+        (rtk_types::CustodianClass::Sc2, false, false),
+        (rtk_types::CustodianClass::Sc3, true, false),
+    ] {
+        let certificate = rtk_proto::CustodianKeyCertificate {
+            device,
+            custodian_key,
+            custodian_class: class,
+            issued_at: f.clock.now(),
+        };
+        let apart = apart.then(|| {
+            let word = rtk_identity::AgentsApart {
+                custodian: custodian_key,
+            };
+            Signed::sign(word, &custodian).unwrap()
+        });
+        let stated = rtk_identity::DeviceCustodian {
+            principal,
+            certificate: Signed::sign(certificate, &person.key).unwrap(),
+            statement_key: custodian.verifying_key(),
+            earlier: Vec::new(),
+            conformance: [9; 32],
+            apart,
+        };
+        let signed = Signed::sign(stated, &person.key).unwrap();
+        person.write(&f, IdentityEvent::Record(IdentityRecord::Custodian(signed)));
+        let current = person.read_by(&a).await;
+        assert_eq!(
+            current
+                .entry
+                .attributes
+                .contains(&rtk_kt::KtAttribute::TouchDevice(device)),
+            counts,
+            "{class:?}"
+        );
+        f.clock.advance(DurationMs::from_mins(1));
+    }
+}

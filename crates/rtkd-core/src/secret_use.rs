@@ -585,6 +585,24 @@ pub(crate) async fn use_secret(
         call.operation = held.operation.clone();
         call.arguments = held.arguments.to_vec();
     }
+    // An operation whose signed manifest says how its outcome is looked up is E2 with a credential
+    // as it is without one, if the credential goes to the very system that is asked.
+    let extensions = endpoint.extensions().ok();
+    let keyed = match (&extension, extensions, &clause.destination) {
+        (Some((origin, _)), Some(extensions), Destination::Origin { origin: sink, .. }) => {
+            extensions
+                .e2_operation(&origin.operation.to_string())
+                .filter(|operation| {
+                    operation
+                        .outcome_lookup
+                        .as_deref()
+                        .and_then(rtk_wasm::lookup_origin)
+                        .is_some_and(|asked| asked == *sink)
+                })
+                .map(|operation| (&**extensions, operation))
+        }
+        _ => None,
+    };
     let release = async |ended: rtk_sdk::EffectOutcome| {
         // Recheck only a successful result. Loss of authority must not
         // replace a destination's definite failure or an existing unknown.
@@ -611,10 +629,15 @@ pub(crate) async fn use_secret(
         Ok(output)
     };
     if begun && let Some(call) = &journaled {
-        let use_ = Journaled::new(&custody, &custodian, handle, wanted, call);
+        let mut use_ = Journaled::new(&custody, &custodian, handle, wanted, call);
+        use_.keyed = keyed;
         let client = endpoint.sequencer().await.map_err(|_| {
             unknown("the use began, and no broker is attached to read how it ended")
         })?;
+        // Where the destination does not know the key, the runner makes the call again under the
+        // same one, and that is a use like any other.
+        use_.withheld =
+            keyed.is_some() && !may_release(&context, &record, &clause, behalf.as_deref()).await;
         let output = outcome(&runner, &client, record.space, request, &use_, true).await?;
         let attempts = runner.attempts(record.space, request).await;
         return answer(
@@ -671,6 +694,7 @@ pub(crate) async fn use_secret(
         };
     };
     let mut use_ = Journaled::new(&custody, &custodian, handle, wanted, &call);
+    use_.keyed = keyed;
     if extension.is_none() {
         let outbox = match earlier {
             Some((outbox, _)) => outbox,
@@ -862,9 +886,8 @@ async fn outcome(
         })
 }
 
-/// One use as the effect runner calls it. No destination of an adapter keeps an idempotency key
-/// for us or answers a lookup, so every such use is at most once. A charged answer is the
-/// custodian's to keep, so a lost one is asked for again.
+/// A charged internal use retrieves its saved answer from the custodian. An E2 extension
+/// can look up its key at the destination. Other adapter calls are at most once.
 struct Journaled<'a> {
     custody: &'a SecretUse<crate::custody::CustodianPeer>,
     custodian: &'a crate::custody::CustodianPeer,
@@ -878,6 +901,14 @@ struct Journaled<'a> {
     /// A provider call's reservation, made once its request is sequenced.
     provider: Option<(&'a rtk_sdk::Endpoint, ProviderBudget)>,
     attempt: Mutex<Option<AttemptId>>,
+    /// The extension's operation that says how long the destination keeps a key and where it
+    /// shows what became of one.
+    keyed: Option<(
+        &'a crate::extension::Extensions,
+        &'a rtk_wasm::OperationDescriptor,
+    )>,
+    /// Current authority allows no further use. What an earlier one did can still be read.
+    withheld: bool,
 }
 impl<'a> Journaled<'a> {
     fn new(
@@ -899,6 +930,8 @@ impl<'a> Journaled<'a> {
             kept: call.kept,
             provider: None,
             attempt: Mutex::new(None),
+            keyed: None,
+            withheld: false,
         }
     }
     fn answered(&self, output: Value) -> ExternalResponse {
@@ -912,6 +945,8 @@ impl ExternalSystem for Journaled<'_> {
     fn declaration(&self) -> ExternalDeclaration {
         if self.kept {
             rtk_sdk::secret_driver::bound::kept_declaration()
+        } else if let Some((_, operation)) = self.keyed {
+            crate::extension::declaration(operation)
         } else {
             rtk_sdk::secret_driver::bound::declaration()
         }
@@ -926,7 +961,7 @@ impl ExternalSystem for Journaled<'_> {
         self.wanted.digest(self.handle)
     }
     async fn call(&self, permit: &EffectPermit, op: &str, args: &[u8]) -> CallResult {
-        if op != self.operation || args != self.arguments {
+        if op != self.operation || args != self.arguments || self.withheld {
             return CallResult::NotSent;
         }
         *self.attempt.lock().unwrap_or_else(PoisonError::into_inner) = Some(permit.attempt);
@@ -973,26 +1008,37 @@ impl ExternalSystem for Journaled<'_> {
         }
     }
     async fn lookup(&self, permit: &EffectPermit) -> LookupAnswer {
+        use crate::extension::Looked;
         use rtk_custodian::protocol::AttemptReport;
-        if !self.kept {
-            return LookupAnswer::Unknown;
-        }
-        match self.custody.attempted(permit.ext_key).await {
-            // Never admitted, so nothing was computed or charged. Were the first call still on its
-            // way, the custodian would admit only one of the two under this key.
-            Ok(AttemptReport::Absent) => LookupAnswer::NotFound,
-            // The caller's authority is checked anew, and the custodian computes nothing.
-            Ok(AttemptReport::Kept { .. }) => {
-                let work =
-                    self.custody
-                        .perform_once(self.handle, self.wanted.clone(), Some(permit));
-                match work.await.used {
-                    Used::Done(output) => LookupAnswer::Found(self.answered(output)),
-                    Used::Refused(outcome) => LookupAnswer::Refused(outcome),
-                    Used::Unknown => LookupAnswer::Unknown,
+        if self.kept {
+            return match self.custody.attempted(permit.ext_key).await {
+                // Never admitted, so nothing was computed or charged. Were the first call still on its
+                // way, the custodian would admit only one of the two under this key.
+                Ok(AttemptReport::Absent) => LookupAnswer::NotFound,
+                // The caller's authority is checked anew, and the custodian computes nothing.
+                Ok(AttemptReport::Kept { .. }) => {
+                    let work =
+                        self.custody
+                            .perform_once(self.handle, self.wanted.clone(), Some(permit));
+                    match work.await.used {
+                        Used::Done(output) => LookupAnswer::Found(self.answered(output)),
+                        Used::Refused(outcome) => LookupAnswer::Refused(outcome),
+                        Used::Unknown => LookupAnswer::Unknown,
+                    }
                 }
+                _ => LookupAnswer::Unknown,
+            };
+        }
+        let Some((extensions, operation)) = self.keyed else {
+            return LookupAnswer::Unknown;
+        };
+        match extensions.shown_by_key(operation, permit).await {
+            // A destination lookup establishes completion but cannot supply the adapter's projection.
+            Looked::Shown(shown) if shown.resolution == rtk_proto::Resolution::ConfirmedDone => {
+                LookupAnswer::Found(self.answered(Value::Null))
             }
-            _ => LookupAnswer::Unknown,
+            Looked::Shown(_) | Looked::Missing => LookupAnswer::NotFound,
+            Looked::Unanswered => LookupAnswer::Unknown,
         }
     }
 }

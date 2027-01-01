@@ -455,7 +455,7 @@ pub enum Command {
         #[command(subcommand)]
         command: ReminderCommand,
     },
-    /// Pause a space, a thread or an agent, and resume it.
+    /// Pause new work in a space, of members or of a role there, or stop work that runs, and lift it again.
     #[command(args_conflicts_with_subcommands = true)]
     Andon {
         #[command(flatten)]
@@ -530,8 +530,19 @@ pub struct ConfirmArgs {
     #[arg(long, requires = "proposal")]
     pub code: Option<String>,
     /// Decline instead of confirming.
-    #[arg(long, requires = "code")]
+    #[arg(long)]
     pub decline: bool,
+    /// Show the decision and answer it by touching your security key, which `rtk enroll
+    /// --security-key` made your controller.
+    #[arg(long, requires = "proposal", conflicts_with = "code")]
+    pub security_key: bool,
+    /// The security key's device, as `fido2-token -L` lists it, where more than one is plugged in.
+    #[arg(long, value_name = "DEVICE", requires = "security_key")]
+    pub key_device: Vec<String>,
+    /// A file with the whole proposal, for a decision that waits elsewhere, such as at your
+    /// organization. Give back the confirmation this prints to whoever asked.
+    #[arg(long, value_name = "FILE", requires = "security_key")]
+    pub proposal_file: Option<PathBuf>,
     #[arg(long = "args", conflicts_with = "proposal")]
     pub args: Option<String>,
 }
@@ -721,6 +732,16 @@ pub struct EnrollArgs {
     /// With `--admit-device`: the code the second device shows.
     #[arg(long, requires = "admit_device")]
     pub code: Option<String>,
+    /// Make the security keys that are plugged in the controllers of this principal, in the place of
+    /// the keys on this computer. Again: renew them, add a second one, or finish what had to wait.
+    #[arg(long, conflicts_with_all = ["add_device", "admit_device", "device_code", "poll_device_code", "new_device", "issue_ticket", "ticket", "args"])]
+    pub security_key: bool,
+    /// The security keys' devices, as `fido2-token -L` lists them, where others are plugged in too.
+    #[arg(long, value_name = "DEVICE", requires = "security_key")]
+    pub key_device: Vec<String>,
+    /// The security key you lost, as `rtk controller get` names it: the new one takes its place.
+    #[arg(long, value_name = "KEY", requires = "security_key")]
+    pub lost_key: Option<String>,
     /// Enroll this workspace as a new device of an existing principal (§4.4); `--args` carries
     /// the step of the out-of-band device link.
     #[arg(long)]
@@ -732,6 +753,10 @@ pub struct EnrollArgs {
     /// With `--issue-ticket`: the ticket enrolls a human's first device.
     #[arg(long, requires = "issue_ticket")]
     pub human: bool,
+    /// With `--issue-ticket`: the agent may add agents of its own. They count towards the limits of
+    /// the member it came in through.
+    #[arg(long, requires = "issue_ticket", conflicts_with_all = ["human", "operated_by"])]
+    pub may_add_agents: bool,
     /// With `--issue-ticket`: the ticket enrolls a service, such as a gateway, whose device keys
     /// OPERATOR holds. Every member of its spaces sees that name.
     #[arg(
@@ -750,6 +775,20 @@ pub struct EnrollArgs {
     /// device that decides for this installation or with `rtk confirm` here.
     #[arg(long, value_name = "PRINCIPAL", conflicts_with_all = ["new_device", "issue_ticket", "ticket", "args"])]
     pub expel: Option<rtk_types::PrincipalId>,
+    /// End the probation of a member that came in through an invitation link, or was added by one
+    /// that did. It is asked first, like `--expel`.
+    #[arg(long, value_name = "PRINCIPAL", conflicts_with_all = ["new_device", "issue_ticket", "ticket", "args", "expel"])]
+    pub end_probation: Option<rtk_types::PrincipalId>,
+    /// With `--expel` or `--end-probation`: and all agents that came in through it.
+    #[arg(long)]
+    pub with_agents: bool,
+    /// With `--expel`: it was stolen at most this long ago (`3d`, `12h`), so the agents that came in
+    /// through it since then go too.
+    #[arg(long, value_name = "TIME", requires = "expel", conflicts_with = "with_agents", value_parser = crate::delegate::duration)]
+    pub stolen_within: Option<rtk_types::DurationMs>,
+    /// With `--expel`: only those agents go. The principal stays, because its owner recovered it.
+    #[arg(long, requires = "expel")]
+    pub keep_principal: bool,
     /// Cancel an invitation that nobody used yet (`@FILE` reads it).
     #[arg(long, value_name = "INVITATION", conflicts_with_all = ["new_device", "issue_ticket", "ticket", "args"])]
     pub cancel_ticket: Option<String>,
@@ -1140,7 +1179,8 @@ pub struct OpenArgs {
     pub passphrase_stdin: bool,
 }
 
-#[derive(Args, Debug)]
+// Without `Debug`: the URL has the drop box's key (§17.5).
+#[derive(Args)]
 pub struct LinkPostArgs {
     /// The drop box's URL with its key. The deposit is read from stdin and sealed here to the
     /// box's receiver, so a secret reaches the receiver's custodian and nobody before it.
@@ -1761,7 +1801,59 @@ simple_group!(ReputationCommand { Inspect => ReputationInspect, Respond => Reput
 simple_group!(ConfigCommand { Get => ConfigGet, Set => ConfigSet });
 simple_group!(DisclosureCommand { Detail => DisclosureDetail });
 simple_group!(AdmissionCommand { Reattest => AdmissionReattest });
-simple_group!(EgressCommand { PrepareJoin => EgressPrepareJoin, Publish => EgressPublish, Refresh => EgressRefresh, Acknowledge => EgressAcknowledge });
+simple_group!(EgressOperation { PrepareJoin => EgressPrepareJoin, Publish => EgressPublish, Refresh => EgressRefresh, Acknowledge => EgressAcknowledge });
+#[derive(Subcommand, Debug)]
+pub enum EgressCommand {
+    /// Tell the members of a space where what this device reads goes. The device adds what it runs
+    /// itself, and keeps the statement current afterwards.
+    Declare {
+        #[arg(long)]
+        space: rtk_types::SpaceId,
+        /// Who runs the model that reads here, such as `Anthropic`. `local` for one on this machine,
+        /// `none`, alone, if no model reads here. Repeat for several.
+        #[arg(long = "model", required_unless_present = "signed")]
+        models: Vec<String>,
+        /// The file your organization wrote with `rtkd org-root declaration` after this device
+        /// declared. It has to cover exactly what is declared now, for one or more spaces.
+        #[arg(long, value_name = "FILE")]
+        signed: Option<PathBuf>,
+    },
+    #[command(flatten)]
+    Operation(EgressOperation),
+}
+impl EgressCommand {
+    fn operation(&self) -> OperationId {
+        match self {
+            Self::Declare { .. } => OperationId::EgressRefresh,
+            Self::Operation(command) => command.request().0,
+        }
+    }
+    fn invocation(&self) -> Result<Invocation, SurfaceError> {
+        let (space, models, signed) = match self {
+            Self::Declare {
+                space,
+                models,
+                signed,
+            } => (*space, models, signed),
+            Self::Operation(command) => return generic(self.operation(), command.request().1),
+        };
+        let none = models.iter().any(|model| model == "none");
+        if none && models.len() > 1 {
+            return Err(SurfaceError::Malformed);
+        }
+        plain::<ops::EgressRefresh>(&EgressRefreshRequest {
+            space,
+            models: (!models.is_empty()).then(|| if none { Vec::new() } else { models.clone() }),
+            org_attestations: match signed {
+                Some(path) => serde_json::from_slice(
+                    &std::fs::read(path).map_err(|_| SurfaceError::Malformed)?,
+                )
+                .map_err(|_| SurfaceError::Malformed)?,
+                None => Vec::new(),
+            },
+        })
+    }
+}
 simple_group!(BlobCommand { Write => BlobWrite, Read => BlobRead, Remove => BlobRemove });
 #[derive(Subcommand, Debug)]
 pub enum BackupCommand {
@@ -2321,15 +2413,33 @@ fn consent_step(operation: OperationId, step: rtkd_core::consent::Step) -> Invoc
 /// `rtk enroll`: `--new-device` asks the daemon to enroll this workspace as a new device;
 /// `--issue-ticket` and `--ticket` run the native-client half of enrollment by ticket.
 fn enroll_invocation(args: &EnrollArgs) -> Result<Invocation, SurfaceError> {
-    let decided = match (&args.expel, &args.cancel_ticket) {
-        (Some(principal), _) => {
-            Some(serde_json::json!({ "step": "expel", "principal": principal }))
+    if args.with_agents && args.expel.is_none() && args.end_probation.is_none() {
+        return Err(SurfaceError::Malformed);
+    }
+    let decided = match (&args.expel, &args.end_probation, &args.cancel_ticket) {
+        (None, Some(principal), _) => Some(serde_json::json!({
+            "step": "end-probation",
+            "principal": principal,
+            "with_agents": args.with_agents,
+        })),
+        (Some(principal), ..) => {
+            let since = args.stolen_within.map(|within| {
+                let now = rtk_env::Clock::now(&rtk_env::SystemClock);
+                now.checked_sub(within).unwrap_or_default()
+            });
+            Some(serde_json::json!({
+                "step": "expel",
+                "principal": principal,
+                "with_agents": args.with_agents,
+                "stolen_since": since,
+                "keep_principal": args.keep_principal,
+            }))
         }
-        (None, Some(invitation)) => {
+        (None, None, Some(invitation)) => {
             let ticket = crate::ticket::public(invitation).map_err(|_| SurfaceError::Malformed)?;
             Some(serde_json::json!({ "step": "cancel-ticket", "ticket": ticket }))
         }
-        (None, None) => None,
+        (None, None, None) => None,
     };
     if let Some(link) = decided {
         let request = serde_json::json!({
@@ -2389,6 +2499,26 @@ fn enroll_invocation(args: &EnrollArgs) -> Result<Invocation, SurfaceError> {
         invocation.uploads = uploads;
         return Ok(invocation);
     }
+    if args.security_key {
+        let lost = args
+            .lost_key
+            .as_deref()
+            .map(|key| {
+                data_encoding::HEXLOWER_PERMISSIVE
+                    .decode(key.as_bytes())
+                    .ok()
+                    .and_then(|key| key.try_into().ok())
+                    .map(rtk_proto::ControllerKeyId::from_bytes)
+                    .ok_or(SurfaceError::Malformed)
+            })
+            .transpose()?;
+        let mut invocation = Invocation::new(OperationId::Enroll, Vec::new());
+        invocation.decision = Some(crate::session::Decision::Keys {
+            devices: args.key_device.clone(),
+            lost,
+        });
+        return Ok(invocation);
+    }
     let bare =
         args.args.is_none() && !args.new_device && !args.issue_ticket && args.ticket.is_none();
     if bare || args.device_code || args.poll_device_code.is_some() {
@@ -2436,7 +2566,10 @@ fn enroll_invocation(args: &EnrollArgs) -> Result<Invocation, SurfaceError> {
             None if args.human => TicketPrincipal::Human,
             None => TicketPrincipal::Agent,
         };
-        let (link, ticket) = crate::ticket::issue(&principal, object.remove("lifetime"));
+        let (mut link, ticket) = crate::ticket::issue(&principal, object.remove("lifetime"));
+        if args.may_add_agents {
+            link["may_add_agents"] = Value::Bool(true);
+        }
         object.insert("link".into(), link);
         pending = Some(ticket);
     } else if let Some(handoff) = &args.ticket {
@@ -4174,7 +4307,7 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
         Command::Config { command } => generic(operation, command.request().1).map(Some),
         Command::Disclosure { command } => generic(operation, command.request().1).map(Some),
         Command::Admission { command } => generic(operation, command.request().1).map(Some),
-        Command::Egress { command } => generic(operation, command.request().1).map(Some),
+        Command::Egress { command } => command.invocation().map(Some),
         Command::Delegate { command } => command.invocation().map(Some),
         Command::Blob { command } => generic(operation, command.request().1).map(Some),
         Command::Evidence(args) => generic(operation, &args).map(Some),
@@ -4187,12 +4320,34 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
         Command::Confirm(args) => match args.proposal {
             Some(proposal) => {
                 let mut invocation = Invocation::new(OperationId::Confirm, Vec::new());
-                invocation.decision = Some(crate::session::Decision::Proposal {
-                    proposal,
-                    answer: rtkd_core::ceremony::ShellDecision {
-                        code: args.code,
+                invocation.decision = Some(if args.security_key {
+                    crate::session::Decision::Touch {
+                        proposal,
+                        given: args
+                            .proposal_file
+                            .map(|path| {
+                                let bytes = std::fs::read(path).ok()?;
+                                rtkd_core::secret_confirmation::printed_proposal(&bytes)
+                                    .ok()
+                                    .map(Box::new)
+                            })
+                            .map(|read| read.ok_or((OperationId::Confirm, SurfaceError::Malformed)))
+                            .transpose()?,
+                        devices: args.key_device,
                         decline: args.decline,
-                    },
+                    }
+                } else if args.decline && args.code.is_none() {
+                    return Err((OperationId::Confirm, SurfaceError::Malformed));
+                } else {
+                    crate::session::Decision::Proposal {
+                        proposal,
+                        answer: rtkd_core::ceremony::ShellDecision {
+                            code: args.code,
+                            decline: args.decline,
+                            key: None,
+                            given: None,
+                        },
+                    }
                 });
                 Ok(Some(invocation))
             }
@@ -4518,7 +4673,7 @@ fn operation_hint(command: &Command) -> OperationId {
         Command::Config { command } => command.request().0,
         Command::Disclosure { command } => command.request().0,
         Command::Admission { command } => command.request().0,
-        Command::Egress { command } => command.request().0,
+        Command::Egress { command } => command.operation(),
         Command::Delegate { command } => command.operation(),
         Command::Blob { command } => command.request().0,
         Command::Evidence(_) => OperationId::Evidence,

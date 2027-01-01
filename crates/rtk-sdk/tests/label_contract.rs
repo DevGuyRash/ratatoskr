@@ -1116,6 +1116,89 @@ async fn the_first_shared_direct_epoch_earns_host_confidential_on_both_devices()
             info.label_text
         );
     }
+
+    // The answer about the guarantee is the label's own computation (§3.4, path 4): unknown while
+    // somebody's declaration is missing, and then as far as declared, with the declarations' age.
+    let name = rtk_labels::basis::NO_HOST_PATH;
+    let undeclared = alice.endpoint.checked_conditions(space).await.unwrap();
+    assert_eq!(undeclared.conditions.get(name), None);
+    assert!(
+        undeclared.bases[name]
+            .seen
+            .contains(&bob.device.to_string())
+    );
+    for (person, client) in [(&alice, &a), (&bob, &b)] {
+        let declaration = rtk_labels::inventory::EgressDeclaration {
+            space,
+            member: person.principal,
+            device: person.device,
+            policy_generation: person
+                .endpoint
+                .space_info(space)
+                .await
+                .unwrap()
+                .policy_generation,
+            issued_at: person.endpoint.now(),
+            refresh_interval: rtk_types::DurationMs::from_days(1),
+            destinations: vec![],
+            persists_plaintext_to_disk: false,
+            user_backup: false,
+            backup_includes_custodian_keys: false,
+            unmediated_paths: vec![],
+            unknown_paths: vec![],
+        };
+        let sent = person
+            .endpoint
+            .publish_egress_declaration(declaration, None)
+            .await
+            .unwrap();
+        client.wait_accepted(sent, WAIT).await.unwrap();
+    }
+    for person in [&alice, &bob] {
+        // Both declarations are here, and still nobody has the server's own statement.
+        common::eventually(&person.endpoint, || async {
+            let seen = person.endpoint.checked_conditions(space).await.unwrap();
+            seen.bases[name].seen.contains("signed statement")
+                && !seen.conditions.contains_key(name)
+        })
+        .await;
+        let statement = rtk_kt::OperatorStatement {
+            roles: BTreeSet::new(),
+            ..proxy_statement()
+        };
+        person
+            .endpoint
+            .record_operator_statement(
+                space,
+                rtk_kt::sign_operator_statement(statement, &pki.broker).unwrap(),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let info = person.endpoint.space_info(space).await.unwrap();
+        assert_eq!(info.label, ConfidentialityLabel::HostConfidential);
+        let seen = person.endpoint.checked_conditions(space).await.unwrap();
+        assert_eq!(seen.conditions.get(name), Some(&true));
+        let basis = &seen.bases[name];
+        assert!(basis.seen.starts_with("as far as declared"), "{basis}");
+        assert!(basis.age.is_some());
+    }
+    // The host names a service of its own: the label and the answer fall together.
+    alice
+        .endpoint
+        .record_operator_statement(
+            space,
+            rtk_kt::sign_operator_statement(proxy_statement(), &pki.broker).unwrap(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let info = alice.endpoint.space_info(space).await.unwrap();
+    assert_eq!(info.label, ConfidentialityLabel::Sealed);
+    let seen = alice.endpoint.checked_conditions(space).await.unwrap();
+    assert_eq!(seen.conditions.get(name), Some(&false));
     a.close().await;
     b.close().await;
 }

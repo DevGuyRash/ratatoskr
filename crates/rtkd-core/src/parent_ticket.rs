@@ -1,0 +1,102 @@
+//! An agent brought in by a member instead of the operator (PRD §4.2: "an operator or parent
+//! principal issues").
+//!
+//! A member that doesn't hold its organization's identity authority asks for the ticket the way an
+//! enrollment travels: its device signs, the broker relays, and the authority's daemon issues. A
+//! separately run authority isn't asked here: there a person approves the agent's device code.
+use crate::endpoint::EndpointRuntime;
+use crate::ops::domain;
+use crate::{Error, Result};
+use rtk_api::dto::Rce;
+use rtk_identity::TicketGrant;
+use rtk_proto::Signed;
+use rtk_sdk::{AgentTicketRefusal, AgentTicketRequest, TicketHandoff};
+use rtk_types::{DurationMs, HasOutcome, Outcome};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// The authority asks its broker every two seconds.
+const ANSWER: DurationMs = DurationMs::from_secs(15);
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+enum Relayed {
+    AgentTicket(Rce<Signed<AgentTicketRequest>>),
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+enum Answer {
+    Ticket(Rce<TicketGrant>),
+    Refused(String),
+    /// The organization's rules for members that add agents stand against it.
+    NotGiven(AgentTicketRefusal),
+}
+
+/// Have `parent`'s organization issue a ticket whose bearer token only `recipient` opens.
+pub(crate) async fn request(
+    parent: &EndpointRuntime,
+    recipient: rtk_crypto::X25519Public,
+    may_add_agents: bool,
+) -> Result<TicketGrant> {
+    let asked = parent
+        .endpoint()
+        .request_agent_ticket(recipient, may_add_agents)
+        .await
+        .map_err(domain)?;
+    let asked = Relayed::AgentTicket(
+        Rce::new(&asked).map_err(|_| Error::malformed("agent ticket request"))?,
+    );
+    let answer = crate::identity::relay(parent, &asked, ANSWER).await?;
+    match serde_json::from_value(answer) {
+        Ok(Answer::Ticket(grant)) => grant
+            .decode()
+            .map_err(|_| Error::malformed("identity authority answer")),
+        Ok(Answer::Refused(outcome)) => Err(Error::refused(
+            outcome.parse().unwrap_or(Outcome::NotAdmitted),
+            "the organization's identity authority did not issue a ticket for a further agent",
+        )),
+        Ok(Answer::NotGiven(refusal)) => Err(Error::Explained {
+            outcome: refusal.outcome(),
+            reason: refusal.to_string(),
+        }),
+        // An authority of an earlier release knows no such request.
+        Err(_) => Err(Error::refused(
+            Outcome::NotAdmitted,
+            "the organization's identity authority issues tickets to its operator alone",
+        )),
+    }
+}
+
+/// The same for an agent on this machine, whose daemon opens the token itself.
+pub(crate) async fn for_agent(parent: &EndpointRuntime) -> Result<TicketHandoff> {
+    let recipient = rtk_crypto::X25519Secret::generate(&mut rand_core::OsRng);
+    let grant = request(parent, recipient.public_key(), false).await?;
+    TicketHandoff::open(grant, &recipient).map_err(domain)
+}
+
+/// At the authority: answer `body` if it is such a request.
+pub(crate) async fn take(runtime: &EndpointRuntime, body: &[u8]) -> Option<Value> {
+    let Relayed::AgentTicket(asked) = serde_json::from_slice(body).ok()?;
+    let issued = async {
+        let asked = asked
+            .decode()
+            .map_err(|_| Error::malformed("agent ticket request"))?;
+        let grant = runtime
+            .endpoint()
+            .issue_agent_ticket(asked)
+            .await
+            .map_err(domain)?;
+        Ok::<_, Error>(match grant {
+            Ok(grant) => {
+                Answer::Ticket(Rce::new(&grant).map_err(|_| Error::malformed("enrollment ticket"))?)
+            }
+            Err(refusal) => Answer::NotGiven(refusal),
+        })
+    };
+    let answer = match issued.await {
+        Ok(answer) => answer,
+        Err(error) => Answer::Refused(error.outcome().to_string()),
+    };
+    serde_json::to_value(answer).ok()
+}

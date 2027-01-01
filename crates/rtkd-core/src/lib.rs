@@ -75,6 +75,7 @@ pub mod ops;
 #[cfg(any(unix, windows))]
 pub mod org_operator;
 pub mod org_root;
+mod parent_ticket;
 #[cfg(any(unix, windows))]
 pub mod partners;
 #[cfg(all(unix, feature = "voice"))]
@@ -120,6 +121,8 @@ pub(crate) mod secret_run;
 pub(crate) mod secret_state;
 #[cfg(all(any(unix, windows), feature = "notify"))]
 pub(crate) mod secret_use;
+#[cfg(any(unix, windows))]
+pub mod security_key;
 #[cfg(any(unix, windows))]
 pub mod server;
 pub mod service;

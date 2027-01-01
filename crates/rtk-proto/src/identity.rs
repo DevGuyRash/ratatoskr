@@ -423,6 +423,13 @@ pub struct PrincipalCredential {
     /// Older credentials without it can be used within their own org only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub home_nonce: Option<[u8; 16]>,
+    /// The member whose agent this is, because it added it (§4.2). Whoever sees the agent's name sees
+    /// this. Nobody's for whom the organization itself let in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_of: Option<PrincipalId>,
+    /// An agent that may add agents of its own: whoever added it allowed that.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub may_add_agents: bool,
     /// Kind only, never the credential ID of the first-device authenticator (§4.11).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enrollment_passkey: Option<PasskeyKind>,

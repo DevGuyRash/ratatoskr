@@ -10,8 +10,8 @@ use rtk_crypto::StatementClass;
 use rtk_types::{DeviceId, PrincipalId, ProposalId, Timestamp};
 use serde::{Deserialize, Serialize};
 
-use crate::ProtoError;
 use crate::sign::{Statement, classes, tagged_digest};
+use crate::{ControllerKeyId, ControllerSignature, ProtoError};
 
 /// The decisions that need a ceremony (§20.1, CER-1 to CER-8, plus enrollment and the import
 /// activation that §7.11 names a ceremony).
@@ -119,15 +119,61 @@ pub enum CeremonyDecision {
 }
 
 /// The channel the confirmation came through (§20.1 condition 1).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum CeremonyChannel {
     /// A separate device of the human (the CC-1 condition).
     SeparateDevice,
-    /// A hardware authenticator's user-presence or user-verification step (the CC-2 condition).
-    HardwareAuthenticator,
+    /// A hardware authenticator's user-presence or user-verification step. It shows that a person was
+    /// there and not what they read (§25 B3), so it is the CC-2 condition only on an installation
+    /// whose agents cannot reach that person's session. The confirming device's word proves neither:
+    /// whoever judges the confirmation checks both.
+    HardwareAuthenticator(Box<Presence>),
     /// A shell on a CC-3 host: labeled "without a separated confirmation".
     SharedShell,
+}
+
+/// What a hardware authenticator signed for one confirmation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Presence {
+    /// The controller key the authenticator holds.
+    pub key: ControllerKeyId,
+    /// Its signature over the confirmation's [`PresenceStatement`], under
+    /// [`classes::CEREMONY_PRESENCE`].
+    pub signature: ControllerSignature,
+}
+
+/// What the authenticator signs: everything the confirmation says but its channel, the digest of
+/// exactly the rendered decision in it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PresenceStatement {
+    /// The proposal.
+    pub proposal: ProposalId,
+    /// Its class.
+    pub class: CeremonyClass,
+    /// The decision.
+    pub decision: CeremonyDecision,
+    /// The digest of exactly what was rendered.
+    pub rendered: RenderedDigest,
+    /// The device whose confirmation it goes into.
+    pub device: DeviceId,
+    /// When it was confirmed.
+    pub confirmed_at: Timestamp,
+}
+
+impl PresenceStatement {
+    /// The confirmation that carries `presence`, for the device to sign.
+    pub fn confirmed_with(self, presence: Presence) -> CeremonyConfirmation {
+        CeremonyConfirmation {
+            proposal: self.proposal,
+            class: self.class,
+            decision: self.decision,
+            rendered: self.rendered,
+            channel: CeremonyChannel::HardwareAuthenticator(Box::new(presence)),
+            device: self.device,
+            confirmed_at: self.confirmed_at,
+        }
+    }
 }
 
 /// A ceremony confirmation, signed by the confirming device over the rendered digest.
@@ -147,6 +193,20 @@ pub struct CeremonyConfirmation {
     pub device: DeviceId,
     /// When it was confirmed.
     pub confirmed_at: Timestamp,
+}
+
+impl CeremonyConfirmation {
+    /// What an authenticator has to have signed for this confirmation.
+    pub fn presence_statement(&self) -> PresenceStatement {
+        PresenceStatement {
+            proposal: self.proposal,
+            class: self.class,
+            decision: self.decision,
+            rendered: self.rendered,
+            device: self.device,
+            confirmed_at: self.confirmed_at,
+        }
+    }
 }
 
 impl Statement for CeremonyConfirmation {

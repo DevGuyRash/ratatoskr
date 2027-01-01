@@ -65,7 +65,14 @@ async fn directory(
     let origin = endpoint.broker_origin().await?;
     let mut url = url::Url::parse(&origin).map_err(|_| Error::malformed("broker origin"))?;
     url.set_path("/v1/directory");
-    url.query_pairs_mut().append_pair("q", &input.query);
+    // The broker answers in batches. A page starts inside the batch its cursor falls into,
+    // because the broker's own ranking orders within a batch only.
+    const BATCH: usize = rtk_broker::DIRECTORY_BATCH;
+    let offset = super::thread::offset(&input.page)?;
+    let batch = offset - offset % BATCH;
+    url.query_pairs_mut()
+        .append_pair("q", &input.query)
+        .append_pair("from", &batch.to_string());
     let destination = rtk_net::Destination::parse(url.as_str()).map_err(domain)?;
     let network = endpoint.broker_network().await?;
     let fetcher = rtk_sdk::public_fetch::PublicFetcher::new(
@@ -98,20 +105,28 @@ async fn directory(
     };
     let cards: Vec<rtk_proto::Signed<rtk_proto::Card>> =
         rtk_codec::from_slice(&body).map_err(|_| Error::malformed("directory cards"))?;
-    let cards = cards
-        .into_iter()
-        .filter(|card| {
-            input
-                .page
-                .space
-                .is_none_or(|space| card.statement.subject == rtk_proto::CardSubject::Space(space))
-        })
-        .collect::<Vec<_>>();
+    let batch_end = batch + cards.len();
+    let more = cards.len() == BATCH;
     // Only the page asked for is verified: a card of a stranger costs a KT lookup.
-    let page = super::thread::page(cards, &input.page)?;
+    let mut next = offset;
+    let mut page = Vec::new();
+    for card in cards.into_iter().skip(offset - batch) {
+        if page.len() == input.page.limit as usize {
+            break;
+        }
+        next += 1;
+        if input
+            .page
+            .space
+            .is_none_or(|space| card.statement.subject == rtk_proto::CardSubject::Space(space))
+        {
+            page.push(card);
+        }
+    }
+    let next_cursor = (next < batch_end || more).then(|| next.to_string());
     let mut items = Vec::new();
     let mut unresolved = 0;
-    for card in page.items {
+    for card in page {
         let endpoint = endpoint.endpoint();
         let found = match endpoint.verify_directory_cards(vec![card.clone()]).await {
             Ok(cards) => Ok(cards.into_iter().next()),
@@ -182,10 +197,7 @@ async fn directory(
             Err(error) => return Err(domain(error)),
         }
     }
-    let page = rtk_api::dto::Page {
-        items,
-        next_cursor: page.next_cursor,
-    };
+    let page = rtk_api::dto::Page { items, next_cursor };
     if unresolved != 0 {
         // Preserve verified cards and report incomplete resolution to the caller.
         return serde_json::to_value(rtk_api::dto::Response {

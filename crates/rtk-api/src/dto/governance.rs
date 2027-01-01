@@ -120,6 +120,9 @@ pub struct DeviceCheckpoint {
 pub struct DaemonStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_checkpoint: Option<DeviceCheckpoint>,
+    /// The principal is on probation and may do less until that ends (§13.3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probation: Option<Probation>,
     /// Why the custodian cannot serve secrets while messaging continues.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secrets_unavailable: Option<String>,
@@ -509,7 +512,7 @@ pub struct JoinView {
 
 impl JoinView {
     pub fn next_step(state: &RequestStateView) -> Option<String> {
-        (*state == RequestStateView::Submitted).then(|| "Keep the daemon running. Save space and request for request_get (rtk request get --args). Check status.waiting, status.outcome and status.accepted. Use join_get for pending comparison details.".into())
+        (*state == RequestStateView::Submitted).then(|| "Keep the daemon running. Save space and request for request_get (rtk request get --args). Check status.waiting, status.outcome and status.accepted. Use join_get for pending comparison details. Once you are in, tell the members where what this device reads goes: rtk egress declare --space SPACE --model PROVIDER. Until then the space's label says that a member's declaration is missing.".into())
     }
 }
 
@@ -654,6 +657,25 @@ pub enum EnrollLink {
     Expel {
         #[schemars(with = "Via<PrincipalId>")]
         principal: PrincipalId,
+        /// With all agents that came in through it, over all generations.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        with_agents: bool,
+        /// When the principal was stolen. The agents that came in through it since are expelled too.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(with = "Option<Via<Timestamp>>")]
+        stolen_since: Option<Timestamp>,
+        /// Expel these agents only. The principal stays, because its owner recovered it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        keep_principal: bool,
+    },
+    /// At the org's identity authority: end the probation of a member that came in through an
+    /// invitation link, or was added by one that did (§13.3).
+    EndProbation {
+        #[schemars(with = "Via<PrincipalId>")]
+        principal: PrincipalId,
+        /// And that of all agents that came in through it, over all generations.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        with_agents: bool,
     },
     /// On the issuing device: cancel an invitation nobody used yet, so that nobody can.
     CancelTicket {
@@ -691,6 +713,9 @@ pub enum EnrollLink {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[schemars(with = "Option<Via<DurationMs>>")]
         lifetime: Option<DurationMs>,
+        /// For an agent: whether it may add agents of its own later (§4.2).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        may_add_agents: bool,
     },
     /// On the enrolling device: present the ticket with this device's locally generated key,
     /// as the first device of the principal it names. The native client seals the ticket's
@@ -1423,9 +1448,25 @@ pub struct OrgMember {
     pub principal: PrincipalId,
     pub kind: String,
     pub name: Option<String>,
+    /// The member that added this agent (§4.2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Via<PrincipalId>>")]
+    pub agent_of: Option<PrincipalId>,
     #[schemars(with = "Option<Via<DeviceId>>")]
     pub first_device: Option<DeviceId>,
+    /// The member is on probation (§13.3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probation: Option<Probation>,
     pub warning: Option<String>,
+}
+
+/// A principal's probation (§13.3).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Probation {
+    #[schemars(with = "Via<Timestamp>")]
+    pub since: Timestamp,
+    /// What it means and who ends it.
+    pub note: String,
 }
 
 /// Name an org whose root this endpoint pins; the caller's own when absent.

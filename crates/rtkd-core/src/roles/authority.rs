@@ -703,6 +703,9 @@ async fn dispatch<P: JournalApplier, J: JournalStore>(
         Request::PollDeviceCode(poll) => {
             Response::DeviceCodeResult(service.poll_device_code(poll).await?.map(Box::new))
         }
+        Request::EndProbation(command) => {
+            Response::ProbationEnded(Box::new(service.end_probation(command).await?))
+        }
         Request::Revoke(command) => Response::Revoked(Box::new(service.revoke(command).await?)),
         Request::Feed(request) => Response::Feed(Box::new(service.authority_feed(request).await?)),
         Request::Lookup(identifier) => {

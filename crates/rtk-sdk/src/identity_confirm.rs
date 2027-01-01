@@ -34,7 +34,9 @@ pub enum IdentityOutcome {
     /// This device is to be removed; the caller records it with the authority and the broker.
     RemovalDecided(DeviceId),
     /// This member is to be expelled; the caller, which holds the org's authority, does it.
-    ExpulsionDecided(PrincipalId),
+    ExpulsionDecided(Vec<PrincipalId>),
+    /// The probation of these members ends; the caller, which holds the org's authority, does it.
+    ProbationEndDecided(Vec<PrincipalId>),
     /// The lost devices were removed and the replacement announced; its objection window is
     /// open until the given time.
     Recovered {
@@ -101,8 +103,9 @@ impl Endpoint {
         proposal: ProposalId,
         confirmation: Signed<CeremonyConfirmation>,
     ) -> Result<IdentityOutcome> {
-        // A shell decides only until there is a separate device, which another one can have linked.
-        if confirmation.statement.channel == rtk_proto::CeremonyChannel::SharedShell {
+        // A shared shell or a touch without separation decides only until there is a
+        // separate device. Another device can have linked one since we last looked.
+        if confirmation.statement.channel != rtk_proto::CeremonyChannel::SeparateDevice {
             self.sync_identity(client).await?;
         }
         let confirmed = self
@@ -127,12 +130,14 @@ impl Endpoint {
                 }
                 // A person's first separate device is linked before any channel is separated: that
                 // comparison is confirmed where it is made, and labeled for it (§20.1). So is an
-                // expulsion where the operator has no such device.
+                // expulsion or the end of a probation where the operator has no such device.
                 let in_shell = matches!(
                     decision,
-                    IdentityDecision::LinkDevice { .. } | IdentityDecision::Expel { .. }
+                    IdentityDecision::LinkDevice { .. }
+                        | IdentityDecision::Expel { .. }
+                        | IdentityDecision::EndProbation { .. }
                 ) && confirmation.statement.channel
-                    == rtk_proto::CeremonyChannel::SharedShell
+                    != rtk_proto::CeremonyChannel::SeparateDevice
                     && !crate::declaration::has_separate_device(ctx, principal)?;
                 crate::ceremony::complete_own(
                     ctx,
@@ -166,11 +171,26 @@ impl Endpoint {
                         )?;
                         Confirmed::Done(IdentityOutcome::RemovalDecided(device))
                     }
-                    IdentityDecision::Expel { member } => {
-                        ctx.tx
-                            .put(EXPULSION_DECIDED, member.as_bytes(), &confirmation)?;
-                        ctx.tx.put(EXPULSION_OPEN, member.as_bytes(), &ctx.now)?;
-                        Confirmed::Done(IdentityOutcome::ExpulsionDecided(member))
+                    IdentityDecision::Expel {
+                        member,
+                        agents: mut expelled,
+                        stays,
+                    } => {
+                        if !stays {
+                            expelled.insert(0, member);
+                        }
+                        for who in &expelled {
+                            ctx.tx
+                                .put(EXPULSION_DECIDED, who.as_bytes(), &confirmation)?;
+                            ctx.tx.put(EXPULSION_OPEN, who.as_bytes(), &ctx.now)?;
+                        }
+                        Confirmed::Done(IdentityOutcome::ExpulsionDecided(expelled))
+                    }
+                    IdentityDecision::EndProbation { members } => {
+                        for who in &members {
+                            crate::probation::decide_end(ctx, *who)?;
+                        }
+                        Confirmed::Done(IdentityOutcome::ProbationEndDecided(members))
                     }
                     IdentityDecision::Recover { lost_devices, .. } => {
                         replacement(ctx, &lost_devices)?;

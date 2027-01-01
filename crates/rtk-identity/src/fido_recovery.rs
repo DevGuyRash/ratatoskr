@@ -110,10 +110,7 @@ pub fn validate_fido_recovery_enrollment(
     {
         return Err(IdentityError::PolicyDenied);
     }
-    if !matches!(
-        confirmed.channel,
-        CeremonyChannel::SeparateDevice | CeremonyChannel::HardwareAuthenticator
-    ) {
+    if confirmed.channel != CeremonyChannel::SeparateDevice {
         return Err(IdentityError::SeparationRequired);
     }
     Ok(FidoRecoveryDecision::SoleMethodAcknowledged)

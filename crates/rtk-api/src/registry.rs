@@ -868,7 +868,7 @@ catalogue! {
     SpaceLabelsSet: "space.labels.set", 1, LabelPolicyRequest => Committed, Identity, false, "Sequence admission and approved-destination policy before it affects labels or admissions.";
     EgressPrepareJoin: "egress.prepare_join", 1, EgressPublishRequest => Empty, Write, false, "Prepare the member declaration carried by a signed join offer, before approved-destination admission.";
     EgressPublish: "egress.publish", 1, EgressPublishRequest => Committed, Write, false, "Sign and sequence the local member's complete plaintext declaration before using new destinations.";
-    EgressRefresh: "egress.refresh", 1, SpaceRequest => Committed, Write, false, "Refresh the member declaration at the current time and policy generation.";
+    EgressRefresh: "egress.refresh", 1, EgressRefreshRequest => EgressRefreshResult, Write, false, "Declare anew where the content of a space goes from this device, from what runs here. State the providers of the models that read here in models. This device renews the declaration by itself afterwards.";
     EgressAcknowledge: "egress.acknowledge", 1, SpaceRequest => ProposalView, Identity, false, "Prepare the exact sequenced destination growth for a separated confirmation.";
     AdmissionReattest: "admission.reattest", 1, AdmissionReattestRequest => Committed, Identity, false, "Record an inviter's signed out-of-band re-attestation; historical ranges remain immutable.";
     DisclosureDetail: "disclosure.detail", 1, DisclosureDetailRequest => DisclosureDetailResult, Read, false, "Read authorized sink detail while its per-entry data key remains live.";
@@ -942,7 +942,7 @@ catalogue! {
     Join: "join", 7, JoinRequest => JoinView, Identity, false, "Ask for admission or redeem a link. A partner link is refused until accept_disclosure is true: the issuing server sees your network address and ticket redemption. Your home server sees the destination and your identity. The ticket is sealed to the issuing server. Save space and request for request_get. Keep the daemon running until status.accepted or a terminal outcome.";
     JoinApprove: "join.approve", 4, JoinDecisionRequest => Committed, Identity, false, "Decide a pending join request through the required ceremony.";
     MessageSend: "message.send", 13, MessageSendRequest => MessageSendResult, Send, false, "Send prose. Save idempotency_key before sending and reuse it with identical arguments on retry. For reply_to supply the full message reference. Broker acceptance alone says nothing about receipt.";
-    JoinList: "join.list", 1, PageRequest => Page<JoinRequestView>, Read, false, "List the join requests waiting for the caller's decision, with their untrusted notes.";
+    JoinList: "join.list", 1, PageRequest => JoinRequestPage, Read, false, "List the join requests waiting for the caller's decision, with their untrusted notes.";
     JoinGet: "join.get", 1, JoinGetRequest => JoinRequestView, Read, false, "Inspect a pending join and its comparison code. Follow it through completion with request_get using space and request.";
     SpaceAutoAdmit: "space.auto_admit", 4, AutoAdmitRequest => SpaceView, Identity, false, "Name a member as the space's admission agent with the rule it admits by, or end auto-admission; the label the rule produces is shown before it can be chosen.";
     MessageRead: "message.read", 10, MessageRequest => MessageView, Read, false, "Read authorized message content after burn gates. For a view-once or after-n-reads message this takes one of its views; acknowledge it with ack.";
@@ -1107,8 +1107,8 @@ catalogue! {
     NoticePost: "notice.post", 4, NoticeRequest => SendResult, Send, false, "Post an expiring scoped notice.";
     NoticeCancel: "notice.cancel", 3, MessageRequest => SendResult, Send, false, "Cancel a notice, which unpins it; only its author or a space:admin holder may.";
     NoticeList: "notice.list", 9, PageRequest => Page<MessageView>, Read, false, "Read active notices for a briefing.";
-    Andon: "andon", 2, AndonRequest => Committed, Write, false, "Pause, resume or force-close a scope with canonical control data.";
-    AndonList: "andon.list", 1, SpaceRequest => AndonsInForce, Read, false, "List the andons in force in a space, with each scope's raised controls.";
+    Andon: "andon", 2, AndonRequest => AndonSent, Write, false, "Pause new work or stop work that runs, or lift that again, in a space, of several members or of whoever holds a role now.";
+    AndonList: "andon.list", 1, SpaceRequest => AndonsInForce, Read, false, "List the andons in force in a space, with each scope's raised controls, and who got a stopped role later and is not held.";
     Interrupt: "interrupt", 4, InterruptRequest => SendResult, Send, false, "Request a cooperative interrupt with its deadline.";
     BurnOwnCopy: "burn.own_copy", 2, BurnRequest => MessageRequest, Send, false, "Delete this endpoint's own copy of a message. Other members keep theirs.";
     Burn: "burn", 6, BurnRequest => BurnResult, Send, false, "Request an authorized burn without asserting third-party deletion.";
