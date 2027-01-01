@@ -80,6 +80,8 @@ To withdraw a listing, stop renewing it. Daemons then no longer start that harne
 
 A change of trust brings installations another log, other witnesses, or both, with their next update. No single party can make one. The threshold of the release signers signs the old and the new trust in full. The change is the first thing they see in the new log, and as many witnesses of the **old** list as a release needed have to co-sign it there. So plan the replacement of a witness while it still runs. It may also be the one that is missing: with two of three required, the other two are enough.
 
+**A witness that co-signed two different heads of the same size has to leave.** Keep both `release.rce` files and check them with `rtkd release prove-equivocation --witness WITNESS.json --first ONE/release.rce --second OTHER/release.rce`. It fails unless both carry that witness's co-signature. Then make the change below without that witness, and do not list its operator again.
+
 An installation that takes on the change keeps the version it has, so the new log cannot bring an older release back. Nothing leads back to a trust that was given up. Installations that were away follow all changes in order, however old they are.
 
 Do this for every line, that is, for every name in `packages.json`:
