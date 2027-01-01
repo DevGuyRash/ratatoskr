@@ -205,8 +205,10 @@ async fn every_security_question_has_a_typed_answer_from_the_cli_and_the_local_a
     for disclosure in [
         "couriers see file presence",
         "sequencer sees the ordered references",
+        "link files to senders, threads, audiences",
         "readable backups can learn the associations",
         "transfer operators see ciphertext references",
+        "proxies that terminate a transfer",
         "A download does not establish a read",
     ] {
         assert!(answer.file_visibility.contains(disclosure));
