@@ -245,6 +245,54 @@ async fn synchronous_ack_waits_for_a_standby_and_independent_journal_is_observed
         )
         .await
         .unwrap();
+    // A running journal must stop serving as independent if the operator
+    // disables durable writes, even with the same synchronous standbys.
+    let scope = rtk_store::Scope::Space(space);
+    let before = journal.head(scope).await.unwrap();
+    let operator = other.connect(&other_db).await;
+    operator
+        .batch_execute("ALTER SYSTEM SET fsync = off")
+        .await
+        .unwrap();
+    operator
+        .batch_execute("SELECT pg_reload_conf()")
+        .await
+        .unwrap();
+    let refused = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Err(error) = journal.head(scope).await {
+                break error.outcome();
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(refused, Outcome::JournalUnavailable);
+    let reopened =
+        PostgresJournalStore::from_pool(other_tls.pool(other.config(&other_db), 2), &primary)
+            .await
+            .unwrap();
+    assert_eq!(reopened.qualification(), Qualification::LocalOnly);
+    assert_eq!(reopened.head(scope).await.unwrap(), before);
+    drop(reopened);
+    operator
+        .batch_execute("ALTER SYSTEM RESET fsync")
+        .await
+        .unwrap();
+    operator
+        .batch_execute("SELECT pg_reload_conf()")
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while journal.head(scope).await.is_err() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(journal.head(scope).await.unwrap(), before);
+    drop(operator);
     other.stop("primary").await;
     let error = rtk_store::commit_journal_first(
         &primary,
