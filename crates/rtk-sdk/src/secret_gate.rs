@@ -934,7 +934,8 @@ fn apply_feed_snapshot(
     stored.retain(|cursor| !queried(cursor, &query.spaces, only));
     stored.extend(snapshot.cursors.iter().copied());
     stored.sort_by_key(|cursor| cursor.scope);
-    ctx.tx.put(FEED_CURSORS, &cursors_of(ctx.tx, at)?, &stored)?;
+    ctx.tx
+        .put(FEED_CURSORS, &cursors_of(ctx.tx, at)?, &stored)?;
     if snapshot.feeds.is_some() {
         if organizer.is_none() {
             crate::receive::retry_waiting(ctx)?;

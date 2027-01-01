@@ -714,17 +714,19 @@ impl BrokerClient {
                 ))
             })
             .await?;
-        let evidence = self.ask_core("endpoint.startup", challenge).await?;
+        let evidence = self
+            .domain_request(signature_binding()?, "endpoint.startup".into(), challenge)
+            .await?;
         crate::succession::compare(
             &self.endpoint,
             space,
             key,
             nonce,
-            rtk_codec::from_slice(&evidence)?,
+            rtk_codec::from_slice(&evidence.body)?,
         )
         .await?;
         let installed = self
-            .ask_core(rtk_broker::succession::INSTALLED, space)
+            .ask_about(rtk_broker::succession::INSTALLED, space)
             .await?;
         let (decision, installed) = rtk_codec::from_slice(&installed)?;
         self.endpoint
@@ -740,7 +742,7 @@ impl BrokerClient {
         org: rtk_types::OrgId,
         appointed: rtk_crypto::VerifyingKey,
     ) -> Result<()> {
-        let news = self.ask_core(rtk_broker::succession::KEYS, space).await?;
+        let news = self.ask_about(rtk_broker::succession::KEYS, space).await?;
         if news.is_empty() {
             return Ok(());
         }
@@ -749,15 +751,19 @@ impl BrokerClient {
             .await
     }
 
-    async fn ask_core<T: serde::Serialize + Send + 'static>(
-        &self,
-        op: &str,
-        body: T,
-    ) -> Result<Vec<u8>> {
-        let capability = caps::SIGNATURE_BINDING
-            .parse()
-            .map_err(|_| SdkError::Invalid("capability"))?;
-        Ok(self.domain_request(capability, op.into(), body).await?.body)
+    /// Ask the server that orders `space` one of the questions that name only a space.
+    async fn ask_about(&self, op: &str, space: SpaceId) -> Result<Vec<u8>> {
+        let frame = Frame {
+            cap: signature_binding()?,
+            op: op.into(),
+            corr: 0,
+            body: rtk_codec::to_vec(&space)?,
+        };
+        let reply = self.domain(frame).await?;
+        if reply.op != op {
+            return Err(Outcome::Malformed.into());
+        }
+        Ok(reply.body)
     }
 
     async fn follow(&self, partner: crate::sequencer::Partner) -> Result<()> {
@@ -806,7 +812,7 @@ impl BrokerClient {
                     .run(move |ctx| Ok(crate::succession::current(ctx.tx, space)?.is_some()))
                     .await?
                 {
-                    let lost = self.ask_core(rtk_broker::succession::FILES, space).await?;
+                    let lost = self.ask_about(rtk_broker::succession::FILES, space).await?;
                     self.endpoint
                         .note_lost_files(space, rtk_codec::from_slice(&lost)?)
                         .await?;
@@ -860,8 +866,10 @@ impl BrokerClient {
     async fn compare_with(&self, partner: crate::sequencer::Partner) -> Result<()> {
         let challenge = self.endpoint.partner_challenge(partner).await?;
         let nonce = challenge.nonce;
-        let evidence = self.ask_core("endpoint.startup", challenge).await?;
-        let evidence = rtk_codec::from_slice(&evidence)?;
+        let evidence = self
+            .domain_request(signature_binding()?, "endpoint.startup".into(), challenge)
+            .await?;
+        let evidence = rtk_codec::from_slice(&evidence.body)?;
         self.endpoint
             .compare_with_partner(partner, nonce, evidence)
             .await
@@ -1757,6 +1765,12 @@ async fn recv_within<T: FrameTransport>(transport: &mut T, deadline: Duration) -
         ));
     }
     Ok(frame)
+}
+
+fn signature_binding() -> Result<rtk_types::CapabilityId> {
+    caps::SIGNATURE_BINDING
+        .parse()
+        .map_err(|_| SdkError::Invalid("capability"))
 }
 
 /// A device-signed request to a domain of the broker. The session numbers it.
@@ -2851,8 +2865,7 @@ async fn resume<T: FrameTransport>(
                     through = record.cursor
                 );
                 // The successor cannot produce a historical signature anew.
-                if let Some(last) = crate::succession::moves(ctx.tx, record.space)?.last()
-                {
+                if let Some(last) = crate::succession::moves(ctx.tx, record.space)?.last() {
                     after = after.max(last.installed.statement.0.anchor.seq);
                 }
                 let partner = crate::sequencer::partner(ctx.tx, record.space)?.is_some();

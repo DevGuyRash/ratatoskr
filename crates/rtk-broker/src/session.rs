@@ -5478,9 +5478,7 @@ pub fn spaces_of(frame: &Frame) -> Option<Vec<SpaceId>> {
         (
             caps::SIGNATURE_BINDING,
             crate::succession::INSTALLED | crate::succession::FILES | crate::succession::KEYS,
-        ) => {
-            wire::decode::<SpaceId>(&frame.body).ok()?
-        }
+        ) => wire::decode::<SpaceId>(&frame.body).ok()?,
         #[cfg(feature = "gateway-links")]
         ("link.l0" | "link.l1" | "link.l2" | "link.l3", rtk_links::endpoint::CREATE) => {
             wire::decode::<Signed<rtk_links::wire::CreateRequest>>(&frame.body)

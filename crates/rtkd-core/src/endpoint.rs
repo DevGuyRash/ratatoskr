@@ -1795,8 +1795,16 @@ impl EndpointRuntime {
         };
         let refused = |e: rtk_sdk::SdkError| match e {
             rtk_sdk::SdkError::RecoveryStep { outcome, reason } => Error::refused(outcome, reason),
-            e if matches!(e.outcome(), Outcome::PolicyDenied | Outcome::NotAdmitted | Outcome::SignatureInvalid) => Error::refused(e.outcome(),
-                "Home could not confirm the organizer's authority. Ask the operator to verify the original directory, device and revocation journals."),
+            e if matches!(
+                e.outcome(),
+                Outcome::PolicyDenied | Outcome::NotAdmitted | Outcome::SignatureInvalid
+            ) =>
+            {
+                Error::refused(
+                    e.outcome(),
+                    "Home could not confirm the organizer's authority. Ask the operator to verify the original directory, device and revocation journals.",
+                )
+            }
             _ => missing(),
         };
         if self

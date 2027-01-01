@@ -133,7 +133,11 @@ pub(crate) fn invited_moves(ctx: &Ctx<'_>, letter: &space::Invitation) -> Result
         generation = statement.generation;
         after = statement.anchor.seq;
     }
-    if letter.sequencer != Some(rtk_proto::BrokerId::from_key(&present_of(letter, previous)?)) {
+    if letter.sequencer
+        != Some(rtk_proto::BrokerId::from_key(&present_of(
+            letter, previous,
+        )?))
+    {
         return Err(Outcome::Fenced.into());
     }
     Ok(result)
@@ -158,7 +162,10 @@ fn present_of(letter: &space::Invitation, appointed: VerifyingKey) -> Result<Ver
 /// The partner org whose server ordered the space of `letter` first; `None` for the own one. The
 /// installed list has to name that server, or one that the members appointed after it. With the
 /// home gone a list may name the replacement alone.
-fn invited_partner(ctx: &Ctx<'_>, letter: &space::Invitation) -> Result<Option<sequencer::Partner>> {
+fn invited_partner(
+    ctx: &Ctx<'_>,
+    letter: &space::Invitation,
+) -> Result<Option<sequencer::Partner>> {
     let plan = letter
         .policy
         .succession
@@ -188,7 +195,8 @@ pub(crate) fn invited_to(
         return Ok(None);
     };
     let key = present_of(letter, last.successor)?;
-    let partner = invited_partner(ctx, letter)?.map(|partner| sequencer::Partner { key, ..partner });
+    let partner =
+        invited_partner(ctx, letter)?.map(|partner| sequencer::Partner { key, ..partner });
     Ok(Some((key, partner)))
 }
 
@@ -749,8 +757,7 @@ impl Endpoint {
             for (_, active) in ctx.tx.scan::<fresh::Active>(fresh::ACTIVE, &[])? {
                 routes.remove(&active.plan.statement.space);
                 let destination = active.plan.destination;
-                if !retired(ctx.tx, destination)?
-                    && !sequencer::through_home(ctx.tx, destination)?
+                if !retired(ctx.tx, destination)? && !sequencer::through_home(ctx.tx, destination)?
                 {
                     routes.insert(destination);
                 }

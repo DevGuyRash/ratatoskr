@@ -2058,11 +2058,8 @@ fn apply_heads(
             marks.observed.clear();
         }
     }
-    ctx.tx.put(
-        kind::SINGLETON,
-        &kept_at(ctx.tx, MARKS, from)?,
-        &marks,
-    )?;
+    ctx.tx
+        .put(kind::SINGLETON, &kept_at(ctx.tx, MARKS, from)?, &marks)?;
     for tombstone in feeds.tombstones {
         if let Some(notice) = verify_tombstone(ctx, &tombstone)? {
             ctx.tx.put(

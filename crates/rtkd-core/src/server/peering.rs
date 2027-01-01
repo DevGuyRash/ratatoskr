@@ -442,9 +442,8 @@ fn configure(
         name.map(ToOwned::to_owned)
             .ok_or_else(|| Error::malformed("partner directory"))
     };
-    let key_of = |partner: &Connection| {
-        data_encoding::HEXLOWER.encode(&partner.broker.broker.to_bytes())
-    };
+    let key_of =
+        |partner: &Connection| data_encoding::HEXLOWER.encode(&partner.broker.broker.to_bytes());
     let homes: BTreeMap<_, _> = installed
         .iter()
         .map(|(_, p)| (p.broker.anchor.org, key_of(p)))

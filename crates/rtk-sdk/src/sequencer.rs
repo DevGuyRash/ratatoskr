@@ -44,7 +44,9 @@ pub(crate) fn partner(tx: &Tx<'_>, space: SpaceId) -> Result<Option<Partner>> {
     partner
         .map(|partner| {
             let kept = crate::succession::archive(tx, space)?.map(|(_, _, key)| key);
-            let key = match kept.map_or_else(|| crate::succession::current(tx, space), |k| Ok(Some(k)))? {
+            let key = match kept
+                .map_or_else(|| crate::succession::current(tx, space), |k| Ok(Some(k)))?
+            {
                 Some(key) => key,
                 None => crate::server_keys::newest(tx, partner.key)?,
             };
@@ -180,9 +182,7 @@ fn appointed(tx: &Tx<'_>, partner: &Partner) -> Result<bool> {
 pub(crate) fn appointed_to(tx: &Tx<'_>, partner: &Partner) -> Result<Option<SpaceId>> {
     for (id, held) in tx.scan::<Partner>(ELSEWHERE, &[])? {
         let space = SpaceId::from_bytes(crate::store::exact(&id, "space of a partner")?);
-        if held.org == partner.org
-            && crate::succession::current(tx, space)? == Some(partner.key)
-        {
+        if held.org == partner.org && crate::succession::current(tx, space)? == Some(partner.key) {
             return Ok(Some(space));
         }
     }
