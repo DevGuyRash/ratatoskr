@@ -1173,6 +1173,13 @@ async fn guarantees(
         }
         views.push(view);
     }
+    rtk_env::note!(
+        Debug,
+        rtk_env::log::Step::Disclosure,
+        "reporting the scope and limits of each guarantee separately from its current status after evidence and withdrawal checks",
+        space,
+        guarantees = views.len()
+    );
     Ok(SecurityAnswer::guarantee(
         &views,
         &views

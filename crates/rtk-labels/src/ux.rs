@@ -823,6 +823,9 @@ pub struct GuaranteeLine {
     pub bases: BTreeMap<String, crate::basis::Basis>,
     pub id: String,
     pub statement: String,
+    pub scope: String,
+    pub issuer: String,
+    pub failure_mode: String,
     /// `false` when a bound or condition fails; `null` when some condition was not checked or
     /// this build carries no evidence for the claim.
     pub in_force: Option<bool>,
@@ -857,6 +860,9 @@ impl GuaranteeLine {
                 .collect(),
             id: view.record.id.clone(),
             statement: view.record.statement.clone(),
+            scope: view.record.scope.clone(),
+            issuer: view.record.issuer.clone(),
+            failure_mode: view.record.failure_mode.clone(),
             in_force: if view.is_unavailable() && view.evidence_label != "unproven in this build" {
                 Some(false)
             } else if unchecked.is_empty() && view.assurance.is_some() {
@@ -1429,7 +1435,9 @@ impl SecurityAnswer {
             .collect();
         let mut text = guarantees
             .iter()
-            .map(|line| {
+            .zip(views)
+            .map(|(line, view)| {
+                use crate::guarantees::AssuranceLevel;
                 let mut text = match &line.unavailable {
                     Some(reason) => format!("{}: unavailable ({reason})", line.id),
                     None => format!(
@@ -1438,11 +1446,23 @@ impl SecurityAnswer {
                         line.assurance.as_deref().unwrap_or("not established")
                     ),
                 };
-                if line.id == "effects"
-                    || crate::guarantees::BURN_GUARANTEES.contains(&line.id.as_str())
-                {
-                    text.push_str(". ");
-                    text.push_str(&line.statement);
+                text.push_str(&format!(
+                    "\n  Build evidence: {}\n  Design: {}\n  Scope: {}\n  Issuer: {}\n  Failure mode: {}",
+                    line.evidence, line.statement, line.scope, line.issuer, line.failure_mode
+                ));
+                let record = &view.record;
+                match record.assurance {
+                    AssuranceLevel::Enforced | AssuranceLevel::EnforcedConditional => {
+                        text.push_str(&format!("\n  Component: {}", record.component));
+                    }
+                    AssuranceLevel::Verified => text.push_str(&format!(
+                        "\n  Detection by {}: {}.\n  When: {}.\n  Outside detection: {}.",
+                        record.detector, record.procedure, record.detection_latency, record.detection_does_not_cover
+                    )),
+                    AssuranceLevel::Advisory => text.push_str(&format!(
+                        "\n  Maximum overshoot: {}", record.maximum_overshoot
+                    )),
+                    AssuranceLevel::NotProvided | AssuranceLevel::Unavailable => {}
                 }
                 for (name, holds) in &line.conditions {
                     let state = match (holds, line.bases.get(name)) {

@@ -550,6 +550,11 @@ async fn every_security_question_has_a_typed_answer_from_the_cli_and_the_local_a
         "Pass-through uses are reveal-equivalent",
         "T-ROOT",
         "Sequencer equivocation (verified)",
+        "whether the header is truthful",
+        "whether a person, an operator or a model",
+        "compare sequence continuity and witnessed checkpoints",
+        "a final message withheld from every member",
+        "Maximum overshoot: no bound",
     ] {
         assert!(all.text().contains(line), "missing {line}");
     }
@@ -558,6 +563,9 @@ async fn every_security_question_has_a_typed_answer_from_the_cli_and_the_local_a
         panic!("a guarantee answer")
     };
     for line in &answer.guarantees {
+        for fact in [&line.scope, &line.issuer, &line.failure_mode] {
+            assert!(!fact.is_empty() && all.text().contains(fact), "{}", line.id);
+        }
         for (name, holds) in &line.conditions {
             let basis = &line.bases[name];
             assert_ne!(basis.seen, "not observed here", "{}: {name}", line.id);
@@ -601,6 +609,11 @@ async fn every_security_question_has_a_typed_answer_from_the_cli_and_the_local_a
     .await
     .expect("the server's report about its journals is read");
     assert_eq!(journal.in_force, Some(false));
+    assert_eq!(journal.issuer, "the independent authority journal");
+    assert_eq!(
+        journal.scope,
+        "authority events and primary-store application"
+    );
     let basis = &journal.bases[rtk_labels::basis::JOURNAL_DURABLE];
     assert!(basis.seen.contains("beside its database"), "{basis}");
     assert!(basis.age.is_some() && basis.bound.is_some(), "{basis:?}");

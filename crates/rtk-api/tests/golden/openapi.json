@@ -10697,6 +10697,9 @@
           "evidence": {
             "type": "string"
           },
+          "failure_mode": {
+            "type": "string"
+          },
           "id": {
             "type": "string"
           },
@@ -10706,6 +10709,12 @@
               "boolean",
               "null"
             ]
+          },
+          "issuer": {
+            "type": "string"
+          },
+          "scope": {
+            "type": "string"
           },
           "statement": {
             "type": "string"
@@ -10728,6 +10737,9 @@
         "required": [
           "id",
           "statement",
+          "scope",
+          "issuer",
+          "failure_mode",
           "unchecked",
           "evidence"
         ],
