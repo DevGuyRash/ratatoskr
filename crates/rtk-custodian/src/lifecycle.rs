@@ -455,6 +455,7 @@ impl Custodian {
                 ledger,
                 Some(&adapters),
                 false,
+                None,
             ));
         }
         labels.extend(self.policy_labels(state, policy, pair, version));

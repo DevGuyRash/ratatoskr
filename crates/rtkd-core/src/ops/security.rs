@@ -491,7 +491,7 @@ async fn secret(
     rtk_env::note!(
         Debug,
         rtk_env::log::Step::Disclosure,
-        "using the authorized custodian's whole history for echo warnings and one page for use details"
+        "using the authorized custodian's adapter and enforcement facts for each use, whole history for echoes and one page for use details"
     );
     let answer = SecurityAnswer::secret(ux::SecretAnswer {
         handle,

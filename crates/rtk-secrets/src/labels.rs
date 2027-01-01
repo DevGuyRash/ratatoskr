@@ -1,7 +1,7 @@
 //! Normative handle wording (§20, Appendix G) and honest assurance inputs. These are
 //! claims about the design; S2's protocol evidence remains `unreviewed` in this build.
 use crate::budget::BudgetMode;
-use crate::custody::{CarryMode, Custody, KindBasis};
+use crate::custody::{CarryMode, CryptoOutput, Custody, KindBasis};
 use crate::epoch::OperatorGuarantee;
 use crate::ledger::LeakageLedger;
 use crate::machine::UseState;
@@ -197,6 +197,7 @@ pub fn use_labels(
     l: &LeakageLedger,
     adapters: Adapters<'_, '_>,
     colluding: bool,
+    enforcement: Option<EnforcementClass>,
 ) -> Vec<String> {
     let mut labels: Vec<_> = readable(p.reveal).into_iter().collect();
     if l.tier() == crate::ledger::Tier::L {
@@ -210,6 +211,10 @@ pub fn use_labels(
     }
     for u in &p.uses {
         let class = current_class(u, p, l, adapters);
+        labels.push(match enforcement {
+            Some(level) => format!("Use {:?} ({class}), enforcement {level}.", u.name),
+            None => format!("Use {:?} ({class}).", u.name),
+        });
         let adapter = adapters.and_then(|a| a.get(&u.name));
         if let Some(a) = adapter {
             if class == UseClass::Mediated(MraClass::Mra2)
@@ -224,17 +229,27 @@ pub fn use_labels(
                 ));
             }
 
-            if a.key_bound
-                && let Some((objects, principal)) = &a.signing_authority
-            {
-                labels.push(format!(
-                    "your agent can cause the gate to sign {objects} as {principal} within budget"
-                ));
-            }
-            if a.crypto_output == Some(crate::custody::CryptoOutput::PublicDecryption)
-                && l.tier() != crate::ledger::Tier::L
-            {
-                labels.push("read right over everything encrypted to that key".into());
+            match (a.crypto_output, &a.signing_authority) {
+                (Some(CryptoOutput::PublicDecryption), _) if l.tier() != crate::ledger::Tier::L => {
+                    labels.push("read right over everything encrypted to that key".into());
+                }
+                // A MAC comparison takes a candidate tag and releases only a verdict.
+                (Some(CryptoOutput::Mac), _) if a.whole_value_candidate => {
+                    labels.push("your agent can check a presented webhook signature, receiving only the verdict".into());
+                }
+                (
+                    Some(
+                        CryptoOutput::PublicSignature
+                        | CryptoOutput::AttachedSignature
+                        | CryptoOutput::Mac,
+                    ),
+                    Some((objects, principal)),
+                ) if a.key_bound => {
+                    labels.push(format!(
+                        "your agent can cause the gate to sign {objects} as {principal} within budget"
+                    ));
+                }
+                _ => {}
             }
             if l.tier() == crate::ledger::Tier::L && a.reads_own_verifier {
                 labels.push(rtk_types::REVEAL_EQUIVALENT_LABEL.into());
@@ -362,7 +377,13 @@ pub fn handle_panel(
             version.origin, version.importer
         ));
     }
-    labels.extend(use_labels(p, l, evidence.adapters, colluding));
+    labels.extend(use_labels(
+        p,
+        l,
+        evidence.adapters,
+        colluding,
+        Some(enforcement),
+    ));
     for agent in state.revealed_agents() {
         labels.push(format!("revealed by equivalence to {agent}"));
     }
