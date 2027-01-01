@@ -173,6 +173,13 @@ async fn readers(runtime: &EndpointRuntime, space: rtk_types::SpaceId) -> Result
                 )
             }),
     );
+    rtk_env::note!(
+        Debug,
+        rtk_env::log::Step::Disclosure,
+        "file metadata follows the submission and transfer paths independently of any operator statement",
+        space,
+        statements = inventory.operator_statements.len()
+    );
     Ok(SecurityAnswer::confidentiality(
         space,
         &inventory.current,

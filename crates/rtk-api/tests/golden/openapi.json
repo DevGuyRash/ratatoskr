@@ -4444,6 +4444,9 @@
           "exported_objects": {
             "type": "string"
           },
+          "file_visibility": {
+            "type": "string"
+          },
           "history": {
             "type": "string"
           },
@@ -4488,6 +4491,7 @@
           "roster",
           "declared_destinations",
           "exported_objects",
+          "file_visibility",
           "operator_statement"
         ],
         "type": "object"

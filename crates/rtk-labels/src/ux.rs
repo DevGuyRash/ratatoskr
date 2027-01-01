@@ -143,6 +143,7 @@ pub struct ConfidentialityAnswer {
     pub roster: Vec<RosterEntry>,
     pub declared_destinations: String,
     pub exported_objects: String,
+    pub file_visibility: String,
     pub operator_statement: Vec<String>,
 }
 
@@ -1008,6 +1009,7 @@ impl SecurityAnswer {
                 .collect(),
             declared_destinations: plaintext.render(),
             exported_objects: objects.render(),
+            file_visibility: crate::catalog::FILE_VISIBILITY.join("\n"),
             operator_statement,
         };
         let mut text = [
@@ -1015,6 +1017,7 @@ impl SecurityAnswer {
             answer.history.as_str(),
             answer.declared_destinations.as_str(),
             answer.exported_objects.as_str(),
+            answer.file_visibility.as_str(),
         ]
         .join("\n");
         text.push('\n');
