@@ -431,16 +431,11 @@ impl ShlinkUse for Custody<'_> {
 
     async fn clause(&self, operation: &'static str) -> Result<UseClause> {
         let record = crate::bound_use::usable(self.context, self.credential).await?;
-        let clause = record
+        record
             .policy
             .clause(&format!("bound:shlink:{operation}"))
             .cloned()
-            .map_err(domain)?;
-        // What a key made before its operator named the server is still looked up and removed.
-        if operation == "create" {
-            self.context.config.require_shared_hosting(&clause)?;
-        }
-        Ok(clause)
+            .map_err(domain)
     }
 
     fn digest(

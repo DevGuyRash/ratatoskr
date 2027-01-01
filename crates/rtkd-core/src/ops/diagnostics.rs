@@ -2745,7 +2745,7 @@ async fn preflight_other(
             let (mode, expiry) = super::link::serving_defaults(&runtime, link).await?;
             let gateway = super::link::gateway_of(link)?;
             if link.shortener.is_some() {
-                super::link::shortener_of(link, &context.current_classes().await)?;
+                super::link::shortener_of(link, context).await?;
             }
             let (mut request, withheld) = endpoint
                 .preview_link(

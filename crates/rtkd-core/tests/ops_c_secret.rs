@@ -1964,6 +1964,69 @@ async fn a_key_for_the_operators_short_link_server_is_not_put_as_a_personal_one(
     daemon.stop().await;
 }
 
+/// §25 E5: a key that was put as the person's own before the operator named the server shortens
+/// nothing there from then on, and no link is made for it.
+#[tokio::test]
+async fn an_older_key_for_the_operators_short_link_server_shortens_no_link() {
+    let state = tempfile::tempdir().unwrap();
+    let daemon = Daemon::start(state.path()).await;
+    let up = up(&daemon).await;
+    let mut metadata = import_metadata(&up);
+    metadata.policy.contained_uses.clear();
+    metadata.policy.bound_uses = vec![
+        serde_json::from_value(serde_json::json!({
+            "adapter":"shlink","operation":"create","charged":false,
+            "parameters":{"hosting":{"kind":"enumeration","values":["principal-own-instance"]}},
+            "destination":{"kind":"origin","origin":"https://short.example"},
+            "rate":{"uses":10,"per":60000}
+        }))
+        .unwrap(),
+    ];
+    let credential = upload(&daemon, metadata).await;
+    let request: LinkCreateRequest = serde_json::from_value(serde_json::json!({
+        "space":up.solo.space,"level":"L1","verb":"view","mode":"repeatable","messages":[],"rights":[],
+        "shortener":{
+            "origin":"https://short.example","credential":credential,"max_visits":3,"tags":[]
+        }
+    }))
+    .unwrap();
+    let create = async |daemon: &Daemon| {
+        reported(
+            daemon
+                .client
+                .call::<ops::LinkCreate>(&request, DEADLINE)
+                .await,
+        )
+    };
+    // This installation's custody is too weak for any shortener's key: nothing else is wrong yet.
+    assert_eq!(create(&daemon).await, Outcome::UnsupportedForRecipient);
+    daemon.stop().await;
+
+    std::fs::write(
+        state.path().join("daemon.toml"),
+        "shared_shortener = \"https://short.example\"\n",
+    )
+    .unwrap();
+    let daemon = Daemon::start(state.path()).await;
+    assert_eq!(create(&daemon).await, Outcome::PolicyDenied);
+    let listed = completed(
+        daemon
+            .client
+            .call::<ops::LinkList>(
+                &PageRequest {
+                    space: Some(up.solo.space),
+                    cursor: None,
+                    limit: 10,
+                },
+                DEADLINE,
+            )
+            .await
+            .unwrap(),
+    );
+    assert!(listed.items.is_empty());
+    daemon.stop().await;
+}
+
 async fn uploaded_policy(daemon: &Daemon, metadata: SecretMetadataInput) -> UsePolicy {
     use http_body_util::{BodyExt, Full};
     use hyper_util::rt::TokioIo;
