@@ -121,6 +121,7 @@ use start_standalone as start;
 async fn start_standalone(config: &Path) -> tokio::process::Child {
     start_with_class(config, rtk_types::CustodianClass::Sc3).await
 }
+const STARTUP: Duration = Duration::from_secs(60);
 fn startup_refusal(log: &[u8], start: usize) -> Option<(serde_json::Value, serde_json::Value)> {
     log.get(start..)?
         .rsplit(|byte| *byte == b'\n')
@@ -149,7 +150,7 @@ async fn start_with_class(
         .unwrap();
     let mut line = String::new();
     let n = tokio::time::timeout(
-        Duration::from_secs(60),
+        STARTUP,
         BufReader::new(child.stdout.take().unwrap()).read_line(&mut line),
     )
     .await
@@ -2478,7 +2479,11 @@ async fn scenario(mut env: Env) {
             let _ = stall.await;
         });
         let exercise = async {
-            tokio::time::timeout(WAIT, renewal).await.unwrap().unwrap();
+            // This first signal includes the remote custodian startup.
+            tokio::time::timeout(STARTUP, renewal)
+                .await
+                .expect("gateway never started the renewal worker")
+                .unwrap();
             tokio::time::timeout(WAIT, waiting).await.unwrap().unwrap();
             let marker = handoffs.join("journal-test.expires");
             private(
@@ -2505,9 +2510,11 @@ async fn scenario(mut env: Env) {
                 .await
                 .expect("stop waited for the journal");
         };
-        let (served, ()) =
-            tokio::join!(Box::pin(rtk_gateway::launch::run(config.clone())), exercise);
-        served.unwrap();
+        // Surface a startup refusal immediately, before the worker deadline.
+        let serve = async {
+            rtk_gateway::launch::run(config.clone()).await.unwrap();
+        };
+        tokio::join!(Box::pin(serve), exercise);
     }
     let pending = start_standalone(&path("config.json")).await;
     stop_standalone(state.path(), pending).await;
