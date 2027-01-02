@@ -822,16 +822,19 @@ pub(crate) fn check_join_declaration(
     now: rtk_types::Timestamp,
 ) -> Result<()> {
     let host_confidential = label == rtk_types::ConfidentialityLabel::HostConfidential;
-    let Some(declaration) = declaration else {
-        // A service that somebody operates and that declares no operator and infrastructure
-        // counts as host-operated (§3.4 path 4).
-        let undeclared_service = matches!(
+    // A service that somebody operates and that declares no operator and infrastructure counts as
+    // host-operated (§3.4 path 4).
+    if host_confidential
+        && matches!(
             certificate.key_custody,
             rtk_types::KeyCustody::OperatedBy(_)
-        );
-        return if policy.labels.approved_destinations.is_some()
-            || (host_confidential && undeclared_service)
-        {
+        )
+        && declaration.is_none_or(|d| d.statement.destinations.is_empty())
+    {
+        return Err(Outcome::NotAdmitted.into());
+    }
+    let Some(declaration) = declaration else {
+        return if policy.labels.approved_destinations.is_some() {
             Err(Outcome::NotAdmitted.into())
         } else {
             Ok(())

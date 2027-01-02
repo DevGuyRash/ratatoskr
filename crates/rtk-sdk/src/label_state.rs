@@ -437,6 +437,64 @@ fn add_host(
     );
     Ok(())
 }
+/// The services that read what the devices in `members` receive, as they declared them (§7.5). A
+/// device whose key somebody else holds is itself such a service. If it declares nothing, its
+/// operator counts as unknown (§3.4 path 4).
+fn services(
+    members: &[DeviceCertificate],
+    declarations: &[rtk_labels::inventory::SequencedDeclaration],
+) -> Result<Vec<rtk_labels::inventory::Destination>> {
+    use rtk_labels::inventory::{Destination, DestinationId, DestinationKind, Placement};
+    let mut services: Vec<Destination> = Vec::new();
+    for member in members {
+        let before = services.len();
+        services.extend(
+            declarations
+                .iter()
+                .filter(|held| held.declaration().device == member.device)
+                .flat_map(|held| held.declaration().destinations.iter().cloned()),
+        );
+        if services.len() == before
+            && matches!(member.key_custody, rtk_types::KeyCustody::OperatedBy(_))
+        {
+            let mut service = Destination {
+                id: DestinationId([0; 16]),
+                name: format!("service on device {}", member.device),
+                kind: DestinationKind::PlaintextExtension,
+                placement: Placement::Service {
+                    operator: None,
+                    infrastructure: None,
+                },
+            };
+            service.id = service.expected_id().map_err(refused)?;
+            services.push(service);
+        }
+    }
+    Ok(services)
+}
+
+/// Whether the host of `space`, or a party in `also`, reads what is sent there: the space is
+/// transparent, or the host reads through a member (§3.4, §3.5). A copy into the space asks this,
+/// and the label of the space rests on the same services and devices.
+pub(crate) fn host_reads(
+    ctx: &Ctx<'_>,
+    space: &SpaceRecord,
+    members: &[DeviceCertificate],
+    also: BTreeSet<rtk_types::OperatingParty>,
+) -> Result<bool> {
+    if space.group.is_transparent() {
+        return Ok(true);
+    }
+    let mut host = host_parties(ctx, space.space, &space.policy)?;
+    host.extend(also);
+    let declared = crate::egress::declarations(ctx, space.space)?;
+    Ok(rtk_labels::labels::host_reads_through_members(
+        members,
+        &services(members, &declared)?,
+        &host,
+    ))
+}
+
 /// Count only direct, timely observations under this space's authenticated pins.
 /// A partner's pins select witnesses for its own log, never for ours.
 pub(crate) fn space_kt(
@@ -506,11 +564,6 @@ pub(crate) fn inputs(
     declarations: &[rtk_labels::inventory::SequencedDeclaration],
 ) -> Result<LabelInputs> {
     let marks = crate::facts::marks_in(ctx, space)?;
-    let present: BTreeSet<_> = certificates.iter().map(|c| c.device).collect();
-    let inventories: Vec<_> = declarations
-        .iter()
-        .filter(|i| present.contains(&i.declaration().device))
-        .collect();
     let mut roster = Vec::new();
     let planned = !ctx.tx.exists(crate::store::kind::SPACE, space.as_bytes())?;
     for certificate in certificates {
@@ -543,10 +596,7 @@ pub(crate) fn inputs(
             admission,
         });
     }
-    let plaintext_services: Vec<_> = inventories
-        .iter()
-        .flat_map(|i| i.declaration().destinations.iter().cloned())
-        .collect();
+    let plaintext_services = services(certificates, declarations)?;
     let route = crate::operator_labels::Route::current(ctx, space, Some(certificates))?;
     let (mut operator, parties) = route.effects(ctx, space)?;
     let host_parties = with_members(ctx, space, policy, parties)?;
