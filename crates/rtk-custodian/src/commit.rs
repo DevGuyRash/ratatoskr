@@ -95,6 +95,14 @@ macro_rules! keyed {
 }
 
 impl<'s> Txn<'s> {
+    /// Whether a call was bound before to the change a person said yes to for `request`.
+    pub(crate) fn changed(&self, request: (rtk_types::SpaceId, rtk_types::RequestId)) -> bool {
+        self.base
+            .attempts
+            .values()
+            .any(|binding| binding.change == Some(request))
+    }
+
     pub(crate) fn new(base: &'s State) -> Self {
         Self {
             base,

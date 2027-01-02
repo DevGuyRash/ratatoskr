@@ -459,11 +459,16 @@ impl UseState {
         if policy.handle != self.handle || policy.generation <= self.held {
             return Err(Outcome::EpochStale.into());
         }
-        let result = self.apply_rotation(policy, now);
-        if result.is_err() {
-            self.held = policy.generation;
+        self.apply_rotation(policy, now)
+            .map_err(|error| self.refuse_rotation(policy, error))
+    }
+    /// Refuse an authentic newer generation for what only the driver sees, and record it as held
+    /// like one that [`Self::rotate_policy`] refuses.
+    pub fn refuse_rotation(&mut self, policy: &UsePolicy, error: Error) -> Error {
+        if policy.handle == self.handle {
+            self.held = self.held.max(policy.generation);
         }
-        result
+        error
     }
     fn apply_rotation(&mut self, policy: &UsePolicy, now: Timestamp) -> Result<()> {
         policy.validate(now)?;

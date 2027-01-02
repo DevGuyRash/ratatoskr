@@ -3,6 +3,7 @@
 //! git's own object format, and the PRD's admission and crash/retry rules.
 mod common;
 use common::*;
+use rtk_crypto::{KeyClass, OsRng, SigningKey};
 use rtk_custodian::{
     Custodian,
     protocol::{GateAnswer, GateCall, GrantFacts, UseAnswer, UseCall},
@@ -253,7 +254,7 @@ async fn aws_resigns_only_modeled_requests_and_keeps_components_out_of_ipc() {
             .unwrap()
             .expect("a policy says who may do what");
         assert_eq!(change.operation, "PutBucketPolicy");
-        change.digest().unwrap()
+        change
     };
     assert_eq!(asked(&open), asked(&again));
     let mut acl = request.clone();
@@ -264,12 +265,47 @@ async fn aws_resigns_only_modeled_requests_and_keeps_components_out_of_ipc() {
         "an upload that everybody may read"
     );
     assert_eq!(rtk_custodian::adapter::aws::change(&request).unwrap(), None);
+    // What sends the bucket's data to somebody else counts too, and no other setting does.
+    for (method, path, operation) in [
+        (
+            "PUT",
+            "/examplebucket?replication",
+            Some("PutBucketReplication"),
+        ),
+        (
+            "DELETE",
+            "/examplebucket?replication",
+            Some("DeleteBucketReplication"),
+        ),
+        (
+            "PUT",
+            "/examplebucket?notification",
+            Some("PutBucketNotificationConfiguration"),
+        ),
+        ("PUT", "/examplebucket?logging", Some("PutBucketLogging")),
+        ("PUT", "/examplebucket?versioning", None),
+        ("GET", "/examplebucket?replication", None),
+        ("POST", "/examplebucket/test.txt?restore", None),
+    ] {
+        let change = rtk_custodian::adapter::aws::change(&rtk_custodian::adapter::aws::Request {
+            method: method.into(),
+            path: path.into(),
+            ..request.clone()
+        })
+        .unwrap();
+        assert_eq!(
+            change.as_ref().map(|change| change.operation.as_str()),
+            operation,
+            "{method} {path}"
+        );
+    }
     let body = rtk_codec::to_vec(&open).unwrap();
     let args = content_params(
         &body,
         &[("region", text("us-east-1")), ("service", text("s3"))],
     );
-    for confirmed in [None, Some(asked(&wider))] {
+    let phone = device_key();
+    for said in [None, Some(asked(&wider))] {
         let mut call = cell.call(
             &creator,
             &p,
@@ -280,7 +316,9 @@ async fn aws_resigns_only_modeled_requests_and_keeps_components_out_of_ipc() {
             env.now(),
         );
         call.facts.grant = Some(grant(&creator, &p, &clause, env.now()));
-        call.facts.confirmed = confirmed;
+        call.facts.confirmed = said.map(|change| {
+            Yes::to(&change, &call, &p, &fake.origin, env.now()).signed(&phone, env.now())
+        });
         assert_eq!(refusal(&gate.call(call).await), Outcome::CeremonyRequired);
     }
     assert_eq!(fake.seen().len(), 1, "nothing was sent");
@@ -304,6 +342,251 @@ async fn aws_resigns_only_modeled_requests_and_keeps_components_out_of_ipc() {
             .opacity_claim
     );
     gate.close().await;
+}
+
+/// A custodian with an S3 credential, and a request that sets a bucket's policy with it.
+struct Bucket {
+    env: Env,
+    fake: Fake,
+    custodian: Custodian,
+    creator: Creator,
+    policy: UsePolicy,
+    clause: UseClause,
+    cell: Cell,
+    change: rtk_custodian::protocol::AuthorityChange,
+    body: Vec<u8>,
+}
+impl Bucket {
+    async fn new() -> Self {
+        let env = Env::new();
+        let ca = rtk_testkit::TestCa::new();
+        let fake = Fake::start(&ca, |_| Reply::Json(200, json!({"ok": true}))).await;
+        let mut config = env.config();
+        config.network = Some(network(&ca, &[&fake.origin], env.clock.clone()));
+        config.reviewed_adapters.insert(reviewed("aws-sigv4"));
+        let custodian = Custodian::open(config).await.unwrap();
+        let creator = Creator::new(1);
+        let mut clause = bound(
+            "aws-sigv4",
+            "request",
+            "aws-sigv4",
+            fake.destination(),
+            MraClass::Mra4,
+            EffectClass::E3,
+        );
+        clause.parameters = BTreeMap::from([
+            ("region".into(), fixed("us-east-1")),
+            ("service".into(), fixed("s3")),
+        ]);
+        content_rule(&mut clause);
+        let mut policy = policy(
+            &creator,
+            custodian.identity().custodian_key,
+            SecretKind::Token,
+            vec![clause.clone()],
+            Some(50),
+            env.now(),
+        );
+        policy.acknowledgments.reveal_equivalent = true;
+        let access = ["AK", "IAIOSFODNN7EXAMPLE"].concat();
+        let value = format!("{access}\n{}", data_encoding::BASE64.encode(&random32()));
+        import(&custodian, &creator, &policy, value.as_bytes(), env.now()).await;
+        let cell = Cell::register(&custodian, env.now()).await;
+        let request = rtk_custodian::adapter::aws::Request {
+            method: "PUT".into(),
+            path: "/examplebucket?policy".into(),
+            headers: BTreeMap::new(),
+            body: b"{}".to_vec(),
+        };
+        Self {
+            change: rtk_custodian::adapter::aws::change(&request)
+                .unwrap()
+                .unwrap(),
+            body: rtk_codec::to_vec(&request).unwrap(),
+            env,
+            fake,
+            custodian,
+            creator,
+            policy,
+            clause,
+            cell,
+        }
+    }
+    fn call(&self) -> UseCall {
+        let args = content_params(
+            &self.body,
+            &[("region", text("us-east-1")), ("service", text("s3"))],
+        );
+        let now = self.env.now();
+        let mut call = self.cell.call(
+            &self.creator,
+            &self.policy,
+            &self.clause.name,
+            &args,
+            effect(),
+            Some(&self.body),
+            now,
+        );
+        call.facts.grant = Some(grant(&self.creator, &self.policy, &self.clause, now));
+        call
+    }
+    fn yes(&self, call: &UseCall) -> Yes {
+        let (origin, now) = (&self.fake.origin, self.env.now());
+        Yes::to(&self.change, call, &self.policy, origin, now)
+    }
+    /// A new call with the yes to it, as `edit` changes it before `device` signs it.
+    fn answered(&self, device: &SigningKey, edit: impl FnOnce(&mut Yes)) -> UseCall {
+        let mut call = self.call();
+        let mut yes = self.yes(&call);
+        edit(&mut yes);
+        call.facts.confirmed = Some(yes.signed(device, self.env.now()));
+        call
+    }
+    async fn refused(&self, call: UseCall, why: Outcome, case: &str) {
+        let before = self.fake.seen().len();
+        let answer = self.custodian.use_secret(call).await;
+        assert_eq!(refusal(&answer), why, "{case}");
+        assert_eq!(self.fake.seen().len(), before, "{case}: nothing was sent");
+    }
+    async fn sent(&self, call: UseCall) {
+        let before = self.fake.seen().len();
+        done(&self.custodian.use_secret(call).await);
+        assert_eq!(self.fake.seen().len(), before + 1);
+    }
+}
+
+/// §7.11 ORP (b), §20.1. The endpoint brings a person's yes to a change of authority, and the
+/// custodian takes its word for none of it: whose yes it is, to what, for which request, and how it
+/// was given. It makes one call.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_persons_yes_to_a_change_is_checked_here_and_makes_one_call() {
+    let bucket = Bucket::new().await;
+    let phone = device_key();
+    let none = Outcome::CeremonyRequired;
+    type Edit = fn(&mut Yes);
+    let refused: [(&str, Outcome, Edit); 9] = [
+        ("another request", none.clone(), |yes| {
+            yes.ask.request = rtk_types::RequestId::from_bytes(random16());
+        }),
+        ("another body", none.clone(), |yes| {
+            yes.ask.change.body = "{\"Statement\":[]}".into();
+        }),
+        ("another destination", none.clone(), |yes| {
+            yes.ask.origin = "https://elsewhere.test".into();
+        }),
+        ("an older generation", none.clone(), |yes| {
+            yes.ask.generation = rtk_types::Generation(0);
+        }),
+        ("whoever asks", none.clone(), |yes| {
+            yes.approver = principal(AGENT);
+        }),
+        ("an agent it is for", none.clone(), |yes| {
+            yes.ask.on_behalf_of = Some(principal(8));
+        }),
+        ("a no", none.clone(), |yes| {
+            yes.decision = rtk_proto::CeremonyDecision::Decline;
+        }),
+        ("a yes that lapsed", none.clone(), |yes| {
+            yes.expiry = START;
+        }),
+        ("a shared shell", Outcome::SeparationRequired, |yes| {
+            yes.channel = rtk_proto::CeremonyChannel::SharedShell;
+        }),
+    ];
+    for (case, why, edit) in refused {
+        bucket
+            .refused(bucket.answered(&phone, edit), why, case)
+            .await;
+    }
+    let mut forged = bucket.answered(&phone, |_| {});
+    forged.facts.confirmed.as_mut().unwrap().device_key = device_key().verifying_key();
+    bucket
+        .refused(forged, Outcome::SignatureInvalid, "another key")
+        .await;
+    // What the person decided is the proposal, whatever the endpoint says beside it.
+    let mut other = bucket.answered(&phone, |_| {});
+    other.facts.confirmed.as_mut().unwrap().approval.expiry = bucket.policy.expires;
+    bucket.refused(other, none.clone(), "a longer yes").await;
+
+    let call = bucket.answered(&phone, |_| {});
+    let mut again = call.clone();
+    let mut statement = call.passport.statement.clone();
+    bucket.sent(call).await;
+    // The endpoint presents the same yes for the same request under another key.
+    statement.effect = effect();
+    statement.nonce = random32();
+    again.passport = Signed::sign(statement, &bucket.cell.key).unwrap();
+    bucket.refused(again, none, "a second call").await;
+}
+
+/// §17.5. A custodian apart from the endpoint asks the administrator's admission or the log whose
+/// device said yes, as it does for a token it issues.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_installed_custodian_takes_a_yes_only_from_a_device_it_knows() {
+    let bucket = Bucket::new().await;
+    bucket.custodian.stand_apart();
+    let phone = device_key();
+    let answer = bucket
+        .custodian
+        .use_secret(bucket.answered(&phone, |_| {}))
+        .await;
+    refusal(&answer);
+    assert_eq!(bucket.fake.seen().len(), 0, "nobody admitted this device");
+    let controller = SigningKey::generate(&mut OsRng, KeyClass::Controller);
+    let admitted = rtk_custodian::ingest::ImportDevice {
+        principal: bucket.creator.principal,
+        device: rtk_types::DeviceId::from_bytes([3; 16]),
+        key: phone.verifying_key(),
+        controllers: vec![rtk_proto::KeyMaterial::Ed25519(controller.verifying_key())],
+        admitted_at: Some(bucket.env.now()),
+    };
+    bucket.custodian.admit_import_device(Some(admitted));
+    bucket
+        .refused(
+            bucket.answered(&device_key(), |_| {}),
+            Outcome::PolicyDenied,
+            "another device",
+        )
+        .await;
+    bucket.sent(bucket.answered(&phone, |_| {})).await;
+}
+
+/// §7.11 zero-trust table. Where the custodian knows the space's server, its signed grants say who
+/// may decide, and not the endpoint.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_those_the_space_lets_decide_say_yes_to_a_change() {
+    let bucket = Bucket::new().await;
+    let broker = SigningKey::generate(&mut OsRng, KeyClass::Broker);
+    bucket.custodian.pin_feed(broker.verifying_key()).unwrap();
+    let read = async |space: &SignedSpace| {
+        let handle = bucket.policy.handle;
+        let gate = |call| rtk_custodian::serve::answer_gate(&bucket.custodian, call);
+        let GateAnswer::Feed(mut query) = gate(GateCall::Feed { handle }).await else {
+            panic!("expected custody challenge")
+        };
+        loop {
+            match gate(space.page(handle, query, &broker, bucket.env.now())).await {
+                GateAnswer::Feed(next) => query = next,
+                answer => return assert_eq!(answer, GateAnswer::Done),
+            }
+        }
+    };
+    let phone = device_key();
+    // Member 3 may share the secret, and member 4 may approve and not share it.
+    let mut space = SignedSpace::default();
+    space.grants.approvers = [(principal(1), None), (principal(4), None)].into();
+    space.grants.sharers.remove(&principal(4));
+    read(&space).await;
+    let by = |member: u8| {
+        let call = bucket.answered(&phone, |yes| yes.approver = principal(member));
+        journaled_call(call, &bucket.cell, &broker, bucket.env.now())
+    };
+    for member in [3, 4] {
+        bucket
+            .refused(by(member), Outcome::PolicyDenied, "no right to decide")
+            .await;
+    }
+    bucket.sent(by(1)).await;
 }
 
 /// SEC-7.11-BUDGET-RESTORE with an E3 use: a one-use sequenced budget reaches its destination
