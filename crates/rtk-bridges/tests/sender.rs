@@ -59,8 +59,8 @@ fn workers() -> Workers {
     .unwrap()
 }
 
-struct Scenario {
-    world: deployment::Deployment,
+struct Scenario<P = rtk_store::SqlitePrimaryStore, J = rtk_store::SqliteJournalStore> {
+    world: deployment::Deployment<P, J>,
     bob: sdk::Member,
     alice: sdk::Member,
     b: Arc<BrokerClient>,
@@ -89,7 +89,26 @@ impl Scenario {
         registrant_is_creator: bool,
         time: Arc<dyn rtk_env::Clock>,
     ) -> Self {
-        let world = deployment::Deployment::start_on(time).await;
+        Self::in_world(
+            deployment::Deployment::start_on(time).await,
+            platform,
+            mode,
+            registrant_is_creator,
+        )
+        .await
+    }
+}
+impl<P, J> Scenario<P, J>
+where
+    P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Clone + 'static,
+    J: rtk_store::JournalStore + Clone + 'static,
+{
+    async fn in_world(
+        world: deployment::Deployment<P, J>,
+        platform: Platform,
+        mode: Mode,
+        registrant_is_creator: bool,
+    ) -> Self {
         let bob = world
             .member(9101, PrincipalKind::Human, KeyCustody::PrincipalHeld)
             .await;
@@ -1220,7 +1239,34 @@ async fn a_secret_notice_has_only_the_fixed_words_and_a_resolvable_locator() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn losing_the_platform_reply_retries_the_notice_and_counts_the_duplicate() {
     let _serial = SERIAL.lock().await;
-    let s = Scenario::new(immediate(), true).await;
+    lost_reply(Scenario::new(immediate(), true).await).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lost_reply_rechecks_each_notice_gate_on_postgres() {
+    let _serial = SERIAL.lock().await;
+    let Some((primary, authority, evidence, _cluster)) = sdk::pg::broker_stores().await else {
+        return;
+    };
+    let world = deployment::Deployment::with_stores(
+        clock(),
+        deployment::SEED,
+        primary,
+        authority,
+        evidence,
+        tempfile::tempdir().unwrap(),
+    )
+    .await;
+    lost_reply(Scenario::in_world(world, Platform::Slack, immediate(), true).await).await;
+}
+
+async fn lost_reply<P, J>(mut s: Scenario<P, J>)
+where
+    P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Clone + 'static,
+    J: rtk_store::JournalStore + Clone + 'static,
+{
+    let sink = Arc::new(rtk_env::MemorySink::new());
+    s.registration = s.registration.with_trace(sink.clone());
     s.peer_says("heard twice").await;
     s.fake.lose_next_reply();
     let sender = s.sender(clock());
@@ -1228,6 +1274,27 @@ async fn losing_the_platform_reply_retries_the_notice_and_counts_the_duplicate()
     assert!(pass.delivered, "{pass:?}");
     assert_eq!(s.fake.count(), 2);
     assert_eq!(s.notices()[0], s.notices()[1]);
+    // Digest assembly has its own live checks. From notice creation on,
+    // expect admission, kind, registration and flight per transport call.
+    use rtk_bridges::trace::{GATE, replay};
+    let live = "runtime.bridge.live";
+    let records = sink.take();
+    assert_eq!(
+        records
+            .iter()
+            .map(|row| row.machine.as_str())
+            .skip_while(|machine| *machine == live)
+            .collect::<Vec<_>>(),
+        [GATE, live, GATE, GATE, GATE, live, GATE, GATE, GATE]
+    );
+    for row in records.iter().filter(|row| row.machine == GATE) {
+        assert_eq!(row.decision, replay(row, Default::default()).unwrap());
+        assert!(
+            rtk_codec::from_slice::<Result<(), rtk_types::Outcome>>(&row.decision)
+                .unwrap()
+                .is_ok()
+        );
+    }
     s.b.synchronize_evidence(s.carrier).await.unwrap();
     let ledger = s
         .bob
