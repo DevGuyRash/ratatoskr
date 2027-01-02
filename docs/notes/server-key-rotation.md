@@ -12,4 +12,21 @@ A succession plan names servers by the key of their day. The server keeps its si
 
 If the server was lost before a device heard of the change, that device takes it from the proposal where the server's own log key is all that confirms a change. With independent witnesses nobody can show their word any more. The device then answers `policy-input-stale`, and its operator takes the signed change with `rtkd server follow-keys`. A custodian in the same place refuses to move its secrets until it has been shown the witnessed change.
 
+Anybody can read the signed changes and the log's head at `GET /v1/kt/key-changes`. An endpoint follows a partner's server through that path.
+
+## Partners
+
+A server files what it knows of a partner under the oldest key it met the partner by, so a change moves nothing. What it followed is kept in `peer-heads/partner-keys.rce`. The greeting between two servers carries each one's changes, and a partner that was away catches up over several at once. A second change away from the same key is refused with `fenced`. Where the partner's organization has independent witnesses, the log's head has to confirm the change.
+
+## A server that members appointed
+
+`rtkd server rotate-node-keys --config` also works on a server that took over conversations. Before the change it stores its acknowledgment and the receipt, signed with the key that the votes name. At the next start it moves the register of the designated broker, the fence of the files and an archive's lease to its new name. `rtkd server rotate-keys` is for a personal server and refuses an appointed one.
+
+## What is signed before the old key goes
+
+Two files are written with the old key and read at the next start, so a stop in between loses nothing:
+
+- `key-handovers.rce` holds the statement for readers of copies that the old key passes each conversation on to the new one.
+- `custody-pages.rce` holds a last page for the custodians of each conversation with secrets. If the server is lost before it signs one under the new key, the members' appointment carries the old page, and the secrets can follow.
+
 A server started with private keys older than its `key-line.rce` refuses to start with `fenced`. Put the present `broker.seed` back.

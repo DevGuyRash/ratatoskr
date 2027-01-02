@@ -12,7 +12,7 @@ Never restore a snapshot in place during succession. A [detected copy](../../cra
 
 Finish any return from a partner by starting the original server once. Wait for the evidence marks to be journaled and resolve the reported gaps for the conversation before stopping that server. A space closed because messages are missing cannot move intact. For stores previously used by a personal server, retain the original progress records and any configured `progress_dir`. A newer counter outside the restored directory also stops succession.
 
-Use a standalone server, single coordinator, original SQLite or PostgreSQL stores, live E1 durability, local sealed attachments and a signed audit log. Give each daemon the server's remote provision. Keep the same WSS address, TLS trust and organizational trust through replacement. The volume may also hold other conversations and notebooks. The replacement serves only the conversations appointed to it and carries maintenance for their verified archives. The others stay closed until their members decide. Object journals, external witnessing, federation and operator inclusion proofs are outside this procedure.
+Use a standalone server, single coordinator, original SQLite or PostgreSQL stores, live E1 durability, local sealed attachments and a signed audit log. Give each daemon the server's remote provision. Keep the same WSS address, TLS trust and organizational trust through replacement. The volume may also hold other conversations and notebooks. The replacement serves only the conversations appointed to it and carries maintenance for their verified archives. The others stay closed until their members decide. Object journals, external witnessing and operator inclusion proofs are outside this procedure.
 
 1. The operator prepares a replacement configuration using the same state directory and stores. Under `[state]` add `successor = 2` and omit `bootstrap_kt`. Use a different positive number for each candidate. Run `rtk operator succession --config replacement.toml` to prepare its key in `sequencer-2` and give the printed broker ID to the creator through a trusted channel. Keep that key available independently of the old signing key.
 2. The creator of a direct conversation or a group administrator runs `rtk space successors SPACE --name BROKER_ID` while the original service is available. Repeat the flag for up to eight candidates. This replaces the whole list. Use `--clear` to withdraw it. The creator has no extra administration rights. Members check `rtk space successors SPACE` after publication.
@@ -65,7 +65,17 @@ If the replacement is lost too, its conversations move to the next one in any or
 
 ## Conversations with a partner organization
 
-A replacement serves the devices of its own organization only. `rtk space successors SPACE` says how many people of partner organizations it would leave behind, already before the server is lost. A device whose conversation is ordered by a partner's server cannot vote or follow. It is told so and can still read what it holds. To go on together, start a new conversation on a server that works and invite the others.
+People of partner organizations stay in a conversation that moves. They vote and follow like everybody else, and keep the rights they had. Their devices go on talking only to their own organization's server, which passes requests for the conversation on to the replacement.
+
+Their server therefore has to know the replacement. Until it does, their devices wait and can still read what they hold. `rtk space successors SPACE` says how many people of partner organizations depend on this, already before the server is lost. The operators do the following:
+
+1. The replacement's `broker.toml` gets a `[federation]` section with the partners it should serve. `rtk operator succession` with that configuration and no conversation prints its public `key` and what the partners need.
+2. Send each partner's operator the replacement's `peering.toml` and its key over two different channels. If the address changes later, `rtkd server peer open` writes a new file.
+3. The partner runs `rtkd server peer replace --dir SERVER --organization ORG --peering peering.toml --key KEY` and restarts. The entry of the lost server stays, because its signatures and its organization still count. The new entry names it as `replaces` and brings no organization of its own.
+
+From then on the partner never prefers the lost server for these conversations, even if it answers again. The replacement answers only for conversations it was appointed to. Whom the partner revokes is refused there as it was before. A replacement may change its own keys later. The partner follows that as it does for any other server.
+
+For a [fresh conversation](#appointing-a-fresh-conversation) the organizer may also belong to a partner organization. The organizer's original home service must be running, as for everybody else.
 
 ## Bridged conversations
 
@@ -124,7 +134,7 @@ Inspection and installation refuse a device already removed or revoked in the su
 
 ## Separate work
 
-- Independent destination storage, migration of unrelated spaces, remote coordination and cross-server partnerships need an independently established source and completeness proof.
+- Independent destination storage, migration of unrelated spaces and remote coordination need an independently established source and completeness proof.
 - A gap inside the common history or an incomplete journal needs repair before an appointment. For a missing end, see [When the checkpoint is behind](#when-the-checkpoint-is-behind).
 - Two servers claiming the same space on independent copies need retirement and reconciliation. The shared fence only controls writers using that storage.
 - Changes of voting device and progress after losing a voting device still need separate work.

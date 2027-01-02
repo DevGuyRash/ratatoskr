@@ -12,6 +12,10 @@
 //! ([`followed`]): a partner that is no longer listed, or that the list names with another key,
 //! sequences nothing more for this endpoint.
 //!
+//! Where the members of such a space appointed another server, that one sequences it from the move
+//! on. This endpoint still has no session with it. Its home passes the requests on, and what the
+//! partner signed before the move stays valid ([`first_partner_key`], [`kept_under`]).
+//!
 //! Everything this crate checks that a space's sequencer signed goes through this module. The home
 //! broker relays the requests for such a space and the answers to them, and cannot sign in the
 //! sequencer's place.

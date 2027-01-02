@@ -43,6 +43,8 @@ on_both! {
     floor_changes_are_authorized_and_no_ops_keep_the_generation => floor_changes;
     an_editor_of_named_roles_realigns_enforced_rights_and_nothing_else => realigned_rights;
     a_lapsed_or_given_up_claim_authorizes_no_attempt => lapsed_claims;
+    each_of_two_people_with_one_device_number_works_under_the_own_claim => shared_number_claims;
+    a_device_number_stays_with_its_first_holder_after_many_departures => shared_number_remembered;
     same_lease_actors_share_the_last_wake_token => shared_wake_budget;
     wake_grants_never_exceed_the_request_and_are_signed_apart => wakes;
     an_interrupt_needs_its_own_right => interrupts;
@@ -819,6 +821,95 @@ async fn claims(env: Env) {
     owner.close().await;
     first.close().await;
     second.close().await;
+    broker.stop().await;
+}
+
+/// Another person who enrolled a device under the number that `first` has.
+fn second_holder(env: &Env, first: &Identity) -> Identity {
+    let mut second = env.org.identity();
+    second.device = first.device;
+    second.certificate = env.org.enrolled(
+        second.principal,
+        second.device,
+        &second.key,
+        second.certificate.statement.client_class,
+    );
+    second
+}
+
+/// §14.2. A claim belongs to a person's device. An attempt names the bare number, so the claim has to
+/// fence the other holder of it and nobody else.
+async fn shared_number_claims(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let first_id = env.org.identity();
+    let second_id = second_holder(&env, &first_id);
+    let mut first = Client::connect(broker.addr, &env.ca, &first_id).await;
+    let mut second = Client::connect(broker.addr, &env.ca, &second_id).await;
+    let (space, _) = space_with(&mut first, &mut [&mut second]).await;
+
+    // The fixture remembers one chain for a number. Each of the two has its own.
+    let of_first = sender_head(space, &first_id);
+    rewind_sender(space, &second_id, None);
+    let theirs = request_and_claim(&mut second, space, EffectClass::E3).await;
+    let foreign = attempt(&first_id, space, theirs, Generation(1), EffectClass::E3);
+    assert_eq!(
+        open_or_refusal::<rtk_proto::AttemptAck>(&first.call(&foreign).await).err(),
+        Some(Outcome::Fenced),
+        "the first holder has no part in the second one's claim"
+    );
+    let own = attempt(&second_id, space, theirs, Generation(1), EffectClass::E3);
+    open_or_refusal::<rtk_proto::AttemptAck>(&second.call(&own).await)
+        .expect("the second holder's own claim");
+
+    rewind_sender(space, &first_id, of_first);
+    let mine = request_and_claim(&mut first, space, EffectClass::E3).await;
+    let foreign = attempt(&second_id, space, mine, Generation(1), EffectClass::E3);
+    assert_eq!(
+        open_or_refusal::<rtk_proto::AttemptAck>(&second.call(&foreign).await).err(),
+        Some(Outcome::Fenced)
+    );
+    let own = attempt(&first_id, space, mine, Generation(1), EffectClass::E3);
+    open_or_refusal::<rtk_proto::AttemptAck>(&first.call(&own).await).unwrap();
+    broker.stop().await;
+}
+
+/// §4.1. The devices of the members never forget who had a number first. The server must file the
+/// second holder where they do, also when its roster has no more room for the first one's departure.
+async fn shared_number_remembered(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let owner_id = env.org.identity();
+    let first = env.org.identity();
+    let second = second_holder(&env, &first);
+    let mut owner = Client::connect(broker.addr, &env.ca, &owner_id).await;
+    let space = create_space(&mut owner).await;
+    let epoch = std::cell::Cell::new(0);
+    let change = async |owner: &mut Client, adds: &[&Identity], removes: &[DeviceId]| {
+        let change = commit(&owner_id, space, epoch.get(), Generation(1), adds, removes);
+        let done = open_or_refusal::<SendAccepted>(&owner.call(&change).await);
+        epoch.set(epoch.get() + u64::from(done.is_ok()));
+        done
+    };
+    change(&mut owner, &[&first], &[]).await.unwrap();
+    change(&mut owner, &[], &[first.device]).await.unwrap();
+    // More than the roster keeps departures of.
+    for _ in 0..9 {
+        let passing: Vec<_> = (0..32).map(|_| env.org.identity()).collect();
+        let adds: Vec<_> = passing.iter().collect();
+        let removes: Vec<_> = passing.iter().map(|id| id.device).collect();
+        change(&mut owner, &adds, &[]).await.unwrap();
+        change(&mut owner, &[], &removes).await.unwrap();
+    }
+    change(&mut owner, &[&second], &[]).await.unwrap();
+
+    let slot = rtk_broker::wire::qualified_device(second.principal, second.device);
+    assert!(
+        change(&mut owner, &[], &[second.device]).await.is_err(),
+        "the bare number is still the first holder's"
+    );
+    change(&mut owner, &[], &[slot]).await.unwrap();
+    // The first holder comes back under the number.
+    change(&mut owner, &[&first], &[]).await.unwrap();
+    change(&mut owner, &[], &[first.device]).await.unwrap();
     broker.stop().await;
 }
 

@@ -1821,6 +1821,44 @@ async fn two_principals_with_one_device_number_agree_to_reduce_the_second_chain(
     world::shutdown(world).await;
 }
 
+/// §4.1, §9.1. Whoever joins after the first holder of a number left never sees that there was one.
+/// The checkpoint says whose chain is kept apart, or the newcomer would take the next message of the
+/// second holder for a break in the log.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_newcomer_follows_the_chain_of_a_numbers_second_holder() {
+    let mut world = world::world().await;
+    let space = world::bare_space(&world).await;
+    let base = world.alice.endpoint.space_info(space).await.unwrap();
+    world.pki.same_number = Some([61; 16]);
+    let (first, first_client) = world::second_member(&world, space, 15_480).await;
+    let (second, second_client) = world::second_member(&world, space, 15_481).await;
+    assert_eq!(first.device, second.device);
+    let says = async |text: &str| {
+        let endpoint = &second.endpoint;
+        let sent = endpoint.send_text(space, base.main_thread, text.into());
+        let sent = sent.await.unwrap();
+        second_client.wait_accepted(sent, WAIT).await.unwrap();
+        endpoint.sent_ref(sent).await.unwrap()
+    };
+    says("before the newcomer").await;
+    let alice = &world.alice.endpoint;
+    let removal = alice.remove_member_device(space, first.principal, first.device);
+    let removal = removal.await.unwrap();
+    world.client.wait_accepted(removal, WAIT).await.unwrap();
+
+    world.pki.same_number = None;
+    let (newcomer, client) = world::second_member(&world, space, 15_482).await;
+    let message = says("after the newcomer").await;
+    common::eventually(&newcomer.endpoint, || async {
+        newcomer.endpoint.body(message).await.is_ok()
+    })
+    .await;
+    for client in [client, second_client, first_client] {
+        client.stop().await.unwrap();
+    }
+    world::shutdown(world).await;
+}
+
 /// §8.6, §19. The server keeps the proof of a deletion until the last device of the space signed that
 /// it needs it no more. Then its log, its journal and what lies beside that hold only the number and
 /// the link. A newcomer, a person's further device with an old backup, and a server restored from
