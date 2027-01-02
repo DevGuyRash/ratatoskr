@@ -485,7 +485,15 @@ pub(super) fn decision(ctx: &mut Ctx<'_>, receipt: &Signed<Receipt>) -> Result<(
         crate::facts::device_key(ctx.tx, ctx.now, &ctx.inner.trust, plan.organizer, device)?;
     let opening = ready.opening.verify(&issuer)?;
     opening
-        .check_home(&home_of(ctx, plan.organizer)?, ready.at)
+        .check_home(
+            &super::super::lost::home_key(
+                ctx,
+                &saved.certificate.offer,
+                &opening.home,
+                home_of(ctx, plan.organizer)?,
+            )?,
+            ready.at,
+        )
         .map_err(super::refused)?;
     if super::renewal(ctx.tx, dest)?.is_some_and(|prior| &prior != receipt)
         || plan.destination != dest
@@ -524,6 +532,12 @@ fn activate(
         return Ok(dest);
     }
     let (plan, saved) = decision(ctx, &receipt)?;
+    // First what the others know to be deleted, then anything of the new conversation.
+    super::super::lost::apply_deletions(
+        ctx,
+        &saved.certificate.offer.statement,
+        saved.agreements.iter().flat_map(|a| &a.statement.deletions),
+    )?;
     let key = saved.certificate.offer.statement.proposal.successor;
     let source = plan.statement.space;
     let ready = &receipt.statement;

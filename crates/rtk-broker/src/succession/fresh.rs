@@ -114,6 +114,10 @@ pub struct Plan {
     pub checkpoint: [u8; 32],
     pub end: Seq,
     pub fork: Option<Seq>,
+    /// The former server left no stores. Whether its own record of removals could still be read, so
+    /// that everybody agrees to what is missing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lost: Option<bool>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -311,7 +315,11 @@ impl Proposal {
         if through < start || different.is_some_and(|seq| seq <= through) {
             return Err(fenced());
         }
-        if fork.is_none() && through == end && through == inspected.anchor.seq {
+        if self.rebuilt.is_none()
+            && fork.is_none()
+            && through == end
+            && through == inspected.anchor.seq
+        {
             // Nothing was lost. Use the ordinary same-space appointment.
             return Err(crate::BrokerError::refused(Outcome::CasConflict));
         }
@@ -447,6 +455,7 @@ impl Comparison {
             checkpoint,
             end: self.end,
             fork: self.fork,
+            lost: None,
         })
     }
 }
@@ -469,9 +478,11 @@ impl Certificate {
         let offer = self
             .offer
             .verify(&self.offer.statement.proposal.successor)?;
-        offer
+        let mut plan = offer
             .proposal
-            .verify_fresh(policy, devices, signers, &self.ballots)
+            .verify_fresh(policy, devices, signers, &self.ballots)?;
+        plan.lost = offer.losses();
+        Ok(plan)
     }
 }
 
@@ -499,6 +510,13 @@ pub struct Work {
     /// A request split across pages occupies consecutive pages on its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub part: Option<(u64, u64)>,
+    /// The lost server left no journal. An attempt missing here was not ruled out by anybody.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unrecorded: bool,
+    /// The check of the organizer's device by the operator who takes over, for an organizer whose
+    /// home was the lost server too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home: Option<Signed<HomeCheck>>,
     pub appointment: [u8; 32],
     pub head: rtk_proto::JournalHead,
     pub attempts: Vec<OriginalAttempt>,
@@ -545,6 +563,8 @@ impl Work {
             .map(|(i, (attempts, part))| Work {
                 page: Some((i as u64 + 1, count)),
                 part,
+                unrecorded: self.unrecorded,
+                home: self.home.clone(),
                 head: self.head,
                 appointment: self.appointment,
                 attempts,
@@ -596,7 +616,7 @@ impl WorkProgress {
         if part != total {
             return Ok(false);
         }
-        if !required.iter().all(|id| self.seen.contains(id)) {
+        if !work.unrecorded && !required.iter().all(|id| self.seen.contains(id)) {
             return Err(fenced());
         }
         Ok(true)
@@ -723,6 +743,8 @@ pub(crate) async fn original_work(
         return Err(fenced());
     }
     Ok(Work {
+        unrecorded: false,
+        home: None,
         page: None,
         part: None,
         appointment: plan.statement.anchor.hash,
@@ -741,6 +763,10 @@ pub struct RecoveryAgreement {
     pub principal: PrincipalId,
     pub device: DeviceId,
     pub expires: Timestamp,
+    /// After a loss of the stores: the deletions that this device can prove, each signed by the lost
+    /// server, for members whom it had not told yet.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deletions: Vec<Signed<rtk_proto::Tombstone>>,
 }
 impl Statement for RecoveryAgreement {
     fn statement_class(&self) -> StatementClass {

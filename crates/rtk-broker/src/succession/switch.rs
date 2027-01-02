@@ -34,6 +34,35 @@ pub(super) struct Cut {
 }
 
 impl Cut {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn rebuilt(
+        selection: rtk_delivery::VoterSelection,
+        opening: Signed<fresh::Opening>,
+        inspection: [u8; 32],
+        evidence: JournalHead,
+        plan: fresh::Plan,
+        devices: Devices,
+        first: RosterEntry,
+        header: SpacePolicy,
+    ) -> Self {
+        Self {
+            maintenance: None,
+            selection,
+            opening,
+            inspection,
+            evidence,
+            plan,
+            devices,
+            first,
+            header,
+            vouching: None,
+        }
+    }
+
+    pub(super) fn opened_by(&self, opening: &Signed<fresh::Opening>) -> bool {
+        self.opening == *opening
+    }
+
     pub(super) fn lease(&self) -> SequencerLease {
         self.maintenance.unwrap_or_else(|| {
             SequencerLease::new(
@@ -161,7 +190,7 @@ pub(crate) type PartnerHome = (VerifyingKey, BTreeSet<rtk_types::OrgId>);
 
 /// The partner whose home signed for the organizer in `opening`, and lists the device under an org
 /// that this partner speaks for. The members check the same against their own lists.
-fn vouching(opening: &fresh::Opening, partners: &[PartnerHome]) -> Option<VerifyingKey> {
+pub(super) fn vouching(opening: &fresh::Opening, partners: &[PartnerHome]) -> Option<VerifyingKey> {
     let listed = opening.home.statement.directory.as_ref()?;
     partners
         .iter()

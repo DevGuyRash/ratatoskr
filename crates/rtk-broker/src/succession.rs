@@ -4,6 +4,7 @@
 
 pub(crate) mod burns;
 pub mod fresh;
+pub mod lost;
 pub(crate) mod own_keys;
 pub(crate) mod switch;
 
@@ -187,6 +188,10 @@ pub struct Offer {
     /// those of the others, and the lost server can't be asked any more.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub vouched: Vec<crate::cut::CutProof>,
+    /// The lost server left no stores. A member rebuilt the inspection, and this operator agreed to
+    /// take over what it shows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lost: Option<Box<lost::LostSpace>>,
 }
 impl Statement for Offer {
     fn statement_class(&self) -> StatementClass {
@@ -521,6 +526,10 @@ pub struct Proposal {
     /// server. Custodians need it if the server was lost before it told a member.
     #[serde(default, skip_serializing_if = "Vec::is_empty", with = "serde_bytes")]
     pub custody_page: Vec<u8>,
+    /// A member rebuilt this from its own copy, because the server left no stores. It came after
+    /// this position and says nothing about what was there through it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rebuilt: Option<Seq>,
 }
 
 pub type Devices = BTreeMap<DeviceId, (PrincipalId, VerifyingKey)>;
@@ -589,7 +598,7 @@ impl Statement for Installed {
 }
 
 /// What a change of server commits to of a message, from the annotation it was delivered with.
-pub(crate) fn commitment(annotation: &DeliveryAnnotation) -> BrokerResult<[u8; 32]> {
+pub fn commitment(annotation: &DeliveryAnnotation) -> BrokerResult<[u8; 32]> {
     item(
         annotation.space,
         annotation.seq,
@@ -684,11 +693,49 @@ impl PageCheck {
             .ok_or_else(fenced)?);
         let matches = page_digest(&self.items)? == *digest;
         self.items.clear();
+        if proposal.rebuilt.is_some_and(|unseen| seq <= unseen) {
+            return Ok(None);
+        }
         Ok(Some((start, matches)))
     }
 }
 
+/// The pages and the tail of single items of a [`Proposal`].
+pub type Paged = (BTreeMap<Seq, [u8; 32]>, Vec<[u8; 32]>);
+
 impl Proposal {
+    /// The history part of a rebuilt inspection. `items` are the commitments to the positions after
+    /// `unseen`, each with whether the roster changed there. Pages end as the stores' do
+    /// ([`checkpoint`]), so that a report can begin at any admission.
+    pub fn paged(
+        unseen: Seq,
+        items: impl ExactSizeIterator<Item = ([u8; 32], bool)>,
+    ) -> BrokerResult<Paged> {
+        let mut pages = BTreeMap::new();
+        let mut at = 0;
+        while at < unseen.0 {
+            at = unseen.0.min(at.saturating_add(PAGE as u64));
+            pages.insert(Seq(at), [0; 32]);
+            check_capacity("checkpoint pages", pages.len(), 12_288)?;
+        }
+        let last = unseen.0.saturating_add(items.len() as u64);
+        let mut history = Vec::with_capacity(PAGE);
+        let mut items = items.peekable();
+        while let Some((item, changed)) = items.next() {
+            at += 1;
+            history.push(item);
+            let next = items.peek().is_some_and(|(_, changed)| *changed);
+            if at <= last.saturating_sub(RECENT as u64)
+                && (history.len() == PAGE || changed || next)
+            {
+                check_capacity("checkpoint pages", pages.len() + 1, 12_288)?;
+                pages.insert(Seq(at), page_digest(&history)?);
+                history.clear();
+            }
+        }
+        Ok((pages, history))
+    }
+
     fn paged_through(&self) -> Seq {
         self.pages.last_key_value().map_or(Seq(0), |(end, _)| *end)
     }
@@ -1362,6 +1409,7 @@ async fn checkpoint<P: JournalApplier, J: JournalStore>(
             .filter(|line| !line.is_empty())
             .collect(),
         custody_page: former_keys.page_of(previous, space)?,
+        rebuilt: None,
     };
     proposal.statement(&source.policy, &source.devices)?;
     Ok((proposal, source))
@@ -1554,6 +1602,7 @@ pub(crate) async fn inspect<
             proposal,
             files: Some(withheld),
             vouched,
+            lost: None,
         },
         source.policy,
         source.devices,

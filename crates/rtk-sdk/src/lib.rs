@@ -236,7 +236,7 @@ mod sequencer;
 mod succession;
 pub use native_broker::UnpublishedSpace;
 pub use partner::{MAX_PARTNERS, PartnerList, PartnerOrg};
-pub use succession::{FreshArchive, FreshDraft, files_ahead};
+pub use succession::{FreshArchive, FreshDraft, Losses, files_ahead};
 mod state_control;
 #[cfg(feature = "test-support")]
 pub use newcomer::FalseState;

@@ -4675,6 +4675,8 @@ fn one_request_can_prove_its_attempts_across_signed_work_pages() {
         .collect();
     let required: Vec<_> = attempts.iter().map(|a| a.attempt).collect();
     let work = Work {
+        unrecorded: false,
+        home: None,
         page: None,
         part: None,
         appointment: [1; 32],

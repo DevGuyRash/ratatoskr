@@ -647,9 +647,19 @@ enum Job {
         rtk_delivery::VoterSelection,
     ),
     Install(Box<crate::succession::Appointment>),
+    /// Agree to take over a space whose server left no stores.
+    Rebuild(Box<Rebuild>),
     Retire(Box<rtk_proto::Signed<crate::succession::RetireVote>>),
     Open(Box<rtk_proto::Signed<fresh::Opening>>),
     ChangeKeys(Option<std::path::PathBuf>),
+}
+/// A member's account of a space whose server is lost with its stores (§18.4).
+pub struct Rebuild {
+    pub report: rtk_proto::Signed<crate::succession::lost::LostReport>,
+    /// The lost server's configuration, where its authority journal can still be read.
+    pub former: Option<Box<BrokerConfig>>,
+    /// The server that answers for the organizer's organization now.
+    pub home: Option<rtk_crypto::VerifyingKey>,
 }
 enum Opened {
     Changed(Box<crate::ServerKeyRotation>),
@@ -754,6 +764,64 @@ pub async fn succession_status(
     Option<rtk_types::SpaceId>,
 )> {
     selected_succession(config, space, Default::default()).await
+}
+
+/// Agree to take over a space whose server left no stores, from one member's account. Nothing opens
+/// before the members compared, appointed and agreed (§18.4).
+pub async fn rebuild_succession(
+    config: &BrokerConfig,
+    rebuild: Rebuild,
+) -> BrokerResult<rtk_proto::Signed<crate::succession::Offer>> {
+    match offline(config, Job::Rebuild(Box::new(rebuild))).await? {
+        Opened::Offer(offer, _) => Ok(*offer),
+        _ => Err(BrokerError::Failed("expected succession offer")),
+    }
+}
+
+/// What a lost server's authority journal still says. Its primary store is not needed.
+async fn lost_journal(
+    config: &BrokerConfig,
+    report: &crate::succession::lost::LostReport,
+) -> BrokerResult<crate::succession::lost::JournalFindings> {
+    use crate::succession::lost::read_journal;
+    match config.journal.targets()? {
+        JournalTargets::ObjectStore(store) => {
+            let [authority, _] =
+                crate::object_store::journals(config, store, false, Arc::new(SystemClock)).await?;
+            read_journal(&authority?, report).await
+        }
+        JournalTargets::Separate {
+            authority: JournalTarget::Sqlite { path },
+            ..
+        } => {
+            let path = config.state_path(path);
+            if !path.is_file() {
+                return Err(BrokerError::refused(rtk_types::Outcome::NotFound));
+            }
+            read_journal(&SqliteJournalStore::open(path)?, report).await
+        }
+        #[cfg(feature = "postgres")]
+        JournalTargets::Separate {
+            authority:
+                JournalTarget::Postgres {
+                    conninfo,
+                    ca,
+                    client,
+                },
+            ..
+        } => {
+            let pool = crate::pg::open(&config.state.dir, conninfo, ca, client.as_ref(), 1).await?;
+            read_journal(
+                &rtk_store_pg::PostgresJournalStore::of_lost_server(pool),
+                report,
+            )
+            .await
+        }
+        #[cfg(not(feature = "postgres"))]
+        JournalTargets::Separate { .. } => Err(BrokerError::Config(
+            "PostgreSQL needs the `postgres` feature".into(),
+        )),
+    }
 }
 
 /// Choose the intended quorum for an intact appointment. An empty
@@ -1249,9 +1317,14 @@ where
         return Ok(Opened::Changed(Box::new(change)));
     }
     let mut keys = BrokerKeys::load_or_create(&config.signing_directory(), KT_KEY_NAME)?;
+    // Taken over without stores, this server starts a record of its own, and continues no other.
+    let first = matches!(job, Job::Rebuild(_)) || crate::succession::lost::any_kept(config);
+    if first {
+        crate::keys::load_or_create_seed(&config.state.dir.join("member-feed.key"))?;
+    }
     keys.recover_member_projection(&config.state.dir)?;
     let file = config.state.dir.join("audit.db");
-    if !file.is_file() {
+    if !first && !file.is_file() {
         return Err(BrokerError::Failed("missing original signed audit log"));
     }
     let mut audit = crate::audit::AuditStore::open(file)?;
@@ -1282,7 +1355,71 @@ where
         .check_start(&journals.primary, &journals.evidence, false)
         .await?;
     match job {
+        Job::Rebuild(rebuild) => {
+            let Rebuild {
+                report,
+                former,
+                home,
+            } = *rebuild;
+            let found = match former {
+                Some(former) => Some(lost_journal(&former, &report.statement).await?),
+                None => None,
+            };
+            let offer = crate::succession::lost::take(
+                &journals,
+                &keys,
+                config,
+                report,
+                found,
+                home,
+                SystemClock.now(),
+            )
+            .boxed()
+            .await?;
+            Ok(Opened::Offer(Box::new(offer), None))
+        }
         Job::Inspect(space, submitted, selection) => {
+            if let Some(kept) = crate::succession::lost::kept(config, &keys.verifying_key(), space)?
+            {
+                let path = config
+                    .signing_directory()
+                    .join(format!("members-{space}.rce"));
+                let prior = fresh::accepted(&path, &keys.verifying_key(), space)?;
+                let Some(assembly) = submitted else {
+                    let destination = prior.map(|accepted| accepted.plan.destination);
+                    return Ok(Opened::Offer(Box::new(kept.offer), destination));
+                };
+                let now = SystemClock.now();
+                let (plan, devices) = crate::succession::lost::verify(&kept, &assembly)?;
+                if !assembly.agreements.is_empty() {
+                    let repeated = match &prior {
+                        Some(prior) if prior.plan != plan => {
+                            return Err(BrokerError::refused(rtk_types::Outcome::CasConflict));
+                        }
+                        Some(prior) => prior.assembly.agreements == assembly.agreements,
+                        None => false,
+                    };
+                    if !repeated {
+                        plan.verify_agreements(&devices, &assembly.agreements, now)?;
+                        let record = fresh::Accepted {
+                            plan: plan.clone(),
+                            assembly: (*assembly).clone(),
+                            at: now,
+                        };
+                        let receipt = rtk_proto::Signed::sign(record, keys.signing())?;
+                        crate::witnessing::persist(&path, &crate::wire::encode(&receipt)?)?;
+                    }
+                }
+                let work = crate::succession::lost::work(
+                    &kept.offer.statement,
+                    &plan,
+                    &assembly.agreements,
+                    keys.signing(),
+                    now,
+                )?;
+                let signed = rtk_proto::Signed::sign(work, keys.signing())?;
+                return Ok(Opened::Certified(Box::new((plan, vec![signed]))));
+            }
             let path = config
                 .signing_directory()
                 .join(format!("members-{space}.rce"));
@@ -1383,6 +1520,22 @@ where
             let path = config
                 .signing_directory()
                 .join(format!("members-{}.rce", opening.statement.source));
+            let source = opening.statement.source;
+            if let Some(kept) =
+                crate::succession::lost::kept(config, &keys.verifying_key(), source)?
+            {
+                crate::succession::lost::open(
+                    &journals,
+                    &keys,
+                    &kept,
+                    fresh::accepted(&path, &keys.verifying_key(), source)?,
+                    &partner_homes(config)?,
+                    (*opening).clone(),
+                    SystemClock.now(),
+                )
+                .boxed()
+                .await?;
+            }
             let receipt = crate::succession::switch::open(
                 &journals,
                 &keys,

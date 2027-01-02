@@ -242,6 +242,7 @@ async fn journey() {
     let offer = Offer {
         files: None,
         vouched: Vec::new(),
+        lost: None,
         checked_at: world.a_pki.now(),
         epoch: settled.epoch,
         generations: Default::default(),

@@ -90,11 +90,9 @@ pub async fn operator(
     let broker = HEXLOWER.encode(keys.broker_id().as_bytes());
     match (space, votes) {
         (None, []) => {
-            let mut prepared = serde_json::json!({"broker":broker,"guidance":"Give this ID to the creator or a group administrator to name in advance. Keep this configuration and key directory for the replacement."});
+            let key = HEXLOWER.encode(&keys.verifying_key().to_bytes());
+            let mut prepared = serde_json::json!({"broker":broker,"key":key,"guidance":"Give this ID to the creator or a group administrator to name in advance. Keep this configuration and key directory for the replacement."});
             if config.federation.is_some() {
-                // A partner's server pins the key itself, as it does for every peer.
-                let key = keys.verifying_key().to_bytes();
-                prepared["key"] = HEXLOWER.encode(&key).into();
                 prepared["partners"] = "People of partner organizations come through their own servers. Give each of those operators this key and peering.toml from this server's directory, over two different channels. After the move they run rtkd server peer replace with both. If the replacement listens at another address, run rtkd server peer open with it first, which writes peering.toml anew.".into();
             }
             Ok(prepared)
@@ -251,6 +249,96 @@ pub async fn appointment(
         "through":plan.statement.anchor.seq, "end":plan.end, "fork":plan.fork,
         "generation":plan.statement.generation, "installed":false,
         "guidance":guidance
+    }))
+}
+
+/// Agree to take over a space whose server is lost with its stores (§18.4). `former` is the lost
+/// server's configuration, if its authority journal can still be read, and `home` the key of the
+/// server that answers for the members' organization now.
+pub async fn rebuild(
+    config: &Path,
+    encoded: &str,
+    former: Option<&Path>,
+    home: Option<&str>,
+    accept: bool,
+) -> Result<serde_json::Value> {
+    let config = BrokerConfig::load(config).map_err(refusal)?;
+    let invalid = || Error::malformed("Ask a member for the rebuild step of rtk space recover.");
+    let bytes = BASE64.decode(encoded.as_bytes()).map_err(|_| invalid())?;
+    let report: rtk_proto::Signed<rtk_broker::succession::lost::LostReport> =
+        rtk_codec::from_slice(&bytes).map_err(|_| invalid())?;
+    let told = &report.statement;
+    let people: std::collections::BTreeSet<_> = told
+        .space
+        .roster
+        .values()
+        .map(|cert| cert.statement.principal)
+        .collect();
+    let space = told.proposal.space;
+    let through = told.proposal.tip().0;
+    let missing = "This server gets no file, no message and no record from the lost one. Every old file that no member downloaded is gone. Messages and deletions that reached no member are gone. Spending limits start at zero. Unfinished outside actions count as unknown.";
+    let record = match former {
+        Some(_) => "The lost server's authority journal is read for removals and deletions.",
+        None => {
+            "No authority journal of the lost server is given, so a removal that no member knows of stays unknown, and the members are told so. If that journal can still be read, give the lost server's configuration with --former."
+        }
+    };
+    if !accept {
+        return Ok(serde_json::json!({
+            "space":space,"members":people,"through":through,"missing":missing,"journal":record,"accepted":false,
+            "guidance":"Nothing was signed. Check over another channel that these people ask you to take over this space. Then repeat the command with --accept."
+        }));
+    }
+    let home = home
+        .map(|text| {
+            HEXLOWER
+                .decode(text.as_bytes())
+                .ok()
+                .and_then(|bytes| bytes.try_into().ok())
+                .and_then(|bytes| rtk_crypto::VerifyingKey::from_bytes(&bytes).ok())
+                .ok_or_else(|| Error::malformed("Give the home server's 64-digit lowercase key."))
+        })
+        .transpose()?;
+    let former = former
+        .map(BrokerConfig::load)
+        .transpose()
+        .map_err(refusal)?
+        .map(Box::new);
+    let offer = rtk_broker::rebuild_succession(
+        &config,
+        rtk_broker::Rebuild {
+            report,
+            former,
+            home,
+        },
+    )
+    .await
+    .map_err(|error| match error.outcome() {
+        Outcome::CasConflict => Error::refused(
+            Outcome::CasConflict,
+            "These stores hold records of this space. Use --space to inspect them.",
+        ),
+        Outcome::PolicyStaleSyncRequired => Error::refused(
+            Outcome::PolicyStaleSyncRequired,
+            "The account is too old or names another server's key. Ask the member to repeat the rebuild step with the key that this command prints without --space.",
+        ),
+        Outcome::NotFound => Error::refused(
+            Outcome::NotFound,
+            "The lost server's configuration leads to no authority journal with this space. Correct it, or leave out --former and tell the members that its removals are unknown.",
+        ),
+        _ => refusal(error),
+    })?;
+    let found = offer
+        .statement
+        .lost
+        .as_ref()
+        .and_then(|lost| lost.journal.as_ref())
+        .map(|found| serde_json::json!({"revoked":found.revoked,"deleted":found.burned.len()}));
+    let bytes = rtk_codec::to_vec(&offer).map_err(|_| invalid())?;
+    Ok(serde_json::json!({
+        "space":space,"members":people,"through":through,"missing":missing,"journal":record,"found":found,"accepted":true,
+        "offer":BASE64.encode(&bytes),
+        "guidance":"Give this private file to the members. Each voter starts with the history step of rtk space recover. Nothing opens before everybody who goes on has agreed."
     }))
 }
 

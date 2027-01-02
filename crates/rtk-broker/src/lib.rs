@@ -145,10 +145,10 @@ pub use keys::{
 };
 pub use kt::{KtLog, logged_principals};
 pub use launch::{
-    KT_KEY_NAME, KT_ORIGIN, accept_fresh_agreements, accept_loss, change_keys,
+    KT_KEY_NAME, KT_ORIGIN, Rebuild, accept_fresh_agreements, accept_loss, change_keys,
     check_fresh_appointment, launch, launch_with_enrollment, launch_with_metadata, open_successor,
-    operator_statement, retire_vote, selected_succession, succession_offer, succession_status,
-    take_over,
+    operator_statement, rebuild_succession, retire_vote, selected_succession, succession_offer,
+    succession_status, take_over,
 };
 pub use lease::Leases;
 pub use metadata::MetadataExtension;

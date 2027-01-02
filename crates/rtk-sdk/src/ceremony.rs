@@ -700,11 +700,18 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
                     "The members left out ({omitted}) cannot join the recovered group later.\n"
                 ));
             }
-            text.push_str(&format!("{} will put this group together. Existing budget balances remain with the original journal. No money is reissued.\n",plan.organizer));
+            text.push_str(&format!(
+                "{} will put this group together. ",
+                plan.organizer
+            ));
+            match crate::succession::Losses::of(plan) {
+                Some(losses) => text.push_str(&format!("{losses}\n")),
+                None => text.push_str("Existing budget balances remain with the original journal. No money is reissued.\n"),
+            }
             text.push_str("Only the agreed devices can join. You cannot add a new device or replace a lost one in this group. To include anyone else or use another device, start another group on a working home service and invite people there.\n");
             text.push_str("The new space starts private, by invitation only. The creator stays the same. The organizer may bring each named device into this group exactly once. This gives no continuing right to invite. No organizer gains rights. The approval threshold, retention, role limits and expiry dates stay in force. The new space drops old grants, export exceptions, automatic admission, public listings, invitations, report recipients and successor lists. Old links and drop boxes stay with the old space.\n");
             text.push_str("Entering the new space abandons any unanswered membership change or key renewal in the old space.\n");
-            text.push_str("The old server can never take the conversation back. The operator can close the old space and open the agreed destination. Each person needs a new admission. Keep the original journals. An outside action may already have happened. Never repeat it on the strength of this agreement. ");
+            text.push_str("The old server can never take the conversation back. The operator can close the old space and open the agreed destination. Each person needs a new admission. Keep whatever is left of the original journals. An outside action may already have happened. Never repeat it on the strength of this agreement. ");
             if let TypedDecision::FreshMembership(_, pending) = decision {
                 let noun = if *pending == 1 { "send" } else { "sends" };
                 text.push_str(&format!("This device has {pending} pending {noun} in the old space. On entry, messages that never left it will be reported as not sent. Delivery of unanswered sends will be reported as unknown. Nothing queued here will move to the new space. "));

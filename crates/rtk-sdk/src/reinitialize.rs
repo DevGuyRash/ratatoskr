@@ -307,6 +307,7 @@ pub(crate) fn agree(
     );
     let signed = Signed::sign(
         RecoveryAgreement {
+            deletions: Vec::new(),
             plan: digest(&decision.plan)?,
             principal: ctx.principal()?,
             device: ctx.inner.device,

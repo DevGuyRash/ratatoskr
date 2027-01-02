@@ -207,6 +207,10 @@ pub struct HomeCheck {
     /// one (§18.4). They prove themselves, so it reads them before it can check this receipt.
     #[serde(default, skip_serializing_if = "Vec::is_empty", with = "serde_bytes")]
     pub key_changes: Vec<u8>,
+    /// The lost server that was this device's home, where the operator who takes over from it signs
+    /// this, because no home answers any more.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lost: Option<[u8; 32]>,
 }
 impl Statement for HomeCheck {
     fn statement_class(&self) -> StatementClass {

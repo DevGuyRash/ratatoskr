@@ -3,6 +3,8 @@
 //! never switches routes. The successor must first acknowledge the joint decision.
 
 mod fresh;
+mod lost;
+pub use lost::Losses;
 pub(crate) mod retirement;
 pub(crate) use fresh::{
     ARCHIVE, agreed_add, agreed_snapshot, consume, handover, invited, opened_with, read_prefix,
@@ -340,6 +342,12 @@ fn membership(
     {
         return Err(Outcome::PolicyInputStale.into());
     }
+    let devices = own_devices(ctx, space)?;
+    if let Some(offer) = inspection
+        && let Some(known) = offer.rebuilt().map_err(refused)?
+    {
+        return lost::membership(ctx, offer, &policy, &devices, known);
+    }
     if let Some(plan) = policy.succession.as_mut()
         && plan.group.is_some()
     {
@@ -351,20 +359,6 @@ fn membership(
             || crate::pair_service::initial(ctx, space, &record.policy.kind)? != policy.succession)
     {
         return Err(Outcome::PolicyDenied.into());
-    }
-    let devices: Devices = space::shown_roster(ctx, space)?
-        .into_iter()
-        .map(|cert| {
-            Ok((
-                crate::chain::slot(ctx.tx, space, cert.principal, cert.device)?,
-                (cert.principal, cert.device_key),
-            ))
-        })
-        .collect::<Result<_>>()?;
-    if devices.get(&own_slot(ctx, space)?)
-        != Some(&(ctx.principal()?, ctx.inner.keys().signing().verifying_key()))
-    {
-        return Err(Outcome::NotAdmitted.into());
     }
     let statement = statement_for(proposal, &policy, &devices, decided_at.unwrap_or(ctx.now))?;
     if record.pending_commit.is_some() {
@@ -390,6 +384,24 @@ fn membership(
         }
     }
     Ok((policy, devices, statement))
+}
+
+fn own_devices(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Devices> {
+    let devices: Devices = space::shown_roster(ctx, space)?
+        .into_iter()
+        .map(|cert| {
+            Ok((
+                crate::chain::slot(ctx.tx, space, cert.principal, cert.device)?,
+                (cert.principal, cert.device_key),
+            ))
+        })
+        .collect::<Result<_>>()?;
+    if devices.get(&own_slot(ctx, space)?)
+        != Some(&(ctx.principal()?, ctx.inner.keys().signing().verifying_key()))
+    {
+        return Err(Outcome::NotAdmitted.into());
+    }
+    Ok(devices)
 }
 
 fn statement_for(
@@ -1351,6 +1363,16 @@ pub(crate) fn ballot_ready(
 ) -> Result<()> {
     let space = inspection.proposal.space;
     if require_ready(ctx, space).is_ok() {
+        return Ok(());
+    }
+    if inspection.lost.is_some() {
+        // No server can say how far this device was. Its own counter still shows a restored copy.
+        let local = crate::recovery_evidence::one_space(ctx, space)?;
+        if crate::contradiction::device_lost(ctx.tx)?
+            || ctx.inner.keystore.state_counter() != local.generation
+        {
+            return Err(Outcome::PolicyInputStale.into());
+        }
         return Ok(());
     }
     let generation = *inspection

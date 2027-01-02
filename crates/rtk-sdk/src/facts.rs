@@ -2771,6 +2771,49 @@ fn verify_tombstone(ctx: &Ctx<'_>, tombstone: &Signed<Tombstone>) -> Result<Opti
     Ok(Some(verified.notice()?))
 }
 
+/// Take a deletion that another member shows, as if its server had delivered it. One that doesn't
+/// verify changes nothing: whoever sent it must not keep this device out of the conversation.
+pub(crate) fn apply_shown_tombstone(
+    ctx: &mut Ctx<'_>,
+    tombstone: &Signed<Tombstone>,
+) -> Result<()> {
+    let taken = (|| {
+        if has_verified_tombstone(ctx.tx, tombstone)? {
+            return Ok(());
+        }
+        let target = tombstone.statement.message_ref()?;
+        if crate::receive::message(ctx.tx, target.space, target.seq)?.is_none() {
+            return match verify_tombstone(ctx, tombstone)? {
+                Some(notice) => record_burn_notice_only(ctx, &notice),
+                None => Ok(()),
+            };
+        }
+        let Some(verified) = verify_tombstone_with(ctx, tombstone, None)? else {
+            return Ok(());
+        };
+        if verified.scope() != rtk_retention::policy::BurnScope::Global {
+            return Ok(());
+        }
+        let notice = verified.notice()?;
+        ctx.tx.put(
+            "burn-tombstone",
+            &seq_key(target.space, target.seq),
+            verified.record(),
+        )?;
+        crate::receive::apply_burn_notice(ctx, &notice)
+    })();
+    match taken {
+        Err(error) if crate::receive::item_error(&error) => {
+            rtk_env::log::failure(
+                rtk_env::log::Step::Reception,
+                &rtk_types::HasOutcome::outcome(&error),
+            );
+            Ok(())
+        }
+        taken => taken,
+    }
+}
+
 /// One entry of a space's burn feed as the broker serves it (§8.5): the authority-journal
 /// entry, and for a global burn its broker-signed tombstone with the target's broker
 /// annotation (an endpoint that never held the target learns of the burn from these).

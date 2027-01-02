@@ -353,6 +353,39 @@ async fn recover(
                 },
             )
         }
+        SpaceRecoverRequest::Rebuild { space, server } => {
+            runtime.require_succession_route()?;
+            let server = data_encoding::HEXLOWER
+                .decode(server.as_bytes())
+                .ok()
+                .and_then(|bytes| bytes.try_into().ok())
+                .and_then(|bytes| rtk_crypto::VerifyingKey::from_bytes(&bytes).ok())
+                .ok_or_else(|| {
+                    Error::malformed(
+                        "Ask the operator for the `key` that rtk operator succession prints without --space.",
+                    )
+                })?;
+            let report = endpoint
+                .rebuild_lost(space, server)
+                .await
+                .map_err(fresh_error)?;
+            crate::api::completed(
+                operation,
+                SpaceRecoverResult {
+                    voters: report
+                        .statement
+                        .proposal
+                        .selection
+                        .voters
+                        .iter()
+                        .copied()
+                        .collect(),
+                    space,
+                    proposal: None,
+                    handovers: handovers(vec![(runtime.principal(), report)])?,
+                },
+            )
+        }
         SpaceRecoverRequest::History { offer } => {
             runtime.require_succession_route()?;
             let offer: rtk_proto::Signed<rtk_broker::succession::Offer> =
@@ -811,8 +844,17 @@ async fn recover(
                 },
             )
         }
-        SpaceRecoverRequest::Opening { space } => {
+        SpaceRecoverRequest::Opening { space, work } => {
             runtime.require_succession_route()?;
+            if let Some(work) = &work {
+                let work = parse(work, "Give the operator's result of --agreements.")?;
+                endpoint.take_lost_home(space, work).await.map_err(|e| {
+                    Error::refused(
+                        e.outcome(),
+                        "The operator's check of this device is missing, too old, or not the one that counts. Have the operator repeat --agreements and use that result within a few minutes. If your organization's home server still answers, leave it out.",
+                    )
+                })?;
+            }
             let mut result = endpoint.fresh_opening(space).await;
             if matches!(&result, Err(e) if e.outcome() == Outcome::PolicyInputStale) {
                 runtime.refresh_opening_home(space, None).await?;
@@ -1533,8 +1575,15 @@ async fn succession(
         }
         successors.push(view);
     }
+    let losses = endpoint
+        .lost_with_server(space)
+        .await
+        .map_err(domain)?
+        .map(|losses| losses.to_string());
     let guidance = if input.follow {
         "The votes are verified. This daemon will check the installation when it connects."
+    } else if let Some(losses) = losses.as_deref() {
+        losses
     } else if let Some(reason) = withheld.as_deref() {
         reason
     } else if successors.is_empty() {

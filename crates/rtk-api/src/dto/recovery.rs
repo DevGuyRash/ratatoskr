@@ -172,6 +172,13 @@ pub enum SpaceRecoverRequest {
     },
     /// Verify the appointed broker's receipt before voting again.
     RecordRetirement { receipt: String },
+    /// The server is lost with its stores: describe the space from this device's copy for the
+    /// operator of one of the servers named before. `server` is that server's public key.
+    Rebuild {
+        #[schemars(with = "Via<SpaceId>")]
+        space: SpaceId,
+        server: String,
+    },
     /// Sign the continuous history checked here for the chosen operator's inspection.
     History { offer: String },
     /// Without agreements, return a draft. With every agreement, review and vote.
@@ -235,6 +242,10 @@ pub enum SpaceRecoverRequest {
     Opening {
         #[schemars(with = "Via<SpaceId>")]
         space: SpaceId,
+        /// Only if the lost server was the organizer's home too: the operator's `work` from
+        /// `--agreements`, which checks this device.
+        #[serde(default)]
+        work: Option<String>,
     },
     /// Install the operator receipt and open the group on the organizer's device.
     Activate { receipt: String },

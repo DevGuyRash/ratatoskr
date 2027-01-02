@@ -1941,6 +1941,7 @@ async fn interrupted_removal(before_loss: bool) {
         let mut inspection = rtk_broker::succession::Offer {
             files: None,
             vouched: Vec::new(),
+            lost: None,
             checked_at: pki.now(),
             epoch: before.epoch + 1,
             generations: Default::default(),
@@ -2146,6 +2147,7 @@ async fn conflict_at_vote(already_voted: bool, replace: bool) {
             rtk_broker::succession::Offer {
                 files: None,
                 vouched: Vec::new(),
+                lost: None,
                 checked_at: world.pki.now(),
                 epoch: e.space_info(space).await.unwrap().epoch,
                 generations: Default::default(),
@@ -2549,6 +2551,7 @@ async fn long_tail(controls: bool) {
             rtk_broker::succession::Offer {
                 files: None,
                 vouched: Vec::new(),
+                lost: None,
                 checked_at: world.pki.now(),
                 epoch: before.epoch + 1,
                 generations: Default::default(),
@@ -2600,6 +2603,7 @@ async fn long_tail(controls: bool) {
             rtk_broker::succession::Offer {
                 files: None,
                 vouched: Vec::new(),
+                lost: None,
                 checked_at: world.pki.now(),
                 epoch: 1,
                 generations: Default::default(),
@@ -2856,6 +2860,7 @@ async fn temporary_administrator(expire_before_transfer: bool) {
             rtk_broker::succession::Offer {
                 files: None,
                 vouched: Vec::new(),
+                lost: None,
                 checked_at: world.pki.now(),
                 epoch: owner.space_info(space).await.unwrap().epoch,
                 generations: Default::default(),
@@ -3412,6 +3417,7 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
     let inspection = rtk_broker::succession::Offer {
         files: None,
         vouched: Vec::new(),
+        lost: None,
         epoch: 1,
         generations: Default::default(),
         checked_at: pki
@@ -3494,6 +3500,7 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
     let report = rtk_broker::succession::Offer {
         files: None,
         vouched: Vec::new(),
+        lost: None,
         checked_at: at,
         epoch: 1,
         generations: Default::default(),
@@ -4034,6 +4041,7 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
         rtk_broker::succession::Offer {
             files: None,
             vouched: Vec::new(),
+            lost: None,
             checked_at: world.pki.now(),
             epoch: a.member.endpoint.space_info(space).await.unwrap().epoch,
             generations: Default::default(),
