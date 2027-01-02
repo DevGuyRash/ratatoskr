@@ -12,7 +12,9 @@ pub(crate) fn attended() -> bool {
 
 /// The `recovery_key` to repeat the call with. `None` if the person gave none.
 pub(crate) fn ask(principal: PrincipalId) -> Option<String> {
-    answered(principal, &mut io::stdin().lock(), |text| eprintln!("{text}"))
+    answered(principal, &mut io::stdin().lock(), |text| {
+        eprintln!("{text}")
+    })
 }
 
 fn answered(
@@ -44,7 +46,9 @@ fn answered(
         if typed.trim().eq_ignore_ascii_case(last) {
             return code.recovery_key().ok();
         }
-        say("That does not match. Compare your paper with the code above and type its last four characters.");
+        say(
+            "That does not match. Compare your paper with the code above and type its last four characters.",
+        );
     }
 }
 

@@ -39,7 +39,10 @@ fn a_newcomer_joins_a_group_with_a_member_whose_key_package_has_lapsed_since() {
 fn a_member_that_was_away_for_months_follows_the_commits_it_missed() {
     let mut w = World::new();
     let now = w.now;
-    w.now = ago(now, KEY_PACKAGE_LIFETIME.saturating_add(DurationMs::from_days(30)));
+    w.now = ago(
+        now,
+        KEY_PACKAGE_LIFETIME.saturating_add(DurationMs::from_days(30)),
+    );
     let mut alice = w.device(1);
     let mut bob = w.device(2);
     let mut carol = w.device(3);
@@ -62,7 +65,10 @@ fn a_member_that_was_away_for_months_follows_the_commits_it_missed() {
 fn a_key_package_that_had_lapsed_when_it_was_added_is_refused_however_late_it_is_read() {
     let mut w = World::new();
     let now = w.now;
-    let made = ago(now, KEY_PACKAGE_LIFETIME.saturating_add(DurationMs::from_days(30)));
+    let made = ago(
+        now,
+        KEY_PACKAGE_LIFETIME.saturating_add(DurationMs::from_days(30)),
+    );
     w.now = made;
     let mut alice = w.device(1);
     let mut bob = w.device(2);

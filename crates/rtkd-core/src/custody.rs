@@ -2869,10 +2869,9 @@ impl Calls {
                 ref rotations,
                 ref named,
                 ..
-            }) if self
-                .installed
-                .as_ref()
-                .is_some_and(|installed| !installed.seals_to(recovery, rotations, named.as_deref())) =>
+            }) if self.installed.as_ref().is_some_and(|installed| {
+                !installed.seals_to(recovery, rotations, named.as_deref())
+            }) =>
             {
                 Answer::Refused(Outcome::CapabilityAbsent)
             }

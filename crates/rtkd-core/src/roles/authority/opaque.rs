@@ -290,7 +290,12 @@ impl Sessions {
                     if offset as usize >= bytes.len() {
                         return Err(Error::Refused(Outcome::CasConflict));
                     }
-                    backup_part(principal, &bytes, rtk_crypto::sha256(&bytes), offset as usize)
+                    backup_part(
+                        principal,
+                        &bytes,
+                        rtk_crypto::sha256(&bytes),
+                        offset as usize,
+                    )
                 }
                 OpaqueOperation::Register(request) => {
                     if secret.is_some() {

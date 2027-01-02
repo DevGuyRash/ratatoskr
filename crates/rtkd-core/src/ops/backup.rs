@@ -585,7 +585,10 @@ async fn manage(input: BackupManageRequest, context: &DispatchContext) -> Result
                         let start = remote::sealed(&endpoint, false).await?;
                         let code = AuthorityBackup::parse(&start)?.map(|copy| copy.opened_by());
                         if code.is_none() {
-                            view.notices.push("No code opens this copy, only its passphrase. Make a new backup.".into());
+                            view.notices.push(
+                                "No code opens this copy, only its passphrase. Make a new backup."
+                                    .into(),
+                            );
                         }
                         view.backups.push(authority_entry(status.generation, code));
                         view.notices.push("Authority copy (15 MiB maximum including encryption). The host can test guesses offline. The expiry is inside the encrypted file.".into());
@@ -712,9 +715,9 @@ async fn manage(input: BackupManageRequest, context: &DispatchContext) -> Result
             match recipient(&endpoint, None).await {
                 Ok(code) => view.notices.push(code.said(true)),
                 // The new file keeps the code of the old one.
-                Err(_) if envelope.plan.recovery.is_some() => view.notices.push(
-                    "The code that opened this backup opens the new one too.".into(),
-                ),
+                Err(_) if envelope.plan.recovery.is_some() => view
+                    .notices
+                    .push("The code that opened this backup opens the new one too.".into()),
                 Err(why) => return Err(why),
             }
             let changed = endpoint

@@ -2125,7 +2125,13 @@ fn a_team_space_spans_two_machines() {
     // without being told.
     let backup = ["backup", "create", "--output-dir", "../../linked"];
     ada.wait_for(&backup, |made| made["notices"].is_array().then_some(()));
-    let args = ["open-backup", "--backup", "linked", "--key-file", "linked-key"];
+    let args = [
+        "open-backup",
+        "--backup",
+        "linked",
+        "--key-file",
+        "linked-key",
+    ];
     ada.with_code(&args, phone.code()).unwrap();
     ada.done(&["invite", &team, &bob_id]);
     let ask = json!({ "space": team }).to_string();

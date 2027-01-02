@@ -1243,13 +1243,22 @@ async fn an_invited_person_fetches_the_backup_before_and_after_the_authority_res
     let mut open = second_device::recovery_client::Client::start(open);
     let asked = open.next();
     assert!(
-        asked.to_string().contains(changed["backups"][0]["recovery_key"].as_str().unwrap()),
+        asked
+            .to_string()
+            .contains(changed["backups"][0]["recovery_key"].as_str().unwrap()),
         "{asked}"
     );
     open.say(&code);
     open.next();
     open.finished();
-    let by_code = new.done(&["backup", "restore", "--backup", "sealed", "--key-file", "key"]);
+    let by_code = new.done(&[
+        "backup",
+        "restore",
+        "--backup",
+        "sealed",
+        "--key-file",
+        "key",
+    ]);
     assert_eq!(by_code["spaces"], saved["spaces"]);
     phrase(&new, words);
     let restore = [

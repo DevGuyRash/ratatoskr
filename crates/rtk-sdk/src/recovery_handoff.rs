@@ -657,13 +657,20 @@ pub(crate) fn in_force(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<Option<V
 /// What backups are sealed to, and the word that says so: a backup code that an external recovery key
 /// granted, else what the recovery signer in force named last, else a backup code made on this
 /// computer.
-pub(crate) fn recipient(ctx: &Ctx<'_>) -> Result<(BackupRecipient, Option<Signed<BackupKeyBinding>>)> {
+pub(crate) fn recipient(
+    ctx: &Ctx<'_>,
+) -> Result<(BackupRecipient, Option<Signed<BackupKeyBinding>>)> {
     let principal = ctx.principal()?;
     let facts =
         crate::facts::load(ctx.tx, principal)?.ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
     let own = ctx.tx.get::<OwnCode>(kind::SINGLETON, BACKUP_CODE)?;
     if let Some(own) = &own
-        && own.binding.statement.code.as_ref().is_some_and(|code| code.role.is_some())
+        && own
+            .binding
+            .statement
+            .code
+            .as_ref()
+            .is_some_and(|code| code.role.is_some())
     {
         // A new recovery code ends it, as it ends what the signer before it said.
         let signer = in_force(ctx, principal)?;

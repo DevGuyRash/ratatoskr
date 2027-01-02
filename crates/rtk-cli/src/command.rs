@@ -6815,8 +6815,10 @@ where
             }
         }
         // A daemon that knows no code made no backup. Whoever is at the terminal names one (§7.9).
-        if matches!(operation, OperationId::BackupCreate | OperationId::SecretBackup)
-            && !cli.json
+        if matches!(
+            operation,
+            OperationId::BackupCreate | OperationId::SecretBackup
+        ) && !cli.json
             && crate::backup_code::attended()
             && let Ok(body) = &result
             && let Ok(value) = serde_json::from_slice::<Value>(body)

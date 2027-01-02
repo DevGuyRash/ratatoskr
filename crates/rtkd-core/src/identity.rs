@@ -2611,9 +2611,15 @@ pub(crate) async fn enroll_link(
                 .map_err(domain)?
             {
                 match named {
-                    None => "The new recovery signer is in force. It named no backup code, so no backup can be made yet. Get one with `rtkd recovery backup-code --signer FILE`. Keep your old code for the backups made with it.",
-                    Some(named) if named.statement.made_at.is_some() => "The new recovery signer is in force. The backup code you wrote down with it opens the backups made from now on. The old code still opens the backups made with it: make a new backup first, and only then destroy the old code and the old backups.",
-                    Some(_) => "The new recovery code counts from now on. The old one still opens the backups made with it: make a new backup with the new code first, and only then destroy the old code and the old backups.",
+                    None => {
+                        "The new recovery signer is in force. It named no backup code, so no backup can be made yet. Get one with `rtkd recovery backup-code --signer FILE`. Keep your old code for the backups made with it."
+                    }
+                    Some(named) if named.statement.made_at.is_some() => {
+                        "The new recovery signer is in force. The backup code you wrote down with it opens the backups made from now on. The old code still opens the backups made with it: make a new backup first, and only then destroy the old code and the old backups."
+                    }
+                    Some(_) => {
+                        "The new recovery code counts from now on. The old one still opens the backups made with it: make a new backup with the new code first, and only then destroy the old code and the old backups."
+                    }
                 }
             } else {
                 EARLIER_CODE

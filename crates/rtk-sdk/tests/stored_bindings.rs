@@ -309,7 +309,7 @@ async fn an_external_recovery_key_grants_a_backup_code() {
     use rtk_identity::{BACKUP_CODE_GRANT, RecoveryCode};
     use rtk_sdk::BackupRecipient;
     use rtk_types::{HasOutcome, Outcome};
-    let clock = std::sync::Arc::new(rtk_testkit::ManualClock::new(rtk_env::Clock::now(
+    let clock = std::sync::Arc::new(rtk_env::ManualClock::new(rtk_env::Clock::now(
         &rtk_env::SystemClock,
     )));
     let pki = common::Pki::new(clock.clone());

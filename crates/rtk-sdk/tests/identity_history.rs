@@ -182,7 +182,11 @@ async fn a_code_that_was_objected_to_gets_no_backup() {
     assert_eq!(recipient().await, BackupRecipient::Unknown);
     let old = code.bind_backup_key(principal).unwrap();
     assert!(alice.endpoint.bind_backup_key(old, false).await.is_err());
-    alice.endpoint.bind_backup_key(named.clone(), false).await.unwrap();
+    alice
+        .endpoint
+        .bind_backup_key(named.clone(), false)
+        .await
+        .unwrap();
 
     let signer = rtk_crypto::KeyStore::signing_key(&*alice.keystore, rtk_sdk::DEVICE_KEY)
         .unwrap()

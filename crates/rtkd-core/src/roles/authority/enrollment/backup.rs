@@ -2,11 +2,11 @@
 //! The complete portable file is sealed, its plan included ([`crate::authority_backup`]): under the
 //! OPAQUE export key, and to the person's code. The server has the session key but never receives
 //! the export key or passphrase.
-use crate::authority_backup::{self, AuthorityBackup};
 use super::super::{OpaqueOperation as Op, domain};
 use super::{
     AuthorityResponse as Response, Client, DaemonResult as Result, EndpointRuntime, Error,
 };
+use crate::authority_backup::{self, AuthorityBackup};
 use rtk_authority::{OpaquePurpose::BackupRetrieval, OpaqueRegistration, OpaqueRegistrationUpload};
 use rtk_crypto::{
     AeadKey, AeadNonce, KeyStore, OpaqueClientLogin, OpaqueClientRegistration, OsRng, Passphrase,

@@ -14,6 +14,7 @@ use zeroize::Zeroizing;
 const FORM: &[u8; 16] = b"rtk-at-authority";
 const BY_CODE: &[u8] = b"ratatoskr.backup.authority-code/1";
 /// More than the form adds to a file.
+#[cfg(feature = "opaque")]
 pub(crate) const OVERHEAD: usize = 1024;
 
 #[derive(Serialize, Deserialize)]

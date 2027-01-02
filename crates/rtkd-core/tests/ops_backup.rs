@@ -165,19 +165,19 @@ async fn a_backup_restores_contacts_and_opted_in_history_and_never_loosens_conse
         .call::<ops::BackupCreate>(&create(BackupHistory::None, Some(phrase), expires))
         .await;
     let Reply::Reported {
-        outcome, reason, ..
+        outcome: refused,
+        reason,
+        ..
     } = refused.reply
     else {
         panic!("a backup without a code was made");
     };
-    assert_eq!(outcome, Outcome::CapabilityAbsent);
-    assert_eq!(
-        backup_code_offered(&reason.unwrap()),
-        Some(bob.principal())
-    );
+    assert_eq!(refused, Outcome::CapabilityAbsent);
+    assert_eq!(backup_code_offered(&reason.unwrap()), Some(bob.principal()));
     let paper = NewBackupCode::make(bob.principal());
     let mut request = create(BackupHistory::None, Some(phrase), expires);
-    request.recovery_key = Some(serde_json::from_value(paper.recovery_key().unwrap().into()).unwrap());
+    request.recovery_key =
+        Some(serde_json::from_value(paper.recovery_key().unwrap().into()).unwrap());
     let own = api::completed(b.call::<ops::BackupCreate>(&request).await);
     let named = paper.name().unwrap();
     assert!(own.notices.iter().any(|said| {

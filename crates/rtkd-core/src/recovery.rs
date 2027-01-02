@@ -284,7 +284,9 @@ impl NewBackupCode {
 
     /// How every backup that it opens names it.
     pub fn name(&self) -> Result<String> {
-        Ok(backup_key_name(&signer(&self.code)?.backup_key().public_key()))
+        Ok(backup_key_name(
+            &signer(&self.code)?.backup_key().public_key(),
+        ))
     }
 
     /// What the person has to know of it.
@@ -378,8 +380,14 @@ pub async fn backup_code(principal: PrincipalId, provider: Option<&Path>) -> Res
     let code = NewBackupCode::make(principal);
     code.written_down(&mut input).await?;
     let (recovery_key, taken) = match &held {
-        Held::Hardware(key) => (text(&code.signed_by(key)?)?, "Your recovery key signed for this code."),
-        Held::Role(role) => (text(&code.granted_by(role).await?)?, "Your external recovery key signed for this code."),
+        Held::Hardware(key) => (
+            text(&code.signed_by(key)?)?,
+            "Your recovery key signed for this code.",
+        ),
+        Held::Role(role) => (
+            text(&code.granted_by(role).await?)?,
+            "Your external recovery key signed for this code.",
+        ),
         Held::Typed | Held::Opened(..) => (
             code.recovery_key()?,
             "No recovery key signed for this code, so an installed service does not take it. If you have a recovery key, use `--signer`.",
@@ -664,7 +672,11 @@ pub(crate) fn custody_file(path: &Path) -> Result<rtk_proto::CustodyBackup> {
 pub(crate) fn code_of_backup(key: &X25519Public, backup_code: bool) -> String {
     format!(
         "the {} named {}",
-        if backup_code { "backup code" } else { "recovery code" },
+        if backup_code {
+            "backup code"
+        } else {
+            "recovery code"
+        },
         backup_key_name(key)
     )
 }
@@ -816,7 +828,15 @@ struct RoleSigner {
 
 impl RoleSigner {
     fn belongs_to(&self, principal: PrincipalId) -> Result<()> {
-        if self.grant.statement.decode().map_err(domain)?.statement.principal != principal {
+        if self
+            .grant
+            .statement
+            .decode()
+            .map_err(domain)?
+            .statement
+            .principal
+            != principal
+        {
             return Err(Error::denied("recovery role belongs to another principal"));
         }
         Ok(())
