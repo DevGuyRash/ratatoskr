@@ -52,6 +52,10 @@ pub struct ReportRecipient {
     pub expires: Timestamp,
 }
 impl ReportRecipient {
+    fn matches(&self, member: &DeviceCertificate) -> bool {
+        self.principal == member.principal && self.device == member.device
+    }
+
     fn check_terms(&self) -> Result<()> {
         if self.onward_policy.trim().is_empty()
             || !rtk_labels::inventory::valid_text(&self.onward_policy, 128)
@@ -315,7 +319,7 @@ fn check_member(policy: &ReportingPolicy, roster: &[DeviceCertificate]) -> Resul
     named.check_terms()?;
     let member = roster
         .iter()
-        .find(|m| m.device == named.device && m.principal == named.principal)
+        .find(|m| named.matches(m))
         .ok_or(Outcome::NotAdmitted)?;
     recipient.verify(&member.device_key)?;
     if named.retention == DurationMs::ZERO {
@@ -371,10 +375,16 @@ pub(crate) fn verify_held(
 pub(crate) fn follow_roster(policy: &mut crate::SpacePolicy, roster: &[DeviceCertificate]) {
     if let Some(declared) = &mut policy.reporting
         && let Some(recipient) = &declared.recipient
-        && roster
+        && !roster
             .iter()
-            .all(|member| member.device != recipient.statement.device)
+            .any(|member| recipient.statement.matches(member))
     {
+        rtk_env::log::note!(
+            Change,
+            rtk_env::log::Step::Disclosure,
+            "the reporting device left the space",
+            space = declared.space
+        );
         declared.recipient = None;
     }
 }
@@ -391,18 +401,27 @@ pub(crate) fn receive_offer(
     }
     check_recipient(ctx, &offer)?;
     ctx.tx
-        .put(OFFER, &offer_key(space, offer.statement.device), &offer)
+        .put(OFFER, &offer_key(space, &offer.statement), &offer)
 }
-fn offer_key(space: SpaceId, device: DeviceId) -> Vec<u8> {
-    [space.as_bytes().as_slice(), device.as_bytes()].concat()
+fn offer_key(space: SpaceId, recipient: &ReportRecipient) -> Vec<u8> {
+    [
+        space.as_bytes().as_slice(),
+        recipient.principal.as_bytes(),
+        recipient.device.as_bytes(),
+    ]
+    .concat()
 }
-fn offers(ctx: &Ctx<'_>, space: SpaceId) -> Result<Vec<Signed<ReportRecipient>>> {
+fn offers(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Vec<Signed<ReportRecipient>>> {
+    let roster = crate::space::shown_roster(ctx, space)?;
     Ok(ctx
         .tx
         .scan::<Signed<ReportRecipient>>(OFFER, space.as_bytes())?
         .into_iter()
         .map(|(_, offer)| offer)
-        .filter(|offer| offer.statement.expires > ctx.now)
+        .filter(|offer| {
+            offer.statement.expires > ctx.now
+                && roster.iter().any(|member| offer.statement.matches(member))
+        })
         .collect())
 }
 fn recipient(
@@ -709,7 +728,7 @@ impl Endpoint {
         self.run_changed(move |ctx| {
             let offer = recipient(ctx, host_operated, retention, expires, onward_policy)?;
             ctx.tx
-                .put(OFFER, &offer_key(space, ctx.inner.device), &offer)?;
+                .put(OFFER, &offer_key(space, &offer.statement), &offer)?;
             queue(ctx, space, OFFER_CONTROL, rtk_codec::to_vec(&offer)?)
         })
         .await
