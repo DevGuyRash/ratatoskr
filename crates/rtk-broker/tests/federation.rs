@@ -4728,6 +4728,9 @@ async fn side_without_quorum(env: Env) {
         open_or_refusal::<SpaceCreated>(&alice.call(&create).await).unwrap();
         let ids: Vec<_> = theirs.iter().map(|client| client.id.clone()).collect();
         let added = add_members(&mut alice, space, 0, &ids.iter().collect::<Vec<_>>()).await;
+        for client in &mut theirs {
+            known_to(&b, client, space, a.id).await;
+        }
         spaces.push((space, Seq(added)));
     }
     let [(shared, in_shared), (own, in_own)] = spaces[..] else {
@@ -4773,6 +4776,16 @@ async fn side_without_quorum(env: Env) {
     alice.close().await;
     a.stop().await;
     b.stop().await;
+}
+
+/// `home` vouches for `client`, whom it homes, as a member of `space` at `sequencer`, which knows
+/// then whose people they are (§18.2).
+async fn known_to(home: &TestBroker, client: &mut Client, space: SpaceId, sequencer: BrokerId) {
+    let id = client.id.clone();
+    let named = rtk_kt::LookupIdentifier::Principal(id.principal);
+    let entry = kt_entry_of(id.principal, &id.credential, &[&id.certificate]);
+    home.running.kt_append(named, entry).await;
+    upgrade_journal(client, &id, space, sequencer).await;
 }
 
 /// Whether the sequencer of `space` lets `client`, which read up to `applied`, issue a grant.
