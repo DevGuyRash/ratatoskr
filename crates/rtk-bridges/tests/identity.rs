@@ -102,9 +102,72 @@ async fn an_unlinked_user_is_bridge_asserted_and_a_linked_one_speaks_via_the_bri
         .ingest_event(&registration, Inbound::Event(next), &NoFiles, &*s.m)
         .await
         .unwrap();
+    assert!(
+        s.bridge
+            .identities()
+            .linked(&account())
+            .await
+            .unwrap()
+            .is_some(),
+        "the administrator only stops use here"
+    );
+    let personal = principal::unlink(
+        &s.bob.endpoint,
+        &s.b,
+        s.space,
+        s.id,
+        account(),
+        s.bob.principal,
+    )
+    .await
+    .unwrap();
+    assert_eq!(verdict(&s, personal).await, None);
+    assert!(
+        s.bridge
+            .identities()
+            .linked(&account())
+            .await
+            .unwrap()
+            .is_none()
+    );
     let later = s.bridged_messages_count(3).await;
     assert_eq!(later[1], messages[1]);
     assert_eq!(later[2]["trust"], "BridgeAsserted");
+}
+
+#[test]
+fn leaving_the_last_shared_space_ends_the_link() {
+    world::on_large_stack(after_removal);
+}
+async fn after_removal() {
+    let _serial = SERIAL.lock().await;
+    let s = Scenario::new().await;
+    link_bob(&s).await;
+    let removal = s
+        .alice
+        .endpoint
+        .remove_device(s.space, s.bob.device)
+        .await
+        .unwrap();
+    s.a.wait_accepted(removal, sdk::WAIT).await.unwrap();
+    sdk::eventually(&s.member.endpoint, || async {
+        !s.member
+            .endpoint
+            .space_info(s.space)
+            .await
+            .unwrap()
+            .members
+            .contains(&s.bob.principal)
+    })
+    .await;
+    assert!(
+        s.bridge
+            .identities()
+            .linked(&account())
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[test]

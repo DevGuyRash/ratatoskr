@@ -130,17 +130,48 @@ impl LinkCode {
 pub struct Identities {
     store: BridgeStore,
     endpoint: Option<rtk_sdk::Endpoint>,
+    space: Option<rtk_types::SpaceId>,
 }
 impl Identities {
     pub fn new(store: BridgeStore) -> Self {
         Self {
             store,
             endpoint: None,
+            space: None,
         }
     }
     pub(crate) fn at(mut self, endpoint: &rtk_sdk::Endpoint) -> Self {
         self.endpoint = Some(endpoint.clone());
         self
+    }
+    pub(crate) fn in_space(mut self, space: rtk_types::SpaceId) -> Self {
+        self.space = Some(space);
+        self
+    }
+
+    /// Check all current mappings, including old ones with no ceremony space.
+    pub(crate) async fn sweep(&self) -> Result<()> {
+        let mut after = None::<Vec<u8>>;
+        loop {
+            let page = self
+                .store
+                .transaction(move |tx| {
+                    crate::store::scan_after::<LinkedAccount>(
+                        tx,
+                        &key("account", &())?,
+                        after.as_deref(),
+                        64,
+                    )
+                })
+                .await?;
+            let Some((last, _)) = page.last() else {
+                return Ok(());
+            };
+            after = Some(last.clone());
+            for (_, link) in page {
+                self.linked(&link.account).await?;
+            }
+        }
     }
     /// Begin to link `account`. `keys` are of the devices that alone can read the code, where it is
     /// said in an encrypted room.
@@ -245,7 +276,12 @@ impl Identities {
                     &key("account-proof", &link.account)?,
                     &(challenge.proposal, proof),
                 )?;
-                put(tx, &key("link-space", &link.account)?, &space)?;
+                if let Some(space) = space {
+                    crate::store::delete(
+                        tx,
+                        &key("link-disabled", &(&link.account, link.principal, space))?,
+                    )?;
+                }
                 put(tx, &key("account", &link.account)?, &link)
             })
             .await?;
@@ -293,16 +329,61 @@ impl Identities {
     pub async fn linked(&self, account: &Account) -> Result<Option<LinkedAccount>> {
         account.validate()?;
         let link: Option<LinkedAccount> = self.store.get(key("account", account)?).await?;
-        // Organization departures are permanent in the SDK. Check on every use,
-        // including mention expansion, so a restart needs no new notification.
-        if let (Some(endpoint), Some(held)) = (&self.endpoint, &link)
-            && endpoint
-                .identity_ended(held.principal)
+        let (Some(endpoint), Some(held)) = (&self.endpoint, &link) else {
+            return Ok(link);
+        };
+        let principal = held.principal;
+        let ended = endpoint
+            .identity_ended(principal)
+            .await
+            .map_err(crate::bridge::read_error)?;
+        let ids = self.store.attachments().await?;
+        let mut spaces = BTreeSet::new();
+        if !ended {
+            for id in &ids {
+                let registration =
+                    crate::registration::Registration::open(self.store.clone(), *id).await?;
+                if !registration.is_pair().await? && !registration.ended(endpoint.now()).await? {
+                    spaces.insert(registration.config().space);
+                }
+            }
+            // Standalone ingestion has a route but no service attachment list.
+            if ids.is_empty() {
+                spaces.extend(self.space);
+            }
+        }
+        let mut member = false;
+        let mut here = false;
+        for space in spaces {
+            let info = endpoint
+                .space_info(space)
                 .await
-                .map_err(crate::bridge::read_error)?
-        {
-            self.end_link(account.clone(), held.principal, None, None)
+                .map_err(crate::bridge::read_error)?;
+            match info.state {
+                rtk_sdk::SpaceState::Closed | rtk_sdk::SpaceState::Removed => continue,
+                rtk_sdk::SpaceState::Active => {}
+                _ => return Err(Outcome::PolicyInputStale.into()),
+            }
+            if info.members.contains(&principal) {
+                member = true;
+                if self.space == Some(space) {
+                    here = true;
+                }
+            }
+        }
+        if ended || (!member && !ids.is_empty()) {
+            self.end_link(account.clone(), principal, None, None)
                 .await?;
+            return Ok(None);
+        }
+        if let Some(space) = self.space
+            && (!here
+                || self
+                    .store
+                    .get::<bool>(key("link-disabled", &(account, principal, space))?)
+                    .await?
+                    .unwrap_or(false))
+        {
             return Ok(None);
         }
         Ok(link)
@@ -331,16 +412,20 @@ impl Identities {
                 let current = key("account", &account)?;
                 let origin = key("link-space", &account)?;
                 if let Some(link) = get::<LinkedAccount>(tx, &current)? {
-                    if link.principal != principal
-                        || (admin_in.is_some()
-                            && get::<Option<rtk_types::SpaceId>>(tx, &origin)?.flatten()
-                                != admin_in)
-                    {
+                    if link.principal != principal {
                         return Err(Outcome::PolicyDenied.into());
                     }
-                    delete(tx, &current)?;
-                    delete(tx, &key("account-proof", &account)?)?;
-                    delete(tx, &origin)?;
+                    if let Some(space) = admin_in {
+                        put(
+                            tx,
+                            &key("link-disabled", &(&account, principal, space))?,
+                            &true,
+                        )?;
+                    } else {
+                        delete(tx, &current)?;
+                        delete(tx, &key("account-proof", &account)?)?;
+                        delete(tx, &origin)?;
+                    }
                     note!(
                         Change,
                         Step::Bridge,

@@ -100,6 +100,7 @@ pub async fn challenge_answer(
             Dialogue::LinkLimited {
                 request: answered,
                 retry_at,
+                ..
             } if *answered == request && only_bridge(record.sender, bridge).is_ok() => {
                 Some(Err(*retry_at))
             }

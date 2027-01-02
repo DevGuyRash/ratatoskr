@@ -43,6 +43,7 @@ pub enum Dialogue {
         proposal: Proposal,
     },
     LinkLimited {
+        registration: RegistrationId,
         request: MessageRef,
         retry_at: rtk_types::Timestamp,
     },
@@ -265,6 +266,7 @@ impl Dialogue {
         match self {
             Self::LinkRequest { registration, .. }
             | Self::LinkChallenge { registration, .. }
+            | Self::LinkLimited { registration, .. }
             | Self::Unlink { registration, .. }
             | Self::LinkConfirm { registration, .. }
             | Self::LinkResult { registration, .. }
@@ -432,7 +434,13 @@ impl<T: PlatformTransport> Bridge<T> {
                 Err(error) => report.refused.push(error.0),
             }
             cursor = record.message.seq;
-            self.store.put(cursor_key.clone(), cursor).await?;
+            let slot = cursor_key.clone();
+            self.store
+                .transaction(move |tx| {
+                    put(tx, &slot, &cursor)?;
+                    crate::store::delete(tx, &key("unlink-done", &record.message)?)
+                })
+                .await?;
         }
         self.take_consents(registration, &mut report).await?;
         Ok(report)
@@ -848,7 +856,11 @@ impl<T: PlatformTransport> Bridge<T> {
                     &self.endpoint,
                     &self.client,
                     config.space,
-                    &Dialogue::LinkLimited { request, retry_at },
+                    &Dialogue::LinkLimited {
+                        registration: config.id,
+                        request,
+                        retry_at,
+                    },
                 )
                 .await
                 .map_err(|_| Error(Outcome::JournalUnavailable))?;
@@ -942,9 +954,19 @@ impl<T: PlatformTransport> Bridge<T> {
                 }
                 Some(config.space)
             };
-            self.identities()
-                .end_link(account, principal, admin_in, Some(record.message))
-                .await
+            self.identities().end_link(account, principal, admin_in, Some(record.message)).await?;
+            if admin_in.is_some() {
+                let thread=self.endpoint.space_info(config.space).await.map_err(crate::bridge::read_error)?.main_thread;
+                let name=principal.to_string();
+                let text=format!("{name}, an administrator stopped use of your platform account link in this space.");
+                let mut notice=Compose::new(config.space,thread,Payload::Text(rtk_proto::TextPayload{text,supersedes:None}));
+                notice.mentions.push(rtk_proto::Mention{target:rtk_proto::MentionTarget::Principal(principal),start:0,end:name.len() as u32});
+                let digest=rtk_crypto::sha256(&key("link-disabled-notice",&record.message)?);
+                let mut bytes=[0;16];
+                bytes.copy_from_slice(&digest[..16]);
+                self.endpoint.send_idempotent(notice,RequestId::from_bytes(bytes),digest).await.map_err(crate::bridge::read_error)?;
+            }
+            Ok(())
         }
         .await;
         let outcome = match decision {
@@ -1452,7 +1474,7 @@ impl<T: PlatformTransport> Bridge<T> {
             return Err(Outcome::PolicyDenied.into());
         }
         let (link, offer, said) = self
-            .start_plan(&account, counterpart, keep_on_platform)
+            .start_plan(config.space, &account, counterpart, keep_on_platform)
             .await?;
         if matches!(offer, crate::identity::StartOffer::NativeOrBridged { .. }) && !keep_on_platform
         {
@@ -1504,7 +1526,7 @@ impl<T: PlatformTransport> Bridge<T> {
                         }
                         let current: Option<crate::identity::LinkedAccount> =
                             get(tx, &key("account", &account)?)?;
-                        if current != link {
+                        if link.is_some() && current != link {
                             return Err(Outcome::PolicyInputStale.into());
                         }
                         let proof: Option<LinkProof> = get(tx, &key("account-proof", &account)?)?;
@@ -1519,7 +1541,7 @@ impl<T: PlatformTransport> Bridge<T> {
                                 attachment,
                                 carrier,
                                 invitation,
-                                link: proof.map(|(proposal, _)| proposal.id),
+                                link: link.and(proof).map(|(proposal, _)| proposal.id),
                             },
                         )?;
                         Ok(id)
@@ -1735,6 +1757,7 @@ impl<T: PlatformTransport> Bridge<T> {
     /// the statement for the platform user.
     pub(crate) async fn start_plan(
         &self,
+        space: SpaceId,
         account: &Account,
         counterpart: PrincipalId,
         keep_on_platform: bool,
@@ -1743,7 +1766,7 @@ impl<T: PlatformTransport> Bridge<T> {
         crate::identity::StartOffer,
         String,
     )> {
-        let link = self.identities().linked(account).await?;
+        let link = self.identities().in_space(space).linked(account).await?;
         let has_device = match &link {
             Some(link) => self
                 .endpoint

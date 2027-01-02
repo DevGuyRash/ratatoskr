@@ -117,6 +117,14 @@ impl<T: PlatformTransport, S: InboundSource, F: AttachmentSource> Service<T, S, 
         // One platform connection serves every attachment, so one of them reads it for all: the
         // attachment itself while there is one, and otherwise a pair a platform user started.
         let reader = self.reader().await;
+        if let Err(error) = self.bridge.identities().sweep().await {
+            note!(
+                Warn,
+                Step::Bridge,
+                "account membership sweep deferred",
+                outcome = error.0
+            );
+        }
         let mut spaces: std::collections::BTreeSet<_> =
             self.spaces.iter().map(|space| space.id).collect();
         for id in attachments {

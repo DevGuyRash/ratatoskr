@@ -605,7 +605,11 @@ impl<T> Bridge<T> {
                 (approvers.first().copied(), TypedBy::Claimed(account))
             }
             Proposer::Account(account) => {
-                let link = self.identities().linked(&account).await?;
+                let link = self
+                    .identities()
+                    .in_space(config.space)
+                    .linked(&account)
+                    .await?;
                 let decides = match &link {
                     Some(link) => self.can_decide(link).await?,
                     None => false,

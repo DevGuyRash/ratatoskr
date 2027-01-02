@@ -792,7 +792,11 @@ impl Ingest {
         event: &VerifiedEvent,
         message: &mut InboundMessage,
     ) -> Result<()> {
-        let identities = self.identities.clone().at(endpoint);
+        let identities = self
+            .identities
+            .clone()
+            .at(endpoint)
+            .in_space(registration.config().space);
         if message.account.platform == Platform::Slack {
             message.mentions = identities
                 .slack_mentions(&message.account.workspace, &message.text)
