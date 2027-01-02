@@ -1128,7 +1128,8 @@ impl Federation {
     }
 
     /// Follow what a partner showed of its key changes. The members of the own cluster are left
-    /// out: their operator changes them together, with their entries (`rotate-node-keys`).
+    /// out: their operator changes them together and names each step in `key_changes` of their entry
+    /// (`rotate-node-keys`).
     pub(crate) async fn follow<P, J>(
         self: &Arc<Self>,
         shared: &Shared<P, J>,

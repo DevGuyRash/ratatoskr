@@ -1774,6 +1774,7 @@ where
                     .collect::<BrokerResult<std::collections::BTreeSet<_>>>()
             };
             let (members, former) = (ids(members)?, ids(former)?);
+            let holder = keys.member_id();
             if !members.contains(&holder) {
                 return Err(BrokerError::Config(format!(
                     "`members` of [lease] does not name this broker. Its member ID is {}, and its \

@@ -178,6 +178,16 @@ impl BrokerKeys {
         BrokerId::from_key(&self.node_signing().verifying_key())
     }
 
+    /// This node's name among the members of a majority. The votes it gave and the generations it
+    /// was granted are kept under that name, so a node that replaces its key keeps its first one.
+    #[cfg(feature = "raft")]
+    pub(crate) fn member_id(&self) -> BrokerId {
+        match &self.node {
+            Some(_) => self.node_id(),
+            None => self.original_id(),
+        }
+    }
+
     /// The broker's public signing key, which endpoints pin as the sequencer key.
     pub fn verifying_key(&self) -> VerifyingKey {
         self.signing.verifying_key()
