@@ -24,6 +24,8 @@ pub struct MessageTrace {
     pub sender_device: rtk_types::DeviceId,
     /// Rule the recipient elected to disclose, never an authorization.
     pub refusal_rule: Option<rtk_policy::RuleRef>,
+    /// Only the recipient learns that one of its own unpublished rules applied.
+    pub private_refusal: bool,
     pub roles: Option<Vec<RoleObservation>>,
     pub entry: HistoryEntry,
     pub sequencer_generation: Generation,
@@ -481,7 +483,7 @@ impl Endpoint {
                 SdkError::Outcome(Outcome::NotVisible) => SdkError::Outcome(Outcome::NotFound),
                 other => other,
             })?;
-            let own = held.header.statement.sender_device == ctx.inner.device;
+            let own = crate::receive::ours(ctx, &held.header)?;
             let roles = held
                 .roles
                 .as_ref()
@@ -504,6 +506,14 @@ impl Endpoint {
                 })
                 .transpose()?;
             let record = crate::space::load(ctx.tx, reference.space)?;
+            let (refusal_rule, private_refusal) = if own {
+                (crate::request::published_rule(ctx, reference)?, false)
+            } else {
+                crate::request::local_refusal(
+                    ctx.tx,
+                    &crate::store::seq_key(reference.space, reference.seq),
+                )?
+            };
             let trace = MessageTrace {
                 reports_missing_through: if own {
                     ctx.tx
@@ -512,15 +522,8 @@ impl Endpoint {
                     None
                 },
                 sender_device: held.header.statement.sender_device,
-                refusal_rule: if own {
-                    crate::request::published_rule(ctx, reference)?
-                } else {
-                    crate::request::disclosure(
-                        ctx.tx,
-                        &crate::store::seq_key(reference.space, reference.seq),
-                    )?
-                    .map(|(rule, _)| rule)
-                },
+                refusal_rule,
+                private_refusal,
                 roles,
                 broker_wake_outcome: if own {
                     ctx.tx.get(

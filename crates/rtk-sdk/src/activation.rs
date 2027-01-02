@@ -448,6 +448,10 @@ fn newer_receipt_key(
     if let Some(device) = receipt.queue_device() {
         key.extend_from_slice(device.as_bytes());
     }
+    if receipt.hidden_until().is_some() {
+        // A later deletion and an earlier hold may arrive in either order.
+        key.push(1);
+    }
     let held: Option<Signed<Receipt>> = tx.get(RECEIPT_SEEN, &key)?;
     Ok(held
         .is_none_or(|held| held.statement.observed_at() < receipt.observed_at())
@@ -494,15 +498,16 @@ pub(crate) fn receive_receipts(ctx: &mut Ctx<'_>, receipts: Vec<Signed<Receipt>>
         let ReceiptSubject::Message(message) = receipt.statement.subject() else {
             continue;
         };
-        let own = receive::message(ctx.tx, message.space, message.seq)?.is_some_and(|held| {
-            held.reference() == *message
-                && held.header.statement.sender_device == ctx.inner.device
-                && matches!(
-                    held.status,
-                    receive::MessageStatus::Own | receive::MessageStatus::Burned
-                )
-        });
-        if !own {
+        let Some(held) = receive::message(ctx.tx, message.space, message.seq)? else {
+            continue;
+        };
+        if held.reference() != *message
+            || !matches!(
+                held.status,
+                receive::MessageStatus::Own | receive::MessageStatus::Burned
+            )
+            || !receive::ours(ctx, &held.header)?
+        {
             continue;
         }
         let Some(row) = newer_receipt_key(ctx.tx, *message, &receipt.statement)? else {

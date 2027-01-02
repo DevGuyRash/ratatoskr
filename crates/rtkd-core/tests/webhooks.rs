@@ -1555,6 +1555,39 @@ async fn local_use() {
         assert!(result.reveal_equivalent, "no adapter here is reviewed");
     }
 
+    // H-SEC-11. Check the complete API reply after actual uses, including
+    // the observed ledger and the diagram generated from the final metadata.
+    {
+        use rtk_testkit::canary::{Canary, CanaryScanner};
+        let answer = rtkd_core::ops::dispatch(
+            rtk_api::OperationId::Explain,
+            rtk_api::Request::Explain(rtk_api::dto::ExplainRequest {
+                target: rtk_api::dto::ExplainTarget::Secret(handle),
+                diagram: true,
+            }),
+            context.clone(),
+        )
+        .await
+        .unwrap();
+        let scanner = CanaryScanner::new([Canary::new(raw.to_vec()).unwrap()]).unwrap();
+        assert!(
+            scanner
+                .scan(&serde_json::to_vec(&answer).unwrap())
+                .is_empty()
+        );
+        let result = &answer["reply"]["result"];
+        assert!(
+            result["secret"]["uses"]
+                .as_array()
+                .is_some_and(|uses| !uses.is_empty())
+        );
+        assert!(
+            result["mermaid"]
+                .as_str()
+                .is_some_and(|source| source.contains("flowchart"))
+        );
+    }
+
     // The same new internal call now sees the full per-operation window.
     let answer = rtkd_core::ops::dispatch(
         rtk_api::OperationId::Preflight,

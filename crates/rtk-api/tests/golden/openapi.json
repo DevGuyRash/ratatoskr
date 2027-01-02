@@ -29882,6 +29882,14 @@
         ],
         "type": "object"
       },
+      "ReportEvidence": {
+        "description": "How the moderator verified acceptance of this message (§9.4).",
+        "enum": [
+          "tag-checked",
+          "former-server-signed-delivery-tag-not-rechecked"
+        ],
+        "type": "string"
+      },
       "ReportOfferRequest": {
         "additionalProperties": false,
         "description": "Offer this device to a space's members as the recipient of their reports (§9.4).",
@@ -30061,6 +30069,9 @@
                   }
                 ]
               },
+              "evidence": {
+                "$ref": "#/components/schemas/ReportEvidence"
+              },
               "kind": {
                 "$ref": "#/components/schemas/Kind"
               },
@@ -30097,6 +30108,7 @@
             },
             "required": [
               "status",
+              "evidence",
               "source",
               "sender",
               "kind"
@@ -30143,6 +30155,16 @@
           "context": {
             "description": "It was given to show what surrounded the reported messages, not reported itself.",
             "type": "boolean"
+          },
+          "evidence": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ReportEvidence"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "message": {
             "$ref": "#/components/schemas/MessageRef"

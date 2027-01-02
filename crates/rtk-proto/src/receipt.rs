@@ -35,7 +35,7 @@ pub enum ReceiptKind {
     ActedUpon,
     /// The effect's outcome cannot be determined.
     OutcomeUnknown,
-    /// The issuer deleted its copy (a claim).
+    /// The issuer reports a burn action on its copy (a claim).
     Burned,
     /// The sink returned a 2xx response.
     WebhookDelivered,
@@ -193,6 +193,8 @@ pub struct Receipt {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     files_remain: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
+    hidden_until: Option<Timestamp>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     queue_device: Option<DeviceId>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     expiry: Vec<(PrincipalId, Outcome)>,
@@ -229,6 +231,7 @@ impl Receipt {
             wake_decision: None,
             view: None,
             files_remain: false,
+            hidden_until: None,
             queue_device: None,
             expiry: Vec::new(),
         })
@@ -248,10 +251,34 @@ impl Receipt {
         self.view
     }
 
+    /// The message is hidden and retained under the floor, not deleted (§8.1).
+    pub fn hidden_until(&self) -> Option<Timestamp> {
+        self.hidden_until
+    }
+
+    pub fn with_hidden_until(mut self, floor: Timestamp) -> Result<Self, ProtoError> {
+        if self.kind != ReceiptKind::Burned
+            || !matches!(self.subject, ReceiptSubject::Message(_))
+            || self.files_remain
+            || self.queue_device.is_some()
+            || !self.expiry.is_empty()
+            || floor <= self.observed_at
+        {
+            return Err(ProtoError::Invalid("hidden copy"));
+        }
+        self.hidden_until = Some(floor);
+        Ok(self)
+    }
+
+    /// Hidden copies cannot discharge a deletion obligation (§9.2).
+    pub fn claims_deletion(&self) -> bool {
+        self.kind == ReceiptKind::Burned && self.hidden_until.is_none()
+    }
+
     /// Except the message's files from a broker's deletion claim (§8.1). Access to them through this
     /// message has ended, but their bytes may still be kept by a duty or wait for removal.
     pub fn with_files_remaining(mut self) -> Result<Self, ProtoError> {
-        if self.kind != ReceiptKind::Burned
+        if !self.claims_deletion()
             || !matches!(self.issuer, Issuer::Broker(_))
             || !matches!(self.subject, ReceiptSubject::Message(_))
         {
@@ -268,7 +295,7 @@ impl Receipt {
 
     /// Scope a broker burn to one recipient queue, never the shared ciphertext (§8.2).
     pub fn for_queue(mut self, device: DeviceId) -> Result<Self, ProtoError> {
-        if self.kind != ReceiptKind::Burned
+        if !self.claims_deletion()
             || !matches!(self.issuer, Issuer::Broker(_))
             || !matches!(self.subject, ReceiptSubject::Message(_))
             || !self.expiry.is_empty()
@@ -286,7 +313,7 @@ impl Receipt {
 
     /// Bind the sender's per-recipient ceiling outcomes (§8.3) to a broker deletion claim.
     pub fn with_expiry(mut self, expiry: Vec<(PrincipalId, Outcome)>) -> Result<Self, ProtoError> {
-        if self.kind != ReceiptKind::Burned
+        if !self.claims_deletion()
             || !matches!(self.issuer, Issuer::Broker(_))
             || !matches!(self.subject, ReceiptSubject::Message(_))
             || self.queue_device.is_some()
@@ -410,6 +437,8 @@ impl<'de> Deserialize<'de> for Receipt {
             #[serde(default)]
             files_remain: crate::compat::Newer<bool>,
             #[serde(default)]
+            hidden_until: crate::compat::Newer<Option<Timestamp>>,
+            #[serde(default)]
             queue_device: crate::compat::Newer<Option<DeviceId>>,
             #[serde(default)]
             expiry: crate::compat::Newer<Vec<(PrincipalId, Outcome)>>,
@@ -442,6 +471,10 @@ impl<'de> Deserialize<'de> for Receipt {
         .and_then(|receipt| match fields.files_remain.0 {
             true => receipt.with_files_remaining(),
             false => Ok(receipt),
+        })
+        .and_then(|receipt| match fields.hidden_until.0 {
+            Some(floor) => receipt.with_hidden_until(floor),
+            None => Ok(receipt),
         })
         .and_then(|receipt| {
             if fields.expiry.0.is_empty() {

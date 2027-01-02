@@ -11,7 +11,7 @@ pub(super) struct Draft {
     pub compose: Compose,
     pub intent: [u8; 32],
     pub deadlines: Vec<rtk_types::Timestamp>,
-    pub copies: Vec<(rtk_types::MessageRef, usize)>,
+    pub copies: Vec<(rtk_types::MessageRef, usize, bool)>,
     pub has_attachments: bool,
 }
 
@@ -161,7 +161,9 @@ pub(super) async fn draft(
             }
             rtk_api::dto::AttachmentSource::Stored { message, index } => {
                 if preview {
-                    copies.push((message, index as usize));
+                    let sets_end =
+                        attachment.expires_at.is_some() || attachment.expires_after.is_some();
+                    copies.push((message, index as usize, sets_end));
                     continue;
                 }
                 // Its bytes have to come from the server first.

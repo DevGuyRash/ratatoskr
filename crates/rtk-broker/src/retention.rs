@@ -419,6 +419,67 @@ where
         Ok(())
     }
 
+    /// Keep the observation once, under the same fence as the eventual deletion.
+    async fn report_hidden(
+        &mut self,
+        lease: SequencerLease,
+        version: (Generation, Option<u64>),
+        target: MessageRef,
+        sender: DeviceId,
+        now: Timestamp,
+        delete_at: Timestamp,
+    ) -> BrokerResult<()> {
+        let mut tx = self.begin(lease).await?;
+        self.sync(&mut tx).await?;
+        self.require_scan_version(version)?;
+        let key = crate::delivery_outcome::key(target.seq);
+        let mut history = tx
+            .get(StateTable::Registers, key)
+            .await?
+            .as_deref()
+            .map(decode)
+            .transpose()?
+            .unwrap_or_else(|| crate::delivery_outcome::DeliveryHistory::new(target));
+        if history.burned || history.claim.is_some() || history.target != target {
+            return Ok(());
+        }
+        let signing = self.shared.keys.signing();
+        let claim = Receipt::new(
+            ReceiptKind::Burned,
+            ReceiptSubject::Message(target),
+            Issuer::Broker(rtk_proto::BrokerId::from_key(&signing.verifying_key())),
+            now,
+        )?
+        .with_hidden_until(delete_at)?;
+        let signed = Signed::sign(claim, signing)?;
+        history.claim = Some((sender, signed.clone()));
+        tx.put(StateTable::Registers, key, encode(&history)?)
+            .await?;
+        crate::reports::keep(&mut tx, sender, &[signed.clone().into()]).await?;
+        tx.commit().await?;
+        rtk_env::log::note!(
+            Change,
+            rtk_env::log::Step::Delivery,
+            "message withheld under the retention floor",
+            from = false,
+            to = true,
+            seq = target.seq
+        );
+        if let Some(owner) = self.roster.members.get(&sender) {
+            let frame = Frame::wrap(
+                0,
+                &Receipts {
+                    receipts: vec![signed],
+                },
+            )?;
+            self.shared.hub.send(
+                (owner.principal, owner.certificate.statement.device),
+                &frame,
+            );
+        }
+        Ok(())
+    }
+
     /// A handoff checks only its requested rows; maintenance visits the full retained log.
     /// Both paths use the same sequenced burn decision and journal commit (PRD §8.5).
     /// During delivery, return positions retained under a floor as headers only.
@@ -569,9 +630,17 @@ where
                     (decision, _) => {
                         // A trigger that fired inside the floor deletes at the floor (§8.3).
                         let pending = match decision {
-                            BurnDecision::Hide { cause, .. } => {
+                            BurnDecision::Hide { cause, delete_at } => {
                                 if !full_scan {
                                     hidden.insert(item.seq);
+                                }
+                                if shared.journals.mode() == crate::ServingMode::Serving
+                                    && self.undisputed(item.seq).is_ok()
+                                {
+                                    self.report_hidden(
+                                        lease, version, target, sender, now, delete_at,
+                                    )
+                                    .await?;
                                 }
                                 Some(cause)
                             }

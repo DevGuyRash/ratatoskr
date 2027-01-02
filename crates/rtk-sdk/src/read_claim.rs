@@ -143,9 +143,17 @@ impl Endpoint {
 }
 
 impl Endpoint {
-    /// Whether a view of this message still needs the principal-wide claim: it has files (§7.9) or
-    /// another device of this principal received it too, and this device holds no unused grant.
+    /// Whether the broker must grant or confirm a view before showing text (§8.4).
     pub async fn view_shared(&self, message: MessageRef) -> Result<bool> {
+        self.run(move |ctx| {
+            ctx.tx
+                .exists(kind::CO_DEVICES, &seq_key(message.space, message.seq))
+        })
+        .await
+    }
+
+    /// Each chunk request itself checks the open attempt under the broker fence.
+    pub(crate) async fn needs_file_claim(&self, message: MessageRef) -> Result<bool> {
         self.run(move |ctx| {
             let key = seq_key(message.space, message.seq);
             Ok(ctx.tx.exists(kind::CO_DEVICES, &key)?
@@ -171,6 +179,28 @@ impl crate::BrokerClient {
         if !self.endpoint.view_shared(message).await? {
             return Ok(());
         }
+        // Text after a file, or after an unused grant, has no chunk fetch to
+        // check that a sibling device hasn't already replaced this attempt.
+        let existing = self
+            .endpoint
+            .run(move |ctx| {
+                let key = seq_key(message.space, message.seq);
+                let receipt = match ctx.tx.get::<ReadClaimGrant>(GRANT, &key)? {
+                    Some(grant) => Some(grant.receipt),
+                    None => ctx
+                        .tx
+                        .get::<ReadClaims>(kind::CLAIM, &key)?
+                        .filter(|claims| claims.open_for(ctx.inner.device))
+                        .and_then(|claims| claims.views().last().cloned()),
+                };
+                let principal = ctx.principal()?;
+                Ok(receipt.map(|receipt| ReadClaimRequest { principal, receipt }))
+            })
+            .await?;
+        if let Some(request) = existing {
+            // Reissue the identical receipt only. A conflict cannot start another attempt.
+            return self.ask_view(message, request, true).await;
+        }
         match self.claim_once(message, tier).await {
             // The receipt this device kept was overtaken by a view on another one.
             Err(error) if error.outcome() == Outcome::CasConflict => {
@@ -182,6 +212,15 @@ impl crate::BrokerClient {
 
     async fn claim_once(&self, message: MessageRef, tier: WakeTier) -> Result<()> {
         let request = self.endpoint.read_claim_for(message, tier).await?;
+        self.ask_view(message, request, false).await
+    }
+
+    async fn ask_view(
+        &self,
+        message: MessageRef,
+        request: ReadClaimRequest,
+        confirming: bool,
+    ) -> Result<()> {
         let asked = request.receipt.clone();
         let answer = self
             .domain_request(
@@ -199,12 +238,34 @@ impl crate::BrokerClient {
                     return Err(Outcome::PolicyDenied.into());
                 }
                 if grant.statement.receipt == asked {
+                    if confirming {
+                        return self
+                            .endpoint
+                            .run(move |ctx| {
+                                let grant = grant.verify(&crate::succession::retention_key(
+                                    ctx,
+                                    message.space,
+                                )?)?;
+                                if grant.prior.principal() != ctx.principal()? {
+                                    return Err(Outcome::TargetMismatch.into());
+                                }
+                                rtk_env::log::note!(
+                                    Debug,
+                                    rtk_env::log::Step::Delivery,
+                                    "confirmed the current attempt before showing text",
+                                    seq = message.seq
+                                );
+                                Ok(())
+                            })
+                            .await;
+                    }
                     return self.endpoint.apply_read_claim(grant).await;
                 }
                 // The final grant belongs to another attempt. It can only close a copy.
                 self.endpoint
                     .run_changed(move |ctx| {
-                        let grant = grant.verify(&crate::sequencer::key(ctx, message.space)?)?;
+                        let grant =
+                            grant.verify(&crate::succession::retention_key(ctx, message.space)?)?;
                         let mut views = grant.prior.views().to_vec();
                         views.push(grant.receipt.clone());
                         let claims = checked_views(ctx, message, &views)?;
@@ -214,6 +275,7 @@ impl crate::BrokerClient {
                         let key = seq_key(message.space, message.seq);
                         ctx.tx.put(kind::CLAIM, &key, &claims)?;
                         ctx.tx.delete(INTENT, &key)?;
+                        ctx.tx.delete(GRANT, &key)?;
                         crate::dispatch::retire_local(
                             ctx,
                             message,
@@ -229,8 +291,31 @@ impl crate::BrokerClient {
         // are authenticated separately through the burn feed.
         if error.outcome() == Outcome::CasConflict {
             self.endpoint
-                .run_changed(move |ctx| ctx.tx.delete(INTENT, &seq_key(message.space, message.seq)))
+                .run_changed(move |ctx| {
+                    let key = seq_key(message.space, message.seq);
+                    // A late answer must never cancel a newer local attempt.
+                    if ctx.tx.get::<Signed<Receipt>>(INTENT, &key)?.as_ref() == Some(&asked) {
+                        ctx.tx.delete(INTENT, &key)?;
+                        ctx.tx.delete(GRANT, &key)?;
+                    }
+                    if confirming
+                        && let Some(views) = ctx.tx.get::<ReadClaims>(kind::CLAIM, &key)?
+                        && views.views().last() == Some(&asked)
+                    {
+                        crate::dispatch::view_unconfirmed(ctx, message)?;
+                    }
+                    rtk_env::log::note!(
+                        Refused,
+                        rtk_env::log::Step::Delivery,
+                        "the sequencer no longer grants this attempt",
+                        outcome = Outcome::CasConflict
+                    );
+                    Ok(())
+                })
                 .await?;
+            if confirming {
+                return Err(Outcome::ViewConsumedUnconfirmed.into());
+            }
         }
         Err(error)
     }
@@ -302,7 +387,7 @@ impl Endpoint {
             crate::evidence::historical_signer(ctx, ctx.inner.device, &deletion)?;
             if annotation.message_ref() != message
                 || held.header.digest()? != message.header_digest
-                || deletion.statement.kind() != ReceiptKind::Burned
+                || !deletion.statement.claims_deletion()
                 || deletion.statement.issuer() != rtk_proto::Issuer::Device(ctx.inner.device)
                 || deletion.statement.subject() != &ReceiptSubject::Message(message)
                 || !checked_views(ctx, message, views)?.consumed()
