@@ -4,6 +4,8 @@
 mod common;
 #[path = "../../rtk-sdk/tests/common/gifts.rs"]
 mod gifts;
+#[path = "../../rtk-sdk/tests/common/retry.rs"]
+mod retry;
 
 use common::{Member, Pki, WAIT, close_broker_client, eventually, introduce, join};
 use rtk_api::{Operation, Request, dto::*, ops};
@@ -1550,9 +1552,7 @@ async fn reputation_inputs_keep_signed_responses_and_burned_evidence_remains_an_
     close_broker_client(team.b).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn progress_renews_only_the_current_claim_holders_request() {
-    let team = Team::new().await;
+async fn claimed_request(team: &Team) -> RequestId {
     let capability = team
         .alice
         .endpoint
@@ -1604,6 +1604,60 @@ async fn progress_renews_only_the_current_claim_holders_request() {
             >= seq
     })
     .await;
+    request
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn redrive_returns_the_same_request_to_the_handler_after_quarantine() {
+    let team = Team::new().await;
+    retry::set_retry_policy(&team.bob, rtk_delivery::RetryPolicy::webhook(4, 1).unwrap());
+    let request = claimed_request(&team).await;
+    let input = RequestRef {
+        space: team.space,
+        request,
+    };
+    let handler = &team.bob.endpoint;
+    let first = handler.next_dispatch().await.unwrap().unwrap().message;
+    let row = handler
+        .report_handling(team.space, request, Generation(1), Some(Outcome::Failed))
+        .await
+        .unwrap();
+    assert_eq!(row.state(), rtk_delivery::DeliveryState::Quarantined);
+    for endpoint in [&team.alice.endpoint, handler] {
+        eventually(endpoint, || async {
+            endpoint
+                .request_snapshot(team.space, request)
+                .await
+                .unwrap()
+                .unwrap()
+                .state
+                == rtk_delivery::RequestState::OperationallyClosed
+        })
+        .await;
+    }
+    assert!(handler.next_dispatch().await.unwrap().is_none());
+    let b = Socket::start(handler.clone(), team.b.clone(), &team.pki).await;
+    let reopened = completed(b.call::<ops::RequestRedrive>(&input).await);
+    assert_eq!(reopened.request, request);
+    assert!(matches!(reopened.state, RequestStateView::Submitted));
+    assert_eq!(
+        handler.next_dispatch().await.unwrap().unwrap().message,
+        first
+    );
+    let row = handler
+        .report_handling(team.space, request, Generation(1), None)
+        .await
+        .unwrap();
+    assert_eq!(row.state(), rtk_delivery::DeliveryState::Handled);
+    b.close().await;
+    close_broker_client(team.a).await;
+    close_broker_client(team.b).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn progress_renews_only_the_current_claim_holders_request() {
+    let team = Team::new().await;
+    let request = claimed_request(&team).await;
     let (a, b) = team.sockets().await;
     // The request is known and claimed. It must not be redriven while it is live.
     refused(
