@@ -127,6 +127,10 @@ pub enum HistoryGap {
     )]
     Rules { position: u64 },
     #[error(
+        "{changes} changes of this conversation's rules came after the point that everybody has. This device keeps the rules from before {kept} changes, so it can no longer tell which rules held at that point. That is the reason why the conversation cannot go on from there. Start a new conversation and keep this one to read."
+    )]
+    TooManyChanges { changes: usize, kept: usize },
+    #[error(
         "This device knows of a change at position {position} that takes something away, and the comparison leaves it out. Run the history step on this device too, and give its text to whoever compares, together with the voters' texts."
     )]
     Later { position: u64 },
@@ -161,6 +165,7 @@ impl rtk_types::HasOutcome for HistoryGap {
             Self::LeftOut => Outcome::NotAdmitted,
             Self::Withdrawn | Self::NewDevice { .. } => Outcome::PolicyDenied,
             Self::Bridge => Outcome::CapabilityAbsent,
+            Self::TooManyChanges { .. } => Outcome::Fenced,
             Self::Rules { .. } => Outcome::PolicyInputStale,
             Self::Later { .. } => Outcome::DependencyMissing,
             Self::Different { .. } => Outcome::HeaderMismatch,

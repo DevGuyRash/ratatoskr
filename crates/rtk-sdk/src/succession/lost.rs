@@ -242,6 +242,7 @@ pub(super) fn told(ctx: &Ctx<'_>, plan: &Plan) -> Result<Option<String>> {
     };
     let mut text = losses.to_string();
     text.push_str(&changes(&plan.later));
+    text.push_str(&unheard(&plan.unheard));
     if let Some(active) = fresh::live(ctx.tx, plan.destination)?
         && active
             .receipt
@@ -260,6 +261,18 @@ pub(super) fn told(ctx: &Ctx<'_>, plan: &Plan) -> Result<Option<String>> {
         ));
     }
     Ok(Some(text))
+}
+
+/// Who was not heard, and what that means for the others.
+pub(crate) fn unheard(people: &BTreeSet<PrincipalId>) -> String {
+    if people.is_empty() {
+        return String::new();
+    }
+    let names: Vec<_> = people.iter().map(ToString::to_string).collect();
+    format!(
+        " Not heard: {}. Nobody waits for them. If one of them later shows a change that takes something away, it still counts in the new conversation.",
+        names.join(", ")
+    )
 }
 
 /// The changes after the agreed point, in the order in which they count.

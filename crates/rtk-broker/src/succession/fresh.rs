@@ -150,6 +150,10 @@ pub struct Plan {
     /// members know it, and [`Plan::rules`] commits to it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub later: Vec<LaterChange>,
+    /// Who was in the space and did not say which later changes they know of. Nobody waits for
+    /// them. Members only, like `later`.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub unheard: BTreeSet<PrincipalId>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -492,6 +496,7 @@ impl Comparison {
             fork: self.fork,
             lost: None,
             later: Vec::new(),
+            unheard: BTreeSet::new(),
         })
     }
 }
@@ -821,6 +826,7 @@ impl Plan {
         // The operator checks agreements without ever seeing the changes, to which `rules` commits.
         let mut plan = self.clone();
         plan.later.clear();
+        plan.unheard.clear();
         Ok(tagged_digest("ratatoskr.succession.participants/1", &plan)?)
     }
 

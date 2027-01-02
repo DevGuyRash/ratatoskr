@@ -303,8 +303,10 @@ pub(super) fn unclear(ctx: &Ctx<'_>, source: SpaceId, seq: Seq) -> Result<Option
 }
 
 /// What came after the agreed position, for a space that goes on without its stores.
+#[derive(Default)]
 struct After {
     shown: Vec<LaterChange>,
+    unheard: BTreeSet<PrincipalId>,
     later: Vec<past::Later>,
 }
 
@@ -327,7 +329,11 @@ fn after(
     let shown = past::shown(&known, devices);
     let later: Vec<_> = known.into_iter().map(|(later, _)| later).collect();
     past::complete(ctx, source, at, &later)?;
-    Ok(Some(After { shown, later }))
+    Ok(Some(After {
+        shown,
+        unheard: past::unheard(devices, accounts),
+        later,
+    }))
 }
 
 /// The same list again from a certificate that was checked before.
@@ -391,7 +397,8 @@ fn examine(ctx: &mut Ctx<'_>, review: &FreshDraft) -> Result<(Plan, Option<Signe
         )
         .map_err(refused)?;
     plan.lost = offer.losses();
-    plan.later = after.map(|after| after.shown).unwrap_or_default();
+    let After { shown, unheard, .. } = after.unwrap_or_default();
+    (plan.later, plan.unheard) = (shown, unheard);
     if space::find(ctx.tx, plan.destination)?.is_some() {
         return Err(Outcome::CasConflict.into());
     }
@@ -448,7 +455,8 @@ fn checked(
         (at, later.unwrap_or_default()),
     )?;
     let terms = rules::derive(ctx, source, at, &plan.members, later)?;
-    plan.later = after.map(|after| after.shown).unwrap_or_default();
+    let After { shown, unheard, .. } = after.unwrap_or_default();
+    (plan.later, plan.unheard) = (shown, unheard);
     if terms.digest()? != plan.rules
         || terms.organizer != plan.organizer
         || here.history.settings != plan.settings
@@ -479,8 +487,8 @@ impl Endpoint {
             let Some(lost) = &offer.statement.lost else {
                 return Ok(None);
             };
+            // Also long after the offer, and for somebody whom nobody waited for.
             let here = local(ctx, &offer, None)?;
-            fresh(ctx, &offer.statement)?;
             let record = space::load(ctx.tx, source)?;
             let changes = past::later(
                 ctx,

@@ -317,6 +317,7 @@ async fn recover(
             crate::api::completed(
                 operation,
                 SpaceRecoverResult {
+                    changes: Vec::new(),
                     voters: vec![],
                     space,
                     proposal: None,
@@ -329,6 +330,7 @@ async fn recover(
             crate::api::completed(
                 operation,
                 SpaceRecoverResult {
+                    changes: Vec::new(),
                     voters: vec![],
                     space,
                     proposal: None,
@@ -348,6 +350,7 @@ async fn recover(
             crate::api::completed(
                 operation,
                 SpaceRecoverResult {
+                    changes: Vec::new(),
                     voters: vec![],
                     space,
                     proposal: None,
@@ -378,6 +381,7 @@ async fn recover(
             crate::api::completed(
                 operation,
                 SpaceRecoverResult {
+                    changes: Vec::new(),
                     voters: report
                         .statement
                         .proposal
@@ -392,6 +396,51 @@ async fn recover(
                 },
             )
         }
+        SpaceRecoverRequest::Missed { offer } => {
+            let offer: rtk_proto::Signed<rtk_broker::succession::Offer> = parse(
+                &offer,
+                "Give the signed offer that the others went on with.",
+            )?;
+            let space = offer.statement.proposal.space;
+            let account = endpoint
+                .later_changes(offer)
+                .await
+                .map_err(fresh_error)?
+                .ok_or_else(|| {
+                    Error::refused(
+                        Outcome::CapabilityAbsent,
+                        "This offer comes from a server that had the old stores, so no change is missing there.",
+                    )
+                })?;
+            crate::api::completed(
+                operation,
+                SpaceRecoverResult {
+                    changes: Vec::new(),
+                    voters: vec![],
+                    space,
+                    proposal: None,
+                    handovers: handovers(vec![(runtime.principal(), account)])?,
+                },
+            )
+        }
+        SpaceRecoverRequest::TakeMissed {
+            space,
+            changes,
+            accept,
+        } => {
+            let account = parse(&changes, "Give the text from the missed step.")?;
+            let changes = take_missed(runtime, space, account, accept).await?;
+            crate::api::completed(
+                operation,
+                SpaceRecoverResult {
+                    changes,
+                    voters: vec![],
+                    space,
+                    proposal: None,
+                    handovers: Vec::new(),
+                },
+            )
+        }
         SpaceRecoverRequest::History { offer } => {
             runtime.require_succession_route()?;
             let offer: rtk_proto::Signed<rtk_broker::succession::Offer> =
@@ -403,7 +452,7 @@ async fn recover(
                 .map_err(fresh_error)?;
             let history = match endpoint.succession_history(offer).await {
                 Ok(history) => Some(history),
-                // After a loss a member without a vote still says which changes it knows of.
+                // After a loss a member without a vote says which changes it knows of as well.
                 Err(e) if later.is_some() && e.outcome() == Outcome::PolicyDenied => None,
                 Err(e) => return Err(fresh_error(e)),
             };
@@ -415,6 +464,7 @@ async fn recover(
             crate::api::completed(
                 operation,
                 SpaceRecoverResult {
+                    changes: Vec::new(),
                     voters: vec![],
                     space,
                     proposal: None,
@@ -472,6 +522,7 @@ async fn recover(
                 return crate::api::completed(
                     operation,
                     SpaceRecoverResult {
+                        changes: Vec::new(),
                         voters: vec![],
                         space: plan.destination,
                         proposal: None,
@@ -494,6 +545,7 @@ async fn recover(
             crate::api::completed(
                 operation,
                 SpaceRecoverResult {
+                    changes: Vec::new(),
                     voters: vec![],
                     space: plan.destination,
                     proposal,
@@ -515,6 +567,7 @@ async fn recover(
             crate::api::completed(
                 operation,
                 SpaceRecoverResult {
+                    changes: Vec::new(),
                     voters: vec![],
                     space: plan.destination,
                     proposal: None,
@@ -527,6 +580,7 @@ async fn recover(
             crate::api::completed(
                 operation,
                 SpaceRecoverResult {
+                    changes: Vec::new(),
                     voters: vec![],
                     space: plan.destination,
                     proposal: None,
@@ -551,6 +605,7 @@ async fn recover(
             crate::api::completed(
                 operation,
                 SpaceRecoverResult {
+                    changes: Vec::new(),
                     voters: vec![],
                     space: plan.destination,
                     proposal,
@@ -621,6 +676,7 @@ async fn recover(
             crate::api::completed(
                 operation,
                 SpaceRecoverResult {
+                    changes: Vec::new(),
                     voters: vec![],
                     space,
                     proposal: None,
@@ -663,6 +719,7 @@ async fn recover(
                 return crate::api::completed(
                     operation,
                     SpaceRecoverResult {
+                        changes: Vec::new(),
                         voters: vec![],
                         space,
                         proposal: None,
@@ -742,6 +799,7 @@ async fn recover(
             crate::api::completed(
                 operation,
                 SpaceRecoverResult {
+                    changes: Vec::new(),
                     voters: vec![],
                     space,
                     proposal: None,
@@ -780,6 +838,7 @@ async fn recover(
             crate::api::completed(
                 operation,
                 SpaceRecoverResult {
+                    changes: Vec::new(),
                     voters: vec![],
                     space: plan.destination,
                     proposal: None,
@@ -797,6 +856,7 @@ async fn recover(
             crate::api::completed(
                 operation,
                 SpaceRecoverResult {
+                    changes: Vec::new(),
                     voters: vec![],
                     space,
                     proposal: None,
@@ -833,6 +893,7 @@ async fn recover(
             crate::api::completed(
                 operation,
                 SpaceRecoverResult {
+                    changes: Vec::new(),
                     voters: vec![],
                     space,
                     proposal: None,
@@ -856,6 +917,7 @@ async fn recover(
             crate::api::completed(
                 operation,
                 SpaceRecoverResult {
+                    changes: Vec::new(),
                     voters,
                     space,
                     proposal: None,
@@ -877,6 +939,7 @@ async fn recover(
             crate::api::completed(
                 operation,
                 SpaceRecoverResult {
+                    changes: Vec::new(),
                     voters,
                     space,
                     proposal: None,
@@ -902,6 +965,7 @@ async fn recover(
             crate::api::completed(
                 operation,
                 SpaceRecoverResult {
+                    changes: Vec::new(),
                     voters: vec![],
                     space,
                     proposal: None,
@@ -926,6 +990,7 @@ async fn recover(
             crate::api::completed(
                 operation,
                 SpaceRecoverResult {
+                    changes: Vec::new(),
                     voters: vec![],
                     space,
                     proposal: None,
@@ -993,6 +1058,7 @@ async fn recover(
             crate::api::completed(
                 operation,
                 SpaceRecoverResult {
+                    changes: Vec::new(),
                     voters: vec![],
                     space: proposed.plan.destination,
                     proposal: Some(proposed.proposal),
@@ -1013,6 +1079,7 @@ async fn recover(
             crate::api::completed(
                 operation,
                 SpaceRecoverResult {
+                    changes: Vec::new(),
                     voters: vec![],
                     space,
                     proposal: None,
@@ -1033,6 +1100,7 @@ async fn recover(
             crate::api::completed(
                 operation,
                 SpaceRecoverResult {
+                    changes: Vec::new(),
                     voters: vec![],
                     space,
                     proposal: None,
@@ -1049,6 +1117,7 @@ async fn recover(
             crate::api::completed(
                 operation,
                 SpaceRecoverResult {
+                    changes: Vec::new(),
                     voters: vec![],
                     space,
                     proposal: None,
@@ -1233,6 +1302,83 @@ fn voters(statement: &rtk_delivery::SuccessionStatement) -> Vec<rtk_types::Princ
         .iter()
         .flat_map(|s| s.voters.iter().copied())
         .collect()
+}
+
+/// Put into `space` what a late list takes away, one ordinary change after another, and say what
+/// became of each.
+async fn take_missed(
+    runtime: &EndpointRuntime,
+    space: rtk_types::SpaceId,
+    account: rtk_proto::Signed<rtk_broker::succession::fresh::LaterChanges>,
+    accept: bool,
+) -> Result<Vec<String>> {
+    let endpoint = runtime.endpoint();
+    let known = endpoint
+        .learn_late(space, account, accept)
+        .await
+        .map_err(fresh_error)?;
+    let mut said: Vec<_> = known
+        .iter()
+        .map(|change| {
+            let fate = if change.applied && accept {
+                "takes something away and counts here"
+            } else if change.applied {
+                "takes something away. It counts here once you accept it"
+            } else {
+                "does not come along. An administrator can make it again"
+            };
+            let from: Vec<_> = change.known_to.iter().map(ToString::to_string).collect();
+            format!(
+                "Position {}, {}, says {}: {fate}.",
+                change.position.0,
+                change.text,
+                from.join(", ")
+            )
+        })
+        .collect();
+    if !accept {
+        return Ok(said);
+    }
+    let client = runtime.sequencer_for(space).await?;
+    let mut before = Vec::new();
+    loop {
+        let list = endpoint.take_late(space).await.map_err(domain)?;
+        let Some((text, step)) = list.queued else {
+            said.extend(list.refused.into_iter().map(|text| {
+                format!("Not made yet: {text}. Somebody with the right to do it has to run this step too.")
+            }));
+            return Ok(said);
+        };
+        client.flush();
+        let wait = std::time::Duration::from_secs(30);
+        let seq = match step {
+            rtk_sdk::LateStep::Commit(id) => endpoint.commit_native_change(&client, id).await,
+            rtk_sdk::LateStep::Message(id) => client.wait_accepted(id, wait).await,
+        }
+        .map_err(domain)?;
+        // The next comparison needs this change in the rules held here.
+        let applied = async {
+            while endpoint.space_info(space).await.map_err(domain)?.cursor < seq {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            Ok::<_, Error>(())
+        };
+        tokio::time::timeout(wait, applied).await.map_err(|_| {
+            Error::refused(
+                Outcome::OutcomeUnknown { reason: None },
+                "The change was accepted, but this device has not received it yet. Repeat this step once it is connected.",
+            )
+        })??;
+        // An accepted change that left everything as it was would be asked for without end.
+        if before.iter().filter(|made| **made == text).count() >= 16 {
+            return Err(Error::refused(
+                Outcome::CasConflict,
+                "A restriction was accepted and still does not show in the rules. Look at the space before you repeat this step.",
+            ));
+        }
+        said.push(format!("Made here: {text}."));
+        before.push(text);
+    }
 }
 
 /// What one member's device gives to a comparison: its history if it has a vote, and after a loss

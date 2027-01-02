@@ -186,6 +186,18 @@ pub enum SpaceRecoverRequest {
         #[schemars(with = "Option<Via<Seq>>")]
         through: Option<Seq>,
     },
+    /// Say which later rule changes this device knows of. It also works after the others went on
+    /// without their old server's stores, for somebody they did not wait for.
+    Missed { offer: String },
+    /// Read such a list for the new space. Only its sender vouches for it. With `accept`, what
+    /// takes something away counts there too.
+    TakeMissed {
+        #[schemars(with = "Via<SpaceId>")]
+        space: SpaceId,
+        changes: String,
+        #[serde(default)]
+        accept: bool,
+    },
     /// Sign the continuous history checked here for the chosen operator's inspection.
     History { offer: String },
     /// Without agreements, return a draft. With every agreement, review and vote.
@@ -333,6 +345,9 @@ pub struct SpaceRecoverResult {
     #[schemars(with = "Option<Via<ProposalId>>")]
     pub proposal: Option<ProposalId>,
     pub handovers: Vec<RecoveryHandover>,
+    /// Changes from after the common history, and what became of each in the new space.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changes: Vec<String>,
 }
 
 /// Text to carry to one member, outside the contradicted space.

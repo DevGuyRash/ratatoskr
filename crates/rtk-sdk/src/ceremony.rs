@@ -707,8 +707,9 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
             match crate::succession::Losses::of(plan) {
                 Some(losses) => {
                     text.push_str(&format!(
-                        "{losses}{}\nIf the old server was also {}'s home server, the operator of broker {} vouches for that person's device in its place, and only for a device that was already in this conversation at the agreed point.\n",
+                        "{losses}{}{}\nIf the old server was also {}'s home server, the operator of broker {} vouches for that person's device in its place, and only for a device that was already in this conversation at the agreed point.\n",
                         crate::succession::changes(&plan.later),
+                        crate::succession::unheard(&plan.unheard),
                         plan.organizer,
                         hex(plan.statement.new_broker.as_bytes()),
                     ));

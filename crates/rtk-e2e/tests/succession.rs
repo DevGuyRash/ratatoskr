@@ -2959,6 +2959,8 @@ async fn one_sided_changes() {
         "{plan:?}"
     );
     assert!(plan.later.iter().all(|change| change.position > agreed));
+    // Nobody waited for the third person, and everybody is told so.
+    assert_eq!(plan.unheard, [c.member.principal].into());
 }
 
 async fn temporary_administrator(expire_before_transfer: bool) {

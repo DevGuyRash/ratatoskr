@@ -3,10 +3,12 @@
 //! never switches routes. The successor must first acknowledge the joint decision.
 
 mod fresh;
+mod late;
 mod lost;
 pub(crate) mod past;
+pub use late::{LateList, LateStep};
 pub use lost::Losses;
-pub(crate) use lost::changes;
+pub(crate) use lost::{changes, unheard};
 pub(crate) mod retirement;
 pub(crate) use fresh::{
     ARCHIVE, agreed_add, agreed_snapshot, consume, handover, invited, opened_with, read_prefix,

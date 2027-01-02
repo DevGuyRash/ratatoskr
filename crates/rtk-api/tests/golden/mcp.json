@@ -37060,6 +37060,50 @@
             },
             {
               "additionalProperties": false,
+              "description": "Say which later rule changes this device knows of. It also works after the others went on\nwithout their old server's stores, for somebody they did not wait for.",
+              "properties": {
+                "offer": {
+                  "type": "string"
+                },
+                "step": {
+                  "const": "missed",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "step",
+                "offer"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "Read such a list for the new space. Only its sender vouches for it. With `accept`, what\ntakes something away counts there too.",
+              "properties": {
+                "accept": {
+                  "default": false,
+                  "type": "boolean"
+                },
+                "changes": {
+                  "type": "string"
+                },
+                "space": {
+                  "$ref": "#/$defs/SpaceId"
+                },
+                "step": {
+                  "const": "take-missed",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "step",
+                "space",
+                "changes"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
               "description": "Sign the continuous history checked here for the chosen operator's inspection.",
               "properties": {
                 "offer": {
@@ -37680,6 +37724,50 @@
             "step",
             "space",
             "server"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Say which later rule changes this device knows of. It also works after the others went on\nwithout their old server's stores, for somebody they did not wait for.",
+          "properties": {
+            "offer": {
+              "type": "string"
+            },
+            "step": {
+              "const": "missed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "step",
+            "offer"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Read such a list for the new space. Only its sender vouches for it. With `accept`, what\ntakes something away counts there too.",
+          "properties": {
+            "accept": {
+              "default": false,
+              "type": "boolean"
+            },
+            "changes": {
+              "type": "string"
+            },
+            "space": {
+              "$ref": "#/$defs/SpaceId"
+            },
+            "step": {
+              "const": "take-missed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "step",
+            "space",
+            "changes"
           ],
           "type": "object"
         },

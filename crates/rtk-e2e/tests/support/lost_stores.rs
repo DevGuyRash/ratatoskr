@@ -59,6 +59,300 @@ fn handed(reply: &Value) -> Value {
     text.clone()
 }
 
+/// One person who takes part, with the key that answers for them on another device.
+type Voter<'a> = (&'a Daemon, &'a rtk_crypto::SigningKey, rtk_types::DeviceId);
+
+/// Both people compare `offer` with their own copies, agree to what is lost and go on in a new
+/// conversation at the server of `config`, which runs afterwards.
+async fn agree_and_open(
+    env: &Env,
+    config: &str,
+    pair: &[Voter<'_>; 2],
+    name: &str,
+    offer: &Value,
+    agreed: rtk_types::Seq,
+    journal: bool,
+) -> (String, Process) {
+    let [(a, ..), (b, ..)] = *pair;
+    let agreed = agreed.0;
+    let file = env.path("agreements.json");
+    // Each compares the operator's offer with the own copy, and both agree to what is lost.
+    let history = json!({"step": "history", "offer": offer["offer"]});
+    let reports = [
+        handed(&recovery_step(a, history.clone()).await),
+        handed(&recovery_step(b, history).await),
+    ];
+    let appoint = json!({"step": "appoint", "offer": offer["offer"], "reports": reports});
+    let draft = recovery_step(a, appoint.clone()).await;
+    let agree = json!({"step": "agree", "certificate": handed(&draft)});
+    let next = draft["result"]["space"].clone();
+    assert_ne!(next, name);
+    let mut agreements = Vec::new();
+    for (person, key, device) in *pair {
+        let asked = recovery_step(person, agree.clone()).await;
+        let words = separated(person, key, device, &asked["result"]["proposal"]).await;
+        for loss in [
+            "gone with everything it stored",
+            "Files:",
+            "Messages:",
+            "Deletions:",
+            "Spending limits start at zero",
+            "Outside actions that were still running count as unknown",
+            if journal {
+                "own record was still readable"
+            } else {
+                "own record could not be read"
+            },
+        ] {
+            assert!(words.contains(loss), "{loss}: {words}");
+        }
+        assert!(
+            !words.contains("Existing budget balances remain"),
+            "{words}"
+        );
+        agreements.push(handed(&recovery_step(person, agree.clone()).await));
+    }
+    let mut votes = Vec::new();
+    for (person, key, device) in *pair {
+        let mut ask = appoint.clone();
+        ask["agreements"] = json!(agreements);
+        let asked = recovery_step(person, ask.clone()).await;
+        let words = separated(person, key, device, &asked["result"]["proposal"]).await;
+        assert!(
+            words.contains(&format!("common history through {agreed}")),
+            "{words}"
+        );
+        votes.push(handed(&recovery_step(person, ask).await));
+    }
+    let certify = json!({"step": "certify", "offer": offer["offer"], "ballots": votes});
+    let certificate = handed(&recovery_step(a, certify).await);
+    let assemble =
+        json!({"step": "assemble", "certificate": certificate, "agreements": agreements});
+    let full = recovery_step(a, assemble.clone()).await;
+    handed(&full);
+    handed(&recovery_step(b, assemble).await);
+    fs::write(&file, json!({"reply": full}).to_string()).unwrap();
+    let agreements = [
+        "succession",
+        "--config",
+        config,
+        "--agreements",
+        file.to_str().unwrap(),
+    ];
+    let accepted = operator(a, &agreements).await;
+    assert_eq!(accepted["agreed_destination"], next, "{accepted}");
+
+    let letters = recovery_step(a, json!({"step": "invitations", "space": next})).await;
+    let consent = json!({"step": "consent", "invitation": handed(&letters)});
+    let answer = handed(&recovery_step(b, consent).await);
+    // The organizer's own home was the lost server, so without the operator's check nothing opens.
+    let bare = recovery_step(a, json!({"step": "opening", "space": next})).await;
+    assert_ne!(bare["status"], "completed", "{bare}");
+    let opening = json!({"step": "opening", "space": next, "work": accepted["work"]});
+    let opening = recovery_step(a, opening).await;
+    handed(&opening);
+    let opened = env.path("opening.json");
+    fs::write(&opened, json!({"reply": opening}).to_string()).unwrap();
+    let open = [
+        "succession",
+        "--config",
+        config,
+        "--open",
+        opened.to_str().unwrap(),
+    ];
+    // Every stop leaves something that the same command finishes.
+    let program = binary("rtk-cli", "rtk").await;
+    for point in [
+        "succession.lost_sealed",
+        "succession.lost_policy",
+        "succession.fresh_fence",
+        "succession.fresh_policy",
+        "succession.fresh_roster",
+    ] {
+        let cut = tokio::process::Command::from(rtk_testkit::crash_command(&program))
+            .args(["--json", "operator"])
+            .args(open)
+            .env("RTK_FAILPOINTS", format!("{point}=crash"))
+            .output()
+            .await
+            .unwrap();
+        let said = String::from_utf8_lossy(&cut.stderr);
+        assert!(!cut.status.success(), "{point} unexpectedly completed");
+        assert!(
+            said.contains(&format!("rtk failpoint {point}: crash")),
+            "{point}: {said}"
+        );
+    }
+    let ready = operator(a, &open).await;
+    assert_eq!(ready["source"], name, "{ready}");
+    assert_eq!(ready["space"], next);
+
+    let activate = json!({"step": "activate", "receipt": ready["receipt"]});
+    let started = recovery_step(a, activate).await;
+    assert_eq!(started["result"]["space"], next, "{started}");
+    let (new, _, mode) =
+        Process::broker(Path::new(config), &env.path("captures"), None, false).await;
+    assert_eq!(mode, "Serving");
+    let admit = json!({"step": "admit", "offer": answer, "work": accepted["work"]});
+    let mut welcome = Value::Null;
+    until("the other member is added", async || {
+        welcome = recovery_step(a, admit.clone()).await;
+        welcome["status"] == "completed"
+    })
+    .await;
+    let enter = json!({"step": "enter", "receipt": ready["receipt"], "welcome": handed(&welcome)});
+    let joined = recovery_step(b, enter).await;
+    assert_eq!(joined["result"]["space"], next, "{joined}");
+    (next.as_str().unwrap().to_owned(), new)
+}
+
+/// The operator of `config` takes what the first person's device knows of the lost space.
+async fn take_report(
+    env: &Env,
+    config: &str,
+    a: &Daemon,
+    space: rtk_types::SpaceId,
+    key: &Value,
+) -> Value {
+    let report = recovery_step(a, json!({"step": "rebuild", "space": space, "server": key})).await;
+    handed(&report);
+    let file = env.path("report.json");
+    fs::write(&file, json!({"reply": report}).to_string()).unwrap();
+    let file = file.to_str().unwrap();
+    operator(
+        a,
+        &["rebuild", "--config", config, "--report", file, "--accept"],
+    )
+    .await
+}
+
+/// Two of three administrators don't wait for the third, who is away and alone knows of a stop.
+/// It counts in the new conversation once somebody there has read and accepted it (PRD §18.4).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_that_only_an_absent_member_knew_still_counts_afterwards() {
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let (people, mut old, remote) = provisioned::moderated_team(&env, &[""; 3], 0).await;
+    let [mut c, mut a, mut b]: [Daemon; 3] = people.try_into().unwrap_or_else(|_| panic!("three"));
+    let ka = provisioned::device_key(&mut a).await;
+    let kb = provisioned::device_key(&mut b).await;
+    let (alice, bob) = (up(&a, &remote).await, up(&b, &remote).await);
+    let absent = up(&c, &remote).await.principal;
+    let space = super::succession::group(&c).await;
+    super::succession::join_group(&c, &a, space).await;
+    super::succession::join_group(&c, &b, space).await;
+    let name = &space.to_string();
+    let role = json!({"space": space, "role": "deputies", "if_generation": 0, "rights": ["space:admin"],
+        "constraints": [], "holders": [alice.principal, bob.principal], "parents": [], "expires": null,
+        "reason": "backup administrators"});
+    let (_, result) = c
+        .cli(&["role", "create", "--args", &role.to_string()], None)
+        .await;
+    assert_eq!(result["reply"]["outcome"], "durably-queued", "{result}");
+    for principal in [alice.principal, bob.principal] {
+        let query = json!({"space": space, "principal": principal}).to_string();
+        until("the deputies have authority", async || {
+            c.cli(&["authority", "get", "--args", &query], None).await.1["reply"]["result"]["rights"]
+                .as_array()
+                .is_some_and(|rights| rights.contains(&json!("space:admin")))
+        })
+        .await;
+    }
+    let former = env.path("provisioned-broker");
+    let config = elsewhere(&env, &former, &remote).await;
+    let config = config.to_str().unwrap();
+    let candidate = operator(&a, &["succession", "--config", config]).await;
+    let id = candidate["broker"].as_str().unwrap();
+    done(&c, &["space", "successors", name, "--name", id]).await;
+    for person in [&a, &b] {
+        until("everybody knows the plan", async || {
+            person.cli(&["space", "successors", name], None).await.1["reply"]["result"]["successors"]
+                .as_array()
+                .is_some_and(|list| list.iter().any(|s| s["broker"] == id))
+        })
+        .await;
+    }
+    send_after_growth(&a, &ka, alice.device, name, "agreed stretch").await;
+    receives(&b, "agreed stretch").await;
+    receives(&c, "agreed stretch").await;
+    let agreed = dropbox::search(&b, space, "agreed stretch").await[0].message;
+    drop(a.process.take());
+    drop(b.process.take());
+
+    // Nobody else is there when the third person stops somebody's work, and then goes away too.
+    let stop = json!({"space": space, "control": "pause-dispatch",
+        "scope": {"principal": bob.principal}, "raised": true});
+    let listed = json!({"space": space}).to_string();
+    let stopped = async |person: &Daemon, listed: &str| {
+        person
+            .cli(&["andon", "list", "--args", listed], None)
+            .await
+            .1["reply"]["result"]["andons"]
+            .as_array()
+            .is_some_and(|list| {
+                list.iter().any(|stop| {
+                    stop["scope"] == json!({"principal": bob.principal})
+                        && stop["pause_dispatch"] == true
+                })
+            })
+    };
+    done(&c, &["andon", "--args", &stop.to_string()]).await;
+    until("the stop is in force", async || stopped(&c, &listed).await).await;
+    drop(c.process.take());
+    old.signal(nix::sys::signal::Signal::SIGKILL);
+    assert!(!old.wait().await.success());
+    drop(old);
+    let stores = Stores::main(&env);
+    for file in [&stores.primary, &stores.evidence, &stores.authority] {
+        fs::remove_file(env.path(file)).unwrap();
+    }
+    fs::remove_file(former.join("broker.seed")).unwrap();
+    a.restart().await;
+    b.restart().await;
+
+    let offer = take_report(&env, config, &a, space, &candidate["key"]).await;
+    let pair = [(&a, &ka, alice.device), (&b, &kb, bob.device)];
+    let (next, _new) = agree_and_open(&env, config, &pair, name, &offer, agreed.seq, false).await;
+    let there = json!({"space": next}).to_string();
+    assert!(
+        !stopped(&a, &there).await,
+        "nobody has told of the stop yet"
+    );
+    let view = done(&a, &["space", "recovery", &next]).await;
+    let lost = view["recovered_from"]["lost"].as_str().unwrap();
+    assert!(lost.contains(&format!("Not heard: {absent}")), "{view}");
+
+    c.restart().await;
+    let missed = recovery_step(&c, json!({"step": "missed", "offer": offer["offer"]})).await;
+    let mut take = json!({"step": "take-missed", "space": next, "changes": handed(&missed)});
+    // Only one signature stands behind it, so reading it changes nothing.
+    let shown = recovery_step(&a, take.clone()).await;
+    let text = shown["result"]["changes"].to_string();
+    let claim = format!("a stop of {}'s work", bob.principal);
+    assert!(
+        text.contains(&claim) && text.contains(&absent.to_string()),
+        "{shown}"
+    );
+    assert!(text.contains("once you accept it"), "{shown}");
+    assert!(!stopped(&a, &there).await, "{shown}");
+    take["accept"] = json!(true);
+    let made = recovery_step(&a, take.clone()).await;
+    let text = made["result"]["changes"].to_string();
+    assert!(text.contains(&format!("Made here: {claim}")), "{made}");
+    for person in [&a, &b] {
+        until("the stop counts for everybody", async || {
+            stopped(person, &there).await
+        })
+        .await;
+    }
+    // A second time there is nothing left to do.
+    let again = recovery_step(&a, take).await;
+    assert_eq!(again["status"], "completed", "{again}");
+    assert!(
+        !again["result"]["changes"].to_string().contains("Made here"),
+        "{again}"
+    );
+}
+
 async fn goes_on(journal: bool) {
     let env = Env::new(Backend::Sqlite).await.unwrap();
     let (people, mut old, remote) = provisioned::direct_pair(&env).await;
@@ -162,140 +456,15 @@ async fn goes_on(journal: bool) {
         assert!(offer["found"].is_null(), "{offer}");
     }
 
-    // Each compares the operator's offer with the own copy, and both agree to what is lost.
-    let history = json!({"step": "history", "offer": offer["offer"]});
-    let reports = [
-        handed(&recovery_step(&a, history.clone()).await),
-        handed(&recovery_step(&b, history).await),
-    ];
-    let appoint = json!({"step": "appoint", "offer": offer["offer"], "reports": reports});
-    let draft = recovery_step(&a, appoint.clone()).await;
-    let agree = json!({"step": "agree", "certificate": handed(&draft)});
-    let next = draft["result"]["space"].clone();
-    assert_ne!(next, name);
-    let mut agreements = Vec::new();
-    for (person, key, device) in [(&a, &ka, alice.device), (&b, &kb, bob.device)] {
-        let asked = recovery_step(person, agree.clone()).await;
-        let words = separated(person, key, device, &asked["result"]["proposal"]).await;
-        for loss in [
-            "gone with everything it stored",
-            "Files:",
-            "Messages:",
-            "Deletions:",
-            "Spending limits start at zero",
-            "Outside actions that were still running count as unknown",
-            if journal {
-                "own record was still readable"
-            } else {
-                "own record could not be read"
-            },
-        ] {
-            assert!(words.contains(loss), "{loss}: {words}");
-        }
-        assert!(
-            !words.contains("Existing budget balances remain"),
-            "{words}"
-        );
-        agreements.push(handed(&recovery_step(person, agree.clone()).await));
-    }
-    let mut votes = Vec::new();
-    for (person, key, device) in [(&a, &ka, alice.device), (&b, &kb, bob.device)] {
-        let mut ask = appoint.clone();
-        ask["agreements"] = json!(agreements);
-        let asked = recovery_step(person, ask.clone()).await;
-        let words = separated(person, key, device, &asked["result"]["proposal"]).await;
-        assert!(
-            words.contains(&format!("common history through {}", agreed.seq.0)),
-            "{words}"
-        );
-        votes.push(handed(&recovery_step(person, ask).await));
-    }
-    let certify = json!({"step": "certify", "offer": offer["offer"], "ballots": votes});
-    let certificate = handed(&recovery_step(&a, certify).await);
-    let assemble =
-        json!({"step": "assemble", "certificate": certificate, "agreements": agreements});
-    let full = recovery_step(&a, assemble.clone()).await;
-    handed(&full);
-    handed(&recovery_step(&b, assemble).await);
-    fs::write(&file, json!({"reply": full}).to_string()).unwrap();
-    let agreements = [
-        "succession",
-        "--config",
-        config,
-        "--agreements",
-        file.to_str().unwrap(),
-    ];
-    let accepted = operator(&a, &agreements).await;
-    assert_eq!(accepted["agreed_destination"], next, "{accepted}");
-
-    let letters = recovery_step(&a, json!({"step": "invitations", "space": next})).await;
-    let consent = json!({"step": "consent", "invitation": handed(&letters)});
-    let answer = handed(&recovery_step(&b, consent).await);
-    // The organizer's own home was the lost server, so without the operator's check nothing opens.
-    let bare = recovery_step(&a, json!({"step": "opening", "space": next})).await;
-    assert_ne!(bare["status"], "completed", "{bare}");
-    let opening = json!({"step": "opening", "space": next, "work": accepted["work"]});
-    let opening = recovery_step(&a, opening).await;
-    handed(&opening);
-    let opened = env.path("opening.json");
-    fs::write(&opened, json!({"reply": opening}).to_string()).unwrap();
-    let open = [
-        "succession",
-        "--config",
-        config,
-        "--open",
-        opened.to_str().unwrap(),
-    ];
-    // Every stop leaves something that the same command finishes.
-    let program = binary("rtk-cli", "rtk").await;
-    for point in [
-        "succession.lost_sealed",
-        "succession.lost_policy",
-        "succession.fresh_fence",
-        "succession.fresh_policy",
-        "succession.fresh_roster",
-    ] {
-        let cut = tokio::process::Command::from(rtk_testkit::crash_command(&program))
-            .args(["--json", "operator"])
-            .args(open)
-            .env("RTK_FAILPOINTS", format!("{point}=crash"))
-            .output()
-            .await
-            .unwrap();
-        let said = String::from_utf8_lossy(&cut.stderr);
-        assert!(!cut.status.success(), "{point} unexpectedly completed");
-        assert!(
-            said.contains(&format!("rtk failpoint {point}: crash")),
-            "{point}: {said}"
-        );
-    }
-    let ready = operator(&a, &open).await;
-    assert_eq!(ready["source"], name, "{ready}");
-    assert_eq!(ready["space"], next);
-
-    let activate = json!({"step": "activate", "receipt": ready["receipt"]});
-    let started = recovery_step(&a, activate).await;
-    assert_eq!(started["result"]["space"], next, "{started}");
-    let (_new, _, mode) =
-        Process::broker(Path::new(config), &env.path("captures"), None, false).await;
-    assert_eq!(mode, "Serving");
-    let admit = json!({"step": "admit", "offer": answer, "work": accepted["work"]});
-    let mut welcome = Value::Null;
-    until("the other member is added", async || {
-        welcome = recovery_step(&a, admit.clone()).await;
-        welcome["status"] == "completed"
-    })
-    .await;
-    let enter = json!({"step": "enter", "receipt": ready["receipt"], "welcome": handed(&welcome)});
-    let joined = recovery_step(&b, enter).await;
-    assert_eq!(joined["result"]["space"], next, "{joined}");
+    let pair = [(&a, &ka, alice.device), (&b, &kb, bob.device)];
+    let (next, _new) = agree_and_open(&env, config, &pair, name, &offer, agreed.seq, journal).await;
 
     // The deletion reaches the member whom the lost server never told.
     assert!(
         dropbox::search(&b, space, "soon deleted").await.is_empty(),
         "a deleted message survived the loss of its server"
     );
-    let next = next.as_str().unwrap();
+    let next = next.as_str();
     send_after_growth(&a, &ka, alice.device, next, "on the new server").await;
     receives(&b, "on the new server").await;
     send_after_growth(&b, &kb, bob.device, next, "and back").await;

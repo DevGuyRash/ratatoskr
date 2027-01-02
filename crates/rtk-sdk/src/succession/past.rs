@@ -30,7 +30,7 @@ const SEALED: &str = "space-rules-before";
 const SERVER: &str = "server-rules-before";
 /// The server's rules from before a publication of this device that the log has not shown yet.
 const PUBLISHING: &str = "server-rules-publishing";
-/// The newest position whose rules were discarded to make room.
+/// The positions whose rules were discarded to make room.
 const FORGOTTEN: &str = "space-rules-forgotten";
 /// Changes kept for one space. Without the earlier ones an agreement on so old a position fails.
 const KEPT: usize = 256;
@@ -106,12 +106,11 @@ fn bound<T: Serialize + serde::de::DeserializeOwned>(
         && let Some((key, _)) = held.first()
     {
         let at = position(key)?;
-        let known = tx.get::<Seq>(FORGOTTEN, space.as_bytes())?;
-        tx.put(
-            FORGOTTEN,
-            space.as_bytes(),
-            &known.map_or(at, |k| k.max(at)),
-        )?;
+        let mut known = tx
+            .get::<BTreeSet<Seq>>(FORGOTTEN, space.as_bytes())?
+            .unwrap_or_default();
+        known.insert(at);
+        tx.put(FORGOTTEN, space.as_bytes(), &known)?;
         tx.delete(kind, key)?;
     }
     Ok(())
@@ -132,10 +131,19 @@ fn from(space: SpaceId, seq: Seq) -> Option<Vec<u8>> {
 }
 
 fn remembered(tx: &Tx<'_>, space: SpaceId, seq: Seq) -> Result<()> {
-    match tx.get::<Seq>(FORGOTTEN, space.as_bytes())? {
-        Some(last) if seq <= last => Err(HistoryGap::Governance { position: last.0 }.into()),
-        _ => Ok(()),
+    let mut gone = tx
+        .get::<BTreeSet<Seq>>(FORGOTTEN, space.as_bytes())?
+        .unwrap_or_default();
+    gone.retain(|at| *at >= seq);
+    if gone.is_empty() {
+        return Ok(());
     }
+    gone.extend(changes(tx, space, seq, Seq(u64::MAX))?);
+    Err(HistoryGap::TooManyChanges {
+        changes: gone.len(),
+        kept: KEPT,
+    }
+    .into())
 }
 
 /// The sealed rules of `record`'s space at `seq`.
@@ -290,7 +298,7 @@ fn shared(a: &BTreeSet<Right>, b: &BTreeSet<Right>) -> BTreeSet<Right> {
 }
 
 impl Settings {
-    fn of(policy: &SpacePolicy, group: &GroupPolicy) -> Self {
+    pub(super) fn of(policy: &SpacePolicy, group: &GroupPolicy) -> Self {
         let template = &policy.policy;
         Self {
             retention: policy.retention_ceiling,
@@ -313,7 +321,7 @@ impl Settings {
         }
     }
 
-    fn set(&self, policy: &mut SpacePolicy, group: &mut GroupPolicy) {
+    pub(super) fn set(&self, policy: &mut SpacePolicy, group: &mut GroupPolicy) {
         policy.retention_ceiling = self.retention;
         if let Some(ceiling) = self.retention {
             policy.retention_floor = policy.retention_floor.min(ceiling);
@@ -337,7 +345,7 @@ impl Settings {
         template.swarm_budget = self.agents;
     }
 
-    fn stricter(&self, other: &Self) -> Self {
+    pub(super) fn stricter(&self, other: &Self) -> Self {
         Self {
             retention: lower(self.retention, other.retention),
             staleness: self.staleness.min(other.staleness),
@@ -356,6 +364,13 @@ impl Settings {
             checkpoints: &self.checkpoints | &other.checkpoints,
             enforcement: self.enforcement.max(other.enforcement),
             agents: lower(self.agents, other.agents),
+        }
+    }
+
+    /// More witnesses than the group names could never answer.
+    pub(super) fn keep_witnesses(&mut self, held: u64, group: &GroupPolicy) {
+        if self.witnesses > group.witness_keys.len() as u64 {
+            self.witnesses = held;
         }
     }
 
@@ -413,7 +428,7 @@ impl Settings {
 }
 
 /// The parts of a role that decide what it allows.
-fn narrower(a: &RoleEdit, b: &RoleEdit) -> RoleEdit {
+pub(super) fn narrower(a: &RoleEdit, b: &RoleEdit) -> RoleEdit {
     let mut role = a.clone();
     role.rights = shared(&a.rights, &b.rights);
     role.constraints.extend(b.constraints.iter().cloned());
@@ -422,7 +437,7 @@ fn narrower(a: &RoleEdit, b: &RoleEdit) -> RoleEdit {
     role
 }
 
-fn same_role(a: &RoleEdit, b: &RoleEdit) -> bool {
+pub(super) fn same_role(a: &RoleEdit, b: &RoleEdit) -> bool {
     a.rights == b.rights
         && a.constraints == b.constraints
         && a.holders == b.holders
@@ -440,7 +455,11 @@ pub(super) fn limits(mut rules: AuthorityRules) -> AuthorityRules {
     rules
 }
 
-fn stricter(a: &AuthorityRules, b: &AuthorityRules, usual: &BTreeSet<Right>) -> AuthorityRules {
+pub(super) fn stricter(
+    a: &AuthorityRules,
+    b: &AuthorityRules,
+    usual: &BTreeSet<Right>,
+) -> AuthorityRules {
     let mut rules = a.clone();
     rules.rights = match (&a.rights, &b.rights) {
         (a, None) => a.clone(),
@@ -462,7 +481,7 @@ fn stricter(a: &AuthorityRules, b: &AuthorityRules, usual: &BTreeSet<Right>) -> 
     rules
 }
 
-fn same_limits(a: &AuthorityRules, b: &AuthorityRules) -> bool {
+pub(super) fn same_limits(a: &AuthorityRules, b: &AuthorityRules) -> bool {
     let mut b = b.clone();
     b.restrictions.authority_generation = a.restrictions.authority_generation;
     *a == b
@@ -576,8 +595,11 @@ fn compare(before: &Rules, after: &Rules) -> Vec<Change> {
                 .into(),
         ));
     }
-    if old.reporting.is_none() && new.reporting.is_some() {
-        found.push(taken(Taking::Reporting));
+    if old.reporting != new.reporting {
+        found.push(match &new.reporting {
+            Some(policy) if policy.recipient.is_none() => taken(Taking::Reporting),
+            _ => Change::Dropped("a change of who receives reports".into()),
+        });
     }
     if old.succession != new.succession {
         found.push(Change::Dropped(
@@ -713,6 +735,20 @@ pub(super) fn known(
     Ok(found.into_values().collect())
 }
 
+/// The people of the space whose devices gave no account.
+pub(super) fn unheard(
+    devices: &Devices,
+    accounts: &[Signed<LaterChanges>],
+) -> BTreeSet<PrincipalId> {
+    let heard: BTreeSet<_> = accounts
+        .iter()
+        .filter_map(|account| devices.get(&account.statement.device))
+        .map(|(person, _)| *person)
+        .collect();
+    let people = devices.values().map(|(person, _)| *person);
+    people.filter(|person| !heard.contains(person)).collect()
+}
+
 /// Nobody agrees to a list that leaves out a restriction known here.
 pub(super) fn complete(
     ctx: &mut Ctx<'_>,
@@ -751,7 +787,7 @@ pub(super) fn shown(
         .collect()
 }
 
-fn describe(taking: &Taking, devices: &Devices) -> String {
+pub(super) fn describe(taking: &Taking, devices: &Devices) -> String {
     match taking {
         Taking::Person(person) => format!("{person} was removed"),
         Taking::Device(device) => match devices.get(device) {
@@ -831,11 +867,7 @@ pub(super) fn apply(rules: &mut super::fresh::rules::Rules, later: &[Later]) {
             }
             Taking::Settings(after) => {
                 let mut both = Settings::of(&rules.base, &rules.group).stricter(after);
-                // More witnesses than the group names could never answer.
-                let named = rules.group.witness_keys.len() as u64;
-                if both.witnesses > named {
-                    both.witnesses = rules.base.witness_k;
-                }
+                both.keep_witnesses(rules.base.witness_k, &rules.group);
                 both.set(&mut rules.base, &mut rules.group);
             }
             Taking::Reporting => rules.reporting_off = true,

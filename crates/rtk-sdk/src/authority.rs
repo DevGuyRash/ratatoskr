@@ -1017,7 +1017,7 @@ impl Endpoint {
 }
 
 /// Sign and queue one complete authority revision as the space's policy issuer.
-fn queue_authority(
+pub(crate) fn queue_authority(
     ctx: &mut Ctx<'_>,
     space: SpaceId,
     principal: PrincipalId,
