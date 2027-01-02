@@ -153,3 +153,35 @@ async fn released_layouts_roll_back_every_interrupted_step_and_refuse_newer_stor
     let unchanged:bool = connection.query_one("SELECT version=4 AND (SELECT version FROM rtk_journal_layout)=3 AND (SELECT ciphertext FROM space_log)=decode('010203','hex') FROM rtk_primary_layout",&[]).await.unwrap().get(0);
     assert!(unchanged);
 }
+
+#[tokio::test]
+async fn index_builds_keep_the_database_timeout_even_after_preflight() {
+    use rtk_store_pg::PostgresPrimaryStore;
+    let mut cluster = match rtk_testkit::PgCluster::start().await {
+        Ok(c) => c,
+        Err(skip) => return skip.report(),
+    };
+    let tls = support::TlsPools::configure(&mut cluster).await;
+    for limit in ["0", "45min"] {
+        let db = cluster.create_database().await;
+        let connection = cluster.connect(&db).await;
+        // Check inside the transaction that builds and marks both indexes.
+        connection
+            .batch_execute(&format!(
+                "ALTER DATABASE \"{db}\" SET transaction_timeout = '{limit}';
+             CREATE TABLE rtk_primary_layout(version INTEGER NOT NULL CHECK (
+                 version=1 OR current_setting('transaction_timeout')='{limit}'));
+             INSERT INTO rtk_primary_layout VALUES(1);"
+            ))
+            .await
+            .unwrap();
+        let pool = tls.pool(cluster.config(&db), 1);
+        PostgresPrimaryStore::check_layout(&pool).await.unwrap();
+        PostgresPrimaryStore::from_pool(pool).await.unwrap();
+        let complete: bool = connection.query_one(
+            "SELECT version=3 AND to_regclass('queue_by_message') IS NOT NULL FROM rtk_primary_layout",
+            &[],
+        ).await.unwrap().get(0);
+        assert!(complete);
+    }
+}
