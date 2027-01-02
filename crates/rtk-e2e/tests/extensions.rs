@@ -1726,20 +1726,22 @@ fn provision_with_network(
 ) {
     provision_runtime(state, Runtime::Wasmi, packages, budgets, network);
 }
-fn provision_runtime(
-    state: &std::path::Path,
-    runtime: Runtime,
-    packages: Vec<ExtensionPackage>,
-    budgets: Budgets,
-    network: rtkd_core::extension::NetworkProvision,
-) {
+fn approve_destinations(state: &std::path::Path, packages: &[ExtensionPackage]) {
     // On a new installation the operator approves the test packages' exact
     // plaintext recipients as well as provisioning their operations (§25 F3).
     // Staging a new catalog later must not change that policy.
     let config = state.join("daemon.toml");
-    if !config.exists() {
+    let current = if config.exists() {
+        std::fs::read_to_string(&config).unwrap()
+    } else {
+        String::new()
+    };
+    if !toml::from_str::<toml::Table>(&current)
+        .unwrap()
+        .contains_key("consent")
+    {
         let mut approved = BTreeSet::from([rtk_env::log::DEVELOPMENT_NOTICE.to_owned()]);
-        for package in &packages {
+        for package in packages {
             let hash = rtk_crypto::sha256(&package.wasm);
             let declaration = rtk_wasm::Declaration::for_module(
                 rtk_types::RegistrationId::from_bytes([0; 16]),
@@ -1762,10 +1764,22 @@ fn provision_runtime(
         };
         std::fs::write(
             config,
-            format!("[consent]\n{}", toml::to_string(&policy).unwrap()),
+            format!(
+                "{current}\n[consent]\n{}",
+                toml::to_string(&policy).unwrap()
+            ),
         )
         .unwrap();
     }
+}
+fn provision_runtime(
+    state: &std::path::Path,
+    runtime: Runtime,
+    packages: Vec<ExtensionPackage>,
+    budgets: Budgets,
+    network: rtkd_core::extension::NetworkProvision,
+) {
+    approve_destinations(state, &packages);
     let provision = rtkd_core::extension::EndpointProvision {
         signer: signer().verifying_key(),
         runtime,
