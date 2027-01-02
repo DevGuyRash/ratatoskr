@@ -1893,7 +1893,7 @@ fn admission_carrier(ctx: &mut Ctx<'_>, entry: &OutboxEntry, payload: &Payload) 
 
 /// Sealed controls carry content too. Only authenticated admission protocol facts and
 /// content-free MLS maintenance may precede confirmation of a larger content audience.
-fn held_by_pre_send(ctx: &mut Ctx<'_>, entry: &OutboxEntry) -> Result<bool> {
+pub(crate) fn held_by_pre_send(ctx: &mut Ctx<'_>, entry: &OutboxEntry) -> Result<bool> {
     if !matches!(entry.kind, EntryKind::Message) {
         return Ok(false);
     }

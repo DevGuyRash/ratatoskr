@@ -1267,6 +1267,11 @@ impl Scenario {
         for human in [&self.bob, &self.carol] {
             acknowledge_growth(human, self.space, self.member.principal).await;
         }
+        // The bridge declared its platform in the join offer. Alice must review
+        // that destination before publishing, even though she made the Add.
+        // The attachment itself is a second change, reviewed after adoption.
+        let shown = review_destinations(&self.alice, self.space).await;
+        assert!(shown.contains("bridge-opt-in"), "{shown}");
         rtk_testkit::logged();
         if let Err(error) = attach::publish(&self.alice.endpoint, &self.a, &self.attacher).await {
             for row in rtk_testkit::logged()
