@@ -307,9 +307,28 @@ fn start(manager: &ServiceManager, services: &BTreeSet<Service>) -> Result<()> {
     }
 }
 
+/// Whether Windows starts the service `name`: with the computer, for a service that needs it, and
+/// again after it failed.
+fn starts(name: &str, by_itself: bool) -> Result<()> {
+    let start = if by_itself { "auto" } else { "disabled" };
+    tool(
+        "sc.exe",
+        &[
+            "config".as_ref(),
+            name.as_ref(),
+            "start=".as_ref(),
+            start.as_ref(),
+        ],
+        |code| code == 0,
+    )
+}
+
 fn begin(manager: &ServiceManager, name: &str) -> Result<()> {
     let service = existing(manager, name)?
         .ok_or_else(|| Error::absent("an installed service is not registered"))?;
+    if service.query_config().map_err(managed)?.start_type == ServiceStartType::Disabled {
+        starts(name, true)?;
+    }
     if service.query_status().map_err(managed)?.current_state == ServiceState::Stopped {
         service.start(&[] as &[&OsStr]).map_err(managed)?;
     }
@@ -326,7 +345,9 @@ fn begin(manager: &ServiceManager, name: &str) -> Result<()> {
 }
 
 /// Stop every service, and make sure of it: a store that is still written to cannot be saved, nor
-/// another put in its place. One that is not registered is not running.
+/// another put in its place. One that is not registered is not running. One that failed would be
+/// started again a moment later, with the service it needs, so Windows starts it no more until
+/// [`begin`] does. One that runs ends well when told to, and that starts nothing.
 fn stop(manager: &ServiceManager, services: &BTreeSet<Service>) -> Result<()> {
     for unit in services
         .iter()
@@ -336,6 +357,9 @@ fn stop(manager: &ServiceManager, services: &BTreeSet<Service>) -> Result<()> {
         let Some(service) = existing(manager, &unit.name)? else {
             continue;
         };
+        if service.query_status().map_err(managed)?.current_state != ServiceState::Running {
+            starts(&unit.name, false)?;
+        }
         let since = Instant::now();
         loop {
             match service.query_status().map_err(managed)?.current_state {
