@@ -46,13 +46,23 @@ pub async fn admit(alice: &Daemon, who: &Daemon, space: SpaceId) {
     };
     // The space takes requests once Alice's daemon has published the key they are sealed to.
     let request = std::cell::Cell::new(None);
+    let last = std::cell::RefCell::new(None);
     until("the space takes requests to join", || async {
         match who.call::<ops::Join>(&ask).await.reply {
             Reply::Completed { result } => {
                 request.set(Some(result.request));
                 true
             }
-            _ => false,
+            Reply::Reported {
+                outcome, reason, ..
+            } => {
+                let mut last = last.borrow_mut();
+                if last.as_ref() != Some(&outcome) {
+                    eprintln!("join request waiting in {space}: {outcome:?} {reason:?}");
+                    *last = Some(outcome);
+                }
+                false
+            }
         }
     })
     .await;
