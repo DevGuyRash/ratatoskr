@@ -26,12 +26,23 @@ const PAGE: (usize, usize) = (256, 1024 * 1024);
 /// to hold what an earlier attempt brought there. Of several brokers over one database, all have to
 /// be stopped: this one sees only its own.
 pub async fn move_journals(from: &BrokerConfig, to: &BrokerConfig) -> BrokerResult<[u64; 2]> {
+    let held = crate::launch::hold(&from.state.dir).await?;
+    move_journals_held(from, to, &held).await
+}
+
+/// As [`move_journals`] for a server that holds the broker directory
+/// continuously from reading its configuration through replacing it.
+pub async fn move_journals_held(
+    from: &BrokerConfig,
+    to: &BrokerConfig,
+    _held: &place::Held,
+) -> BrokerResult<[u64; 2]> {
     if from.state.dir != to.state.dir || from.store != to.store {
         return Err(BrokerError::Config(
             "the two configurations may differ in nothing but their journals".into(),
         ));
     }
-    let _held = crate::launch::hold(&from.state.dir).await?;
+    from.check_journals()?;
     from.check_primary_layout().await?;
     let standing = place::standing(&from.state.dir)
         .map_err(|error| BrokerError::Config(format!("the state's claim to its place: {error}")))?;
