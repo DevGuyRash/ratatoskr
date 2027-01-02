@@ -499,8 +499,7 @@ pub enum Command {
     },
     /// Prepare a recovery on a separate channel.
     Recover(JsonArgs),
-    /// Report a message to a space's moderator.
-    #[command(args_conflicts_with_subcommands = true)]
+    #[command(about = OperationId::Report.spec().description, args_conflicts_with_subcommands = true)]
     Report {
         #[command(flatten)]
         args: JsonArgs,
@@ -6568,6 +6567,14 @@ where
         operation,
         Duration::from_secs(cli.timeout_seconds.max(least)),
     );
+    if matches!(operation, OperationId::Report | OperationId::ReportPreserve) {
+        eprintln!("{}", operation.spec().description);
+        rtk_env::log::note!(
+            Debug,
+            rtk_env::log::Step::Disclosure,
+            "warned about file keys before preparing a report"
+        );
+    }
     if let Some(warning) = invocation
         .invited
         .as_ref()
