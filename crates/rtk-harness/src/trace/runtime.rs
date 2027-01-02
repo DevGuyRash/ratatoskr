@@ -147,6 +147,7 @@ fn replay(record: &TraceRecord, wakes: &mut BTreeMap<SpaceId, Wakes>) -> Result<
             let i: rtk_broker::wake_trace::Grant =
                 rtk_codec::from_slice_with_limits(bytes, LIMITS)?;
             let w = wakes.get_mut(&i.space).ok_or(Error::Malformed)?;
+            w.cycles.attempt(at, i.sender, i.recipient);
             let grant = rtk_wake::grant_wake(rtk_wake::WakeGrantInput {
                 now: at,
                 sender: i.sender,

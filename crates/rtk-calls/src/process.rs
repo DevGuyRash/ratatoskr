@@ -587,7 +587,10 @@ pub fn main_for(role: Role) -> std::process::ExitCode {
                 Role::Media => "rtk-calls-media",
                 Role::Forwarder => "rtk-forwarder",
             };
-            println!("{}", rtk_env::build_description(name, env!("CARGO_PKG_VERSION")));
+            println!(
+                "{}",
+                rtk_env::build_description(name, env!("CARGO_PKG_VERSION"))
+            );
             return Ok(());
         }
         if role == Role::Forwarder && args.first().is_none_or(|arg| arg != "--control") {
