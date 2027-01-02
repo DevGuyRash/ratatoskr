@@ -4713,6 +4713,22 @@ async fn encrypted_matrix() {
         "m.room.encrypted",
         json!({"algorithm":"unknown"}),
     );
+    let twice = client
+        .encrypt_room_event_raw(
+            room,
+            "m.room.message",
+            &from_value(json!({"msgtype":"m.text","body":"only once"})).unwrap(),
+        )
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        r.fake.matrix_event(
+            room.as_str(),
+            peer.as_str(),
+            "m.room.encrypted",
+            json!(twice.content),
+        );
+    }
     send(json!({"msgtype":"m.text","body":"next message"})).await;
     awaited(
         "late key and a message after an undecryptable event",
@@ -4724,6 +4740,14 @@ async fn encrypted_matrix() {
     )
     .await;
     r.hears("[Matrix pinned device] next message").await;
+    assert_eq!(
+        r.heard_texts()
+            .await
+            .iter()
+            .filter(|s| s.ends_with("only once"))
+            .count(),
+        1
+    );
     for heard in r.heard().await {
         assert_eq!(heard["trust"], "BridgeAsserted");
     }
@@ -4840,7 +4864,16 @@ async fn encrypted_matrix() {
         .expect("the code is in the encrypted room")
         .to_owned();
     r.confirms_link(request, held, code).await;
+    r.fake.matrix_query_unavailable(true);
     send(json!({"msgtype":"m.text","body":"this is Bob"})).await;
+    tokio::time::sleep(ROUND).await;
+    assert!(
+        !r.heard_texts()
+            .await
+            .iter()
+            .any(|s| s.ends_with("this is Bob"))
+    );
+    r.fake.matrix_query_unavailable(false);
     let heard = r.hears("[Matrix pinned device] this is Bob").await;
     assert_eq!(
         heard["trust"]["Linked"]["principal"],
@@ -4858,10 +4891,33 @@ async fn encrypted_matrix() {
     send(json!({"msgtype":"m.text","body":"changed listing"})).await;
     r.hears("[Matrix changed device key] changed listing").await;
     r.bob_says("no delivery on a changed key").await;
+    let hold = async || {
+        completed(
+            r.bob
+                .call::<ops::BridgeList>(&Default::default())
+                .await
+                .reply,
+        )
+        .items
+        .into_iter()
+        .find(|v| v.registration == r.view.registration)
+        .unwrap()
+        .held
+    };
+    awaited("reason for the Matrix hold", || async {
+        hold()
+            .await
+            .is_some_and(|why| why.contains("verify device fingerprints"))
+    })
+    .await;
     tokio::time::sleep(ROUND).await;
     assert_eq!(r.fake.matrix_ciphertexts().len(), 4);
     assert!(r.fake.matrix_shares().is_empty());
     r.fake.matrix_peer(json!([keys]));
+    awaited("held post resumed", || async {
+        r.fake.matrix_ciphertexts().len() == 5 && hold().await.is_none()
+    })
+    .await;
     r.burn(message).await;
     awaited("both original encrypted parts redacted", || async {
         r.fake.posts().iter().take(2).all(|p| p.deleted)

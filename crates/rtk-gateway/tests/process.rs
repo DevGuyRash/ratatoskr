@@ -2237,6 +2237,18 @@ async fn scenario(mut env: Env) {
     .await;
     assert_eq!(revoked["reply"]["status"], "completed", "{revoked}");
     assert_eq!(revoked["reply"]["result"]["state"], "revoked");
+    let queries = || issuer.queries.load(std::sync::atomic::Ordering::SeqCst);
+    let before = queries();
+    let denied = http(
+        &network,
+        format!("{origin}/mcp"),
+        Some(list.clone()),
+        Some(&created_header),
+        None,
+    )
+    .await;
+    assert_ne!(denied.status, 200);
+    assert_eq!(queries(), before, "a local denial must stay local");
     let denied = http(
         &network,
         format!("{origin}/v1/operations/message.read"),
@@ -2276,17 +2288,20 @@ async fn scenario(mut env: Env) {
         serde_json::from_slice::<serde_json::Value>(&replay.body).unwrap()["outcome"],
         "signature-invalid"
     );
-    // The operator reaches a standalone gateway on its private socket, too.
-    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_rtk-gateway"))
-        .arg("call")
-        .arg(path("config.json"))
-        .arg("delegate.revoke")
-        .arg(serde_json::json!({"principal":delegate}).to_string())
-        .output()
-        .await
-        .unwrap();
-    let revoked: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(revoked["reply"]["result"]["state"], "revoked", "{revoked}");
+    // Revoke both the configured capability and the client renewed by OAuth.
+    let connector = issuer.config.clients[0].principal;
+    for ended in [delegate, connector] {
+        let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_rtk-gateway"))
+            .arg("call")
+            .arg(path("config.json"))
+            .arg("delegate.revoke")
+            .arg(serde_json::json!({"principal":ended}).to_string())
+            .output()
+            .await
+            .unwrap();
+        let revoked: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(revoked["reply"]["result"]["state"], "revoked", "{revoked}");
+    }
     let denied = http(
         &network,
         signed_inbox,
@@ -2311,6 +2326,33 @@ async fn scenario(mut env: Env) {
         serde_json::from_slice::<serde_json::Value>(&read.body).unwrap()["outcome"],
         "policy-denied"
     );
+    // Wait for the withdrawal. A restart with the old configuration must not ask
+    // members to accept that delegate again, even briefly.
+    sdk::eventually(&sender.endpoint, || async {
+        sender
+            .endpoint
+            .gateway_inventories(space)
+            .await
+            .unwrap()
+            .iter()
+            .any(|inventory| {
+                !inventory
+                    .declaration
+                    .statement
+                    .destinations
+                    .iter()
+                    .any(|d| {
+                        d.name.contains(&delegate.to_string())
+                            || d.name.contains(&connector.to_string())
+                    })
+            })
+    })
+    .await;
+    let growth = sender.endpoint.egress_growth(space).await.unwrap();
+    stop(child).await;
+    let child = start(&path("config.json")).await;
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    assert_eq!(sender.endpoint.egress_growth(space).await.unwrap(), growth);
     stop(child).await;
     #[cfg(feature = "acme")]
     tls_renewal::exercise(&config, &path("config.json")).await;
@@ -2364,7 +2406,14 @@ async fn scenario(mut env: Env) {
             let _ = entered.send(());
             let _ = hold.await;
         });
+        let (renewing, renewal) = tokio::sync::oneshot::channel();
+        let (cancel, stall) = tokio::sync::oneshot::channel::<()>();
+        rtk_env::failpoints::pause_once("gateway.oauth_renewal", async move {
+            let _ = renewing.send(());
+            let _ = stall.await;
+        });
         let exercise = async {
+            tokio::time::timeout(WAIT, renewal).await.unwrap().unwrap();
             tokio::time::timeout(WAIT, waiting).await.unwrap().unwrap();
             let marker = handoffs.join("journal-test.expires");
             private(
@@ -2378,6 +2427,7 @@ async fn scenario(mut env: Env) {
             })
             .await
             .expect("journal read held up upkeep");
+            assert!(!cancel.is_closed());
             assert!(!release.is_closed());
             let stop =
                 rtk_sdk::services::api::Request::GatewayStop(rtk_sdk::services::api::dto::Empty {});

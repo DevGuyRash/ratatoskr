@@ -32,6 +32,8 @@ pub struct Known {
     missed: Option<String>,
     relay_from: Option<String>,
     late: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    waiting_since: BTreeMap<String, (Timestamp, String)>,
     // First unadmitted room and the fixed upper token of a multi-pass sync.
     scan: Option<(String, String)>,
 }
@@ -47,6 +49,57 @@ const ROOM_BUDGET: usize = 16;
 const MAX_ROOMS: usize = 4096;
 
 impl Known {
+    /// Rotate retries, keeping the original age of each event. When full,
+    /// make room by evicting the oldest event of the most represented sender.
+    fn missing_keys(&mut self, reply: &Value, now: Timestamp) -> Result<()> {
+        let ids: Vec<String> =
+            serde_json::from_value(reply["late"].clone()).map_err(crate::error::malformed)?;
+        let mut waiting = BTreeMap::new();
+        self.late.clear();
+        for id in ids {
+            if waiting.contains_key(&id) {
+                continue;
+            }
+            let entry = self
+                .waiting_since
+                .remove(&id)
+                .unwrap_or_else(|| (now, reply["senders"][&id].as_str().unwrap_or("").to_owned()));
+            if now >= entry.0.saturating_add(rtk_types::defaults::DEDUP_RETENTION) {
+                continue;
+            }
+            waiting.insert(id.clone(), entry);
+            self.late.push(id);
+        }
+        while waiting.len() > 128 {
+            let mut counts = BTreeMap::new();
+            for (_, sender) in waiting.values() {
+                *counts.entry(sender).or_insert(0usize) += 1;
+            }
+            let Some(oldest) = self
+                .late
+                .iter()
+                .filter_map(|id| {
+                    let (at, sender) = waiting.get(id)?;
+                    Some((std::cmp::Reverse(*counts.get(sender)?), *at, id))
+                })
+                .min_by_key(|(count, at, _)| (*count, *at))
+                .map(|(_, _, id)| id.clone())
+            else {
+                break;
+            };
+            waiting.remove(&oldest);
+            self.late.retain(|id| id != &oldest);
+            note!(
+                Warn,
+                Step::Bridge,
+                "Matrix retry queue full, oldest event of busiest sender dropped",
+                limit = 128usize
+            );
+        }
+        self.waiting_since = waiting;
+        Ok(())
+    }
+
     // While scanning the same interval, a server can return a newer next_batch.
     // Keep the original upper bound so rooms already drained do not miss later events.
     fn admit_active(
@@ -116,8 +169,7 @@ impl<A: BoundUseAuthorizer, G: Gate> CustodianPlatform<A, G> {
             return Err(Outcome::TargetUnavailable.into());
         }
         let reply: Value = serde_json::from_slice(&bytes).map_err(crate::error::malformed)?;
-        known.late =
-            serde_json::from_value(reply["late"].clone()).map_err(crate::error::malformed)?;
+        known.missing_keys(&reply, now)?;
         known.relay_from = reply["from"].as_str().map(str::to_owned);
         let mut batch = PollBatch {
             events: vec![],
@@ -160,7 +212,15 @@ impl<A: BoundUseAuthorizer, G: Gate> CustodianPlatform<A, G> {
                         "name":event["content"]["filename"],"content_type":event["content"]["info"]["mimetype"]
                     }]);
                 }
-                connection_event(Platform::Matrix, source, value, None, now)
+                // The homeserver ID still locates files and replies. Only the
+                // custodian can supply an authenticated receipt position.
+                connection_event(
+                    Platform::Matrix,
+                    source,
+                    value,
+                    event["receipt"].as_str(),
+                    now,
+                )
             })();
             match result {
                 Ok(event) => batch.events.push(event),
@@ -588,6 +648,27 @@ fn telegram_file(message: &Value) -> Option<Result<Value>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_sender_cannot_permanently_fill_the_missing_key_queue() {
+        let mut known = Known::default();
+        let mut ids: Vec<_> = (0..128).map(|n| n.to_string()).collect();
+        let now = Timestamp::from_millis(1000);
+        known.missing_keys(&json!({"late":ids}), now).unwrap();
+        ids.push("new".into());
+        let reply = json!({"late":ids, "senders":{"new":"other"}});
+        known.missing_keys(&reply, now).unwrap();
+        assert_eq!(known.late.len(), 128);
+        assert!(known.late.iter().any(|id| id == "new"));
+        let held = json!({"late":known.late});
+        known
+            .missing_keys(
+                &held,
+                now.saturating_add(rtk_types::defaults::DEDUP_RETENTION),
+            )
+            .unwrap();
+        assert!(known.late.is_empty());
+    }
 
     #[test]
     fn a_full_room_queue_drains_across_repeated_and_advancing_syncs() {

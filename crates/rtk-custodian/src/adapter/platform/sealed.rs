@@ -210,7 +210,17 @@ impl Custodian {
         client.upload().await?;
         let bytes = match action {
             Relay::End => return Err(outside()),
-            Relay::Post { text, files, only } => client.post(text, files, only.as_deref()).await?,
+            Relay::Post { text, files, only } => {
+                // Only this preflight can return a hold. After a send starts,
+                // uncertainty about delivery must never cause a fresh post.
+                if let Err(error) = client.prepare(only.as_deref()).await {
+                    if only.is_none() && error.outcome == Outcome::VerificationStale {
+                        return Ok((409, Zeroizing::new(Vec::new())));
+                    }
+                    return Err(error);
+                }
+                client.post(text, files).await?
+            }
             Relay::Keys { user } => client.pinned(user).await?,
             Relay::Read { since, from, late } => {
                 client.read(since.as_deref(), from.as_deref(), late).await?
@@ -349,19 +359,22 @@ impl Client<'_> {
         let keys = self.query(&users).await?;
         let mut recipients = std::collections::BTreeSet::new();
         for user in &users {
-            let pins = self
-                .route
-                .pins
-                .get(user.as_str())
-                .ok_or_else(|| Error::denied("Unverified Matrix member"))?;
-            let devices = keys[user.as_str()].as_object().ok_or_else(fixed_error)?;
+            let pins = self.route.pins.get(user.as_str()).ok_or_else(|| {
+                Error::new(Outcome::VerificationStale, "Unverified Matrix member")
+            })?;
+            let devices = keys[user.as_str()].as_object().ok_or_else(|| {
+                Error::new(Outcome::VerificationStale, "Missing Matrix device listing")
+            })?;
             if devices.is_empty() {
-                return Err(Error::denied("No verified Matrix device"));
+                return Err(Error::new(
+                    Outcome::VerificationStale,
+                    "No verified Matrix device",
+                ));
             }
             for (id, device) in devices {
-                let pin = pins
-                    .get(id)
-                    .ok_or_else(|| Error::denied("Unverified Matrix device"))?;
+                let pin = pins.get(id).ok_or_else(|| {
+                    Error::new(Outcome::VerificationStale, "Unverified Matrix device")
+                })?;
                 let key = device["keys"][format!("ed25519:{id}")]
                     .as_str()
                     .ok_or_else(fixed_error)?;
@@ -377,7 +390,10 @@ impl Client<'_> {
                         .curve25519_key()
                         .is_none_or(|k| device["keys"][format!("curve25519:{id}")] != k.to_base64())
                 {
-                    return Err(Error::denied("Matrix device key changed"));
+                    return Err(Error::new(
+                        Outcome::VerificationStale,
+                        "Matrix device key changed",
+                    ));
                 }
                 recipients.insert((user.clone(), id.clone()));
                 verified
@@ -459,13 +475,7 @@ impl Client<'_> {
         }
         Ok(())
     }
-    async fn post(
-        &self,
-        text: &str,
-        files: &[File],
-        only: Option<&str>,
-    ) -> Result<Zeroizing<Vec<u8>>> {
-        self.prepare(only).await?;
+    async fn post(&self, text: &str, files: &[File]) -> Result<Zeroizing<Vec<u8>>> {
         let mut events = Vec::new();
         if !text.is_empty() || files.is_empty() {
             events.push(json!({"msgtype":"m.text","body":text}));
@@ -701,6 +711,7 @@ impl Client<'_> {
                 .filter(|s| *s != next)
                 .map(str::to_owned);
         }
+        let mut senders = BTreeMap::new();
         let mut waiting: Vec<String> = late.iter().skip(2).cloned().collect();
         for id in late.iter().take(2) {
             match self.event(id).await {
@@ -711,13 +722,14 @@ impl Client<'_> {
         let users: Vec<_> = events
             .iter()
             .filter_map(|v| UserId::parse(v["sender"].as_str()?).ok())
+            .filter(|user| self.route.pins.contains_key(user.as_str()))
             .collect();
-        // A failed remote key query must not block the rest of the page.
-        // Only claim a pin against a current, matching device listing.
+        // Only a successful query can say a pinned device is absent. A failed
+        // one leaves the page at the old cursor, including any late retries.
         let devices = if users.is_empty() {
             Value::Null
         } else {
-            self.query(&users).await.unwrap_or(Value::Null)
+            self.query(&users).await?
         };
         let mut chunk = Vec::new();
         let mut refused = 0usize;
@@ -733,6 +745,7 @@ impl Client<'_> {
             }
             let mut content = json!({});
             let mut pinned = None;
+            let mut receipt = None;
             if event["type"] == "m.room.redaction" {
                 let target = event
                     .pointer("/content/redacts")
@@ -746,17 +759,34 @@ impl Client<'_> {
                     Ok(result) => result,
                     Err(error) => {
                         if error.outcome == Outcome::DecryptFailed
-                            && waiting.len() < 128
+                            && !waiting.iter().any(|held| held == id)
+                            && let Some(sender) =
+                                event["sender"].as_str().filter(|s| s.len() <= 256)
                             && !id.is_empty()
                             && id.len() <= 256
                             && !id.chars().any(char::is_control)
                         {
+                            senders.insert(id.to_owned(), sender.to_owned());
                             waiting.push(id.to_owned());
                         }
                         refused += 1;
                         continue;
                     }
                 };
+                // Only after successful decryption. The server chooses event IDs,
+                // but the same authenticated Megolm position is one message.
+                let encrypted = &event["content"];
+                let session = encrypted["session_id"].as_str().ok_or_else(fixed_error)?;
+                let ciphertext = encrypted["ciphertext"].as_str().ok_or_else(fixed_error)?;
+                let message =
+                    matrix_sdk_crypto::vodozemac::megolm::MegolmMessage::from_base64(ciphertext)
+                        .map_err(failed)?;
+                let position =
+                    rtk_codec::to_vec(&(self.room.as_str(), session, message.message_index()))?;
+                receipt = Some(format!(
+                    "megolm-{}",
+                    data_encoding::HEXLOWER.encode(&rtk_crypto::sha256(&position))
+                ));
                 pinned = key;
                 let msg = &clear["content"];
                 let edit = msg.pointer("/m.relates_to/rel_type") == Some(&json!("m.replace"));
@@ -787,10 +817,10 @@ impl Client<'_> {
                 }
             }
             // Project only the message. The encrypted attachment's key stays here.
-            chunk.push(json!({"type":"m.room.message","event_id":id,"sender":event["sender"],"origin_server_ts":event["origin_server_ts"],"content":content,"pinned":pinned}));
+            chunk.push(json!({"type":"m.room.message","event_id":id,"sender":event["sender"],"origin_server_ts":event["origin_server_ts"],"content":content,"pinned":pinned,"receipt":receipt}));
         }
         Ok(Zeroizing::new(json_bytes(
-            &json!({"next":next,"from":end,"late":waiting,"chunk":chunk,"undecryptable":refused}),
+            &json!({"next":next,"from":end,"late":waiting,"senders":senders,"chunk":chunk,"undecryptable":refused}),
         )?))
     }
 }

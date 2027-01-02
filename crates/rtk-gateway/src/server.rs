@@ -324,12 +324,12 @@ impl Gateway {
         }
         let mut headers = parts.headers;
         let mut scopes = None;
-        let permit = match self.auth.admit(&headers).await {
-            Ok(permit) => permit,
-            // Not one of this gateway's own credentials, so it can be an OAuth token.
-            Err(error) if path == "/mcp" && error.outcome != Outcome::Overloaded => {
+        let permit = match self.auth.admit(&headers).await? {
+            Some(permit) => permit,
+            // Only a definite miss may cross the issuer boundary.
+            None if path == "/mcp" => {
                 let Some(oauth) = &self.oauth else {
-                    return Err(error);
+                    return Err(Outcome::PolicyDenied.into());
                 };
                 match oauth.sign_in(&headers, self.clock.now()).await {
                     Ok(client) => {
@@ -338,9 +338,12 @@ impl Gateway {
                     }
                     Err(status) => return Ok(oauth_refusal(oauth, status, None)),
                 }
-                self.auth.admit(&headers).await?
+                self.auth
+                    .admit(&headers)
+                    .await?
+                    .ok_or(Outcome::PolicyDenied)?
             }
-            Err(error) => return Err(error),
+            None => return Err(Outcome::PolicyDenied.into()),
         };
         let bytes = read_body(body).await?;
         let mut authenticated = self

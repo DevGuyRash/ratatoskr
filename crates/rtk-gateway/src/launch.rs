@@ -502,6 +502,13 @@ async fn serve(
         let session = (joining.clone(), Some(kt.clone()));
         async move { Some(session) }
     });
+    if gateway.oauth.is_some() {
+        use rtk_sdk::services::env::log::{self, Step};
+        tasks.spawn(log::task(
+            Step::Gateway,
+            oauth_upkeep(gateway.clone(), shutdown.clone()),
+        ));
+    }
     tasks.spawn(identity_upkeep(gateway.clone(), shutdown.clone()));
     tasks.spawn(upkeep(
         gateway.clone(),
@@ -613,6 +620,35 @@ async fn identity_upkeep(gateway: Arc<Gateway>, stop: CancellationToken) -> Resu
     }
 }
 
+/// A series of issuer clients can each wait a full announcement interval. Keep that
+/// wait off the feed clock. A stopped renewal has granted nothing without a declaration.
+async fn oauth_upkeep(gateway: Arc<Gateway>, stop: CancellationToken) -> Result<()> {
+    use rtk_sdk::services::env::log::{Step, note};
+    let Some(oauth) = &gateway.oauth else {
+        return Ok(());
+    };
+    let mut failing = false;
+    loop {
+        let renewed = tokio::select! {
+            () = stop.cancelled() => return Ok(()),
+            result = oauth.renew(&gateway) => result,
+        };
+        if !failing && let Err(error) = &renewed {
+            note!(
+                Warn,
+                Step::Gateway,
+                "OAuth delegate renewal deferred",
+                outcome = error.outcome
+            );
+        }
+        failing = renewed.is_err();
+        tokio::select! {
+            () = stop.cancelled() => return Ok(()),
+            () = tokio::time::sleep(FEEDS) => {}
+        }
+    }
+}
+
 /// Keep what every decision rests on current: revocations, burns, the transparency log, who
 /// operates the host; tell members what changed about the gateway; and
 /// end the delegates of a space the gateway left. A step that fails is reported and tried again
@@ -659,9 +695,6 @@ async fn upkeep(gateway: Arc<Gateway>, handoffs: PathBuf, stop: CancellationToke
                 );
                 gateway.broker.flush();
                 note("delegates were not reviewed", gateway.end_orphans().await);
-                if let Some(oauth) = &gateway.oauth {
-                    note("a client that signs in with OAuth has no delegate", oauth.renew(&gateway).await);
-                }
                 note("requests for work were not reviewed", gateway.auth.review_requests().await);
                 note("members were not told of a change", gateway.publish_inventory().await);
                 let directory = handoffs.clone();

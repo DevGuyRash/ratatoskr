@@ -224,6 +224,7 @@ pub fn exchange(client: &LocalClient, request: Request) -> Exchanged<'_> {
         Request::BridgeAttach(args) => unary::<ops::BridgeAttach>(client, args),
         Request::BridgeDetach(args) => unary::<ops::BridgeDetach>(client, args),
         Request::BridgeList(args) => unary::<ops::BridgeList>(client, args),
+        Request::BridgeUnlink(args) => unary::<ops::BridgeUnlink>(client, args),
         Request::BridgeLink(args) => unary::<ops::BridgeLink>(client, args),
         Request::BridgeConfirm(args) => unary::<ops::BridgeConfirm>(client, args),
         Request::BridgeProposals(args) => unary::<ops::BridgeProposals>(client, args),

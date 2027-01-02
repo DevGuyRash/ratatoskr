@@ -1646,94 +1646,106 @@ where
     assert_eq!(failed.attachment_refusals[1].index, 1);
     assert_eq!(failed.attachment_refusals[1].reason, Outcome::NotFound);
     let blob_failure = br#"{"event_id":"attachment-blob-failure","team_id":"team","event":{"user":"human","channel":"channel","ts":"blob-failure-post","text":"text survives blob failures","files":[{"name":"plan.txt","mimetype":"text/plain","url":"https://files.example.test/plan"}]}}"#;
-    let event = verifier
-        .verify(
-            "slack/team",
-            &slack_headers(blob_failure, pki.now()),
-            zeroize::Zeroizing::new(blob_failure.to_vec()),
-            pki.now(),
-            &ProviderMac,
-            &pki.pool,
-        )
-        .await
-        .unwrap();
-    let blob_failure_id = ingest
+    let again = async || {
+        verifier
+            .verify(
+                "slack/team",
+                &slack_headers(blob_failure, pki.now()),
+                zeroize::Zeroizing::new(blob_failure.to_vec()),
+                pki.now(),
+                &ProviderMac,
+                &pki.pool,
+            )
+            .await
+            .unwrap()
+    };
+
+    let stalled = ingest
         .accept_with_attachments(
             &alice.endpoint,
-            event,
+            again().await,
             "team",
             pki.now(),
             group,
             &PlainSource,
             &FailingBlobs,
         )
-        .await
-        .unwrap();
-    a.wait_accepted(blob_failure_id, sdk::WAIT).await.unwrap();
-    let blob_failure_message = alice.endpoint.sent_ref(blob_failure_id).await.unwrap();
-    let rtk_proto::Payload::External(external) = alice
-        .endpoint
-        .body(blob_failure_message)
-        .await
-        .unwrap()
-        .payload
-    else {
-        panic!("blob failure message is not external data");
-    };
-    let blob_failure: rtk_bridges::ingest::InboundMessage =
-        serde_json::from_slice(&external.content).unwrap();
-    assert_eq!(blob_failure.text, "text survives blob failures");
-    assert_eq!(blob_failure.attachment_refusals.len(), 1);
-    assert_eq!(
-        blob_failure.attachment_refusals[0].reason,
-        Outcome::TargetUnavailable
-    );
-    let transient_attachment = br#"{"event_id":"attachment-transient-failure","team_id":"team","event":{"user":"human","channel":"channel","ts":"transient-failure-post","text":"text survives unavailable attachment hosts","files":[{"name":"unreachable","mimetype":"text/plain","url":"https://files.example.test/unreachable"},{"name":"slow","mimetype":"text/plain","url":"https://files.example.test/slow"}]}}"#;
-    let event = verifier
-        .verify(
-            "slack/team",
-            &slack_headers(transient_attachment, pki.now()),
-            zeroize::Zeroizing::new(transient_attachment.to_vec()),
+        .await;
+    assert_eq!(stalled.err().unwrap().outcome(), Outcome::TargetUnavailable);
+    let recovered = ingest
+        .accept_with_attachments(
+            &alice.endpoint,
+            again().await,
+            "team",
             pki.now(),
-            &ProviderMac,
-            &pki.pool,
+            group,
+            &PlainSource,
+            &blobs,
         )
         .await
         .unwrap();
-    let transient_id = ingest
+    a.wait_accepted(recovered, sdk::WAIT).await.unwrap();
+    let message = alice.endpoint.sent_ref(recovered).await.unwrap();
+    assert_eq!(
+        alice
+            .endpoint
+            .body(message)
+            .await
+            .unwrap()
+            .attachments
+            .len(),
+        1
+    );
+    let transient_attachment = br#"{"event_id":"attachment-transient-failure","team_id":"team","event":{"user":"human","channel":"channel","ts":"transient-failure-post","text":"text survives unavailable attachment hosts","files":[{"name":"unreachable","mimetype":"text/plain","url":"https://files.example.test/unreachable"},{"name":"slow","mimetype":"text/plain","url":"https://files.example.test/slow"}]}}"#;
+    let again = async || {
+        verifier
+            .verify(
+                "slack/team",
+                &slack_headers(transient_attachment, pki.now()),
+                zeroize::Zeroizing::new(transient_attachment.to_vec()),
+                pki.now(),
+                &ProviderMac,
+                &pki.pool,
+            )
+            .await
+            .unwrap()
+    };
+
+    let stalled = ingest
         .accept_with_attachments(
             &alice.endpoint,
-            event,
+            again().await,
             "team",
             pki.now(),
             group,
             &TransientSource,
             &blobs,
         )
+        .await;
+    assert_eq!(stalled.err().unwrap().outcome(), Outcome::TargetUnavailable);
+    let recovered = ingest
+        .accept_with_attachments(
+            &alice.endpoint,
+            again().await,
+            "team",
+            pki.now(),
+            group,
+            &PlainSource,
+            &blobs,
+        )
         .await
         .unwrap();
-    a.wait_accepted(transient_id, sdk::WAIT).await.unwrap();
-    let transient_message = alice.endpoint.sent_ref(transient_id).await.unwrap();
-    let rtk_proto::Payload::External(external) = alice
-        .endpoint
-        .body(transient_message)
-        .await
-        .unwrap()
-        .payload
-    else {
-        panic!("transient attachment failure message is not external data");
-    };
-    let transient: rtk_bridges::ingest::InboundMessage =
-        serde_json::from_slice(&external.content).unwrap();
-    assert_eq!(transient.text, "text survives unavailable attachment hosts");
-    assert_eq!(transient.attachment_refusals.len(), 2);
+    a.wait_accepted(recovered, sdk::WAIT).await.unwrap();
+    let message = alice.endpoint.sent_ref(recovered).await.unwrap();
     assert_eq!(
-        transient.attachment_refusals[0].reason,
-        Outcome::TargetUnavailable
-    );
-    assert_eq!(
-        transient.attachment_refusals[1].reason,
-        Outcome::OutcomeUnknown { reason: None }
+        alice
+            .endpoint
+            .body(message)
+            .await
+            .unwrap()
+            .attachments
+            .len(),
+        2
     );
     let own=br#"{"event_id":"echo","team_id":"team","event":{"user":"human","channel":"channel","ts":"post-1","text":"own notice echo"}}"#;
     let event = verifier

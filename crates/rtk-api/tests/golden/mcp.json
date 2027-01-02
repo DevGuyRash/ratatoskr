@@ -31247,6 +31247,67 @@
     }
   },
   {
+    "name": "bridge_unlink",
+    "description": "End your platform account link or one made in a space you administer.",
+    "inputSchema": {
+      "$defs": {
+        "BridgeUnlinkRequest": {
+          "additionalProperties": false,
+          "description": "End a platform account link personally or as an administrator of its space.",
+          "properties": {
+            "platform_account": {
+              "type": "string"
+            },
+            "principal": {
+              "$ref": "#/$defs/PrincipalId"
+            },
+            "registration": {
+              "$ref": "#/$defs/RegistrationId"
+            }
+          },
+          "required": [
+            "registration",
+            "principal",
+            "platform_account"
+          ],
+          "type": "object"
+        },
+        "PrincipalId": {
+          "pattern": "^principal:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
+        "RegistrationId": {
+          "pattern": "^registration:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.bridge.unlink/1:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "description": "End a platform account link personally or as an administrator of its space.",
+      "properties": {
+        "platform_account": {
+          "type": "string"
+        },
+        "principal": {
+          "$ref": "#/$defs/PrincipalId"
+        },
+        "registration": {
+          "$ref": "#/$defs/RegistrationId"
+        }
+      },
+      "required": [
+        "registration",
+        "principal",
+        "platform_account"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false
+    }
+  },
+  {
     "name": "bridge_confirm",
     "description": "Confirm a bridge-proposed operation on the principal's enrolled device.",
     "inputSchema": {

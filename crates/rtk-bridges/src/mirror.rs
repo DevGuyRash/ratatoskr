@@ -7,7 +7,7 @@
 //! becomes the fixed placeholder and a locator; a withheld message becomes "a message you
 //! cannot see here". Every post is a journaled E3 effect whose disclosure intent is durable
 //! before the first byte, and a burn requests deletion with the platform's own post ID.
-use crate::bridge::{Bridge, transient};
+use crate::bridge::{Bridge, read_error, transient};
 use crate::error::mapped;
 use crate::notice::Locator;
 use crate::outbound::{
@@ -111,15 +111,15 @@ impl BoundaryChecks for MirrorBoundary {
         self.endpoint
             .require_fresh_authority_in(config.space)
             .await
-            .map_err(mapped)?;
+            .map_err(read_error)?;
         if self
             .endpoint
             .pair_service(config.space)
             .await
-            .map_err(mapped)?
+            .map_err(read_error)?
             .is_some()
         {
-            self.client.refresh_authority().await.map_err(mapped)?;
+            self.client.refresh_authority().await.map_err(read_error)?;
         }
         if kind == OutboundKind::BurnDeletion {
             let same_space = message.space == config.space;
@@ -131,7 +131,7 @@ impl BoundaryChecks for MirrorBoundary {
                     .client
                     .mirrored_source_burned(message)
                     .await
-                    .map_err(mapped)?);
+                    .map_err(read_error)?);
             return Gate::Delete { same_space, burned }
                 .check(&registration.store, self.endpoint.now());
         }
@@ -144,7 +144,10 @@ impl BoundaryChecks for MirrorBoundary {
             return Ok(());
         }
         // A burned message is never posted, not even as a placeholder.
-        self.endpoint.message_facts(message).await.map_err(mapped)?;
+        self.endpoint
+            .message_facts(message)
+            .await
+            .map_err(read_error)?;
         if !self.content {
             return Ok(());
         }
@@ -152,17 +155,17 @@ impl BoundaryChecks for MirrorBoundary {
             .endpoint
             .bridge_message(message)
             .await
-            .map_err(mapped)?;
+            .map_err(read_error)?;
         let projections = self
             .endpoint
             .consent_projections(config.space, [message_view.facts.author].into())
             .await
-            .map_err(mapped)?;
+            .map_err(read_error)?;
         let freshness = self
             .endpoint
             .security_bounds()
             .await
-            .map_err(mapped)?
+            .map_err(read_error)?
             .consent_freshness();
         Gate::Consent(BridgeConsent::read(
             &projections,
@@ -193,6 +196,52 @@ fn uncarried() -> File {
 type RelayKey = crate::email::BoundEncryptionKey;
 #[cfg(not(any(feature = "openpgp", feature = "smime")))]
 type RelayKey = std::convert::Infallible;
+
+impl<T> Bridge<T> {
+    /// Switch the conversation at its sequenced announcement. An older registration
+    /// may already have crossed that point while this one waited for approval or a
+    /// declaration. Leave even an unresolved post to its original effect journal.
+    pub(crate) async fn begin_mirroring(&self, registration: &Registration) -> Result<()> {
+        use crate::store::get;
+        let (id, space) = (registration.config().id, registration.config().space);
+        let pair = registration.is_pair().await?;
+        self.store
+            .transaction(move |tx| {
+                let ready = key("bridge-ready", &id)?;
+                if get::<bool>(tx, &ready)?.unwrap_or(false) {
+                    return Ok(());
+                }
+                if !pair {
+                    let begun: Seq =
+                        get(tx, &key("mirror-begun", &id)?)?.ok_or(Error(Outcome::NotFound))?;
+                    let current = key("mirror-current", &space)?;
+                    let previous: Option<(Seq, RegistrationId)> = get(tx, &current)?;
+                    let mut after = begun;
+                    if let Some((start, old)) = previous {
+                        if start >= begun {
+                            // A later adoption finished first.
+                            put(tx, &key("mirror-cursor", &id)?, &begun)?;
+                            put(tx, &key("mirror-until", &id)?, &begun)?;
+                            return put(tx, &ready, &true);
+                        }
+                        let cursor: Option<Seq> = get(tx, &key("mirror-cursor", &old)?)?;
+                        after = after.max(cursor.unwrap_or(start));
+                        if let Some(post) = get::<Option<Flight>>(tx, &key("mirror-flight", &old)?)?
+                            .flatten()
+                            .filter(|f| !f.deletion)
+                        {
+                            after = after.max(post.message.seq);
+                        }
+                        put(tx, &key("mirror-until", &old)?, &begun)?;
+                    }
+                    put(tx, &current, &(begun, id))?;
+                    put(tx, &key("mirror-cursor", &id)?, &after)?;
+                }
+                put(tx, &ready, &true)
+            })
+            .await
+    }
+}
 
 impl<T: PlatformTransport> Bridge<T> {
     /// The key relay-sealed mail goes to on this pass, or `None` in any other mode: the one the
@@ -366,6 +415,38 @@ impl<T: PlatformTransport> Bridge<T> {
             Ok(report) => report.deferred.as_ref(),
             Err(error) => Some(&error.0),
         };
+        let config = registration.config();
+        if config.matrix_relay()
+            && (stopped.is_none() || stopped == Some(&Outcome::VerificationStale))
+        {
+            let held = stopped.is_some();
+            if registration
+                .get::<bool>("matrix-hold")
+                .await?
+                .unwrap_or(false)
+                != held
+            {
+                crate::dialogue::send(
+                    &self.endpoint,
+                    &self.client,
+                    config.space,
+                    &crate::dialogue::Dialogue::MatrixHold {
+                        registration: config.id,
+                        held,
+                    },
+                )
+                .await?;
+                registration.put("matrix-hold", held).await?;
+                note!(
+                    Change,
+                    Step::Bridge,
+                    "Matrix room verification hold changed",
+                    from = !held,
+                    to = held,
+                    registration = config.id
+                );
+            }
+        }
         let key = key("mirror-deferred", &registration.config().id)?;
         let previous = self.store.get::<(Timestamp, Outcome)>(key.clone()).await?;
         if previous.as_ref().map(|(_, reason)| reason) != stopped {
@@ -453,7 +534,7 @@ impl<T: PlatformTransport> Bridge<T> {
         // is never posted, and its earlier post is withdrawn.
         let session = self.client_for(registration.config().space).await?;
         if let Err(error) = session.synchronize_burns().await {
-            report.deferred = Some(rtk_types::HasOutcome::outcome(&error));
+            report.deferred = Some(error.outcome());
             return Ok(report);
         }
         if let Err(error) = self.delete_burned(registration, &mut report, false).await {
@@ -471,11 +552,18 @@ impl<T: PlatformTransport> Bridge<T> {
             .statement
             .principal;
         let cursor = self.cursor(id).await?;
-        let rows = self
+        let until: Option<Seq> = self.store.get(key("mirror-until", &id)?).await?;
+        if until.is_some_and(|end| cursor >= end) {
+            return Ok(report);
+        }
+        let mut rows = self
             .endpoint
             .deliverable_after(space, cursor, SCAN_LIMIT)
             .await
             .map_err(mapped)?;
+        if let Some(end) = until {
+            rows.retain(|row| row.message.seq <= end);
+        }
         // What waits here is posted once the repository is private again.
         if rows.iter().any(|row| self.bridged(row, me))
             && let Err(error) = self.still_private(registration).await
@@ -505,6 +593,13 @@ impl<T: PlatformTransport> Bridge<T> {
                 // order is kept; a definite refusal of this message alone moves past it.
                 report.deferred = Some(error.0.clone());
                 if transient(&error.0) || self.flight(id).await?.is_some() {
+                    note!(
+                        Warn,
+                        Step::Bridge,
+                        "mirror scan waits at this message",
+                        registration = id,
+                        outcome = error.0
+                    );
                     break;
                 }
                 self.set_cursor(id, row.message.seq).await?;
@@ -624,26 +719,37 @@ impl<T: PlatformTransport> Bridge<T> {
     ) -> Result<Option<Delivery>> {
         let config = registration.config();
         let secret = row.kind == Kind::Secret;
-        let locator = match self.endpoint.create_locator(row.message).await {
+        let locator = match self
+            .endpoint
+            .create_locator(row.message)
+            .await
+            .map_err(read_error)
+        {
             Ok(text) => Locator::parse(text).map_err(crate::error::mapped)?,
             // Burned or hidden before it could be reported: nothing crosses.
+            Err(error) if transient(&error.0) => return Err(error),
             Err(_) => return Ok(None),
         };
         let (content, policy) = if secret || row.view_limited {
             // No envelope, handle, kind, name or policy is read; only the fact of a message.
             (Content::LocatorOnly, rtk_proto::DerivativePolicy::default())
         } else {
-            match self.endpoint.bridge_message(row.message).await {
+            match self
+                .endpoint
+                .bridge_message(row.message)
+                .await
+                .map_err(read_error)
+            {
                 Ok(view) => {
                     let mut content = Content::from_payload(&view.payload);
                     if let Content::Text { files, .. } = &mut content {
                         for (index, info) in &view.attachments {
-                            *files = std::mem::take(files);
-                            files.push(self.carry(row.message, *index, info).await);
+                            files.push(self.carry(row.message, *index, info).await?);
                         }
                     }
                     (content, view.derivative_policy)
                 }
+                Err(error) if transient(&error.0) => return Err(error),
                 Err(_) => return Ok(None),
             }
         };
@@ -651,7 +757,7 @@ impl<T: PlatformTransport> Bridge<T> {
             .endpoint
             .space_info(config.space)
             .await
-            .map_err(mapped)?;
+            .map_err(read_error)?;
         let origin = if row.kind == Kind::External {
             // Data another bridge sealed is bridge-asserted: it goes back only to its own
             // platform, never through this attachment (PRD §17.6).
@@ -664,7 +770,12 @@ impl<T: PlatformTransport> Bridge<T> {
         let authorization = BridgeAuthorization {
             attachment: Ok(()),
             // The space's standing-scope approval: held, in force, with reach left (PRD §6.9).
-            approval: registration.standing(row.message).await,
+            approval: match registration.standing(row.message).await {
+                Err(outcome) if transient(&outcome) || outcome == Outcome::Failed => {
+                    return Err(Outcome::TargetUnavailable.into());
+                }
+                decision => decision,
+            },
             // The bridge's own plaintext-inventory declaration names who operates it; an
             // unnamed operator is the host (PRD §17.6), declared as such.
             operator_declared: matches!(
@@ -684,20 +795,14 @@ impl<T: PlatformTransport> Bridge<T> {
                 .message_facts(row.message)
                 .await
                 .map(|_| ())
-                .map_err(|error| error.outcome()),
-            authority: match self
+                .map_err(read_error)
+                .map_err(|e| e.0),
+            authority: self
                 .endpoint
                 .require_fresh_authority_in(config.space)
                 .await
-                .map_err(mapped)
-            {
-                // The bridge itself is not up to date. It starts no post about a message then, and
-                // a placeholder is one (PRD §8.5, synchronization rule): the message waits.
-                Err(Error(Outcome::PolicyInputStale)) => {
-                    return Err(Error(Outcome::PolicyInputStale));
-                }
-                known => known.map_err(|error| error.0),
-            },
+                .map_err(read_error)
+                .map_err(|e| e.0),
             network: Ok(()),
             relay_header_protection: matches!(config.mode, Mode::RelaySealed)
                 && crate::registration::relay_sealed_built(config.platform),
@@ -705,23 +810,30 @@ impl<T: PlatformTransport> Bridge<T> {
         // An opt-in counts for an hour and is renewed in the log. One that ran out while the bridge
         // was away may be renewed in what it has not read yet, and a placeholder would be for good.
         let read = self.endpoint.has_read_lately(config.space);
-        let read = read.await.map_err(mapped)?;
+        let read = read.await.map_err(read_error)?;
         let projections = self
             .endpoint
             .consent_projections(config.space, [row.author].into())
             .await
-            .map_err(mapped)?;
+            .map_err(read_error)?;
         let freshness = self
             .endpoint
             .security_bounds()
             .await
-            .map_err(mapped)?
+            .map_err(read_error)?
             .consent_freshness();
         let counts = projections.fresh(row.author, config.space, self.clock.now(), freshness);
         let ran_out =
             counts.is_none() && projections.highest_cg(row.author, config.space).is_some();
         if ran_out && !read && !secret && !row.view_limited {
             return Err(Outcome::PolicyInputStale.into());
+        }
+        for result in [&authorization.burn, &authorization.authority] {
+            if let Err(outcome) = result
+                && transient(outcome)
+            {
+                return Err(Error(outcome.clone()));
+            }
         }
         match Delivery::mirror(
             registration,
@@ -750,26 +862,33 @@ impl<T: PlatformTransport> Bridge<T> {
     }
 
     /// One attachment's bytes, or the unnamed marker file when it cannot be carried.
-    async fn carry(&self, message: MessageRef, index: u32, info: &rtk_sdk::AttachmentInfo) -> File {
+    async fn carry(
+        &self,
+        message: MessageRef,
+        index: u32,
+        info: &rtk_sdk::AttachmentInfo,
+    ) -> Result<File> {
         // Neither the carrier request nor a hosted copy can enforce an independent
         // file deadline (§7.9, §8.2). Leave the bytes and name at the endpoint.
         if info.expires_at.is_some() || info.erased || info.size > MAX_FILE {
-            return uncarried();
+            return Ok(uncarried());
         }
-        let Ok(session) = self.client_for(message.space).await else {
-            return uncarried();
-        };
+        let session = self.client_for(message.space).await?;
+        crate::bridge::boundary("bridge.mirror.file")
+            .map_err(|_| Error(Outcome::TargetUnavailable))?;
         match self
             .endpoint
             .read_attachment(message, index as usize, MAX_FILE, &*session)
             .await
+            .map_err(read_error)
         {
-            Ok(bytes) => File {
+            Ok(bytes) => Ok(File {
                 name: info.name.clone(),
                 media_type: info.media_type.clone(),
                 bytes: bytes.to_vec(),
-            },
-            Err(_) => uncarried(),
+            }),
+            Err(error) if transient(&error.0) => Err(error),
+            Err(_) => Ok(uncarried()),
         }
     }
 

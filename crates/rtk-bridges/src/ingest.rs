@@ -587,7 +587,8 @@ impl Verifier {
                     }
                     _ => {}
                 }
-                if json.pointer("/event/bot_id").is_some()
+                if redundant_mention(&json)
+                    || json.pointer("/event/bot_id").is_some()
                     || json.pointer("/event/subtype").and_then(|v| v.as_str())
                         == Some("bot_message")
                 {
@@ -783,6 +784,31 @@ impl Ingest {
         Ok(message)
     }
 
+    async fn attribute(
+        &self,
+        endpoint: &rtk_sdk::Endpoint,
+        registration: &crate::registration::Registration,
+        event: &VerifiedEvent,
+        message: &mut InboundMessage,
+    ) -> Result<()> {
+        let identities = self.identities.clone().at(endpoint);
+        if message.account.platform == Platform::Slack {
+            message.mentions = identities
+                .slack_mentions(&message.account.workspace, &message.text)
+                .await?;
+        }
+        if let Some(link) = identities.linked(&message.account).await?
+            && (!registration.config().matrix_relay() || link.holds(event.pinned_key()))
+        {
+            message.trust = Trust::Linked {
+                principal: link.principal,
+                via: "bridge".into(),
+                on_behalf_of: link.principal,
+            };
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn accept_with_attachments<B: rtk_sdk::BlobTransport, F: AttachmentSource>(
         &self,
@@ -818,21 +844,8 @@ impl Ingest {
         {
             return Ok(receipt);
         }
-        if message.account.platform == Platform::Slack {
-            message.mentions = self
-                .identities
-                .slack_mentions(&message.account.workspace, &message.text)
-                .await?;
-        }
-        if let Some(link) = self.identities.linked(&message.account).await?
-            && (!registration.config().matrix_relay() || link.holds(event.pinned_key()))
-        {
-            message.trust = Trust::Linked {
-                principal: link.principal,
-                via: "bridge".into(),
-                on_behalf_of: link.principal,
-            };
-        }
+        self.attribute(endpoint, &registration, &event, &mut message)
+            .await?;
         let mut prepared = Vec::new();
         let mut total = 0usize;
         for (index, file) in event.files()?.into_iter().enumerate() {
@@ -855,7 +868,7 @@ impl Ingest {
                     });
                     continue;
                 }
-                Err(error) if error.0 == Outcome::JournalUnavailable => {
+                Err(error) if crate::bridge::transient(&error.0) => {
                     return Err(error);
                 }
                 Err(error) => {
@@ -880,8 +893,8 @@ impl Ingest {
             {
                 Ok(attachment) => attachment,
                 Err(error) => {
-                    let error = mapped(error);
-                    if error.0 == Outcome::JournalUnavailable {
+                    let error = crate::bridge::read_error(error);
+                    if crate::bridge::transient(&error.0) {
                         return Err(error);
                     }
                     message.attachment_refusals.push(AttachmentRefusal {
@@ -942,21 +955,8 @@ impl Ingest {
         let mut message = self
             .addressed_message(&registration, &event, namespace, now)
             .await?;
-        if message.account.platform == Platform::Slack {
-            message.mentions = self
-                .identities
-                .slack_mentions(&message.account.workspace, &message.text)
-                .await?;
-        }
-        if let Some(link) = self.identities.linked(&message.account).await?
-            && (!registration.config().matrix_relay() || link.holds(event.pinned_key()))
-        {
-            message.trust = Trust::Linked {
-                principal: link.principal,
-                via: "bridge".into(),
-                on_behalf_of: link.principal,
-            };
-        }
+        self.attribute(endpoint, &registration, &event, &mut message)
+            .await?;
         let at = self
             .store
             .receive_time(
@@ -1007,6 +1007,12 @@ impl Ingest {
             .map_err(mapped)
     }
 }
+// The configured message.* subscriptions carry the post itself. app_mention
+// describes the same post under a separate delivery ID.
+fn redundant_mention(json: &serde_json::Value) -> bool {
+    json.pointer("/event/type").and_then(|t| t.as_str()) == Some("app_mention")
+}
+
 fn slack_json(body: &[u8]) -> Result<serde_json::Value> {
     if let Ok(json) = serde_json::from_slice::<serde_json::Value>(body) {
         if json.get("bridge_command").is_some() {
@@ -1222,10 +1228,19 @@ fn parse_message(platform: Platform, json: &serde_json::Value) -> Result<Inbound
                 .and_then(|v| v.as_str())
                 .map(|name| Operation {
                     name: name.into(),
-                    args: json
-                        .pointer("/data/options")
-                        .cloned()
-                        .unwrap_or(serde_json::Value::Null),
+                    args: if crate::start::asks_the_bridge(name) {
+                        let text = json
+                            .pointer("/data/options")
+                            .and_then(|options| options.as_array())
+                            .and_then(|options| match options.as_slice() {
+                                [option] => option.get("value")?.as_str(),
+                                _ => None,
+                            })
+                            .unwrap_or("");
+                        serde_json::json!({"text": text})
+                    } else {
+                        json.pointer("/data/options").cloned().unwrap_or_default()
+                    },
                 });
             (
                 id_at(json, "/guild_id")?,
@@ -1405,7 +1420,8 @@ pub(crate) fn connection_event(
             {
                 return Err(Outcome::SignatureInvalid.into());
             }
-            if json.pointer("/event/bot_id").is_some()
+            if redundant_mention(&json)
+                || json.pointer("/event/bot_id").is_some()
                 || json.pointer("/event/subtype").and_then(|v| v.as_str()) == Some("bot_message")
             {
                 return Err(Outcome::PolicyDenied.into());
@@ -1473,7 +1489,7 @@ pub(crate) fn connection_event(
                 return Err(Outcome::SignatureInvalid.into());
             }
             (
-                id.clone(),
+                envelope.map_or_else(|| id.clone(), str::to_owned),
                 id,
                 serde_json::to_vec(&json).map_err(malformed)?,
             )

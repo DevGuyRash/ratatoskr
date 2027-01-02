@@ -913,6 +913,9 @@ pub struct BridgeView {
     pub operator: String,
     pub infrastructure: String,
     pub state: BridgeState,
+    /// Why posts wait and how the operator can resume them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<String>,
     /// Why the state is `not-joined` or `ended`. `bridge.detach` takes such an attachment off the list.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub withdrawn: Option<String>,
@@ -945,6 +948,17 @@ pub struct BridgeDetached {
     /// by hand. Absent once it is out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub still_member: Option<String>,
+}
+
+/// End a platform account link personally or as an administrator of its space.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BridgeUnlinkRequest {
+    #[schemars(with = "Via<RegistrationId>")]
+    pub registration: RegistrationId,
+    #[schemars(with = "Via<PrincipalId>")]
+    pub principal: PrincipalId,
+    pub platform_account: String,
 }
 
 /// Prepare the two-sided platform-account-linking ceremony.

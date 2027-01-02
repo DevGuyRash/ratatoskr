@@ -4,6 +4,7 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 pub struct Issuer {
     pub config: rtk_gateway::launch::OAuthConfig,
+    pub queries: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     _task: tokio::task::JoinSet<()>,
 }
 
@@ -33,6 +34,8 @@ pub async fn start(
     let tls = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(certificate.server_config()));
     let audience = format!("{origin}/mcp");
     let mut task = tokio::task::JoinSet::new();
+    let queries = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = queries.clone();
     task.spawn(async move {
         while let Ok((socket, _)) = listener.accept().await {
             let Ok(mut socket) = tls.accept(socket).await else {
@@ -44,6 +47,7 @@ pub async fn start(
                 assert!(asked.len() < 16_384);
                 asked.push(socket.read_u8().await.unwrap());
             }
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let asked = String::from_utf8(asked).unwrap();
             assert!(asked.starts_with("POST /introspect "));
             assert!(asked.contains("Basic fixture"));
@@ -79,6 +83,7 @@ pub async fn start(
     });
     Issuer {
         config,
+        queries,
         _task: task,
     }
 }

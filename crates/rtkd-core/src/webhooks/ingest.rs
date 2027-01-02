@@ -684,38 +684,52 @@ pub(super) async fn seal(
                 .await
             }
         };
-        match result {
-            Ok(()) => {}
-            // Its registrant may no longer bring it in, or it can never be sealed, and then it
-            // holds up nothing behind it. The provider was told that it was taken in, so its
-            // registrant is told that it was not.
-            Err(
-                outcome @ (Outcome::PolicyDenied
-                | Outcome::NotFound
-                | Outcome::Malformed
-                | Outcome::TargetMismatch),
-            ) => {
-                note!(
-                    Warn,
-                    Step::Delivery,
-                    "webhook ingest event dropped",
-                    registration = ingest.id,
-                    outcome
-                );
-                if let Some(Hook::Ingest(mut held)) = load(&context.state_dir, ingest.id)? {
-                    held.dropped
-                        .push((event_id, outcome, runtime.endpoint().now()));
-                    let excess = held.dropped.len().saturating_sub(REPORTED);
-                    held.dropped.drain(..excess);
-                    save(&context.state_dir, ingest.id, &Hook::Ingest(held))?;
-                }
-            }
-            Err(outcome) => return Err(Error::refused(outcome, "ingest event")),
-        }
+        finish_event(context, ingest, event_id, runtime.endpoint().now(), result)?;
         std::fs::remove_file(path)?;
     }
     Ok(())
 }
+/// Both placements must report a permanent rejection before releasing the
+/// event. The caller holds the registration lock. A lost acknowledgment can
+/// repeat a report for the same event, so retain just one.
+fn finish_event(
+    context: &DispatchContext,
+    ingest: &Ingest,
+    event_id: String,
+    now: Timestamp,
+    result: std::result::Result<(), Outcome>,
+) -> Result<()> {
+    match result {
+        Ok(()) => {}
+        // Its registrant may no longer bring it in, or it can never be sealed, and then it
+        // holds up nothing behind it. The provider was told that it was taken in, so its
+        // registrant is told that it was not.
+        Err(
+            outcome @ (Outcome::PolicyDenied
+            | Outcome::NotFound
+            | Outcome::Malformed
+            | Outcome::TargetMismatch),
+        ) => {
+            note!(
+                Warn,
+                Step::Delivery,
+                "webhook ingest event dropped",
+                registration = ingest.id,
+                outcome
+            );
+            if let Some(Hook::Ingest(mut held)) = load(&context.state_dir, ingest.id)? {
+                held.dropped.retain(|(id, _, _)| id != &event_id);
+                held.dropped.push((event_id, outcome, now));
+                let excess = held.dropped.len().saturating_sub(REPORTED);
+                held.dropped.drain(..excess);
+                save(&context.state_dir, ingest.id, &Hook::Ingest(held))?;
+            }
+        }
+        Err(outcome) => return Err(Error::refused(outcome, "ingest event")),
+    }
+    Ok(())
+}
+
 /// Seal one event into the space. The deduplication record and the sealed message are one commit
 /// of the endpoint's store, so an event is sealed once however often this is asked.
 async fn seal_event(
@@ -841,17 +855,30 @@ pub(super) async fn collect(
                 event.event_id,
                 zeroize::Zeroizing::new(event.body),
                 event.received_at.min(now),
-            )
-            .map_err(domain)?;
-        Sealing {
-            context,
-            runtime: &runtime,
-            client: &client,
-            ingest,
+            );
+        let result = match asserted {
+            Err(error) => Err(error.outcome()),
+            Ok(asserted) => Sealing {
+                context,
+                runtime: &runtime,
+                client: &client,
+                ingest,
+            }
+            .accept(asserted)
+            .await
+            .map(|_| ())
+            .map_err(|error| error.outcome()),
+        };
+        if result.is_err() {
+            let _guard = exclusive(&context.state_dir, ingest.id).await;
+            finish_event(
+                context,
+                ingest,
+                data_encoding::HEXLOWER.encode(&key.0),
+                now,
+                result,
+            )?;
         }
-        .accept(asserted)
-        .await
-        .map_err(domain)?;
         ask(IngestHookAction::Sealed {
             registration: ingest.id,
             event: key,
@@ -875,6 +902,7 @@ impl DurableAccept for Sealing<'_> {
         let endpoint = self.runtime.endpoint();
         let key = event.dedup_key();
         let event_id = data_encoding::HEXLOWER.encode(&key.0);
+        rtk_env::failpoint!("webhook.host_unsealable").map_err(|_| refused(Outcome::Malformed))?;
         let _guard = exclusive(&self.context.state_dir, self.ingest.id).await;
         if endpoint
             .ingest_receipt(self.ingest.id, event_id.clone())
