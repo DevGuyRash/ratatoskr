@@ -171,7 +171,7 @@ impl Connector for Shows {
 /// answers first shows it a change that no witness saw, and leads it nowhere.
 #[tokio::test]
 async fn an_endpoint_that_was_away_follows_only_what_the_witnesses_saw() {
-    let pki = common::system_pki();
+    let mut pki = common::system_pki();
     let [own, thief] = std::array::from_fn(|_| tempfile::tempdir().unwrap());
     let keys = |dir: &Path| BrokerKeys::load_or_create(dir, KT_KEY_NAME).unwrap();
     let first = keys(own.path());
@@ -180,15 +180,15 @@ async fn an_endpoint_that_was_away_follows_only_what_the_witnesses_saw() {
         thief.path().join("broker.seed"),
     )
     .unwrap();
-    let state = tempfile::tempdir().unwrap();
-    let mut config = pki.config(Arc::new(MemoryKeyStore::new()), 9903);
-    config.trust.broker = first.verifying_key();
-    config.trust.kt.log_key = first.transparency_key();
-    config.trust.kt.vrf = first.transparency_vrf();
-    let origin = config.trust.kt.origin.clone();
-    assert!(!config.trust.kt.witnesses.is_member_operated());
-    let store = EndpointStore::open(state.path().join("endpoint.db")).unwrap();
-    let endpoint = Endpoint::create(store, config).await.unwrap();
+    pki.broker = rtk_testkit::server_keys::signer(own.path());
+    pki.kt_trust.log_key = first.transparency_key();
+    pki.kt_trust.vrf = first.transparency_vrf();
+    assert!(!pki.kt_trust.witnesses.is_member_operated());
+    let origin = pki.kt_trust.origin.clone();
+    let kind = rtk_identity::PrincipalKind::Human;
+    let custody = rtk_types::KeyCustody::PrincipalHeld;
+    let member = common::Member::enroll_unpublished(&pki, 9903, kind, custody, false, None).await;
+    let endpoint = &member.endpoint;
 
     let log_key = |dir: &Path| {
         let seed = rtk_testkit::server_keys::log_seed(dir);
