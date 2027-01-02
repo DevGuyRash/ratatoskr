@@ -71,6 +71,15 @@ impl Known {
             waiting.insert(id.clone(), entry);
             self.late.push(id);
         }
+        // Keep each sender's FIFO order, interleaving one event per sender
+        // before a second from any sender. Retried IDs rejoin at the tail.
+        let mut seen = BTreeSet::new();
+        let (first, rest): (Vec<_>, Vec<_>) = self
+            .late
+            .drain(..)
+            .partition(|id| seen.insert(&waiting[id].1));
+        self.late.extend(first);
+        self.late.extend(rest);
         if waiting.len() > 128 && previous <= 128 {
             note!(
                 Warn,
