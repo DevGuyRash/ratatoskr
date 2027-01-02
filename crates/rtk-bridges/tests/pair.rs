@@ -1118,7 +1118,8 @@ fn a_linked_person_votes_even_outside_the_group_and_a_new_link_stops_the_decisio
 
 async fn linked_electorate() {
     let _serial = SERIAL.lock().await;
-    let s = Scenario::new().await;
+    let clock = world::OffsetClock::default();
+    let s = Scenario::with_clock(std::sync::Arc::new(clock.clone())).await;
     let registration = s.adopted().await;
     world::link_bob(&s).await;
     let started = s
@@ -1177,6 +1178,52 @@ async fn linked_electorate() {
         [s.alice.principal, s.bob.principal].into()
     );
     assert!(!s.bob.endpoint.spaces().await.unwrap().contains(&pair));
+    let ended = principal::unlink(
+        &s.bob.endpoint,
+        &s.b,
+        s.space,
+        s.id,
+        account_of("U-bob"),
+        s.bob.principal,
+    )
+    .await
+    .unwrap();
+    assert_eq!(world::verdict(&s, ended).await, None);
+    let held = s.bridge.registration(id).await.unwrap();
+    s.bridge.serve_dialogue(&held).await.unwrap();
+    assert_eq!(
+        reopened(&s)
+            .pair_voters(&s.member.endpoint, pair)
+            .await
+            .unwrap(),
+        [s.alice.principal].into()
+    );
+    sdk::eventually(&s.alice.endpoint, || async {
+        s.alice
+            .endpoint
+            .control_records(
+                pair,
+                "rtk-sdk.bridged-pair-link".into(),
+                rtk_types::Seq(0),
+                32,
+            )
+            .await
+            .unwrap()
+            .iter()
+            .any(|record| record.body.is_empty())
+    })
+    .await;
+    assert_eq!(
+        s.alice
+            .endpoint
+            .open_direct_from_bridged(pair, s.world.pki.template(SpaceTemplate::Direct))
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::NotAdmitted
+    );
+    s.pass_time(&clock, rtk_types::DurationMs::from_mins(6))
+        .await;
     // Discard the first code at the platform so the second ceremony uses its own.
     s.fake.seen.lock().unwrap().clear();
     world::link_bob(&s).await;

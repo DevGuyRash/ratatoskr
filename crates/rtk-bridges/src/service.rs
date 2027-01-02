@@ -62,39 +62,27 @@ pub struct Round {
 }
 
 impl<T: PlatformTransport, S: InboundSource, F: AttachmentSource> Service<T, S, F> {
-    async fn reader(&self, attachments: &[RegistrationId]) -> Option<RegistrationId> {
+    async fn reader(&self) -> Option<RegistrationId> {
         let mut pair = None;
-        // During renewal prefer the newest ready attachment of the same space.
-        for id in attachments.iter().rev() {
-            let registration = match self.bridge.registration(*id).await {
-                Ok(registration) => registration,
-                Err(error) => {
-                    note!(
-                        Warn,
-                        Step::Bridge,
-                        "attachment cannot be opened to choose the platform reader",
-                        registration = id,
-                        outcome = error.0
-                    );
-                    continue;
-                }
-            };
-            if !registration.is_live(self.bridge.clock.now()).await
-                || !self.bridge.ready(*id).await.unwrap_or(false)
-            {
-                continue;
-            }
-            match registration.is_pair().await {
-                Ok(false) => return Some(*id),
-                Ok(true) => pair = pair.or(Some(*id)),
-                Err(error) => note!(
+        for registration in self
+            .bridge
+            .serving_registrations()
+            .await
+            .map_err(|error| {
+                note!(
                     Warn,
                     Step::Bridge,
-                    "attachment passed over as the platform reader",
-                    registration = id,
+                    "cannot choose a platform reader",
                     outcome = error.0
-                ),
+                );
+            })
+            .ok()?
+        {
+            let id = registration.config().id;
+            if !registration.is_pair().await.ok()? {
+                return Some(id);
             }
+            pair = Some(id);
         }
         pair
     }
@@ -128,7 +116,15 @@ impl<T: PlatformTransport, S: InboundSource, F: AttachmentSource> Service<T, S, 
         };
         // One platform connection serves every attachment, so one of them reads it for all: the
         // attachment itself while there is one, and otherwise a pair a platform user started.
-        let reader = self.reader(&attachments).await;
+        let reader = self.reader().await;
+        if let Err(error) = self.bridge.identities().sweep().await {
+            note!(
+                Warn,
+                Step::Bridge,
+                "account membership sweep deferred",
+                outcome = error.0
+            );
+        }
         let mut spaces: std::collections::BTreeSet<_> =
             self.spaces.iter().map(|space| space.id).collect();
         for id in attachments {

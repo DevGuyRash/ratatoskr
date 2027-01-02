@@ -532,6 +532,27 @@ async fn the_bridges_carried_copy_of_a_mirrored_message_burns_with_it() {
     .await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_retryable_refusal_erases_the_unsent_carrier_copy() {
+    let _serial = SERIAL.lock().await;
+    let s = Scenario::new().await;
+    let registration = s.adopted().await;
+    s.bob_opts_in().await;
+    let words = "waiting for verification";
+    s.says(&s.bob, &s.b, words).await;
+    let cut = "bridge.test.hold";
+    rtk_env::failpoints::set(cut, rtk_env::failpoints::Action::Error);
+    let report = s.bridge.mirror_pass(&registration).await;
+    rtk_env::failpoints::remove(cut);
+    assert_eq!(
+        report.unwrap().deferred,
+        Some(rtk_types::Outcome::VerificationStale)
+    );
+    assert_eq!(carried(&s, words).await, 0);
+    assert_eq!(s.bridge.mirror_pass(&registration).await.unwrap().posted, 1);
+    assert_eq!(carried(&s, words).await, 1);
+}
+
 /// How many messages the bridge holds in its carrier whose request carries `words`.
 async fn carried(s: &Scenario, words: &str) -> usize {
     let rows = s
@@ -1440,6 +1461,21 @@ async fn interrupted_adoption(boundary: &'static str) {
         !first.unwrap().contains(&Adoption::Adopted(s.id)),
         "{boundary}: not ready yet"
     );
+    if boundary == "bridge.ready.accepted" {
+        // A pre-upgrade adoption persisted the registration without a start.
+        let db =
+            rtk_store::EndpointStore::open(s._dir.path().join("bridge-role/bridge.db")).unwrap();
+        db.with_txn(|tx| {
+            let key = rtk_codec::to_vec(&("rtk-bridges", "mirror-begun", s.id)).unwrap();
+            assert_eq!(
+                tx.execute("DELETE FROM endpoint_kv WHERE key=?1", [key])
+                    .unwrap(),
+                1
+            );
+            Ok(())
+        })
+        .unwrap();
+    }
     // Later passes finish it, once, wherever it stopped.
     let finished = std::sync::Mutex::new(Vec::new());
     sdk::eventually(&s.member.endpoint, || async {

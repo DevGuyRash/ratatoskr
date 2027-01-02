@@ -1327,8 +1327,8 @@ impl Endpoint {
             let record = space::load(ctx.tx, space)?;
             match record.state {
                 space::SpaceState::Active => {}
-                space::SpaceState::Removed => return Ok(false),
-                _ => return Err(Outcome::PolicyDenied.into()),
+                space::SpaceState::Removed | space::SpaceState::Closed => return Ok(false),
+                _ => return Err(Outcome::PolicyInputStale.into()),
             }
             crate::facts::require_fresh_in(ctx, space)?;
             let me = ctx.principal()?;

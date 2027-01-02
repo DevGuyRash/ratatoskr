@@ -42,6 +42,11 @@ pub enum Dialogue {
         request: MessageRef,
         proposal: Proposal,
     },
+    LinkLimited {
+        registration: RegistrationId,
+        request: MessageRef,
+        retry_at: rtk_types::Timestamp,
+    },
     /// Member to bridge: the code as the human typed it, and the device's signed confirmation.
     LinkConfirm {
         registration: RegistrationId,
@@ -141,6 +146,8 @@ pub async fn send(
     // admission. A stop after acceptance must reuse the same outbox row.
     let once = match dialogue {
         Dialogue::LinkChallenge { .. }
+        | Dialogue::LinkLimited { .. }
+        | Dialogue::LinkResult { .. }
         | Dialogue::CopyBurned { .. }
         | Dialogue::PairWelcome { .. } => {
             let bytes = rtk_codec::to_vec(&("rtk-bridges.reply", dialogue)).map_err(malformed)?;
@@ -259,6 +266,7 @@ impl Dialogue {
         match self {
             Self::LinkRequest { registration, .. }
             | Self::LinkChallenge { registration, .. }
+            | Self::LinkLimited { registration, .. }
             | Self::Unlink { registration, .. }
             | Self::LinkConfirm { registration, .. }
             | Self::LinkResult { registration, .. }
@@ -426,7 +434,13 @@ impl<T: PlatformTransport> Bridge<T> {
                 Err(error) => report.refused.push(error.0),
             }
             cursor = record.message.seq;
-            self.store.put(cursor_key.clone(), cursor).await?;
+            let slot = cursor_key.clone();
+            self.store
+                .transaction(move |tx| {
+                    put(tx, &slot, &cursor)?;
+                    crate::store::delete(tx, &key("unlink-done", &record.message)?)
+                })
+                .await?;
         }
         self.take_consents(registration, &mut report).await?;
         Ok(report)
@@ -800,36 +814,56 @@ impl<T: PlatformTransport> Bridge<T> {
                     return Err(error);
                 }
             };
-            // One request per sender and per recipient for the life of a code, across
-            // registrations and restarts. Retrying the same sealed request takes no slot.
+            // One per requester, three distinct requests per account in a sliding
+            // code lifetime. A crash before delivery reuses the same reservation.
             let sender = key("link-sender", &record.sender)?;
-            let recipient = key("link-recipient", &account)?;
+            let recipient = key("link-requests", &account)?;
             let request = record.message;
-            let allowed = self
+            let limited = self
                 .store
                 .transaction(move |tx| {
-                    for slot in [&sender, &recipient] {
-                        if let Some((last, until)) =
-                            get::<(MessageRef, rtk_types::Timestamp)>(tx, slot)?
-                            && last != request
-                            && now < until
-                        {
-                            return Ok(false);
-                        }
+                    let mut active: Vec<(MessageRef, rtk_types::Timestamp)> =
+                        get(tx, &recipient)?.unwrap_or_default();
+                    active.retain(|(_, until)| now < *until);
+                    if active.iter().any(|(id, _)| *id == request) {
+                        return Ok(None);
+                    }
+                    if let Some((last, until)) =
+                        get::<(MessageRef, rtk_types::Timestamp)>(tx, &sender)?
+                        && last != request
+                        && now < until
+                    {
+                        return Ok(Some(until));
+                    }
+                    if active.len() >= 3 {
+                        return Ok(active.iter().map(|r| r.1).min());
                     }
                     let reservation = (request, now.saturating_add(crate::identity::LINK_LIFETIME));
+                    active.push(reservation);
                     put(tx, &sender, &reservation)?;
-                    put(tx, &recipient, &reservation)?;
-                    Ok(true)
+                    put(tx, &recipient, &active)?;
+                    Ok(None)
                 })
                 .await?;
-            if !allowed {
+            if let Some(retry_at) = limited {
                 note!(
                     Refused,
                     Step::Bridge,
-                    "link code requested again within five minutes",
+                    "link code request limit reached",
                     registration = config.id
                 );
+                send(
+                    &self.endpoint,
+                    &self.client,
+                    config.space,
+                    &Dialogue::LinkLimited {
+                        registration: config.id,
+                        request,
+                        retry_at,
+                    },
+                )
+                .await
+                .map_err(|_| Error(Outcome::JournalUnavailable))?;
                 return Err(Outcome::PolicyDenied.into());
             }
             let (proposal, code) = self
@@ -920,9 +954,19 @@ impl<T: PlatformTransport> Bridge<T> {
                 }
                 Some(config.space)
             };
-            self.identities()
-                .end_link(account, principal, admin_in, Some(record.message))
-                .await
+            self.identities().end_link(account, principal, admin_in, Some(record.message)).await?;
+            if admin_in.is_some() {
+                let thread=self.endpoint.space_info(config.space).await.map_err(crate::bridge::read_error)?.main_thread;
+                let name=principal.to_string();
+                let text=format!("{name}, an administrator stopped use of your platform account link in this space.");
+                let mut notice=Compose::new(config.space,thread,Payload::Text(rtk_proto::TextPayload{text,supersedes:None}));
+                notice.mentions.push(rtk_proto::Mention{target:rtk_proto::MentionTarget::Principal(principal),start:0,end:name.len() as u32});
+                let digest=rtk_crypto::sha256(&key("link-disabled-notice",&record.message)?);
+                let mut bytes=[0;16];
+                bytes.copy_from_slice(&digest[..16]);
+                self.endpoint.send_idempotent(notice,RequestId::from_bytes(bytes),digest).await.map_err(crate::bridge::read_error)?;
+            }
+            Ok(())
         }
         .await;
         let outcome = match decision {
@@ -1214,6 +1258,39 @@ struct PairOrigin {
 type LinkProof = (Proposal, Signed<CeremonyConfirmation>);
 
 impl BridgeStore {
+    /// Project verified hold changes incrementally for the member's bridge list.
+    pub async fn matrix_hold(
+        &self,
+        endpoint: &Endpoint,
+        space: SpaceId,
+        bridge: PrincipalId,
+        id: RegistrationId,
+    ) -> Result<bool> {
+        let slot = key("matrix-hold-view", &(endpoint.device(), space, bridge, id))?;
+        let (mut cursor, mut held) = self
+            .get::<(Seq, bool)>(slot.clone())
+            .await?
+            .unwrap_or((Seq(0), false));
+        loop {
+            let page = read(endpoint, space, cursor, PAGE).await?;
+            if page.is_empty() {
+                return Ok(held);
+            }
+            for (record, dialogue) in page {
+                cursor = record.message.seq;
+                if record.sender == bridge
+                    && let Some(Dialogue::MatrixHold {
+                        registration,
+                        held: value,
+                    }) = dialogue
+                    && registration == id
+                {
+                    held = value;
+                }
+            }
+            self.put(slot.clone(), (cursor, held)).await?;
+        }
+    }
     /// Before reporting continuity, prove that the independent home still
     /// serves the original carrier and the registration that introduced Q.
     pub async fn continuing_pair(
@@ -1287,19 +1364,25 @@ impl BridgeStore {
             .map_err(mapped)?
             .certificate
             .statement;
-        if let Some(current) = &link
-            && endpoint
-                .identity_ended(current.principal)
-                .await
-                .map_err(mapped)?
-        {
-            return Err(Outcome::NotAdmitted.into());
-        }
         let counterpart = origin.invitation.statement.invitee;
+        let rtk_sdk::SpaceKind::BridgedPair {
+            linked_principal: original,
+            ..
+        } = &origin.invitation.statement.policy.kind
+        else {
+            return Err(Outcome::HeaderMismatch.into());
+        };
+        let attachment = Registration::open(self.clone(), origin.attachment).await?;
+        let current = crate::identity::Identities::new(self.clone())
+            .at(endpoint)
+            .in_space(attachment.config().space)
+            .linked(&origin.account)
+            .await?;
         let represented = match (origin.link, link, proof) {
-            (None, None, None) => None,
+            _ if current.is_none() => None,
             (Some(id), Some(link), Some((proposal, signature)))
-                if proposal.id == id
+                if current.as_ref() == Some(&link)
+                    && proposal.id == id
                     && proposal.class == rtk_proto::CeremonyClass::PlatformAccountLink
                     && link.account == origin.account
                     && proposal.decision
@@ -1340,7 +1423,8 @@ impl BridgeStore {
             || origin.invitation.statement.policy.kind
                 != origin
                     .account
-                    .pair_kind(&certificate, represented, counterpart)?
+                    .pair_kind(&certificate, *original, counterpart)?
+            || represented.is_some() && represented != *original
         {
             return Err(Outcome::HeaderMismatch.into());
         }
@@ -1349,7 +1433,6 @@ impl BridgeStore {
             .await
             .map_err(mapped)?;
         let pair = Registration::open(self.clone(), origin.pair).await?;
-        let attachment = Registration::open(self.clone(), origin.attachment).await?;
         let config = pair.config();
         if !pair.is_pair().await?
             || attachment.is_pair().await?
@@ -1430,7 +1513,7 @@ impl<T: PlatformTransport> Bridge<T> {
             return Err(Outcome::PolicyDenied.into());
         }
         let (link, offer, said) = self
-            .start_plan(&account, counterpart, keep_on_platform)
+            .start_plan(config.space, &account, counterpart, keep_on_platform)
             .await?;
         if matches!(offer, crate::identity::StartOffer::NativeOrBridged { .. }) && !keep_on_platform
         {
@@ -1482,7 +1565,7 @@ impl<T: PlatformTransport> Bridge<T> {
                         }
                         let current: Option<crate::identity::LinkedAccount> =
                             get(tx, &key("account", &account)?)?;
-                        if current != link {
+                        if link.is_some() && current != link {
                             return Err(Outcome::PolicyInputStale.into());
                         }
                         let proof: Option<LinkProof> = get(tx, &key("account-proof", &account)?)?;
@@ -1497,7 +1580,7 @@ impl<T: PlatformTransport> Bridge<T> {
                                 attachment,
                                 carrier,
                                 invitation,
-                                link: proof.map(|(proposal, _)| proposal.id),
+                                link: link.and(proof).map(|(proposal, _)| proposal.id),
                             },
                         )?;
                         Ok(id)
@@ -1530,7 +1613,7 @@ impl<T: PlatformTransport> Bridge<T> {
         let rtk_sdk::SpaceKind::BridgedPair {
             platform_user,
             counterpart,
-            linked_principal: None,
+            linked_principal,
             ..
         } = info.kind
         else {
@@ -1552,20 +1635,42 @@ impl<T: PlatformTransport> Bridge<T> {
         {
             return Err(Outcome::TargetMismatch.into());
         }
-        let Some(link) = self.identities().linked(&account).await? else {
-            return Ok(());
+        let origin: PairOrigin = self
+            .store
+            .get(key("pair-origin", &config.space)?)
+            .await?
+            .ok_or(Error(Outcome::DependencyMissing))?;
+        let via = self.registration(origin.attachment).await?;
+        let linked = self
+            .identities()
+            .in_space(via.config().space)
+            .linked(&account)
+            .await?
+            .map(|link| link.principal)
+            .filter(|id| *id != counterpart);
+        let told = key("pair-link-state", &config.id)?;
+        let last = match self.store.get::<Option<PrincipalId>>(told.clone()).await? {
+            Some(last) => last,
+            None => self
+                .store
+                .get::<PrincipalId>(key("pair-linked", &config.id)?)
+                .await?
+                .or(linked_principal),
         };
-        let told = key("pair-linked", &config.id)?;
-        if self.store.get::<PrincipalId>(told.clone()).await? == Some(link.principal) {
+        if last == linked {
             return Ok(());
         }
         let id = self
             .endpoint
-            .announce_pair_link(config.space, link.principal)
+            .update_pair_link(config.space, linked)
             .await
             .map_err(mapped)?;
-        self.client.wait_accepted(id, WAIT).await.map_err(mapped)?;
-        self.store.put(told, link.principal).await
+        self.client_for(config.space)
+            .await?
+            .wait_accepted(id, WAIT)
+            .await
+            .map_err(mapped)?;
+        self.store.put(told, linked).await
     }
 
     /// The bridged pair between `account` and `counterpart`, once one was made.
@@ -1713,6 +1818,7 @@ impl<T: PlatformTransport> Bridge<T> {
     /// the statement for the platform user.
     pub(crate) async fn start_plan(
         &self,
+        space: SpaceId,
         account: &Account,
         counterpart: PrincipalId,
         keep_on_platform: bool,
@@ -1721,7 +1827,7 @@ impl<T: PlatformTransport> Bridge<T> {
         crate::identity::StartOffer,
         String,
     )> {
-        let link = self.identities().linked(account).await?;
+        let link = self.identities().in_space(space).linked(account).await?;
         let has_device = match &link {
             Some(link) => self
                 .endpoint

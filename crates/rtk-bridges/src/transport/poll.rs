@@ -49,14 +49,15 @@ const ROOM_BUDGET: usize = 16;
 const MAX_ROOMS: usize = 4096;
 
 impl Known {
-    /// Rotate retries, keeping the original age of each event. When full,
-    /// make room by evicting the oldest event of the most represented sender.
+    /// Custody retries two IDs per call. Keep the rest locally rather than
+    /// dropping them when they would exceed the custody request limit.
     fn missing_keys(&mut self, reply: &Value, now: Timestamp) -> Result<()> {
         let ids: Vec<String> =
             serde_json::from_value(reply["late"].clone()).map_err(crate::error::malformed)?;
         let mut waiting = BTreeMap::new();
-        self.late.clear();
-        for id in ids {
+        let previous = self.late.len();
+        let old = std::mem::take(&mut self.late);
+        for id in old.into_iter().skip(2).chain(ids) {
             if waiting.contains_key(&id) {
                 continue;
             }
@@ -70,30 +71,11 @@ impl Known {
             waiting.insert(id.clone(), entry);
             self.late.push(id);
         }
-        while waiting.len() > 128 {
-            let mut counts = BTreeMap::new();
-            for (_, sender) in waiting.values() {
-                *counts.entry(sender).or_insert(0usize) += 1;
-            }
-            let Some(oldest) = self
-                .late
-                .iter()
-                .filter_map(|id| {
-                    let (at, sender) = waiting.get(id)?;
-                    Some((std::cmp::Reverse(*counts.get(sender)?), *at, id))
-                })
-                .min_by_key(|(count, at, _)| (*count, *at))
-                .map(|(_, _, id)| id.clone())
-            else {
-                break;
-            };
-            waiting.remove(&oldest);
-            self.late.retain(|id| id != &oldest);
+        if waiting.len() > 128 && previous <= 128 {
             note!(
                 Warn,
                 Step::Bridge,
-                "Matrix retry queue full, oldest event of busiest sender dropped",
-                limit = 128usize
+                "more than 128 Matrix events are waiting for decryption keys; continuing in rotation"
             );
         }
         self.waiting_since = waiting;
@@ -161,7 +143,7 @@ impl<A: BoundUseAuthorizer, G: Gate> CustodianPlatform<A, G> {
             action: Relay::Read {
                 since,
                 from: known.relay_from.clone(),
-                late: known.late.clone(),
+                late: known.late.iter().take(2).cloned().collect(),
             },
         };
         let (status, bytes) = self.use_bound(handle, request, None).await?;
@@ -655,10 +637,11 @@ mod tests {
         let mut ids: Vec<_> = (0..128).map(|n| n.to_string()).collect();
         let now = Timestamp::from_millis(1000);
         known.missing_keys(&json!({"late":ids}), now).unwrap();
+        ids.truncate(2);
         ids.push("new".into());
         let reply = json!({"late":ids, "senders":{"new":"other"}});
         known.missing_keys(&reply, now).unwrap();
-        assert_eq!(known.late.len(), 128);
+        assert_eq!(known.late.len(), 129);
         assert!(known.late.iter().any(|id| id == "new"));
         let held = json!({"late":known.late});
         known

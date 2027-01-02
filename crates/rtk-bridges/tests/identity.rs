@@ -95,6 +95,22 @@ async fn an_unlinked_user_is_bridge_asserted_and_a_linked_one_speaks_via_the_bri
     .await
     .unwrap();
     assert_eq!(verdict(&s, ended).await, None);
+    sdk::eventually(&s.bob.endpoint, || async {
+        for row in s.bob.endpoint.history(s.space).await.unwrap() {
+            if let Ok(body) = s.bob.endpoint.body(row.message).await
+                && let rtk_proto::Payload::Text(text) = body.payload
+                && text.text.contains("administrator stopped use")
+                && body
+                    .mentions
+                    .iter()
+                    .any(|m| m.target == rtk_proto::MentionTarget::Principal(s.bob.principal))
+            {
+                return true;
+            }
+        }
+        false
+    })
+    .await;
     let next = s
         .slack_event("ev-3", "U-bob", "channel", "ts-3", "after unlink")
         .await;
@@ -102,9 +118,72 @@ async fn an_unlinked_user_is_bridge_asserted_and_a_linked_one_speaks_via_the_bri
         .ingest_event(&registration, Inbound::Event(next), &NoFiles, &*s.m)
         .await
         .unwrap();
+    assert!(
+        s.bridge
+            .identities()
+            .linked(&account())
+            .await
+            .unwrap()
+            .is_some(),
+        "the administrator only stops use here"
+    );
+    let personal = principal::unlink(
+        &s.bob.endpoint,
+        &s.b,
+        s.space,
+        s.id,
+        account(),
+        s.bob.principal,
+    )
+    .await
+    .unwrap();
+    assert_eq!(verdict(&s, personal).await, None);
+    assert!(
+        s.bridge
+            .identities()
+            .linked(&account())
+            .await
+            .unwrap()
+            .is_none()
+    );
     let later = s.bridged_messages_count(3).await;
     assert_eq!(later[1], messages[1]);
     assert_eq!(later[2]["trust"], "BridgeAsserted");
+}
+
+#[test]
+fn leaving_the_last_shared_space_ends_the_link() {
+    world::on_large_stack(after_removal);
+}
+async fn after_removal() {
+    let _serial = SERIAL.lock().await;
+    let s = Scenario::new().await;
+    link_bob(&s).await;
+    let removal = s
+        .alice
+        .endpoint
+        .remove_device(s.space, s.bob.device)
+        .await
+        .unwrap();
+    s.a.wait_accepted(removal, sdk::WAIT).await.unwrap();
+    sdk::eventually(&s.member.endpoint, || async {
+        !s.member
+            .endpoint
+            .space_info(s.space)
+            .await
+            .unwrap()
+            .members
+            .contains(&s.bob.principal)
+    })
+    .await;
+    assert!(
+        s.bridge
+            .identities()
+            .linked(&account())
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[test]
@@ -193,30 +272,38 @@ async fn a_wrong_code_a_lapsed_code_and_a_shared_shell_do_not_link_journey() {
     let code = code_sent_to_bob(&s);
     let before = s.fake.count();
     let registration = s.bridge.registration(s.id).await.unwrap();
-    for (who, client, target) in [
-        (&s.alice, &s.a, account()),
-        (
-            &s.bob,
-            &s.b,
-            rtk_bridges::identity::Account {
-                user: "other".into(),
-                ..account()
-            },
-        ),
-    ] {
-        principal::request_link(&who.endpoint, client, s.space, s.id, target)
+    let other = principal::request_link(&s.alice.endpoint, &s.a, s.space, s.id, account())
+        .await
+        .unwrap();
+    until(&s.alice.endpoint, || async {
+        s.bridge.serve_dialogue(&registration).await.unwrap();
+        principal::challenge(&s.alice.endpoint, s.space, s.member.principal, other)
             .await
-            .unwrap();
-        until(&s.member.endpoint, || async {
-            let report = s.bridge.serve_dialogue(&registration).await.unwrap();
-            report
-                .refused
-                .contains(&rtk_types::Outcome::PolicyDenied)
-                .then_some(())
-        })
-        .await;
-        assert_eq!(s.fake.count(), before);
-    }
+            .unwrap()
+    })
+    .await;
+    assert_eq!(s.fake.count(), before + 1);
+    let again = principal::request_link(
+        &s.bob.endpoint,
+        &s.b,
+        s.space,
+        s.id,
+        rtk_bridges::identity::Account {
+            user: "other".into(),
+            ..account()
+        },
+    )
+    .await
+    .unwrap();
+    let answer = until(&s.bob.endpoint, || async {
+        s.bridge.serve_dialogue(&registration).await.unwrap();
+        principal::challenge_answer(&s.bob.endpoint, s.space, s.member.principal, again)
+            .await
+            .unwrap()
+    })
+    .await;
+    assert!(matches!(answer,Err(at) if at>s.bob.endpoint.now()));
+    assert_eq!(s.fake.count(), before + 1);
     let attempt = |code: String, channel: CeremonyChannel| {
         let confirmation = confirmation(&s, &proposal, channel);
         let (s, proposal) = (&s, &proposal);

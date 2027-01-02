@@ -1121,6 +1121,7 @@ impl Endpoint {
 }
 
 /// A later link identifies whom to invite. It cannot change the pair's membership (§6.11).
+pub(crate) const PAIR_LINK_STATE: &str = "rtk-sdk.pair-link-state";
 pub(crate) const PAIR_LINK_CONTROL: &str = "rtk-sdk.bridged-pair-link";
 
 pub(crate) fn receive_pair_link(
@@ -1131,15 +1132,19 @@ pub(crate) fn receive_pair_link(
 ) -> Result<()> {
     let crate::SpaceKind::BridgedPair {
         bridge,
-        linked_principal: None,
         counterpart,
         ..
     } = &record.policy.kind
     else {
         return Err(Outcome::NotAdmitted.into());
     };
-    let linked: PrincipalId = rtk_codec::from_slice(bytes)?;
-    if *bridge != sender || linked == *bridge || linked == *counterpart {
+    // Positive announcements retain their original wire encoding.
+    let linked: Option<PrincipalId> = if bytes.is_empty() {
+        None
+    } else {
+        Some(rtk_codec::from_slice(bytes)?)
+    };
+    if *bridge != sender || linked == Some(*bridge) || linked == Some(*counterpart) {
         rtk_env::log::note!(
             Refused,
             rtk_env::log::Step::Bridge,
@@ -1149,13 +1154,14 @@ pub(crate) fn receive_pair_link(
         return Err(Outcome::PolicyDenied.into());
     }
     ctx.tx
-        .put(PAIR_LINK_CONTROL, record.space.as_bytes(), &linked)?;
+        .put(PAIR_LINK_STATE, record.space.as_bytes(), &linked)?;
+    ctx.tx.delete(PAIR_LINK_CONTROL, record.space.as_bytes())?;
     rtk_env::log::note!(
         Change,
         rtk_env::log::Step::Bridge,
-        "bridge announced a direct invitation target",
-        from = false,
-        to = true,
+        "bridge changed the direct invitation target",
+        from = linked.is_none(),
+        to = linked.is_some(),
         membership_changed = false
     );
     Ok(())
@@ -1181,18 +1187,25 @@ impl Endpoint {
         space: SpaceId,
         linked: PrincipalId,
     ) -> Result<crate::OutboxId> {
+        self.update_pair_link(space, Some(linked)).await
+    }
+    /// A withdrawal supersedes even a target named by the original lock.
+    pub async fn update_pair_link(
+        &self,
+        space: SpaceId,
+        linked: Option<PrincipalId>,
+    ) -> Result<crate::OutboxId> {
         self.run_changed(move |ctx| {
             let record = crate::space::load(ctx.tx, space)?;
             let crate::SpaceKind::BridgedPair {
                 bridge,
-                linked_principal: None,
                 counterpart,
                 ..
             } = record.policy.kind
             else {
                 return Err(Outcome::NotAdmitted.into());
             };
-            if bridge != ctx.principal()? || linked == bridge || linked == counterpart {
+            if bridge != ctx.principal()? || linked == Some(bridge) || linked == Some(counterpart) {
                 return Err(Outcome::PolicyDenied.into());
             }
             crate::outbox::queue(
@@ -1202,7 +1215,10 @@ impl Endpoint {
                     record.main_thread,
                     Payload::Control(rtk_proto::ControlPayload::Domain {
                         name: PAIR_LINK_CONTROL.into(),
-                        body: rtk_codec::to_vec(&linked)?,
+                        body: linked
+                            .map(|id| rtk_codec::to_vec(&id))
+                            .transpose()?
+                            .unwrap_or_default(),
                     }),
                 ),
             )

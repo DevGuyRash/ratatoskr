@@ -265,7 +265,9 @@ impl<T: PlatformTransport> Bridge<T> {
             return Err(Outcome::NotFound.into());
         };
         // Said first, once: what the bridge would create, before it creates anything.
-        let (_, offer, said) = self.start_plan(&start.account, counterpart, keep).await?;
+        let (_, offer, said) = self
+            .start_plan(config.space, &start.account, counterpart, keep)
+            .await?;
         let asks = keep || !matches!(offer, StartOffer::NativeOrBridged { .. });
         let waits = progress == Progress::Waits;
         let said = if asks && waits {

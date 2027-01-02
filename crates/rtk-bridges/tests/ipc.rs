@@ -896,7 +896,7 @@ async fn bound_fixture(
             );
             let bytes = serde_json::to_vec(&body).unwrap();
             let output = serde_json::to_vec(
-                &serde_json::json!({"status":200,"body":data_encoding::BASE64.encode(&bytes)}),
+                &serde_json::json!({"status":body["fixture_status"].as_u64().unwrap_or(200),"body":data_encoding::BASE64.encode(&bytes)}),
             )
             .unwrap();
             stream
@@ -1016,4 +1016,44 @@ async fn authenticated_files_bind_github_attachment_urls_and_telegram_file_ids()
         assert_eq!(bytes.as_slice(), br#""file content""#);
         server.await.unwrap();
     }
+}
+
+#[cfg(feature = "github")]
+#[tokio::test]
+async fn authenticated_downloads_distinguish_retry_from_absence() {
+    use rtk_bridges::ingest::AttachmentSource;
+    use rtk_custodian::adapter::platform::Request;
+    let file = rtk_bridges::ingest::IncomingFile {
+        url: "https://github.com/user-attachments/assets/example".into(),
+        name: "file".into(),
+        media_type: "text/plain".into(),
+    };
+    let cases = [408, 425, 429, 500, 503, 404, 410];
+    let replies = cases
+        .iter()
+        .map(|status| {
+            (
+                Request::Download {
+                    url: file.url.clone(),
+                },
+                serde_json::json!({"fixture_status":status}),
+            )
+        })
+        .collect();
+    let (_dir, transport, server) = bound_fixture("github", replies).await;
+    let source = rtk_bridges::transport::AuthenticatedFiles {
+        transport: &transport,
+        credential: SecretHandleId::from_bytes([1; 16]),
+    };
+    for status in cases {
+        assert_eq!(
+            source.fetch(&file).await.unwrap_err().0,
+            if matches!(status, 404 | 410) {
+                Outcome::NotFound
+            } else {
+                Outcome::TargetUnavailable
+            }
+        );
+    }
+    server.await.unwrap();
 }

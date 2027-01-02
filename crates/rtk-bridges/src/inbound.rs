@@ -10,13 +10,16 @@ use crate::bridge::{Bridge, transient};
 use crate::dialogue::Dialogue;
 use crate::error::mapped;
 use crate::identity::TypedBy;
+use crate::ingest::StoredEvent;
 use crate::ingest::{AttachmentSource, VerifiedEvent};
 use crate::registration::Registration;
 use crate::routing::{CHOOSE, Route};
+use crate::store::{delete, get, key, put, scan_after};
 use crate::{Error, Result};
 use rtk_env::log::{Step, note};
 use rtk_sdk::BlobTransport;
 use rtk_types::Outcome;
+use rtk_types::SpaceId;
 use std::{collections::BTreeSet, future::Future};
 
 /// What a source hands over.
@@ -62,7 +65,6 @@ pub struct InboundReport {
 
 /// The platform account a registration's events come from: what a source's position is kept
 /// under, and what an event's own identity is scoped to.
-#[cfg(all(any(unix, windows), feature = "custodian-http"))]
 pub(crate) fn source_of(registration: &Registration) -> String {
     let config = registration.config();
     if config.matrix_relay() {
@@ -603,7 +605,11 @@ impl<T> Bridge<T> {
                 (approvers.first().copied(), TypedBy::Claimed(account))
             }
             Proposer::Account(account) => {
-                let link = self.identities().linked(&account).await?;
+                let link = self
+                    .identities()
+                    .in_space(config.space)
+                    .linked(&account)
+                    .await?;
                 let decides = match &link {
                     Some(link) => self.can_decide(link).await?,
                     None => false,
@@ -730,9 +736,31 @@ impl<T> Bridge<T> {
         }
     }
 
-    /// Pull from `source` and seal what it yields. A fault in one event never stops the pass:
-    /// a definite refusal drops that event, and only a transient fault (the broker, a custodian
-    /// connection) ends the pass early, leaving the source position before the event that met it.
+    /// A source position can cover several rooms. Transfer custody of blocked
+    /// events to the private store before acknowledging the page. Deduplicate
+    /// the transfer itself across crashes between the two commits.
+    async fn park(&self, prefix: Vec<u8>, space: SpaceId, event: VerifiedEvent) -> Result<()> {
+        let index = key("parked", &(&prefix, event.event_id()))?;
+        self.store
+            .transaction(move |tx| {
+                if get::<bool>(tx, &index)?.is_some() {
+                    return Ok(());
+                }
+                let head = key("parking-head", &prefix)?;
+                let seq = get::<u64>(tx, &head)?.unwrap_or_default();
+                put(tx, &head, &seq.saturating_add(1))?;
+                put(tx, &index, &true)?;
+                put(
+                    tx,
+                    &[prefix, seq.to_be_bytes().to_vec()].concat(),
+                    &(space, index, StoredEvent::from(event)),
+                )
+            })
+            .await
+    }
+
+    /// A blocked download and its conversation wait durably. Other transient
+    /// failures leave the source position before the affected event.
     pub async fn inbound_pass<S: InboundSource, F: AttachmentSource, B: BlobTransport>(
         &self,
         registration: &Registration,
@@ -748,6 +776,43 @@ impl<T> Bridge<T> {
         drop(registration.admit_ingest(self.clock.now()).await?);
         if !self.ready(registration.config().id).await? {
             return Ok(report);
+        }
+        let prefix = key("file-wait", &source_of(registration))?;
+        let mut blocked = BTreeSet::new();
+        let mut after = None::<Vec<u8>>;
+        loop {
+            let prefix = prefix.clone();
+            let page = self
+                .store
+                .transaction(move |tx| {
+                    scan_after::<(SpaceId, Vec<u8>, StoredEvent)>(tx, &prefix, after.as_deref(), 32)
+                })
+                .await?;
+            let Some((last, _)) = page.last() else { break };
+            after = Some(last.clone());
+            for (slot, (space, index, event)) in page {
+                if blocked.contains(&space) {
+                    continue;
+                }
+                match self
+                    .ingest_event(registration, Inbound::Event(event.into()), files, blobs)
+                    .await
+                {
+                    Ok(_) => report.accepted += 1,
+                    Err(error) if transient(&error.0) => {
+                        report.deferred = Some(error.0);
+                        blocked.insert(space);
+                        continue;
+                    }
+                    Err(error) => report.dropped.push(error.0),
+                }
+                self.store
+                    .transaction(move |tx| {
+                        delete(tx, &slot)?;
+                        delete(tx, &index)
+                    })
+                    .await?;
+            }
         }
         'batches: for _ in 0..BATCHES {
             let batch = match source.next(registration).await {
@@ -769,10 +834,48 @@ impl<T> Bridge<T> {
                 match inbound {
                     Err(Error(outcome)) => report.dropped.push(outcome),
                     Ok(inbound) => {
+                        let candidate = match &inbound {
+                            Inbound::Event(event)
+                                if !blocked.is_empty()
+                                    || event.files().is_ok_and(|f| !f.is_empty()) =>
+                            {
+                                match event.message() {
+                                    Ok(message)
+                                        if !message.operation.as_ref().is_some_and(|op| {
+                                            crate::start::asks_the_bridge(&op.name)
+                                        }) =>
+                                    {
+                                        match self.route(event, &message, None).await {
+                                            Ok(Route::Deliver(id)) => Some((
+                                                self.registration(id).await?.config().space,
+                                                event.clone(),
+                                            )),
+                                            Err(error) if transient(&error.0) => return Err(error),
+                                            _ => None,
+                                        }
+                                    }
+                                    _ => None,
+                                }
+                            }
+                            _ => None,
+                        };
+                        if let Some((space, event)) = &candidate
+                            && blocked.contains(space)
+                        {
+                            self.park(prefix.clone(), *space, event.clone()).await?;
+                            acks.push(ack);
+                            continue;
+                        }
                         match self.ingest_event(registration, inbound, files, blobs).await {
                             Ok(_) => report.accepted += 1,
                             Err(error) if transient(&error.0) => {
                                 report.deferred = Some(error.0);
+                                if let Some((space, event)) = candidate {
+                                    self.park(prefix.clone(), space, event).await?;
+                                    blocked.insert(space);
+                                    acks.push(ack);
+                                    continue;
+                                }
                                 source.commit(registration, acks).await?;
                                 break 'batches;
                             }

@@ -633,6 +633,9 @@ impl Client<'_> {
                 None,
             )
             .await?;
+        if super::retry_download(status) {
+            return Err(Outcome::TargetUnavailable.into());
+        }
         if status != 200 || bytes.len() > MAX_FILE {
             return Err(outside());
         }
