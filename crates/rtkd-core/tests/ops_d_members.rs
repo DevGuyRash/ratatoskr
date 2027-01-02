@@ -533,6 +533,85 @@ enum ServiceBroker {
     },
 }
 
+fn broker_signer(seed: &[u8; 32]) -> rtk_crypto::SigningKey {
+    let mut signing_seed = zeroize::Zeroizing::new([0; 32]);
+    rtk_crypto::hkdf_sha256(
+        b"ratatoskr.broker.keys/1",
+        seed,
+        b"ratatoskr.broker.signing",
+        &mut *signing_seed,
+    )
+    .unwrap();
+    rtk_crypto::SigningKey::generate(
+        &mut rtk_crypto::SeededRng::from_seed(*signing_seed),
+        rtk_crypto::KeyClass::Broker,
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_retired_signature_cannot_move_a_delivery_to_another_time() {
+    use rtk_broker::cut::{Cut, CutItem, Vouched};
+    let mut pki = common::system_pki();
+    let seed = zeroize::Zeroizing::new([63; 32]);
+    pki.broker = broker_signer(&seed);
+    let dir = tempfile::tempdir().unwrap();
+    let mut file = rtk_crypto::private_fs::create(dir.path().join("broker.seed")).unwrap();
+    std::io::Write::write_all(&mut file, seed.as_slice()).unwrap();
+    drop(file);
+    let keys = rtk_broker::BrokerKeys::load(dir.path(), rtk_broker::KT_KEY_NAME).unwrap();
+    assert_eq!(keys.verifying_key(), pki.broker.verifying_key());
+    let team = Team::with_pki(pki).await;
+    team.settle().await;
+    team.b.stop().await.unwrap();
+    let receiver = &team.bob.endpoint;
+    let cursor = receiver.space_info(team.space).await.unwrap().cursor;
+    let sent = team
+        .alice
+        .endpoint
+        .send(Compose::new(
+            team.space,
+            team.thread,
+            Payload::Text(TextPayload {
+                text: "before the change".into(),
+                supersedes: None,
+            }),
+        ))
+        .await
+        .unwrap();
+    let seq = team.a.wait_accepted(sent, WAIT).await.unwrap();
+    let ServiceBroker::Memory { _broker: broker } = &team._broker else {
+        unreachable!()
+    };
+    let mut delivery = broker
+        .log(team.space)
+        .await
+        .into_iter()
+        .find(|d| d.annotation.statement.seq == seq)
+        .unwrap();
+    let original = CutItem::of(&delivery.annotation.statement);
+    let cut = Cut::new(keys.verifying_key(), vec![Vouched::Item(original)]);
+    let change = keys
+        .rotate(dir.path(), None, None, &cut, team.pki.now())
+        .unwrap();
+    receiver
+        .take_server_changes(keys.verifying_key(), rtk_broker::KeyLine::new(vec![change]))
+        .await
+        .unwrap();
+    let mut altered = delivery.annotation.statement;
+    altered.delivered_at = altered
+        .delivered_at
+        .saturating_add(DurationMs::from_millis(1));
+    delivery.annotation = rtk_proto::Signed::sign(altered, &team.pki.broker).unwrap();
+    assert!(
+        matches!(receiver.process_delivery(delivery).await, Err(rtk_sdk::SdkError::RetiredSigner { space, seq: position }) if space == team.space && position == seq)
+    );
+    assert_eq!(
+        receiver.space_info(team.space).await.unwrap().cursor,
+        cursor
+    );
+    close_broker_client(team.a).await;
+}
+
 impl Team {
     fn memory_connector(
         &self,
@@ -591,18 +670,7 @@ impl Team {
     async fn native_pki(network: Option<rtk_net::Network>, mut pki: Pki) -> Self {
         let seed = [188; 32];
         let keys = rtk_broker::BrokerKeys::from_seed(&seed, "diagnostics-test").unwrap();
-        let mut signing_seed = zeroize::Zeroizing::new([0; 32]);
-        rtk_crypto::hkdf_sha256(
-            b"ratatoskr.broker.keys/1",
-            &seed,
-            b"ratatoskr.broker.signing",
-            &mut *signing_seed,
-        )
-        .unwrap();
-        pki.broker = rtk_crypto::SigningKey::generate(
-            &mut rtk_crypto::SeededRng::from_seed(*signing_seed),
-            rtk_crypto::KeyClass::Broker,
-        );
+        pki.broker = broker_signer(&seed);
         let directory = tempfile::tempdir().unwrap();
         let ca = rtk_testkit::TestCa::new();
         let leases = rtk_broker::Leases::single(keys.broker_id());
