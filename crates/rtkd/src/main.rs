@@ -3683,10 +3683,26 @@ async fn run(
                 ),
             ))
         });
+        // Others can reach the broker that an installed service runs itself, and only this process
+        // answers what a device without an identity asks there.
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "freebsd",
+            windows
+        ))]
+        let others_ask = config.broker_endpoint().is_some() || installed.is_some();
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "freebsd",
+            windows
+        )))]
+        let others_ask = config.broker_endpoint().is_some();
         let enrollment = context
             .endpoint
             .clone()
-            .filter(|_| config.broker_endpoint().is_some())
+            .filter(|_| others_ask)
             .map(|runtime| {
                 tokio::spawn(rtk_env::log::task(
                     rtk_env::log::Step::Enrollment,
