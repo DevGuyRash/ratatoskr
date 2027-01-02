@@ -2243,12 +2243,6 @@ async fn an_admitted_device_that_was_revoked_elsewhere_confirms_nothing() {
     let creator = Creator::new(1);
     let own = custodian.identity().custodian_key;
     let laptop = Device::new(20, Some(own));
-    let env = Env::new();
-    let custodian = env.open().await;
-    custodian.stand_apart();
-    let creator = Creator::new(1);
-    let own = custodian.identity().custodian_key;
-    let laptop = Device::new(20, Some(own));
     let phone = Device::new(3, None);
     let controller = key(KeyClass::Controller);
     let mut org = Org::new();
