@@ -383,7 +383,9 @@ pub(crate) fn follow_roster(policy: &mut crate::SpacePolicy, roster: &[DeviceCer
         rtk_env::log::note!(
             Change,
             rtk_env::log::Step::Disclosure,
-            "the reporting device left the space",
+            "reporting device in the space",
+            from = true,
+            to = false,
             space = declared.space
         );
         declared.recipient = None;

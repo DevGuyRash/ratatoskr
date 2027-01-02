@@ -1069,7 +1069,9 @@ fn record_hide(
         rtk_env::log::note!(
             Change,
             rtk_env::log::Step::Delivery,
-            "hid a recipient copy under the retention floor",
+            "recipient copy hidden under the retention floor",
+            from = false,
+            to = true,
             seq = message.seq
         );
     }

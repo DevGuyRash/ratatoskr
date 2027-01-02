@@ -460,7 +460,9 @@ where
         rtk_env::log::note!(
             Change,
             rtk_env::log::Step::Delivery,
-            "withheld a message under the retention floor",
+            "message withheld under the retention floor",
+            from = false,
+            to = true,
             seq = target.seq
         );
         if let Some(owner) = self.roster.members.get(&sender) {
