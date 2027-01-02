@@ -117,6 +117,8 @@ struct Challenge {
     code_digest: [u8; 32],
     used: bool,
 }
+pub(crate) const LINK_LIFETIME: DurationMs = DurationMs::from_mins(5);
+
 /// Short-lived, single-use code to deliver to the named platform account. Never logged.
 pub struct LinkCode(zeroize::Zeroizing<String>);
 impl LinkCode {
@@ -156,7 +158,7 @@ impl Identities {
             principal,
             decision: link_decision(&account, &keys)?,
             created_at: now,
-            expiry: now.saturating_add(DurationMs::from_mins(5)),
+            expiry: now.saturating_add(LINK_LIFETIME),
         };
         self.store
             .put(

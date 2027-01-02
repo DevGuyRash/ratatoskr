@@ -77,6 +77,16 @@ async fn a_wrong_code_a_lapsed_code_and_a_shared_shell_do_not_link_journey() {
     let s = Scenario::with_clock(Arc::new(clock.clone())).await;
     let (_, proposal) = challenged(&s).await;
     let code = code_sent_to_bob(&s);
+    let before = s.fake.count();
+    let registration = s.bridge.registration(s.id).await.unwrap();
+    for (who, client, target) in [(&s.alice, &s.a, account()), (&s.bob, &s.b, rtk_bridges::identity::Account { user: "other".into(), ..account() })] {
+        principal::request_link(&who.endpoint, client, s.space, s.id, target).await.unwrap();
+        until(&s.member.endpoint, || async {
+            let report = s.bridge.serve_dialogue(&registration).await.unwrap();
+            report.refused.contains(&rtk_types::Outcome::PolicyDenied).then_some(())
+        }).await;
+        assert_eq!(s.fake.count(), before);
+    }
     let attempt = |code: String, channel: CeremonyChannel| {
         let confirmation = confirmation(&s, &proposal, channel);
         let (s, proposal) = (&s, &proposal);
