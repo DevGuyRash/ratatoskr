@@ -164,6 +164,7 @@ impl InboundMessage {
     }
 }
 /// Construction is private: neither an HTTP route nor a test can mark unsigned bytes valid.
+#[derive(Clone)]
 pub struct VerifiedEvent {
     platform: Platform,
     source: String,
@@ -868,10 +869,26 @@ impl Ingest {
                     });
                     continue;
                 }
-                Err(error) if crate::bridge::transient(&error.0) => {
+                Err(error)
+                    if crate::bridge::transient(&error.0)
+                        && (matches!(error.0, Outcome::JournalUnavailable | Outcome::Fenced)
+                            || now < at.saturating_add(rtk_types::DurationMs::from_mins(5))) =>
+                {
                     return Err(error);
                 }
                 Err(error) => {
+                    if crate::bridge::transient(&error.0) {
+                        message.text.push_str(
+                            "\n[File missing: download still unavailable after five minutes.]",
+                        );
+                    }
+                    rtk_env::log::note!(
+                        Refused,
+                        rtk_env::log::Step::Bridge,
+                        "incoming file unavailable; retaining the message with a missing file notice",
+                        index,
+                        outcome = error.0
+                    );
                     message.attachment_refusals.push(AttachmentRefusal {
                         index,
                         reason: error.0,
