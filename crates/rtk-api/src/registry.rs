@@ -398,6 +398,16 @@ impl OperationSpec {
         if matches!(self.id, SpaceSuccession | SpaceRecover) {
             result.extend([F::DependencyMissing, F::HeaderMismatch]);
         }
+        if self.id == SecurityAnswer {
+            // The S1 answer checks the source message and the envelope's current standing
+            // through the same gates as secret.forward (§7.11, §20).
+            result.extend([
+                F::TargetBurned,
+                F::BurnedBeforeDelivery,
+                F::UnsupportedForRecipient,
+                F::SecretUseDenied { reason: None },
+            ]);
+        }
         if self.id == SpaceRecover {
             // A recovered membership commit and its Welcome go through MLS.
             result.extend([F::DecryptFailed, F::EpochStale]);

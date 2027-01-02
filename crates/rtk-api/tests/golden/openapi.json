@@ -77826,6 +77826,7 @@
         "x-rtk-json-capability": "cli.json.security.answer/5",
         "x-rtk-outcome-families": [
           "bound-violated",
+          "burned-before-delivery",
           "capability-absent",
           "capability-withdrawn",
           "decrypt-failed",
@@ -77841,12 +77842,15 @@
           "policy-input-stale",
           "policy-stale",
           "quote-hidden",
+          "secret-use-denied",
           "signature-invalid",
+          "target-burned",
           "target-mismatch",
           "target-unavailable",
           "timed-out (state unknown)",
           "unknown",
           "unsupported-for-reach-class",
+          "unsupported-for-recipient",
           "unsupported-requirement"
         ],
         "x-rtk-peer-credentials-required": true
