@@ -3253,7 +3253,7 @@ fn apply_with_slots<'a, T: ApplyTxn>(
                 queue,
             } => {
                 if entry.scope() != Scope::Space(*space)
-                    || receipt.statement.kind() != rtk_proto::ReceiptKind::Burned
+                    || !receipt.statement.claims_deletion()
                     || !matches!(receipt.statement.issuer(), rtk_proto::Issuer::Device(_))
                     || !matches!(receipt.statement.subject(), rtk_proto::ReceiptSubject::Message(r) if r.space == *space)
                 {

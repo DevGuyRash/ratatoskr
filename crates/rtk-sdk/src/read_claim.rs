@@ -302,7 +302,7 @@ impl Endpoint {
             crate::evidence::historical_signer(ctx, ctx.inner.device, &deletion)?;
             if annotation.message_ref() != message
                 || held.header.digest()? != message.header_digest
-                || deletion.statement.kind() != ReceiptKind::Burned
+                || !deletion.statement.claims_deletion()
                 || deletion.statement.issuer() != rtk_proto::Issuer::Device(ctx.inner.device)
                 || deletion.statement.subject() != &ReceiptSubject::Message(message)
                 || !checked_views(ctx, message, views)?.consumed()

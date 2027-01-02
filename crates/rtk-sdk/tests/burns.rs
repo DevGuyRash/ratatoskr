@@ -739,8 +739,53 @@ async fn incident_floor_refuses_an_explicit_burn_and_both_members_keep_sending()
         client.wait_accepted(sent, WAIT).await.unwrap();
         held(recipient, sender.endpoint.sent_ref(sent).await.unwrap()).await;
     }
+    let mut kept = text(space, info.main_thread, "kept under the floor");
+    kept.burn = Some(HeaderBurnClass {
+        hide_until_floor: true,
+        ..Default::default()
+    });
+    let id = alice.endpoint.send(kept).await.unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    let kept = alice.endpoint.sent_ref(id).await.unwrap();
+    held(&bob, kept).await;
+    let floor = bob.endpoint.burn_own_copy(kept).await.unwrap().unwrap();
+    assert_eq!(bob.endpoint.erasure(kept).await.unwrap(), Erasure::Held);
+    eventually(&alice.endpoint, || async {
+        alice
+            .endpoint
+            .signed_receipts(kept)
+            .await
+            .unwrap()
+            .iter()
+            .any(|signed| {
+                signed
+                    .verify(&bob.endpoint.device_key())
+                    .is_ok_and(|r| r.hidden_until() == Some(floor))
+            })
+    })
+    .await;
+    assert!(
+        alice
+            .endpoint
+            .receipts(kept)
+            .await
+            .unwrap()
+            .iter()
+            .all(|r| !r.claims_deletion())
+    );
     // Incident's floor is exactly 30 days (§6.15), inclusive at the boundary (§8.3).
     clock.advance(DurationMs::from_days(30));
+    bob.endpoint.burn_own_copy(kept).await.unwrap();
+    let claims = bob.endpoint.signed_receipts(kept).await.unwrap();
+    assert!(
+        claims
+            .iter()
+            .any(|r| r.statement.hidden_until() == Some(floor))
+    );
+    assert!(claims.iter().any(|r| {
+        r.verify(&bob.endpoint.device_key())
+            .is_ok_and(|r| r.claims_deletion())
+    }));
     assert!(alice.endpoint.request_burn(target).await.is_ok());
     a.close().await;
     b.close().await;

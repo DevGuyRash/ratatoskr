@@ -6578,7 +6578,7 @@ where
         let mut pending = BTreeMap::new();
         for signed in &receipts {
             if journal_deletions
-                && signed.statement.kind() == ReceiptKind::Burned
+                && signed.statement.claims_deletion()
                 && let ReceiptSubject::Message(target) = signed.statement.subject()
                 && !pending.contains_key(target)
                 && let Some(sender) =
@@ -6630,7 +6630,7 @@ where
         let mut acknowledged = false;
         let mut reported: BTreeMap<DeviceId, Vec<Report>> = BTreeMap::new();
         for signed in &receipts {
-            if journal_deletions && signed.statement.kind() == ReceiptKind::Burned {
+            if journal_deletions && signed.statement.claims_deletion() {
                 continue;
             }
             if let ReceiptSubject::Message(reference) = signed.statement.subject()
@@ -6677,7 +6677,7 @@ where
                 reports.push(signed.clone().into());
                 // A delivery cursor may already have pruned this entry. Clear it
                 // idempotently, including when the burn overtakes delivery.
-                if signed.statement.kind() == ReceiptKind::Burned
+                if signed.statement.claims_deletion()
                     && let Some(bytes) = txn.ciphertext(reference.seq).await?
                     && crate::acknowledgment::audience(
                         &LogRecord::decode(&bytes)?,

@@ -1026,11 +1026,15 @@ fn evaluate_copy(
                 rtk_codec::to_vec(&(&*copy, message, envelope, class, event, deliver)),
             )
         });
+    let was_visible = copy.may_deliver();
     let decision = if deliver {
         copy.deliver(envelope, class, ctx.now, facts)?
     } else {
         copy.evaluate(envelope, class, ctx.now, facts)?
     };
+    if was_visible && ctx.preview.is_none() {
+        record_hide(ctx, message, decision.burn)?;
+    }
     if let Some((sink, input)) = trace {
         sink.record(rtk_env::TraceRecord::new(
             "runtime.burn",
@@ -1040,6 +1044,36 @@ fn evaluate_copy(
         ));
     }
     Ok(decision)
+}
+
+/// Keep a signed observation of the first hide separately from the later deletion.
+fn record_hide(
+    ctx: &Ctx<'_>,
+    message: MessageRef,
+    burn: rtk_retention::policy::BurnDecision,
+) -> Result<()> {
+    let rtk_retention::policy::BurnDecision::Hide { delete_at, .. } = burn else {
+        return Ok(());
+    };
+    retire_later(ctx.tx, message)?;
+    let held = receive::held(ctx.tx, message)?;
+    if held.has_content() && held.sender != ctx.principal()? {
+        let receipt = rtk_proto::Receipt::new(
+            ReceiptKind::Burned,
+            rtk_proto::ReceiptSubject::Message(message),
+            rtk_proto::Issuer::Device(ctx.inner.device),
+            ctx.now,
+        )?
+        .with_hidden_until(delete_at)?;
+        queue_receipt(ctx, Signed::sign(receipt, ctx.inner.keys().signing())?)?;
+        rtk_env::log::note!(
+            Change,
+            rtk_env::log::Step::Delivery,
+            "hid a recipient copy under the retention floor",
+            seq = message.seq
+        );
+    }
+    Ok(())
 }
 
 /// What a reader of the burned message `held` is told: whether this endpoint ever had it to show.
@@ -1087,6 +1121,7 @@ pub(crate) fn retire_one(ctx: &Ctx<'_>, message: MessageRef, cause: LocalBurn) -
         .tx
         .get(kind::COPY, &key)?
         .unwrap_or_else(|| RecipientCopy::new(message, me, held.annotation.statement.delivered_at));
+    let was_visible = copy.may_deliver();
     let decision =
         crate::space_management::message_envelope(ctx.tx, &record, header).and_then(|envelope| {
             let facts = match cause {
@@ -1116,7 +1151,11 @@ pub(crate) fn retire_one(ctx: &Ctx<'_>, message: MessageRef, cause: LocalBurn) -
         }
         Some(BurnDecision::Hide { .. }) | None => {
             let first = !ctx.tx.exists(PENDING_LOCAL, &key)?;
-            ctx.tx.put(PENDING_LOCAL, &key, &message)?;
+            if was_visible && let Some(burn) = burn {
+                record_hide(ctx, message, burn)?;
+            } else {
+                retire_later(ctx.tx, message)?;
+            }
             Ok(first)
         }
         Some(BurnDecision::Keep) => Ok(false),

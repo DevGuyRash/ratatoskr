@@ -448,6 +448,10 @@ fn newer_receipt_key(
     if let Some(device) = receipt.queue_device() {
         key.extend_from_slice(device.as_bytes());
     }
+    if receipt.hidden_until().is_some() {
+        // A later deletion and an earlier hold may arrive in either order.
+        key.push(1);
+    }
     let held: Option<Signed<Receipt>> = tx.get(RECEIPT_SEEN, &key)?;
     Ok(held
         .is_none_or(|held| held.statement.observed_at() < receipt.observed_at())

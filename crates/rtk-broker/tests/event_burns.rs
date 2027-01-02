@@ -486,6 +486,22 @@ async fn restart_before_floor(env: Env) {
     assert!(before[&position].same_item(&after[&position]));
     let mut sender = Client::connect(broker.addr, &env.ca, &owner).await;
     assert_eq!(burned(&mut sender, &broker.key, target).await, None);
+    use rtk_broker::wire::{KeptReports, Report, ReportsRead};
+    let read = ReportsRead { space, taken: 0 };
+    let page: KeptReports = open_or_refusal(&sender.call(&read).await).unwrap();
+    let mut hidden = 0;
+    for report in page.reports {
+        if let Report::Receipt(signed) = report
+            && matches!(signed.statement.issuer(), Issuer::Broker(_))
+            && signed.statement.subject() == &ReceiptSubject::Message(target)
+        {
+            let receipt = signed.verify(&broker.key).unwrap();
+            assert_eq!(receipt.hidden_until(), Some(due));
+            assert!(!receipt.claims_deletion());
+            hidden += 1;
+        }
+    }
+    assert_eq!(hidden, 1);
     clock.set(due);
     let BurnAuthorization::AcknowledgmentBased { acknowledgments } =
         burns(&mut sender, &broker.key, target).await
@@ -493,6 +509,11 @@ async fn restart_before_floor(env: Env) {
         panic!("the published receipt must still authorize the burn");
     };
     assert_eq!(acknowledgments.into_iter().collect::<Vec<_>>(), [digest]);
+    let page: KeptReports = open_or_refusal(&sender.call(&read).await).unwrap();
+    assert!(page.reports.iter().any(|report| matches!(report,
+        Report::Receipt(signed) if signed.verify(&broker.key).is_ok_and(|receipt|
+            receipt.claims_deletion() && receipt.subject() == &ReceiptSubject::Message(target)
+                && receipt.observed_at() >= due))));
     sender.close().await;
     broker.stop().await;
 }

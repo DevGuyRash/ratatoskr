@@ -1969,11 +1969,17 @@ async fn explain_endpoint(
             detail: Some({
                 let mut detail = serde_json::to_value(assembled.detail())
                     .map_err(|_| Error::malformed("explain detail"))?;
-                let queue_claims: Vec<_> = endpoint
-                    .signed_receipts(message)
-                    .await
-                    .map_err(domain)?
-                    .into_iter()
+                let signed = endpoint.signed_receipts(message).await.map_err(domain)?;
+                let hidden: Vec<_> = signed
+                    .iter()
+                    .filter(|r| r.statement.hidden_until().is_some())
+                    .collect();
+                if !hidden.is_empty() {
+                    detail["hidden_under_floor"] = serde_json::to_value(hidden)
+                        .map_err(|_| Error::malformed("hidden copies"))?;
+                }
+                let queue_claims: Vec<_> = signed
+                    .iter()
                     .filter(|r| r.statement.queue_device().is_some())
                     .collect();
                 if !queue_claims.is_empty() {
@@ -2223,6 +2229,10 @@ fn receipt_trace(receipt: &rtk_proto::Receipt) -> Result<rtk_api::dto::ReceiptTr
                 "This device lowered the wake from {granted} to {admitted} (recipient-policy)."
             ),
             Some((_, _, admitted)) => format!("This device admitted a {admitted} wake."),
+            None if let Some(floor) = receipt.hidden_until() => format!(
+                "This device hid the message and retained it under the floor in force until {} (milliseconds since the epoch).",
+                floor.as_millis()
+            ),
             None => rtk_retention::receipts::meaning(receipt.kind()).to_owned(),
         },
     })
