@@ -3,6 +3,8 @@
 //! note-to-self (§6.11). The blocked person is told no more than by one device, and nobody but the
 //! controllers of the person who blocked lifts it again.
 mod common;
+#[path = "common/world.rs"]
+mod world;
 
 use common::broker::JournalPage;
 use common::consent::{
@@ -17,7 +19,7 @@ use rtk_proto::{
     Payload, PrincipalKind,
 };
 use rtk_sdk::{BackupPlan, JoinDecision, SpaceKind};
-use rtk_types::{DeviceId, DurationMs, PrincipalId};
+use rtk_types::{DeviceId, DurationMs, HasOutcome, Outcome, PrincipalId};
 use std::collections::BTreeSet;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -208,9 +210,17 @@ async fn only_the_controllers_lift_a_block_and_they_lift_it_everywhere() {
 
     // Signed at the desk. Before it goes out, a block of Carol arrives from the phone.
     let signed = lifting(&desk, bob).await;
-    let digest = signed.digest().unwrap();
     blocks(&phone, carol).await;
     comes_to_refuse(&desk, carol).await;
+    // §12.9 requires a new decision against the changed manifest.
+    let stale = desk.endpoint.submit_controller_statement(&d, signed).await;
+    assert_eq!(stale.unwrap_err().outcome(), Outcome::CasConflict);
+    for device in [&desk, &phone] {
+        assert!(refuses(device, bob).await);
+        assert!(refuses(device, carol).await);
+    }
+    let signed = lifting(&desk, bob).await;
+    let digest = signed.digest().unwrap();
     submits(&desk, &d, signed).await;
     for device in [&desk, &phone] {
         no_longer_refuses(device, bob).await;
@@ -361,10 +371,15 @@ async fn a_newer_backup_keeps_a_second_block_after_an_old_lift() {
         no_longer_refuses(device, bob).await;
     }
 
-    p.close().await;
+    // Delay the phone's space messages but leave the evidence journal
+    // reachable for the backup intent (§7.10).
+    broker.overload_sends(u64::MAX, true);
     blocks(&phone, bob).await;
     assert!(refuses(&phone, bob).await);
     let backup = phone.endpoint.create_backup(plan, None).await.unwrap();
+    p.close().await;
+    broker.overload_sends(0, false);
+    assert!(!refuses(&desk, bob).await);
 
     let tablet = desk.link_device(&pki, 8_234).await;
     introduce(&desk, &tablet).await;
@@ -392,13 +407,19 @@ async fn a_newer_backup_keeps_a_second_block_after_an_old_lift() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_clear_and_a_pull_stop_reach_the_other_device() {
-    let pki = common::system_pki();
-    let broker = pki.sqlite_broker();
-    let mut desk = Member::enroll(&pki, 8_271, PrincipalKind::Human).await;
-    let phone = desk.link_device(&pki, 8_272).await;
-    introduce(&desk, &phone).await;
-    let (d, p) = (online(&broker, &desk).await, online(&broker, &phone).await);
-    let space = note_to_self(&pki, &desk, &d, &phone).await;
+    let mut world = world::world().await;
+    let phone = world.alice.link_device(&world.pki, 8_272).await;
+    let (desk, d, pki) = (&world.alice, &world.client, &world.pki);
+    introduce(desk, &phone).await;
+    let p = world::second_session(&world, desk, &phone).await;
+    let space = desk
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Solo), SpaceKind::Solo)
+        .await
+        .unwrap();
+    desk.endpoint.publish_space(d, space).await.unwrap();
+    d.register_endpoint_state().await.unwrap();
+    join(pki, desk, d, &phone, space).await;
     let hours = Some(rtk_types::QuietHours {
         from_minute: 30,
         until_minute: 60,
@@ -406,7 +427,7 @@ async fn a_clear_and_a_pull_stop_reach_the_other_device() {
         ceiling: rtk_types::WakeLevel::None,
     });
     desk.endpoint
-        .set_and_publish_quiet_hours(&d, hours)
+        .set_and_publish_quiet_hours(d, hours)
         .await
         .unwrap();
     eventually(&phone.endpoint, || async {
@@ -462,6 +483,6 @@ async fn a_clear_and_a_pull_stop_reach_the_other_device() {
                 .is_empty()
     })
     .await;
-    d.close().await;
     p.close().await;
+    world::shutdown(world).await;
 }
