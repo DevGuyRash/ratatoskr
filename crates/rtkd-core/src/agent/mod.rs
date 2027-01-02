@@ -922,6 +922,12 @@ async fn activate(
             Ok(slot) => slot,
             Err(_) => {
                 state(dto::ActivationState::Overloaded);
+                note!(
+                    Warn,
+                    Step::Agent,
+                    "every place for a run is taken; what wakes the agent waits",
+                    agent = agent.runtime.principal()
+                );
                 // Keep one FIFO permit request alive while notifying senders, including
                 // those whose wakes arrive after the wait starts.
                 let report = async {

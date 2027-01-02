@@ -321,7 +321,7 @@ async fn forward(
     };
     recipients::floor(&policy, recipient)?;
     if who.custodian != recipient.custodian_key.into() {
-        let source = endpoint.kt_reader().await.ok();
+        let source = endpoint.log_if_there().await;
         let signer = endpoint
             .endpoint()
             .custodian_statement_key(

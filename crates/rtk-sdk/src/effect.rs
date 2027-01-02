@@ -2586,17 +2586,17 @@ impl EffectRunner {
                 .await?
         };
         // What the journal can still tell comes first: a later attempt is another decision.
-        if decided.destination.is_none() {
-            if let Err(error) = client.synchronize_evidence(decided.space).await {
-                note!(
-                    Warn,
-                    Step::Attempt,
-                    "the evidence journal could not be read before a decision on a gap",
-                    space = decided.space,
-                    request = decided.request,
-                    outcome = rtk_types::HasOutcome::outcome(&error)
-                );
-            }
+        if decided.destination.is_none()
+            && let Err(error) = client.synchronize_evidence(decided.space).await
+        {
+            note!(
+                Warn,
+                Step::Attempt,
+                "the evidence journal could not be read before a decision on a gap",
+                space = decided.space,
+                request = decided.request,
+                outcome = rtk_types::HasOutcome::outcome(&error)
+            );
         }
         let _guard = self.lock(decided.space, decided.request).await;
         let latest = if let Some(destination) = decided.destination {

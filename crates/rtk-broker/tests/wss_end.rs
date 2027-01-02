@@ -75,12 +75,12 @@ async fn transport_loss_cancels_only_sends_not_yet_admitted() {
             client.send_frames(vec![frame]).await;
             tokio::time::timeout(WAIT, waiting).await.unwrap().unwrap();
             // SQLite has one writer, which the send also needs on its way to this point.
-            let held = if point == "broker.send_fence" {
+            let (held, proceed) = if point == "broker.send_fence" {
                 let fence = hold_fence(&env, &broker, &made).await;
                 proceed.send(()).unwrap();
-                Some(fence)
+                (Some(fence), None)
             } else {
-                None
+                (None, Some(proceed))
             };
 
             let ended = failpoints::pause("broker.wss_ended");
@@ -93,9 +93,8 @@ async fn transport_loss_cancels_only_sends_not_yet_admitted() {
             .await
             .unwrap();
             drop(ended);
-            if let Some(fence) = held {
-                drop(fence);
-            } else {
+            drop(held);
+            if let Some(proceed) = proceed {
                 proceed.send(()).unwrap();
             }
 

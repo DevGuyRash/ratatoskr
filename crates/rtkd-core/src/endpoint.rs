@@ -1490,9 +1490,24 @@ impl EndpointRuntime {
             return Ok(Vec::new());
         }
         self.endpoint
-            .revoked_among(sources, self.kt_reader().await.ok().as_ref())
+            .revoked_among(sources, self.log_if_there().await.as_ref())
             .await
             .map_err(|error| Error::refused(error.outcome(), "the secret's sources"))
+    }
+
+    /// The reader of the log for what can go on without it, which then knows less.
+    pub(crate) async fn log_if_there(&self) -> Option<rtk_sdk::KtSource> {
+        self.kt_reader()
+            .await
+            .inspect_err(|error| {
+                rtk_env::log::note!(
+                    Warn,
+                    rtk_env::log::Step::Discovery,
+                    "a check goes on without the log",
+                    outcome = error.outcome()
+                );
+            })
+            .ok()
     }
 
     pub(crate) fn provisioned_operations(&self) -> BTreeSet<String> {

@@ -1731,16 +1731,16 @@ impl Worker {
             let status = self.endpoint().outbox_status(id).await;
             if matches!(status, Ok(OutboxStatus::Queued | OutboxStatus::Held(_))) {
                 // Somebody else's forwarder gives up a daemon that says nothing.
-                if let Some(starting) = self.starting.get_mut(&space) {
-                    if let Err(error) = starting.forwarder.control(Control::Stats).await {
-                        note!(
-                            Warn,
-                            Step::Media,
-                            "the forwarder of a call that waits to start does not answer",
-                            space,
-                            outcome = rtk_types::HasOutcome::outcome(&error)
-                        );
-                    }
+                if let Some(starting) = self.starting.get_mut(&space)
+                    && let Err(error) = starting.forwarder.control(Control::Stats).await
+                {
+                    note!(
+                        Warn,
+                        Step::Media,
+                        "the forwarder of a call that waits to start does not answer",
+                        space,
+                        outcome = rtk_types::HasOutcome::outcome(&error)
+                    );
                 }
                 continue;
             }
