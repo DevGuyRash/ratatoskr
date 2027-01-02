@@ -2435,6 +2435,7 @@ fn proposed_send(
             })
             .collect(),
         role_mentions: Vec::new(),
+        audience: Vec::new(),
         refs: Vec::new(),
         attachments: Vec::new(),
         wake: rtk_types::WakeLevel::None,

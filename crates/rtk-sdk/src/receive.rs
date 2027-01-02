@@ -3723,6 +3723,11 @@ fn take_opened(
                 )?;
                 crate::burn::track_quote(ctx.tx, message, &body)?;
             }
+            // A contract that outlives its evidence is invalid at sequencing
+            // for everyone (§8.4). Only local refusals need a request record
+            // to follow transitions accepted by other members.
+            let follow =
+                matches!(step, 2 | 4 | 5) && outcome != Outcome::BurnConflictsAcceptanceContract;
             let denied = deny(
                 ctx,
                 &annotation,
@@ -3734,7 +3739,7 @@ fn take_opened(
                 outcome,
                 receipts,
             )?;
-            if matches!(step, 2 | 4 | 5) {
+            if follow {
                 remember_refusal(ctx)?;
             }
             return Ok(Processed::Done(denied));

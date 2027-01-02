@@ -1391,9 +1391,7 @@ impl<'a> History<'a> {
                 device_signature,
                 signer,
             } => {
-                if !self.set.code_may_follow(&rotation.statement) {
-                    return Tried::Never;
-                }
+                // Wait for a named predecessor before rotate_recovery_key checks freshness.
                 if let Some(why) = self.code_awaited(&rotation.statement) {
                     return why;
                 }

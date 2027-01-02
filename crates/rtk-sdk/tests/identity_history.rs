@@ -181,8 +181,12 @@ async fn a_code_that_was_objected_to_gets_no_backup() {
     // What the used code said has ended, and nobody has objected to the new one yet.
     assert_eq!(recipient().await, BackupRecipient::Unknown);
     let old = code.bind_backup_key(principal).unwrap();
-    assert!(alice.endpoint.bind_backup_key(old).await.is_err());
-    alice.endpoint.bind_backup_key(named.clone()).await.unwrap();
+    assert!(alice.endpoint.bind_backup_key(old, false).await.is_err());
+    alice
+        .endpoint
+        .bind_backup_key(named.clone(), false)
+        .await
+        .unwrap();
 
     let signer = rtk_crypto::KeyStore::signing_key(&*alice.keystore, rtk_sdk::DEVICE_KEY)
         .unwrap()
@@ -204,9 +208,82 @@ async fn a_code_that_was_objected_to_gets_no_backup() {
         assert_eq!(state.contested_recovery().is_some(), contested);
         assert_eq!(state.void_codes.is_empty(), contested);
         assert_eq!(recipient().await, BackupRecipient::Unknown);
-        let refused = alice.endpoint.bind_backup_key(named.clone()).await;
+        let refused = alice.endpoint.bind_backup_key(named.clone(), false).await;
         assert_eq!(refused.unwrap_err().outcome(), Outcome::SignatureInvalid);
     }
+}
+
+/// §7.9, §4.11: a backup code of its own takes the place of a recovery code that nobody has on paper
+/// or that cannot exist. What nobody but this computer vouches for never takes the place of what the
+/// recovery signer said, and the code named last counts.
+#[tokio::test]
+async fn a_backup_code_counts_on_the_word_of_the_recovery_signer_or_of_this_computer_alone() {
+    let clock = Arc::new(ManualClock::new(SystemClock.now()));
+    let pki = Pki::new(clock.clone());
+    let mut alice = Member::enroll(&pki, 9_522, PrincipalKind::Human).await;
+    let principal = alice.principal;
+    let code = with_code(&mut alice).await;
+    let sdk = &alice.endpoint;
+    let backup = |seed| RecoveryCode::generate(&mut SeededRng::from_u64(seed));
+    let key = |seed| backup(seed).backup_key().public_key();
+    let later = |minutes| pki.now().saturating_add(DurationMs::from_mins(minutes));
+    let here = |seed, at| backup(seed).bind_backup_code(principal, at, None).unwrap();
+    let recipient = async || sdk.backup_recipient().await.unwrap();
+    let refused = async |binding, here| {
+        let refused = sdk.bind_backup_key(binding, here).await;
+        refused.unwrap_err().outcome()
+    };
+
+    // An installed service takes no such word. A user installation does while nobody has the
+    // recovery code.
+    assert_eq!(recipient().await, BackupRecipient::Unwritten);
+    let first = here(51, pki.now());
+    assert_eq!(
+        refused(first.clone(), false).await,
+        Outcome::SignatureInvalid
+    );
+    sdk.bind_backup_key(first.clone(), true).await.unwrap();
+    assert_eq!(recipient().await, BackupRecipient::Own(key(51)));
+    sdk.bind_backup_key(here(52, later(1)), true).await.unwrap();
+    assert_eq!(recipient().await, BackupRecipient::Own(key(52)));
+    assert_eq!(refused(first, true).await, Outcome::PolicyDenied);
+    let dated = here(53, later(60 * 24 * 365));
+    assert_eq!(refused(dated, true).await, Outcome::PolicyDenied);
+
+    // The recovery code on paper is better than that, and nothing here overrules it.
+    sdk.recovery_code_saved().await.unwrap();
+    let own = code.backup_key().public_key();
+    assert_eq!(recipient().await, BackupRecipient::Code(own));
+    assert_eq!(
+        refused(here(54, later(2)), true).await,
+        Outcome::PolicyDenied
+    );
+
+    // A signer that only signs names a backup code, also on an installed service.
+    let signed = |by: &RecoveryCode, seed, at| {
+        let statement = rtk_identity::BackupKeyBinding {
+            principal,
+            key: key(seed),
+            made_at: Some(at),
+            code: None,
+        };
+        Signed {
+            signature: by.sign(&statement).unwrap(),
+            statement,
+        }
+    };
+    let first = signed(&code, 55, pki.now());
+    assert_eq!(
+        refused(signed(&backup(55), 55, pki.now()), true).await,
+        Outcome::SignatureInvalid
+    );
+    sdk.bind_backup_key(first.clone(), false).await.unwrap();
+    assert_eq!(recipient().await, BackupRecipient::Own(key(55)));
+    let second = signed(&code, 56, later(1));
+    sdk.bind_backup_key(second.clone(), false).await.unwrap();
+    assert_eq!(refused(first, false).await, Outcome::PolicyDenied);
+    assert_eq!(recipient().await, BackupRecipient::Own(key(56)));
+    assert_eq!(sdk.backup_key_binding().await.unwrap(), Some(second));
 }
 
 /// §4.6, §6.11: a device whose recovery met an objection is still a device of the person, and does
@@ -242,19 +319,16 @@ async fn a_device_that_was_objected_to_stays_out_of_the_note_to_self() {
         clock.advance(DurationMs::from_mins(1));
     };
 
-    // The thief's computer runs our program and has everything a device of Alice's has.
+    // A compliant recovered endpoint declines admission until its controllers
+    // reset consent. The thief can still sign an offer directly (§4.6, §12.9).
     clock.advance(DurationMs::from_mins(1));
-    let keystore = Arc::new(rtk_crypto::MemoryKeyStore::new());
-    let dir = tempfile::tempdir().unwrap();
-    let store = rtk_store::EndpointStore::open(dir.path().join("endpoint.db")).unwrap();
-    let endpoint = rtk_sdk::Endpoint::create(store, pki.config(keystore.clone(), 9_533))
-        .await
-        .unwrap();
+    let mut raw = common::raw::RawDevice::new(&pki, 9_533);
     let thief = Device {
-        id: endpoint.device(),
-        key: rtk_crypto::KeyStore::signing_key(&*keystore, rtk_sdk::DEVICE_KEY)
-            .unwrap()
-            .unwrap(),
+        id: raw.device,
+        key: SigningKey::generate(
+            &mut SeededRng::from_u64(9_533),
+            rtk_crypto::KeyClass::Device,
+        ),
     };
     let certificate = thief.recovered(principal, &code, pki.now());
     let recovered_at = pki.now();
@@ -262,41 +336,25 @@ async fn a_device_that_was_objected_to_stays_out_of_the_note_to_self() {
     take(journaled(&pki, 1, recovered_at, recovery)).await;
     let mut facts = alice.endpoint.identity_facts(principal).await.unwrap();
     facts.kt.push(pki.kt(certificate.statement.clone()));
-    endpoint.record_principal(facts.clone()).await.unwrap();
-    alice
-        .endpoint
-        .record_principal(facts.clone())
-        .await
-        .unwrap();
-    endpoint
-        .install_identity(rtk_sdk::Identity {
-            certificate: certificate.clone(),
-            certificate_signer: code.verifying_key(),
-            credential: facts.credential.clone(),
-            authority: pki.authority_cert.clone(),
-        })
-        .await
-        .unwrap();
-    endpoint.apply_feeds(pki.feeds(1)).await.unwrap();
-    common::configure_default_consent(&pki, &endpoint, principal).await;
-
+    raw.certificate = certificate.clone();
+    raw.know(&facts);
+    alice.endpoint.record_principal(facts).await.unwrap();
     let veto = objection(&certificate, recovered_at, &key_of(&phone));
     take(journaled(&pki, 2, pki.now(), veto)).await;
 
     let invitation = alice.endpoint.invite(space, principal).await.unwrap();
-    let answers = async |endpoint: &rtk_sdk::Endpoint| {
-        let decided = endpoint
-            .consider_invitation(invitation.clone())
-            .await
-            .unwrap();
-        let rtk_sdk::JoinDecision::Offer(offer) = decided else {
-            panic!("no answer: {decided:?}");
-        };
-        alice.endpoint.admit(*offer).await
-    };
-    let refused = answers(&endpoint).await.unwrap_err();
+    let offer = raw.offer(&pki, invitation.clone());
+    let refused = alice.endpoint.admit(offer).await.unwrap_err();
     assert_eq!(refused.outcome(), Outcome::PolicyDenied, "{refused:?}");
-    answers(&phone.endpoint).await.unwrap();
+    let decided = phone
+        .endpoint
+        .consider_invitation(invitation)
+        .await
+        .unwrap();
+    let rtk_sdk::JoinDecision::Offer(offer) = decided else {
+        panic!("no answer: {decided:?}");
+    };
+    alice.endpoint.admit(*offer).await.unwrap();
 }
 
 /// §4.6: a device that the recovery code admitted is announced in a space like a linked one, before
@@ -2125,20 +2183,29 @@ async fn nobody_is_taken_out_of_a_space_for_a_removal_that_may_not_count() {
 /// The caller can name every space whose membership change did not land (§4.7).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn unconfirmed_removals_name_each_remaining_space() {
-    let stolen = Stolen::from_spaces(2).await;
-    stolen.broker.keep(&[stolen.alice.device]);
-    let targets = stolen.spaces.iter().map(|s| (*s, stolen.alice.device));
-    let result = stolen
-        .bob
-        .endpoint
-        .take_out_revoked(&stolen.b, targets)
-        .await;
-    assert_eq!(
-        result.left,
-        stolen.spaces.iter().copied().collect::<BTreeSet<_>>()
-    );
-    assert_eq!(stolen.is_in().await, 2);
-    stolen.close().await;
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let mut desk = Member::enroll(&pki, 9_541, PrincipalKind::Human).await;
+    let phone = desk.link_device(&pki, 9_544).await;
+    introduce(&desk, &phone).await;
+    let d = common::consent::online(&broker, &desk).await;
+    let p = common::consent::online(&broker, &phone).await;
+    let mut spaces = BTreeSet::new();
+    for _ in 0..2 {
+        spaces.insert(common::consent::note_to_self(&pki, &desk, &d, &phone).await);
+    }
+    assert_eq!(spaces.len(), 2);
+    broker.keep(&[phone.device]);
+    let targets = spaces.iter().map(|space| (*space, phone.device));
+    let result = desk.endpoint.take_out_revoked(&d, targets).await;
+    assert_eq!(result.left, spaces);
+    assert!(broker.refused_removals() >= 2);
+    for space in spaces {
+        let info = desk.endpoint.space_info(space).await.unwrap();
+        assert!(info.devices.contains(&phone.device));
+    }
+    d.close().await;
+    p.close().await;
 }
 
 /// §4.7: the org takes away one device of Alice's by its own word. Her journal holds no removal by her

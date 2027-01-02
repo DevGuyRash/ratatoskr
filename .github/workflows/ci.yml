@@ -123,7 +123,10 @@
         {
           "timeout-minutes": 10,
           "name": "Prepare PostgreSQL 18, QEMU and the sandbox",
-          "env": { "RTK_SETUP_BTRFS": "${{ startsWith(matrix.part, 'tests-') }}" },
+          "env": {
+            "RTK_SETUP_BTRFS": "${{ startsWith(matrix.part, 'tests-') }}",
+            "RTK_SETUP_VIDEO": "${{ startsWith(matrix.part, 'tests-') }}"
+          },
           "run": ".github/linux/setup.sh"
         },
         {
@@ -323,7 +326,10 @@
         {
           "timeout-minutes": 10,
           "name": "Prepare PostgreSQL 18, QEMU and the sandbox",
-          "env": { "RTK_SETUP_BTRFS": "${{ contains(matrix.tests, 'ops_agents') }}" },
+          "env": {
+            "RTK_SETUP_BTRFS": "${{ contains(matrix.tests, 'ops_agents') }}",
+            "RTK_SETUP_VIDEO": "${{ startsWith(matrix.tests, 'ci tests-') || contains(matrix.tests, 'calls') || contains(matrix.tests, 'two_daemons') || (!startsWith(matrix.tests, 'ci ') && !contains(matrix.tests, '--test ')) }}"
+          },
           "run": "\"$RUNNER_TEMP/ci-setup/.github/linux/setup.sh\""
         },
         {
@@ -653,6 +659,9 @@
         },
         {
           "name": "Build the programs for release",
+          "env": {
+            "CARGO_BUILD_JOBS": "2"
+          },
           "run": "cargo build --release --locked -p rtk-cli -p rtkd -p rtk-mcp\n"
         },
         {

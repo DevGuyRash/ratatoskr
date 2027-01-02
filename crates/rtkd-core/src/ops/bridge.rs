@@ -175,7 +175,16 @@ pub(crate) mod enabled {
                     BridgeState::Waiting
                 }
             };
+            let held = if state == BridgeState::Admitting
+                && let Some(id) = self.announcing
+                && let Some(proposal) = endpoint.outbox_confirmation(id).await.map_err(domain)?
+            {
+                Some(super::super::audience_confirmation(proposal))
+            } else {
+                None
+            };
             Ok(BridgeView {
+                held,
                 withdrawn: self.withdrawn,
                 ..view(self.space, self.attachment, state)?
             })

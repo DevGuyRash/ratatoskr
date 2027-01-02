@@ -10,7 +10,12 @@ use rtk_proto::{
 };
 use rtk_types::{DeviceId, DurationMs, Outcome, PrincipalId, ProposalId, Timestamp};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+#[derive(Default)]
+struct Membership {
+    standing: bool,
+    spaces: BTreeMap<rtk_types::SpaceId, BTreeSet<PrincipalId>>,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Account {
@@ -151,6 +156,10 @@ impl Identities {
 
     /// Check all current mappings, including old ones with no ceremony space.
     pub(crate) async fn sweep(&self) -> Result<()> {
+        let Some(endpoint) = &self.endpoint else {
+            return Ok(());
+        };
+        let mut membership = None;
         let mut after = None::<Vec<u8>>;
         loop {
             let page = self
@@ -169,7 +178,7 @@ impl Identities {
             };
             after = Some(last.clone());
             for (_, link) in page {
-                self.linked(&link.account).await?;
+                self.check_link(endpoint, link, &mut membership).await?;
             }
         }
     }
@@ -329,31 +338,40 @@ impl Identities {
     pub async fn linked(&self, account: &Account) -> Result<Option<LinkedAccount>> {
         account.validate()?;
         let link: Option<LinkedAccount> = self.store.get(key("account", account)?).await?;
-        let (Some(endpoint), Some(held)) = (&self.endpoint, &link) else {
+        let Some(endpoint) = &self.endpoint else {
             return Ok(link);
         };
-        let principal = held.principal;
-        let ended = endpoint
-            .identity_ended(principal)
-            .await
-            .map_err(crate::bridge::read_error)?;
+        let Some(held) = link else { return Ok(None) };
+        self.check_link(endpoint, held, &mut None).await
+    }
+
+    // A sweep shares one complete reading. An empty reading (including the
+    // interval between two attachments) cannot establish that someone left.
+    async fn membership(&self, endpoint: &rtk_sdk::Endpoint) -> Result<Membership> {
         let ids = self.store.attachments().await?;
         let mut spaces = BTreeSet::new();
-        if !ended {
-            for id in &ids {
-                let registration =
-                    crate::registration::Registration::open(self.store.clone(), *id).await?;
-                if !registration.is_pair().await? && !registration.ended(endpoint.now()).await? {
-                    spaces.insert(registration.config().space);
-                }
-            }
+        let mut membership = Membership::default();
+        if ids.is_empty() {
             // Standalone ingestion has a route but no service attachment list.
-            if ids.is_empty() {
-                spaces.extend(self.space);
+            spaces.extend(self.space);
+        }
+        for id in ids {
+            let registration =
+                crate::registration::Registration::open(self.store.clone(), id).await?;
+            let space = registration.config().space;
+            if !registration.is_pair().await?
+                && !registration.ended(endpoint.now()).await?
+                && registration.get::<bool>("bridge-ready").await? == Some(true)
+                && endpoint
+                    .attachment_stands(space, id)
+                    .await
+                    .map_err(crate::bridge::read_error)?
+            {
+                membership.standing = true;
+                spaces.insert(space);
             }
         }
-        let mut member = false;
-        let mut here = false;
+
         for space in spaces {
             let info = endpoint
                 .space_info(space)
@@ -361,22 +379,55 @@ impl Identities {
                 .map_err(crate::bridge::read_error)?;
             match info.state {
                 rtk_sdk::SpaceState::Closed | rtk_sdk::SpaceState::Removed => continue,
-                rtk_sdk::SpaceState::Active => {}
+                rtk_sdk::SpaceState::Active => {
+                    membership.spaces.insert(space, info.members);
+                }
                 _ => return Err(Outcome::PolicyInputStale.into()),
             }
-            if info.members.contains(&principal) {
-                member = true;
-                if self.space == Some(space) {
-                    here = true;
-                }
-            }
         }
-        if ended || (!member && !ids.is_empty()) {
+        Ok(membership)
+    }
+
+    async fn check_link(
+        &self,
+        endpoint: &rtk_sdk::Endpoint,
+        link: LinkedAccount,
+        snapshot: &mut Option<Membership>,
+    ) -> Result<Option<LinkedAccount>> {
+        let principal = link.principal;
+        let account = &link.account;
+        if endpoint
+            .identity_ended(principal)
+            .await
+            .map_err(crate::bridge::read_error)?
+        {
             self.end_link(account.clone(), principal, None, None)
                 .await?;
             return Ok(None);
         }
-        if let Some(space) = self.space
+        let membership = match snapshot {
+            Some(held) => held,
+            None => snapshot.insert(self.membership(endpoint).await?),
+        };
+        if membership.standing
+            && !membership.spaces.is_empty()
+            && !membership
+                .spaces
+                .values()
+                .any(|members| members.contains(&principal))
+        {
+            self.end_link(account.clone(), principal, None, None)
+                .await?;
+            return Ok(None);
+        }
+        let space = self.store.link_space(self.space).await?;
+        let here = space.is_some_and(|id| {
+            membership
+                .spaces
+                .get(&id)
+                .is_some_and(|members| members.contains(&principal))
+        });
+        if let Some(space) = space
             && (!here
                 || self
                     .store
@@ -386,7 +437,7 @@ impl Identities {
         {
             return Ok(None);
         }
-        Ok(link)
+        Ok(Some(link))
     }
 
     /// Only remove the current mapping and its proof. Historical proposals and
@@ -397,7 +448,7 @@ impl Identities {
         principal: PrincipalId,
         admin_in: Option<rtk_types::SpaceId>,
         request: Option<rtk_types::MessageRef>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         use crate::store::delete;
         use rtk_env::log::{Step, note};
         account.validate()?;
@@ -405,22 +456,25 @@ impl Identities {
             .transaction(move |tx| {
                 let done = request.map(|id| key("unlink-done", &id)).transpose()?;
                 if let Some(slot) = &done
-                    && get::<bool>(tx, slot)?.unwrap_or(false)
+                    && let Some(changed) = get::<bool>(tx, slot)?
                 {
-                    return Ok(());
+                    return Ok(changed);
                 }
                 let current = key("account", &account)?;
                 let origin = key("link-space", &account)?;
-                if let Some(link) = get::<LinkedAccount>(tx, &current)? {
+                let changed = if let Some(link) = get::<LinkedAccount>(tx, &current)? {
                     if link.principal != principal {
                         return Err(Outcome::PolicyDenied.into());
                     }
                     if let Some(space) = admin_in {
-                        put(
-                            tx,
-                            &key("link-disabled", &(&account, principal, space))?,
-                            &true,
-                        )?;
+                        let disabled = key("link-disabled", &(&account, principal, space))?;
+                        if get::<bool>(tx, &disabled)?.unwrap_or(false) {
+                            if let Some(slot) = done {
+                                put(tx, &slot, &false)?;
+                            }
+                            return Ok(false);
+                        }
+                        put(tx, &disabled, &true)?;
                     } else {
                         delete(tx, &current)?;
                         delete(tx, &key("account-proof", &account)?)?;
@@ -434,11 +488,14 @@ impl Identities {
                         to = false,
                         principal
                     );
-                }
+                    true
+                } else {
+                    false
+                };
                 if let Some(slot) = done {
-                    put(tx, &slot, &true)?;
+                    put(tx, &slot, &changed)?;
                 }
-                Ok(())
+                Ok(changed)
             })
             .await
     }

@@ -73,9 +73,11 @@ const HANDOVER: StatementClass =
 /// What the daemon shows the second device. All of it is public.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Invitation {
-    /// A service administrator will compare the answer and pin the backup signer too.
+    /// The person writes their recovery code down before the answer leaves the device. It then
+    /// names what backups are sealed to, in the same step, also to the custodian of an installed
+    /// service.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub installed: bool,
+    pub paper: bool,
     pub link: LinkInvitation,
     pub broker: RemoteBrokerProvision,
     /// The log the identity it gets is proved in.
@@ -337,7 +339,7 @@ pub(crate) async fn invite(runtime: &EndpointRuntime) -> Result<String> {
         })
         .transpose()?;
     let invitation = Invitation {
-        installed: runtime.is_installed(),
+        paper: runtime.is_installed() || endpoint.replaces_code_on_link().await.map_err(domain)?,
         link: endpoint.link_invitation().await.map_err(domain)?,
         broker: runtime.broker_provision().await?,
         log: endpoint.kt_trust().clone(),
@@ -373,9 +375,9 @@ pub async fn join(state: &Path) -> Result<()> {
     )
     .await?;
     let host = host_mark(invitation.statement.link.principal);
-    // The comparison is the administrator's last contact with this device. Never send
-    // a backup recipient in it before the person has the paper.
-    let paper = if invitation.statement.installed {
+    // The daemon seals backups to the key in the answer, and this may be its last contact with this
+    // device. Never send one before the person has the paper.
+    let paper = if invitation.statement.paper {
         let principal = invitation.statement.link.principal;
         let next = crate::recovery::fresh();
         crate::recovery::written_down(&mut input, principal, &next).await?;

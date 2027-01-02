@@ -544,8 +544,19 @@ fn a_key_bound_at_enrollment_ends_with_the_deployments_bound() {
     client.confirm();
     drop(page);
 
-    let (_, shown) = client.line_with(r#"{"code":"#);
-    let shown: Value = serde_json::from_str(&format!(r#"{{"code":{shown}"#)).unwrap();
+    // The enrollment client waits for a response here. Match the JSON
+    // object independently of the order in which its fields were written.
+    let shown = client
+        .said
+        .by_ref()
+        .find_map(|line| {
+            let line = line.unwrap();
+            assert!(!line.contains("Recovery code"), "attestation was skipped");
+            serde_json::from_str::<Value>(&line)
+                .ok()
+                .filter(|value| value["rendered"].is_string() && value["code"].is_string())
+        })
+        .expect("external key binding decision");
     let rendered = shown["rendered"].as_str().unwrap();
     let (_, dates) = rendered.split_once(", from ").unwrap();
     let (_, rest) = dates.split_once(" until ").unwrap();
@@ -2121,6 +2132,18 @@ fn a_team_space_spans_two_machines() {
     phone.finish(&rtkd(), &admitted);
     // The authority reads of the device and declares its class in its own time.
     let team = ada.wait_for(&create, |made| made["space"].as_str().map(str::to_owned));
+    // §7.9: the phone showed the code before it gave back what links it, so this computer knows it
+    // without being told.
+    let backup = ["backup", "create", "--output-dir", "../../linked"];
+    ada.wait_for(&backup, |made| made["notices"].is_array().then_some(()));
+    let args = [
+        "open-backup",
+        "--backup",
+        "linked",
+        "--key-file",
+        "linked-key",
+    ];
+    ada.with_code(&args, phone.code()).unwrap();
     ada.done(&["invite", &team, &bob_id]);
     let ask = json!({ "space": team }).to_string();
     bob.wait_for(&["space", "get", "--args", &ask], |space| {

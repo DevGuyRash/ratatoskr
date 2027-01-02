@@ -793,7 +793,7 @@ fn not_installed_yet() -> Error {
 fn given_backup_key(printed: &[u8]) -> Result<Vec<u8>> {
     let binding = crate::recovery::printed_backup_key(printed)?;
     eprintln!(
-        "rtkd: backups of principal {} will open with the recovery code that `rtkd recovery backup-key` showed as {}. If it showed another, run this again with the right file",
+        "rtkd: backups of principal {} will open with the code that `rtkd recovery backup-key` or `backup-code` named {}. If it named another, run this again with the right file",
         binding.statement.principal,
         crate::recovery::backup_key_name(&binding.statement.key),
     );

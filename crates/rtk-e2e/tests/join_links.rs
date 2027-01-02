@@ -62,6 +62,7 @@ fn message(space: SpaceId, thread: Option<ThreadId>, text: &str, key: u8) -> Mes
         quote: None,
         mentions: Vec::new(),
         role_mentions: Vec::new(),
+        audience: Vec::new(),
         refs: Vec::new(),
         attachments: Vec::new(),
         wake: WakeLevel::None,

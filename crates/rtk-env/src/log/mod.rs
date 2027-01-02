@@ -74,8 +74,10 @@ use std::{
 };
 
 pub const DEVELOPMENT: bool = cfg!(feature = "dev-logs");
+/// Destination declared by a program built with development diagnostics.
+pub const DEVELOPMENT_NOTICE: &str = "RTK DEV-LOGS: this build writes private contents to local logs readable by every process of this account";
 #[cfg(feature = "dev-logs")]
-pub const NOTICE: &str = "RTK DEV-LOGS: this build writes private contents to local logs readable by every process of this account";
+pub const NOTICE: &str = DEVELOPMENT_NOTICE;
 #[cfg(not(feature = "dev-logs"))]
 pub const NOTICE: &str = "Local diagnostic metadata, readable by every process of this account";
 

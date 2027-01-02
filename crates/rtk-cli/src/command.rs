@@ -893,6 +893,9 @@ pub struct SendArgs {
     pub quote: Option<String>,
     #[arg(long = "mention")]
     pub mentions: Vec<String>,
+    /// Address these principals instead of thread subscribers. Visible to the broker. Repeat for each recipient.
+    #[arg(long, value_name = "PRINCIPAL")]
+    pub audience: Vec<String>,
     /// Mention the members that hold a role; the text has to name it as `@ROLE`.
     #[arg(long = "mention-role", value_name = "ROLE")]
     pub mention_roles: Vec<String>,
@@ -1933,11 +1936,19 @@ pub enum BackupCommand {
         #[arg(long)]
         passphrase_file: PathBuf,
     },
+    /// Save the sealed authority copy here, to open it with your code when you have no passphrase:
+    /// `rtkd recovery open-backup` writes the key file that `rtk backup restore` takes.
+    Fetch {
+        /// New private directory for the backup file.
+        #[arg(long)]
+        output_dir: PathBuf,
+    },
     /// Back up contacts, consent and verification state, and history when asked to. Your recovery
-    /// code opens it.
+    /// code opens it, or a backup code of its own. The answer says which.
     Create {
-        /// The `recovery_key` that `rtkd recovery backup-key` printed. It is needed once for each
-        /// recovery code, and only where this device does not know what your code seals to.
+        /// The `recovery_key` that `rtkd recovery backup-key` or `rtkd recovery backup-code` printed.
+        /// It is needed once for each code, and only where this device does not know yours. In a
+        /// terminal this asks for it, or gives you a backup code.
         #[arg(long)]
         recovery_key: Option<String>,
         /// Take history from this space only; its ledger records the backup.
@@ -1946,8 +1957,7 @@ pub enum BackupCommand {
         /// Opt in to plaintext history: the newest 1024 messages of every space, or of --space.
         #[arg(long)]
         with_history: bool,
-        /// A file holding a passphrase that opens the backup, besides your recovery code or, where
-        /// this device knows none, alone. The answer says which.
+        /// A file holding a passphrase that opens the backup as well as your code.
         #[arg(long)]
         passphrase_file: Option<PathBuf>,
         /// Also replace the authority's backup (15 MiB via OPAQUE). The host can test guesses offline.
@@ -2166,6 +2176,13 @@ fn backup_invocation(command: BackupCommand) -> Result<Invocation, SurfaceError>
             invocation.replace_backup = path;
             Ok(invocation)
         }
+        BackupCommand::Fetch { output_dir } => encode(
+            OperationId::BackupManage,
+            serde_json::to_value(BackupManageRequest::Fetch {})
+                .map_err(|_| SurfaceError::Malformed)?,
+            Vec::new(),
+            Some(output_dir),
+        ),
         BackupCommand::Create {
             recovery_key,
             space,
@@ -2673,6 +2690,7 @@ fn send_invocation(args: &SendArgs) -> Result<Invocation, SurfaceError> {
             || args.directed
             || args.quote.is_some()
             || !args.mentions.is_empty()
+            || !args.audience.is_empty()
             || !args.mention_roles.is_empty()
             || args.mention_all
             || args.wake.is_some()
@@ -2743,6 +2761,11 @@ fn send_invocation(args: &SendArgs) -> Result<Invocation, SurfaceError> {
         quote,
         mentions,
         role_mentions,
+        audience: args
+            .audience
+            .iter()
+            .map(|id| parse_id(id))
+            .collect::<Result<_, _>>()?,
         refs,
         attachments: Vec::new(),
         wake: match args.wake.as_deref() {
@@ -4724,6 +4747,7 @@ fn operation_hint(command: &Command) -> OperationId {
             BackupCommand::Read(_) => OperationId::BackupRead,
             BackupCommand::List { .. }
             | BackupCommand::Change { .. }
+            | BackupCommand::Fetch { .. }
             | BackupCommand::Remove { .. } => OperationId::BackupManage,
         },
         Command::Handle { command } => command.request().0,
@@ -5199,6 +5223,9 @@ async fn warn_expiring(client: &SurfaceClient) {
             "The space {space} stopped for {}, because evidence in it conflicts ({}): {}.",
             stopped.principal, stopped.evidence, stopped.remedy
         );
+    }
+    if let Some(why) = result.chip_unused {
+        eprintln!("{why}");
     }
     if let Some(restricted) = result.server_restricted {
         eprintln!("{restricted}");
@@ -6799,6 +6826,36 @@ where
                 continue;
             }
         }
+        // A daemon that knows no code made no backup. Whoever is at the terminal names one (§7.9).
+        if matches!(
+            operation,
+            OperationId::BackupCreate | OperationId::SecretBackup
+        ) && !cli.json
+            && crate::backup_code::attended()
+            && let Ok(body) = &result
+            && let Ok(value) = serde_json::from_slice::<Value>(body)
+            && let Some(principal) = value["reply"]["reason"]
+                .as_str()
+                .and_then(rtkd_core::recovery::backup_code_offered)
+            && let Ok(mut request) = serde_json::from_slice::<Value>(&invocation.arguments)
+        {
+            let answer = tokio::task::spawn_blocking(move || crate::backup_code::ask(principal));
+            match await_with_daemon_shutdown(&mut stop, &mut lease, answer).await {
+                Ok(Ok(Some(key))) => {
+                    request["recovery_key"] = key.into();
+                    invocation.arguments = request.to_string().into_bytes();
+                    continue;
+                }
+                Ok(_) => {}
+                Err(()) => {
+                    for upload in &invocation.uploads {
+                        let wait = Duration::from_secs(1);
+                        crate::transfer::discard(&client, upload.id, wait).await;
+                    }
+                    return 130;
+                }
+            }
+        }
         if authority_change && rtk_env::failpoint!("backup.after_reply").is_err() {
             break Err(SurfaceError::OutcomeUnknown);
         }
@@ -6979,6 +7036,8 @@ where
             }
             let transfers = if operation == OperationId::BackupCreate {
                 serde_json::json!({"items":[result["backup"]]})
+            } else if operation == OperationId::BackupManage {
+                serde_json::json!({"items":[result["replacement"]]})
             } else {
                 result.clone()
             };
@@ -7503,6 +7562,7 @@ mod tests {
             mentions: Vec::new(),
             mention_roles: Vec::new(),
             mention_all: false,
+            audience: Vec::new(),
             wake: None,
             multicast: false,
             refs: Vec::new(),

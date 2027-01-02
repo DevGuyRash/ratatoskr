@@ -359,6 +359,7 @@ async fn completed_send(daemon: &Daemon, space: SpaceId, text: &str) -> bool {
                 quote: None,
                 mentions: Vec::new(),
                 role_mentions: Vec::new(),
+                audience: Vec::new(),
                 refs: Vec::new(),
                 attachments: Vec::new(),
                 wake: WakeLevel::None,
@@ -1169,7 +1170,7 @@ async fn an_endpoint_extension_runs_in_a_separate_confined_process_that_dies_wit
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn only_declared_log_destinations_are_published_and_always_sanitized() {
-    fn logger(namespace: &str, declared: bool, text: &str) -> ExtensionPackage {
+    fn logger(namespace: &str, declared: bool, text: &[u8]) -> ExtensionPackage {
         let mut definition = manifest(
             Side::Endpoint,
             [Capability::Log],
@@ -1180,6 +1181,7 @@ async fn only_declared_log_destinations_are_published_and_always_sanitized() {
             definition.log_destinations = ["tracing".to_owned()].into();
         }
         let length = text.len();
+        let text = escaped(text);
         package(
             definition,
             &format!(
@@ -1195,8 +1197,8 @@ async fn only_declared_log_destinations_are_published_and_always_sanitized() {
     }
     let e = endpoint(
         vec![
-            logger("test.loud", true, r"loud\07\1b[31mred"),
-            logger("test.quiet", false, "quiet-secret"),
+            logger("test.loud", true, b"loud\x07\x1b[31mred"),
+            logger("test.quiet", false, b"quiet-secret"),
         ],
         unhurried(),
     )
@@ -1219,29 +1221,28 @@ async fn only_declared_log_destinations_are_published_and_always_sanitized() {
             .await;
         e.ok(request, vec![grant]).await;
     }
-    let stderr = String::from_utf8_lossy(&e.daemon.process.as_ref().unwrap().stderr()).into_owned();
-    assert!(
-        stderr.contains("loud??[31mred"),
-        "control bytes become '?': {stderr}"
-    );
-    assert!(!stderr.contains('\x07') && !stderr.contains('\x1b'));
-    // An oversized log is cut to 1024 bytes, not passed through: the 5000-byte log is its
-    // sanitized text and then padding, cut at the limit.
-    let message_lengths: Vec<usize> = stderr
-        .lines()
-        .filter(|line| line.contains("rtk_extension:"))
-        .filter_map(|line| line.split("extension=").nth(1)?.split_once(' '))
-        .map(|(_, message)| message.len())
+    let process = e.daemon.process.as_ref().unwrap();
+    let rows = process.logged();
+    let messages: Vec<_> = rows
+        .iter()
+        .filter(|row| row["sentence"] == "extension emitted a diagnostic")
+        .map(|row| row["detail"].as_str().expect("development log detail"))
         .collect();
-    assert_eq!(
-        message_lengths.len(),
-        2,
-        "both logs of the declared module: {stderr}"
-    );
-    assert!(message_lengths.contains(&1024) && message_lengths.iter().all(|&n| n <= 1024));
+    // The second call reads 5000 bytes, including zero padding. Control
+    // bytes become '?' and the diagnostic ends at the 1024-byte limit.
+    let clean = "loud??[31mred";
+    let padded = format!("{clean}{}", "?".repeat(1024 - clean.len()));
+    assert_eq!(messages.len(), 2);
+    assert!(messages.contains(&clean) && messages.contains(&padded.as_str()));
     assert!(
-        !stderr.contains("quiet-secret"),
-        "an undeclared destination publishes nothing"
+        !rows
+            .iter()
+            .any(|row| row.to_string().contains("quiet-secret"))
+    );
+    let stderr = process.stderr();
+    let stderr = String::from_utf8_lossy(&stderr);
+    assert!(
+        !stderr.contains("quiet-secret") && !stderr.contains('\x07') && !stderr.contains('\x1b')
     );
 }
 
@@ -1726,6 +1727,52 @@ fn provision_with_network(
 ) {
     provision_runtime(state, Runtime::Wasmi, packages, budgets, network);
 }
+fn approve_destinations(state: &std::path::Path, packages: &[ExtensionPackage]) {
+    // On a new installation the operator approves the test packages' exact
+    // plaintext recipients as well as provisioning their operations (§25 F3).
+    // Staging a new catalog later must not change that policy.
+    let config = state.join("daemon.toml");
+    let current = if config.exists() {
+        std::fs::read_to_string(&config).unwrap()
+    } else {
+        String::new()
+    };
+    if !toml::from_str::<toml::Table>(&current)
+        .unwrap()
+        .contains_key("consent")
+    {
+        let mut approved = BTreeSet::from([rtk_env::log::DEVELOPMENT_NOTICE.to_owned()]);
+        for package in packages {
+            let hash = rtk_crypto::sha256(&package.wasm);
+            let declaration = rtk_wasm::Declaration::for_module(
+                rtk_types::RegistrationId::from_bytes([0; 16]),
+                Generation(1),
+                &package.manifest,
+                hash,
+            );
+            if declaration.plaintext_recipient {
+                approved.insert(format!(
+                    "{} {}",
+                    package.manifest.namespace,
+                    data_encoding::HEXLOWER.encode(&hash)
+                ));
+            }
+            approved.extend(declaration.destinations);
+        }
+        let policy = rtkd_core::config::ConsentConfig {
+            approved_destinations: approved,
+            ..Default::default()
+        };
+        std::fs::write(
+            config,
+            format!(
+                "{current}\n[consent]\n{}",
+                toml::to_string(&policy).unwrap()
+            ),
+        )
+        .unwrap();
+    }
+}
 fn provision_runtime(
     state: &std::path::Path,
     runtime: Runtime,
@@ -1733,6 +1780,7 @@ fn provision_runtime(
     budgets: Budgets,
     network: rtkd_core::extension::NetworkProvision,
 ) {
+    approve_destinations(state, &packages);
     let provision = rtkd_core::extension::EndpointProvision {
         signer: signer().verifying_key(),
         runtime,

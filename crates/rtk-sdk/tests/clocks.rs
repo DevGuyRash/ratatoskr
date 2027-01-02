@@ -373,6 +373,21 @@ async fn a_newcomer_takes_the_declarations_the_members_took() {
         .await
         .unwrap();
     room.level().await;
+    // Even this empty list adds Bob's diagnostic log (§7.5). Alice must
+    // review it before her locator key can go to Dave (§4.3).
+    let alice = &room.alice.endpoint;
+    let proposal = alice
+        .propose_egress_acknowledgment(room.space)
+        .await
+        .unwrap();
+    let shown = alice.proposal(proposal).await.unwrap();
+    assert!(shown.text.contains(rtk_env::log::NOTICE), "{}", shown.text);
+    let decision = common::confirmed(&room.alice, proposal).await;
+    let ack = alice
+        .approve_with_ceremony(proposal, decision)
+        .await
+        .unwrap();
+    room.clients[0].wait_accepted(ack, WAIT).await.unwrap();
     let dave = Member::enroll(&room.pki, 8_444, PrincipalKind::Human).await;
     for member in room.members() {
         introduce(member, &dave).await;

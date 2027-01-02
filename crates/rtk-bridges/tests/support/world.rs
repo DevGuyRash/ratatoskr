@@ -192,52 +192,7 @@ pub async fn acknowledge_pending(member: &sdk::Member, space: SpaceId) {
         .unwrap();
 }
 
-/// Let the reader see the sequenced declaration before reviewing it (§4.3).
-pub async fn catch_up(member: &sdk::Member, space: SpaceId, publisher: &sdk::Member) {
-    let through = publisher
-        .endpoint
-        .space_position(space)
-        .await
-        .unwrap()
-        .cursor;
-    sdk::eventually(&member.endpoint, || async {
-        member.endpoint.space_position(space).await.unwrap().cursor >= through
-    })
-    .await;
-}
-
-/// Review exactly the destinations this member was shown, separately from any
-/// opt-in. Return the wording so the caller can check the offer.
-pub async fn review_destinations(member: &sdk::Member, space: SpaceId) -> String {
-    let proposal = member
-        .endpoint
-        .propose_egress_acknowledgment(space)
-        .await
-        .unwrap();
-    let shown = member.endpoint.proposal(proposal).await.unwrap();
-    let key = rtk_crypto::KeyStore::signing_key(&*member.keystore, rtk_sdk::DEVICE_KEY)
-        .unwrap()
-        .unwrap();
-    let decision = Signed::sign(
-        CeremonyConfirmation {
-            proposal,
-            class: shown.proposal.class,
-            decision: CeremonyDecision::Confirm,
-            rendered: shown.digest,
-            channel: CeremonyChannel::SeparateDevice,
-            device: member.device,
-            confirmed_at: member.endpoint.now(),
-        },
-        &key,
-    )
-    .unwrap();
-    member
-        .endpoint
-        .approve_with_ceremony(proposal, decision)
-        .await
-        .unwrap();
-    shown.text
-}
+pub use super::deployment::{catch_up, review_destinations};
 
 /// The world before anything is attached: the broker, four members, the space Alice owns and
 /// grants `bridge:attach` in, and the bridge as a member endpoint with its platform fake.
@@ -331,12 +286,7 @@ impl Base {
             &self.m,
             self.carrier,
             &self.store,
-            FakeTransport::new(
-                &self.transport_ca,
-                &self.fake,
-                pki,
-                self.member.endpoint.clone(),
-            ),
+            FakeTransport::new(&self.transport_ca, &self.fake, pki, &self.member),
             pki.clock.clone(),
             &self.pair_sessions,
         );
@@ -1036,7 +986,7 @@ impl Base {
             &m,
             carrier,
             &store,
-            FakeTransport::new(&transport_ca, &fake, pki, member.endpoint.clone()),
+            FakeTransport::new(&transport_ca, &fake, pki, &member),
             clock,
             &pair_sessions,
         );

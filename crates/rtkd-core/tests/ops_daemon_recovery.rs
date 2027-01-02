@@ -54,6 +54,7 @@ async fn first_attach_recovers_after_a_real_daemon_crashes_between_publication_a
                 quote: None,
                 mentions: vec![],
                 role_mentions: Vec::new(),
+                audience: Vec::new(),
                 refs: vec![],
                 attachments: vec![],
                 wake: rtk_types::WakeLevel::None,

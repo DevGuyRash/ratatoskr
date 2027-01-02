@@ -332,6 +332,7 @@ mod enabled {
                     device,
                     expiry,
                     remove,
+                    read: false,
                 },
                 &device_key,
             )

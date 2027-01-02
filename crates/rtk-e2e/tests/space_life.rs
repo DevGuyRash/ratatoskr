@@ -43,6 +43,7 @@ fn text(
     MessageSendRequest {
         automatic: None,
         role_mentions: Vec::new(),
+        audience: Vec::new(),
         space,
         thread: None,
         text: text.into(),

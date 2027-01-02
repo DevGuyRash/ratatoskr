@@ -87,6 +87,7 @@ impl Pair {
             quote: None,
             mentions: Vec::new(),
             role_mentions: Vec::new(),
+            audience: Vec::new(),
             refs: Vec::new(),
             attachments: Vec::new(),
             wake: WakeLevel::None,

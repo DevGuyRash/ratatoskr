@@ -630,6 +630,7 @@ async fn send_then_read_preserves_the_same_json_and_typed_surface_contract() {
         quote: None,
         mentions: vec![],
         role_mentions: Vec::new(),
+        audience: Vec::new(),
         refs: vec![],
         attachments: vec![],
         wake: WakeLevel::Normal,
@@ -786,7 +787,9 @@ async fn every_operation_round_trips_over_its_real_local_http_or_sse_binding() {
                     assert_eq!(parsed.operation(), spec.id);
                     let reply = &responses[spec.id.as_str()];
                     spec.validate_response(&serde_json::to_vec(&reply).unwrap())
-                        .unwrap();
+                        .unwrap_or_else(|error| {
+                            panic!("{} response failed validation: {error}", spec.id.as_str())
+                        });
                     let (mime, body) = if spec.streaming {
                         (
                             "text/event-stream",

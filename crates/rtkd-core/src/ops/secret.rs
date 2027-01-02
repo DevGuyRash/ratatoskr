@@ -388,9 +388,14 @@ async fn backup(
             "a custody backup needs the opt-in declaration, word for word",
         ));
     }
-    let recovery = super::backup::recipient(&endpoint, input.recovery_key).await??;
+    let recovery = super::backup::recipient(&endpoint, input.recovery_key).await?;
     // Sealed for the recovery code, a value is out of every later end's reach: only what stands now
     // goes in.
+    let named = endpoint
+        .endpoint()
+        .backup_key_binding()
+        .await
+        .map_err(domain)?;
     let rotations = if endpoint.is_installed() {
         endpoint
             .endpoint()
@@ -438,7 +443,7 @@ async fn backup(
         endpoints.insert(who, agent);
     }
     let (backup, coverage) = custodian
-        .backup(recovery, rotations, input.declaration, standing)
+        .backup(recovery.key, rotations, named, input.declaration, standing)
         .await?;
     omitted.extend(coverage.omitted);
     omitted_secrets.extend(coverage.omitted_secrets);

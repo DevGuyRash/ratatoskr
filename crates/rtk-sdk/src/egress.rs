@@ -358,6 +358,32 @@ impl EgressGrowth {
             text.push_str(&format!("+ {path}\n"));
         }
         for destination in self.added.values() {
+            if matches!(destination.kind, DestinationKind::Bridge { .. }) {
+                let placement = match &destination.placement {
+                    Placement::EndpointLocal => "on the member's device".to_owned(),
+                    Placement::Service {
+                        operator,
+                        infrastructure,
+                    } => {
+                        let name = |party: &Option<rtk_types::OperatingParty>| {
+                            party.as_ref().map_or_else(
+                                || "not declared".to_owned(),
+                                |p| format!("{:?}", p.as_str()),
+                            )
+                        };
+                        format!(
+                            "operator {}, infrastructure {}",
+                            name(operator),
+                            name(infrastructure)
+                        )
+                    }
+                };
+                text.push_str(&format!(
+                    "+ Bridge declaration for {} ({placement})\n",
+                    destination.display_name()
+                ));
+                continue;
+            }
             text.push_str(&format!(
                 "+ {} ({:?}, {:?})\n",
                 destination.display_name(),

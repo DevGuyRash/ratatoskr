@@ -889,7 +889,8 @@ where
         seq: rtk_types::Seq(source.seq.0 + 1_000),
         ..source
     };
-    for (key, target) in [(45, elsewhere), (46, later)] {
+    // 45 and 46 already identify the two evidence contracts above.
+    for (key, target) in [(49, elsewhere), (50, later)] {
         let request_id = RequestId::from_bytes([key; 16]);
         let header = PublicHeader {
             request_id,

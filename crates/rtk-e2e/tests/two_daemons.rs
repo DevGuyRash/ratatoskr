@@ -172,6 +172,7 @@ impl Pair {
         let message = MessageSendRequest {
             automatic: None,
             role_mentions: Vec::new(),
+            audience: Vec::new(),
             space: self.space,
             thread: None,
             text: text.into(),
@@ -1290,7 +1291,7 @@ async fn cli_bundle_round_trip(confidentiality: Confidentiality) {
     use std::os::unix::fs::PermissionsExt;
     support::binary("rtk-cli", "rtk").await;
     let (mut pair, _) = transport_pair(
-        "\n[operational]\nbundle-max-items=1\n",
+        "\n[operational]\nbundle-max-items=1\n[consent]\noperations=[\"send\"]\n",
         0,
         true,
         None,
@@ -1557,6 +1558,7 @@ impl Pair {
             quote: None,
             mentions: vec![],
             role_mentions: vec![],
+            audience: vec![],
             refs: vec![],
             attachments: vec![],
             retention: None,

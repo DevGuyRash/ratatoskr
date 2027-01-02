@@ -43,6 +43,12 @@ fn program() -> Result<PathBuf, Error> {
             return Ok(path.into());
         }
     }
+    rtk_env::log::note!(
+        Refused,
+        rtk_env::log::Step::Media,
+        "FFmpeg missing from video codec installation locations",
+        installed = false
+    );
     Err(Error::VideoCodec)
 }
 
@@ -329,6 +335,12 @@ impl Codecs {
         bytes: Zeroizing<Vec<u8>>,
     ) -> Result<(), Error> {
         if !endpoint.video_enabled() {
+            rtk_env::log::note!(
+                Refused,
+                rtk_env::log::Step::Media,
+                "video capture requires a live video stream",
+                closed = endpoint.is_closed()
+            );
             return Err(Error::VideoUnavailable);
         }
         if bytes.is_empty() {

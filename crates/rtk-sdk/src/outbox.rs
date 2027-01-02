@@ -1893,7 +1893,7 @@ fn admission_carrier(ctx: &mut Ctx<'_>, entry: &OutboxEntry, payload: &Payload) 
 
 /// Sealed controls carry content too. Only authenticated admission protocol facts and
 /// content-free MLS maintenance may precede confirmation of a larger content audience.
-pub(crate) fn held_by_pre_send(ctx: &mut Ctx<'_>, entry: &OutboxEntry) -> Result<bool> {
+fn held_by_pre_send(ctx: &mut Ctx<'_>, entry: &OutboxEntry) -> Result<bool> {
     if !matches!(entry.kind, EntryKind::Message) {
         return Ok(false);
     }
@@ -4166,6 +4166,37 @@ impl Endpoint {
     /// Where an outbox entry stands.
     pub async fn outbox_status(&self, id: OutboxId) -> Result<OutboxStatus> {
         self.run(move |ctx| status(ctx, id)).await
+    }
+
+    /// The audience confirmation holding this draft or the draft ahead of it (§4.3).
+    /// Keep the proposal for the deciding device. Inspecting a queue never
+    /// acknowledges a change or consumes a notice on its author's behalf.
+    pub async fn outbox_confirmation(&self, id: OutboxId) -> Result<Option<rtk_types::ProposalId>> {
+        self.run(move |ctx| {
+            let Some(entry) = load(ctx.tx, id)? else {
+                return Ok(None);
+            };
+            if !matches!(entry.state, EntryState::Queued)
+                || ctx.identity()?.credential.statement.kind != rtk_proto::PrincipalKind::Human
+            {
+                return Ok(None);
+            }
+            let space = entry.space;
+            let record = space::load(ctx.tx, space)?;
+            if record.is_operational()
+                && record.pending_commit.is_none()
+                && !crate::contradiction::lost(ctx.tx, space)?
+                && !crate::receive::waiting_at_cursor(ctx.tx, space)?
+                && let Some(first) = first_open(ctx, space)?
+                && matches!(first.state, EntryState::Queued)
+                && held_by_pre_send(ctx, &first)?
+                && let SendGate::Paused(id) = send_gate(ctx, space, Some(first.meta.thread))?
+            {
+                return Ok(Some(id));
+            }
+            Ok(None)
+        })
+        .await
     }
 
     /// The original verdict of this endpoint's register write (§6.13), even

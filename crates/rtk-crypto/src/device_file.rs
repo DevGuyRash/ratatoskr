@@ -28,6 +28,31 @@ fn device_passphrase() -> Result<Option<crate::Passphrase>> {
     Ok(Some(crate::Passphrase::new(line.to_owned())))
 }
 
+/// Beside the key file: why a device that was set up on a machine with a security chip goes without.
+const CHIP_UNUSED: &str = "chip-unused";
+
+/// Say and write down `why` a new device goes without the chip, or that it does not.
+#[cfg(target_os = "linux")]
+fn chip_unused(key_dir: &Path, why: Option<&str>) -> Result<()> {
+    use std::io::Write;
+    let path = key_dir.join(CHIP_UNUSED);
+    match std::fs::remove_file(&path) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
+        _ => {}
+    }
+    let Some(why) = why else {
+        return Ok(());
+    };
+    let line = format!(
+        "The security chip (TPM) does not protect this device's keys, which are in a file of this account: when the device was set up, {why}. Or set RTK_DEVICE_PASSPHRASE_FILE. Either counts for a device that you set up after it."
+    );
+    eprintln!("{line}");
+    let mut file = crate::private_fs::create(&path)?;
+    file.write_all(line.as_bytes())?;
+    file.sync_all()?;
+    Ok(())
+}
+
 fn with_device_unlock<T>(
     key_dir: &Path,
     exists: bool,
@@ -84,6 +109,17 @@ fn with_device_unlock<T>(
 }
 
 impl FileKeyStore {
+    /// Why the device whose key file is `path` goes without the security chip of the machine it was
+    /// set up on (§4.4). `None` where it uses the chip, or there was none.
+    pub fn chip_unused(path: &Path) -> Result<Option<String>> {
+        let dir = path.parent().ok_or(Error::Malformed)?;
+        match std::fs::read_to_string(dir.join(CHIP_UNUSED)) {
+            Ok(why) => Ok(Some(why)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     /// Rebind a device file on deliberate restore, using the original provider.
     pub fn rebind_device(path: &Path, machine: &MachineId) -> Result<()> {
         let dir = path.parent().ok_or(Error::Malformed)?;

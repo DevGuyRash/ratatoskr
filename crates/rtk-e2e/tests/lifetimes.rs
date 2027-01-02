@@ -801,23 +801,12 @@ impl Person {
             interrupted.say(&handover[..512 * 1024]);
             interrupted.refusal();
         }
-        // The phone shows the code it made until the person has it on paper, and never after that.
-        let finish = |confirm: bool| {
-            let state = phone.state.to_str().unwrap();
-            let mut client =
-                Client::start(phone.command(&rtkd, &["device", "finish", "--state-dir", state]));
-            client.say(handover);
-            let shown = client.next();
-            if confirm {
-                client.say(&format!("CONFIRM {}", text(&shown, "code")));
-            }
-            client.finished();
-            shown
-        };
-        let shown = finish(true);
+        // The person had the code on paper before the phone answered. Repeating this step shows none.
+        let finish = || phone.step(&rtkd, "finish", handover);
+        let shown = finish();
         assert_eq!(shown["controllers"].as_array().unwrap().len(), 2);
-        let written = shown["recovery"]["code"].as_str().unwrap().to_owned();
-        assert!(finish(false)["recovery"].is_null());
+        let written = phone.code().to_owned();
+        assert!(finish()["recovery"].is_null());
         let phone_id = text(&shown, "device").to_owned();
         if let Some(original) = linked {
             assert_eq!(phone_id, original);

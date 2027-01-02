@@ -17,6 +17,7 @@ fn send(space: rtk_types::SpaceId) -> MessageSendRequest {
         quote: None,
         mentions: Vec::new(),
         role_mentions: Vec::new(),
+        audience: Vec::new(),
         refs: Vec::new(),
         attachments: Vec::new(),
         wake: rtk_types::WakeLevel::None,

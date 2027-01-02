@@ -1,8 +1,9 @@
 //! The user's endpoint backup (PRD §7.9, §4.6(c)): created here once its disclosure is in the
-//! space's ledger, sealed to the key the person's recovery code names, to a passphrase or to both,
-//! and restored here into this endpoint. The API carries only ciphertext; what opens a backup, and
-//! the passphrase that also seals one, arrive as private transfers. The code itself is typed only
-//! into the recovery client ([`crate::recovery`]).
+//! space's ledger, sealed to the key of the person's code and as they like to a passphrase or a
+//! passkey as well, and restored here into this endpoint. Without a code none is made: a backup that
+//! only a passphrase opens looks safe and may not be. The API carries only ciphertext; what opens a
+//! backup, and the passphrase that also seals one, arrive as private transfers. A code itself is
+//! typed only into the recovery client ([`crate::recovery`]).
 use super::*;
 use rtk_api::dto::{
     BackupCreateRequest, BackupEntry, BackupHistory, BackupHistoryView, BackupKey,
@@ -14,7 +15,7 @@ use rtk_sdk::{BackupEnvelope, BackupPlan, SpaceContents};
 use rtk_types::SpaceId;
 use std::time::Duration;
 
-use crate::recovery::MAX_BACKUP;
+use crate::{authority_backup::AuthorityBackup, recovery::MAX_BACKUP};
 const MAX_PASSPHRASE: u64 = 4096;
 /// PRD §7.9 and §8.10, stated with every backup.
 const EXPIRY_NOTICE: &str =
@@ -81,11 +82,10 @@ async fn create(input: BackupCreateRequest, context: &DispatchContext) -> Result
         }
     }
     // Whoever asks names the passphrase or supplies a wrapping key. On a system install that may be an agent of the operator's
-    // account, so only the person's recovery code opens a backup of it (§7.9, §17.5).
-    let installed = system_install(context);
-    if installed && (input.passphrase.is_some() || input.prf.is_some()) {
+    // account, so only the person's own code opens a backup of it (§7.9, §17.5).
+    if system_install(context) && (input.passphrase.is_some() || input.prf.is_some()) {
         return Err(Error::absent(
-            "a system install seals a backup to your recovery code alone, because your agents could supply their own passphrase or wrapping key",
+            "a system install seals a backup to your own code alone, because your agents could supply their own passphrase or wrapping key",
         ));
     }
     let endpoint = context.endpoint()?;
@@ -98,41 +98,7 @@ async fn create(input: BackupCreateRequest, context: &DispatchContext) -> Result
     } else {
         0
     };
-    let (recovery, opens) = match recipient(&endpoint, input.recovery_key).await? {
-        Ok(key) => (
-            Some(key),
-            format!(
-                "The recovery code that `rtkd recovery backup-key` names {} opens this backup.",
-                crate::recovery::backup_key_name(&key)
-            ),
-        ),
-        Err(why) => {
-            let why = why.context().unwrap_or_default();
-            if input.prf.is_some() {
-                (
-                    None,
-                    format!("The recovery code does not open this backup. {why}"),
-                )
-            } else {
-                if input.passphrase.is_none() {
-                    let more = match installed {
-                        true => "",
-                        false => ". Or have a passphrase open the backup: --passphrase-file FILE",
-                    };
-                    return Err(Error::Explained {
-                        outcome: Outcome::CapabilityAbsent,
-                        reason: format!("{why}{more}"),
-                    });
-                }
-                (
-                    None,
-                    format!(
-                        "Only the passphrase opens this backup, and your recovery code does not: {why}."
-                    ),
-                )
-            }
-        }
-    };
+    let recipient = recipient(&endpoint, input.recovery_key).await?;
     let space = match input.space {
         Some(space) => space,
         None => endpoint.ensure_solo().await?.0,
@@ -145,10 +111,11 @@ async fn create(input: BackupCreateRequest, context: &DispatchContext) -> Result
     let plan = BackupPlan {
         space,
         history,
-        recovery,
+        recovery: Some(recipient.key),
         expires: input.expires,
     };
-    let mut notices = vec![EXPIRY_NOTICE.to_owned(), opens];
+    let others = input.passphrase.is_some() || input.prf.is_some();
+    let mut notices = vec![EXPIRY_NOTICE.to_owned(), recipient.said(others)];
     let passphrase = match input.passphrase {
         Some(upload) => Some(passphrase(context, upload).await?),
         None => None,
@@ -198,7 +165,8 @@ async fn create(input: BackupCreateRequest, context: &DispatchContext) -> Result
     let bytes = rtk_codec::to_vec(&envelope).map_err(domain)?;
     #[cfg(feature = "opaque")]
     if let Some(phrase) = remote {
-        crate::roles::enrollment::backup::store(&endpoint, phrase, &bytes, previous).await?;
+        crate::roles::enrollment::backup::store(&endpoint, phrase, &envelope, &bytes, previous)
+            .await?;
         notices.push(format!("{}. The authority can test guesses offline. This replaces your previous authority backup.", rtk_authority::OPAQUE_HOST_PATH));
     }
     let size = bytes.len() as u64;
@@ -215,12 +183,48 @@ async fn create(input: BackupCreateRequest, context: &DispatchContext) -> Result
     })
 }
 
-/// What this principal's backups are sealed to (§7.9): the key its recovery code named, in
-/// `binding` now or before. The inner error says why the code opens none made here.
+/// The code that opens the backups made here.
+pub(super) struct Recipient {
+    pub key: rtk_crypto::X25519Public,
+    kind: CodeKind,
+}
+
+enum CodeKind {
+    Recovery,
+    Backup,
+    /// A backup code that no recovery key signed for.
+    BackupHere,
+}
+
+impl Recipient {
+    /// Which code opens a backup, and what is lost with it. `others` says whether a passphrase or a
+    /// passkey opens it as well.
+    fn said(&self, others: bool) -> String {
+        let name = crate::recovery::backup_key_name(&self.key);
+        let which = match self.kind {
+            CodeKind::Recovery => format!(
+                "Your recovery code opens this backup: the one that `rtkd recovery backup-key` names {name}."
+            ),
+            CodeKind::Backup => format!("Your backup code named {name} opens this backup."),
+            CodeKind::BackupHere => format!(
+                "Your backup code named {name} opens this backup. Only this computer vouches for that code: if you did not write it down yourself, get a new one with `rtkd recovery backup-code`."
+            ),
+        };
+        let lost = match others {
+            true => "only its passphrase or passkey does",
+            false => "nothing does",
+        };
+        format!("{which} If you lose the code, {lost}.")
+    }
+}
+
+/// What this principal's backups are sealed to (§7.9): the key of the person's code, as `binding`
+/// names it now or as it was named before. Refused (`capability-absent`) where this device knows of
+/// none that somebody holds.
 pub(super) async fn recipient(
     endpoint: &EndpointRuntime,
     binding: Option<rtk_api::dto::Rce<rtk_proto::Signed<rtk_identity::BackupKeyBinding>>>,
-) -> Result<Result<rtk_crypto::X25519Public>> {
+) -> Result<Recipient> {
     use rtk_sdk::BackupRecipient;
     let sdk = endpoint.endpoint();
     // Another device of the person may have replaced the code since this one last read the journal.
@@ -242,21 +246,46 @@ pub(super) async fn recipient(
         let binding = binding
             .decode()
             .map_err(|_| Error::malformed("recovery key"))?;
-        sdk.bind_backup_key(binding).await.map_err(|error| {
-            Error::refused(
-                error.outcome(),
-                "that is not the word of a recovery code that counts now: type the one you wrote down last into `rtkd recovery backup-key`. While somebody objects to a recovery, no code counts",
-            )
-        })?;
+        sdk.bind_backup_key(binding, !endpoint.is_installed())
+            .await
+            .map_err(|error| {
+                Error::refused(
+                    error.outcome(),
+                    "that names no code that counts now: type the recovery code you wrote down last into `rtkd recovery backup-key`, or get a new backup code with `rtkd recovery backup-code`. An installed service takes a backup code only if a recovery key signed for it (--signer). While somebody objects to a recovery, no recovery code counts",
+                )
+            })?;
     }
-    Ok(match sdk.backup_recipient().await.map_err(domain)? {
-        BackupRecipient::Code(key) => Ok(key),
-        BackupRecipient::Unwritten => Err(Error::absent(
-            "nobody wrote down this identity's recovery code yet, so it would be lost with this device: link a device of your own, which shows it (`rtk enroll --add-device`)",
-        )),
-        BackupRecipient::Unknown => Err(Error::absent(
-            "this device does not know what your recovery code seals to: run `rtkd recovery backup-key` on a device of your own and give the `recovery_key` it prints (--recovery-key). A recovery key that is no code, such as a card, opens no backup",
-        )),
+    let why = match sdk.backup_recipient().await.map_err(domain)? {
+        BackupRecipient::Code(key) => {
+            return Ok(Recipient {
+                key,
+                kind: CodeKind::Recovery,
+            });
+        }
+        BackupRecipient::Own(key) => {
+            let named = sdk.backup_key_binding().await.map_err(domain)?;
+            let here = named
+                .and_then(|named| named.statement.code)
+                .is_some_and(|code| code.role.is_none());
+            return Ok(Recipient {
+                key,
+                kind: match here {
+                    true => CodeKind::BackupHere,
+                    false => CodeKind::Backup,
+                },
+            });
+        }
+        BackupRecipient::Unwritten => {
+            "nobody wrote down this identity's recovery code yet, so it would be lost with this device: link a device of your own, which shows it (`rtk enroll --add-device`)"
+        }
+        BackupRecipient::Unknown => {
+            "this device does not know which code of yours opens it: run `rtkd recovery backup-key` on a device of your own and give the `recovery_key` it prints (--recovery-key)"
+        }
+    };
+    let own = crate::recovery::get_a_backup_code(endpoint.principal(), endpoint.is_installed());
+    Err(Error::Explained {
+        outcome: Outcome::CapabilityAbsent,
+        reason: format!("no backup was made, because no code of yours would open it: {why}. {own}"),
     })
 }
 
@@ -289,10 +318,27 @@ async fn restore(
         }
         _ => {
             return Err(Error::malformed(
-                "an authority backup requires a passphrase",
+                "an authority backup requires a passphrase. With your code: `rtk backup fetch --output-dir DIR`, `rtkd recovery open-backup --backup DIR --key-file KEY`, and then `rtk backup restore --backup DIR --key-file KEY`",
             ));
         }
     };
+    if let Some(copy) = AuthorityBackup::parse(&bytes)? {
+        let BackupKey::Recovery { upload } = input.key else {
+            return Err(Error::malformed(
+                "this file comes from the authority and opens with your code: give the key file that `rtkd recovery open-backup` writes. With the passphrase use --at-authority",
+            ));
+        };
+        let keys = super::transfer::read_completed(context, upload, 64).await?;
+        let (outer, inner) = keys
+            .split_at_checked(32)
+            .ok_or_else(|| Error::malformed("key of a backup from the authority"))?;
+        let envelope = parse_backup(&copy.open(outer)?)?;
+        let opened = sdk
+            .open_backup_with_key(envelope, zeroize::Zeroizing::new(inner.to_vec()))
+            .await
+            .map_err(domain)?;
+        return take_in(opened, &endpoint, context).await;
+    }
     let envelope = parse_backup(&bytes)?;
     let opened = match input.key {
         BackupKey::Passkey { upload } => {
@@ -312,12 +358,24 @@ async fn restore(
         }
     }
     .map_err(domain)?;
+    take_in(opened, &endpoint, context).await
+}
+
+async fn take_in(
+    opened: rtk_sdk::RestoredBackup,
+    endpoint: &EndpointRuntime,
+    context: &DispatchContext,
+) -> Result<BackupRestoreView> {
     if opened.metadata.identity.credential.statement.principal_id != endpoint.principal() {
         return Err(Error::denied(
             "this backup belongs to another identity, and nothing was taken from it: it goes back only to the one that made it. If the device of that one is lost, bring the identity back first, with `rtk --start-daemon enroll --recover PRINCIPAL` in a new state directory, and restore the backup there",
         ));
     }
-    let restored = sdk.restore_backup(opened).await.map_err(domain)?;
+    let restored = endpoint
+        .endpoint()
+        .restore_backup(opened)
+        .await
+        .map_err(domain)?;
     context
         .changes
         .send_modify(|value| *value = value.wrapping_add(1));
@@ -437,7 +495,7 @@ pub(crate) fn parse_backup(bytes: &[u8]) -> Result<BackupEnvelope> {
 fn local_entry(envelope: &BackupEnvelope, bytes: &[u8]) -> BackupEntry {
     let mut opens = Vec::new();
     if envelope.recovery_wrap.is_some() {
-        opens.push("recovery-code".into());
+        opens.push(code_kind(envelope.backup_code).into());
     }
     if envelope.passphrase_wrap.is_some() {
         opens.push("passphrase".into());
@@ -458,13 +516,24 @@ fn local_entry(envelope: &BackupEnvelope, bytes: &[u8]) -> BackupEntry {
     }
 }
 
+fn code_kind(backup_code: bool) -> &'static str {
+    match backup_code {
+        true => "backup-code",
+        false => "recovery-code",
+    }
+}
+
+/// `code` opens it as well, except an earlier copy.
 #[cfg(feature = "opaque")]
-fn authority_entry(version: u64) -> BackupEntry {
+fn authority_entry(version: u64, code: Option<(rtk_crypto::X25519Public, bool)>) -> BackupEntry {
+    let mut opens = Vec::new();
+    opens.extend(code.map(|(_, backup_code)| code_kind(backup_code).to_owned()));
+    opens.push("opaque-passphrase".into());
     BackupEntry {
         at_authority: true,
         version: version.to_string(),
-        opens: vec!["opaque-passphrase".into()],
-        recovery_key: None,
+        opens,
+        recovery_key: code.map(|(key, _)| crate::recovery::backup_key_name(&key)),
         expires: None,
     }
 }
@@ -478,7 +547,12 @@ async fn manage(input: BackupManageRequest, context: &DispatchContext) -> Result
         notices: vec![],
         replacement: None,
     };
-    if system_install(context) && !matches!(input, BackupManageRequest::List { .. }) {
+    if system_install(context)
+        && !matches!(
+            input,
+            BackupManageRequest::List { .. } | BackupManageRequest::Fetch {}
+        )
+    {
         return Err(Error::denied(
             "only recovery-code backups are managed on a system installation",
         ));
@@ -508,12 +582,44 @@ async fn manage(input: BackupManageRequest, context: &DispatchContext) -> Result
                 {
                     let status = remote::control(&endpoint, None).await?;
                     if status.present {
-                        view.backups.push(authority_entry(status.generation));
+                        let start = remote::sealed(&endpoint, false).await?;
+                        let code = AuthorityBackup::parse(&start)?.map(|copy| copy.opened_by());
+                        if code.is_none() {
+                            view.notices.push(
+                                "No code opens this copy, only its passphrase. Make a new backup."
+                                    .into(),
+                            );
+                        }
+                        view.backups.push(authority_entry(status.generation, code));
                         view.notices.push("Authority copy (15 MiB maximum including encryption). The host can test guesses offline. The expiry is inside the encrypted file.".into());
                     } else {
                         view.notices.push("No backup at the authority.".into());
                     }
                 }
+            }
+        }
+        BackupManageRequest::Fetch {} => {
+            #[cfg(not(feature = "opaque"))]
+            return Err(Error::absent("OPAQUE backup retrieval"));
+            #[cfg(feature = "opaque")]
+            {
+                let bytes = remote::sealed(&endpoint, true).await?;
+                let Some(copy) = AuthorityBackup::parse(&bytes)? else {
+                    return Err(Error::refused(
+                        Outcome::DecryptFailed,
+                        "no code opens this copy, only its passphrase: `rtk backup restore --at-authority --passphrase-file FILE`",
+                    ));
+                };
+                let (key, backup_code) = copy.opened_by();
+                view.notices.push(format!(
+                    "This is the sealed copy, and {} opens it: run `rtkd recovery open-backup --backup DIR --key-file KEY` on a device of your own, and then `rtk backup restore --backup DIR --key-file KEY`.",
+                    crate::recovery::code_of_backup(&key, backup_code)
+                ));
+                view.replacement = Some(CompletedTransfer {
+                    upload: super::transfer::stage_bytes(context, &bytes).await?,
+                    size: bytes.len() as u64,
+                    complete: true,
+                });
             }
         }
         BackupManageRequest::Remove { passphrase: upload } => {
@@ -606,6 +712,14 @@ async fn manage(input: BackupManageRequest, context: &DispatchContext) -> Result
                 .or(phrase.as_ref())
                 .filter(|_| backup.is_none())
                 .map(|p| rtk_crypto::Passphrase::new(p.expose_secret().to_owned()));
+            match recipient(&endpoint, None).await {
+                Ok(code) => view.notices.push(code.said(true)),
+                // The new file keeps the code of the old one.
+                Err(_) if envelope.plan.recovery.is_some() => view
+                    .notices
+                    .push("The code that opened this backup opens the new one too.".into()),
+                Err(why) => return Err(why),
+            }
             let changed = endpoint
                 .endpoint()
                 .change_backup(envelope, phrase, old_key, next, new_key)
@@ -632,9 +746,10 @@ async fn manage(input: BackupManageRequest, context: &DispatchContext) -> Result
             }
             #[cfg(feature = "opaque")]
             if let Some(phrase) = remote_phrase {
-                remote::store(&endpoint, phrase, &bytes, previous).await?;
+                remote::store(&endpoint, phrase, &changed, &bytes, previous).await?;
+                let code = changed.plan.recovery.map(|key| (key, changed.backup_code));
                 view.backups
-                    .push(authority_entry(previous.saturating_add(1)));
+                    .push(authority_entry(previous.saturating_add(1), code));
                 view.notices.push(
                     "The authority copy was replaced. The host can test guesses offline.".into(),
                 );

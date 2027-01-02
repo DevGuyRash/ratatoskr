@@ -35,6 +35,7 @@ fn trust_of(printed: &Value) -> OrgTrust {
 struct Member {
     state: tempfile::TempDir,
     workspace: tempfile::TempDir,
+    agent_workspaces: tempfile::TempDir,
 }
 impl Member {
     fn new(provision: &RemoteBrokerProvision, watched: &Watched) -> Self {
@@ -42,6 +43,7 @@ impl Member {
         let member = Self {
             state: tempfile::tempdir().unwrap(),
             workspace: tempfile::tempdir().unwrap(),
+            agent_workspaces: tempfile::tempdir().unwrap(),
         };
         let connection = rtk_sdk::provision::Connection {
             broker: provision.clone(),
@@ -65,9 +67,10 @@ impl Member {
     }
     fn command(&self, args: &[&str]) -> Command {
         let mut command = Command::new(rtk_testkit::bin_path("rtk-cli", "rtk"));
-        // Each successful named up binds its working directory to that device (§4.4).
+        // Workspace lookup walks ancestors (§4.4). A named agent must
+        // start outside the directory its parent bound during enrollment.
         let workspace = match args {
-            ["--agent", name, ..] => self.workspace.path().join(name),
+            ["--agent", name, ..] => self.agent_workspaces.path().join(name),
             _ => self.workspace.path().to_owned(),
         };
         std::fs::create_dir_all(&workspace).unwrap();
@@ -893,7 +896,13 @@ async fn the_orgs_own_authority_knows_a_second_device_and_a_changed_code() {
 
     let words = "lantern orbit canyon velvet harbor meadow";
     phrase(&home, words);
-    let saved = home.done(&[
+    // The code was registered away from this device, so its person names it once (§7.9).
+    let named = rtk_identity::RecoveryCode::from_bytes(&human.recovery_code)
+        .unwrap()
+        .bind_backup_key(human.principal)
+        .unwrap();
+    let named = data_encoding::BASE64.encode(&rtk_codec::to_vec(&named).unwrap());
+    let create = [
         "backup",
         "create",
         "--at-authority",
@@ -901,7 +910,9 @@ async fn the_orgs_own_authority_knows_a_second_device_and_a_changed_code() {
         "words",
         "--output-dir",
         "local",
-    ]);
+    ];
+    assert_eq!(home.run(&create)["outcome"], "capability-absent");
+    let saved = home.done(&[&create[..], &["--recovery-key", &named]].concat());
     assert!(
         saved["notices"].to_string().contains("host path"),
         "{saved}"
@@ -1174,7 +1185,7 @@ async fn an_invited_person_fetches_the_backup_before_and_after_the_authority_res
     let old = home.done(&list);
     assert_eq!(
         old["backups"][0]["opens"],
-        serde_json::json!(["opaque-passphrase"])
+        serde_json::json!(["recovery-code", "opaque-passphrase"])
     );
     let change = [
         "backup",
@@ -1233,6 +1244,33 @@ async fn an_invited_person_fetches_the_backup_before_and_after_the_authority_res
     new.done(&["enroll", "--recovery-proof", &proof]);
     assert_eq!(new.up(&provision)["result"]["principal"], principal);
     assert_eq!(new.done(&list), changed);
+    // §7.9: the code written down opens this copy without the passphrase.
+    new.done(&["backup", "fetch", "--output-dir", "sealed"]);
+    let mut open = Command::new(support::binary());
+    open.current_dir(new.workspace.path())
+        .env_clear()
+        .args(["recovery", "open-backup", "--backup", "sealed"])
+        .args(["--key-file", "key"]);
+    let mut open = second_device::recovery_client::Client::start(open);
+    let asked = open.next();
+    assert!(
+        asked
+            .to_string()
+            .contains(changed["backups"][0]["recovery_key"].as_str().unwrap()),
+        "{asked}"
+    );
+    open.say(&code);
+    open.next();
+    open.finished();
+    let by_code = new.done(&[
+        "backup",
+        "restore",
+        "--backup",
+        "sealed",
+        "--key-file",
+        "key",
+    ]);
+    assert_eq!(by_code["spaces"], saved["spaces"]);
     phrase(&new, words);
     let restore = [
         "backup",

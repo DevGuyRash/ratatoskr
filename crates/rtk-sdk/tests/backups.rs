@@ -280,6 +280,7 @@ async fn backups<P, J>(
         .await
         .unwrap();
     assert_eq!(by_prf.messages(), vec![retained]);
+    opens_without_a_code(&alice, &envelope, retained).await;
     alice.endpoint.burn_local(retained).await.unwrap();
     // PRD 8.10 explicitly states that an already-taken backup survives until its own expiry.
     assert!(
@@ -401,6 +402,45 @@ async fn backups_on_postgresql() {
         return;
     };
     backups(&pki, &broker, false, None, None).await;
+}
+
+/// §7.9: a backup from before every backup had a code still opens with its passphrase. Nothing makes
+/// such a one any more, and changing it does not either.
+async fn opens_without_a_code(
+    alice: &Member,
+    genuine: &BackupEnvelope,
+    message: rtk_types::MessageRef,
+) {
+    let recovery = X25519Secret::generate(&mut SeededRng::from_u64(6302));
+    let key = genuine.unwrap_key(&recovery).unwrap();
+    let sealing = AeadKey::from_bytes(Zeroizing::new(key.as_slice().try_into().unwrap()));
+    let nonce = rtk_crypto::AeadNonce(genuine.nonce);
+    let bound = rtk_codec::to_vec(&(1_u32, &genuine.plan)).unwrap();
+    let plaintext = sealing.open(&nonce, &bound, &genuine.ciphertext).unwrap();
+    let mut rng = SeededRng::from_u64(6304);
+    let phrase = Passphrase::generate(&mut rng, 128).unwrap();
+    let phrase = || Passphrase::new(phrase.expose_secret().to_owned());
+    let mut old = genuine.clone();
+    old.plan.recovery = None;
+    let bound = rtk_codec::to_vec(&(1_u32, &old.plan)).unwrap();
+    let cost = genuine.passphrase_wrap.as_ref().unwrap().params;
+    old.passphrase_wrap =
+        Some(rtk_crypto::wrap_with_passphrase(&mut rng, &phrase(), cost, &bound, &key).unwrap());
+    (old.recovery_wrap, old.prf_wrap) = (None, None);
+    old.ciphertext = sealing.seal(&nonce, &bound, &plaintext).unwrap();
+
+    let endpoint = &alice.endpoint;
+    let opened = endpoint.open_backup_with_passphrase(old.clone(), phrase());
+    assert_eq!(opened.await.unwrap().messages(), vec![message]);
+    let made = endpoint
+        .create_backup(old.plan.clone(), Some(phrase()))
+        .await;
+    assert_eq!(made.err().unwrap().outcome(), Outcome::Malformed);
+    let next = Passphrase::generate(&mut rng, 128).unwrap();
+    let changed = endpoint
+        .change_backup(old, Some(phrase()), None, Some(next), None)
+        .await;
+    assert_eq!(changed.err().unwrap().outcome(), Outcome::CapabilityAbsent);
 }
 
 static FAILPOINTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
