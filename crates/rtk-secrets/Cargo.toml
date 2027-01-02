@@ -11,7 +11,7 @@ publish.workspace = true
 [dependencies]
 rtk-types.workspace = true
 rtk-codec.workspace = true
-rtk-crypto.workspace = true
+rtk-crypto = { workspace = true, features = ["webauthn"] }
 rtk-proto.workspace = true
 rtk-policy.workspace = true
 serde.workspace = true

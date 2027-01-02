@@ -2802,6 +2802,7 @@ pub async fn feed_page(
     let mut nonce = [0; 32];
     rtk_crypto::rand_core::RngCore::fill_bytes(&mut OsRng, &mut nonce);
     let query = Query {
+        witnessed: None,
         space,
         after: 0,
         nonce,

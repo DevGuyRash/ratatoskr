@@ -540,6 +540,15 @@ async fn a_sealed_loosening_needs_the_controllers_too() {
 /// lost device that turns up with the old words follows them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn whoever_lost_every_device_starts_their_rules_anew() {
+    lost_devices(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_backup_from_before_the_block_cannot_reopen_contact_after_recovery() {
+    lost_devices(true).await;
+}
+
+async fn lost_devices(restore: bool) {
     let clock = Arc::new(ManualClock::new(SystemClock.now()));
     let pki = Pki::new(clock.clone());
     let broker = pki.sqlite_broker();
@@ -550,6 +559,32 @@ async fn whoever_lost_every_device_starts_their_rules_anew() {
     let o = online(&broker, &old).await;
     let sender = Member::enroll(&pki, 8_484, PrincipalKind::Human).await;
     let (bob, carol) = (sender.principal, person(72));
+    let wrap = || X25519Secret::generate(&mut SeededRng::from_u64(8_485));
+    let backup = if restore {
+        let space = old
+            .endpoint
+            .create_space(
+                pki.template(rtk_policy::SpaceTemplate::Solo),
+                rtk_sdk::SpaceKind::Solo,
+            )
+            .await
+            .unwrap();
+        let plan = BackupPlan {
+            space,
+            history: Vec::new(),
+            recovery: Some(wrap().public_key()),
+            expires: pki.now().saturating_add(DurationMs::from_days(20)),
+        };
+        Some(
+            old.endpoint
+                .create_backup(plan, None)
+                .await
+                .unwrap()
+                .envelope,
+        )
+    } else {
+        None
+    };
     submits(&old, &o, decided(&old, based(&old, &denies(bob)).await)).await;
     o.close().await;
 
@@ -634,6 +669,11 @@ async fn whoever_lost_every_device_starts_their_rules_anew() {
     new.endpoint.apply_feeds(pki.feeds(2)).await.unwrap();
     let n = online(&broker, &new).await;
     new.endpoint.sync_identity(&n).await.unwrap();
+    if let Some(envelope) = backup {
+        let saved = new.endpoint.open_backup(envelope, wrap()).await.unwrap();
+        assert!(new.endpoint.restore_backup(saved).await.unwrap().consent);
+        new.endpoint.sync_identity(&n).await.unwrap();
+    }
     assert!(!refuses(&new, bob).await);
     // No opening or local copy of the block survived. Even after the
     // recovery window a direct introduction must not reach the airlock.

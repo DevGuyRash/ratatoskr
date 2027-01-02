@@ -239,7 +239,7 @@ impl Creator {
         &self,
         device: &SigningKey,
         policy: &UsePolicy,
-        grants: &[Signed<rtk_secrets::policy::ControllerGrant>],
+        grants: &[rtk_secrets::policy::SignedGrant],
         now: Timestamp,
     ) -> Signed<CeremonyConfirmation> {
         let mut confirmation = self.confirm(device, policy.handle, policy.generation, now);
@@ -259,7 +259,7 @@ pub fn grant(
 ) -> rtk_custodian::protocol::GrantFacts {
     let key = SigningKey::generate(&mut OsRng, KeyClass::Controller);
     rtk_custodian::protocol::GrantFacts {
-        grant: Signed::sign(
+        grant: rtk_secrets::policy::SignedGrant::sign(
             rtk_secrets::policy::ControllerGrant {
                 kind: rtk_secrets::policy::ControllerGrantKind::PassThrough,
                 creator: creator.principal,
@@ -274,7 +274,8 @@ pub fn grant(
             &key,
         )
         .unwrap(),
-        key: key.verifying_key(),
+        key: Some(key.verifying_key()),
+        passkey: None,
         human: true,
         separation: rtk_types::ControllerSeparation::Cc1,
         user_verified: true,

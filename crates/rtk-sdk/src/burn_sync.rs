@@ -291,6 +291,37 @@ fn settle(ctx: &mut Ctx<'_>, space: SpaceId, log: Log) -> Result<std::result::Re
     Ok(Ok(()))
 }
 
+// Keep the signature as well as the length, even if a later response
+// regresses. No plaintext or attachment declaration is sent back.
+const SIGNED_LENGTH: &str = "burn-signed-length";
+
+fn witnessed(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+) -> Result<Option<Box<rtk_broker::burn_feed::Witnessed>>> {
+    use rtk_broker::burn_feed::Witnessed;
+    let Some(end) = crate::contradiction::lost_from(ctx.tx, space)? else {
+        return Ok(None);
+    };
+    let key = crate::succession::retention_key(ctx, space)?;
+    let head = ctx
+        .tx
+        .get::<rtk_proto::Signed<rtk_retention::feed::BurnFeedHead>>(
+            SIGNED_LENGTH,
+            space.as_bytes(),
+        )?
+        .filter(|h| h.statement.through.0 > end && h.verify(&key).is_ok());
+    let cursor = crate::space::load(ctx.tx, space)?.cursor;
+    if cursor.0 > end
+        && head.as_ref().is_none_or(|h| h.statement.through < cursor)
+        && let Some(item) = crate::receive::message(ctx.tx, space, cursor)?
+        && item.annotation.verify(&key).is_ok()
+    {
+        return Ok(Some(Box::new(Witnessed::Delivery(item.annotation))));
+    }
+    Ok(head.map(|head| Box::new(Witnessed::Length(head))))
+}
+
 /// How long the broker last signed the log of `space` to be, as far as this device keeps it.
 pub(crate) fn signed_length(tx: &crate::store::Tx<'_>, space: SpaceId) -> Result<Seq> {
     Ok(tx
@@ -440,7 +471,10 @@ pub(crate) fn finish(
     let space = feed.space();
     let key = crate::sequencer::key(ctx, space)?;
     match feed.finish_sync(head, &key, ctx.now) {
-        Ok(()) => Ok(None),
+        Ok(()) => {
+            ctx.tx.put(SIGNED_LENGTH, space.as_bytes(), head)?;
+            Ok(None)
+        }
         Err(rtk_retention::Error::Refused(Outcome::BrokerRecordRegressed)) => {
             let old = feed
                 .confirmed_head()
@@ -631,8 +665,9 @@ impl BrokerClient {
             .await?
             .map_err(SdkError::Outcome)?;
         let mut coverage = Coverage::Whole;
+        let mut reported = false;
         loop {
-            let (query, waiting, start) = self
+            let (query, waiting, start, before) = self
                 .endpoint
                 .run(move |ctx| {
                     if !ctx
@@ -676,6 +711,7 @@ impl BrokerClient {
                         start.position
                     };
                     let query = rtk_broker::burn_feed::Query {
+                        witnessed: witnessed(ctx, space)?,
                         space,
                         after,
                         nonce: ctx.random(),
@@ -685,7 +721,12 @@ impl BrokerClient {
                     let waiting = ctx
                         .tx
                         .scan::<rtk_proto::BurnNotice>("native-burn-pending", space.as_bytes())?;
-                    Ok((query, waiting, start))
+                    Ok((
+                        query,
+                        waiting,
+                        start,
+                        crate::space::load(ctx.tx, space)?.cursor,
+                    ))
                 })
                 .await?;
             let op = match coverage {
@@ -885,6 +926,20 @@ impl BrokerClient {
                             }
                             Err(error) => return Err(error),
                         }
+                        // Only compare deliveries held before the request.
+                        // New ones can race a perfectly current signed answer.
+                        if let Some(end) = length
+                            && end < before
+                        {
+                            loss = crate::contradiction::regressed(
+                                ctx,
+                                crate::Regression {
+                                    space: Some(space),
+                                    held: before.0,
+                                    broker: end.0,
+                                },
+                            )?;
+                        }
                         ctx.tx
                             .delete("native-burn-anchor-floor", space.as_bytes())?;
                         for (key, _) in &waiting {
@@ -919,6 +974,12 @@ impl BrokerClient {
                 if let Some(status) = self.status_tx.upgrade() {
                     crate::client::publish_regression(&status, space, loss);
                 }
+            }
+            // A shorter signed response can itself be the first evidence
+            // of loss. Return our proof now, before ordinary traffic resumes.
+            if complete && !reported && loss.is_some() && coverage == Coverage::Whole {
+                reported = true;
+                continue;
             }
             if complete {
                 return Ok(length);

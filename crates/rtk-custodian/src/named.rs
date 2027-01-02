@@ -463,8 +463,23 @@ impl Custodian {
             })?;
         rtk_identity::verify_listed_presence(touched, confirmed)
             .map_err(|error| Error::new(error.outcome(), "the security key's signature"))?;
+        let controllers = entry
+            .controller_set
+            .iter()
+            .flat_map(|set| set.keys().iter())
+            .filter(|key| match key {
+                rtk_proto::KeyMaterial::Ed25519(_) => true,
+                rtk_proto::KeyMaterial::Passkey { .. } => key.id().is_ok_and(|id| {
+                    entry
+                        .touch_controller(confirmed.device, id, self.now())
+                        .is_some()
+                }),
+                _ => false,
+            })
+            .cloned()
+            .collect();
         Ok(DecidingDevice {
-            controllers: Vec::new(),
+            controllers,
             kind: named.kind,
             controller_set: entry.controller_set.clone(),
             settled: named.settled,

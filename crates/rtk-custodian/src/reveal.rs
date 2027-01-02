@@ -15,9 +15,7 @@ use crate::state::{LedgerEvent, UseLedgerEntry};
 use rtk_crypto::X25519Public;
 use rtk_proto::{CeremonyChannel, CeremonyDecision, RenderedDigest, SecretEnvelope, Signed};
 use rtk_secrets::custody::{CarryMode, RecipientPath};
-use rtk_secrets::policy::{
-    ControllerEvidence, ControllerGrant, PolicyVerification, UsePolicy, VerifiedControllerGrant,
-};
+use rtk_secrets::policy::{PolicyVerification, UsePolicy};
 use rtk_types::{DeviceId, EnforcementClass, Outcome, PrincipalId};
 
 /// HPKE `info` for a revealed value; the AAD binds the handle, recipient and device.
@@ -33,7 +31,7 @@ pub fn reveal_digest(
     recipient: PrincipalId,
     device: DeviceId,
     reveal_key: &X25519Public,
-    grants: &[Signed<ControllerGrant>],
+    grants: &[rtk_secrets::policy::SignedGrant],
 ) -> RenderedDigest {
     RenderedDigest(
         rtk_proto::tagged_digest(
@@ -91,9 +89,11 @@ impl Custodian {
                 )
                 .await?;
             let held = |facts: &crate::protocol::GrantFacts| {
-                named
-                    .controllers
-                    .contains(&rtk_proto::KeyMaterial::Ed25519(facts.key))
+                facts.key.is_some_and(|key| {
+                    named
+                        .controllers
+                        .contains(&rtk_proto::KeyMaterial::Ed25519(key))
+                })
             };
             if !policy.recipients.iter().any(|r| {
                 r.principal == call.recipient && r.custodian == self.inner.keys.named_in(&policy)
@@ -237,18 +237,7 @@ impl Custodian {
                 // Every grant must verify; they are one statement, so the first decides.
                 let mut verified_grants = Vec::with_capacity(call.grants.len());
                 for facts in &call.grants {
-                    verified_grants.push(VerifiedControllerGrant::verify(
-                        &facts.grant,
-                        &ControllerEvidence {
-                            creator: record.bundle.policy.creator,
-                            key: facts.key,
-                            human: facts.human,
-                            separation: facts.separation,
-                            user_verified: facts.user_verified,
-                            ceremony_completed: facts.ceremony_completed,
-                        },
-                        now,
-                    )?);
+                    verified_grants.push(facts.verify(&record.bundle.policy, now)?);
                 }
                 let grant = verified_grants.into_iter().next();
                 let mut state = record.state.clone();

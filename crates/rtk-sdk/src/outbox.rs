@@ -1920,8 +1920,8 @@ fn entry_gate(ctx: &mut Ctx<'_>, entry: &OutboxEntry) -> Result<SendGate> {
         // A publication that lost its base is void for everybody. If it may have left, only the
         // broker can say what became of it, and what follows waits for that answer. So it goes again as
         // it is, and what it takes back is carried on once it was sequenced.
-        let settles =
-            crate::derivation::lost_publication(ctx, &body.payload)? && !can_unlink(ctx, entry)?;
+        let settles = crate::derivation::lost_publication(ctx, &body.payload)?
+            && !crate::transmission::can_recall(ctx, entry)?;
         if !settles
             && verdict(crate::derivation::send_check(ctx, entry.id, &body.payload))?.is_err()
         {
@@ -2598,6 +2598,7 @@ fn retention_class(
 pub(crate) const STALE: &str = "outbox-stale-epoch";
 
 pub(crate) fn mark_stale(ctx: &mut Ctx<'_>, entry: OutboxEntry) -> Result<bool> {
+    crate::transmission::retire_copies(ctx.tx, entry.id)?;
     ctx.tx.put(STALE, &entry.id.0, &())?;
     if let Some(outcome) = burn_refusal(ctx.tx, &entry)? {
         unlink_refused(ctx, &entry)?;
@@ -2854,12 +2855,6 @@ fn send_audit(
     })
 }
 
-/// A definite epoch refusal rules out the old ciphertext even when an
-/// exported copy would otherwise prevent unlinking it.
-fn can_unlink(ctx: &Ctx<'_>, entry: &OutboxEntry) -> Result<bool> {
-    Ok(crate::transmission::can_recall(ctx, entry)? || ctx.tx.exists(STALE, &entry.id.0)?)
-}
-
 // A start belongs to the process serving its forwarder (§6.14). False
 // while it owns the start, true if it stopped with an ambiguous send.
 // Keep the release fence even in a build without media support.
@@ -2969,7 +2964,7 @@ pub(crate) fn for_release(
     {
         let mut body = crate::store::stored_body(&bytes)?;
         if matches!(&body.payload, Payload::Control(rtk_proto::ControlPayload::Domain {name, ..}) if name == crate::derivation::CONSENT_CONTROL)
-            && !can_unlink(ctx, &entry)?
+            && !crate::transmission::can_recall(ctx, &entry)?
             && (!crate::consent::usable(ctx)?
                 || verdict(crate::derivation::send_check(ctx, entry.id, &body.payload))?.is_err())
         {
@@ -2997,7 +2992,7 @@ pub(crate) fn for_release(
         if crate::derivation::strip_withdrawn_bridges(ctx, &mut body.payload)? {
             // Preserve the outbox id and generation. Never replace a signature
             // while the broker could still accept the original.
-            if can_unlink(ctx, &entry)? {
+            if crate::transmission::can_recall(ctx, &entry)? {
                 unseal_suffix(ctx, &mut entry)?;
                 // A widening that loses its bridge here takes something away now.
                 entry.meta.op_class = default_op_class(&body.payload);
@@ -3072,7 +3067,7 @@ pub(crate) fn for_release(
             outcome,
             Outcome::TargetBurned | Outcome::BurnedBeforeDelivery
         );
-        if !burned && !can_unlink(ctx, &entry)? {
+        if !burned && !crate::transmission::can_recall(ctx, &entry)? {
             return Ok(None);
         }
         unlink_refused(ctx, &entry)?;
@@ -3158,6 +3153,9 @@ fn refresh_stale(ctx: &mut Ctx<'_>, entry: &mut OutboxEntry) -> Result<()> {
         *mls = crate::transparent::frame(ctx, entry.space, header, &padded)?;
         *generation = ctx.next_generation()?;
     }
+    // Another export can have left between two rotations during backoff.
+    // Keep STALE for the next rotation and the quote check until admission.
+    crate::transmission::retire_copies(ctx.tx, entry.id)?;
     store(ctx.tx, entry)
 }
 

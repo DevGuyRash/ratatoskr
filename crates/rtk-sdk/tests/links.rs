@@ -5114,6 +5114,113 @@ mod shortener {
         shutdown(shop.world).await;
     }
 
+    /// §13.5–§13.7. The first lookup goes through the shortener, and the
+    /// first post goes straight to the canonical box at the broker.
+    #[test]
+    fn a_new_member_posts_to_a_named_secret_box_through_its_short_name() {
+        rtk_testkit::shortener::run_shortener(rtk_env::STACK, first_deposit);
+    }
+
+    async fn first_deposit() {
+        let shop = Shop::start().await;
+        let world = &shop.world;
+        let (receiver, client) = second_member(world, shop.space, 843).await;
+        let key = age::x25519::Identity::generate();
+        let mut input = drop_input(shop.space, LinkLevel::L1, 2, world);
+        input.shortener = shop.input(LinkLevel::L1).shortener;
+        let offer = receiver
+            .endpoint
+            .offer_drop_box(
+                shop.space,
+                world.alice.principal,
+                input.level,
+                input.expiry,
+                2,
+                Some(key.to_public().to_string()),
+            )
+            .await
+            .unwrap();
+        input.drop.as_mut().unwrap().offer = Some(offer);
+        let created = shop.created(input).await;
+        let link = created.summary.declaration.link;
+        shop.fake.set_version("4.5.0");
+        let short = world
+            .client
+            .shorten_link(link, &shop.custody(false, false))
+            .await
+            .unwrap();
+        let share = rtk_sdk::links::short_share_url(
+            &short,
+            &LinkCredential::parse(&created.credential.unwrap()).unwrap(),
+        )
+        .unwrap();
+        let poster = Member::enroll(&world.pki, 844, PrincipalKind::Human).await;
+        common::introduce(&poster, &receiver).await;
+        common::introduce(&poster, &world.alice).await;
+        let posting = session(world, &poster).await;
+        common::join(&world.pki, &world.alice, &world.client, &poster, shop.space).await;
+        common::eventually(&poster.endpoint, || async {
+            poster
+                .endpoint
+                .space_inventories(shop.space)
+                .await
+                .unwrap()
+                .shorteners
+                .get(&link)
+                == Some(&shop.fake.url())
+        })
+        .await;
+        let network = loopback_network(
+            &world.ca,
+            world.pki.clock.clone(),
+            &[world.port, common::port_of(&shop.fake.url())],
+        );
+        assert!(
+            poster
+                .endpoint
+                .known_drop_box(link)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let info = poster
+            .endpoint
+            .open_drop_box(&share, None, &network)
+            .await
+            .unwrap();
+        assert_eq!(info.receiver.principal, receiver.principal);
+        assert!(info.receiver.secret);
+        assert_eq!(info.origin, world.origin());
+        let sealed = age::encrypt(&key.to_public(), b"first deposit").unwrap();
+        let deposit = poster.endpoint.post_deposit(link, sealed.clone(), &network);
+        let receive = async {
+            loop {
+                for item in client.secret_deposits().await.unwrap() {
+                    assert_eq!(item.task.deposit.ciphertext, sealed);
+                    assert_eq!(item.certificate.principal, poster.principal);
+                    client
+                        .take_secret_deposit(
+                            item,
+                            "token".into(),
+                            rtk_types::ProposalId::from_bytes([6; 16]),
+                        )
+                        .await
+                        .unwrap();
+                }
+                client.drive_deposits().await.unwrap();
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        };
+        tokio::select! {
+            result = deposit => assert_eq!(result.unwrap().statement.space, shop.space),
+            () = receive => unreachable!(),
+            () = tokio::time::sleep(WAIT) => panic!("deposit did not reach the named custodian"),
+        }
+        posting.stop().await.ok();
+        client.stop().await.ok();
+        shutdown(shop.world).await;
+    }
+
     #[test]
     fn a_link_is_shortened_by_its_endpoint_and_the_short_name_goes_with_its_revocation() {
         rtk_testkit::shortener::run_shortener(rtk_env::STACK, revocation);
@@ -5605,5 +5712,119 @@ async fn identifiers_are_distinct_and_not_counters_across_kinds() {
             }
         }
     }
+    shutdown(world).await;
+}
+
+/// §§6.9, 13.5, 13.8. One approval cannot disclose the handoff when
+/// two people must agree. The gateway posts to the receiver that offered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_named_gateway_drop_waits_for_both_approvers() {
+    let world = world().await;
+    let space = bare_space(&world).await;
+    let ep = &world.alice.endpoint;
+    let receiver = Member::enroll(&world.pki, 847, PrincipalKind::Human).await;
+    let client = session(&world, &receiver).await;
+    common::introduce(&world.alice, &receiver).await;
+    common::join(&world.pki, &world.alice, &world.client, &receiver, space).await;
+    grant_l3(&world, space).await;
+    let given = give_role(&world, space, &receiver, &["approval:sign"]).await;
+    align(&world, space, given).await;
+    let generation = ep.space_info(space).await.unwrap().policy_generation;
+    let (id, _) = ep
+        .change_space_policy(
+            space,
+            generation,
+            rtk_sdk::space_management::PolicyChange {
+                approval_threshold: Some(2),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    world.client.wait_accepted(id, WAIT).await.unwrap();
+    client.read_through(space, WAIT).await.unwrap();
+    let mut input = drop_input(space, LinkLevel::L3, 2, &world);
+    let offered = receiver
+        .endpoint
+        .offer_drop_box(
+            space,
+            world.alice.principal,
+            input.level,
+            input.expiry,
+            2,
+            None,
+        )
+        .await
+        .unwrap();
+    input.drop.as_mut().unwrap().offer = Some(offered);
+    let gateway = independent_gateway(receiver.principal);
+    let prepared = ep
+        .prepare_gateway_link(input, world.origin(), gateway)
+        .await
+        .unwrap();
+    let link = prepared.link;
+    confirm_gateway(&world, link).await;
+    let waiting = world.client.create_link(link).await.err().unwrap();
+    assert_eq!(waiting.outcome(), Outcome::DurablyQueued);
+    assert!(ep.gateway_handoff(link).await.is_err());
+    client.read_through(space, WAIT).await.unwrap();
+    let mut asks = receiver.endpoint.approval_asks(space).await.unwrap();
+    assert_eq!(asks.len(), 1);
+    let until = world.pki.now().saturating_add(DurationMs::from_mins(5));
+    let approval = receiver
+        .endpoint
+        .approve(
+            asks.remove(0).request,
+            rtk_proto::ApprovalDecision::Approve,
+            until,
+        )
+        .await;
+    let Err(rtk_sdk::SdkError::CeremonyRequired(proposal)) = approval else {
+        panic!("second human approval required")
+    };
+    let signed = common::confirmed(&receiver, proposal).await;
+    let id = receiver
+        .endpoint
+        .approve_with_ceremony(proposal, signed)
+        .await
+        .unwrap();
+    client.wait_accepted(id, WAIT).await.unwrap();
+    world.client.read_through(space, WAIT).await.unwrap();
+    let created = world.client.create_link(link).await.unwrap();
+    assert_eq!(created.summary.state, State::Live);
+    let handoff = ep.gateway_handoff(link).await.unwrap();
+    assert_eq!(handoff.creation.statement.record.declaration().link, link);
+    #[cfg(feature = "gateway")]
+    {
+        client.synchronize_evidence(space).await.unwrap();
+        let imported = client
+            .import_gateway_link(handoff.creation, handoff.authorization)
+            .await
+            .unwrap();
+        let d = imported.declaration();
+        let deposit = rtk_links::dropbox::Deposit::seal_external(d, b"via gateway").unwrap();
+        assert_eq!(deposit.receiver, receiver.principal);
+        let claim = rtk_links::gateway::PostRequest {
+            request: rtk_types::RequestId::from_bytes([42; 16]),
+            link,
+            space,
+            deposit_digest: deposit.digest().unwrap(),
+            expiry: d.expiry,
+            ip: rtk_links::machine::IpClass::Public,
+        };
+        let drive = async {
+            loop {
+                client.drive_deposits().await.unwrap();
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        };
+        tokio::select! {
+            permit = client.gateway_post(claim, deposit) => assert_eq!(permit.unwrap().statement.redemption,1),
+            () = drive => unreachable!(),
+            () = tokio::time::sleep(WAIT) => panic!("gateway post did not land"),
+        }
+        common::eventually(ep, || async { world.externals(space).await == 1 }).await;
+    }
+    client.stop().await.ok();
     shutdown(world).await;
 }

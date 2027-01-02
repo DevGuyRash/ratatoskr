@@ -72,6 +72,17 @@ async fn standing(runtime: &EndpointRuntime) -> Result<(ControllerSet, Vec<Signi
 pub(crate) async fn step(runtime: &EndpointRuntime, step: KeyStep) -> Result<serde_json::Value> {
     by_the_person(runtime)?;
     let answer = match step {
+        KeyStep::DeviceCode {
+            ticket,
+            selection,
+            digest,
+            touch,
+        } => {
+            return crate::roles::enrollment::approval::by_key(
+                runtime, &ticket, selection, digest, touch,
+            )
+            .await;
+        }
         KeyStep::Held => {
             let (set, _) = standing(runtime).await?;
             KeyAnswer::Held(

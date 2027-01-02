@@ -1002,7 +1002,7 @@ async fn prepare_put(
                 proposal: proposal.id,
                 expires: proposal.expiry,
                 next: format!(
-                    "On the custodian's machine run rtk --state-dir DIR secret put --entry {entry}. Then confirm proposal {} on a separate device.",
+                    "On the custodian's machine run rtk --state-dir DIR secret put --entry {entry}. Then confirm proposal {} on a separate device or with a security key in a session apart from your agents.",
                     proposal.id
                 ),
             },
@@ -1065,7 +1065,7 @@ async fn prepare_put(
             Outcome::CeremonyRequired,
             Some(proposal.id),
             Some(&format!(
-                "No token exists yet. Confirm this proposal on your separate device to have one issued with the key {:?}. It is usable here until {}.",
+                "No token exists yet. Confirm on a separate device or with a security key in a session apart from your agents to have a token issued with the key {:?}. It is usable here until {}.",
                 target.key_name,
                 policy.expires.rfc3339()
             )),
@@ -2718,7 +2718,7 @@ fn lifetime(expires: rtk_types::Timestamp, from: rtk_types::Timestamp) -> String
 /// activation-and-grants digest of exactly what it showed, never requester-supplied prose.
 pub fn render_activation(
     proposal: &rtk_proto::Proposal,
-    grants: &[rtk_proto::Signed<rtk_secrets::policy::ControllerGrant>],
+    grants: &[rtk_secrets::policy::SignedGrant],
 ) -> Result<(String, rtk_proto::RenderedDigest)> {
     let (policy, created) = creation::activation_decision(&proposal.decision)?;
     if proposal.class != rtk_proto::CeremonyClass::SecretActivation
@@ -3092,15 +3092,11 @@ async fn ceremony_inner(
                 .decode()
                 .map_err(|_| Error::malformed("secret controller grant"))
         })
-        .collect::<Result<Vec<rtk_proto::Signed<rtk_secrets::policy::ControllerGrant>>>>()?;
-    // Apply the same grant rule to confirmations submitted directly through the API.
-    if matches!(
+        .collect::<Result<Vec<rtk_secrets::policy::SignedGrant>>>()?;
+    let touched = matches!(
         confirmation.statement.channel,
         rtk_proto::CeremonyChannel::HardwareAuthenticator(_)
-    ) && needs_a_grant(&record.proposal)?
-    {
-        return Err(Error::refused(Outcome::SeparationRequired, GRANT_DEVICE));
-    }
+    );
     // Only an active, separately enrolled device of this principal may confirm, or their
     // security key where no agent reaches them. Any other confirmation of this device is
     // `separation-required`.
@@ -3161,25 +3157,25 @@ async fn ceremony_inner(
         let key = controllers
             .keys()
             .iter()
-            .find_map(|material| match material {
-                rtk_proto::KeyMaterial::Ed25519(key) if grant.verify(key).is_ok() => Some(*key),
-                _ => None,
-            })
+            .find(|key| grant.verify(key).is_ok())
             .ok_or_else(|| Error::refused(Outcome::SignatureInvalid, "creator controller grant"))?;
-        let facts = grant_facts(grant, key, separated, context.classes.controller);
-        let verified = rtk_secrets::policy::VerifiedControllerGrant::verify(
-            &facts.grant,
-            &rtk_secrets::policy::ControllerEvidence {
-                creator: endpoint.principal(),
-                key: facts.key,
-                human: facts.human,
-                separation: facts.separation,
-                user_verified: facts.user_verified,
-                ceremony_completed: facts.ceremony_completed,
-            },
-            now,
-        )
-        .map_err(|error| Error::refused(error.outcome(), "creator controller grant evidence"))?;
+        if matches!(key, rtk_proto::KeyMaterial::Passkey { .. }) {
+            if !touched {
+                return Err(Error::refused(
+                    Outcome::SeparationRequired,
+                    "a passkey grant needs the separated security key ceremony",
+                ));
+            }
+            endpoint
+                .endpoint()
+                .secret_grant_key(key.clone())
+                .await
+                .map_err(domain)?;
+        }
+        let facts = grant_facts(grant, key, separated, touched);
+        let verified = facts.verify(&record.policy, now).map_err(|error| {
+            Error::refused(error.outcome(), "creator controller grant evidence")
+        })?;
         if let Some((held, target)) = &issuing
             && grant.statement.handle == target.key
         {
@@ -3197,11 +3193,11 @@ async fn ceremony_inner(
                     "controller grant to issue a token",
                 ));
             }
-            issuers.insert(rtk_proto::KeyMaterial::Ed25519(key).id().map_err(domain)?);
+            issuers.insert(key.id().map_err(domain)?);
             continue;
         }
         if top_up.as_ref() == Some(&grant.statement) {
-            topping_up.insert(rtk_proto::KeyMaterial::Ed25519(key).id().map_err(domain)?);
+            topping_up.insert(key.id().map_err(domain)?);
             continue;
         }
         let clause = record
@@ -3230,9 +3226,7 @@ async fn ceremony_inner(
                 "controller grants disagree",
             ));
         }
-        entry
-            .1
-            .insert(rtk_proto::KeyMaterial::Ed25519(key).id().map_err(domain)?);
+        entry.1.insert(key.id().map_err(domain)?);
     }
     if !separated {
         return Err(Error::refused(
@@ -3285,6 +3279,14 @@ async fn ceremony_inner(
         .secret_burn(record.space, record.policy.expires)
         .await
         .map_err(domain)?;
+    if touched && !grants.is_empty() {
+        rtk_env::log::note!(
+            Info,
+            rtk_env::log::Step::Custodian,
+            "verified the controller grants for a secret activation in a separated security key session",
+            count = grants.len()
+        );
+    }
     let activation = Activation {
         confirmation: confirmation.clone(),
         signed: grants.clone(),
@@ -3461,7 +3463,7 @@ async fn second_top_up(
 }
 
 /// Controller grants one activation carries: a use, for a recipient, from a key.
-const MAX_GRANTS: usize = 256;
+pub(crate) const MAX_GRANTS: usize = 256;
 
 /// Whom the uses of a policy that need a grant are granted to at its activation (§25 D3: "each
 /// grant of that write to an agent"; D4: "per (secret, agent, pinned destination)"): its recipients, and the principals it may be relayed to by name,
@@ -3630,7 +3632,7 @@ pub struct RevealDecision {
 pub fn render_reveal(
     proposal: &rtk_proto::Proposal,
     device: rtk_types::DeviceId,
-    grants: &[rtk_proto::Signed<rtk_secrets::policy::ControllerGrant>],
+    grants: &[rtk_secrets::policy::SignedGrant],
 ) -> Result<(String, rtk_proto::RenderedDigest)> {
     let decision: RevealDecision = rtk_codec::from_slice(&proposal.decision)
         .map_err(|_| Error::malformed("secret reveal decision"))?;
@@ -3673,22 +3675,6 @@ pub fn render_reveal(
             grants,
         ),
     ))
-}
-
-pub(crate) const GRANT_DEVICE: &str = "this activation needs a controller's signed grant. Give the proposal to `rtkd device confirm` on another device of yours.";
-
-/// A touch confirms the decision, but the controller grants signed by a second device
-/// are separate statements (§7.11, §25 D4).
-pub(crate) fn needs_a_grant(proposal: &rtk_proto::Proposal) -> Result<bool> {
-    let (policy, created) = creation::activation_decision(&proposal.decision)?;
-    Ok(matches!(
-        created.map(|decision| decision.creation),
-        Some(Creation::Mint(_))
-    ) || rtk_secrets::policy::ControllerGrant::top_up(&policy).is_some()
-        || policy
-            .uses
-            .iter()
-            .any(|clause| policy.needed_grant(clause).is_some()))
 }
 
 /// `secret.reveal`: propose a reveal to the confirming device's key, or, once that device has
@@ -3871,7 +3857,7 @@ async fn confirm_reveal(
                 .decode()
                 .map_err(|_| Error::malformed("secret reveal grant"))
         })
-        .collect::<Result<Vec<rtk_proto::Signed<rtk_secrets::policy::ControllerGrant>>>>()?;
+        .collect::<Result<Vec<rtk_secrets::policy::SignedGrant>>>()?;
     let key = endpoint
         .endpoint()
         .secret_confirming_device(confirmation.statement.device)
@@ -3909,27 +3895,16 @@ async fn confirm_reveal(
         let key = controllers
             .keys()
             .iter()
-            .find_map(|material| match material {
-                rtk_proto::KeyMaterial::Ed25519(key) if signed.verify(key).is_ok() => Some(*key),
-                _ => None,
+            .find(|key| {
+                matches!(key, rtk_proto::KeyMaterial::Ed25519(_)) && signed.verify(key).is_ok()
             })
             .ok_or_else(|| {
                 Error::refused(Outcome::SignatureInvalid, "recipient controller grant")
             })?;
-        let facts = grant_facts(signed, key, separated, context.classes.controller);
-        rtk_secrets::policy::VerifiedControllerGrant::verify(
-            &facts.grant,
-            &rtk_secrets::policy::ControllerEvidence {
-                creator: record.policy.creator,
-                key: facts.key,
-                human: facts.human,
-                separation: facts.separation,
-                user_verified: facts.user_verified,
-                ceremony_completed: facts.ceremony_completed,
-            },
-            now,
-        )
-        .map_err(|error| Error::refused(error.outcome(), "recipient controller grant evidence"))?;
+        let facts = grant_facts(signed, key, separated, false);
+        facts.verify(&record.policy, now).map_err(|error| {
+            Error::refused(error.outcome(), "recipient controller grant evidence")
+        })?;
         if signed.statement.kind != rtk_secrets::policy::ControllerGrantKind::Reveal
             || signed.statement != grants[0].statement
         {
@@ -3938,7 +3913,7 @@ async fn confirm_reveal(
                 "secret reveal grant binding",
             ));
         }
-        if !signers.insert(rtk_proto::KeyMaterial::Ed25519(key).id().map_err(domain)?) {
+        if !signers.insert(key.id().map_err(domain)?) {
             return Err(Error::malformed("secret reveal grant signers"));
         }
         granted.push(facts);

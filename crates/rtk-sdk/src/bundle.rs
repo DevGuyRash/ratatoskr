@@ -508,9 +508,18 @@ impl Endpoint {
         self.run(move |ctx| {
             for message in receipts.iter().flat_map(|receipt| &receipt.history) {
                 // A burn took its content, or that of what it quotes, from the record since.
-                receive::message(ctx.tx, message.space, message.seq)?
+                let held = receive::message(ctx.tx, message.space, message.seq)?
                     .filter(|held| held.reference() == *message && !held.mls.is_empty())
                     .ok_or(Outcome::BundleStale)?;
+                if held.has_content() && dispatch::retention_gate(ctx, *message)?.is_err() {
+                    note!(
+                        Refused,
+                        Step::Delivery,
+                        "history expired during bundle staging",
+                        space = message.space
+                    );
+                    return Err(Outcome::BundleStale.into());
+                }
             }
             for staged in receipts.into_iter().flat_map(|receipt| receipt.sends) {
                 let id = staged.id;

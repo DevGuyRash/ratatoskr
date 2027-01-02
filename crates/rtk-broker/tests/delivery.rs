@@ -2838,6 +2838,7 @@ async fn busy_time_burn(env: Env) {
         body: rtk_codec::to_vec(
             &Signed::sign(
                 rtk_broker::burn_feed::Query {
+                    witnessed: None,
                     space,
                     after: 0,
                     nonce: [35; 32],
@@ -2908,6 +2909,7 @@ async fn automatic_time_burn(env: Env) {
     let page = tokio::time::timeout(WAIT, async {
         loop {
             let query = rtk_broker::burn_feed::Query {
+                witnessed: None,
                 space,
                 after: 0,
                 nonce: [33; 32],
@@ -3099,6 +3101,7 @@ async fn hold_before_automatic_expiry(env: Env) {
         })
         .await;
     let query = rtk_broker::burn_feed::Query {
+        witnessed: None,
         space,
         after: 0,
         nonce: [34; 32],
@@ -3292,6 +3295,7 @@ async fn legacy_burn_page(env: Env) {
     assert_eq!(before_serving.position, original.position);
     assert_eq!(before_serving.hash, original.hash);
     let query = rtk_broker::burn_feed::Query {
+        witnessed: None,
         space,
         after: 0,
         nonce: [69; 32],
@@ -3681,6 +3685,7 @@ async fn a_dormant_space_burns_at_its_deadline_without_any_connected_member() {
         body: rtk_codec::to_vec(
             &Signed::sign(
                 rtk_broker::burn_feed::Query {
+                    witnessed: None,
                     space,
                     after: before.position,
                     nonce: [36; 32],

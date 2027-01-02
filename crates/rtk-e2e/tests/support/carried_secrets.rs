@@ -325,10 +325,27 @@ async fn journey() {
         assert_eq!(result.secrets.len(), 1);
         result.secrets[0].outcome.clone()
     };
+    // A read-only observer sees every committed change to this database,
+    // including writes to unrelated tables and writes still in the WAL.
+    let observer = rusqlite::Connection::open_with_flags(
+        homes[1].path().join("custodian.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let version = |db: &rusqlite::Connection| {
+        db.query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0))
+            .unwrap()
+    };
     let before = custody.explain(handle).await.unwrap();
+    let original = version(&observer);
     for _ in 0..100 {
         assert_eq!(preview(&request).await, None);
     }
+    assert_eq!(
+        version(&observer),
+        original,
+        "preflight changed the custodian store"
+    );
     assert_eq!(b.remaining(handle).await, Some(1));
     let after = custody.explain(handle).await.unwrap();
     assert_eq!(after.ledger, before.ledger);

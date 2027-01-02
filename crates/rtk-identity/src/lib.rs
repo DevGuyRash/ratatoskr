@@ -34,6 +34,7 @@ pub use agent_tickets::{
 };
 mod controller;
 mod controller_recovery;
+pub mod controller_trace;
 mod core;
 mod enrollment;
 mod error;
@@ -73,9 +74,9 @@ pub use controller::{
     RECOVERY_CONTROLLER_VETO, RecoveryControllerVeto, StatementEvaluation, StatementRisk,
     apply_controller_change, check_template_floor, controller_set_class, default_org_managed_set,
     effective_without_window, evaluate_controller_change, evaluate_high_risk_statement,
-    objection_window_end, require_human_separation, revert_suspect_range, statement_risk,
-    valid_controller_signature_count, valid_controller_signers, verify_listed_presence,
-    verify_presence,
+    external_binding_is_live, objection_window_end, require_human_separation, revert_suspect_range,
+    statement_risk, valid_controller_signature_count, valid_controller_signers,
+    verify_listed_presence, verify_presence,
 };
 pub use controller_recovery::{CONTROLLER_RECOVERY, ControllerRecovery, RecoveredControllers};
 pub use core::{

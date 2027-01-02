@@ -30,10 +30,7 @@ use rtk_secrets::budget::{BudgetMode, SpendStamp, epoch_count_command};
 use rtk_secrets::custody::DecryptionFormat;
 use rtk_secrets::machine::{AdapterAdmission, AdmittedUse, UseContext};
 use rtk_secrets::passport::{CellAttestation, PassportBook};
-use rtk_secrets::policy::{
-    ControllerEvidence, Destination, PolicyVerification, UseClause, UseForm,
-    VerifiedControllerGrant,
-};
+use rtk_secrets::policy::{Destination, PolicyVerification, UseClause, UseForm};
 use rtk_secrets::release::ObservationClass;
 use rtk_secrets::{CellId, SliceId};
 use rtk_types::{AttemptId, EffectClass, MraClass, Outcome, Timestamp, UseClass};
@@ -1208,16 +1205,8 @@ impl Custodian {
                 admitted
             });
             let grant = match &call.facts.grant {
-                Some(g) => Some(VerifiedControllerGrant::verify(
-                    &g.grant,
-                    &ControllerEvidence {
-                        creator: policy.creator,
-                        key: g.key,
-                        human: g.human,
-                        separation: g.separation,
-                        user_verified: g.user_verified,
-                        ceremony_completed: g.ceremony_completed,
-                    },
+                Some(g) => Some(g.verify(
+                    record.bundle.root.as_ref().unwrap_or(&record.bundle.policy),
                     now,
                 )?),
                 None => None,

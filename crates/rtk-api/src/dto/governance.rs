@@ -1127,9 +1127,9 @@ pub struct ConfirmRequest {
     /// exact policy generation. They confer no authority without this separate confirmation.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(
-        description = "Canonical RCE artifacts: Signed<ControllerGrant>. Verified against the current controller set and the confirmed secret policy."
+        description = "Canonical RCE controller grants signed with Ed25519 or a passkey. Verified against the current controller set and the confirmed secret policy."
     )]
-    pub secret_grants: Vec<Rce<rtk_proto::Signed<rtk_secrets::policy::ControllerGrant>>>,
+    pub secret_grants: Vec<Rce<rtk_secrets::policy::SignedGrant>>,
     #[schemars(
         description = "Canonical RCE artifact: Signed<CeremonyConfirmation>. Signatures and authority are verified by the executor."
     )]

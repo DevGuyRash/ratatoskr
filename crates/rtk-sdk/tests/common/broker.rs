@@ -757,6 +757,7 @@ where
                 at: self.inner.clock.now(),
             });
             let query = rtk_broker::burn_feed::Query {
+                witnessed: None,
                 space: *space,
                 after: 0,
                 nonce: [0; 32],

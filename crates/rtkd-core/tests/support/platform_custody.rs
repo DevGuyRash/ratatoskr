@@ -543,7 +543,7 @@ fn pass_through(policy: &UsePolicy) -> Vec<GrantFacts> {
         .iter()
         .filter(|clause| clause.class == UseClass::Mediated(MraClass::Mra4))
         .map(|clause| GrantFacts {
-            grant: Signed::sign(
+            grant: rtk_secrets::policy::SignedGrant::sign(
                 rtk_secrets::policy::ControllerGrant {
                     kind: rtk_secrets::policy::ControllerGrantKind::PassThrough,
                     creator: policy.creator,
@@ -558,7 +558,8 @@ fn pass_through(policy: &UsePolicy) -> Vec<GrantFacts> {
                 &controller,
             )
             .unwrap(),
-            key: controller.verifying_key(),
+            key: Some(controller.verifying_key()),
+            passkey: None,
             human: true,
             separation: rtk_types::ControllerSeparation::Cc1,
             user_verified: true,

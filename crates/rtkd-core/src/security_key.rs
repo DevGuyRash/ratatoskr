@@ -48,6 +48,14 @@ pub struct Touch {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub enum KeyStep {
+    /// Select the pending admission again on confirmation. Only the
+    /// authority supplies the certificate this device will sign.
+    DeviceCode {
+        ticket: String,
+        selection: serde_json::Value,
+        digest: [u8; 32],
+        touch: Option<Touched>,
+    },
     /// Which security keys are controllers already.
     Held,
     /// What has to be signed so that `keys` are the controllers.
@@ -94,6 +102,8 @@ pub struct Shown {
 #[serde(deny_unknown_fields)]
 pub struct Touched {
     pub presence: Rce<rtk_proto::Presence>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secret_grants: Vec<Rce<rtk_secrets::policy::SignedGrant>>,
     pub confirmed_at: rtk_types::Timestamp,
 }
 
@@ -260,23 +270,32 @@ pub enum Answered {
 /// only a separate device can confirm says so here, with what to do.
 pub(crate) fn rendered(
     proposal: &rtk_proto::Proposal,
+    grants: &[rtk_secrets::policy::SignedGrant],
 ) -> Result<(String, rtk_proto::RenderedDigest)> {
     use rtk_proto::CeremonyClass;
+    if !grants.is_empty() && proposal.class != CeremonyClass::SecretActivation {
+        return Err(Error::malformed("unexpected secret grants"));
+    }
     let elsewhere = |what: &str| {
         Err(Error::Explained {
             outcome: Outcome::SeparationRequired,
             reason: format!("{what} {}", crate::ceremony::SECOND_DEVICE),
         })
     };
+    if proposal.class == CeremonyClass::ApproveOnRedeem
+        && let Ok(decision) =
+            rtk_codec::from_slice::<rtk_authority::DeviceCodeDecision>(&proposal.decision)
+    {
+        let text = decision.render().map_err(domain)?;
+        let digest = rtk_proto::rendered_digest(proposal, &text).map_err(domain)?;
+        return Ok((text, digest));
+    }
     match proposal.class {
         // What this screen shows, every program of this computer could read (§25 F1).
         CeremonyClass::SecretReveal => elsewhere(
             "a secret's value is shown only on another device of yours, where no agent runs, and never on this computer: `rtkd device reveal` there shows it.",
         ),
-        CeremonyClass::SecretActivation if crate::ops::secret::needs_a_grant(proposal)? => {
-            elsewhere(crate::ops::secret::GRANT_DEVICE)
-        }
-        CeremonyClass::SecretActivation => crate::ops::secret::render_activation(proposal, &[]),
+        CeremonyClass::SecretActivation => crate::ops::secret::render_activation(proposal, grants),
         _ => crate::secret_confirmation::render(proposal),
     }
 }
@@ -340,7 +359,41 @@ pub fn answer(shown: &Shown, named: &[String], decline: bool) -> Result<Answered
             },
         )));
     }
-    let (text, digest) = rendered(&proposal)?;
+    let mut grants = Vec::new();
+    if !decline && proposal.class == rtk_proto::CeremonyClass::SecretActivation {
+        let statements = crate::secret_confirmation::activation_grants(&proposal)?;
+        if statements.len().saturating_mul(found.len()) > crate::ops::secret::MAX_GRANTS {
+            return Err(Error::malformed("secret controller grant bounds"));
+        }
+        if !statements.is_empty() {
+            let (text, _) = rendered(&proposal, &[])?;
+            let (policy, _) = crate::ops::secret::activation_decision(&proposal.decision)?;
+            let digest = policy.digest().map_err(domain)?;
+            eprintln!(
+                "{text}\n{}\nEach key signs each grant separately, with all the limits above. Press Ctrl-C to stop.",
+                shown.worth
+            );
+            for statement in statements {
+                use rtk_secrets::policy::SignedGrant;
+                eprintln!(
+                    "Touch each key for this grant.\n{}",
+                    serde_json::to_string_pretty(&statement)
+                        .map_err(|_| Error::malformed("controller grant"))?
+                );
+                for (device, key) in &found {
+                    let bytes =
+                        SignedGrant::for_touch(&statement, digest, key.id().map_err(domain)?)
+                            .map_err(domain)?;
+                    grants.push(SignedGrant::touched(
+                        statement.clone(),
+                        digest,
+                        signed(device, key, &bytes)?,
+                    ));
+                }
+            }
+        }
+    }
+    let (text, digest) = rendered(&proposal, &grants)?;
     let statement = rtk_proto::PresenceStatement {
         proposal: proposal.id,
         class: proposal.class,
@@ -361,6 +414,11 @@ pub fn answer(shown: &Shown, named: &[String], decline: bool) -> Result<Answered
     let bytes = rtk_crypto::signed_bytes(rtk_proto::sign::classes::CEREMONY_PRESENCE, &statement)
         .map_err(domain)?;
     Ok(Answered::Decided(Touched {
+        secret_grants: grants
+            .iter()
+            .map(Rce::new)
+            .collect::<std::result::Result<_, _>>()
+            .map_err(|_| Error::malformed("secret controller grant"))?,
         presence: Rce::new(&rtk_proto::Presence {
             key: id,
             signature: signed(device, key, &bytes)?,

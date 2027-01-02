@@ -235,16 +235,10 @@ pub(super) async fn standing<P: JournalApplier, J: JournalStore>(
 ) -> Result<Option<rtk_authority::JournalStanding>, AuthorityFailure> {
     let verifier = super::verifier()?;
     Ok(service
-        .follow_journal_with(principal, entries, |entries, context, now| {
-            rtk_sdk::replay_authority(
-                entries,
-                &rtk_identity::IdentityContext {
-                    verifier: Some(&verifier),
-                    ..*context
-                },
-                now,
-            )
-            .map_err(|error| rtk_authority::Error::Refused(rtk_types::HasOutcome::outcome(&error)))
+        .follow_journal_verified(principal, entries, &verifier, |entries, context, now| {
+            rtk_sdk::replay_authority(entries, context, now).map_err(|error| {
+                rtk_authority::Error::Refused(rtk_types::HasOutcome::outcome(&error))
+            })
         })
         .await?)
 }

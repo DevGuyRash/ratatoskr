@@ -49,6 +49,7 @@ async fn complete_resync_waits_for_every_failed_burn_feed_to_synchronize() {
         space,
         Ok(rtk_broker::burn_feed::Page {
             query: rtk_broker::burn_feed::Query {
+                witnessed: None,
                 space,
                 after: 0,
                 nonce: [0; 32],
@@ -584,6 +585,7 @@ fn offer_head(
         space,
         Ok(rtk_broker::burn_feed::Page {
             query: rtk_broker::burn_feed::Query {
+                witnessed: None,
                 space,
                 after: 0,
                 nonce: [0; 32],

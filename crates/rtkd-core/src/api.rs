@@ -1574,16 +1574,28 @@ impl crate::ops::DispatchContext {
             if recovery || given {
                 let confirmation = rtk_api::dto::Rce::new(&confirmation)
                     .map_err(|_| Error::malformed("ceremony confirmation"))?;
+                if !touched.secret_grants.is_empty() {
+                    return Ok(
+                        serde_json::json!({ "proposal": proposal, "confirmation": confirmation, "secret_grants": touched.secret_grants }),
+                    );
+                }
                 return Ok(serde_json::json!({ "confirmation": confirmation }));
             }
-            return self.confirm_as(caller, proposal, &confirmation).await;
+            return self
+                .confirm_as(
+                    caller,
+                    proposal,
+                    &confirmation,
+                    touched.secret_grants.clone(),
+                )
+                .await;
         }
         if let Some(asked) = &asked {
             let who = match rtk_sdk::proposal_decision(asked) {
                 Ok(decision) => who_they_are(&runtime, &decision).await?,
                 Err(_) => {
                     // Refused before anybody is asked to touch a key.
-                    crate::security_key::rendered(asked)?;
+                    crate::security_key::rendered(asked, &[])?;
                     String::new()
                 }
             };
@@ -1609,7 +1621,8 @@ impl crate::ops::DispatchContext {
         };
         let confirmation =
             crate::ceremony::confirm_in_shell(&runtime, proposal, &code, decision.decline).await?;
-        self.confirm_as(caller, proposal, &confirmation).await
+        self.confirm_as(caller, proposal, &confirmation, Vec::new())
+            .await
     }
     /// The pending proposal of the caller, wherever it waits.
     async fn held_proposal(
@@ -1636,6 +1649,7 @@ impl crate::ops::DispatchContext {
         caller: ApiCaller,
         proposal: rtk_types::ProposalId,
         confirmation: &rtk_proto::Signed<rtk_proto::CeremonyConfirmation>,
+        secret_grants: Vec<rtk_api::dto::Rce<rtk_secrets::policy::SignedGrant>>,
     ) -> Result<Value> {
         let operation = rtk_api::OperationId::Confirm;
         let request = rtk_api::Request::Confirm(rtk_api::dto::ConfirmRequest {
@@ -1644,7 +1658,7 @@ impl crate::ops::DispatchContext {
                 rtk_api::dto::Rce::new(confirmation)
                     .map_err(|_| Error::malformed("ceremony confirmation"))?,
             ),
-            secret_grants: Vec::new(),
+            secret_grants,
         });
         crate::ops::dispatch_with_caller(Some(caller), operation, request, self).await
     }
@@ -2453,6 +2467,41 @@ pub async fn key_step_locally(
 ) -> Result<Value> {
     shell_post(socket, uid, token, "/v1/security-key", step).await
 }
+/// Confirm a pending §4.2 device code from the person's session. The
+/// daemon sees only the code digest. The PIN stays with the authenticator.
+pub async fn approve_by_key(
+    socket: &FsPath,
+    uid: u32,
+    token: &rtk_ipc::BearerToken,
+    devices: &[String],
+    ticket: &str,
+    selection: Value,
+) -> Result<Value> {
+    use crate::security_key::{Answered, KeyStep, answer};
+    let code = crate::roles::enrollment::approval::read_code(
+        &mut crate::secret_confirmation::DeviceInput::stdin(),
+    )
+    .await?;
+    let digest = rtk_crypto::sha256(code.as_bytes());
+    let ask = async |touch| {
+        let step = KeyStep::DeviceCode {
+            ticket: ticket.to_owned(),
+            selection: selection.clone(),
+            digest,
+            touch,
+        };
+        key_step_locally(socket, uid, token, &step).await
+    };
+    let said = ask(None).await?;
+    let Ok(shown) = serde_json::from_value(said.clone()) else {
+        return Ok(said);
+    };
+    let Answered::Decided(touch) = answer(&shown, devices, false)? else {
+        return Err(Error::malformed("device admission"));
+    };
+    ask(Some(touch)).await
+}
+
 /// Make the security keys at `devices`, or those that are plugged in, the controllers of the
 /// installation's principal: the person's side of [`crate::security_key::enroll`].
 pub async fn enroll_security_keys(

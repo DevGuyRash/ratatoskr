@@ -10,6 +10,7 @@
 //!
 //! A recovery is not learned here. Only this authority admits one
 //! ([`Authority::recover_device`]), so one it did not admit itself is passed over.
+mod trace;
 use crate::{
     Authority, PrincipalRecord, Result,
     error::{denied, missing},
@@ -27,6 +28,7 @@ use rtk_store::{JournalApplier, JournalStore};
 use rtk_types::{DeviceId, PrincipalId};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
+pub use trace::{MACHINE as CONTROLLER_MACHINE, replay as replay_controllers};
 
 /// The changes of a principal's device set that its journal holds, beside the certificates in its
 /// [`PrincipalRecord`]: what an authority needs to build the set again.
@@ -370,8 +372,13 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         principal: PrincipalId,
         entries: &[JournaledIdentity],
     ) -> Result<Option<JournalStanding>> {
-        self.follow_journal_with(principal, entries, replay_grants)
+        self.follow_controllers(principal, entries, false, None, replay_grants)
             .await
+    }
+
+    /// Opt into controller decision replay before following any journals.
+    pub fn trace_decisions(&self, sink: std::sync::Arc<dyn rtk_env::TraceSink>) -> bool {
+        self.trace.set(sink).is_ok()
     }
 
     /// The deployment supplies the evidence and authenticator checks it shares with
@@ -380,6 +387,39 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         &self,
         principal: PrincipalId,
         entries: &[JournaledIdentity],
+        replay: impl FnOnce(
+            &[JournaledIdentity],
+            &IdentityContext<'_>,
+            rtk_types::Timestamp,
+        ) -> Result<rtk_identity::IdentityState>,
+    ) -> Result<Option<JournalStanding>> {
+        self.follow_controllers(principal, entries, true, None, replay)
+            .await
+    }
+
+    /// The deployment supplies the evidence and authenticator checks it shares with
+    /// endpoints. The service owns the device history and the resulting KT update.
+    pub async fn follow_journal_verified(
+        &self,
+        principal: PrincipalId,
+        entries: &[JournaledIdentity],
+        verifier: &(dyn rtk_identity::WebAuthnVerifier + Sync),
+        replay: impl FnOnce(
+            &[JournaledIdentity],
+            &IdentityContext<'_>,
+            rtk_types::Timestamp,
+        ) -> Result<rtk_identity::IdentityState>,
+    ) -> Result<Option<JournalStanding>> {
+        self.follow_controllers(principal, entries, true, Some(verifier), replay)
+            .await
+    }
+
+    async fn follow_controllers(
+        &self,
+        principal: PrincipalId,
+        entries: &[JournaledIdentity],
+        deployment: bool,
+        verifier: Option<&(dyn rtk_identity::WebAuthnVerifier + Sync)>,
         replay: impl FnOnce(
             &[JournaledIdentity],
             &IdentityContext<'_>,
@@ -403,7 +443,10 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         let journal_binding =
             rtk_identity::history::first_binding(entries, &held.enrollment.certificate.statement)
                 .and_then(|(_, binding, alone)| alone.then(|| binding.clone()));
-        let Some(initial) = self.initial_set(&held, first_code).await? else {
+        let sponsor = self.sponsor(&held).await?;
+        let Some(initial) =
+            crate::authority::initial_devices(&held, first_code, &self.root, sponsor.as_ref())?
+        else {
             return Ok(None);
         };
         let now = self.clock.now();
@@ -425,20 +468,55 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         let state = set
             .filter(|_| managed.is_none())
             .map(|initial_set| {
-                let context = IdentityContext {
-                    owner: principal,
+                use rtk_identity::WebAuthnVerifier;
+                use rtk_identity::controller_trace::{Listening, encode};
+                let verifier = verifier.map(|v| v as &dyn WebAuthnVerifier);
+                let listening = self.trace.get().and(verifier).map(Listening::new);
+                let context = trace::context(
+                    &held,
+                    &self.root,
+                    &walked.set,
                     initial_set,
-                    device_set: &walked.set,
-                    root: Some(&self.root),
-                    bindings: &[],
-                    kt_head_at: now,
-                    kt_max_staleness: rtk_types::defaults::KT_MAX_STALENESS,
-                    windows,
-                    suspect: &[],
-                    recorded: &[],
-                    verifier: None,
-                };
-                replay(entries, &context, now)
+                    now,
+                    listening
+                        .as_ref()
+                        .map(|v| v as &dyn WebAuthnVerifier)
+                        .or(verifier),
+                );
+                let result = replay(entries, &context, now);
+                if let Some(sink) = self.trace.get() {
+                    let recorded = entries
+                        .iter()
+                        .map(JournaledIdentity::recorded)
+                        .collect::<std::result::Result<Vec<_>, _>>();
+                    if let (Ok(entries), Ok(decision)) = (recorded, encode(&result))
+                        && let Ok(input) = rtk_codec::to_vec(&trace::Input {
+                            record: held.clone(),
+                            root: self.root.clone(),
+                            code: first_code,
+                            sponsor,
+                            others,
+                            entries,
+                            deployment,
+                            assertions: listening.map(Listening::heard),
+                        })
+                    {
+                        sink.record(rtk_env::TraceRecord::new(
+                            trace::MACHINE,
+                            input,
+                            decision,
+                            now,
+                        ));
+                    } else {
+                        rtk_env::log::note!(
+                            Warn,
+                            rtk_env::log::Step::Journal,
+                            "could not record controller decision",
+                            principal
+                        );
+                    }
+                }
+                result
             })
             .transpose()?;
 

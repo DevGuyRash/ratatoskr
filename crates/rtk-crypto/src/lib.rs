@@ -120,7 +120,10 @@ pub use stream::{
     SealedAttachment, open_attachment, open_attachment_chunk, seal_attachment,
 };
 #[cfg(feature = "webauthn")]
-pub use webauthn::{PasskeyOptions, PasskeyRegistration, WebAuthnRelyingParty};
+pub use webauthn::{
+    PasskeyOptions, PasskeyRegistration, SECURITY_KEY_ORIGIN, SECURITY_KEY_PARTY,
+    WebAuthnRelyingParty,
+};
 pub use x25519::{X25519Public, X25519Secret};
 
 /// PKCS#1 public key used for OIDC (§4.2, RFC 7518 §6.3.1).

@@ -2045,7 +2045,7 @@ async fn reveal_generation(
     let device_id = rtk_types::DeviceId::from_bytes([3; 16]);
     let reveal_key = rtk_crypto::X25519Secret::generate(&mut OsRng);
     let controller = rtk_crypto::SigningKey::generate(&mut OsRng, rtk_crypto::KeyClass::Controller);
-    let grant = rtk_proto::Signed::sign(
+    let grant = rtk_secrets::policy::SignedGrant::sign(
         ControllerGrant {
             kind: ControllerGrantKind::Reveal,
             creator: creator.principal,
@@ -2065,7 +2065,8 @@ async fn reveal_generation(
     .unwrap();
     let facts = GrantFacts {
         grant: grant.clone(),
-        key: controller.verifying_key(),
+        key: Some(controller.verifying_key()),
+        passkey: None,
         human: true,
         separation: rtk_types::ControllerSeparation::Cc1,
         user_verified: true,

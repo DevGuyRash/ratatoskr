@@ -15017,7 +15017,7 @@
               "$ref": "#/$defs/ProposalId"
             },
             "secret_grants": {
-              "description": "Canonical RCE artifacts: Signed<ControllerGrant>. Verified against the current controller set and the confirmed secret policy.",
+              "description": "Canonical RCE controller grants signed with Ed25519 or a passkey. Verified against the current controller set and the confirmed secret policy.",
               "items": {
                 "$ref": "#/$defs/Rce"
               },
@@ -15061,7 +15061,7 @@
           "$ref": "#/$defs/ProposalId"
         },
         "secret_grants": {
-          "description": "Canonical RCE artifacts: Signed<ControllerGrant>. Verified against the current controller set and the confirmed secret policy.",
+          "description": "Canonical RCE controller grants signed with Ed25519 or a passkey. Verified against the current controller set and the confirmed secret policy.",
           "items": {
             "$ref": "#/$defs/Rce"
           },
@@ -31244,7 +31244,7 @@
               "$ref": "#/$defs/ProposalId"
             },
             "secret_grants": {
-              "description": "Canonical RCE artifacts: Signed<ControllerGrant>. Verified against the current controller set and the confirmed secret policy.",
+              "description": "Canonical RCE controller grants signed with Ed25519 or a passkey. Verified against the current controller set and the confirmed secret policy.",
               "items": {
                 "$ref": "#/$defs/Rce"
               },
@@ -31288,7 +31288,7 @@
           "$ref": "#/$defs/ProposalId"
         },
         "secret_grants": {
-          "description": "Canonical RCE artifacts: Signed<ControllerGrant>. Verified against the current controller set and the confirmed secret policy.",
+          "description": "Canonical RCE controller grants signed with Ed25519 or a passkey. Verified against the current controller set and the confirmed secret policy.",
           "items": {
             "$ref": "#/$defs/Rce"
           },
