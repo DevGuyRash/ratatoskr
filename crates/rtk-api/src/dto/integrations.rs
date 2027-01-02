@@ -913,6 +913,9 @@ pub struct BridgeView {
     pub operator: String,
     pub infrastructure: String,
     pub state: BridgeState,
+    /// Why posts wait and how the operator can resume them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<String>,
     /// Why the state is `not-joined` or `ended`. `bridge.detach` takes such an attachment off the list.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub withdrawn: Option<String>,

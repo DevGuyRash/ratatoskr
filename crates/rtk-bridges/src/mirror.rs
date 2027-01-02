@@ -404,6 +404,16 @@ impl<T: PlatformTransport> Bridge<T> {
             Ok(report) => report.deferred.as_ref(),
             Err(error) => Some(&error.0),
         };
+        let config = registration.config();
+        if config.matrix_relay() && (stopped.is_none() || stopped == Some(&Outcome::VerificationStale)) {
+            let held = stopped.is_some();
+            if registration.get::<bool>("matrix-hold").await?.unwrap_or(false) != held {
+                crate::dialogue::send(&self.endpoint, &self.client, config.space,
+                    &crate::dialogue::Dialogue::MatrixHold { registration: config.id, held }).await?;
+                registration.put("matrix-hold", held).await?;
+                note!(Change, Step::Bridge, "Matrix room verification hold changed", registration = config.id, held);
+            }
+        }
         let key = key("mirror-deferred", &registration.config().id)?;
         let previous = self.store.get::<(Timestamp, Outcome)>(key.clone()).await?;
         if previous.as_ref().map(|(_, reason)| reason) != stopped {

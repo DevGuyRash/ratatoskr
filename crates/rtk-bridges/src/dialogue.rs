@@ -112,6 +112,11 @@ pub enum Dialogue {
         state: crate::outbound::CopyState,
         files: crate::outbound::CopyFiles,
     },
+    /// The bridge reports a stop before sharing the Matrix room key, or its end.
+    MatrixHold {
+        registration: RegistrationId,
+        held: bool,
+    },
     /// Counterpart to bridge: a device of theirs joined the conversation and reads what is said there.
     PairJoined {
         registration: RegistrationId,
@@ -257,6 +262,7 @@ impl Dialogue {
             | Self::PairDeclined { registration, .. }
             | Self::PairJoined { registration, .. }
             | Self::OperationTaken { registration, .. }
+            | Self::MatrixHold { registration, .. }
             | Self::Mirrored { registration, .. }
             | Self::CopyBurned { registration, .. } => *registration,
         }
@@ -754,27 +760,6 @@ impl<T: PlatformTransport> Bridge<T> {
             return Err(Outcome::PolicyDenied.into());
         }
         account.validate()?;
-        // One request per sender and per recipient for the life of a code, across
-        // registrations and restarts. Retrying the same sealed request takes no slot.
-        let sender = key("link-sender", &record.sender)?;
-        let recipient = key("link-recipient", &account)?;
-        let request = record.message;
-        let allowed = self.store.transaction(move |tx| {
-            for slot in [&sender, &recipient] {
-                if let Some((last, until)) = get::<(MessageRef, rtk_types::Timestamp)>(tx, slot)?
-                    && last != request && now < until {
-                    return Ok(false);
-                }
-            }
-            let reservation = (request, now.saturating_add(crate::identity::LINK_LIFETIME));
-            put(tx, &sender, &reservation)?;
-            put(tx, &recipient, &reservation)?;
-            Ok(true)
-        }).await?;
-        if !allowed {
-            note!(Refused, Step::Bridge, "link code requested again within five minutes", registration = config.id);
-            return Err(Outcome::PolicyDenied.into());
-        }
         let progress_key = key("link-progress", &(config.id, record.message))?;
         let direct_key = key("direct-flight", &(config.id, record.message))?;
         let mut progress: Option<LinkProgress> = self.store.get(progress_key.clone()).await?;
@@ -801,6 +786,27 @@ impl<T: PlatformTransport> Bridge<T> {
                     return Err(error);
                 }
             };
+        // One request per sender and per recipient for the life of a code, across
+        // registrations and restarts. Retrying the same sealed request takes no slot.
+        let sender = key("link-sender", &record.sender)?;
+        let recipient = key("link-recipient", &account)?;
+        let request = record.message;
+        let allowed = self.store.transaction(move |tx| {
+            for slot in [&sender, &recipient] {
+                if let Some((last, until)) = get::<(MessageRef, rtk_types::Timestamp)>(tx, slot)?
+                    && last != request && now < until {
+                    return Ok(false);
+                }
+            }
+            let reservation = (request, now.saturating_add(crate::identity::LINK_LIFETIME));
+            put(tx, &sender, &reservation)?;
+            put(tx, &recipient, &reservation)?;
+            Ok(true)
+        }).await?;
+        if !allowed {
+            note!(Refused, Step::Bridge, "link code requested again within five minutes", registration = config.id);
+            return Err(Outcome::PolicyDenied.into());
+        }
             let (proposal, code) = self
                 .identities()
                 .challenge(

@@ -289,6 +289,7 @@ pub(crate) mod enabled {
             operator: attachment.operator,
             infrastructure: attachment.infrastructure,
             state,
+            held: None,
             withdrawn: None,
         })
     }
@@ -1062,6 +1063,20 @@ pub(crate) mod enabled {
             match shown {
                 Some(at) => items[at] = own,
                 None => items.push(own),
+            }
+        }
+        for item in &mut items {
+            if item.platform == Platform::Matrix && item.mode == rtk_proto::BridgeMode::RelaySealed
+                && item.state == BridgeState::Joined {
+                let records = rtk_bridges::dialogue::read_all(runtime.endpoint(), item.space, rtk_types::Seq(0)).await.map_err(domain)?;
+                let held = records.into_iter().rev().find_map(|(record, dialogue)| match dialogue {
+                    Some(rtk_bridges::dialogue::Dialogue::MatrixHold { registration, held })
+                        if registration == item.registration && record.sender == item.principal => Some(held),
+                    _ => None,
+                });
+                if held == Some(true) {
+                    item.held = Some("Posts are waiting because a Matrix room member or device is missing a verified key or its key changed. Ask the bridge operator to verify device fingerprints independently and update the pins, or remove the unverified device or member. The bridge retries automatically.".into());
+                }
             }
         }
         Ok(items)

@@ -210,7 +210,17 @@ impl Custodian {
         client.upload().await?;
         let bytes = match action {
             Relay::End => return Err(outside()),
-            Relay::Post { text, files, only } => client.post(text, files, only.as_deref()).await?,
+            Relay::Post { text, files, only } => {
+                // Only this preflight can return a hold. After a send starts,
+                // uncertainty about delivery must never cause a fresh post.
+                if let Err(error) = client.prepare(only.as_deref()).await {
+                    if only.is_none() && error.outcome == Outcome::VerificationStale {
+                        return Ok((409, Zeroizing::new(Vec::new())));
+                    }
+                    return Err(error);
+                }
+                client.post(text, files).await?
+            }
             Relay::Keys { user } => client.pinned(user).await?,
             Relay::Read { since, from, late } => {
                 client.read(since.as_deref(), from.as_deref(), late).await?
@@ -353,15 +363,15 @@ impl Client<'_> {
                 .route
                 .pins
                 .get(user.as_str())
-                .ok_or_else(|| Error::denied("Unverified Matrix member"))?;
+                .ok_or_else(|| Error::new(Outcome::VerificationStale, "Unverified Matrix member"))?;
             let devices = keys[user.as_str()].as_object().ok_or_else(fixed_error)?;
             if devices.is_empty() {
-                return Err(Error::denied("No verified Matrix device"));
+                return Err(Error::new(Outcome::VerificationStale, "No verified Matrix device"));
             }
             for (id, device) in devices {
                 let pin = pins
                     .get(id)
-                    .ok_or_else(|| Error::denied("Unverified Matrix device"))?;
+                    .ok_or_else(|| Error::new(Outcome::VerificationStale, "Unverified Matrix device"))?;
                 let key = device["keys"][format!("ed25519:{id}")]
                     .as_str()
                     .ok_or_else(fixed_error)?;
@@ -377,7 +387,7 @@ impl Client<'_> {
                         .curve25519_key()
                         .is_none_or(|k| device["keys"][format!("curve25519:{id}")] != k.to_base64())
                 {
-                    return Err(Error::denied("Matrix device key changed"));
+                    return Err(Error::new(Outcome::VerificationStale, "Matrix device key changed"));
                 }
                 recipients.insert((user.clone(), id.clone()));
                 verified
@@ -463,9 +473,7 @@ impl Client<'_> {
         &self,
         text: &str,
         files: &[File],
-        only: Option<&str>,
     ) -> Result<Zeroizing<Vec<u8>>> {
-        self.prepare(only).await?;
         let mut events = Vec::new();
         if !text.is_empty() || files.is_empty() {
             events.push(json!({"msgtype":"m.text","body":text}));

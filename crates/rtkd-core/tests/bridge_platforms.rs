@@ -4867,10 +4867,18 @@ async fn encrypted_matrix() {
     send(json!({"msgtype":"m.text","body":"changed listing"})).await;
     r.hears("[Matrix changed device key] changed listing").await;
     r.bob_says("no delivery on a changed key").await;
+    let hold = async || completed(r.bob.call::<ops::BridgeList>(&Default::default()).await.reply)
+        .items.into_iter().find(|v| v.registration == r.view.registration).unwrap().held;
+    awaited("reason for the Matrix hold", || async {
+        hold().await.is_some_and(|why| why.contains("verify device fingerprints"))
+    }).await;
     tokio::time::sleep(ROUND).await;
     assert_eq!(r.fake.matrix_ciphertexts().len(), 4);
     assert!(r.fake.matrix_shares().is_empty());
     r.fake.matrix_peer(json!([keys]));
+    awaited("held post resumed", || async {
+        r.fake.matrix_ciphertexts().len() == 5 && hold().await.is_none()
+    }).await;
     r.burn(message).await;
     awaited("both original encrypted parts redacted", || async {
         r.fake.posts().iter().take(2).all(|p| p.deleted)
