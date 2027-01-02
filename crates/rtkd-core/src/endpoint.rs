@@ -2948,11 +2948,24 @@ impl EndpointRuntime {
         }
         // Look at the original admission. A rotated key names this device itself.
         if !known {
+            // First-device enrollment can finish in this process. The runtime
+            // was opened with a provisional ID, before the certificate existed.
+            let identity = self.endpoint.identity().await.map_err(domain)?;
+            let principal = identity.certificate.statement.principal;
             let active = self
                 .endpoint
-                .identity_devices(self.principal())
+                .identity_devices(principal)
                 .await
-                .map_err(domain)?;
+                .map_err(|error| {
+                    note!(
+                        Warn,
+                        Step::Admission,
+                        "could not read the admitted devices before opening the note to self",
+                        principal,
+                        outcome = error.outcome()
+                    );
+                    assembly(error, "reading the admitted devices for the note to self")
+                })?;
             if active.iter().any(|entry| {
                 let cert = &entry.statement;
                 cert.device == self.device()
