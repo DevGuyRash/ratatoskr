@@ -150,7 +150,8 @@ async fn a_contained_service_makes_its_directories_and_reaches_the_process_outsi
 
 /// The proof of the system install shows the same with the installed services. This one is quicker to
 /// try, where a program can be started as a service is.
-#[tokio::test]
+// Waiting for a contained process must not keep a pipe of this one from closing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "has to run in session 0, where services are"]
 async fn a_contained_service_is_reached_by_another_and_from_outside() {
     let own = win_custody::Process::open(std::process::id(), ProcessAccess::QueryLimited).unwrap();
