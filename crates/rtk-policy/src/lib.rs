@@ -34,8 +34,8 @@ pub use approval::{
 pub use authority::{
     AuthorityConjunct, AuthorityInput, AuthorizationDecision, Boundary, Constraint, Delegate,
     GrantTarget, InheritedConstraints, MandatoryRestrictions, MemberDeclaration, OperationRequest,
-    ROLE_DOCUMENT, ReadGrant, Right, RoleDocument, ScopedGrant, SpaceMinimums, effective_authority,
-    proposal_digest, proposal_id,
+    ROLE_DOCUMENT, ReadGrant, Right, RoleDocument, ScopedGrant, SpaceMinimums,
+    check_request_sender, effective_authority, proposal_digest, proposal_id,
 };
 /// The holder key [`CapabilityToken::attenuate_to`] takes, and its algorithm.
 pub use biscuit_auth::{PrivateKey, builder::Algorithm};

@@ -949,6 +949,10 @@ pub(crate) fn authority(
         boundary,
         attribution.is_some(),
         request_id,
+        // At receipt the sender is judged at the sequenced time. Only the
+        // recipient can apply consent now (step 5), including holding an Ask.
+        // Tool calls revalidate the held request through both steps first.
+        rtk_policy::check_request_sender,
     )
     .and_then(|(rights, inherited)| {
         let _ = rights;
@@ -984,12 +988,20 @@ pub(crate) fn operation_authority(
         boundary,
         intersect_member,
         None,
+        |input| {
+            let decision = rtk_policy::effective_authority(input);
+            if decision.allowed {
+                Ok(())
+            } else {
+                Err(decision.outcome.unwrap_or(Outcome::PolicyDenied))
+            }
+        },
     )
     .map(|(rights, _)| rights)
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn operation_authority_constraints(
+fn operation_authority_constraints(
     ctx: &Ctx<'_>,
     record: &SpaceRecord,
     sender: &DeviceCertificate,
@@ -999,6 +1011,7 @@ pub(crate) fn operation_authority_constraints(
     boundary: Boundary,
     intersect_member: bool,
     request: Option<rtk_types::RequestId>,
+    check: fn(&rtk_policy::AuthorityInput<'_>) -> std::result::Result<(), Outcome>,
 ) -> Result<(
     std::collections::BTreeSet<rtk_policy::Right>,
     rtk_policy::InheritedConstraints,
@@ -1102,17 +1115,12 @@ pub(crate) fn operation_authority_constraints(
         boundary,
         now: ctx.now,
     };
-    let decision = rtk_policy::effective_authority(&input);
+    let decision = check(&input);
     if intersect_member {
         input.token = None;
-        let member = rtk_policy::effective_authority(&input);
-        if !member.allowed {
-            return Err(member.outcome.unwrap_or(Outcome::PolicyDenied).into());
-        }
+        check(&input)?;
     }
-    if !decision.allowed {
-        return Err(decision.outcome.unwrap_or(Outcome::PolicyDenied).into());
-    }
+    decision?;
     if let Some(policy) = ctx
         .tx
         .get::<rtk_broker::SpacePolicy>("native-broker-policy", record.space.as_bytes())?
@@ -1130,10 +1138,7 @@ pub(crate) fn operation_authority_constraints(
         input.token = None;
         input.role_rights = &both;
         input.grants = &[];
-        let checked = rtk_policy::effective_authority(&input);
-        if !checked.allowed {
-            return Err(checked.outcome.unwrap_or(Outcome::PolicyDenied).into());
-        }
+        check(&input)?;
     }
     Ok((
         verification.rights,
