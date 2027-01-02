@@ -328,6 +328,10 @@ async fn a_person_named_as_a_bridge_stays() {
     }
     let d = base.world.client(&dave).await;
     d.flush();
+    // Detachment does not confirm the previous announcement for either voter.
+    for member in [&base.alice, &base.bob] {
+        world::review_destinations(member, base.space).await;
+    }
     let second = RegistrationId::from_bytes([78; 16]);
     let plan = AttachPlan {
         bridge: dave.principal,
@@ -634,6 +638,7 @@ async fn clocks_that_run_ahead_keep_no_bridge_in() {
     while base.world.pki.now() <= approved {
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     }
+    world::review_destinations(&base.alice, space).await;
     attach::publish(alice, a, &held).await.unwrap();
     for human in [&base.bob, &base.carol] {
         stands(human, base.space, REGISTRATION, true).await;

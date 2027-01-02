@@ -89,6 +89,7 @@ async fn rounds_take_an_attachment_from_invitation_to_mirroring_and_isolate_faul
     for human in [&s.bob, &s.carol] {
         world::acknowledge_growth(human, s.space, s.member.principal).await;
     }
+    world::review_destinations(&s.alice, s.space).await;
     attach::publish(&s.alice.endpoint, &s.a, &s.attacher)
         .await
         .unwrap();
@@ -137,6 +138,8 @@ async fn rounds_take_an_attachment_from_invitation_to_mirroring_and_isolate_faul
     });
     let (adopted, ()) = tokio::join!(adoption, hidden);
     assert_eq!(adopted, [Adoption::Adopted(s.id)]);
+    world::catch_up(&s.bob, s.space, &s.member).await;
+    world::review_destinations(&s.bob, s.space).await;
     // Bob opts in and speaks; a platform user speaks; the platform connection then fails.
     s.opts_in(&s.bob, &s.b).await;
     s.says(&s.bob, &s.b, "out to the platform").await;
@@ -183,7 +186,9 @@ async fn rounds_take_an_attachment_from_invitation_to_mirroring_and_isolate_faul
 async fn a_bridge_says_once_why_it_does_not_answer_an_invitation() {
     let _serial = SERIAL.lock().await;
     let s = Scenario::invited(Arc::new(rtk_env::SystemClock)).await;
-    let lines = || shown::refusals(s.id, "this bridge was attached to a space and");
+    let count = || shown::refusals(s.id, "this bridge was attached to a space and");
+    let previous = count();
+    let lines = || count() - previous;
     assert_eq!(lines(), 0);
     for (invitation, said) in [(vec![1], 1), (vec![2], 2)] {
         let _: rtk_broker::wire::Accepted =
@@ -854,6 +859,8 @@ async fn a_bridge_that_is_in_already_is_attached_as_it_is() {
     );
     s.bridge.mirror_pass(&replacement).await.unwrap();
     assert_eq!(s.texts(), ["before renewal"]);
+    world::catch_up(&s.carol, s.space, &s.member).await;
+    world::review_destinations(&s.carol, s.space).await;
     s.says(&s.carol, &s.c, "new message without opt-in").await;
     s.bridge.mirror_pass(&original).await.unwrap();
     assert_eq!(
@@ -902,6 +909,10 @@ async fn an_attachment_goes_on_when_its_replacement_ends_first() {
     })
     .await;
     let replacement = s.bridge.registration(next).await.unwrap();
+    for member in [&s.carol, &s.bob] {
+        world::catch_up(member, s.space, &s.member).await;
+        world::review_destinations(member, s.space).await;
+    }
     s.says(&s.carol, &s.c, "covered").await;
     assert_eq!(
         s.bridge.mirror_pass(&replacement).await.unwrap().withheld,

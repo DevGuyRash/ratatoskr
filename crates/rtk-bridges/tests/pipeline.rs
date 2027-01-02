@@ -1389,6 +1389,29 @@ where
         a.wait_accepted(id, sdk::WAIT).await.unwrap();
         alice.endpoint.wake_granted(id).await.unwrap()
     };
+    // Only participants who have appeared in this thread may be
+    // mentioned. Establish that independently of the linked wake ceiling.
+    let presence = bob
+        .endpoint
+        .send_text(
+            group,
+            bob.endpoint.space_info(group).await.unwrap().main_thread,
+            "present in this thread".into(),
+        )
+        .await
+        .unwrap();
+    let presence_seq = b.wait_accepted(presence, sdk::WAIT).await.unwrap();
+    sdk::eventually(&alice.endpoint, || async {
+        alice
+            .endpoint
+            .inbox()
+            .await
+            .unwrap()
+            .iter()
+            .any(|m| m.message.space == group && m.message.seq == presence_seq)
+    })
+    .await;
+
     assert_eq!(mention("guest-ceiling", "U123").await, WakeLevel::None);
     let before = alice.endpoint.space_info(group).await.unwrap();
     let ceiling = |right: &str| rtk_sdk::space_management::PolicyChange {
@@ -1415,27 +1438,6 @@ where
     assert!(described.contains("linked platform account"), "{described}");
     assert_eq!(mention("named-ceiling", "U123").await, WakeLevel::Normal);
     assert_eq!(mention("unlinked", "U999").await, WakeLevel::None);
-    let presence = bob
-        .endpoint
-        .send_text(
-            group,
-            bob.endpoint.space_info(group).await.unwrap().main_thread,
-            "present in this thread".into(),
-        )
-        .await
-        .unwrap();
-    let presence_seq = b.wait_accepted(presence, sdk::WAIT).await.unwrap();
-    sdk::eventually(&alice.endpoint, || async {
-        alice
-            .endpoint
-            .inbox()
-            .await
-            .unwrap()
-            .iter()
-            .any(|m| m.message.space == group && m.message.seq == presence_seq)
-    })
-    .await;
-
     let event = verifier
         .verify(
             "slack/team",

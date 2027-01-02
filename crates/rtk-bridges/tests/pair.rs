@@ -198,14 +198,26 @@ async fn a_platform_user_who_starts_talking_gets_a_locked_bridged_pair_never_cal
     writes_to_dan(&s, &pair_registration, "hello Dan").await;
     // Everything said there names both readers, the counterpart's own words too, and nothing said
     // in the mirrored space does.
-    for row in s.bob.endpoint.history(pair).await.unwrap() {
-        let view = s.bob.endpoint.message_view(row.message).await.unwrap();
-        let told = view.conversation.expect("the pair's readers");
-        assert!(told.contains("bridge operator and Slack read"), "{told}");
-    }
-    for row in s.bob.endpoint.history(s.space).await.unwrap() {
-        let view = s.bob.endpoint.message_view(row.message).await.unwrap();
-        assert_eq!(view.conversation, None);
+    // Only user-visible messages have views. History also lists controls.
+    for (space, private) in [(pair, true), (s.space, false)] {
+        let mut seen = 0;
+        for row in s.bob.endpoint.history(space).await.unwrap() {
+            let view = match s.bob.endpoint.message_view(row.message).await {
+                Ok(view) => view,
+                Err(error) if error.outcome() == Outcome::NotVisible => continue,
+                Err(error) => panic!("{error:?}"),
+            };
+            seen += 1;
+            if private {
+                let told = view.conversation.expect("the pair's readers");
+                assert!(told.contains("bridge operator and Slack read"), "{told}");
+            } else {
+                assert_eq!(view.conversation, None);
+            }
+        }
+        if private {
+            assert!(seen > 0);
+        }
     }
     let report = until(&s.member.endpoint, || async {
         let report = s.bridge.mirror_pass(&pair_registration).await.unwrap();
