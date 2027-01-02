@@ -37,7 +37,8 @@
 //!
 //! Whether a service has served is its own word, written before it acts for anyone
 //! ([`Installation::mark_serving`](super::Installation::mark_serving)), so a restart of the machine
-//! in 6 decides it as this run would have.
+//! in 6 decides it as this run would have. If a marker cannot be read, the installer
+//! stops before rollback. Once it can be read, the next run repeats the decision.
 //!
 //! Going back can end after each of its steps too, and each can be repeated:
 //!
@@ -870,12 +871,19 @@ impl SystemInstaller {
         if upgrade.is_none() {
             // Once a service of a first installation served, there is something to keep: it stays
             // installed, and the next run is an upgrade that saves it.
-            if receipt.progress != Progress::Complete
-                || served(root, &services, &receipt.attempt).is_empty()
-            {
-                if live {
-                    manager::halt(root, &services);
+            if receipt.progress == Progress::Complete {
+                if !served(root, &services, &receipt.attempt)?.is_empty() {
+                    return Err(error);
                 }
+                if live {
+                    manager::stop(root, &services)?;
+                }
+            } else if live {
+                manager::halt(root, &services);
+            }
+            if receipt.progress != Progress::Complete
+                || served(root, &services, &receipt.attempt)?.is_empty()
+            {
                 receipt.progress = Progress::Installing;
                 write_receipt(root, &receipt)?;
             }
@@ -1178,11 +1186,11 @@ fn settle(root: &Path) -> Result<Settled> {
     let whole = |stay: &BTreeSet<Service>| {
         current.progress == Progress::Complete && stay.len() == services.len()
     };
-    let mut stay = served(root, &services, &current.attempt);
+    let mut stay = served(root, &services, &current.attempt)?;
     if live && !whole(&stay) {
         // One that is just starting may serve until it is stopped.
         manager::stop(root, &services)?;
-        stay = served(root, &services, &current.attempt);
+        stay = served(root, &services, &current.attempt)?;
         if whole(&stay) {
             give_up_undo(root)?;
             manager::start(root, &services)?;

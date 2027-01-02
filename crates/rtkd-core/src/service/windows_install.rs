@@ -694,7 +694,7 @@ fn settle(manager: &ServiceManager) -> Result<Settled> {
     }
     // One that is just starting may serve until it is stopped.
     stop(manager, &services)?;
-    let stay = served(&services, &current.attempt);
+    let stay = served(&services, &current.attempt)?;
     if current.progress == Progress::Complete && stay.len() == services.len() {
         give_up_undo()?;
         start(manager, &services)?;
@@ -1271,10 +1271,17 @@ impl SystemInstaller {
         if upgrade.is_none() {
             // Once a service of a first installation served, there is something to keep: it stays
             // installed, and the next run is an upgrade that saves it.
-            if receipt.progress != Progress::Complete
-                || served(&services, &receipt.attempt).is_empty()
-            {
+            if receipt.progress == Progress::Complete {
+                if !served(&services, &receipt.attempt)?.is_empty() {
+                    return Err(error);
+                }
+                stop(&manager, &services)?;
+            } else {
                 let _ = stop(&manager, &services);
+            }
+            if receipt.progress != Progress::Complete
+                || served(&services, &receipt.attempt)?.is_empty()
+            {
                 receipt.progress = Progress::Installing;
                 write_receipt(&receipt)?;
             }

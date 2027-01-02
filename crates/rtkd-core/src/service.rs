@@ -98,6 +98,43 @@ use windows::{configuration, record_file};
 #[cfg(windows)]
 pub use windows_install::{SystemInstaller, remove_services, uninstall};
 
+/// A missing marker or a complete marker from another attempt permits rollback.
+/// On an inconclusive read, leave the receipt, stores and undo record intact.
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    windows
+))]
+fn read_served(
+    services: &BTreeSet<Service>,
+    attempt: &str,
+    open: impl Fn(Service) -> std::io::Result<std::fs::File>,
+) -> Result<BTreeSet<Service>> {
+    use std::io::Read;
+    let mut served = BTreeSet::new();
+    for &service in services {
+        let mut mark = String::new();
+        let read = match open(service) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            result => result.and_then(|file| file.take(17).read_to_string(&mut mark)),
+        };
+        if read.is_err() || mark.len() != 16 || !mark.bytes().all(|b| b.is_ascii_hexdigit()) {
+            rtk_env::log::note!(
+                Refused,
+                rtk_env::log::Step::Process,
+                "cannot determine whether a service started, preserving the installation"
+            );
+            read?;
+            return Err(Error::malformed("service start marker"));
+        }
+        if mark == attempt {
+            served.insert(service);
+        }
+    }
+    Ok(served)
+}
+
 /// What to tell a person that whoever administers the computer has to do with the installed `rtkd`:
 /// who, what they do, the arguments, and what follows.
 macro_rules! administrator {
