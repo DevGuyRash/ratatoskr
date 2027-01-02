@@ -197,6 +197,9 @@ where
         .await
         .unwrap();
         registration.set_cursor(cursor).await.unwrap();
+        // Notify publishes a destination even though it carries no message body.
+        deployment::catch_up(&alice, space, &bob).await;
+        deployment::review_destinations(&alice, space).await;
         let mut aliases = LocalAliases::default();
         aliases.set_space(space, "local alias".into()).unwrap();
         Self {
@@ -221,12 +224,7 @@ where
             self.bob.endpoint.clone(),
             self.b.clone(),
             self.carrier,
-            FakeTransport::new(
-                &self.transport_ca,
-                &self.fake,
-                &self.world.pki,
-                self.bob.endpoint.clone(),
-            ),
+            FakeTransport::new(&self.transport_ca, &self.fake, &self.world.pki, &self.bob),
             workers(),
             clock,
         )

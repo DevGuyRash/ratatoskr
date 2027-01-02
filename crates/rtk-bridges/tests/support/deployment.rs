@@ -534,3 +534,35 @@ impl rtk_env::Clock for OffsetClock {
             ))
     }
 }
+
+/// Let the reader see the sequenced declaration before reviewing it (§4.3).
+pub async fn catch_up(member: &sdk::Member, space: rtk_types::SpaceId, publisher: &sdk::Member) {
+    let through = publisher
+        .endpoint
+        .space_position(space)
+        .await
+        .unwrap()
+        .cursor;
+    sdk::eventually(&member.endpoint, || async {
+        member.endpoint.space_position(space).await.unwrap().cursor >= through
+    })
+    .await;
+}
+
+/// Review exactly the destinations this member was shown, separately from any
+/// opt-in. Return the wording so the caller can check the offer.
+pub async fn review_destinations(member: &sdk::Member, space: rtk_types::SpaceId) -> String {
+    let proposal = member
+        .endpoint
+        .propose_egress_acknowledgment(space)
+        .await
+        .unwrap();
+    let shown = member.endpoint.proposal(proposal).await.unwrap();
+    let decision = sdk::confirmed(member, proposal).await;
+    member
+        .endpoint
+        .approve_with_ceremony(proposal, decision)
+        .await
+        .unwrap();
+    shown.text
+}

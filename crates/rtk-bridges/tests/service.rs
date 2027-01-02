@@ -89,6 +89,7 @@ async fn rounds_take_an_attachment_from_invitation_to_mirroring_and_isolate_faul
     for human in [&s.bob, &s.carol] {
         world::acknowledge_growth(human, s.space, s.member.principal).await;
     }
+    world::review_destinations(&s.alice, s.space).await;
     attach::publish(&s.alice.endpoint, &s.a, &s.attacher)
         .await
         .unwrap();
@@ -137,6 +138,8 @@ async fn rounds_take_an_attachment_from_invitation_to_mirroring_and_isolate_faul
     });
     let (adopted, ()) = tokio::join!(adoption, hidden);
     assert_eq!(adopted, [Adoption::Adopted(s.id)]);
+    world::catch_up(&s.bob, s.space, &s.member).await;
+    world::review_destinations(&s.bob, s.space).await;
     // Bob opts in and speaks; a platform user speaks; the platform connection then fails.
     s.opts_in(&s.bob, &s.b).await;
     s.says(&s.bob, &s.b, "out to the platform").await;
@@ -183,7 +186,9 @@ async fn rounds_take_an_attachment_from_invitation_to_mirroring_and_isolate_faul
 async fn a_bridge_says_once_why_it_does_not_answer_an_invitation() {
     let _serial = SERIAL.lock().await;
     let s = Scenario::invited(Arc::new(rtk_env::SystemClock)).await;
-    let lines = || shown::refusals(s.id, "this bridge was attached to a space and");
+    let count = || shown::refusals(s.id, "this bridge was attached to a space and");
+    let previous = count();
+    let lines = || count() - previous;
     assert_eq!(lines(), 0);
     for (invitation, said) in [(vec![1], 1), (vec![2], 2)] {
         let _: rtk_broker::wire::Accepted =
@@ -854,6 +859,8 @@ async fn a_bridge_that_is_in_already_is_attached_as_it_is() {
     );
     s.bridge.mirror_pass(&replacement).await.unwrap();
     assert_eq!(s.texts(), ["before renewal"]);
+    world::catch_up(&s.carol, s.space, &s.member).await;
+    world::review_destinations(&s.carol, s.space).await;
     s.says(&s.carol, &s.c, "new message without opt-in").await;
     s.bridge.mirror_pass(&original).await.unwrap();
     assert_eq!(
@@ -902,6 +909,10 @@ async fn an_attachment_goes_on_when_its_replacement_ends_first() {
     })
     .await;
     let replacement = s.bridge.registration(next).await.unwrap();
+    for member in [&s.carol, &s.bob] {
+        world::catch_up(member, s.space, &s.member).await;
+        world::review_destinations(member, s.space).await;
+    }
     s.says(&s.carol, &s.c, "covered").await;
     assert_eq!(
         s.bridge.mirror_pass(&replacement).await.unwrap().withheld,
@@ -1364,4 +1375,111 @@ async fn a_burn_after_the_bridge_left_only_withdraws_the_matching_post() {
     assert_eq!(seen[2].path, "/api/chat.delete");
     let body: serde_json::Value = serde_json::from_slice(&seen[2].body).unwrap();
     assert_eq!(body["ts"], "post-1");
+}
+
+async fn end_original(s: &Scenario, original: &Registration) {
+    attach::detach(&s.alice.endpoint, &s.a, &s.attacher)
+        .await
+        .unwrap();
+    let ended = s
+        .alice
+        .endpoint
+        .announce_detached(s.space, s.id)
+        .await
+        .unwrap();
+    s.a.wait_accepted(ended, sdk::WAIT).await.unwrap();
+    sdk::eventually(&s.member.endpoint, || async {
+        s.member
+            .endpoint
+            .bridge_attachments(s.space)
+            .await
+            .unwrap()
+            .iter()
+            .all(|row| row.attachment.registration != s.id)
+    })
+    .await;
+    s.bridge.sync(original).await.unwrap();
+    assert!(!original.is_live(s.world.pki.now()).await);
+}
+
+#[test]
+fn a_link_survives_a_gap_between_attachments() {
+    world::on_large_stack(|| async {
+        let _serial = SERIAL.lock().await;
+        let s = Scenario::new().await;
+        let original = s.adopted().await;
+        world::link_bob(&s).await;
+        end_original(&s, &original).await;
+        let link = s
+            .bridge
+            .identities()
+            .linked(&world::account())
+            .await
+            .unwrap();
+        assert_eq!(link.map(|link| link.principal), Some(s.bob.principal));
+    });
+}
+
+#[test]
+fn parked_events_follow_the_successor_when_the_original_ends_first() {
+    world::on_large_stack(|| async {
+        struct Down;
+        impl rtk_bridges::ingest::AttachmentSource for Down {
+            async fn fetch(
+                &self,
+                _: &rtk_bridges::ingest::IncomingFile,
+            ) -> rtk_bridges::Result<zeroize::Zeroizing<Vec<u8>>> {
+                Err(Outcome::TargetUnavailable.into())
+            }
+        }
+        let _serial = SERIAL.lock().await;
+        let s = Scenario::new().await;
+        let original = s.adopted().await;
+        let delivery = serde_json::json!({
+            "user":"human","channel":"channel","ts":"first","text":"before",
+            "files":[{"name":"slow","mimetype":"text/plain","url":"https://files.example.test/slow"}]
+        });
+        let file = s.slack_delivery("file", delivery).await;
+        let text = s
+            .slack_event("after", "human", "channel", "second", "after")
+            .await;
+        let source = Connection(Arc::default());
+        source.0.events.lock().unwrap().extend([file, text]);
+        let report = s
+            .bridge
+            .inbound_pass(&original, &source, &Down, &*s.m)
+            .await
+            .unwrap();
+        assert_eq!(report.deferred, Some(Outcome::TargetUnavailable));
+        let second = another(&s, 40).await;
+        assert!(drive(&s, &second).await.unwrap());
+        attach::publish(&s.alice.endpoint, &s.a, &second)
+            .await
+            .unwrap();
+        let next = second.config().id;
+        until(&s.member.endpoint, || async {
+            s.bridge
+                .adopt()
+                .await
+                .unwrap()
+                .contains(&Adoption::Adopted(next))
+                .then_some(())
+        })
+        .await;
+        end_original(&s, &original).await;
+        let replacement = s.bridge.registration(next).await.unwrap();
+        let report = s
+            .bridge
+            .inbound_pass(&replacement, &source, &NoFiles, &*s.m)
+            .await
+            .unwrap();
+        assert_eq!(report.accepted, 2, "{report:?}");
+        assert_eq!(s.bridged_messages_count(2).await[1]["text"], "after");
+        let replay = s
+            .bridge
+            .inbound_pass(&replacement, &source, &NoFiles, &*s.m)
+            .await
+            .unwrap();
+        assert_eq!(replay.accepted, 0);
+    });
 }

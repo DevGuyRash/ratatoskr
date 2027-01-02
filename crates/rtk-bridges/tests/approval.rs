@@ -406,6 +406,7 @@ async fn a_bridge_carries_nothing_the_space_did_not_approve() {
     for human in [&s.bob, &s.carol] {
         world::acknowledge_growth(human, space, bridge).await;
     }
+    world::review_destinations(&s.alice, space).await;
     let announce = |payload| async {
         let thread = s
             .alice

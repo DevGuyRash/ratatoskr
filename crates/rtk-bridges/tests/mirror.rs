@@ -432,10 +432,12 @@ async fn a_burn_says_that_a_post_without_an_answer_may_stay() {
     use rtk_bridges::outbound::{CopyFiles, CopyState};
     let _serial = SERIAL.lock().await;
     for given_up in [false, true] {
-        let s = Scenario::new().await;
+        // Email is at-most-once. A chat post is duplicate-tolerant and
+        // automatically retries the lost response.
+        let s = Scenario::on(Arc::new(rtk_env::SystemClock), Platform::Email).await;
         let registration = s.adopted().await;
-        s.opts_in(&s.alice, &s.a).await;
-        let message = s.says(&s.alice, &s.a, "sent once").await;
+        s.bob_opts_in().await;
+        let message = s.says(&s.bob, &s.b, "sent once").await;
         s.fake.lose_next_reply();
         let sent = s.bridge.mirror_pass(&registration).await.unwrap();
         assert!(
@@ -460,8 +462,8 @@ async fn a_burn_says_that_a_post_without_an_answer_may_stay() {
                 .unwrap();
             s.bridge.mirror_pass(&registration).await.unwrap();
         }
-        let request = s.alice.endpoint.request_burn(message).await.unwrap();
-        s.a.burn(request).await.unwrap();
+        let request = s.bob.endpoint.request_burn(message).await.unwrap();
+        s.b.burn(request).await.unwrap();
         let bridge = s.member.principal;
         let told = world::until(&s.alice.endpoint, || async {
             s.bridge.mirror_pass(&registration).await.unwrap();
@@ -856,6 +858,7 @@ async fn an_administrator_without_the_attach_right_is_refused() {
 async fn a_delegate_holding_only_the_attach_right_declares_without_administering() {
     let _serial = SERIAL.lock().await;
     let s = Scenario::new().await;
+    s.adopted().await;
     // Carol is an ordinary member. Alice delegates the one right, and nothing more.
     let mut rights = s
         .alice
@@ -1489,6 +1492,8 @@ async fn interrupted_adoption(boundary: &'static str) {
     // It is operational: an opted-in author's message crosses, and the plaintext inventory
     // names the bridge as a declared recipient.
     let registration = s.bridge.registration(s.id).await.unwrap();
+    world::catch_up(&s.bob, s.space, &s.member).await;
+    world::review_destinations(&s.bob, s.space).await;
     s.bob_opts_in().await;
     s.says(&s.bob, &s.b, "after the interrupted adoption").await;
     assert_eq!(
@@ -1652,6 +1657,11 @@ async fn an_interrupted_post_never_carries_a_timed_file() {
     assert_eq!(posts.len(), 1);
     assert!(posts[0].starts_with(text));
     assert!(posts[0].contains(rtk_bridges::outbound::WITHHELD_PLACEHOLDER));
+    let sent: serde_json::Value = serde_json::from_slice(&s.fake.bodies()[0]).unwrap();
+    let files = sent["files"].as_array().unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0]["name"], "keep.txt");
+    assert_eq!(files[0]["bytes"], serde_json::json!(b"keep"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
