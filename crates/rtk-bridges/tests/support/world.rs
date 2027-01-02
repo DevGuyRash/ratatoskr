@@ -1267,9 +1267,23 @@ impl Scenario {
         for human in [&self.bob, &self.carol] {
             acknowledge_growth(human, self.space, self.member.principal).await;
         }
-        attach::publish(&self.alice.endpoint, &self.a, &self.attacher)
-            .await
-            .unwrap();
+        rtk_testkit::logged();
+        if let Err(error) = attach::publish(&self.alice.endpoint, &self.a, &self.attacher).await {
+            for row in rtk_testkit::logged()
+                .iter()
+                .rev()
+                .filter(|row| {
+                    row["step"] == "outbox" || row["level"] == "warn" || row["level"] == "error"
+                })
+                .take(40)
+            {
+                eprintln!("{row}");
+            }
+            panic!(
+                "attachment publication failed with {error:?}, client {:?}",
+                self.a.status().borrow()
+            );
+        }
     }
     pub fn bridge_carrier(&self) -> SpaceId {
         self.carrier

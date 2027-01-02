@@ -10,6 +10,7 @@
 use std::collections::BTreeSet;
 
 use rtk_crypto::{ContentCommitment, EffectKey, FrankingKey};
+use rtk_env::log::{Step, note};
 use rtk_mls::Group;
 use rtk_proto::{
     AncestryDigest, Audience, BudgetClaim, CapabilityRef, DerivativePolicy, HeaderBurnClass,
@@ -667,6 +668,12 @@ pub(crate) fn first_open(ctx: &Ctx<'_>, space: SpaceId) -> Result<Option<OutboxE
                     if matches!(open.state, EntryState::Queued)
                         && ((holding && content(tx, open)?) || named_hold(ctx, &record, open)?) =>
                 {
+                    note!(
+                        Debug,
+                        Step::Outbox,
+                        "waiting for verification before sealing",
+                        space = space
+                    );
                     after = Some(key)
                 }
                 _ => return Ok(entry),
@@ -2193,10 +2200,22 @@ fn sign_and_link(
 /// offline backlog before the first frame can leave (§5, bounded backpressure).
 pub(crate) fn prepare_space(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
     if crate::succession::require_ready(ctx, space).is_err() {
+        note!(
+            Debug,
+            Step::Outbox,
+            "succession prevents preparation",
+            space = space
+        );
         return Ok(());
     }
     let mut record = space::load(ctx.tx, space)?;
     if record.pending_commit.is_some() {
+        note!(
+            Debug,
+            Step::Outbox,
+            "membership commit pending",
+            space = space
+        );
         return Ok(());
     }
     // Every outbound pass comes here for a space with an open entry: one that can send nothing
@@ -2289,6 +2308,12 @@ fn next_open(ctx: &Ctx<'_>, record: &SpaceRecord) -> Result<Option<OutboxEntry>>
     }
     let tx = ctx.tx;
     let Some(evidence) = crate::newcomer::evidence(tx, record.space)? else {
+        note!(
+            Debug,
+            Step::Outbox,
+            "unfollowed space without newcomer evidence",
+            space = record.space
+        );
         return Ok(None);
     };
     let open = |entry: &OutboxEntry| {
@@ -2429,6 +2454,12 @@ fn prepare_in_order(
         return Ok(true);
     }
     if source_hidden(ctx, &entry)? {
+        note!(
+            Debug,
+            Step::Outbox,
+            "source hidden before sealing",
+            space = space
+        );
         return Ok(false);
     }
     // The answer is sealed behind its proof (§6.9), so the sequencer does not take it without the
@@ -2445,7 +2476,10 @@ fn prepare_in_order(
             .state
         {
             EntryState::Accepted { .. } | EntryState::Prepared { .. } => {}
-            EntryState::Queued => return Ok(false),
+            EntryState::Queued => {
+                note!(Debug, Step::Outbox, "approval proof queued", space = space);
+                return Ok(false);
+            }
             EntryState::Failed(reason) => {
                 entry.state = EntryState::Failed(reason);
                 store(ctx.tx, &entry)?;
@@ -2457,15 +2491,23 @@ fn prepare_in_order(
         crate::derivation::HELD_FILES,
         &crate::derivation::held_files_key(space, entry.id),
     )? {
+        note!(Debug, Step::Outbox, "files held", space = space);
         return Ok(false);
     }
     if record.pending_commit.is_some() {
+        note!(
+            Debug,
+            Step::Outbox,
+            "membership commit pending",
+            space = space
+        );
         return Ok(false);
     }
     // Content waits for a comparison where the space requires a recent one (§7.7).
     if named_hold(ctx, record, &entry)?
         || (crate::verification::hold(ctx, record)?.is_some() && unsealed_content(ctx.tx, &entry)?)
     {
+        note!(Debug, Step::Outbox, "verification pending", space = space);
         return Ok(false);
     }
     // Content queued before a growth is sealed only for a membership this device accepted
@@ -2479,7 +2521,15 @@ fn prepare_in_order(
         }
         match entry_gate(ctx, &entry)? {
             SendGate::Open => {}
-            SendGate::Paused(_) | SendGate::Waiting(_) => return Ok(false),
+            SendGate::Paused(_) | SendGate::Waiting(_) => {
+                note!(
+                    Debug,
+                    Step::Outbox,
+                    "pre-send gate holds sealing",
+                    space = space
+                );
+                return Ok(false);
+            }
             SendGate::Refused => {
                 entry.state = EntryState::Failed(Outcome::PolicyDenied);
                 store(ctx.tx, &entry)?;
@@ -2934,6 +2984,7 @@ pub(crate) fn for_release(
     if orphaned(ctx.tx, &entry)? {
         // A late definitive refusal can now permit unlinking.
         abandon_start(ctx, entry.id)?;
+        note!(Debug, Step::Outbox, "start abandoned", space = entry.space);
         return Ok(None);
     }
     if space::load(ctx.tx, entry.space)?.state == space::SpaceState::Removed
@@ -2941,6 +2992,12 @@ pub(crate) fn for_release(
         || crate::contradiction::lost(ctx.tx, entry.space)?
         || crate::receive::waiting_at_cursor(ctx.tx, entry.space)?
     {
+        note!(
+            Debug,
+            Step::Outbox,
+            "release blocked by removal, settlement, regression or cursor",
+            space = entry.space
+        );
         return Ok(None);
     }
     let mut declaration = None;
@@ -2952,6 +3009,12 @@ pub(crate) fn for_release(
         None if excerpt_burned(ctx.tx, &entry)? => {
             // The next pass seals it again without the excerpt.
             if crate::transmission::can_recall(ctx, &entry)? {
+                note!(
+                    Debug,
+                    Step::Outbox,
+                    "resealing without burned excerpt",
+                    space = entry.space
+                );
                 return Ok(None);
             }
             Some(Outcome::BurnedBeforeDelivery)
@@ -2981,7 +3044,15 @@ pub(crate) fn for_release(
                     refusal = Some(outcome);
                     break;
                 }
-                _ => return Ok(None),
+                _ => {
+                    note!(
+                        Debug,
+                        Step::Outbox,
+                        "projection disclosure pending",
+                        space = entry.space
+                    );
+                    return Ok(None);
+                }
             }
         }
         if refusal.is_none()
@@ -2991,6 +3062,12 @@ pub(crate) fn for_release(
         }
     }
     if refusal.is_none() && source_hidden(ctx, &entry)? {
+        note!(
+            Debug,
+            Step::Outbox,
+            "source hidden at release",
+            space = entry.space
+        );
         return Ok(None);
     }
     if refusal.is_none()
@@ -3034,6 +3111,12 @@ pub(crate) fn for_release(
                 store(ctx.tx, &entry)?;
                 replace_queued_body(ctx.tx, &entry, &body.to_plaintext(&[])?.1)?;
             }
+            note!(
+                Debug,
+                Step::Outbox,
+                "withdrawn bridge in draft",
+                space = entry.space
+            );
             return Ok(None);
         }
         if let Some(opening) = body.file_opening.take() {
@@ -3042,6 +3125,12 @@ pub(crate) fn for_release(
         let record = space::load(ctx.tx, entry.space)?;
         for source in crate::derivation::source_spaces(ctx, &body)? {
             if crate::receive::waiting_at_cursor(ctx.tx, source)? {
+                note!(
+                    Debug,
+                    Step::Outbox,
+                    "source waiting at cursor",
+                    space = entry.space
+                );
                 return Ok(None);
             }
         }
@@ -3093,13 +3182,27 @@ pub(crate) fn for_release(
             Err(outcome) => refusal = Some(outcome),
         }
         if unproven {
+            note!(
+                Debug,
+                Step::Outbox,
+                "parent proof pending",
+                space = entry.space
+            );
             return Ok(None);
         }
     }
     if refusal.is_none() && held_by_pre_send(ctx, &entry)? {
         match entry_gate(ctx, &entry)? {
             SendGate::Open => {}
-            SendGate::Paused(_) | SendGate::Waiting(_) => return Ok(None),
+            SendGate::Paused(_) | SendGate::Waiting(_) => {
+                note!(
+                    Debug,
+                    Step::Outbox,
+                    "pre-send gate holds release",
+                    space = entry.space
+                );
+                return Ok(None);
+            }
             SendGate::Refused => refusal = Some(Outcome::PolicyDenied),
         }
     }
@@ -3114,8 +3217,21 @@ pub(crate) fn for_release(
             Outcome::TargetBurned | Outcome::BurnedBeforeDelivery
         );
         if !burned && !crate::transmission::can_recall(ctx, &entry)? {
+            note!(
+                Debug,
+                Step::Outbox,
+                "refused export awaits settlement",
+                space = entry.space
+            );
             return Ok(None);
         }
+        note!(
+            Debug,
+            Step::Outbox,
+            "release refused",
+            space = entry.space,
+            outcome
+        );
         unlink_refused(ctx, &entry)?;
         if burned {
             fail_burned(ctx, entry, outcome)?;
@@ -3134,6 +3250,12 @@ pub(crate) fn for_release(
         generation,
     } = entry.state
     else {
+        note!(
+            Debug,
+            Step::Outbox,
+            "entry not prepared",
+            space = entry.space
+        );
         return Ok(None);
     };
     if matches!(entry.kind, EntryKind::Message) {
@@ -3142,6 +3264,12 @@ pub(crate) fn for_release(
     }
     let file_instruction = if let Some((opening, uses)) = declaration {
         let Some(key) = crate::attachment::sealing_key(ctx, entry.space)? else {
+            note!(
+                Debug,
+                Step::Outbox,
+                "file key unavailable",
+                space = entry.space
+            );
             return Ok(None);
         };
         Some(rtk_proto::files::FileInstruction::seal(
@@ -3155,6 +3283,12 @@ pub(crate) fn for_release(
         )?)
     } else {
         if header.statement.file_commitment.is_some() {
+            note!(
+                Debug,
+                Step::Outbox,
+                "missing file instruction",
+                space = entry.space
+            );
             return Ok(None);
         }
         None
@@ -3359,6 +3493,7 @@ fn sendable<T>(
     // Device loss holds every route. Startup comparison is per space below,
     // so an installed successor can proceed while home is unavailable.
     if crate::contradiction::device_lost(ctx.tx)? {
+        note!(Debug, Step::Outbox, "device loss holds all sends");
         return Ok(Vec::new());
     }
     crate::safety::forward_changes(ctx)?;
@@ -3389,9 +3524,21 @@ fn sendable<T>(
             .and_then(|reading| reading.subscribed.as_ref())
             .is_some_and(|set| !set.contains(&space.space))
         {
+            note!(
+                Debug,
+                Step::Outbox,
+                "session does not subscribe to space",
+                space = space.space
+            );
             continue;
         }
         if crate::succession::require_ready(ctx, space.space).is_err() {
+            note!(
+                Debug,
+                Step::Outbox,
+                "succession not ready",
+                space = space.space
+            );
             continue;
         }
         // Only the session that resumed this destination may send it.
@@ -3422,6 +3569,15 @@ fn sendable<T>(
             continue;
         }
         if closed(ctx)? {
+            note!(
+                Debug,
+                Step::Outbox,
+                "session cannot send yet",
+                space = space.space,
+                applied = session
+                    .is_none_or(|read| read.applied.get(&space.space) == Some(&space.joined_at)),
+                unread = unread.contains(&space.space)
+            );
             continue;
         }
         // What waits for a burn is not tried again, so only this read shows that its last try did not
@@ -3438,6 +3594,12 @@ fn sendable<T>(
         // until the endpoint signs with it (§4.5).
         crate::device_rotation::step(ctx, space.space)?;
         if crate::device_rotation::holds(ctx.tx, space.space)? {
+            note!(
+                Debug,
+                Step::Outbox,
+                "device rotation pending",
+                space = space.space
+            );
             continue;
         }
         working.space(space.space);
@@ -3493,6 +3655,12 @@ fn sendable<T>(
                 // space is read again before the entry is given up.
                 let in_flight = session.is_some_and(|r| r.reserved.contains(&entry.id));
                 if in_flight || crate::transmission::settling(ctx.tx, entry.id)? {
+                    note!(
+                        Debug,
+                        Step::Outbox,
+                        "burned source awaits settlement",
+                        space = space.space
+                    );
                     continue;
                 }
                 crate::transmission::absent(ctx, &entry, before_read)?;
@@ -3516,6 +3684,12 @@ fn sendable<T>(
         if let Some(entry) = &next
             && crate::derivation::copied_from(ctx, entry, &unread)?
         {
+            note!(
+                Debug,
+                Step::Outbox,
+                "copy awaits source read",
+                space = space.space
+            );
             continue;
         }
         if record.state == space::SpaceState::Leaving {
@@ -3527,12 +3701,19 @@ fn sendable<T>(
                 None => false,
             };
             if !goes {
+                note!(Debug, Step::Outbox, "leaving space", space = space.space);
                 continue;
             }
         }
         if let Some(entry) = &next
             && crate::space_management::native_commit(ctx.tx, entry.id)?
         {
+            note!(
+                Debug,
+                Step::Outbox,
+                "commit uses native route",
+                space = space.space
+            );
             continue;
         }
         if let Some(entry) = next {
@@ -3540,6 +3721,12 @@ fn sendable<T>(
             if matches!(&entry.state,EntryState::Prepared{header,..} if header.statement.file_commitment.is_some())
                 && crate::attachment::sealing_key(ctx, entry.space)?.is_none()
             {
+                note!(
+                    Debug,
+                    Step::Outbox,
+                    "requesting file key",
+                    space = space.space
+                );
                 keys.push(entry.space);
                 continue;
             }
@@ -3551,6 +3738,7 @@ fn sendable<T>(
             };
             out.push((selected, message));
             if out.len() >= limit {
+                note!(Debug, Step::Outbox, "send batch full", space = space.space);
                 return Ok(out);
             }
         }
@@ -3829,6 +4017,7 @@ impl Endpoint {
                     }
                 }
                 if slots == 0 {
+                    note!(Debug, Step::Outbox, "send window full");
                     return Ok((retired, Vec::new()));
                 }
                 for (space, _) in &retired.reread {
@@ -3844,6 +4033,7 @@ impl Endpoint {
                     &mut retired.keys,
                     |ctx, space, id| {
                         if reading.reserved.contains(&id) && !retired.ids.contains(&id) {
+                            note!(Debug, Step::Outbox, "entry already reserved", space = space);
                             return Ok(None);
                         }
                         let count = crate::sequencer::partner(ctx.tx, space)?.map(|peer| {
@@ -3854,6 +4044,12 @@ impl Endpoint {
                             .as_deref()
                             .is_some_and(|n| *n >= window / 2 || away >= window.saturating_sub(1))
                         {
+                            note!(
+                                Debug,
+                                Step::Outbox,
+                                "partner send window full",
+                                space = space
+                            );
                             return Ok(None);
                         }
                         at.space(space);
