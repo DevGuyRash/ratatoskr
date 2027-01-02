@@ -1685,9 +1685,11 @@ async fn explain_endpoint(
             retry_after: None,
             outcome: outcome.clone(),
             published_reason: None,
-            meaning: published_reason
-                .clone()
-                .map(|rule| format!("Refused by your rule for {rule}.")),
+            meaning: if trace.private_refusal {
+                Some("One of your rules refused this request. The owner can review the rules with `rtk consent ls`.".into())
+            } else {
+                published_reason.as_ref().map(|rule| format!("Refused by your rule for {rule}."))
+            },
         }),
         HistoryStatus::Burned => denials.push(rtk_api::dto::DenialTrace {
             retry_after: None,

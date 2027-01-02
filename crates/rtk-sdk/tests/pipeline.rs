@@ -1614,15 +1614,15 @@ async fn authority_and_consent_failures_are_refused_before_injection_and_the_sen
             .refusal_rule
             .is_none()
     );
-    assert_eq!(
-        bob.endpoint
+    let local = bob.endpoint.message_trace(message).await.unwrap();
+    assert!(local.private_refusal && local.refusal_rule.is_none());
+    assert!(
+        !alice
+            .endpoint
             .message_trace(message)
             .await
             .unwrap()
-            .refusal_rule
-            .unwrap()
-            .subject,
-        alice.principal.to_string()
+            .private_refusal
     );
     // The bounce is a local signal that cites the refused message, and its sender sees it (§13.3).
     for endpoint in [&bob.endpoint, &alice.endpoint] {

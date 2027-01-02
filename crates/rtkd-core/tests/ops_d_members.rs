@@ -1736,7 +1736,7 @@ async fn reputation_inputs_keep_signed_responses_and_burned_evidence_remains_an_
     close_broker_client(team.b).await;
 }
 
-async fn claimed_request(team: &Team) -> RequestId {
+async fn submit_charge(team: &Team) -> (RequestId, rtk_types::MessageRef) {
     let capability = team
         .alice
         .endpoint
@@ -1767,6 +1767,65 @@ async fn claimed_request(team: &Team) -> RequestId {
         .unwrap();
     team.a.wait_accepted(id, WAIT).await.unwrap();
     team.settle().await;
+    (request, team.alice.endpoint.sent_ref(id).await.unwrap())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn private_denial_is_generic_even_in_the_recipients_diagram() {
+    let team = Team::new().await;
+    let mut next = common::consent::manifest(&team.bob).await;
+    next.base_version = Some(next.version);
+    next.version += 1;
+    next.rules.push(common::consent::rule(
+        rtk_proto::ConsentSubject::Principal(team.alice.principal),
+        rtk_proto::ConsentAction::Dispatch,
+        rtk_proto::ConsentDecision::Deny,
+    ));
+    team.bob.endpoint.narrow_consent(next).await.unwrap();
+    let (_, message) = submit_charge(&team).await;
+    eventually(&team.alice.endpoint, || async {
+        team.alice.endpoint.denial(message).await.unwrap()
+            == Some(Outcome::DeclinedByRecipientPolicy)
+    })
+    .await;
+    let (a, b) = team.sockets().await;
+    let query = ExplainRequest {
+        target: ExplainTarget::Message(message),
+        diagram: true,
+    };
+    let local = completed(b.call::<ops::Explain>(&query).await);
+    let denial = local
+        .denials
+        .iter()
+        .find(|d| d.outcome == Outcome::DeclinedByExecutor)
+        .unwrap();
+    assert!(denial.published_reason.is_none());
+    assert!(denial.meaning.as_ref().unwrap().contains("rtk consent ls"));
+    assert!(local.mermaid.as_ref().unwrap().contains("rtk consent ls"));
+    assert!(
+        !serde_json::to_string(&local)
+            .unwrap()
+            .contains("Refused by your rule for")
+    );
+    let remote = completed(a.call::<ops::Explain>(&query).await);
+    assert!(
+        remote.denials.iter().any(
+            |d| d.outcome == Outcome::DeclinedByRecipientPolicy && d.published_reason.is_none()
+        )
+    );
+    assert!(
+        !serde_json::to_string(&remote)
+            .unwrap()
+            .contains("rtk consent ls")
+    );
+    a.close().await;
+    b.close().await;
+    close_broker_client(team.a).await;
+    close_broker_client(team.b).await;
+}
+
+async fn claimed_request(team: &Team) -> RequestId {
+    let (request, _) = submit_charge(team).await;
     rtk_sdk::EffectRunner::new(team.bob.endpoint.clone())
         .claim(&team.b, team.space, request, Generation(1))
         .await
